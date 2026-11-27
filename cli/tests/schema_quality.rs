@@ -1,14 +1,14 @@
 //! The config schema quality gate (#1030): every schema `faucet schema` emits
 //! is typed, documented, has discriminated unions and carries unit and format
 //! hints, or says why not in `scripts/schema-quality-allow.txt`. The rules
-//! are `faucet_conformance::schema_quality`; this test runs them over every
+//! are `faucet_core::schema_quality`; this test runs them over every
 //! target this build compiles in and checks the ledger both ways.
 //!
 //! `SCHEMA_QUALITY_REPORT=<path>` also writes every finding to `<path>`, one
 //! JSON object per line.
 //!
-//! The per-target snapshots live in `schemas/targets/<class>/<name>.json`.
-//! Regenerate them with:
+//! The per-target snapshots live in `schemas/targets/<class>/<name>.json`; a
+//! missing or stale snapshot fails. Regenerate them with:
 //!
 //! ```text
 //! cargo test -p faucet-cli --all-features --test schema_quality -- --ignored regenerate
@@ -237,18 +237,6 @@ fn snapshot_path(root: &Path, id: &SchemaTargetId) -> PathBuf {
         .join(format!("{}.json", id.name))
 }
 
-fn snapshots_present(test: &str) -> Option<PathBuf> {
-    let root = snapshot_root();
-    if root.is_dir() {
-        return Some(root);
-    }
-    eprintln!(
-        "{test}: skipped — schemas/targets/ does not exist yet. Generate it with \
-         `cargo test -p faucet-cli --all-features --test schema_quality -- --ignored regenerate`"
-    );
-    None
-}
-
 fn read_snapshot(path: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("{}: {e} (regenerate the snapshots)", path.display()))?;
@@ -357,10 +345,7 @@ const REGENERATE: &str =
 
 #[test]
 fn snapshots_cover_current_build() {
-    let Some(root) = snapshots_present("snapshots_cover_current_build") else {
-        return;
-    };
-    let stale = uncovered(&root, &gated());
+    let stale = uncovered(&snapshot_root(), &gated());
     assert!(
         stale.is_empty(),
         "schemas/targets/ is stale — regenerate with `{REGENERATE}`:\n  {}",
@@ -371,10 +356,7 @@ fn snapshots_cover_current_build() {
 #[cfg(feature = "full")]
 #[test]
 fn snapshots_are_exact() {
-    let Some(root) = snapshots_present("snapshots_are_exact") else {
-        return;
-    };
-    let wrong = inexact(&root, &gated());
+    let wrong = inexact(&snapshot_root(), &gated());
     assert!(
         wrong.is_empty(),
         "schemas/targets/ does not match the full build — regenerate with `{REGENERATE}`:\n  {}",

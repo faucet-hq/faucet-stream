@@ -145,6 +145,31 @@ One more proves a source streams rather than buffers:
 | `assert_first_page_before_exhaustion` | given a count of the records its backend has served, the source's first page arrives before the whole result set was read. `assert_bounded_memory` only checks page sizes, so a source that reads everything and then chunks it passes that one but fails this |
 | `assert_declared_columns_truthful` | the source's [column declaration](/faucet-stream/reference/value-fidelity/#declared-column-types) is complete, and every record it emits carries only declared columns, each value a rendering of its declared type |
 
+### Config schema quality
+
+`assert_config_schema_valid` proves a schema is well formed. A second
+assertion, `assert_config_schema_quality(kind, &schema)`, proves it is usable
+by tools that generate code and forms from it:
+
+| Check | Fails when |
+|---|---|
+| `description` | a property has no description of its own |
+| `untyped` | a field accepts any JSON and carries no `x-faucet-opaque` reason |
+| `union` | a `oneOf` / `anyOf` with an object branch has no distinct `const` tag and no verified `x-faucet-union` class |
+| `format` | a duration-like number has no `x-faucet-unit` (or one that disagrees with its name), or a path, URL or host-like string has neither `x-faucet-resource` nor `x-faucet-format` |
+
+A string whose description lists its values is reported as an `enum` review
+item and does not fail the assertion. The rules and each annotation's values
+are in
+[Authoring connectors](/faucet-stream/extending/authoring-connectors/#schema-quality).
+
+The assertion takes the schema, so it needs no backend. `faucet new` adds it to
+the scaffolded `tests/conformance.rs`. `faucet conformance --schema` runs the
+same checker (`faucet_core::schema_quality`) over every connector compiled into
+a binary. In this repository `cli/tests/schema_quality.rs` runs it over every
+`faucet schema` target, so it is not one of the per-capability requirements
+below.
+
 ### A declared capability requires its check
 
 `faucet_conformance::required::REQUIREMENTS` maps each declared capability to

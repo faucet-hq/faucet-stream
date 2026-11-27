@@ -63,8 +63,8 @@ pub const UNION_ANNOTATION: &str = "x-faucet-union";
 pub const UNIT_ANNOTATION: &str = "x-faucet-unit";
 
 /// The JSON Schema keyword on a string config field naming what its text is:
-/// `uri`, `path`, `jsonpath`, `json-pointer`, `duration`, `email`,
-/// `object-key` or `name`.
+/// `uri`, `host`, `path`, `jsonpath`, `json-pointer`, `duration`, `email`,
+/// `object-key`, `name` or `pem`.
 pub const FORMAT_ANNOTATION: &str = "x-faucet-format";
 
 /// The JSON Schema keyword on a free-form string map (object-store options,

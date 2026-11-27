@@ -18,6 +18,7 @@ this crate — a check that cannot fail is worthless.
 | # | Function | What it proves |
 |---|---|---|
 | 1 | `assert_config_schema_valid` | `config_schema()` is a valid, round-tripping JSON Schema |
+| 1b | `assert_config_schema_quality` | the schema is usable by tools: every property described, no untyped field without an `x-faucet-opaque` reason, unions told apart by a `const` tag or a verified `x-faucet-union` class, `x-faucet-unit` on duration-like numbers, `x-faucet-resource` or `x-faucet-format` on path, URL and host-like strings |
 | 2 | `assert_bounded_memory` | `stream_pages` hands records over in pages of at most `batch_size` (paging granularity only: a source that buffers then chunks passes — see 22) |
 | 3 | `assert_bookmark_roundtrip` | a resumed run picks up *after* the emitted bookmark; strictly fewer records reappear |
 | 4 | `assert_idempotent_replay` | atomic-watermark replay (or keyed-upsert) converges to one row per key, no double-writes |
@@ -127,6 +128,23 @@ async fn streams_with_bounded_memory() {
 
 Sinks use the value form of check 1:
 `conf::assert_config_schema_valid_value(&sink.config_schema(), sink.connector_name())`.
+
+The schema quality check takes the schema for both sources and sinks:
+
+```rust
+#[test]
+fn config_schema_quality() {
+    conf::assert_config_schema_quality("my-connector", &source.config_schema());
+}
+```
+
+It panics listing every broken rule with a JSON pointer into the schema. A
+string whose description lists its values is a review item and does not fail.
+The checker is `faucet_core::schema_quality`, re-exported here as
+`faucet_conformance::schema_quality` (`check`, `inspect`, `Finding`, `Options`)
+for a test that wants the findings rather than a panic. The rules and the
+annotation values are in the
+[connector authoring guide](https://faucet-hq.github.io/faucet-stream/extending/authoring-connectors/#schema-quality).
 
 ## Value fidelity
 
