@@ -1,0 +1,256 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SpannerSinkConfig",
+  "description": "Configuration for the Cloud Spanner sink.",
+  "type": "object",
+  "properties": {
+    "project_id": {
+      "description": "GCP project ID that owns the Spanner instance.",
+      "type": "string"
+    },
+    "instance": {
+      "description": "Spanner instance ID.",
+      "type": "string"
+    },
+    "database": {
+      "description": "Database name within the instance.",
+      "type": "string",
+      "x-faucet-format": "name"
+    },
+    "auth": {
+      "description": "Credentials. Defaults to Application Default Credentials.",
+      "$ref": "#/$defs/SpannerCredentials",
+      "default": {
+        "type": "application_default"
+      }
+    },
+    "max_sessions": {
+      "description": "Upper bound on pooled Spanner sessions (server-side resources).\nChannels are sized automatically at one per 100 sessions.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 100
+    },
+    "emulator_host": {
+      "description": "Emulator endpoint override (`host:port`, e.g. `localhost:9010`).\nWhen set, the connection is plaintext and unauthenticated — exactly\nwhat `SPANNER_EMULATOR_HOST` does, but scoped to this connector so\nparallel pipelines/tests don't race on a process-global env var.\nThe env var is still honored when this field is unset.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "table_name": {
+      "description": "Target table name.",
+      "type": "string"
+    },
+    "create_table": {
+      "description": "Create the target table if it does not exist, inferring the columns\nfrom the first written page (#580). Enabled by default: a first-ever\nsync cannot assume the destination already exists.\n\n**Spanner needs a primary key on every table**, and faucet has no basis\nto invent one — so auto-create applies only when `key:` is set (which\n`write_mode: upsert`/`delete` already require, and which Spanner\nrequires to equal the PK). Without a `key`, a missing table is an error\nnaming that requirement rather than a table with a made-up key column.\n\nInferred columns are `STRING(MAX)` apart from the key columns, because\nthe writer serialises values through the shared JSON→mutation encoder;\ndefine the table yourself and set `create_table: false` for typed\ncolumns.",
+      "type": "boolean",
+      "default": true
+    },
+    "batch_size": {
+      "description": "Maximum rows per Spanner commit. Defaults to [`DEFAULT_BATCH_SIZE`].\n\nEach chunk is applied as one atomic commit. Spanner additionally caps\na commit at ~80,000 mutated *cells* (rows × columns, plus secondary\nindex amplification), so the sink also splits chunks to stay under a\nconservative 60,000-cell budget regardless of `batch_size`.\n\n`batch_size = 0` is the \"no batching\" sentinel: the entire upstream\npage is written in as few commits as the cell budget allows.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "ddl_timeout_secs": {
+      "description": "Upper bound (seconds) on waiting for a schema-change operation\n(`ALTER TABLE …` long-running operation) to complete. Defaults to 300.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
+    "write_mode": {
+      "description": "Append (default), upsert, or delete.",
+      "$ref": "#/$defs/WriteMode",
+      "default": "append"
+    },
+    "key": {
+      "description": "Key columns. Required and non-empty for upsert/delete; ignored for append.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "delete_marker": {
+      "description": "Optional. Upsert only: rows whose `field` matches one of `values` are\ndeletes; all others are upserts. The marker field is stripped from\nupsert rows before writing.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeleteMarker"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rollback": {
+      "description": "Runtime rollback settings (#706): the run id to journal under, the\nrun-id column, and whether to journal before-images / keep a replaced\ntable. Injected per invocation by the CLI when a config has a\ntop-level `rollback:` block — not meant to be written by hand.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RollbackWriteSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "project_id",
+    "instance",
+    "database",
+    "table_name"
+  ],
+  "$defs": {
+    "SpannerCredentials": {
+      "description": "Credentials used to authenticate against Cloud Spanner.\n\nSerialized in the project-wide adjacently-tagged shape:\n\n```yaml\nauth:\n  type: service_account_key_path\n  config:\n    path: /secrets/sa.json\n```",
+      "oneOf": [
+        {
+          "description": "Load a service-account key from a JSON file on disk.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_key_path"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Filesystem path to the service-account key JSON.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Inline service-account key JSON (prefer `${vault:…}` / `${env:…}`\ninterpolation over literal keys in config files).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "json": {
+                  "description": "The full service-account key JSON document.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "json"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Application Default Credentials: `GOOGLE_APPLICATION_CREDENTIALS`,\n`gcloud auth application-default login`, or the GCE/GKE metadata\nserver.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "application_default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "WriteMode": {
+      "description": "Write semantics for a sink. Serialized snake_case. Default `Append`.",
+      "oneOf": [
+        {
+          "description": "Insert every record (today's behaviour).",
+          "type": "string",
+          "const": "append"
+        },
+        {
+          "description": "Insert-or-update by `key`; optionally route delete-marked rows to deletes.",
+          "type": "string",
+          "const": "upsert"
+        },
+        {
+          "description": "Delete by `key` for every record.",
+          "type": "string",
+          "const": "delete"
+        },
+        {
+          "description": "Replace the entire destination with this run's records (truncate-load /\nfull refresh). The old contents are swapped out atomically only after the\nrun completes successfully, so a mid-run failure leaves them intact. No\n`key` is required — it is a whole-dataset operation, not a keyed one.",
+          "type": "string",
+          "const": "overwrite"
+        }
+      ]
+    },
+    "DeleteMarker": {
+      "description": "Identifies a record as a delete (vs. an upsert) by a marker field's value.\ne.g. `{ field: \"__op\", values: [\"d\", \"delete\"] }`.",
+      "type": "object",
+      "properties": {
+        "field": {
+          "description": "Field name whose value flags a delete.",
+          "type": "string"
+        },
+        "values": {
+          "description": "Values of `field` that mean \"this row is a delete\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "field",
+        "values"
+      ]
+    },
+    "RollbackWriteSpec": {
+      "description": "Runtime rollback settings the executor hands a sink through its\n[`WriteSpec`](crate::write_mode::WriteSpec) (`rollback:` field). Not user\nconfig: the top-level `rollback:` block decides these, and the CLI injects\nthem per invocation.",
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "description": "The run id this invocation writes under.",
+          "type": "string"
+        },
+        "run_id_column": {
+          "description": "The destination column carrying the run id (stamped by the metadata\ndecorator).",
+          "type": "string"
+        },
+        "journal": {
+          "description": "Record before-images of every upserted / deleted key.",
+          "type": "boolean",
+          "default": false
+        },
+        "keep_previous": {
+          "description": "Keep the replaced table of an overwrite as `<table>__faucet_prev`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "run_id_column"
+      ]
+    }
+  }
+}

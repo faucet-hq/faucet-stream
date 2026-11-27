@@ -1,0 +1,365 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ElasticsearchSinkConfig",
+  "description": "Configuration for the Elasticsearch bulk index sink.",
+  "type": "object",
+  "properties": {
+    "base_url": {
+      "description": "Base URL of the Elasticsearch cluster (e.g. `\"http://localhost:9200\"`).",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "index": {
+      "description": "Target index name.",
+      "type": "string"
+    },
+    "auth": {
+      "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+      "$ref": "#/$defs/AuthSpec"
+    },
+    "batch_size": {
+      "description": "Maximum documents per `_bulk` HTTP request. Defaults to\n[`DEFAULT_BATCH_SIZE`].\n\nWhen the upstream `StreamPage` carries more records than `batch_size`,\nthe sink slices the page into `batch_size`-row chunks and issues one\n`POST /_bulk` per chunk. When `batch_size = 0`, the page is sent as a\nsingle bulk request — useful when the source already sizes pages for\nElasticsearch's per-request sweet spot.\n\n`batch_size = 0` is the \"no batching\" sentinel: the entire upstream\npage is forwarded in one `_bulk` call. Elasticsearch's documented\nsweet spot for `_bulk` payloads is **5–15 MB** of NDJSON per request;\nthe right document count depends on average document size. A\nreasonable starting range is **1000–5000 docs** for typical\nlog/event payloads (~1–5 KB per document); lower it for fat\ndocuments (analytics aggregates, large nested objects), raise it\nfor tiny ones.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "id_field": {
+      "description": "Optional JSON field name to use as the document `_id`.\n\nIf `None`, Elasticsearch auto-generates a fresh ID for every indexed\ndocument. Under faucet's at-least-once contract that means a **resumed or\nretried run re-indexes already-written records as duplicates** (a page\ncan partially commit across `_bulk` chunks before failing, and the\nbookmark only advances once the whole page is written). Set `id_field` to\na stable business key so re-sends become **idempotent overwrites** (the\nrecommended setting for resumable pipelines); alternatively, configure a\nDLQ, whose per-row `write_batch_partial` path avoids the whole-page re-send.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "write_mode": {
+      "description": "Append (default), upsert, or delete.",
+      "$ref": "#/$defs/WriteMode",
+      "default": "append"
+    },
+    "key": {
+      "description": "Key columns. Required and non-empty for upsert/delete; ignored for append.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "delete_marker": {
+      "description": "Optional. Upsert only: rows whose `field` matches one of `values` are\ndeletes; all others are upserts. The marker field is stripped from\nupsert rows before writing.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeleteMarker"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rollback": {
+      "description": "Runtime rollback settings (#706): the run id to journal under, the\nrun-id column, and whether to journal before-images / keep a replaced\ntable. Injected per invocation by the CLI when a config has a\ntop-level `rollback:` block — not meant to be written by hand.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RollbackWriteSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "connect_timeout_secs": {
+      "description": "Seconds to wait for a TCP/TLS connection to the cluster. Default `10`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 10,
+      "x-faucet-unit": "seconds"
+    },
+    "request_timeout_secs": {
+      "description": "Seconds one HTTP request (a `_bulk`, `_delete_by_query`, mapping call)\nmay take end to end before it fails as retriable. Default `300`, so a\nhalf-open connection or wedged node cannot hang a run forever.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
+    "tls": {
+      "description": "TLS settings for an `https://` cluster: a private CA, a client\ncertificate for mutual TLS, or `insecure_skip_verify`.",
+      "$ref": "#/$defs/TlsOptions"
+    },
+    "op_type": {
+      "description": "The `_bulk` action for `append` writes: `index` (default; overwrites a\ndocument with the same `_id`) or `create` (required by data streams,\nwhich reject `index`; a document whose `_id` already exists is left as\nit is and counted as written, so a replayed page stays idempotent).\n`upsert` / `delete` / `overwrite` always use `index`.",
+      "$ref": "#/$defs/ElasticsearchOpType",
+      "default": "index"
+    }
+  },
+  "required": [
+    "base_url",
+    "index",
+    "auth"
+  ],
+  "$defs": {
+    "AuthSpec": {
+      "description": "A connector's `auth:` field: **either** an inline auth definition `A`\n(the `{ type, config }` shape), **or** a `{ ref: <name> }` reference to a\nshared provider defined in the top-level `auth:` catalog.\n\n`ref` is mutually exclusive with inline fields — supplying both is a\ndeserialization error.",
+      "anyOf": [
+        {
+          "description": "Inline auth, spelled out on the connector.",
+          "$ref": "#/$defs/ElasticsearchAuth"
+        },
+        {
+          "description": "A reference to a shared provider in the top-level `auth:` catalog.",
+          "$ref": "#/$defs/AuthReference"
+        }
+      ],
+      "x-faucet-union": "key:ref"
+    },
+    "ElasticsearchAuth": {
+      "description": "Authentication method for Elasticsearch.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector.",
+      "oneOf": [
+        {
+          "description": "No authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "HTTP Basic authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "basic"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "description": "User name.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "Password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Bearer token authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bearer"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The token, sent as `Authorization: Bearer <token>`.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "API key authentication (sent as `ApiKey` in the `Authorization` header).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "api_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "description": "The encoded API key, sent verbatim as\n`Authorization: ApiKey <key>`.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "AuthReference": {
+      "description": "A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`\ncatalog. The only permitted key is `ref`.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Name of the provider in the top-level `auth:` catalog.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    },
+    "WriteMode": {
+      "description": "Write semantics for a sink. Serialized snake_case. Default `Append`.",
+      "oneOf": [
+        {
+          "description": "Insert every record (today's behaviour).",
+          "type": "string",
+          "const": "append"
+        },
+        {
+          "description": "Insert-or-update by `key`; optionally route delete-marked rows to deletes.",
+          "type": "string",
+          "const": "upsert"
+        },
+        {
+          "description": "Delete by `key` for every record.",
+          "type": "string",
+          "const": "delete"
+        },
+        {
+          "description": "Replace the entire destination with this run's records (truncate-load /\nfull refresh). The old contents are swapped out atomically only after the\nrun completes successfully, so a mid-run failure leaves them intact. No\n`key` is required — it is a whole-dataset operation, not a keyed one.",
+          "type": "string",
+          "const": "overwrite"
+        }
+      ]
+    },
+    "DeleteMarker": {
+      "description": "Identifies a record as a delete (vs. an upsert) by a marker field's value.\ne.g. `{ field: \"__op\", values: [\"d\", \"delete\"] }`.",
+      "type": "object",
+      "properties": {
+        "field": {
+          "description": "Field name whose value flags a delete.",
+          "type": "string"
+        },
+        "values": {
+          "description": "Values of `field` that mean \"this row is a delete\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "field",
+        "values"
+      ]
+    },
+    "RollbackWriteSpec": {
+      "description": "Runtime rollback settings the executor hands a sink through its\n[`WriteSpec`](crate::write_mode::WriteSpec) (`rollback:` field). Not user\nconfig: the top-level `rollback:` block decides these, and the CLI injects\nthem per invocation.",
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "description": "The run id this invocation writes under.",
+          "type": "string"
+        },
+        "run_id_column": {
+          "description": "The destination column carrying the run id (stamped by the metadata\ndecorator).",
+          "type": "string"
+        },
+        "journal": {
+          "description": "Record before-images of every upserted / deleted key.",
+          "type": "boolean",
+          "default": false
+        },
+        "keep_previous": {
+          "description": "Keep the replaced table of an overwrite as `<table>__faucet_prev`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "run_id_column"
+      ]
+    },
+    "TlsOptions": {
+      "description": "Server verification and client-certificate settings for a connector that\ndials a TLS server itself (Redis, NATS, Elasticsearch).\n\nPure data: [`TlsOptions::load`] reads the files and each connector hands the\nPEM bytes to its own client library. A configured CA is the **only** trust\nanchor (the platform and bundled roots are not consulted), so a server\nsigned by any other CA is refused.",
+      "type": "object",
+      "properties": {
+        "ca_cert_path": {
+          "description": "PEM file of the CA certificate(s) that signed the server certificate,\nfor a server with a private CA. Mutually exclusive with `ca_cert_pem`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "ca_cert_pem": {
+          "description": "The same CA certificate(s) inline as PEM (e.g. from `${secret:…}`).\nMutually exclusive with `ca_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_cert_path": {
+          "description": "PEM client certificate (chain) for mutual TLS. Set together with\n`client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "client_key_path": {
+          "description": "PEM private key (PKCS#8, PKCS#1 or SEC1) for `client_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "insecure_skip_verify": {
+          "description": "Accept any server certificate without verification. Defaults to\n`false`; a run with it on logs a warning. Never use it in production.",
+          "type": "boolean",
+          "default": false,
+          "x-faucet-unverified": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "ElasticsearchOpType": {
+      "description": "The `_bulk` action an append write issues.",
+      "oneOf": [
+        {
+          "description": "`index`: create or replace by `_id`.",
+          "type": "string",
+          "const": "index"
+        },
+        {
+          "description": "`create`: create only (data streams).",
+          "type": "string",
+          "const": "create"
+        }
+      ]
+    }
+  }
+}

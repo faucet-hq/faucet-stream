@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CsvSinkConfig",
+  "description": "Configuration for the CSV file sink.",
+  "type": "object",
+  "properties": {
+    "path": {
+      "description": "Path to the output CSV file.",
+      "type": "string",
+      "x-faucet-resource": "path"
+    },
+    "delimiter": {
+      "description": "Field delimiter byte. Defaults to `b','`.",
+      "type": "integer",
+      "format": "uint8",
+      "minimum": 0,
+      "maximum": 255,
+      "default": 44
+    },
+    "write_headers": {
+      "description": "Whether to write a header row. Defaults to `true`.",
+      "type": "boolean",
+      "default": true
+    },
+    "append": {
+      "description": "Whether to append to an existing file. Defaults to `false` (truncates).",
+      "type": "boolean",
+      "default": false
+    },
+    "batch_size": {
+      "description": "Records per upstream [`StreamPage`](faucet_core::StreamPage). The CSV\nsink writes rows to disk one at a time inside a `spawn_blocking` task\nfronted by a buffered `csv::Writer`, so this field has **no\nbehavioural impact** at the sink — it is exposed purely for config\nparity across every sink in the workspace. Defaults to\n[`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` (the \"no batching\" sentinel) and any positive value\nproduce byte-for-byte identical output for this sink: each record is\nserialised and written individually regardless of how upstream chunked\nthe page.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "on_unknown_field": {
+      "description": "What to do when a record contains a field that is not part of the\nfrozen column set (the CSV header is fixed from the first batch and\ncannot be rewritten without rewriting the whole file). A field that\nfirst appears in a *later* batch — or in a later record once the header\nis already written — cannot be added to the header, so its value is\ndropped from the output. Defaults to [`OnUnknownField::Warn`].",
+      "$ref": "#/$defs/OnUnknownField",
+      "default": "warn"
+    },
+    "compression": {
+      "description": "Compression codec for the output file. Defaults to\n[`CompressionConfig::Auto`](faucet_core::CompressionConfig::Auto) —\n`.gz` / `.zst` suffix selects gzip / zstd. Requires the crate-local\n`compression` feature.",
+      "$ref": "#/$defs/CompressionConfig",
+      "default": "auto"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "path"
+  ],
+  "deprecated": true,
+  "$defs": {
+    "OnUnknownField": {
+      "description": "Policy for a record key that is not in the sink's frozen column set.\n\nThe CSV header is fixed from the first non-empty batch and cannot be\nrewritten in place. A field that first appears after the header is written\n(in a later batch, or a later record of the first batch once the header is\ndetermined) therefore cannot become a column, so its value would be lost.",
+      "oneOf": [
+        {
+          "description": "Emit a one-shot `tracing::warn!` naming the dropped field(s) and keep\nwriting — the unknown field's value is dropped from the output. This is\nthe default: it preserves the historical streaming/append behaviour\nwhile making the column-level loss visible instead of silent.",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "Abort the write with a [`FaucetError::Sink`](faucet_core::FaucetError::Sink)\nthe first time any record carries a field outside the frozen column set.\nOpt into this when silent column-level data loss is unacceptable.",
+          "type": "string",
+          "const": "error"
+        }
+      ],
+      "deprecated": true
+    },
+    "CompressionConfig": {
+      "description": "User-facing compression config. Defaults to [`Auto`](Self::Auto).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "none",
+            "gzip",
+            "zstd"
+          ]
+        },
+        {
+          "description": "Detect from filename suffix: `.gz` → Gzip, `.zst` → Zstd, anything else → None.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    }
+  }
+}

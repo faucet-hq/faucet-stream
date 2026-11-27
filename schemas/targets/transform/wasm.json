@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WasmTransformConfig",
+  "description": "Configuration for the `wasm` transform.",
+  "type": "object",
+  "properties": {
+    "module": {
+      "description": "Filesystem path to the module (absolute, or relative to the working\ndirectory): a compiled `.wasm` binary or WebAssembly text (`.wat`).\nURLs are not supported in v1.",
+      "type": "string",
+      "x-faucet-resource": "path"
+    },
+    "function": {
+      "description": "Name of the exported transform function. Default `\"transform\"`.",
+      "type": "string",
+      "default": "transform"
+    },
+    "memory_limit_mb": {
+      "description": "Linear-memory cap for the module, in mebibytes. A record that grows\nmemory past this limit fails that record (routed by `on_error`).\nDefault `16`, at most `4096`. The practical lower bound for ~1 KB JSON\nrecords is ~8 MB.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 16
+    },
+    "fuel_limit": {
+      "description": "wasmtime fuel budget per record — a deterministic CPU bound. A record\nthat exhausts its fuel fails (routed by `on_error`). Default\n`10_000_000`, at most `10_000_000_000`. Fuel is the effective CPU limit\nin v1 (there are no blocking host calls, so a wall-clock timeout would be\nredundant).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 10000000
+    },
+    "on_error": {
+      "description": "What to do when a record fails inside the module (trap, fuel/memory\nexhaustion, ABI violation, or non-JSON output). Default `fail`.",
+      "$ref": "#/$defs/WasmOnError",
+      "default": "fail"
+    },
+    "reload_on_change": {
+      "description": "Re-stat the module file's mtime before each page; recompile and swap in\nthe new module atomically at the page boundary if it changed. In-flight\nrecords within a page always use one module. Default `false`.",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": [
+    "module"
+  ],
+  "$defs": {
+    "WasmOnError": {
+      "description": "Policy for a per-record module failure.",
+      "oneOf": [
+        {
+          "description": "Abort the whole run with a [`faucet_core::FaucetError::Transform`]\n(the default; matches every other transform's fail-fast behaviour).",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Drop the failing record and continue (a warning + metric is emitted).",
+          "type": "string",
+          "const": "skip"
+        },
+        {
+          "description": "Emit the record unchanged and continue (a warning + metric is emitted).",
+          "type": "string",
+          "const": "passthrough"
+        }
+      ]
+    }
+  }
+}

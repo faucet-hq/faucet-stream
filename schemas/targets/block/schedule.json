@@ -1,0 +1,112 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "cron": {
+      "type": "string",
+      "description": "Cron expression. 5-field standard Unix cron (`minute hour day-of-month\nmonth day-of-week`), or 6-field with a leading seconds field for\nsub-minute schedules."
+    },
+    "timezone": {
+      "type": "string",
+      "description": "IANA timezone name (e.g. `America/Los_Angeles`). Default `UTC`.",
+      "default": "UTC"
+    },
+    "overlap_policy": {
+      "$ref": "#/$defs/OverlapPolicy",
+      "description": "What to do when a tick fires while the previous run is still in flight.",
+      "default": "skip"
+    },
+    "max_runs": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Stop cleanly after this many *successful* runs. `None` = run forever.",
+      "default": null
+    },
+    "max_consecutive_failures": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Exit non-zero after this many *consecutive* failed runs (so a supervisor\nrestarts / pages). A success resets the counter. `None` = never exit on\nfailure (alert via the `consecutive_failures` gauge instead).",
+      "default": null
+    },
+    "on_failure": {
+      "$ref": "#/$defs/ScheduleOnFailure",
+      "description": "Per-run failure policy.",
+      "default": "continue"
+    },
+    "start_immediately": {
+      "type": "boolean",
+      "description": "Run once on startup before waiting for the first scheduled tick.",
+      "default": false
+    },
+    "run_timeout_secs": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Optional per-run time limit (seconds). A run exceeding this is\ncancelled at its next page boundary and counts as a failed run.",
+      "default": null,
+      "x-faucet-unit": "seconds"
+    },
+    "shutdown_grace_secs": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Seconds a cancelled run (SIGTERM/SIGINT or `run_timeout_secs`) gets to\nstop at a page boundary and flush before it is aborted. Default 30\n(matches Kubernetes' default termination grace).",
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    }
+  },
+  "required": [
+    "cron"
+  ],
+  "description": "Top-level `schedule:` block. Presence of this block is what makes a config\nrunnable by `faucet schedule`.",
+  "title": "ScheduleSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "OverlapPolicy": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "skip",
+          "description": "Drop the overlapping tick (default)."
+        },
+        {
+          "type": "string",
+          "const": "queue",
+          "description": "Buffer one missed tick and run it when the current run finishes."
+        },
+        {
+          "type": "string",
+          "const": "forbid",
+          "description": "Treat an overlap as fatal — exit non-zero."
+        }
+      ],
+      "description": "Behaviour when a tick fires while a run is still in progress."
+    },
+    "ScheduleOnFailure": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "continue",
+          "description": "Log the failure and wait for the next tick (default)."
+        },
+        {
+          "type": "string",
+          "const": "stop",
+          "description": "Exit non-zero on the first failed run."
+        }
+      ],
+      "description": "Per-run failure policy."
+    }
+  }
+}

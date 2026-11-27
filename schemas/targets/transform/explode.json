@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ExplodeConfig",
+  "type": "object",
+  "properties": {
+    "path": {
+      "description": "JSONPath subset: bare key, dot path, or bracketed string key.",
+      "type": "string",
+      "x-faucet-format": "jsonpath"
+    },
+    "prefix": {
+      "description": "Prefix prepended to object-element fields. Defaults to the last\nsegment of `path`. Empty string = pure LATERAL FLATTEN (no prefix).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "separator": {
+      "description": "Separator between prefix and element field key. Default `\"_\"`.",
+      "type": "string",
+      "default": "_"
+    },
+    "on_missing": {
+      "description": "`passthrough` (default), `drop`, or `error` when path doesn't yield a\nnon-empty array.",
+      "$ref": "#/$defs/OnMissing",
+      "default": "passthrough"
+    },
+    "carry": {
+      "description": "Copy named fields from the parent record onto every exploded child\n(#555): `{ dest_field: \"source.dot.path\" }`. The source is a dot path\ninto the *parent* record (a leading `$.`/`$` is accepted). Useful when\nthe exploded array is nested and the child rows need a parent key (e.g.\n`employee_id: \"id\"`) to stay joinable. Absent ⇒ standard explode.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "$defs": {
+    "OnMissing": {
+      "description": "Behaviour when an [`ExplodeSpec`]'s `path` doesn't yield a non-empty\narray. The default is `Passthrough` because silently dropping records\nis the worst failure mode for ETL pipelines — surfacing the record\nunchanged lets downstream stages decide.",
+      "oneOf": [
+        {
+          "description": "Emit the original record unchanged.",
+          "type": "string",
+          "const": "passthrough"
+        },
+        {
+          "description": "Emit zero records.",
+          "type": "string",
+          "const": "drop"
+        },
+        {
+          "description": "Return [`FaucetError::Transform`].",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    }
+  }
+}

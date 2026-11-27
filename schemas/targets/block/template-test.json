@@ -1,0 +1,288 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "description": "Schema version. Only `1` is accepted."
+    },
+    "template": {
+      "type": "string",
+      "description": "Registered template id, or a path to a config file. A path lets a\ntemplate be tested **before** it is registered, which is the point at\nwhich most of these failures are cheapest to fix."
+    },
+    "select": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Which version to test. A number, or a channel name (`stable`,\n`newest`, `prod`, …). Ignored when `template` is a path."
+    },
+    "sink": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "For a `source-template`: the sink template to compose with — a\nregistered id when `template` is an id, a path when `template` is a\npath. The composed pipeline is what every case exercises."
+    },
+    "sink_select": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Version of the registered sink template. Default `stable`."
+    },
+    "overlay": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "A deployment overlay applied over the composition (#679) — a registered\nid when `template` is an id, a path when `template` is a path."
+    },
+    "overlay_select": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Version of the registered overlay. Default `stable`."
+    },
+    "suite": {
+      "$ref": "#/$defs/Suite",
+      "description": "The cases."
+    }
+  },
+  "required": [
+    "version",
+    "template",
+    "suite"
+  ],
+  "description": "A suite file: `version: 1`, the template under test, and the cases.",
+  "title": "SuiteFile",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Suite": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Case"
+          },
+          "description": "Named cases, written out in full."
+        },
+        "combine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Combine"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A generated cartesian product over named param values."
+        },
+        "auto": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Auto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Cases derived from the template's own `params:` declaration."
+        },
+        "behavioral": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Behavioral"
+          },
+          "description": "Behavioural cases: fixture records through the real pipeline."
+        }
+      },
+      "description": "The three ways cases come into existence, applied in this order:\nexplicit, generated, derived."
+    },
+    "Case": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Case name, used in the report and by `--filter`."
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Param values for this combination.",
+          "default": {},
+          "x-faucet-opaque": "template parameter value of any JSON type"
+        },
+        "expect": {
+          "$ref": "#/$defs/Expect",
+          "description": "What the case asserts.",
+          "default": {
+            "valid": true
+          }
+        },
+        "retries": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Extra attempts before the case is reported failed. Explicit and\nrecorded: a case that needed a retry says so in the result."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "description": "One explicitly-written case."
+    },
+    "Expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "valid": {
+          "type": "boolean",
+          "description": "The combination must materialize into a config that expands and whose\ntransforms compile. Defaults to `true`.",
+          "default": true
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The combination must **fail**, with an error containing this substring.\nSetting it implies `valid: false` — a case cannot assert both."
+        }
+      },
+      "description": "What a validation-tier case asserts."
+    },
+    "Combine": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": true
+          },
+          "description": "Param name → the values to sweep. The generated case count is the\nproduct of the list lengths (before `exclude` and `pairwise`).",
+          "x-faucet-opaque": "template parameter value of any JSON type"
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "description": "Combinations to drop — each entry is a partial assignment, and any\ngenerated combination that matches all of its keys is excluded. This is\nhow a genuinely-invalid pairing (a sink that cannot take an option) is\nkept out without hand-writing every valid one.",
+          "x-faucet-opaque": "template parameter value of any JSON type"
+        },
+        "pairwise": {
+          "type": "boolean",
+          "description": "Reduce to an **all-pairs** set rather than the full product.\n\nMost param-interaction bugs involve two params, so all-pairs keeps the\ncoverage that matters while turning a multiplicative case count into\nroughly the product of the two largest lists.",
+          "default": false
+        },
+        "expect": {
+          "$ref": "#/$defs/Expect",
+          "description": "What every generated case asserts.",
+          "default": {
+            "valid": true
+          }
+        },
+        "retries": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Extra attempts for every generated case."
+        }
+      },
+      "required": [
+        "params"
+      ],
+      "description": "A generated cartesian product."
+    },
+    "Auto": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enum_coverage": {
+          "type": "boolean",
+          "description": "One case per declared value of each param carrying a closed `values:`\nset — \"does this template still work for every sink it advertises?\".",
+          "default": false
+        },
+        "required_omitted": {
+          "type": "boolean",
+          "description": "One case per `required` param, omitting it, expecting a failure. Pins\nthat a missing required param fails *cleanly* rather than producing a\nconfig with a hole in it.",
+          "default": false
+        },
+        "defaults_baseline": {
+          "type": "boolean",
+          "description": "The all-defaults case — the combination most callers actually use, and\nthe one most easily forgotten in a hand-written suite.",
+          "default": false
+        },
+        "retries": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Extra attempts for every derived case."
+        }
+      },
+      "description": "Cases derived from the template's own `params:` block."
+    },
+    "Behavioral": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Case name."
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Param values for the combination under test.",
+          "default": {},
+          "x-faucet-opaque": "template parameter value of any JSON type"
+        },
+        "page_size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Records per page fed to the pipeline."
+        },
+        "row": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Which row (stream) of the materialized config the case runs. Required\nwhen it expands to more than one root row."
+        },
+        "input": {
+          "description": "Inline records, or a path to a `.jsonl` / `.json` / `.yaml` fixture —\nthe same shapes `faucet test` accepts.",
+          "x-faucet-opaque": "fixture records of any JSON shape, or a fixture file path"
+        },
+        "expect": {
+          "description": "Expectations, in `faucet test`'s grammar.",
+          "x-faucet-opaque": "expectation block in the `faucet test` grammar, checked when the case runs"
+        },
+        "retries": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Extra attempts before the case is reported failed."
+        }
+      },
+      "required": [
+        "name",
+        "input",
+        "expect"
+      ],
+      "description": "A behavioural case: fixture records through the real pipeline."
+    }
+  }
+}

@@ -1,0 +1,279 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DatabricksSourceConfig",
+  "description": "Configuration for the Databricks SQL query source.\n\nRuns `sql` against a Databricks SQL Warehouse via the Statement Execution\nREST API and streams the result rows as typed JSON objects.",
+  "type": "object",
+  "properties": {
+    "workspace_url": {
+      "description": "Workspace base URL, e.g. `https://dbc-abc123.cloud.databricks.com`.",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "warehouse_id": {
+      "description": "Target SQL Warehouse id.",
+      "type": "string"
+    },
+    "sql": {
+      "description": "The SQL statement to run. May contain `:name` parameter markers (see\n[`parameters`](Self::parameters)) and a `${bookmark}` token for\nincremental replication.",
+      "type": "string",
+      "x-faucet-sql": true
+    },
+    "auth": {
+      "description": "Authentication (PAT / OAuth bearer), inline or via a shared `auth: { ref }`.",
+      "$ref": "#/$defs/AuthSpec"
+    },
+    "catalog": {
+      "description": "Default Unity Catalog catalog for the statement.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema": {
+      "description": "Default schema for the statement.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "parameters": {
+      "description": "Named SQL parameters (`:name` markers).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DatabricksParam"
+      },
+      "default": []
+    },
+    "wait_timeout_secs": {
+      "description": "Server-side wait before the statement goes async (seconds). Databricks\naccepts `0` (fully async) or `5`–`50`. Defaults to `50`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 50,
+      "x-faucet-unit": "seconds"
+    },
+    "poll_interval_secs": {
+      "description": "Client poll cadence while the statement is `PENDING`/`RUNNING` (seconds).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 1,
+      "x-faucet-unit": "seconds"
+    },
+    "statement_timeout_secs": {
+      "description": "Client deadline for the statement to finish, in seconds; on expiry it is\ncancelled and the read fails. `0` waits indefinitely. Defaults to 3600.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 3600,
+      "x-faucet-unit": "seconds"
+    },
+    "batch_size": {
+      "description": "Page size — rows accumulated before a `StreamPage` is emitted.\nDefaults to [`DEFAULT_BATCH_SIZE`](faucet_core::DEFAULT_BATCH_SIZE).\n\n`batch_size = 0` is the \"no batching\" sentinel: result chunks are fully\ndrained and the entire result set is emitted in a single page. Useful\nfor small lookup tables or for sinks (e.g. SQL `COPY`, BigQuery load\njobs) that prefer one large request to many small ones.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "arrow_native": {
+      "description": "Fetch results as Apache Arrow instead of JSON. When `true`, the\nstatement is submitted with `EXTERNAL_LINKS` disposition +\n`ARROW_STREAM` format; each chunk's presigned link is fetched and\ndecoded as an Arrow IPC stream. This enables the **columnar** fast path\n([`Source::stream_batches`](faucet_core::Source::stream_batches)) so a\n`databricks → parquet`/`delta` chain skips the per-cell JSON decode.\n\nRequires the crate-local `arrow` feature, and (in this release) only\n[`DatabricksReplication::Full`] — the columnar path does not run the\nper-row cursor bookmark. Defaults to `false` (the\n`INLINE` + `JSON_ARRAY` row path, unchanged). RFC 0002 / #375.",
+      "type": "boolean",
+      "default": false
+    },
+    "result_disposition": {
+      "description": "How the row path fetches results: `external_links` (default) downloads\neach chunk from a presigned URL, so results of any size stream;\n`inline` keeps them in the API response, which Databricks caps at\n25 MiB. Use `inline` only when the client cannot reach the workspace's\ncloud storage.",
+      "$ref": "#/$defs/ResultDisposition",
+      "default": "external_links"
+    },
+    "replication": {
+      "description": "Replication mode. Defaults to [`DatabricksReplication::Full`].",
+      "$ref": "#/$defs/DatabricksReplication",
+      "default": {
+        "type": "full"
+      }
+    },
+    "state_key": {
+      "description": "Explicit state-store key for the incremental bookmark. When unset, a key\nis derived from the workspace/warehouse and a query fingerprint.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "workspace_url",
+    "warehouse_id",
+    "sql",
+    "auth"
+  ],
+  "$defs": {
+    "AuthSpec": {
+      "description": "A connector's `auth:` field: **either** an inline auth definition `A`\n(the `{ type, config }` shape), **or** a `{ ref: <name> }` reference to a\nshared provider defined in the top-level `auth:` catalog.\n\n`ref` is mutually exclusive with inline fields — supplying both is a\ndeserialization error.",
+      "anyOf": [
+        {
+          "description": "Inline auth, spelled out on the connector.",
+          "$ref": "#/$defs/DatabricksAuth"
+        },
+        {
+          "description": "A reference to a shared provider in the top-level `auth:` catalog.",
+          "$ref": "#/$defs/AuthReference"
+        }
+      ],
+      "x-faucet-union": "key:ref"
+    },
+    "DatabricksAuth": {
+      "description": "Authentication for the Databricks SQL Statement Execution API.\n\nBoth variants send `Authorization: Bearer <token>` — Databricks accepts a\nPersonal Access Token (PAT) or an OAuth machine-to-machine (M2M) access\ntoken in the same header. Uses the project-wide adjacently-tagged\n`{ type, config }` shape, e.g. `auth: { type: pat, config: { token: … } }`.\nA shared `auth: { ref: <name> }` provider that yields a `Bearer`/`Token`\ncredential maps onto [`DatabricksAuth::Token`].\n\nSame shape as [`faucet_common_databricks::DatabricksAuth`] (which the sink\nuses); kept as this crate's own type so its public API is unchanged, and\nconverted with `From` where the shared client needs it.",
+      "oneOf": [
+        {
+          "description": "Databricks Personal Access Token.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "pat"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The token string (use `${env:…}` / `${vault:…}` to inject).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A pre-obtained OAuth (M2M) bearer token.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "token"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The bearer token string.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "AuthReference": {
+      "description": "A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`\ncatalog. The only permitted key is `ref`.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Name of the provider in the top-level `auth:` catalog.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    },
+    "DatabricksParam": {
+      "description": "A named SQL parameter passed to the statement (`:name` markers in the SQL).",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Parameter name (the `:name` marker in the SQL, without the colon).",
+          "type": "string"
+        },
+        "value": {
+          "description": "Parameter value. Sent to Databricks as its string form; `null` binds a\ntyped NULL.",
+          "default": null,
+          "x-faucet-opaque": "bind value of any JSON type"
+        },
+        "type": {
+          "description": "Optional Databricks SQL type (e.g. `INT`, `STRING`, `DATE`, `TIMESTAMP`).\nWhen omitted, Databricks treats the value as `STRING`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
+    "ResultDisposition": {
+      "description": "How the row path receives a statement's result (ignored under\n`arrow_native`, which always uses external links).",
+      "oneOf": [
+        {
+          "description": "Chunks are downloaded from presigned cloud-storage URLs (no size cap;\nthe client must be able to reach the workspace's storage). Default.",
+          "type": "string",
+          "const": "external_links"
+        },
+        {
+          "description": "Chunks are returned inside the API response. Databricks fails a\nstatement whose result exceeds 25 MiB in this mode.",
+          "type": "string",
+          "const": "inline"
+        }
+      ]
+    },
+    "DatabricksReplication": {
+      "description": "How the source replicates rows across runs.\n\nSerializes as `{ type: full }` or\n`{ type: incremental, column: \"...\", initial_value: ... }`.",
+      "oneOf": [
+        {
+          "description": "Every run fetches the full result set (default).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "full"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the SQL as\n``SELECT * FROM (<sql>) AS q WHERE q.`column` >= :_faucet_bookmark ORDER BY q.`column` ``\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late commits) are never skipped.\nEvery page carries a bookmark, so a crash replays at most one page.\nWrite `${bookmark}` in the SQL (with `>=`) to apply the cursor further\ninside it; a strict `>` is refused. Rows whose `column` is NULL are\nnever read.",
+          "type": "object",
+          "properties": {
+            "column": {
+              "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
+              "type": "string"
+            },
+            "initial_value": {
+              "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
+              "x-faucet-opaque": "cursor lower bound of any JSON type"
+            },
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            }
+          },
+          "required": [
+            "type",
+            "column",
+            "initial_value"
+          ]
+        }
+      ]
+    }
+  }
+}

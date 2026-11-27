@@ -1,0 +1,227 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RedisSourceConfig",
+  "description": "Configuration for the Redis source connector.",
+  "type": "object",
+  "properties": {
+    "url": {
+      "description": "Redis connection URL (e.g. `\"redis://127.0.0.1:6379\"`).",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "source_type": {
+      "description": "The type of Redis data structure to read from.",
+      "$ref": "#/$defs/RedisSourceType"
+    },
+    "tls": {
+      "description": "TLS settings for a `rediss://` URL: a private CA, a client\ncertificate for mutual TLS, or `insecure_skip_verify`.",
+      "$ref": "#/$defs/TlsOptions"
+    },
+    "max_records": {
+      "description": "Optional maximum number of records to return.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). Each mode\nmaps the knob onto its native paging primitive:\n\n- `Keys`: `SCAN COUNT batch_size` hint, followed by an `MGET` batched\n  to `batch_size` records per page.\n- `Stream`: `XRANGE - + COUNT batch_size`, advancing the start ID per\n  page.\n- `List`: `LRANGE start stop`, sliding the window by `batch_size`.\n\nDefaults to [`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"no batching\" sentinel: every mode drains its\nunderlying primitive in a single round-trip (or, for `Keys`, the\nminimum number of round-trips the `SCAN` cursor needs) and emits the\nentire result set as a single page. Useful for small lookup tables or\nfor sinks like SQL `COPY` / BigQuery load jobs that prefer one large\nrequest to many small ones.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "parse_json": {
+      "description": "Which values are parsed as JSON. `all` (default) parses any value that\nis valid JSON, so `\"42\"` becomes `42` and `\"true\"` becomes `true`;\n`containers` parses only objects and arrays, so `\"1.10\"`, `\"true\"` and\nlong numeric ids stay the strings Redis holds; `none` keeps every value\na string.",
+      "$ref": "#/$defs/RedisJsonParsing",
+      "default": "all"
+    },
+    "binary": {
+      "description": "What to do with a value that is not valid UTF-8 (msgpack, gzip, …):\n`base64` (default) emits it base64-encoded, `lossy` replaces invalid\nsequences with U+FFFD, `error` fails the run naming the key.",
+      "$ref": "#/$defs/RedisBinary",
+      "default": "base64"
+    },
+    "max_tracked_keys": {
+      "description": "`Keys` mode: how many matched key names the scan remembers to emit a\nkey `SCAN` returns twice only once (16 bytes plus set overhead each,\nabout 48 MB at the default 1,000,000). Past the limit the scan stops\nremembering new keys, so a later duplicate can be emitted again (a\nwarning says so) while memory stays bounded. `0` turns de-duplication\noff.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000000
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "url",
+    "source_type"
+  ],
+  "$defs": {
+    "RedisSourceType": {
+      "description": "The type of Redis data structure to read from.",
+      "oneOf": [
+        {
+          "description": "Read all elements from a Redis list via `LRANGE`.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "description": "The list key.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "List"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "description": "Read entries from a Redis stream via `XRANGE`.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "description": "The stream key.",
+              "type": "string"
+            },
+            "group": {
+              "description": "Ignored. Every read path uses `XRANGE`, which never touches a\nconsumer group's pending-entries list; reading through a group\nwould withhold entries from the group's other consumers. A\nconfigured value logs a warning.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "consumer": {
+              "description": "Ignored (see `group`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "count": {
+              "description": "Ignored; [`RedisSourceConfig::batch_size`] is the `XRANGE COUNT`.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "Stream"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "description": "Scan for keys matching a pattern, then `MGET` each batch. Only string\nkeys carry a value `MGET` can read; a matched key of another type\n(hash, set, list, zset, stream) is skipped and counted in a warning.",
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "description": "Glob pattern for `SCAN` (e.g. `\"user:*\"`).",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "Keys"
+            }
+          },
+          "required": [
+            "type",
+            "pattern"
+          ]
+        }
+      ]
+    },
+    "TlsOptions": {
+      "description": "Server verification and client-certificate settings for a connector that\ndials a TLS server itself (Redis, NATS, Elasticsearch).\n\nPure data: [`TlsOptions::load`] reads the files and each connector hands the\nPEM bytes to its own client library. A configured CA is the **only** trust\nanchor (the platform and bundled roots are not consulted), so a server\nsigned by any other CA is refused.",
+      "type": "object",
+      "properties": {
+        "ca_cert_path": {
+          "description": "PEM file of the CA certificate(s) that signed the server certificate,\nfor a server with a private CA. Mutually exclusive with `ca_cert_pem`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "ca_cert_pem": {
+          "description": "The same CA certificate(s) inline as PEM (e.g. from `${secret:…}`).\nMutually exclusive with `ca_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_cert_path": {
+          "description": "PEM client certificate (chain) for mutual TLS. Set together with\n`client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "client_key_path": {
+          "description": "PEM private key (PKCS#8, PKCS#1 or SEC1) for `client_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "insecure_skip_verify": {
+          "description": "Accept any server certificate without verification. Defaults to\n`false`; a run with it on logs a warning. Never use it in production.",
+          "type": "boolean",
+          "default": false,
+          "x-faucet-unverified": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "RedisJsonParsing": {
+      "description": "Which Redis values the source parses as JSON.",
+      "oneOf": [
+        {
+          "description": "Parse objects and arrays only; scalars stay strings.",
+          "type": "string",
+          "const": "containers"
+        },
+        {
+          "description": "Parse any value that is valid JSON.",
+          "type": "string",
+          "const": "all"
+        },
+        {
+          "description": "Never parse; every value is a string.",
+          "type": "string",
+          "const": "none"
+        }
+      ]
+    },
+    "RedisBinary": {
+      "description": "How the source renders a value that is not valid UTF-8.",
+      "oneOf": [
+        {
+          "description": "Standard base64 (padded) string.",
+          "type": "string",
+          "const": "base64"
+        },
+        {
+          "description": "UTF-8 with invalid sequences replaced by U+FFFD.",
+          "type": "string",
+          "const": "lossy"
+        },
+        {
+          "description": "Fail the run.",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    }
+  }
+}

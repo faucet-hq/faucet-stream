@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RenameKeysConfig",
+  "description": "Inline-config schema for the `rename_keys` transform.",
+  "type": "object",
+  "properties": {
+    "pattern": {
+      "description": "Rust regex matched against every key.",
+      "type": "string"
+    },
+    "replacement": {
+      "description": "Replacement string. May reference capture groups (`$1`, `${name}`).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "pattern",
+    "replacement"
+  ]
+}

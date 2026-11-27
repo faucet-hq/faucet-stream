@@ -20,6 +20,7 @@ pub enum KafkaValueFormat {
     /// Confluent-wire-format Avro: magic byte + schema_id + Avro binary.
     #[cfg(feature = "schema-registry")]
     ConfluentAvro {
+        /// Schema registry that holds the Avro schemas the envelope's schema id names.
         schema_registry: crate::SchemaRegistryConfig,
         /// How the sink reads a JSON string for an Avro `bytes` / `fixed`
         /// field: `base64` (default — the shape the Kafka source decodes those
@@ -34,6 +35,7 @@ pub enum KafkaValueFormat {
     /// Confluent-wire-format Protobuf: magic byte + schema_id + protobuf binary.
     #[cfg(feature = "schema-registry")]
     ConfluentProtobuf {
+        /// Schema registry that holds the protobuf schemas the envelope's schema id names.
         schema_registry: crate::SchemaRegistryConfig,
     },
 
@@ -41,7 +43,10 @@ pub enum KafkaValueFormat {
     /// When `validate` is true, decoded JSON is validated against the registered schema.
     #[cfg(feature = "schema-registry")]
     ConfluentJsonSchema {
+        /// Schema registry that holds the JSON Schemas the envelope's schema id names.
         schema_registry: crate::SchemaRegistryConfig,
+        /// Source only: check each decoded value against its registered schema and
+        /// fail the message when it does not match. Default `false`.
         #[serde(default)]
         validate: bool,
     },

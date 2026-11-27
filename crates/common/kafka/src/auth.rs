@@ -18,7 +18,9 @@ pub enum ScramMechanism {
 /// Basic username/password credentials reused across auth modes.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BasicAuth {
+    /// User name sent with every request.
     pub username: String,
+    /// Password for `username`. Redacted in logs and debug output.
     pub password: String,
 }
 

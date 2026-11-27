@@ -1,0 +1,196 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SqlTransformConfig",
+  "description": "Configuration for the `sql` transform.",
+  "type": "object",
+  "properties": {
+    "query": {
+      "description": "The SQL statement. The page's records are the relation `batch`. Must\nproduce a result set; each result row becomes one output record.",
+      "type": "string",
+      "x-faucet-sql": true,
+      "x-faucet-code": true
+    },
+    "relations": {
+      "description": "Reference relations loaded once at compile time and joinable by name.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RelationSpec"
+      }
+    },
+    "memory_limit": {
+      "description": "Optional DuckDB `memory_limit` pragma (e.g. \"1GB\"). Default: DuckDB's own.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "threads": {
+      "description": "Optional DuckDB `threads` pragma. Default: DuckDB's own. Set to 1–2 for\nhigh-fan-out matrices to avoid CPU over-subscription across rows.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "$defs": {
+    "RelationSpec": {
+      "description": "A reference relation registered before the first page.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "Relation name as referenced in the query. Must be a safe SQL identifier\nand must not be `batch` (reserved for the page).",
+          "type": "string"
+        },
+        "source": {
+          "description": "Where the relation's data comes from.",
+          "$ref": "#/$defs/RelationSource"
+        },
+        "reload_on_change": {
+          "description": "Re-stat the file's mtime before each page; rebuild + atomic swap if it\nchanged. Default false. Ignored for `values` and `http` (both loaded\nonce for the whole run).",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "name",
+        "source"
+      ]
+    },
+    "RelationSource": {
+      "description": "The data source for a reference relation.",
+      "oneOf": [
+        {
+          "description": "Delimited file loaded via DuckDB `read_csv_auto`.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "description": "Filesystem path to the CSV file (absolute, or relative to the working directory).",
+              "type": "string",
+              "x-faucet-resource": "path"
+            },
+            "has_header": {
+              "description": "Whether the first row is a header row. Default: `true`.",
+              "type": "boolean",
+              "default": true
+            },
+            "type": {
+              "type": "string",
+              "const": "csv"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ]
+        },
+        {
+          "description": "Newline-delimited JSON loaded via DuckDB `read_json_auto`.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "description": "Filesystem path to the JSONL file (absolute, or relative to the working directory).",
+              "type": "string",
+              "x-faucet-resource": "path"
+            },
+            "type": {
+              "type": "string",
+              "const": "jsonl"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ]
+        },
+        {
+          "description": "Inline rows materialized into a table.",
+          "type": "object",
+          "properties": {
+            "columns": {
+              "description": "Column names, in declaration order.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "rows": {
+              "description": "Rows of cell values; each inner row must have the same length as `columns`.",
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": true
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "values"
+            }
+          },
+          "required": [
+            "type",
+            "columns",
+            "rows"
+          ]
+        },
+        {
+          "description": "Rows fetched from a small REST endpoint **once** at compile/first-use and\ncached for the whole run (never re-fetched per page). The response is\nmaterialized into a DuckDB table joinable by the relation's `name`.",
+          "type": "object",
+          "properties": {
+            "url": {
+              "description": "Endpoint URL to fetch the rows from.",
+              "type": "string",
+              "x-faucet-resource": "url"
+            },
+            "method": {
+              "description": "HTTP method. Default: `GET`.",
+              "$ref": "#/$defs/HttpMethod",
+              "default": "GET"
+            },
+            "headers": {
+              "description": "Static request headers sent with the fetch (e.g. a bearer token\ninjected via `${...}` at the CLI layer). Optional.",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "records_path": {
+              "description": "JSONPath selecting the row array in the response body (e.g.\n`$.items[*]`). If omitted, the whole body is used and must be a JSON\narray. Every selected element must be a JSON object (one table row).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "http"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ]
+        }
+      ]
+    },
+    "HttpMethod": {
+      "description": "HTTP method used to fetch an `http` reference relation. Only the two verbs a\nsmall read-only list endpoint needs are supported; `GET` is the default.",
+      "oneOf": [
+        {
+          "description": "`GET` — the default.",
+          "type": "string",
+          "const": "GET"
+        },
+        {
+          "description": "`POST` — for POST-search list endpoints (no request body is sent).",
+          "type": "string",
+          "const": "POST"
+        }
+      ]
+    }
+  }
+}

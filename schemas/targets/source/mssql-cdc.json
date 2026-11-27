@@ -1,0 +1,205 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MssqlCdcSourceConfig",
+  "description": "Configuration for the Microsoft SQL Server CDC source.\n\nThe source polls native SQL Server change data capture: `sys.fn_cdc_get_max_lsn()`\nfor the high-water LSN, then `cdc.fn_cdc_get_all_changes_<capture_instance>()`\nper configured capture instance, advancing a durable per-instance LSN bookmark.",
+  "type": "object",
+  "properties": {
+    "connection_url": {
+      "description": "`mssql://user:pass@host:1433/database` URL form. Mutually exclusive with\n[`connection_string`](Self::connection_string).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "connection_string": {
+      "description": "ADO.NET-style connection string handed straight to `tiberius`, e.g.\n`Server=tcp:host,1433;Database=db;User Id=sa;Password=...;`. Mutually\nexclusive with [`connection_url`](Self::connection_url).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url",
+      "x-faucet-url-syntax": "ado"
+    },
+    "tls": {
+      "description": "TLS / encryption settings. Defaults to [`MssqlTlsMode::Prefer`].",
+      "$ref": "#/$defs/MssqlTls",
+      "default": {
+        "type": "prefer"
+      }
+    },
+    "capture_instances": {
+      "description": "Capture instances to poll (e.g. `dbo_Orders`). **Required and non-empty.**\n\nA capture instance is created by `sys.sp_cdc_enable_table` and defaults to\n`<schema>_<table>`. Names are used verbatim to build the\n`cdc.fn_cdc_get_all_changes_<name>` table-valued function call, so v1 only\naccepts the SQL Server identifier characters `[A-Za-z0-9_]` (validated at\nload time) to prevent injection into the function name.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "start_position": {
+      "description": "Start position on a fresh run (ignored once a bookmark exists). Default\n`current` (skip existing history).",
+      "$ref": "#/$defs/StartPosition",
+      "default": {
+        "type": "current"
+      }
+    },
+    "poll_interval": {
+      "description": "Seconds to wait between empty polls (no new changes). Default 1s.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 1,
+      "x-faucet-unit": "seconds"
+    },
+    "idle_timeout": {
+      "description": "Terminator: end the fetch cycle after this much continuous quiet (no\nchange rows across any capture instance). Default 30s. A long-running\nruntime (`faucet schedule` / `faucet serve`) re-invokes the source to\nkeep tailing.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "max_staged_records": {
+      "description": "Max records buffered for a single in-progress transaction before the run\naborts with a typed error (rather than risking unbounded memory growth).\nDefaults to 1,000,000; `null` = unbounded.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000000,
+      "x-faucet-caller-max": 1000000
+    },
+    "batch_size": {
+      "description": "Advisory per-page record count. `0` accumulates every change into a\nsingle trailing page (snapshot/test convenience). Default\n[`DEFAULT_BATCH_SIZE`].",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "max_connections": {
+      "description": "Maximum pooled connections. Defaults to 5; raised to the number of\ncapture instances, since a poll reads every instance's changes at once\nto merge them in commit order.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 5
+    },
+    "statement_timeout_secs": {
+      "description": "Per-query timeout in seconds (`0` disables). Defaults to 300.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
+    "state_key": {
+      "description": "Explicit state-store key for the LSN bookmark. When unset, a key is\nderived from the database (or host) and the sorted capture-instance list.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "on_gap": {
+      "description": "What to do when the bookmark predates the retained change history\n(downtime longer than the CDC cleanup retention): `fail` (default) or\n`skip`.",
+      "$ref": "#/$defs/OnGap",
+      "default": "fail"
+    }
+  },
+  "required": [
+    "capture_instances"
+  ],
+  "$defs": {
+    "MssqlTls": {
+      "description": "TLS configuration for an MSSQL connection.\n\nMatches the YAML shape `tls: { type: <mode>, ca_cert_path: <path> }`.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "description": "Encryption mode. Defaults to [`MssqlTlsMode::Prefer`].",
+          "$ref": "#/$defs/MssqlTlsMode",
+          "default": "prefer",
+          "x-faucet-unverified": [
+            "trust_server_certificate"
+          ]
+        },
+        "ca_cert_path": {
+          "description": "Optional path to a CA certificate (PEM/DER) to trust for server\nvalidation, in addition to the system trust store. Ignored when `mode`\nis [`MssqlTlsMode::Disable`].",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        }
+      }
+    },
+    "MssqlTlsMode": {
+      "description": "MSSQL encryption mode.",
+      "oneOf": [
+        {
+          "description": "The default; encrypts the connection and **fails** against a server\nthat offers no encryption (there is no plaintext fallback — tiberius\ncannot negotiate one without panicking). Same as `require`.",
+          "type": "string",
+          "const": "prefer"
+        },
+        {
+          "description": "Require encryption; fail if the server does not offer it. Maps to\n`EncryptionLevel::Required`.",
+          "type": "string",
+          "const": "require"
+        },
+        {
+          "description": "Encrypt and accept the server certificate without validating its chain\n(self-signed dev servers); `ca_cert_path` cannot be combined with it.\n**Insecure against MITM — never use in production.**",
+          "type": "string",
+          "const": "trust_server_certificate"
+        },
+        {
+          "description": "No transport encryption. Maps to `EncryptionLevel::NotSupported`.",
+          "type": "string",
+          "const": "disable"
+        }
+      ]
+    },
+    "StartPosition": {
+      "description": "Where to start reading changes on a fresh run (no persisted bookmark).",
+      "oneOf": [
+        {
+          "description": "Start at the database's current maximum LSN — skip all pre-existing\nchange history and only capture changes committed after the source\nstarts. Default.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "current"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Start at the earliest LSN still retained by the CDC capture instance\n(`sys.fn_cdc_get_min_lsn`), replaying whatever history the cleanup job\nhas not yet purged.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "earliest"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "OnGap": {
+      "description": "What to do when a run resumes behind the capture instance's retained\nminimum LSN — the CDC cleanup job purged changes before they were read.",
+      "oneOf": [
+        {
+          "description": "Fail the run with a typed error. Default: the purged changes are lost,\nand a destination that silently missed them is corrupt.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Log a warning and resume from the earliest retained change, accepting\nthe loss (e.g. after re-snapshotting the destination).",
+          "type": "string",
+          "const": "skip"
+        }
+      ]
+    }
+  }
+}

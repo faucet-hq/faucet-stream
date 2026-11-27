@@ -1,0 +1,303 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PostgresSinkConfig",
+  "description": "Configuration for the PostgreSQL sink.",
+  "type": "object",
+  "properties": {
+    "connection_url": {
+      "description": "PostgreSQL connection URL (e.g. `postgres://user:pass@host/db`).",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "table_name": {
+      "description": "Target table name.",
+      "type": "string"
+    },
+    "schema": {
+      "description": "Optional schema (namespace) qualifying [`table_name`](Self::table_name).\n\nWhen set, both the AutoMap column-discovery probe and the `INSERT`\ntarget `schema.table_name` explicitly. When unset (the default), the\ntable resolves against the connection's `search_path`, and column\ndiscovery is scoped to whichever schema the `INSERT` actually resolves\nto — so a same-named table in another schema no longer pollutes the\nAutoMap column set (#146 M13).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "column_mapping": {
+      "description": "How to map JSON records to columns. Defaults to a single `jsonb`\ncolumn named `data`.",
+      "$ref": "#/$defs/PostgresColumnMapping",
+      "default": {
+        "jsonb": {
+          "column": "data"
+        }
+      }
+    },
+    "batch_size": {
+      "description": "Maximum rows per multi-row `INSERT` statement. Defaults to\n[`DEFAULT_BATCH_SIZE`].\n\nWhen the upstream `StreamPage` carries more records than `batch_size`,\nthe sink slices the page into `batch_size`-row chunks and issues one\nmulti-row `INSERT` per chunk. When `batch_size = 0`, the entire slice\nis sent in a single `INSERT` — useful when the source already chunks\nto a Postgres-friendly size.\n\n`batch_size = 0` is the \"no batching\" sentinel: the entire upstream\npage is forwarded in one statement, subject to Postgres' natural\nper-statement bind-parameter limit of 65 535. AutoMap mode binds one\nparameter per column per row, so the safe ceiling is roughly\n`65_535 / num_columns` rows per call; JSONB mode binds a single\narray parameter and has no such ceiling. Keep the default unless the\nupstream page size is already tuned for Postgres.\n\n**Recommended value: ~1000** — Postgres' multi-row `INSERT` sweet\nspot. Larger chunks rarely add throughput and risk hitting the\n65 535-parameter ceiling in AutoMap mode.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "max_connections": {
+      "description": "Maximum number of connections in the pool. Defaults to 5.\n\nBounded on purpose: the pool must be finite so a wide fan-out (many\nmatrix rows / shards) cannot exhaust the server's own `max_connections`.\nThere is no \"unlimited\" setting — raise this explicitly if you need more.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 5
+    },
+    "create_table": {
+      "description": "Create the target table (and its schema, when `schema:` is set) if it\ndoes not exist, inferring the columns from the first written page\n(#580). Enabled by default: a first-ever sync cannot assume the\ndestination already exists.\n\nEvery inferred column is created **nullable** — a column that happened\nto be present in page 1 is not required forever, and a `NOT NULL`\ninferred from one page turns page 2 into a hard failure the first time\na record omits the field. Narrowing is the `schema:` drift policy's job.\n\nSet `false` to require the table to pre-exist and fail fast when it is\nmissing (the schema is managed externally, and a missing table means a\ntypo rather than a first run).",
+      "type": "boolean",
+      "default": true
+    },
+    "write_mode": {
+      "description": "Append (default), upsert, or delete.",
+      "$ref": "#/$defs/WriteMode",
+      "default": "append"
+    },
+    "key": {
+      "description": "Key columns. Required and non-empty for upsert/delete; ignored for append.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "delete_marker": {
+      "description": "Optional. Upsert only: rows whose `field` matches one of `values` are\ndeletes; all others are upserts. The marker field is stripped from\nupsert rows before writing.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeleteMarker"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rollback": {
+      "description": "Runtime rollback settings (#706): the run id to journal under, the\nrun-id column, and whether to journal before-images / keep a replaced\ntable. Injected per invocation by the CLI when a config has a\ntop-level `rollback:` block — not meant to be written by hand.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RollbackWriteSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "write_method": {
+      "description": "How append-mode rows are shipped: multi-row `insert` (default) or the\n`copy` bulk-load fast-path (`COPY … FROM STDIN`, typically 5–10×\nfaster for bulk append). `copy` is append-only — it is rejected with\n`write_mode: upsert|delete` — and the exactly-once path always stays\non `insert` so data + watermark commit in one transaction.",
+      "$ref": "#/$defs/PostgresWriteMethod",
+      "default": "insert"
+    },
+    "scope": {
+      "description": "Scoped/windowed overwrite (#518): with `write_mode: overwrite`, replace\nonly the rows matching this scope (e.g. a date window) instead of\ntruncating the whole table. The prior out-of-scope rows are preserved.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OverwriteScope"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "write_timeout_secs": {
+      "description": "Longest a page write may wait on the server, in seconds, before it\nfails. Defaults to 3600; `0` waits forever. The same bound applies to\nthe commit-token read, schema reads and evolution, and the overwrite\nstaging setup and abort; the bulk statements of a scoped cleanup, a\nrollback and the overwrite commit are not bounded, because they can\nlegitimately run longer.\n\nA peer that disappears without closing the connection (a failover, an\nidle-eviction by a NAT or load balancer) otherwise leaves the write\nwaiting forever, and a scheduled or served run stuck in \"running\".",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 3600,
+      "x-faucet-unit": "seconds"
+    },
+    "binary_encoding": {
+      "description": "How a string written to a binary column (`BLOB`/`VARBINARY`/`bytea`)\nbecomes bytes: `base64` (default) decodes every value — the form every\nfaucet source emits — and fails the row when one is not base64; `text`\nstores every string as its text; `auto` decodes canonical base64 and\nstores any other string as text, deciding per value, so a text value\nthat happens to be valid base64 (`\"user\"`, a hex digest) is decoded.\nSet `text` when the column is fed plain text.",
+      "$ref": "#/$defs/BinaryEncoding",
+      "default": "base64"
+    }
+  },
+  "required": [
+    "connection_url",
+    "table_name"
+  ],
+  "$defs": {
+    "PostgresColumnMapping": {
+      "description": "How to map JSON records to table columns.",
+      "oneOf": [
+        {
+          "description": "Insert each record as a single `jsonb` column. The column name\ndefaults to `\"data\"` but can be overridden.",
+          "type": "object",
+          "properties": {
+            "jsonb": {
+              "type": "object",
+              "properties": {
+                "column": {
+                  "description": "Name of the `jsonb` column each record is written to.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "column"
+              ]
+            }
+          },
+          "required": [
+            "jsonb"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Map top-level JSON keys directly to table columns.\nOnly keys that match existing columns are inserted; extra keys are ignored.",
+          "type": "string",
+          "const": "auto_map"
+        }
+      ],
+      "x-faucet-union": "external"
+    },
+    "WriteMode": {
+      "description": "Write semantics for a sink. Serialized snake_case. Default `Append`.",
+      "oneOf": [
+        {
+          "description": "Insert every record (today's behaviour).",
+          "type": "string",
+          "const": "append"
+        },
+        {
+          "description": "Insert-or-update by `key`; optionally route delete-marked rows to deletes.",
+          "type": "string",
+          "const": "upsert"
+        },
+        {
+          "description": "Delete by `key` for every record.",
+          "type": "string",
+          "const": "delete"
+        },
+        {
+          "description": "Replace the entire destination with this run's records (truncate-load /\nfull refresh). The old contents are swapped out atomically only after the\nrun completes successfully, so a mid-run failure leaves them intact. No\n`key` is required — it is a whole-dataset operation, not a keyed one.",
+          "type": "string",
+          "const": "overwrite"
+        }
+      ]
+    },
+    "DeleteMarker": {
+      "description": "Identifies a record as a delete (vs. an upsert) by a marker field's value.\ne.g. `{ field: \"__op\", values: [\"d\", \"delete\"] }`.",
+      "type": "object",
+      "properties": {
+        "field": {
+          "description": "Field name whose value flags a delete.",
+          "type": "string"
+        },
+        "values": {
+          "description": "Values of `field` that mean \"this row is a delete\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "field",
+        "values"
+      ]
+    },
+    "RollbackWriteSpec": {
+      "description": "Runtime rollback settings the executor hands a sink through its\n[`WriteSpec`](crate::write_mode::WriteSpec) (`rollback:` field). Not user\nconfig: the top-level `rollback:` block decides these, and the CLI injects\nthem per invocation.",
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "description": "The run id this invocation writes under.",
+          "type": "string"
+        },
+        "run_id_column": {
+          "description": "The destination column carrying the run id (stamped by the metadata\ndecorator).",
+          "type": "string"
+        },
+        "journal": {
+          "description": "Record before-images of every upserted / deleted key.",
+          "type": "boolean",
+          "default": false
+        },
+        "keep_previous": {
+          "description": "Keep the replaced table of an overwrite as `<table>__faucet_prev`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "run_id_column"
+      ]
+    },
+    "PostgresWriteMethod": {
+      "description": "How rows are shipped to PostgreSQL in append mode.",
+      "oneOf": [
+        {
+          "description": "Multi-row `INSERT INTO … VALUES …` — the default. Works with every\nwrite mode and the exactly-once transaction path.",
+          "type": "string",
+          "const": "insert"
+        },
+        {
+          "description": "`COPY … FROM STDIN (FORMAT text)` bulk load — typically **5–10×\nfaster** than multi-row `INSERT` for bulk append (issue #308).\n\n**Append-only**: `COPY` has no `ON CONFLICT`, so combining\n`write_method: copy` with `write_mode: upsert|delete` is rejected at\nconfig load. The exactly-once path (`write_batch_idempotent`) always\nuses the `INSERT`/transaction path regardless of this setting — the\nwatermark token must commit atomically with the page's data.\n\nError semantics are all-or-nothing per batch, the same as a failed\nmulti-row `INSERT`: one bad row fails the whole `COPY` and the DLQ\nrouter's `on_batch_error` policy applies.",
+          "type": "string",
+          "const": "copy"
+        }
+      ]
+    },
+    "OverwriteScope": {
+      "description": "Scope for a **scoped/windowed overwrite** (#518): with `write_mode:\noverwrite`, replace only the destination rows matching this scope instead of\ntruncating the whole table. The sink-side sibling of scoped cleanup (#478).\n\nv1 supports a half-open date/number **window** on a single column.",
+      "oneOf": [
+        {
+          "description": "Replace rows where `column` is in the half-open range `[from, to)`.",
+          "type": "object",
+          "properties": {
+            "window": {
+              "type": "object",
+              "properties": {
+                "column": {
+                  "description": "The destination column to window on.",
+                  "type": "string"
+                },
+                "from": {
+                  "description": "Inclusive lower bound.",
+                  "x-faucet-opaque": "window bound of any JSON scalar type"
+                },
+                "to": {
+                  "description": "Exclusive upper bound.",
+                  "x-faucet-opaque": "window bound of any JSON scalar type"
+                }
+              },
+              "required": [
+                "column",
+                "from",
+                "to"
+              ]
+            }
+          },
+          "required": [
+            "window"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "BinaryEncoding": {
+      "description": "How a JSON string bound to a binary column becomes bytes (#862 M-064).\n\nEvery faucet source emits binary values as base64 text, but a string from\na text origin (a CSV token, a hex digest) can also happen to be valid\nbase64. `auto` cannot tell the two apart: it decodes any canonical, padded\nbase64 string and stores anything else as its text. The default, `base64`,\ntreats every value the same way and refuses one that is not base64; pick\n`text` for a column fed plain text.",
+      "oneOf": [
+        {
+          "description": "Decode a string that is canonical padded base64; store any other\nstring as its text.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Every string is base64 (line breaks ignored); one that is not fails the\nrow instead of being stored as text. The default.",
+          "type": "string",
+          "const": "base64"
+        },
+        {
+          "description": "Every string is stored as its text, never decoded.",
+          "type": "string",
+          "const": "text"
+        }
+      ]
+    }
+  }
+}

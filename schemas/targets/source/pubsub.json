@@ -1,0 +1,227 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PubsubSourceConfig",
+  "description": "Configuration for [`PubsubSource`](crate::PubsubSource).",
+  "type": "object",
+  "properties": {
+    "subscription": {
+      "description": "Subscription id (short name, not the fully-qualified path). The client\nforms `projects/<project>/subscriptions/<id>` from the connection's\nproject.",
+      "type": "string"
+    },
+    "project_id": {
+      "description": "GCP project id that owns the topic / subscription. Required for real\nPub/Sub; the emulator infers it from `PUBSUB_PROJECT_ID` when unset.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "endpoint": {
+      "description": "Override the Pub/Sub API endpoint (host:port or URL). Rarely needed —\nprefer `emulator_host` for the emulator.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "emulator_host": {
+      "description": "Point the client at a Pub/Sub emulator (`host:port`). When set, auth is\nskipped and the endpoint is taken from this value — mirrors the\n`PUBSUB_EMULATOR_HOST` environment variable the SDK honours.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "credentials": {
+      "description": "How to authenticate. Defaults to Application Default Credentials.",
+      "$ref": "#/$defs/PubsubCredentials",
+      "default": {
+        "type": "application_default"
+      }
+    },
+    "value_format": {
+      "description": "Payload decoding for the message `data` field.",
+      "$ref": "#/$defs/ValueFormat",
+      "default": "json"
+    },
+    "attributes_key": {
+      "description": "JSON key the message attribute map is surfaced under. Default\n`__attributes`. Must differ from the record's own fields (`data`,\n`message_id`, `ordering_key`, `publish_time_millis`, `decode_error`).",
+      "type": "string",
+      "default": "__attributes"
+    },
+    "max_messages_per_pull": {
+      "description": "Messages requested per `pull` RPC (1–1000). Default 100.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 100
+    },
+    "idle_termination_secs": {
+      "description": "Stop after this many seconds without a new message. At least one of\n`idle_termination_secs` and `max_messages` must be set (mirrors the\nKafka / Kinesis sources) — a batch run must terminate.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "max_messages": {
+      "description": "Stop after this many messages in total.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). `0` is the\n\"no batching\" sentinel: one page per drain. Default 1000. A page's\nmessages are acked once the pipeline has durably written the page.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "on_decode_error": {
+      "description": "What to do with a message whose payload does not decode. Default\n`fail`.",
+      "$ref": "#/$defs/OnDecodeError",
+      "default": "fail"
+    },
+    "ack_deadline_extension_secs": {
+      "description": "Ack deadline, in seconds, the source keeps renewing on every message it\nhas pulled but not yet acked (while a page is assembled and while the\nsink writes it), so a slow page is not redelivered into the same run.\nRenewed every 5 s (or every third of the window, if shorter). `0`\ndisables renewal. Range 10–600. Default 60.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 60,
+      "x-faucet-unit": "seconds"
+    }
+  },
+  "required": [
+    "subscription"
+  ],
+  "$defs": {
+    "PubsubCredentials": {
+      "description": "How to authenticate with Google Cloud Pub/Sub.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector:\n`{ type: service_account_json_file, config: { path: \"/run/secrets/sa.json\" } }`.",
+      "oneOf": [
+        {
+          "description": "Application Default Credentials — honours\n`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_APPLICATION_CREDENTIALS_JSON`,\ngcloud user creds, and the GCE/GKE metadata server, in that order.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "application_default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Path to a service-account JSON key file on disk.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_file"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Filesystem path to the service-account key JSON.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Service-account JSON key as an inline string. Pair with\n`${env:GCP_SA_JSON}` / `${secret:…}` interpolation in CLI configs so\nthe key never sits in the config file verbatim.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_inline"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "json": {
+                  "description": "The service-account key JSON document.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "json"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "No credentials. Use with the Pub/Sub emulator, which does not validate\nbearer tokens — the SDK otherwise tries to fetch ADC tokens at startup\nand fails in environments without GCP credentials.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "anonymous"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "ValueFormat": {
+      "description": "How each message's `data` payload is decoded into the emitted `data` field.",
+      "oneOf": [
+        {
+          "description": "Parse the payload as JSON. A message that is not valid JSON fails the\nstream with a typed error naming its `message_id`.",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "Decode the payload as UTF-8 (invalid UTF-8 fails the message).",
+          "type": "string",
+          "const": "string"
+        },
+        {
+          "description": "Base64-encode the raw payload bytes into a JSON string.",
+          "type": "string",
+          "const": "bytes"
+        }
+      ]
+    },
+    "OnDecodeError": {
+      "description": "What to do with a message whose payload does not decode under\n`value_format`.",
+      "oneOf": [
+        {
+          "description": "Fail the run. The message stays unacked, so Pub/Sub redelivers it and\nthe next run fails at it again until it is removed.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Drop the message: it is acked with its page and no record is emitted.",
+          "type": "string",
+          "const": "skip"
+        },
+        {
+          "description": "Emit the record with the payload base64-encoded under `data` and the\ndecode error under `decode_error`.",
+          "type": "string",
+          "const": "raw"
+        }
+      ]
+    }
+  }
+}

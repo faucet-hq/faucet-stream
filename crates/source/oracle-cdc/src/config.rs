@@ -74,6 +74,7 @@ pub struct OracleCdcSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub poll_interval: Duration,
     /// End the fetch cycle after this long without a captured change, counted
     /// only once mining has reached the current SCN. Default 30s. A
@@ -83,6 +84,7 @@ pub struct OracleCdcSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout: Duration,
     /// Largest SCN range mined per LogMiner session. Default 500000.
     #[serde(default = "default_max_scn_window")]
@@ -109,6 +111,7 @@ pub struct OracleCdcSourceConfig {
     pub max_connections: u32,
     /// Per-round-trip call timeout in seconds (`0` disables). Default 600.
     #[serde(default = "default_statement_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub statement_timeout_secs: u64,
     /// Table the source commits to before each mining window, forcing the log
     /// writer to flush redo up to the window's end SCN. Created in the

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SpellSymbolsConfig",
+  "type": "object",
+  "properties": {
+    "extra": {
+      "description": "Extra symbol → word overrides layered on top of the built-in map.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "separator": {
+      "description": "String inserted between expanded words. Default: a single space.",
+      "type": "string",
+      "default": " "
+    }
+  }
+}

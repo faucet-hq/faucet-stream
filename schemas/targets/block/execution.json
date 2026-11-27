@@ -1,0 +1,168 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "max_concurrent": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "description": "Maximum concurrent pipeline invocations (root + per-parent-record\nchild invocations all share this budget). Defaults to\n`num_cpus::get().min(4)` at runtime when `None`. `0` = **no limit**\n(the house `0`-sentinel, like `batch_size: 0`) — every invocation runs\nin parallel; before 1.7 a `0` here clamped to fully-serial instead, so\naudit any config that relied on that.",
+      "default": null
+    },
+    "on_error": {
+      "$ref": "#/$defs/OnError",
+      "description": "What to do when a pipeline invocation fails.",
+      "default": "continue"
+    },
+    "adaptive_batch_size": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AdaptiveBatchConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Adaptive batch-size controller (opt-in). See `faucet_core::AdaptiveBatchConfig`.",
+      "default": null
+    },
+    "schedule": {
+      "$ref": "#/$defs/DispatchOrder",
+      "description": "Order in which ready sibling rows queue for a concurrency permit\n(#644). Defaults to `declared` — today's behaviour, byte for byte.",
+      "default": "declared"
+    },
+    "max_fan_out_records": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Most records one parent invocation may hand its child rows (`parent:`\nfan-out), default 1,000,000. Every captured record becomes one child\ninvocation, held in memory until its children run. A page that would\npass the cap is refused whole: the parent's own write of that page fails\nwith `budget exceeded: execution.max_fan_out_records` and its children\nare skipped. Must be between 1 and 10,000,000. A warning is logged when\na fan-out passes 100,000 records."
+    }
+  },
+  "description": "Execution-time controls.",
+  "title": "ExecutionSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "OnError": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "continue",
+          "description": "Skip the failed invocation's subtree but keep running siblings (default)."
+        },
+        {
+          "type": "string",
+          "const": "stop",
+          "description": "Cancel every pending and in-flight invocation on first failure."
+        }
+      ],
+      "description": "Failure-handling policy across the matrix."
+    },
+    "AdaptiveBatchConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Master switch. Default `false`.",
+          "default": false
+        },
+        "controller": {
+          "type": "string",
+          "description": "Controller algorithm. Only `\"aimd\"` is implemented in v1.",
+          "default": "aimd"
+        },
+        "min": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Lower bound on the effective batch size.",
+          "default": 100
+        },
+        "max": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Upper bound. Under within-page reslicing the effective ceiling is\n`min(max, page_len)`; values above the source page size are inert.",
+          "default": 50000
+        },
+        "increase_step": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Additive growth per clean+fast batch.",
+          "default": 250
+        },
+        "decrease_factor": {
+          "type": "number",
+          "format": "double",
+          "description": "Multiplicative shrink factor on error / high latency (0 < f < 1).",
+          "default": 0.5
+        },
+        "cooldown_batches": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Batches to wait after a shrink before allowing growth.",
+          "default": 5
+        },
+        "target_latency_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Optional latency target in ms. `None` = react to errors only.",
+          "default": null,
+          "x-faucet-unit": "milliseconds"
+        },
+        "latency_window": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Rolling window size for the p50 batch-write latency.",
+          "default": 10
+        },
+        "error_threshold": {
+          "type": "number",
+          "format": "double",
+          "description": "Per-batch error rate above which the controller shrinks.",
+          "default": 0.01
+        },
+        "respect_source_max": {
+          "type": "boolean",
+          "description": "Never grow the effective batch past the source page size. Only `true`\nis supported (the default) — `false` is rejected by [`validate`], since\ncross-page buffering would have to hold records across source pages and\nbreak the pipeline's O(batch_size) memory guarantee.\n\n[`validate`]: AdaptiveBatchConfig::validate",
+          "default": true
+        },
+        "log_every": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Emit a `tracing::info!` summary every N adjustments.",
+          "default": 50
+        }
+      },
+      "description": "Configuration for the adaptive batch-size controller. Lives under\n`execution.adaptive_batch_size`. Default `enabled = false` (opt-in); when\ndisabled the pipeline writes each page exactly as before."
+    },
+    "DispatchOrder": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "declared",
+          "description": "Matrix-declaration order (BFS). The default, and fully deterministic."
+        },
+        {
+          "type": "string",
+          "const": "lpt",
+          "description": "Longest-processing-time-first: heaviest rows claim permits first.\n\nWith heterogeneous row durations, makespan otherwise depends on the\norder the user happened to list rows in — a large object listed late\nbecomes an idle tail (measured: two big bulk-export objects finishing\n~9 min after the other 19, with 6 of 8 slots idle). LPT is provably\nwithin 4/3 of optimal for `P || Cmax`, and largest-*last* — which plain\ndeclaration order can accidentally produce — is the worst case.\n\nRows are ranked by [`MatrixRow::weight`]; ties and missing weights fall\nback to declaration order, so dispatch is never nondeterministic."
+        }
+      ],
+      "description": "How the executor orders ready sibling rows competing for permits (#644).\n\nOnly the *enqueue order* changes; the permit budget, the `JoinSet`, and the\n`on_error` cancellation are untouched."
+    }
+  }
+}

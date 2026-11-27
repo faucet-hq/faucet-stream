@@ -1,0 +1,442 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DynamoDbSourceConfig",
+  "description": "Configuration for [`DynamoDbSource`](crate::DynamoDbSource).",
+  "type": "object",
+  "properties": {
+    "table_name": {
+      "description": "Table name.",
+      "type": "string"
+    },
+    "region": {
+      "description": "AWS region. `None` uses the SDK default chain (env, profile, IMDS).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "endpoint_url": {
+      "description": "Custom endpoint URL (DynamoDB Local, LocalStack, VPC endpoints).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "credentials": {
+      "description": "AWS credentials. Defaults to the SDK default provider chain.",
+      "$ref": "#/$defs/DynamoDbCredentials",
+      "default": {
+        "type": "default"
+      }
+    },
+    "mode": {
+      "description": "`scan` (default), `query`, or `streams`.",
+      "$ref": "#/$defs/ReadMode",
+      "default": "scan"
+    },
+    "segments": {
+      "description": "Parallel scan segments (`TotalSegments`), 1–1000000. Scan only.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 1
+    },
+    "max_concurrency": {
+      "description": "Segments read concurrently. Default 8.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 8
+    },
+    "index_name": {
+      "description": "Secondary index to scan or query.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "projection": {
+      "description": "`ProjectionExpression` — the attributes to return.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "filter_expression": {
+      "description": "`FilterExpression` applied server-side after the read.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-code": true
+    },
+    "key_condition_expression": {
+      "description": "`KeyConditionExpression`. Required for `query`, rejected otherwise.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-code": true
+    },
+    "expression_attribute_names": {
+      "description": "`ExpressionAttributeNames` (`#name` → attribute).",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "expression_attribute_values": {
+      "description": "`ExpressionAttributeValues` (`:value` → plain JSON value).",
+      "type": "object",
+      "additionalProperties": true,
+      "x-faucet-opaque": "attribute value of any JSON type"
+    },
+    "consistent_read": {
+      "description": "Strongly consistent reads (table and local secondary indexes only).",
+      "type": "boolean",
+      "default": false
+    },
+    "scan_index_forward": {
+      "description": "Query order: ascending sort key when `true` (default).",
+      "type": "boolean",
+      "default": true
+    },
+    "page_limit": {
+      "description": "`Limit` per Scan/Query request (items evaluated per call).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "stream_arn": {
+      "description": "Stream ARN. Defaults to the table's `LatestStreamArn`. Streams only.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "start_position": {
+      "description": "Start for shards with no bookmark and no parent that was read.",
+      "$ref": "#/$defs/StreamStart",
+      "default": "trim_horizon"
+    },
+    "on_gap": {
+      "description": "Reaction to a bookmark older than the trim horizon.",
+      "$ref": "#/$defs/OnGap",
+      "default": "fail"
+    },
+    "resnapshot_deletes": {
+      "description": "`on_gap: resnapshot`: after the re-read, delete the destination rows of\nitems it did not see (default `true`; the sink must support cleanup).\n`false` keeps the resnapshot for any sink but leaves the destination\nrows of items deleted while their stream records were trimmed.",
+      "type": "boolean",
+      "default": true
+    },
+    "resnapshot_max_keys": {
+      "description": "`on_gap: resnapshot`: the most distinct keys the re-read tracks for its\ndelete (default 1,000,000; memory grows with it). A table with more\nitems fails that run once with nothing deleted; its position is saved,\nso the next run resumes streaming.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000000
+    },
+    "poll_interval_ms": {
+      "description": "Base wait between `GetRecords` calls per shard, in ms (floored at 200).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 1000,
+      "x-faucet-unit": "milliseconds"
+    },
+    "records_per_request": {
+      "description": "`GetRecords` `Limit` per request (1–1000). Default 1000.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 1000
+    },
+    "shard_concurrency": {
+      "description": "Shards read concurrently. Default 4.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 4
+    },
+    "idle_termination_secs": {
+      "description": "Streams: stop after this many seconds without a new record. At least\none of `idle_termination_secs` / `max_messages` is required in streams\nmode.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "max_messages": {
+      "description": "Streams: stop after this many change records.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "retry": {
+      "description": "Throttle / transient-failure retry policy.",
+      "$ref": "#/$defs/RetryPolicy",
+      "default": {
+        "max_retries": 8,
+        "initial_backoff_ms": 100,
+        "max_backoff_ms": 10000
+      }
+    },
+    "batch_size": {
+      "description": "Records per emitted page. `0` is the \"no batching\" sentinel. Default\n1000.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "value_format": {
+      "description": "How attribute values appear in records: `plain` JSON (default; sets\nbecome arrays, binaries base64 strings, imprecise numbers decimal\nstrings) or `typed` DynamoDB attribute JSON (`{\"S\": \"a\"}`,\n`{\"SS\": [\"x\"]}`, `{\"B\": \"<base64>\"}`) that a `value_format: typed`\nDynamoDB sink writes back losslessly. Applies to scan/query items and\nto Streams `key` / `before` / `after` images.",
+      "$ref": "#/$defs/ValueFormat",
+      "default": "plain"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "table_name"
+  ],
+  "$defs": {
+    "DynamoDbCredentials": {
+      "description": "How to authenticate with AWS DynamoDB (and DynamoDB Streams).\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the same shape as the Kinesis and SQS\nconnectors, so one AWS credential block reads identically everywhere.",
+      "oneOf": [
+        {
+          "description": "The AWS SDK default provider chain: environment variables, shared\nconfig/credentials files, ECS/EKS container credentials, web-identity\ntokens, and EC2 instance profiles — with automatic refresh/rotation.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A named profile from the shared AWS config/credentials files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "profile"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Profile name (as in `~/.aws/credentials`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Static access keys. Prefer `${env:…}` / secrets-manager interpolation\nover literals in config files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "AWS access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "AWS secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (for temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Assume an IAM role via STS on top of the default provider chain.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "assume_role"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "role_arn": {
+                  "description": "ARN of the role to assume.",
+                  "type": "string"
+                },
+                "session_name": {
+                  "description": "Session name recorded in CloudTrail. Defaults to `faucet-stream`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "external_id": {
+                  "description": "Optional external id for cross-account trust policies.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "role_arn"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Web-identity federation (e.g. EKS IRSA). Equivalent to the `default`\nchain, which honors `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` —\nkept as an explicit variant so intent is visible in configs.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "web_identity"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "ReadMode": {
+      "description": "What the source reads.",
+      "oneOf": [
+        {
+          "description": "Full-table `Scan`, optionally parallel (`segments`).",
+          "type": "string",
+          "const": "scan"
+        },
+        {
+          "description": "`Query` by `key_condition_expression` (optionally on `index_name`).",
+          "type": "string",
+          "const": "query"
+        },
+        {
+          "description": "DynamoDB Streams change data capture.",
+          "type": "string",
+          "const": "streams"
+        }
+      ]
+    },
+    "StreamStart": {
+      "description": "Where a stream shard starts when no bookmark exists for it.",
+      "oneOf": [
+        {
+          "description": "Oldest record still retained (up to 24 hours).",
+          "type": "string",
+          "const": "trim_horizon"
+        },
+        {
+          "description": "Only changes made after the consumer starts.",
+          "type": "string",
+          "const": "latest"
+        }
+      ]
+    },
+    "OnGap": {
+      "description": "What to do when the bookmark points before the Streams trim horizon (a\nresume after more than 24 hours, a re-enabled stream, a shard that expired\nbefore it was read).",
+      "oneOf": [
+        {
+          "description": "Fail the run, naming the shards whose changes are no longer available.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Re-read the whole table (emitted as `op: \"r\"` envelopes), then resume\nthe stream from the trim horizon. The run is a complete read: afterwards\nthe destination rows of items it did not see (deleted while their stream\nrecords were trimmed) are deleted, so the sink must support cleanup, with\n`write_mode: upsert` and a `key`. `resnapshot_deletes: false` skips that\ndelete (and the requirement).",
+          "type": "string",
+          "const": "resnapshot"
+        }
+      ]
+    },
+    "RetryPolicy": {
+      "description": "Retry/backoff settings exposed on both connector configs.",
+      "type": "object",
+      "properties": {
+        "max_retries": {
+          "description": "Retries after the first attempt for throttled or transient failures.\nDefault 8.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 8
+        },
+        "initial_backoff_ms": {
+          "description": "Initial backoff in milliseconds (doubled per attempt, jittered).\nDefault 100.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 100,
+          "x-faucet-unit": "milliseconds"
+        },
+        "max_backoff_ms": {
+          "description": "Backoff ceiling in milliseconds. Default 10000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 10000,
+          "x-faucet-unit": "milliseconds"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ValueFormat": {
+      "description": "How records carry attribute values: `plain` JSON (the default) or\nDynamoDB's `typed` attribute JSON (`{\"pk\": {\"S\": \"a\"}, \"tags\": {\"SS\": [..]}}`).\n`typed` keeps sets, binaries and numbers of any precision exactly, so a\nDynamoDB-to-DynamoDB copy round-trips every attribute type.",
+      "oneOf": [
+        {
+          "description": "Plain JSON: sets become arrays, binaries base64 strings, numbers JSON\nnumbers unless that would lose precision (then decimal strings).",
+          "type": "string",
+          "const": "plain"
+        },
+        {
+          "description": "DynamoDB attribute JSON, one `{\"<type>\": value}` object per attribute.",
+          "type": "string",
+          "const": "typed"
+        }
+      ]
+    }
+  }
+}

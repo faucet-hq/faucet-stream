@@ -1,0 +1,410 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ClickHouseSinkConfig",
+  "description": "Configuration for [`ClickHouseSink`](crate::ClickHouseSink).",
+  "type": "object",
+  "properties": {
+    "url": {
+      "description": "Full base URL of the ClickHouse HTTP interface, e.g.\n`\"http://localhost:8123\"`. Mutually exclusive with\n[`host`](Self::host). A trailing slash is trimmed.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "host": {
+      "description": "Hostname of the ClickHouse server. Mutually exclusive with\n[`url`](Self::url); combined with [`http_port`](Self::http_port) and\n[`tls`](Self::tls) to build the base URL.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "http_port": {
+      "description": "HTTP-interface port used with [`host`](Self::host). Defaults to\n[`DEFAULT_HTTP_PORT`] (`8123`).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "tls": {
+      "description": "Use `https://` instead of `http://` when building the base URL from\n[`host`](Self::host). Ignored when [`url`](Self::url) is set. Defaults to\n`false`.",
+      "type": "boolean",
+      "default": false
+    },
+    "database": {
+      "description": "Target database. Defaults to [`DEFAULT_DATABASE`] (`\"default\"`).",
+      "type": "string",
+      "default": "default",
+      "x-faucet-format": "name"
+    },
+    "user": {
+      "description": "ClickHouse user. When set, sent as the `X-ClickHouse-User` header.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "password": {
+      "description": "ClickHouse password. When set, sent as the `X-ClickHouse-Key` header.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "table": {
+      "description": "Target table. May be schema-qualified (`db.table`); each identifier\nsegment is quoted before use.",
+      "type": "string"
+    },
+    "batch_size": {
+      "description": "Records per `INSERT` request. When the upstream `StreamPage` carries more\nrecords than `batch_size`, the sink splits it into `batch_size`-row\nchunks and issues one `INSERT … FORMAT JSONEachRow` per chunk. `0`\nforwards the whole page as a single request. Defaults to\n[`DEFAULT_BATCH_SIZE`].",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "create_table": {
+      "description": "Create the target table if it does not exist, inferring the columns\nfrom the first written page (#580). Enabled by default: a first-ever\nsync cannot assume the destination already exists. The table is created\nwith the `MergeTree` engine and `ORDER BY tuple()` — the neutral choice\nwhen faucet has no key to sort by; define the table yourself and set\n`create_table: false` when the sort key matters, which it does for any\ntable you intend to query at scale.\n\nEvery inferred column is `Nullable(…)`: a column present in page 1 is\nnot required forever, and ClickHouse rejects a null into a non-nullable\ncolumn, so inferring non-nullability would fail page 2.",
+      "type": "boolean",
+      "default": true
+    },
+    "commit_rows": {
+      "description": "Commit-group size for the cross-page accumulator (#617).\n\nWarehouse loads are dominated by per-operation overhead, and\n`batch_size` can only ever *split* a page — it can never merge\nundersized ones, so a small source page meant one expensive warehouse\noperation per small page. Records now accumulate across `write_batch`\ncalls and commit once per threshold, plus once at `flush`.\n\nWhen neither `commit_rows` nor `commit_bytes` is set, a group commits\nat 100,000 rows or ~256 MiB, whichever comes first, so a large load\nnever buffers the whole run in memory. `0` means no row limit. A\nfailed group commit keeps its uncommitted rows for the retry.\n\nOnly the append path accumulates: `delivery: exactly_once` and the DLQ\npath commit per page, because a watermark must land with its own page\nand a DLQ must report which rows of *this* page failed.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "commit_bytes": {
+      "description": "Estimated-bytes counterpart of [`commit_rows`](Self::commit_rows)\n(#617). Rows are a poor proxy for how much work a warehouse commit is;\nthis bounds the buffered size. `0` means no byte limit; see\n[`commit_rows`](Self::commit_rows) for the default when both are unset.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "async_insert": {
+      "description": "Enable ClickHouse [asynchronous inserts](https://clickhouse.com/docs/en/optimize/asynchronous-inserts)\n(`async_insert=1`): the server buffers rows and flushes them in the\nbackground, which greatly improves throughput for many small inserts.\nDefaults to `false`.",
+      "type": "boolean",
+      "default": false
+    },
+    "wait_for_async_insert": {
+      "description": "When [`async_insert`](Self::async_insert) is enabled, whether the server\nwaits for the buffered rows to be flushed before acknowledging the\nrequest (`wait_for_async_insert=1`). Keeping this `true` (the default)\npreserves faucet's at-least-once durability contract — the bookmark only\nadvances after ClickHouse has durably accepted the batch. Ignored when\n`async_insert` is `false`.",
+      "type": "boolean",
+      "default": true
+    },
+    "staging": {
+      "description": "Staged bulk load (#528): stage each page to S3/GCS and have the\nClickHouse server pull it with `s3()` / `gcs()` instead of an\n`INSERT … FORMAT JSONEachRow` body. Absent ⇒ the ordinary insert path.\nRequires the crate's `staging` feature at build time to execute.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClickHouseStagingConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "table"
+  ],
+  "$defs": {
+    "ClickHouseStagingConfig": {
+      "description": "Staged-load configuration for the ClickHouse sink (#528).",
+      "type": "object",
+      "properties": {
+        "location": {
+          "description": "Object-store location to stage files under, e.g.\n`s3://my-bucket/faucet-stage/`. Scheme selects the backend\n(`s3://` / `gs://` / `az://`).",
+          "type": "string",
+          "x-faucet-resource": "url"
+        },
+        "format": {
+          "description": "File format written to the stage. Default `parquet`.",
+          "$ref": "#/$defs/StagingFormat",
+          "default": "parquet"
+        },
+        "compression": {
+          "description": "Outer compression for `csv`/`jsonl` (ignored for `parquet`). Default `none`.",
+          "$ref": "#/$defs/StagingCompression",
+          "default": "none"
+        },
+        "cleanup": {
+          "description": "When staged objects are deleted. Default `always`.",
+          "$ref": "#/$defs/StagingCleanup",
+          "default": "always"
+        },
+        "copy_options": {
+          "description": "Extra options appended verbatim to the warehouse's native load command\n(e.g. Redshift `\"TIMEFORMAT 'auto' STATUPDATE ON\"`). Passed through\nunquoted — the operator owns its correctness.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credentials": {
+          "description": "How faucet authenticates to the stage when it writes the files\n(default: the store's default chain, i.e. the identity of the host\nfaucet runs on). The warehouse reads them with its own grant.",
+          "$ref": "#/$defs/StagingCredentials"
+        },
+        "region": {
+          "description": "AWS region for the derived `s3()` URL (virtual-hosted). Ignored for `gs://`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "description": "Explicit S3-compatible endpoint (`host[:port]`, path-style) — for MinIO /\nnon-AWS stores. Overrides `region`. An `http://` or `https://` prefix\nis kept; without one the server fetches over `https://`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "url"
+        },
+        "access_key": {
+          "description": "Access key the ClickHouse server uses to **read** the staged objects\n(the `s3()`/`gcs()` credentials). Omit to rely on the server's own IAM /\nconfigured access.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_key": {
+          "description": "Secret paired with [`access_key`](Self::access_key).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "location"
+      ]
+    },
+    "StagingFormat": {
+      "description": "Physical file format written to the stage.",
+      "oneOf": [
+        {
+          "description": "One JSON object per line. The default — every warehouse can load it and\nit maps by column name (no positional column list needed).",
+          "type": "string",
+          "const": "jsonl"
+        },
+        {
+          "description": "Comma-separated values with a header row.",
+          "type": "string",
+          "const": "csv"
+        },
+        {
+          "description": "Apache Parquet. Columnar + compressed; the fastest to load where the\nwarehouse supports it. Written by the sink (needs Arrow), not by this\nmodule's byte serializers.",
+          "type": "string",
+          "const": "parquet"
+        }
+      ]
+    },
+    "StagingCompression": {
+      "description": "Outer compression for text staging formats.",
+      "oneOf": [
+        {
+          "description": "No compression (the default).",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "gzip (`.gz`).",
+          "type": "string",
+          "const": "gzip"
+        },
+        {
+          "description": "zstd (`.zst`).",
+          "type": "string",
+          "const": "zstd"
+        }
+      ]
+    },
+    "StagingCleanup": {
+      "description": "When staged objects are deleted after a load.",
+      "oneOf": [
+        {
+          "description": "Delete staged objects whether the load succeeded or failed (the default —\nkeeps the stage tidy).",
+          "type": "string",
+          "const": "always"
+        },
+        {
+          "description": "Delete only after a successful load; leave them on failure for inspection.",
+          "type": "string",
+          "const": "on_success"
+        },
+        {
+          "description": "Never delete — the caller/operator manages the stage lifecycle.",
+          "type": "string",
+          "const": "never"
+        }
+      ]
+    },
+    "StagingCredentials": {
+      "description": "How faucet authenticates to a staging location. Serializes as\n`{ type: <method>, config: { … } }`, the variant shapes of the S3, GCS and\nAzure connectors' credentials.",
+      "oneOf": [
+        {
+          "description": "The store's default chain (environment, instance or workload role,\nlocal credential files): the identity of the host faucet runs on.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Static S3 access keys (`s3://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "Access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "Secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A GCS service-account JSON key file (`gs://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_file"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Path to the key file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A GCS service-account JSON key, inline (`gs://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_inline"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "json": {
+                  "description": "The key JSON.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "json"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "An Azure storage-account access key (`az://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "account_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "account_key": {
+                  "description": "Base64 account key.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "account_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "An Azure shared-access-signature token (`az://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sas_token"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "sas_token": {
+                  "description": "SAS token string.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sas_token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    }
+  }
+}

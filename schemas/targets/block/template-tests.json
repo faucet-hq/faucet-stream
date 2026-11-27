@@ -1,0 +1,1549 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "source": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "For a `sink-template` or `deployment`: the source template the bundle\ncomposes with (a registered id, or a hub id when run from a hub)."
+    },
+    "source_select": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Version of `source`: a number or a channel. Default `stable`."
+    },
+    "sink": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "For a `source-template` or `deployment`: the sink template to compose\nwith."
+    },
+    "sink_select": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Version of `sink`. Default `stable`."
+    },
+    "overlay": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "For a `source-template`: a deployment overlay applied over the\ncomposition."
+    },
+    "overlay_select": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Version of `overlay`. Default `stable`."
+    },
+    "suite": {
+      "$ref": "#/$defs/Suite",
+      "description": "Parameter-space cases — the `faucet template test` grammar (`cases`,\n`combine`, `auto`, `behavioral`)."
+    },
+    "fixtures": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Fixture"
+      },
+      "description": "Fixture cases — the `faucet test` grammar, run through this template's\nown config (or an inline `pipeline:`)."
+    },
+    "requires_suites": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/SuiteRequirement"
+      },
+      "description": "Shared suites (`kind: test-suite`) that run as part of this bundle,\neach picked by a semver range over its `release:`."
+    },
+    "locked_suites": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/LockedSuite"
+      },
+      "description": "Written by the registry, not by hand: the exact shared-suite releases\nresolved when this version was registered, copied in like a lockfile,\nso a later release or a deleted suite never changes what the version\ntests."
+    },
+    "inherited_from": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0,
+      "description": "Written by the registry, not by hand: the version these tests were\ncopied from, when this version was registered without a `tests:` block."
+    }
+  },
+  "description": "The `tests:` block of a template document.",
+  "title": "TestBundle",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Suite": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Case"
+          },
+          "description": "Named cases, written out in full."
+        },
+        "combine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Combine"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A generated cartesian product over named param values."
+        },
+        "auto": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Auto"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Cases derived from the template's own `params:` declaration."
+        },
+        "behavioral": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Behavioral"
+          },
+          "description": "Behavioural cases: fixture records through the real pipeline."
+        }
+      },
+      "description": "The three ways cases come into existence, applied in this order:\nexplicit, generated, derived."
+    },
+    "Case": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Case name, used in the report and by `--filter`."
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Param values for this combination.",
+          "default": {},
+          "x-faucet-opaque": "template parameter value of any JSON type"
+        },
+        "expect": {
+          "$ref": "#/$defs/Expect",
+          "description": "What the case asserts.",
+          "default": {
+            "valid": true
+          }
+        },
+        "retries": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Extra attempts before the case is reported failed. Explicit and\nrecorded: a case that needed a retry says so in the result."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "description": "One explicitly-written case."
+    },
+    "Expect": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "valid": {
+          "type": "boolean",
+          "description": "The combination must materialize into a config that expands and whose\ntransforms compile. Defaults to `true`.",
+          "default": true
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The combination must **fail**, with an error containing this substring.\nSetting it implies `valid: false` — a case cannot assert both."
+        }
+      },
+      "description": "What a validation-tier case asserts."
+    },
+    "Combine": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": true
+          },
+          "description": "Param name → the values to sweep. The generated case count is the\nproduct of the list lengths (before `exclude` and `pairwise`).",
+          "x-faucet-opaque": "template parameter value of any JSON type"
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "description": "Combinations to drop — each entry is a partial assignment, and any\ngenerated combination that matches all of its keys is excluded. This is\nhow a genuinely-invalid pairing (a sink that cannot take an option) is\nkept out without hand-writing every valid one.",
+          "x-faucet-opaque": "template parameter value of any JSON type"
+        },
+        "pairwise": {
+          "type": "boolean",
+          "description": "Reduce to an **all-pairs** set rather than the full product.\n\nMost param-interaction bugs involve two params, so all-pairs keeps the\ncoverage that matters while turning a multiplicative case count into\nroughly the product of the two largest lists.",
+          "default": false
+        },
+        "expect": {
+          "$ref": "#/$defs/Expect",
+          "description": "What every generated case asserts.",
+          "default": {
+            "valid": true
+          }
+        },
+        "retries": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Extra attempts for every generated case."
+        }
+      },
+      "required": [
+        "params"
+      ],
+      "description": "A generated cartesian product."
+    },
+    "Auto": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enum_coverage": {
+          "type": "boolean",
+          "description": "One case per declared value of each param carrying a closed `values:`\nset — \"does this template still work for every sink it advertises?\".",
+          "default": false
+        },
+        "required_omitted": {
+          "type": "boolean",
+          "description": "One case per `required` param, omitting it, expecting a failure. Pins\nthat a missing required param fails *cleanly* rather than producing a\nconfig with a hole in it.",
+          "default": false
+        },
+        "defaults_baseline": {
+          "type": "boolean",
+          "description": "The all-defaults case — the combination most callers actually use, and\nthe one most easily forgotten in a hand-written suite.",
+          "default": false
+        },
+        "retries": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Extra attempts for every derived case."
+        }
+      },
+      "description": "Cases derived from the template's own `params:` block."
+    },
+    "Behavioral": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Case name."
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Param values for the combination under test.",
+          "default": {},
+          "x-faucet-opaque": "template parameter value of any JSON type"
+        },
+        "page_size": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Records per page fed to the pipeline."
+        },
+        "row": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Which row (stream) of the materialized config the case runs. Required\nwhen it expands to more than one root row."
+        },
+        "input": {
+          "description": "Inline records, or a path to a `.jsonl` / `.json` / `.yaml` fixture —\nthe same shapes `faucet test` accepts.",
+          "x-faucet-opaque": "fixture records of any JSON shape, or a fixture file path"
+        },
+        "expect": {
+          "description": "Expectations, in `faucet test`'s grammar.",
+          "x-faucet-opaque": "expectation block in the `faucet test` grammar, checked when the case runs"
+        },
+        "retries": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Extra attempts before the case is reported failed."
+        }
+      },
+      "required": [
+        "name",
+        "input",
+        "expect"
+      ],
+      "description": "A behavioural case: fixture records through the real pipeline."
+    },
+    "Fixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Case name, unique within the bundle's fixtures."
+        },
+        "pipeline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InlinePipeline"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Inline transforms / quality / contract / masking. Omitted = the\ntemplate's own materialized config."
+        },
+        "row": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Which row of the template's config to run (when it has several)."
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Param values bound before the template is materialized.",
+          "x-faucet-opaque": "template parameter value of any JSON type"
+        },
+        "input": {
+          "$ref": "#/$defs/InputSpec",
+          "description": "Inline records. A path is refused: the version stores the document\nonly, so a fixture file would not travel with it.",
+          "x-faucet-opaque": "fixture records of any JSON shape"
+        },
+        "page_size": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Records per page (`0` = one page).",
+          "default": 0
+        },
+        "clock": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Fixed `${now.*}` clock (RFC 3339 or a date)."
+        },
+        "expect": {
+          "$ref": "#/$defs/Expectation",
+          "description": "What the case asserts about the run's outcome."
+        },
+        "retries": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Extra attempts before the case is reported failed."
+        }
+      },
+      "required": [
+        "name",
+        "input",
+        "expect"
+      ],
+      "description": "One fixture case: records through the pipeline, then `faucet test`'s\nexpectations."
+    },
+    "InlinePipeline": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "transforms": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TransformSpec"
+          },
+          "description": "Transform chain, identical to `pipeline.transforms` in a config file.",
+          "default": []
+        },
+        "quality": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QualitySpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Quality checks, identical to `pipeline.quality` in a config file.\nQuarantined records are capturable via `expect.dlq` / `dlq_count`.",
+          "default": null
+        },
+        "contract": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContractSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Data contract, identical to `pipeline.contract` in a config file.",
+          "default": null
+        },
+        "masking": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MaskingSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "PII masking policy, identical to `pipeline.masking` in a config file.\nOffline there is no destination sink, so every rule applies regardless\nof its `applies_to` scoping.",
+          "default": null
+        }
+      },
+      "description": "Inline pipeline logic for a test case that doesn't reference a config file."
+    },
+    "TransformSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Transform identifier, e.g. `flatten`, `select`, `rename_field`, `cast`,\n`filter`, `explode`, `sql`. `faucet list` prints every transform this\nbuild supports and `faucet schema transform <name>` its config schema."
+        },
+        "config": {
+          "description": "Transform-specific config object (e.g. `{ separator: \"__\" }` for flatten).",
+          "default": {},
+          "x-faucet-opaque": "transform config; its fields depend on the transform type"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "description": "A single transform declaration."
+    },
+    "QualitySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "record": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RecordCheck"
+          },
+          "description": "Per-record checks, evaluated in declared order (first failure wins).",
+          "default": []
+        },
+        "batch": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BatchCheck"
+          },
+          "description": "Per-batch checks, evaluated per page over the survivors.",
+          "default": []
+        }
+      },
+      "description": "The `quality:` config block. Per-record checks run first (partitioning the\npage into survivors + quarantined); per-batch checks then run over the\nsurvivors."
+    },
+    "RecordCheck": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string",
+              "description": "Path to the checked field."
+            },
+            "treat_missing_as_null": {
+              "type": "boolean",
+              "description": "When `true` (default) a missing field fails; when `false` only an\nexplicit JSON `null` fails.",
+              "default": true
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
+            },
+            "type": {
+              "type": "string",
+              "const": "not_null"
+            }
+          },
+          "required": [
+            "type",
+            "field",
+            "on_failure"
+          ],
+          "description": "Field present and non-null."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string",
+              "description": "Path to the checked field. A missing field, a `null`, or a\nnon-string value all fail."
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
+            },
+            "type": {
+              "type": "string",
+              "const": "not_empty"
+            }
+          },
+          "required": [
+            "type",
+            "field",
+            "on_failure"
+          ],
+          "description": "Field is a string, non-empty after `trim()`."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string",
+              "description": "Path to the checked field. A missing field or a non-string value\nfails."
+            },
+            "pattern": {
+              "type": "string",
+              "description": "Rust `regex`-crate pattern. Unanchored — it only has to match\n*somewhere* in the value, so anchor with `^…$` for a full match.\nAn invalid pattern is rejected at config load, never mid-run."
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
+            },
+            "type": {
+              "type": "string",
+              "const": "regex_match"
+            }
+          },
+          "required": [
+            "type",
+            "field",
+            "pattern",
+            "on_failure"
+          ],
+          "description": "Field is a string matching `pattern`."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string",
+              "description": "Path to the checked field. A missing field fails."
+            },
+            "values": {
+              "type": "array",
+              "items": true,
+              "description": "The allowed values. Must be non-empty. Compared by JSON equality\nwith no type coercion, so the string `\"5\"` does not match the\nnumber `5`.",
+              "x-faucet-opaque": "set members of any JSON type"
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
+            },
+            "type": {
+              "type": "string",
+              "const": "value_in_set"
+            }
+          },
+          "required": [
+            "type",
+            "field",
+            "values",
+            "on_failure"
+          ],
+          "description": "Field value is a member of `values` (exact JSON equality)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string",
+              "description": "Path to the checked field. A **missing** field passes — there is no\nvalue to forbid."
+            },
+            "values": {
+              "type": "array",
+              "items": true,
+              "description": "The forbidden values. Must be non-empty. Compared by JSON equality\nwith no type coercion.",
+              "x-faucet-opaque": "set members of any JSON type"
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
+            },
+            "type": {
+              "type": "string",
+              "const": "not_in_set"
+            }
+          },
+          "required": [
+            "type",
+            "field",
+            "values",
+            "on_failure"
+          ],
+          "description": "Field value is NOT a member of `values` (exact JSON equality)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string",
+              "description": "Path to the checked field. A missing field fails."
+            },
+            "op": {
+              "$ref": "#/$defs/CompareOp",
+              "description": "The comparison to apply, as `field <op> value`."
+            },
+            "value": {
+              "description": "The right-hand side of the comparison. The ordering ops\n(`gt`/`gte`/`lt`/`lte`) require a JSON number here — anything else\nis rejected at config load — and also require the record's value to\nbe a number; `eq`/`ne` accept any JSON value.",
+              "x-faucet-opaque": "comparison operand of any JSON type"
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
+            },
+            "type": {
+              "type": "string",
+              "const": "compare"
+            }
+          },
+          "required": [
+            "type",
+            "field",
+            "op",
+            "value",
+            "on_failure"
+          ],
+          "description": "Field value compares against `value` under `op`."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string",
+              "description": "Path to the checked field. A missing field fails, which is distinct\nfrom an `expected: null` match on a present `null`."
+            },
+            "expected": {
+              "$ref": "#/$defs/JsonType",
+              "description": "The required JSON type."
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
+            },
+            "type": {
+              "type": "string",
+              "const": "type_is"
+            }
+          },
+          "required": [
+            "type",
+            "field",
+            "expected",
+            "on_failure"
+          ],
+          "description": "Field's JSON type equals `expected`."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string",
+              "description": "Path to the checked field. A missing field or a non-string value\nfails."
+            },
+            "min": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0,
+              "description": "Inclusive minimum length in Unicode **characters** (not bytes).\nOmit for no lower bound.",
+              "default": null
+            },
+            "max": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0,
+              "description": "Inclusive maximum length in Unicode **characters** (not bytes).\nOmit for no upper bound. At least one of `min`/`max` is required,\nand `min <= max`, both enforced at config load.",
+              "default": null
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
+            },
+            "type": {
+              "type": "string",
+              "const": "string_length"
+            }
+          },
+          "required": [
+            "type",
+            "field",
+            "on_failure"
+          ],
+          "description": "Field is a string whose char count is within `[min, max]`."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "schema": {
+              "description": "The JSON Schema document, inline. Compiled once at config load —\nan invalid schema fails there, not on the first page. The first\nvalidation error becomes the DLQ/abort message."
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`."
+            },
+            "type": {
+              "type": "string",
+              "const": "json_schema"
+            }
+          },
+          "required": [
+            "type",
+            "schema",
+            "on_failure"
+          ],
+          "description": "The whole record validates against a JSON Schema document."
+        }
+      ],
+      "description": "A per-record check. Addressed field accepts the filter/explode path subset\n(bare key, `dot.path`, `$['bracketed']`).\n\nEvery variant carries `field` (the path to check) and `on_failure` (what a\nfailure does). Per-record checks accept only [`OnFailure::Quarantine`] or\n[`OnFailure::Abort`] — `quarantine_batch` is rejected at compile time\nbecause a per-record failure is always attributable to one row."
+    },
+    "OnFailure": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "quarantine",
+          "description": "Route the specific offending row(s) to the DLQ; keep the rest."
+        },
+        {
+          "type": "string",
+          "const": "quarantine_batch",
+          "description": "Route all survivors of the page to the DLQ; write nothing this page."
+        },
+        {
+          "type": "string",
+          "const": "abort",
+          "description": "Surface `FaucetError::QualityFailure` and fail the run."
+        }
+      ],
+      "description": "What to do when a check fails. The allowed subset is validated per check\nat compile time (see `compile.rs`)."
+    },
+    "CompareOp": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "gt",
+          "description": "Greater than: `field > value`. Both must be JSON numbers."
+        },
+        {
+          "type": "string",
+          "const": "gte",
+          "description": "Greater than or equal: `field >= value`. Both must be JSON numbers."
+        },
+        {
+          "type": "string",
+          "const": "lt",
+          "description": "Less than: `field < value`. Both must be JSON numbers."
+        },
+        {
+          "type": "string",
+          "const": "lte",
+          "description": "Less than or equal: `field <= value`. Both must be JSON numbers."
+        },
+        {
+          "type": "string",
+          "const": "eq",
+          "description": "JSON equality. Two numbers compare by numeric value (`1` == `1.0`, and\nlarge 64-bit integers compare exactly); all other types compare\nstructurally with no cross-type coercion (string `\"5\"` != number `5`)."
+        },
+        {
+          "type": "string",
+          "const": "ne",
+          "description": "JSON inequality — the negation of [`CompareOp::Eq`] (numbers by value,\nother types structurally)."
+        }
+      ],
+      "description": "Ordering / equality operator for the `compare` check."
+    },
+    "JsonType": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "boolean",
+          "description": "JSON boolean (`true` / `false`)."
+        },
+        {
+          "type": "string",
+          "const": "number",
+          "description": "JSON number (integer or float)."
+        },
+        {
+          "type": "string",
+          "const": "string",
+          "description": "JSON string."
+        },
+        {
+          "type": "string",
+          "const": "array",
+          "description": "JSON array."
+        },
+        {
+          "type": "string",
+          "const": "object",
+          "description": "JSON object."
+        },
+        {
+          "type": "string",
+          "const": "null",
+          "description": "JSON null. Note: a *missing* field is distinct from an explicit `null`."
+        }
+      ],
+      "description": "Expected JSON type for the `type_is` check."
+    },
+    "BatchCheck": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "min": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0,
+              "description": "Inclusive minimum surviving rows in the page. Omit for no lower\nbound.",
+              "default": null
+            },
+            "max": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0,
+              "description": "Inclusive maximum surviving rows in the page. Omit for no upper\nbound. At least one of `min`/`max` is required, and `min <= max`,\nboth enforced at config load.",
+              "default": null
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `abort`, or `quarantine_batch` (every survivor\nin the page goes to the DLQ and nothing is written)."
+            },
+            "type": {
+              "type": "string",
+              "const": "row_count"
+            }
+          },
+          "required": [
+            "type",
+            "on_failure"
+          ],
+          "description": "Survivor count is within `[min, max]` (at least one bound required)."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string",
+              "description": "Path to the measured field. A missing field counts the same as an\nexplicit `null`."
+            },
+            "max": {
+              "type": "number",
+              "format": "double",
+              "description": "Maximum allowed null-or-missing proportion, in `[0.0, 1.0]`. Out-of-range values are rejected at compile time."
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `abort`, or `quarantine_batch` (every survivor\nin the page goes to the DLQ and nothing is written)."
+            },
+            "type": {
+              "type": "string",
+              "const": "null_rate"
+            }
+          },
+          "required": [
+            "type",
+            "field",
+            "max",
+            "on_failure"
+          ],
+          "description": "Null-or-missing rate of `field` across survivors is `<= max`."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Paths forming the uniqueness key, in order. One path for a simple\nkey, several for a composite one. Must be non-empty. A missing\nfield is a distinct key value from an explicit `null`."
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does. This check names the offending rows, so\n`quarantine` sends the **duplicate occurrences** to the DLQ (the\nfirst occurrence of each key is kept); `abort` fails the run."
+            },
+            "type": {
+              "type": "string",
+              "const": "unique"
+            }
+          },
+          "required": [
+            "type",
+            "fields",
+            "on_failure"
+          ],
+          "description": "The composite `fields` tuple is unique across survivors."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "field": {
+              "type": "string",
+              "description": "Path to the counted field. A missing field counts as its own\ndistinct value, separate from an explicit `null`."
+            },
+            "min": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0,
+              "description": "Inclusive minimum number of distinct values. Omit for no lower\nbound.",
+              "default": null
+            },
+            "max": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0,
+              "description": "Inclusive maximum number of distinct values. Omit for no upper\nbound. At least one of `min`/`max` is required, and `min <= max`,\nboth enforced at config load.",
+              "default": null
+            },
+            "on_failure": {
+              "$ref": "#/$defs/OnFailure",
+              "description": "What a failure does: `abort`, or `quarantine_batch` (every survivor\nin the page goes to the DLQ and nothing is written)."
+            },
+            "type": {
+              "type": "string",
+              "const": "distinct_count"
+            }
+          },
+          "required": [
+            "type",
+            "field",
+            "on_failure"
+          ],
+          "description": "Distinct values of `field` across survivors is within `[min, max]`."
+        }
+      ],
+      "description": "A per-batch check, evaluated per page over the survivors of the per-record\npass.\n\n**Scope is one page, not the whole run** — with a source `batch_size` of\n1000, `row_count` sees 1000 rows at a time. Set the source's\n`batch_size: 0` to evaluate these over the entire result set instead.\n\nThe aggregate checks (`row_count` / `null_rate` / `distinct_count`) cannot\nblame an individual row, so they accept only [`OnFailure::Abort`] or\n[`OnFailure::QuarantineBatch`]; `unique` *is* row-attributable and so\naccepts `quarantine` or `abort`. Either way the wrong choice is rejected at\nconfig load."
+    },
+    "ContractSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "string",
+          "description": "Contract version, e.g. `\"1.0.0\"`. Required and non-empty. Carried\ninto breach errors, DLQ envelopes, and every export format so\nproducers and consumers can pin the promise they agreed on.\nRecommendation: bump the major version on breaking changes (removing\na field, narrowing a type) and the minor version on additive ones."
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Human-readable description of the dataset this contract covers."
+        },
+        "owner": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Owning team or person (documentation metadata; carried into exports)."
+        },
+        "on_breach": {
+          "$ref": "#/$defs/OnBreach",
+          "description": "Breach policy: `fail` (default) aborts the run, `quarantine` routes\nbreaching records to the DLQ (a `dlq:` block is required), `warn`\nlogs + counts but writes everything.",
+          "default": "fail"
+        },
+        "allow_extra_fields": {
+          "type": "boolean",
+          "description": "When `false`, a top-level key not declared in `fields` is a breach\n(`extra_field`). Default `true` — additive fields are allowed.",
+          "default": true
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FieldContract"
+          },
+          "description": "The promised top-level fields. Must be non-empty; names must be unique."
+        }
+      },
+      "required": [
+        "version",
+        "fields"
+      ],
+      "description": "The `contract:` config block: a declarative, versioned schema + semantic\ncontract for a pipeline's output, enforced per page after transforms and\nquality checks and before the sink write."
+    },
+    "OnBreach": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "Surface [`FaucetError::ContractViolation`](crate::FaucetError::ContractViolation)\non the first breach and fail the run (default — a contract is a\npromise, so silent divergence is the worst outcome)."
+        },
+        {
+          "type": "string",
+          "const": "quarantine",
+          "description": "Route breaching records to the DLQ; write the rest. Requires a DLQ."
+        },
+        {
+          "type": "string",
+          "const": "warn",
+          "description": "Log + count breaches, but write every record unchanged."
+        }
+      ],
+      "description": "What to do when a record breaches the contract. Contract-level (not\nper-field): a contract is a single versioned promise, so one policy\ngoverns every rule in it."
+    },
+    "FieldContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Top-level field name (contracts describe the output's top-level shape;\nnested objects are typed as `object`)."
+        },
+        "type": {
+          "$ref": "#/$defs/ContractFieldType",
+          "description": "Declared type. `integer` means a JSON number with no fractional part;\n`number` accepts any JSON number."
+        },
+        "required": {
+          "type": "boolean",
+          "description": "When `true` (default) the field must be present in every record.\nA non-required field that is absent skips all other checks.",
+          "default": true
+        },
+        "nullable": {
+          "type": "boolean",
+          "description": "When `true`, an explicit JSON `null` is allowed (and skips the\ntype/constraint checks). Default `false`.",
+          "default": false
+        },
+        "enum": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": true,
+          "description": "Allowed values (exact JSON equality). Must be non-empty when present,\nand every value must match the declared `type`. Use `nullable` for\nnull — `null` is not allowed inside `enum`.",
+          "x-faucet-opaque": "allowed values of the field's declared type"
+        },
+        "pattern": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Regex the value must match. `string` fields only."
+        },
+        "min": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "Minimum numeric value (inclusive). `integer`/`number` fields only."
+        },
+        "max": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "Maximum numeric value (inclusive). `integer`/`number` fields only."
+        },
+        "min_length": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Minimum string length in characters (inclusive). `string` fields only."
+        },
+        "max_length": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Maximum string length in characters (inclusive). `string` fields only."
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Column description (documentation metadata; carried into exports)."
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "description": "One promised top-level field: its type plus optional semantic constraints."
+    },
+    "ContractFieldType": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "string",
+          "description": "JSON string."
+        },
+        {
+          "type": "string",
+          "const": "integer",
+          "description": "JSON number with no fractional part (fits `i64`/`u64` as parsed)."
+        },
+        {
+          "type": "string",
+          "const": "number",
+          "description": "Any JSON number (integer or float)."
+        },
+        {
+          "type": "string",
+          "const": "boolean",
+          "description": "JSON boolean."
+        },
+        {
+          "type": "string",
+          "const": "object",
+          "description": "JSON object. Nested shapes are treated as one opaque column — a\ncontract describes the top-level output shape, matching the\nschema-drift convention."
+        },
+        {
+          "type": "string",
+          "const": "array",
+          "description": "JSON array."
+        }
+      ],
+      "description": "Declared type of a contract field."
+    },
+    "MaskingSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Human-readable description of the policy (documentation metadata)."
+        },
+        "key": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Secret key for keyed hashing/tokenization (`hash` / `tokenize`\nactions). When present, masked values are HMAC-SHA256 keyed digests, so\nthe mapping cannot be reversed by an attacker who lacks the key yet stays\ndeterministic (equal inputs → equal tokens) so masked values remain\njoinable downstream. Pull it from a secrets manager\n(`${vault:...}` / `${aws-sm:...}` / …) rather than hard-coding it.\n\nWhen absent, `hash` / `tokenize` fall back to an *unkeyed* SHA-256\ndigest — still deterministic, but not secret (anyone can recompute it)."
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MaskRule"
+          },
+          "description": "The masking rules. Must be non-empty. Evaluated in declared order; the\nfirst rule that matches a given field wins for that field."
+        }
+      },
+      "required": [
+        "rules"
+      ],
+      "description": "The `masking:` config block: a declarative, destination-scoped policy that\nclassifies sensitive fields (by field-name pattern, by value detector, or\nby explicit field list) and applies a masking action per page. The masking\npass runs *first* — before the quality, contract, and schema-drift passes\nand before every sink write — so PII never reaches a sink, the DLQ, or a\nlineage sample unmasked.\n\nMasking never fails a run or quarantines records: every matching field is\nrewritten in place. Rules are evaluated in declared order; for a given\nfield, the first matching rule wins."
+    },
+    "MaskRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional stable label for this rule — surfaced in logs and as the\n`rule` metric label. Defaults to a generated `rule_<n>` when absent."
+        },
+        "match": {
+          "$ref": "#/$defs/MatchSpec",
+          "description": "How this rule decides a field is sensitive. At least one of\n`field_pattern` / `value_detector` / `fields` must be set."
+        },
+        "action": {
+          "$ref": "#/$defs/MaskAction",
+          "description": "What to do with a matching field's value."
+        },
+        "applies_to": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Destination sinks this rule applies to, by template name (e.g.\n`default`, `secure`) or connector kind (e.g. `bigquery`). Empty (the\ndefault) means the rule applies to every sink — so the same source can\nbe fully masked to one sink and partially masked to another by scoping\nrules per destination."
+        }
+      },
+      "required": [
+        "match",
+        "action"
+      ],
+      "description": "One masking rule: a matcher + the action to apply to matching fields,\noptionally scoped to a subset of destination sinks."
+    },
+    "MatchSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "field_pattern": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Regex matched against each field's dot-path (e.g. `user.email`,\n`contacts.0.phone`). Case-sensitive unless the pattern opts in with\n`(?i)`. Name-based classification — cheap and precise when you know\nyour field names."
+        },
+        "value_detector": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Detector"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Value-based PII detector run over each *string* field value (and\ninteger values, for `credit_card`, `credit_card_loose` and\n`phone_loose`). Every detector is fully anchored; numeric detectors can\nstill match ids that look like the class, so scope a rule to columns by\nname where ids are numeric."
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Explicit dot-paths to mask unconditionally — the pre-classification /\ntagging escape hatch."
+        }
+      },
+      "description": "How a rule classifies a field as sensitive. Any combination is allowed;\na field matches the rule if *any* configured criterion matches (name\npattern OR value detector OR explicit field name)."
+    },
+    "Detector": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "email",
+          "description": "RFC-5322-ish email address."
+        },
+        {
+          "type": "string",
+          "const": "credit_card",
+          "description": "13–19 digit card number (spaces/dashes allowed, or a JSON integer)\nwith a card network's prefix and length (Visa, Mastercard, Amex,\nDiscover, JCB, Diners, UnionPay, Maestro, Mir, RuPay, Troy, Verve,\nUATP), passing the Luhn check. Epoch-millisecond timestamps never\nmatch; ids that begin like a card number match about one time in ten."
+        },
+        {
+          "type": "string",
+          "const": "ssn",
+          "description": "US Social Security Number `NNN-NN-NNNN`."
+        },
+        {
+          "type": "string",
+          "const": "phone",
+          "description": "E.164 (`+` then 8–15 digits) or a North-American number written with\nseparators; a bare run of digits never matches."
+        },
+        {
+          "type": "string",
+          "const": "ipv4",
+          "description": "IPv4 dotted-quad address."
+        },
+        {
+          "type": "string",
+          "const": "phone_loose",
+          "description": "Any 10–15 digit number, `+` and separators allowed, as a string or a\nJSON integer: the broad `phone` matcher of releases before faucet-core\n1.13. Catches bare and national formats `phone` skips, at the cost of\nmatching ids and epoch timestamps."
+        },
+        {
+          "type": "string",
+          "const": "credit_card_loose",
+          "description": "Any 13–19 digit number passing the Luhn check, as a string or a JSON\ninteger: the `credit_card` matcher of releases before faucet-core 1.18.\nCatches cards outside the known networks, at the cost of matching about\none in ten long ids and epoch-millisecond timestamps."
+        }
+      ],
+      "description": "Built-in value detectors. All are anchored full-string matches. Masking\nsilently rewrites data, so a false positive is a data-quality bug, not just\nnoise: the numeric detectors (`credit_card`, `credit_card_loose`,\n`phone_loose`) can still match ids that look like the class."
+    },
+    "MaskAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mask": {
+              "description": "Replacement value. Defaults to the JSON string `\"***\"`. Set it to an\nexplicit `null` to null the field (e.g. for a nullable DB column),\nor to any other JSON scalar you prefer.",
+              "default": "***",
+              "x-faucet-opaque": "replacement value of any JSON scalar type"
+            },
+            "type": {
+              "type": "string",
+              "const": "redact"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "description": "Replace the value wholesale with a fixed mask (default `\"***\"`).\nIrreversible and not joinable — use for values you never need again."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "hash"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false,
+          "description": "Replace the value with its hex HMAC-SHA256 (keyed) / SHA-256 (unkeyed)\ndigest. Deterministic → joinable; irreversible."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "prefix": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Literal prefix prepended to every token (e.g. `\"tok_\"`)."
+            },
+            "type": {
+              "type": "string",
+              "const": "tokenize"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "description": "Replace the value with a short opaque token derived from a keyed digest,\noptionally with a stable prefix (e.g. `tok_`). Deterministic → joinable."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "keep_last": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0,
+              "description": "Number of trailing characters to keep in the clear. Default `4`.",
+              "default": 4
+            },
+            "mask_char": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 1,
+              "description": "Character used for the masked prefix. Default `*`."
+            },
+            "type": {
+              "type": "string",
+              "const": "partial"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "description": "Reveal only the last `keep_last` characters, replacing the rest with\n`mask_char` (default `*`). Preserves format/length for readability\n(e.g. `****1234`). `keep_last: 0` masks everything."
+        }
+      ],
+      "description": "What to do with a value once a rule matches it."
+    },
+    "InputSpec": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": true,
+          "description": "Inline JSON records."
+        },
+        {
+          "type": "string",
+          "description": "Path to a `.jsonl` (one record per line) or `.json` / `.yaml` /\n`.yml` (top-level array) fixture file, relative to the spec file."
+        }
+      ],
+      "description": "Fixture input — inline records or a fixture-file path."
+    },
+    "Expectation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "records": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": true,
+          "description": "The exact records the sink must receive, in order (set\n`unordered: true` to compare as a multiset). Compared per `match`.",
+          "default": null,
+          "x-faucet-opaque": "expected record of any JSON shape"
+        },
+        "dlq": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": true,
+          "description": "The original record payloads that must land in the DLQ (quality /\ncontract quarantines), in order. Envelope metadata (timestamps, error\nmessages) is not compared — only the quarantined payload itself.",
+          "default": null,
+          "x-faucet-opaque": "expected record of any JSON shape"
+        },
+        "records_written": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Total records the sink must receive (a count-only alternative to\n`records`).",
+          "default": null
+        },
+        "dlq_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Total DLQ envelopes (a count-only alternative to `dlq`).",
+          "default": null
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The run must FAIL, and the error message must contain this substring\n(e.g. a quality `abort` or contract `on_breach: fail`). Without this\nfield, a failing run fails the case.",
+          "default": null
+        },
+        "unordered": {
+          "type": "boolean",
+          "description": "Compare `records` / `dlq` as multisets instead of ordered lists.",
+          "default": false
+        },
+        "match": {
+          "$ref": "#/$defs/MatchMode",
+          "description": "How individual records are compared.",
+          "default": "exact"
+        }
+      },
+      "description": "Expected outcome of a test case. Every field is optional but at least one\nmust be set; all set fields are asserted together."
+    },
+    "MatchMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "exact",
+          "description": "Expected and actual records must be deeply equal."
+        },
+        {
+          "type": "string",
+          "const": "subset",
+          "description": "Each expected record must be a recursive subset of the actual record:\nevery expected object field must be present and match, but the actual\nrecord may carry extra fields. Arrays still compare element-by-element\n(same length), applying subset semantics to nested objects."
+        }
+      ],
+      "description": "Record-comparison mode for `expect.records` / `expect.dlq`."
+    },
+    "SuiteRequirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The suite's id (`name`, or `owner/name`)."
+        },
+        "version": {
+          "type": "string",
+          "description": "A semver range over the suite's `release:` (`\">=1.2,<2\"`)."
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "description": "A shared suite named by version range."
+    },
+    "LockedSuite": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The requirement's `name`."
+        },
+        "range": {
+          "type": "string",
+          "description": "The requirement's range."
+        },
+        "release": {
+          "type": "string",
+          "description": "The release picked."
+        },
+        "registry_version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "The registry version it came from."
+        },
+        "suite": {
+          "description": "The suite document itself.",
+          "x-faucet-opaque": "copy of a `kind: test-suite` document, checked when it was registered"
+        }
+      },
+      "required": [
+        "name",
+        "range",
+        "release",
+        "suite"
+      ],
+      "description": "One shared suite as resolved at registration."
+    }
+  }
+}

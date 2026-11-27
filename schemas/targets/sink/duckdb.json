@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DuckdbSinkConfig",
+  "description": "Configuration for the DuckDB sink.",
+  "type": "object",
+  "properties": {
+    "database": {
+      "description": "Path to the DuckDB database file, or `:memory:`. A `duckdb://` /\n`duckdb:` scheme prefix is accepted and stripped.",
+      "type": "string",
+      "x-faucet-resource": "path"
+    },
+    "table_name": {
+      "description": "Target table name.",
+      "type": "string"
+    },
+    "column_mapping": {
+      "description": "How to map JSON records to columns.",
+      "$ref": "#/$defs/DuckdbColumnMapping",
+      "default": {
+        "json": {
+          "column": "data"
+        }
+      }
+    },
+    "batch_size": {
+      "description": "Maximum number of rows per multi-row INSERT. Defaults to\n[`DEFAULT_BATCH_SIZE`] (1000). `batch_size = 0` writes the entire\nupstream slice as a single multi-row INSERT (no re-chunking).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "create_table": {
+      "description": "Create the target table if it does not exist, inferring the columns\nfrom the first written page (#580). Enabled by default: a first-ever\nsync cannot assume the destination already exists. Every inferred\ncolumn is created nullable. Set `false` to require the table to\npre-exist and fail fast when it is missing.",
+      "type": "boolean",
+      "default": true
+    },
+    "sandbox": {
+      "description": "Confine the connection to the target database: no file or network\naccess, no extension install/autoload, and the configuration locked.\nThe setting applies to the whole database instance, which sinks on the\nsame file in one process share. Defaults to `false`. `faucet serve`\nforces it on for every config it did not load from its own triggers\nfile.",
+      "type": "boolean",
+      "x-faucet-sandbox": true
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "database",
+    "table_name"
+  ],
+  "$defs": {
+    "DuckdbColumnMapping": {
+      "description": "How to map JSON records to table columns.",
+      "oneOf": [
+        {
+          "description": "Insert each record as a single JSON text column.",
+          "type": "object",
+          "properties": {
+            "json": {
+              "type": "object",
+              "properties": {
+                "column": {
+                  "description": "Name of the text column each record is written to as JSON.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "column"
+              ]
+            }
+          },
+          "required": [
+            "json"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Map top-level JSON keys directly to table columns. A key with no\nmatching column is added to the table (`ALTER TABLE … ADD COLUMN`)\nwhen `create_table` is true, and fails the write when it is false.",
+          "type": "string",
+          "const": "auto_map"
+        }
+      ],
+      "x-faucet-union": "external"
+    }
+  }
+}

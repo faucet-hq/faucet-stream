@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UnpivotSpec",
+  "description": "Spec for the `unpivot` transform — a wide/map → long reshape (1→0..N).\n\nCompile it with [`UnpivotSpec::compile`] and attach it to a pipeline as a\n[`TransformStage::Custom`] via [`UnpivotSpec::into_stage`].\n\nTwo forms:\n- **wide** (default): each column in `columns` — or every field except\n  `id_fields` when `columns` is empty — becomes a row\n  `{<id_fields…>, <key_name>: <column name>, <value_name>: <cell>}`.\n- **map** (`from` set): the object at `from` is expanded — each entry becomes\n  `{<id_fields…>, <key_name>: <entry key>, <value_name>: <entry value>}`.\n\nOutput rows carry only `id_fields` plus the key/value pair. When the reshape\nyields no rows (missing `from`, or no columns) the original record is passed\nthrough unchanged unless `drop_if_empty` is set — records are never silently\ndropped by default.",
+  "type": "object",
+  "properties": {
+    "id_fields": {
+      "description": "Fields copied verbatim onto every output row.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "key_name": {
+      "description": "Name of the emitted key column (holds the column name / entry key).",
+      "type": "string"
+    },
+    "value_name": {
+      "description": "Name of the emitted value column (holds the cell / entry value).",
+      "type": "string"
+    },
+    "columns": {
+      "description": "Wide form: columns to unpivot. Empty = every field except `id_fields`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "from": {
+      "description": "Map form: unpivot the entries of this object field instead of columns.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "drop_nulls": {
+      "description": "Skip entries/cells whose value is JSON `null`.",
+      "type": "boolean",
+      "default": false
+    },
+    "drop_if_empty": {
+      "description": "Drop the record when the reshape yields no rows, instead of passing the\noriginal through.",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": [
+    "key_name",
+    "value_name"
+  ]
+}

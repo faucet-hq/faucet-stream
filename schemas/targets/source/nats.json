@@ -1,0 +1,349 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NatsSourceConfig",
+  "description": "Configuration for [`NatsSource`](crate::NatsSource).\n\nThe [`NatsConnectionConfig`] surface (`servers` / `auth` / `tls` / `name`)\nis flattened in, so a config looks like:\n\n```yaml\nservers: [\"nats://127.0.0.1:4222\"]\nsubject: \"events.>\"\nidle_timeout_secs: 5\nbatch_size: 500\n```",
+  "type": "object",
+  "properties": {
+    "servers": {
+      "description": "One or more NATS server URLs, e.g. `[\"nats://127.0.0.1:4222\"]`. The\nclient connects to the first reachable server and uses the rest for\nfailover.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "nats://127.0.0.1:4222"
+      ],
+      "x-faucet-resource": "url",
+      "x-faucet-url-syntax": "url-list"
+    },
+    "auth": {
+      "description": "Authentication mode. Defaults to `none` (anonymous).",
+      "$ref": "#/$defs/NatsAuth",
+      "default": {
+        "type": "none"
+      }
+    },
+    "tls": {
+      "description": "TLS: `true` to require it with the platform roots, or a block with\n`ca_cert_path` / `ca_cert_pem`, `client_cert_path` + `client_key_path`\nand `insecure_skip_verify` (which also requires TLS). Defaults to\n`false`.",
+      "$ref": "#/$defs/TlsWire",
+      "default": false
+    },
+    "name": {
+      "description": "Optional client connection name (surfaced in NATS server monitoring).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ignore_discovered_servers": {
+      "description": "Connect only to `servers`, ignoring the cluster members a server\nadvertises. Defaults to `false`.",
+      "type": "boolean",
+      "x-faucet-pin-servers": true
+    },
+    "subject": {
+      "description": "Subject to subscribe to. Supports NATS wildcards (`*` for one token,\n`>` for the remaining tokens). In JetStream mode the durable consumer's\nown filter subject governs delivery and this field is informational.",
+      "type": "string"
+    },
+    "queue_group": {
+      "description": "Optional queue group for core-NATS load-balanced subscriptions — all\nsubscribers sharing a group split the subject's messages. Ignored in\nJetStream mode. A queue-group member takes messages from the group's\nother members, so preview, `--limit`, `plan --live`, fan-out rows,\noverwrite and output-replacing sinks refuse such a source.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "jetstream_stream": {
+      "description": "JetStream stream name. When set together with\n[`jetstream_consumer`](Self::jetstream_consumer) the source pulls from a\ndurable JetStream consumer instead of a core-NATS subscription.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "jetstream_consumer": {
+      "description": "Name of the durable JetStream (pull) consumer to bind to. Required when\n[`jetstream_stream`](Self::jetstream_stream) is set; the consumer must\nalready exist on the server.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "max_messages": {
+      "description": "Stop after this many messages have been drained. At least one of\n`max_messages` / `idle_timeout_secs` must be set so a run terminates.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "idle_timeout_secs": {
+      "description": "Stop after this many seconds elapse with no new message. At least one of\n`max_messages` / `idle_timeout_secs` must be set so a run terminates.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "batch_size": {
+      "description": "Messages per emitted [`StreamPage`](faucet_core::StreamPage). Drained\nmessages accumulate in an in-memory buffer and a page is yielded when\nthe buffer reaches this size (or when the run terminates with a partial\nbuffer). Defaults to [`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"drain-entire-run-window\" sentinel: every\nmessage produced before the terminator fires goes into a single page.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "progress_interval_secs": {
+      "description": "JetStream only: send an in-progress ack (`+WPI`) every this many\nseconds for every message pulled but not yet acked (while a page is\nassembled and while the sink writes it), resetting the consumer's\n`ack_wait` so a slow page is not redelivered into the same run. Keep\nit below the consumer's `ack_wait` (30 s by default). `0` disables.\nDefault 10.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 10,
+      "x-faucet-unit": "seconds"
+    },
+    "value_format": {
+      "description": "How a message payload becomes a record: `auto` (default — JSON when\nit parses, else the UTF-8 text), `json`, `string` or `bytes`\n(base64). A payload the format cannot represent fails the run rather\nthan being altered (#789 MSG-39).",
+      "$ref": "#/$defs/NatsValueFormat",
+      "default": "auto"
+    },
+    "include_metadata": {
+      "description": "Wrap each record as `{ subject, sequence, message_id, payload }` so a\ndownstream consumer can deduplicate redeliveries: `sequence` is the\nJetStream stream sequence (`null` in core mode) and `message_id` the\n`Nats-Msg-Id` header (`null` when absent). Default `false` (the\npayload alone).",
+      "type": "boolean",
+      "default": false
+    },
+    "on_decode_error": {
+      "description": "What a payload `value_format` cannot decode does: `fail` (default)\nfails the run; `skip` logs a warning and drops it — a JetStream message\nis terminated so it is not redelivered.",
+      "$ref": "#/$defs/NatsOnDecodeError",
+      "default": "fail"
+    }
+  },
+  "required": [
+    "subject"
+  ],
+  "$defs": {
+    "NatsAuth": {
+      "description": "NATS client authentication configuration.\n\nSerializes with an adjacent `{ \"type\": <method>, \"config\": { … } }` tag in\nsnake_case, matching every other faucet connector's auth shape.\n\nThe [`std::fmt::Debug`] implementation is hand-written so secret material\n(`token`, `password`, `nkey` seed) is never printed — only the variant name\nand non-secret fields appear.",
+      "oneOf": [
+        {
+          "description": "No authentication (anonymous connection).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Bearer/token authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "token"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The authentication token.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Username + password authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "user_password"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "description": "The username.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "The password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "NKey (Ed25519 seed) authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "n_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "nkey": {
+                  "description": "The NKey seed (starts with `S`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "nkey"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Credentials-file (`.creds`) authentication — a decentralized JWT +\nNKey seed bundle as produced by `nsc`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "creds_file"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Path to the `.creds` file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "TlsWire": {
+      "description": "`tls:` on the wire: a flag or a settings block.",
+      "anyOf": [
+        {
+          "description": "`true` requires TLS and trusts the platform roots.",
+          "type": "boolean"
+        },
+        {
+          "description": "Require TLS with these settings.",
+          "$ref": "#/$defs/TlsOptions"
+        }
+      ],
+      "x-faucet-union": "by-type"
+    },
+    "TlsOptions": {
+      "description": "Server verification and client-certificate settings for a connector that\ndials a TLS server itself (Redis, NATS, Elasticsearch).\n\nPure data: [`TlsOptions::load`] reads the files and each connector hands the\nPEM bytes to its own client library. A configured CA is the **only** trust\nanchor (the platform and bundled roots are not consulted), so a server\nsigned by any other CA is refused.",
+      "type": "object",
+      "properties": {
+        "ca_cert_path": {
+          "description": "PEM file of the CA certificate(s) that signed the server certificate,\nfor a server with a private CA. Mutually exclusive with `ca_cert_pem`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "ca_cert_pem": {
+          "description": "The same CA certificate(s) inline as PEM (e.g. from `${secret:…}`).\nMutually exclusive with `ca_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_cert_path": {
+          "description": "PEM client certificate (chain) for mutual TLS. Set together with\n`client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "client_key_path": {
+          "description": "PEM private key (PKCS#8, PKCS#1 or SEC1) for `client_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "insecure_skip_verify": {
+          "description": "Accept any server certificate without verification. Defaults to\n`false`; a run with it on logs a warning. Never use it in production.",
+          "type": "boolean",
+          "default": false,
+          "x-faucet-unverified": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "NatsValueFormat": {
+      "description": "How [`NatsSourceConfig::value_format`] decodes a payload.",
+      "oneOf": [
+        {
+          "description": "JSON when the payload parses, else its UTF-8 text; non-UTF-8 fails.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "The payload must be JSON.",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "The payload as UTF-8 text (invalid UTF-8 fails).",
+          "type": "string",
+          "const": "string"
+        },
+        {
+          "description": "The raw bytes, base64-encoded into a JSON string.",
+          "type": "string",
+          "const": "bytes"
+        }
+      ]
+    },
+    "NatsOnDecodeError": {
+      "description": "[`NatsSourceConfig::on_decode_error`].",
+      "oneOf": [
+        {
+          "description": "Fail the run.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Warn and drop the message (JetStream: terminate it).",
+          "type": "string",
+          "const": "skip"
+        }
+      ]
+    }
+  }
+}

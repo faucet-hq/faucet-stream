@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SqsSourceConfig",
+  "description": "Configuration for [`SqsSource`](crate::SqsSource).",
+  "type": "object",
+  "properties": {
+    "queue_url": {
+      "description": "SQS queue URL (e.g. `https://sqs.us-east-1.amazonaws.com/1234/my-q`).",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "region": {
+      "description": "AWS region. `None` uses the SDK default chain (env, profile, IMDS).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "endpoint_url": {
+      "description": "Custom endpoint URL for LocalStack / VPC endpoints.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "credentials": {
+      "description": "AWS credentials. Defaults to the SDK default provider chain.",
+      "$ref": "#/$defs/SqsCredentials",
+      "default": {
+        "type": "default"
+      }
+    },
+    "idle_timeout_secs": {
+      "description": "Stop after this many seconds without a new message. At least one of\n`idle_timeout_secs` and `max_messages` must be set (mirrors the Kafka /\nKinesis sources) — a batch run must terminate.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "max_messages": {
+      "description": "Stop after this many messages in total.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "wait_time_seconds": {
+      "description": "Long-poll wait per `ReceiveMessage` call, in seconds (0–20). Default 10.",
+      "type": "integer",
+      "format": "int32",
+      "default": 10,
+      "x-faucet-unit": "seconds"
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). `0` is the\n\"no batching\" sentinel: one page per assembled drain buffer. Default\n1000.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "visibility_extension_secs": {
+      "description": "Visibility timeout, in seconds, the source keeps renewing on every\nmessage it has received but not yet deleted (while a page is assembled\nand while the sink writes it), so a slow page is not redelivered into\nthe same run. Each receive requests this window and it is renewed every\nthird of it, so a queue whose own visibility timeout is shorter still\nholds the messages. `0` disables renewal and leaves the queue's own\nvisibility timeout in charge. Default 60.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 60,
+      "x-faucet-unit": "seconds"
+    },
+    "include_metadata": {
+      "description": "Wrap each record as `{ message_id, attributes, payload }`: the SQS\n`MessageId` (for downstream deduplication of redeliveries) and the\nmessage attributes, which are requested only when this is on. Default\n`false` (the decoded body alone).",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "queue_url"
+  ],
+  "$defs": {
+    "SqsCredentials": {
+      "description": "How to authenticate with AWS SQS.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector.",
+      "oneOf": [
+        {
+          "description": "The AWS SDK default provider chain: environment variables, shared\nconfig/credentials files, ECS/EKS container credentials, web-identity\ntokens (`AWS_WEB_IDENTITY_TOKEN_FILE` / EKS IRSA), and EC2 instance\nprofiles — with automatic refresh/rotation.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A named profile from the shared AWS config/credentials files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "profile"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Profile name (as in `~/.aws/credentials`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Static access keys. Prefer `${env:…}` / secrets-manager interpolation\nover literals in config files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "AWS access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "AWS secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (for temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Assume an IAM role via STS on top of the default provider chain.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "assume_role"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "role_arn": {
+                  "description": "ARN of the role to assume.",
+                  "type": "string"
+                },
+                "session_name": {
+                  "description": "Session name recorded in CloudTrail. Defaults to `faucet-stream`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "external_id": {
+                  "description": "Optional external id for cross-account trust policies.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "role_arn"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Web-identity federation (e.g. EKS IRSA). Equivalent to the `default`\nchain, which honors `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` —\nkept as an explicit variant so intent is visible in configs.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "web_identity"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    }
+  }
+}

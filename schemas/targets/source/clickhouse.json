@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ClickHouseSourceConfig",
+  "description": "Configuration for [`ClickHouseSource`](crate::ClickHouseSource).",
+  "type": "object",
+  "properties": {
+    "url": {
+      "description": "Full base URL of the ClickHouse HTTP interface, e.g.\n`\"http://localhost:8123\"`. Mutually exclusive with\n[`host`](Self::host). A trailing slash is trimmed.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "host": {
+      "description": "Hostname of the ClickHouse server. Mutually exclusive with\n[`url`](Self::url); combined with [`http_port`](Self::http_port) and\n[`tls`](Self::tls) to build the base URL.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "http_port": {
+      "description": "HTTP-interface port used with [`host`](Self::host). Defaults to\n[`DEFAULT_HTTP_PORT`] (`8123`).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "tls": {
+      "description": "Use `https://` instead of `http://` when building the base URL from\n[`host`](Self::host). Ignored when [`url`](Self::url) is set. Defaults to\n`false`.",
+      "type": "boolean",
+      "default": false
+    },
+    "database": {
+      "description": "Target database. Defaults to [`DEFAULT_DATABASE`] (`\"default\"`).",
+      "type": "string",
+      "default": "default",
+      "x-faucet-format": "name"
+    },
+    "user": {
+      "description": "ClickHouse user. When set, sent as the `X-ClickHouse-User` header.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "password": {
+      "description": "ClickHouse password. When set, sent as the `X-ClickHouse-Key` header.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "query": {
+      "description": "SQL `SELECT` query to run. The output format is set via the request\nsettings (`JSONCompactEachRowWithNamesAndTypes`, decoded by column\ntype), so **do not** append a `FORMAT` clause. Use\nthe literal `@bookmark` token to push the incremental cursor down into\nthe `WHERE` clause; use `{key}` tokens to inject parent-context values in\na matrix child.",
+      "type": "string",
+      "x-faucet-sql": true
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). `0` emits\nthe whole result set as a single page. Defaults to\n[`DEFAULT_BATCH_SIZE`].",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "replication": {
+      "description": "Replication mode. Defaults to [`ClickHouseReplication::Full`].",
+      "$ref": "#/$defs/ClickHouseReplication",
+      "default": {
+        "type": "full"
+      }
+    },
+    "state_key": {
+      "description": "Explicit state-store key for the bookmark. When unset, a key is derived\nfrom the connection host and a query fingerprint.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "$defs": {
+    "ClickHouseReplication": {
+      "description": "How the source replicates rows across runs.\n\nSerializes as `{ type: full }` or\n`{ type: incremental, column: \"...\", initial_value: ... }`.",
+      "oneOf": [
+        {
+          "description": "Every run fetches the full result set (default).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "full"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) AS q WHERE q.\"column\" >= <bookmark> ORDER BY q.\"column\"`\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late inserts in the same second,\nasync-insert flushes) are never skipped. Every page carries a bookmark,\nso a crash replays at most one page. Write `@bookmark` in the query\n(with `>=`) to apply the cursor further inside it; it is substituted as\nan injection-safe SQL literal, and a strict `>` is refused. Rows whose\n`column` is NULL are never read.",
+          "type": "object",
+          "properties": {
+            "column": {
+              "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
+              "type": "string"
+            },
+            "initial_value": {
+              "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
+              "x-faucet-opaque": "cursor lower bound of any JSON type"
+            },
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            }
+          },
+          "required": [
+            "type",
+            "column",
+            "initial_value"
+          ]
+        }
+      ]
+    }
+  }
+}

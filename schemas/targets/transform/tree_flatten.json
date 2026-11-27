@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TreeFlattenSpec",
+  "description": "Spec for the `tree_flatten` transform — recursive tree/matrix → leaf rows\n(1→0..N). Compile with [`TreeFlattenSpec::compile`]; attach via\n[`TreeFlattenSpec::into_stage`].",
+  "type": "object",
+  "properties": {
+    "root": {
+      "description": "Path to the top-level node array within the record — e.g. `Rows.Row`.\nAbsent → the record itself is the single root node.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "children": {
+      "description": "Path (within a node) to its child-node array — the recursion key, e.g.\n`Rows.Row`.",
+      "type": "string"
+    },
+    "leaf": {
+      "description": "Leaf detection: `has_no_children` (default) or `has_field:<name>` (a node\ncarrying `<name>` is a leaf even if it also has children).",
+      "type": "string",
+      "default": "has_no_children"
+    },
+    "columns": {
+      "description": "How the value columns are read from a leaf. Set exactly one of\n`columns` or `groups`.",
+      "$ref": "#/$defs/ColumnsSpec"
+    },
+    "groups": {
+      "description": "Several positional cell arrays per leaf, each named by its own header\nlist (#746) — the `zip_columns` `groups` shape. Each group needs a\n`header`; the groups' columns are merged into one row, and a width\nmismatch, a missing cell array or a column two groups both name fails\nthe page.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ColumnsSpec"
+      }
+    },
+    "ancestors": {
+      "description": "Ancestor/group labels carried onto every row.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AncestorsSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "path_as": {
+      "description": "Emit the joined ancestor path under this column (e.g. `Income > Sales`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "path_sep": {
+      "description": "Separator for `path_as`.",
+      "type": "string",
+      "default": " > "
+    },
+    "drop_empty": {
+      "description": "Skip leaves whose value cells are all empty (null or `\"\"`).",
+      "type": "boolean",
+      "default": false
+    },
+    "emit_group_rows": {
+      "description": "Also emit a row for a group node that carries its own cells (subtotals).",
+      "type": "boolean",
+      "default": false
+    },
+    "max_depth": {
+      "description": "Stack-overflow backstop; a tree deeper than this fails the record rather\nthan silently dropping the deeper rows.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 64
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "children"
+  ],
+  "$defs": {
+    "ColumnsSpec": {
+      "description": "How the value columns are read from a leaf node.",
+      "type": "object",
+      "properties": {
+        "from": {
+          "description": "Path (within a node) to the leaf's cell array — e.g. `ColData`.",
+          "type": "string"
+        },
+        "header": {
+          "description": "Path (within the whole record) to the header definitions, paired\npositionally with the cells to name the value columns. Absent → cells are\nnamed `col_0`, `col_1`, ….",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header_label": {
+          "description": "Field within each header element holding its label (e.g. `ColTitle`).\nAbsent → the header element is used as a scalar string.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "description": "Field within each cell holding the value (e.g. `value`). Absent-in-cell →\nthe whole cell is used.",
+          "type": "string",
+          "default": "value"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from"
+      ]
+    },
+    "AncestorsSpec": {
+      "description": "Which ancestor labels to carry down onto each emitted row.",
+      "type": "object",
+      "properties": {
+        "field": {
+          "description": "Path (within a node) to that node's group label — e.g.\n`Header.ColData[0].value`.",
+          "type": "string"
+        },
+        "as": {
+          "description": "Column names for depth 1, 2, …; extra depth is appended as\n`ancestor_<n>`, missing levels are null.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "field"
+      ]
+    }
+  }
+}

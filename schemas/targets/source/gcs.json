@@ -1,0 +1,494 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GcsSourceConfig",
+  "description": "Configuration for the GCS source connector.",
+  "type": "object",
+  "properties": {
+    "bucket": {
+      "description": "GCS bucket name.",
+      "type": "string"
+    },
+    "prefix": {
+      "description": "Object name prefix filter. Ignored when `object_keys` is set.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "include": {
+      "description": "Glob over the whole object key selecting which listed objects to read\n(e.g. `exports/*.parquet`). Without it, folder markers and objects\nwith a `_`- or `.`-prefixed path segment below the prefix (`_SUCCESS`,\n`_temporary/`, `.crc`) are skipped; with it, exactly the matching keys\nare read.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "object_keys": {
+      "description": "Explicit object names. When set, listing is skipped and `prefix`\nis ignored.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
+    "auth": {
+      "description": "Credential source.",
+      "$ref": "#/$defs/GcsCredentials",
+      "default": {
+        "type": "application_default"
+      }
+    },
+    "file_format": {
+      "description": "File format.",
+      "$ref": "#/$defs/GcsFileFormat",
+      "default": "json_lines"
+    },
+    "max_objects": {
+      "description": "Hard cap on the number of objects read (after listing).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "concurrency": {
+      "description": "Maximum concurrent object reads (default: 10).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 10
+    },
+    "batch_size": {
+      "description": "Records per emitted `StreamPage`. See \"Streaming and batching\"\nin the README. `batch_size = 0` is the \"no batching\" sentinel and\nemits one page per object.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "verify_length": {
+      "description": "Verify each object's byte length against the length the store\nadvertises, failing the read with\n[`FaucetError::Source`](faucet_core::FaucetError::Source) on a short\n(truncated) or over-long transfer (#161). Cheap — a byte counter over\na body that is read anyway — so it defaults to `true`.\n\nSkipped (with a debug log, not a failure) when the store advertises no\nlength, or when it reports a non-empty `Content-Encoding`: the body on\nthe wire is then transcoded and its length legitimately differs from\nthe stored object's.",
+      "type": "boolean",
+      "default": true
+    },
+    "verify_checksum": {
+      "description": "Verify each object's body against the checksum the store advertises\n(#161). Stronger than the length check but costs a hash over the full\nbody, so it defaults to `false`. When the store advertises no usable\nchecksum for an object, verification is skipped for that object (a\ndebug log notes it); the length check still applies. A JSON Lines\nobject is then read whole (up to `max_object_bytes`) and verified\nbefore any of its records is emitted.",
+      "type": "boolean",
+      "default": false
+    },
+    "body_resume_attempts": {
+      "description": "How many times in a row one object read may resume after its body\ndrops mid-stream without any new bytes arriving; a drop that follows\nnew bytes starts the count again. A resume re-requests the bytes not\nyet received, pinned to the object generation the read started on, so\na replaced object fails the read instead of being spliced. Each resume\ncounts as a source retry and logs a warning; past the limit the read\nfails with the body error. `0` never resumes. Default 3.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 3
+    },
+    "max_object_bytes": {
+      "description": "Largest object, once decompressed, that a format read whole (JSON\narray, raw text, CSV, XML, Excel, Avro, ORC, buffered Parquet, and\nJSON Lines under `verify_checksum`) may reach; a larger one fails with\nan error instead of exhausting memory. It also bounds one line of a\nstreamed JSON Lines object, so an object with no newline fails the same\nway. Default 2 GiB.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 2147483648
+    },
+    "max_decoded_bytes": {
+      "description": "Most bytes one object may decode to in memory where a format can\nexpand past its input: an Avro file's records (per batch where the file\nstreams), an Excel workbook's parts and shared strings. A file past it\nfails with an error instead of exhausting memory. Default 64 ×\n`max_object_bytes`, at most 16 GiB.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "storage_host": {
+      "description": "Optional storage-host override (e.g. `http://localhost:4443` for\nfake-gcs-server). Production users should leave this unset.\n\nProcess-held credentials (`application_default`, a key file) are sent\nonly to a Google endpoint; use `auth: { type: anonymous }` elsewhere.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "compression": {
+      "description": "Compression codec applied to each downloaded object. Defaults to\n[`CompressionConfig::Auto`](faucet_core::CompressionConfig::Auto) —\nthe codec is resolved per-object-key, so a single source can read a\nmix of compressed and uncompressed objects. Requires the\ncrate-local `compression` feature.",
+      "$ref": "#/$defs/CompressionConfig",
+      "default": "auto"
+    },
+    "csv": {
+      "description": "CSV dialect, used when `file_format: csv` (#604).",
+      "$ref": "#/$defs/CsvOptions",
+      "default": {
+        "delimiter": ",",
+        "has_headers": true,
+        "quote": "\"",
+        "on_unknown_field": "widen"
+      }
+    },
+    "excel": {
+      "description": "Worksheet selection, used when `file_format: xlsx` (#604).",
+      "$ref": "#/$defs/ExcelOptions",
+      "default": {
+        "header_row": 0
+      }
+    },
+    "xml": {
+      "description": "Record framing, used when `file_format: xml` (#604).",
+      "$ref": "#/$defs/XmlOptions",
+      "default": {
+        "record_element": "record",
+        "root_element": "records"
+      }
+    },
+    "avro": {
+      "description": "Reader schema, used when `file_format: avro` (#719).",
+      "$ref": "#/$defs/AvroOptions",
+      "default": {
+        "codec": "null"
+      }
+    },
+    "orc": {
+      "description": "Column projection, used when `file_format: orc` (#719).",
+      "$ref": "#/$defs/OrcOptions",
+      "default": {}
+    },
+    "parquet": {
+      "description": "Column projection, used when `file_format: parquet` (#777): only\n`parquet.columns` are decoded, before any row group is read.",
+      "$ref": "#/$defs/ParquetReadOptions",
+      "default": {}
+    }
+  },
+  "required": [
+    "bucket"
+  ],
+  "$defs": {
+    "GcsCredentials": {
+      "description": "Credential source for a GCS client.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector:\n`{ type: service_account_json_file, config: { path: \"/run/secrets/sa.json\" } }`.",
+      "oneOf": [
+        {
+          "description": "Path to a service-account JSON key file on disk.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_file"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Local path of the service-account JSON key file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Service-account JSON key as an inline string. Useful for\nenvironment-variable injection via `${env:GCP_SA_JSON}` in CLI\nconfigs.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_inline"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "json": {
+                  "description": "The full text of the service-account JSON key.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "json"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Application Default Credentials — honours\n`GOOGLE_APPLICATION_CREDENTIALS`, gcloud user creds, and the\nGCE/GKE metadata server, in that order.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "application_default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Anonymous credentials. Use this with emulators (e.g.\n`fake-gcs-server`) that do not validate bearer tokens — the SDK\notherwise tries to fetch ADC tokens at request time and fails in\nenvironments without GCP credentials.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "anonymous"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "GcsFileFormat": {
+      "description": "Format of files stored in GCS.",
+      "oneOf": [
+        {
+          "description": "Each line in the file is a separate JSON record.",
+          "type": "string",
+          "const": "json_lines"
+        },
+        {
+          "description": "The entire file is a JSON array of records.",
+          "type": "string",
+          "const": "json_array"
+        },
+        {
+          "description": "Each file becomes a single record with `\"key\"` and `\"content\"` fields.",
+          "type": "string",
+          "const": "raw_text"
+        },
+        {
+          "description": "Apache Parquet objects. Decoded via the Arrow Parquet reader; the\nresulting `RecordBatch`es feed both the row path (converted to JSON)\nand the **columnar** fast path\n([`Source::stream_batches`](faucet_core::Source::stream_batches)) so a\n`gcs(parquet) → parquet`/`delta` chain never materializes\n`serde_json::Value`. Requires the crate-local `arrow` feature\n(RFC 0002 / #375).",
+          "type": "string",
+          "const": "parquet"
+        },
+        {
+          "description": "Delimited text, decoded through [`faucet_core::file_format`] so the\nrecords match what every other connector produces for the same file.\nDialect from [`csv`](GcsSourceConfig::csv). Requires\n`file-format-csv` (#604).",
+          "type": "string",
+          "const": "csv"
+        },
+        {
+          "description": "XML, decoded to the compact element→object mapping. The repeated\nelement is named by [`xml`](GcsSourceConfig::xml). Requires\n`file-format-xml` (#604).",
+          "type": "string",
+          "const": "xml"
+        },
+        {
+          "description": "An Excel workbook. Sheet and header row from\n[`excel`](GcsSourceConfig::excel). **Buffered whole** — a workbook is a\nzip container whose directory sits at the end. Requires\n`file-format-excel` (#604).",
+          "type": "string",
+          "const": "xlsx"
+        },
+        {
+          "description": "Apache Avro Object Container Files. Each file's embedded writer\nschema is resolved against [`avro.schema`](GcsSourceConfig::avro) when\nset, else against the first object's schema, so the prefix reads as one\nshape. Joins the columnar path with the `arrow` feature. Requires\n`file-format-avro` (#719).",
+          "type": "string",
+          "const": "avro"
+        },
+        {
+          "description": "Apache ORC, projected by [`orc.columns`](GcsSourceConfig::orc).\n**Buffered whole** (the footer sits at the end) and decoded stripe by\nstripe; joins the columnar path. Requires `file-format-orc` (#719).",
+          "type": "string",
+          "const": "orc"
+        }
+      ]
+    },
+    "CompressionConfig": {
+      "description": "User-facing compression config. Defaults to [`Auto`](Self::Auto).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "none",
+            "gzip",
+            "zstd"
+          ]
+        },
+        {
+          "description": "Detect from filename suffix: `.gz` → Gzip, `.zst` → Zstd, anything else → None.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "CsvOptions": {
+      "description": "CSV dialect.",
+      "type": "object",
+      "properties": {
+        "delimiter": {
+          "description": "Field separator. A single character; `\"\\t\"` is accepted for tabs.",
+          "type": "string",
+          "default": ","
+        },
+        "has_headers": {
+          "description": "Whether the first row names the fields. When false, fields are named\n`column_0`, `column_1`, … — the same fallback the REST source and the\n`csv` connector already use. On write it decides whether a header row\nis written. `write_headers` is a deprecated name for it.",
+          "type": "boolean",
+          "default": true
+        },
+        "quote": {
+          "description": "Quote character. A single byte; default `\"`.",
+          "type": "string",
+          "default": "\""
+        },
+        "flexible": {
+          "description": "Whether rows may have a different number of fields than the header.\n`false` fails the read on the first ragged row, naming its line; `true`\nkeeps the fields the row has. Unset, each connector picks: the `file`\nsource is strict, the object-store sources and the REST source are\nlenient.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "null_values": {
+          "description": "Cell values read as `null` instead of a string (e.g. `[\"\", \"NULL\"]`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "on_unknown_field": {
+          "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
+          "$ref": "#/$defs/CsvUnknownField",
+          "default": "widen"
+        }
+      },
+      "additionalProperties": false,
+      "x-faucet-aliases": [
+        "write_headers"
+      ]
+    },
+    "CsvUnknownField": {
+      "description": "What a CSV writer does with a field that is not in the header.",
+      "oneOf": [
+        {
+          "description": "Add it as a new column; earlier rows get an empty cell for it.",
+          "type": "string",
+          "const": "widen"
+        },
+        {
+          "description": "Fix the header from the first page and drop the field, logging a\nwarning once per field.",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "Fix the header from the first page and fail the write naming the field.",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    },
+    "ExcelOptions": {
+      "description": "Excel worksheet selection.",
+      "type": "object",
+      "properties": {
+        "sheet": {
+          "description": "Worksheet name, or an index as a string. Default: the first sheet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header_row": {
+          "description": "0-based row supplying the field names.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "XmlOptions": {
+      "description": "XML record framing.\n\nXML has no canonical record boundary, so one must be declared. On read,\n`record_element` names the repeated element; without it the decoder falls\nback to \"the document's root children\", which is right for the common\n`<rows><row/>…</rows>` shape and wrong often enough that naming the element\nis recommended in the docs.",
+      "type": "object",
+      "properties": {
+        "record_element": {
+          "description": "Element that delimits one record. Read: select these. Write: wrap each\nrecord in one.",
+          "type": "string",
+          "default": "record"
+        },
+        "root_element": {
+          "description": "Document element wrapping the records. Write only.",
+          "type": "string",
+          "default": "records"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AvroOptions": {
+      "description": "Avro read/write options.",
+      "type": "object",
+      "properties": {
+        "schema": {
+          "description": "An Avro schema (the JSON form: an object, an array for a union, or a\nprimitive name). On a **source** it is the *reader* schema every file\nis resolved against — projection, aliases, defaults for added fields.\nOn a **sink** it is the *writer* schema; without it the schema is\ninferred from the records.",
+          "x-faucet-opaque": "Avro schema document"
+        },
+        "codec": {
+          "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
+          "$ref": "#/$defs/AvroCodec",
+          "default": "null"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AvroCodec": {
+      "description": "Block compression for written files.",
+      "oneOf": [
+        {
+          "description": "Uncompressed blocks — the Avro default and the most portable.",
+          "type": "string",
+          "const": "null"
+        },
+        {
+          "description": "Raw deflate (RFC 1951), readable by every Avro implementation.",
+          "type": "string",
+          "const": "deflate"
+        },
+        {
+          "description": "Snappy with the per-block CRC-32 the spec requires.",
+          "type": "string",
+          "const": "snappy"
+        },
+        {
+          "description": "Zstandard.",
+          "type": "string",
+          "const": "zstd"
+        }
+      ]
+    },
+    "OrcOptions": {
+      "description": "ORC read options.",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "description": "Top-level columns to read, in file order. Default: every column. A\nname the file does not have is an error, not an empty column.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ParquetReadOptions": {
+      "description": "Parquet reader options (the `parquet:` block of an object-store source).",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "description": "Decode only these top-level columns. A name missing from an object is\nan error naming the object and its columns. Unset: every column.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

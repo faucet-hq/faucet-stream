@@ -1,0 +1,230 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SpannerSourceConfig",
+  "description": "Configuration for [`SpannerSource`](crate::SpannerSource).",
+  "type": "object",
+  "properties": {
+    "project_id": {
+      "description": "GCP project ID that owns the Spanner instance.",
+      "type": "string"
+    },
+    "instance": {
+      "description": "Spanner instance ID.",
+      "type": "string"
+    },
+    "database": {
+      "description": "Database name within the instance.",
+      "type": "string",
+      "x-faucet-format": "name"
+    },
+    "auth": {
+      "description": "Credentials. Defaults to Application Default Credentials.",
+      "$ref": "#/$defs/SpannerCredentials",
+      "default": {
+        "type": "application_default"
+      }
+    },
+    "max_sessions": {
+      "description": "Upper bound on pooled Spanner sessions (server-side resources).\nChannels are sized automatically at one per 100 sessions.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 100
+    },
+    "emulator_host": {
+      "description": "Emulator endpoint override (`host:port`, e.g. `localhost:9010`).\nWhen set, the connection is plaintext and unauthenticated — exactly\nwhat `SPANNER_EMULATOR_HOST` does, but scoped to this connector so\nparallel pipelines/tests don't race on a process-global env var.\nThe env var is still honored when this field is unset.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "query": {
+      "description": "GoogleSQL query to run. Use named parameters (`@name`) for\n[`params`](Self::params), and the named parameter `@bookmark` to bind\nthe incremental cursor server-side.",
+      "type": "string",
+      "x-faucet-sql": true
+    },
+    "params": {
+      "description": "Named bind parameters for the query. Values must be scalars (string,\ninteger, float, or boolean) — Spanner parameters are typed, and\nnull/array/object values have no unambiguous parameter type.",
+      "type": "object",
+      "additionalProperties": true,
+      "default": {},
+      "x-faucet-opaque": "scalar bind value: string, number or boolean"
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). `0` emits\nthe whole result set as a single page. Defaults to\n[`DEFAULT_BATCH_SIZE`].",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "exact_staleness_secs": {
+      "description": "Read at a timestamp this many seconds in the past instead of a strong\nread. Stale reads can be served by any replica, offloading the leader\n— at the cost of missing rows committed within the staleness window.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "replication": {
+      "description": "Replication mode. Defaults to [`SpannerReplication::Full`].",
+      "$ref": "#/$defs/SpannerReplication",
+      "default": {
+        "type": "full"
+      }
+    },
+    "state_key": {
+      "description": "Explicit state-store key for the bookmark. When unset, a key is\nderived from the database path and a query fingerprint.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "shard": {
+      "description": "Optional primary-key range sharding for clustered (Mode B) execution.\n\nWhen set, the source advertises itself as shardable: the cluster\ncoordinator splits the query's `key` range into contiguous slices that\ndifferent workers process concurrently. Has **no effect** outside the\ncluster coordinator (a plain `faucet run` streams the whole query).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ShardConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "project_id",
+    "instance",
+    "database",
+    "query"
+  ],
+  "$defs": {
+    "SpannerCredentials": {
+      "description": "Credentials used to authenticate against Cloud Spanner.\n\nSerialized in the project-wide adjacently-tagged shape:\n\n```yaml\nauth:\n  type: service_account_key_path\n  config:\n    path: /secrets/sa.json\n```",
+      "oneOf": [
+        {
+          "description": "Load a service-account key from a JSON file on disk.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_key_path"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Filesystem path to the service-account key JSON.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Inline service-account key JSON (prefer `${vault:…}` / `${env:…}`\ninterpolation over literal keys in config files).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "json": {
+                  "description": "The full service-account key JSON document.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "json"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Application Default Credentials: `GOOGLE_APPLICATION_CREDENTIALS`,\n`gcloud auth application-default login`, or the GCE/GKE metadata\nserver.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "application_default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "SpannerReplication": {
+      "description": "How the source replicates rows across runs.\n\nSerializes as `{ type: full }` or\n`{ type: incremental, column: \"...\", initial_value: ... }`.",
+      "oneOf": [
+        {
+          "description": "Every run fetches the full result set (default).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "full"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n``SELECT * FROM (<query>) AS q WHERE q.`column` >= CAST(@bookmark AS <type>) ORDER BY q.`column` ``\n(`<type>` is the column's type, read from the query's result metadata)\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late commits) are never skipped.\nEvery page carries a bookmark, so a crash replays at most one page.\nWrite `@bookmark` in the query (with `>=`) to apply the cursor further\ninside it; a strict `>` is refused. Rows whose `column` is NULL are\nnever read.\n\n`@bookmark` inside the query is bound by its JSON type (a timestamp\nbookmark is a STRING), and Spanner does not coerce parameter types: cast\nit where you use it, e.g. `WHERE updated_at >= TIMESTAMP(@bookmark)`.",
+          "type": "object",
+          "properties": {
+            "column": {
+              "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
+              "type": "string"
+            },
+            "initial_value": {
+              "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
+              "x-faucet-opaque": "scalar cursor lower bound: string, number or boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            }
+          },
+          "required": [
+            "type",
+            "column",
+            "initial_value"
+          ]
+        }
+      ]
+    },
+    "ShardConfig": {
+      "description": "Primary-key range sharding settings for the Spanner source (clustered\nMode B execution).\n\nThe source is split by contiguous ranges of an **INT64-typed** column:\neach shard runs ``SELECT * FROM (<query>) AS _faucet_shard WHERE `key` >=\nlo AND `key` < hi``. The column must be present in the query's output.\n\n**Nullable keys:** rows whose key is NULL are invisible to the `MIN`/`MAX`\nrange enumeration but are still read — exactly one shard (the last)\nadditionally matches ``key IS NULL``, so NULL-key rows are covered by\nprecisely one shard with no loss and no duplication.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "INT64 column to range-partition on. Backtick-quoted before use, so it\nis safe against injection but must name a real output column.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key"
+      ]
+    }
+  }
+}

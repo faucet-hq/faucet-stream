@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WebsocketSourceConfig",
+  "description": "Configuration for the WebSocket source.",
+  "type": "object",
+  "properties": {
+    "url": {
+      "description": "WebSocket endpoint, `ws://` or `wss://`. Supports `{placeholder}`\nparent-matrix context substitution.",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "auth": {
+      "description": "Authentication applied to the HTTP upgrade request. Either inline\n(`{ type, config }`) or a `{ ref: <name> }` pointer to a shared\nprovider in the CLI's top-level `auth:` catalog.",
+      "$ref": "#/$defs/AuthSpec",
+      "default": {
+        "type": "none"
+      }
+    },
+    "subscribe_messages": {
+      "description": "Subscription frames sent (in order) immediately after every\n(re)connect. Empty = send nothing.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "message_format": {
+      "description": "How to interpret each incoming frame.",
+      "$ref": "#/$defs/WsMessageFormat",
+      "default": "json"
+    },
+    "on_parse_error": {
+      "description": "In `Json` mode, what to do when a frame is not valid JSON.",
+      "$ref": "#/$defs/OnParseError",
+      "default": "fail"
+    },
+    "envelope": {
+      "description": "`false` (default) emits the record raw; `true` wraps it as\n`{ data, received_at, url }`.",
+      "type": "boolean",
+      "default": false
+    },
+    "ping_interval": {
+      "description": "If set, send a WebSocket Ping frame on this interval (seconds) to keep\nthe connection alive through proxies/load balancers.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "max_messages": {
+      "description": "Stop after this many messages. At least one of `max_messages` /\n`idle_timeout` must be set.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "idle_timeout": {
+      "description": "Stop after this many seconds with no message. The idle clock keeps\nticking across reconnect gaps, so it also caps a connection outage.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "reconnect": {
+      "description": "Reconnect on transport error / non-1000 close.",
+      "type": "boolean",
+      "default": false
+    },
+    "reconnect_backoff": {
+      "description": "Base wait (seconds) for reconnect backoff. Default 1s.\n\nRetries grow **exponentially with jitter** from this base and are\ncapped, so a dead endpoint is not dialled at a fixed rate forever.\nSet it to the delay you want before the *first* retry.\nAlso accepted as `reconnect_initial_backoff` — the gRPC source's\nspelling for the same knob (#654 M20).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 1,
+      "x-faucet-unit": "seconds"
+    },
+    "reconnect_max_attempts": {
+      "description": "Cap on *consecutive* failed reconnects (resets on a received data\nframe — a handshake the server accepts and then closes still counts). `None` = unlimited (then `idle_timeout` is the natural cap).\n\nSpelled `reconnect_max_attempts` on the wire, matching the gRPC\nsource's `reconnect_*` prefix; the historical `max_reconnect_attempts`\nstays accepted as an alias (#654 M20). The prefix used to be reversed\nbetween the two connectors, so a user who learned one spelling had the\nother silently ignored and reconnected without a bound.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "max_message_bytes": {
+      "description": "Bound the max WebSocket message/frame size (bytes) to prevent runaway\nmemory. `None` = tungstenite default (64 MiB message / 16 MiB frame).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "x-faucet-caller-max": 67108864
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). Default\n[`DEFAULT_BATCH_SIZE`]. `0` drains the entire run window into a single\npage (same sentinel as the Kafka source).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "connect_timeout": {
+      "description": "Seconds allowed for the TCP connect + upgrade handshake and for sending\nthe subscribe frames (default 30). Expiry counts as a connect failure,\nso `reconnect` retries it.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "url"
+  ],
+  "x-faucet-aliases": [
+    "max_reconnect_attempts",
+    "reconnect_initial_backoff"
+  ],
+  "$defs": {
+    "AuthSpec": {
+      "description": "A connector's `auth:` field: **either** an inline auth definition `A`\n(the `{ type, config }` shape), **or** a `{ ref: <name> }` reference to a\nshared provider defined in the top-level `auth:` catalog.\n\n`ref` is mutually exclusive with inline fields — supplying both is a\ndeserialization error.",
+      "anyOf": [
+        {
+          "description": "Inline auth, spelled out on the connector.",
+          "$ref": "#/$defs/WebsocketAuth"
+        },
+        {
+          "description": "A reference to a shared provider in the top-level `auth:` catalog.",
+          "$ref": "#/$defs/AuthReference"
+        }
+      ],
+      "x-faucet-union": "key:ref"
+    },
+    "WebsocketAuth": {
+      "description": "Authentication for the WebSocket upgrade request.",
+      "oneOf": [
+        {
+          "description": "No authentication (default).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "`Authorization: Bearer <token>`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bearer"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The token.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Arbitrary request headers.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "custom"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "headers": {
+                  "description": "Header name to value; each is sent on the upgrade request.",
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "headers"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "AuthReference": {
+      "description": "A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`\ncatalog. The only permitted key is `ref`.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Name of the provider in the top-level `auth:` catalog.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    },
+    "WsMessageFormat": {
+      "description": "How each incoming frame is converted into a record.",
+      "oneOf": [
+        {
+          "description": "Parse the frame payload as JSON (default).",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "Emit the frame payload as a UTF-8 string (lossy for invalid UTF-8).",
+          "type": "string",
+          "const": "raw_string"
+        },
+        {
+          "description": "Base64-encode the frame payload as a string.",
+          "type": "string",
+          "const": "binary"
+        }
+      ]
+    },
+    "OnParseError": {
+      "description": "What to do when a `Json`-mode frame is not valid JSON.",
+      "oneOf": [
+        {
+          "description": "Abort the run with a [`FaucetError::Source`] (default).",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Log a warning and drop the frame.",
+          "type": "string",
+          "const": "skip"
+        }
+      ]
+    }
+  }
+}

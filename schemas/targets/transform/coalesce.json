@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CoalesceConfig",
+  "type": "object",
+  "properties": {
+    "field": {
+      "description": "Target field to fill when missing or null.",
+      "type": "string"
+    },
+    "default": {
+      "description": "Literal default value. Mutually exclusive with `from`.",
+      "x-faucet-opaque": "default value of any JSON type"
+    },
+    "from": {
+      "description": "Fallback keys; the first non-null wins. Mutually exclusive with `default`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "treat_empty_string_as_null": {
+      "description": "Treat an empty string as null. Default: `false`.",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "required": [
+    "field"
+  ]
+}

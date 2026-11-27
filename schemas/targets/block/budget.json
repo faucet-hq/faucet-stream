@@ -1,0 +1,44 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "max_records": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Most records the run's destinations may accept, all rows together. A\npage that would cross it is refused whole and the run fails with\n`budget_exceeded`."
+    },
+    "max_bytes": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Most estimated serialized bytes the sink may accept (same estimate as\nusage accounting). Refused whole at the page that would cross it."
+    },
+    "max_duration_secs": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Longest the run may take, measured from its start. Past it the run is cancelled\ncooperatively (stops at the next page boundary, flushes) and fails\nwith `budget_exceeded`.",
+      "x-faucet-unit": "seconds"
+    },
+    "allowed_sinks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Sink template names (`pipeline.sinks.*` keys) and/or connector kinds a\nrow may write to. Empty = any. Checked before anything runs."
+    }
+  },
+  "description": "A run budget.",
+  "title": "BudgetSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

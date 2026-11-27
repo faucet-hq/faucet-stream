@@ -1,0 +1,621 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AzureBlobSourceConfig",
+  "description": "Configuration for the Azure Blob source connector.",
+  "type": "object",
+  "properties": {
+    "container": {
+      "description": "Blob container / ADLS Gen2 filesystem name. Required.",
+      "type": "string"
+    },
+    "account": {
+      "description": "Storage-account name. Optional when a connection string or the\nemulator supplies it, otherwise required.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "auth": {
+      "description": "Credential source. Defaults to the environment / managed-identity\ncredential chain.",
+      "$ref": "#/$defs/AzureCredentials",
+      "default": {
+        "type": "default"
+      }
+    },
+    "endpoint": {
+      "description": "Custom blob endpoint (e.g. an Azurite emulator or a sovereign cloud).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "allow_http": {
+      "description": "Permit plaintext HTTP (required for a local Azurite emulator).",
+      "type": "boolean",
+      "default": false
+    },
+    "use_emulator": {
+      "description": "Target the Azurite storage emulator with its well-known\n`devstoreaccount1` credentials.",
+      "type": "boolean",
+      "default": false
+    },
+    "timeout_secs": {
+      "description": "Seconds one request (including reading its body) may take. Unset (the\ndefault) means no limit, since a blob body is read at the pace of the\nsink and a total deadline would cut long reads off mid-body.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "connect_timeout_secs": {
+      "description": "Seconds to wait for a connection to the storage endpoint. Defaults to 10.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 10,
+      "x-faucet-unit": "seconds"
+    },
+    "max_retries": {
+      "description": "Retries of a failed request, including resuming an interrupted body\nread. Defaults to 10.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 10
+    },
+    "retry_timeout_secs": {
+      "description": "Seconds after a request first went out during which it may still be\nretried or its body resumed. Defaults to 600. Keep it within the\nlifetime of the credential (a SAS token or bearer token), since a\nretry reuses the original request's credentials.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 600,
+      "x-faucet-unit": "seconds"
+    },
+    "prefix": {
+      "description": "Object name prefix filter. Ignored when `object_keys` is set.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "include": {
+      "description": "Glob over the whole object key selecting which listed objects to read\n(e.g. `exports/*.parquet`). Without it, folder markers and objects\nwith a `_`- or `.`-prefixed path segment below the prefix (`_SUCCESS`,\n`_temporary/`, `.crc`) are skipped; with it, exactly the matching keys\nare read.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "object_keys": {
+      "description": "Explicit object names. When set, listing is skipped and `prefix`\nis ignored.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      }
+    },
+    "file_format": {
+      "description": "File format.",
+      "$ref": "#/$defs/AzureFileFormat",
+      "default": "json_lines"
+    },
+    "max_objects": {
+      "description": "Hard cap on the number of objects read (after listing).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "concurrency": {
+      "description": "Maximum concurrent object reads (default: 10).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 10
+    },
+    "batch_size": {
+      "description": "Records per emitted `StreamPage`. `batch_size = 0` is the \"no batching\"\nsentinel and emits one page per object.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "verify_length": {
+      "description": "Verify each blob's byte length against the length the store\nadvertises, failing the read with\n[`FaucetError::Source`](faucet_core::FaucetError::Source) on a short\n(truncated) or over-long transfer. Cheap — a byte counter over a body\nthat is read anyway — so it defaults to `true`.\n\nSkipped (with a debug log, not a failure) when the store advertises no\nlength, or when it reports a non-empty `Content-Encoding`: the body on\nthe wire is then transcoded and its length legitimately differs from\nthe stored blob's.",
+      "type": "boolean",
+      "default": true
+    },
+    "verify_checksum": {
+      "description": "Not supported on Azure Blob: `object_store` exposes no `Content-MD5`\nattribute and an Azure ETag is not a content hash, so there is nothing\nto verify against. Setting it `true` is **rejected at config load**\nrather than silently ignored — see `validate()`.",
+      "type": "boolean",
+      "default": false
+    },
+    "max_object_bytes": {
+      "description": "Largest object, once decompressed, that a format read whole (JSON\narray, raw text, CSV, XML, Excel, Avro, ORC, buffered Parquet) may\nreach; a larger one fails with an error instead of exhausting memory.\nIt also bounds one line of a streamed JSON Lines blob, so a blob with\nno newline fails the same way. Default 2 GiB.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 2147483648
+    },
+    "max_decoded_bytes": {
+      "description": "Most bytes one object may decode to in memory where a format can\nexpand past its input: an Avro file's records (per batch where the file\nstreams), an Excel workbook's parts and shared strings. A file past it\nfails with an error instead of exhausting memory. Default 64 ×\n`max_object_bytes`, at most 16 GiB.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "compression": {
+      "description": "Compression codec applied to each downloaded object. Defaults to\n[`CompressionConfig::Auto`](faucet_core::CompressionConfig::Auto) — the\ncodec is resolved per-object-key, so a single source can read a mix of\ncompressed and uncompressed objects. Requires the crate-local\n`compression` feature.",
+      "$ref": "#/$defs/CompressionConfig",
+      "default": "auto"
+    },
+    "csv": {
+      "description": "CSV dialect, used when `file_format: csv` (#604).",
+      "$ref": "#/$defs/CsvOptions",
+      "default": {
+        "delimiter": ",",
+        "has_headers": true,
+        "quote": "\"",
+        "on_unknown_field": "widen"
+      }
+    },
+    "excel": {
+      "description": "Worksheet selection, used when `file_format: xlsx` (#604).",
+      "$ref": "#/$defs/ExcelOptions",
+      "default": {
+        "header_row": 0
+      }
+    },
+    "xml": {
+      "description": "Record framing, used when `file_format: xml` (#604).",
+      "$ref": "#/$defs/XmlOptions",
+      "default": {
+        "record_element": "record",
+        "root_element": "records"
+      }
+    },
+    "avro": {
+      "description": "Reader schema, used when `file_format: avro` (#719).",
+      "$ref": "#/$defs/AvroOptions",
+      "default": {
+        "codec": "null"
+      }
+    },
+    "orc": {
+      "description": "Column projection, used when `file_format: orc` (#719).",
+      "$ref": "#/$defs/OrcOptions",
+      "default": {}
+    },
+    "parquet": {
+      "description": "Column projection, used when `file_format: parquet` (#777).",
+      "$ref": "#/$defs/ParquetReadOptions",
+      "default": {}
+    }
+  },
+  "required": [
+    "container"
+  ],
+  "$defs": {
+    "AzureCredentials": {
+      "description": "Credential source for an Azure storage client.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by every\nfaucet connector, e.g.\n`{ type: account_key, config: { account_key: \"…\" } }`.",
+      "oneOf": [
+        {
+          "description": "Shared storage-account access key (the primary/secondary key).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "account_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "account_key": {
+                  "description": "Base64 account key.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "account_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Shared-access-signature token (with or without a leading `?`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sas_token"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "sas_token": {
+                  "description": "SAS token string.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sas_token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Full storage connection string\n(`DefaultEndpointsProtocol=…;AccountName=…;AccountKey=…;…`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "connection_string"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "connection_string": {
+                  "description": "Connection string. Its endpoints (`BlobEndpoint=`, or the account\nhost built from `AccountName=` / `EndpointSuffix=`) are checked\nlike a URL by a host that confines configs.",
+                  "type": "string",
+                  "x-faucet-resource": "url",
+                  "x-faucet-url-syntax": "azure-conn"
+                }
+              },
+              "required": [
+                "connection_string"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Azure Managed Identity (IMDS). For a user-assigned identity, set\n`client_id`; leave it unset for the system-assigned identity.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "managed_identity"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "client_id": {
+                  "description": "Optional user-assigned managed-identity client id.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Azure AD service principal (client credentials).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_principal"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "client_id": {
+                  "description": "Application (client) id.",
+                  "type": "string"
+                },
+                "client_secret": {
+                  "description": "Client secret.",
+                  "type": "string"
+                },
+                "tenant_id": {
+                  "description": "Directory (tenant) id.",
+                  "type": "string"
+                },
+                "authority_host": {
+                  "description": "Azure AD authority host the token request goes to, for a sovereign\nor private cloud (`https://login.microsoftonline.us`,\n`https://login.chinacloudapi.cn`). Unset uses `AZURE_AUTHORITY_HOST`\nfrom the environment, else the public cloud\n(`https://login.microsoftonline.com`). Must be `https://`; plain\n`http://` is accepted only for a loopback host.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-faucet-resource": "url"
+                }
+              },
+              "required": [
+                "client_id",
+                "client_secret",
+                "tenant_id"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "`DefaultAzureCredential`-style resolution: the object-store builder's\ndefault chain (environment variables, workload identity, managed\nidentity, Azure CLI), honouring `AZURE_*` env vars. This is the default.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "AzureFileFormat": {
+      "description": "Format of objects stored in the container.",
+      "oneOf": [
+        {
+          "description": "Each line in the object is a separate JSON record.",
+          "type": "string",
+          "const": "json_lines"
+        },
+        {
+          "description": "The entire object is a JSON array of records.",
+          "type": "string",
+          "const": "json_array"
+        },
+        {
+          "description": "Each object becomes a single record with `\"key\"` and `\"content\"` fields.",
+          "type": "string",
+          "const": "raw_text"
+        },
+        {
+          "description": "Delimited text, decoded through [`faucet_core::file_format`] so the\nrecords match what every other connector produces for the same file.\nDialect from [`csv`](AzureBlobSourceConfig::csv). Requires\n`file-format-csv` (#604).",
+          "type": "string",
+          "const": "csv"
+        },
+        {
+          "description": "XML, decoded to the compact element→object mapping. The repeated\nelement is named by [`xml`](AzureBlobSourceConfig::xml). Requires\n`file-format-xml` (#604).",
+          "type": "string",
+          "const": "xml"
+        },
+        {
+          "description": "An Excel workbook. Sheet and header row from\n[`excel`](AzureBlobSourceConfig::excel). **Buffered whole** — a\nworkbook is a zip container whose directory sits at the end. Requires\n`file-format-excel` (#604).",
+          "type": "string",
+          "const": "xlsx"
+        },
+        {
+          "description": "Apache Avro Object Container Files. Each blob's embedded writer\nschema is resolved against [`avro.schema`](AzureBlobSourceConfig::avro) when set, else\nagainst the first blob's schema, so the prefix reads as one shape.\nJoins the columnar path with the `arrow` feature. Requires\n`file-format-avro` (#719).",
+          "type": "string",
+          "const": "avro"
+        },
+        {
+          "description": "Apache ORC, projected by [`orc.columns`](AzureBlobSourceConfig::orc). **Buffered\nwhole** (the footer sits at the end) and decoded stripe by stripe;\njoins the columnar path. Requires `file-format-orc` (#719).",
+          "type": "string",
+          "const": "orc"
+        },
+        {
+          "description": "Apache Parquet, projected by [`parquet.columns`](AzureBlobSourceConfig::parquet).\n**Buffered whole** (the footer sits at the end); joins the columnar\npath. Requires the `arrow` feature (#777).",
+          "type": "string",
+          "const": "parquet"
+        }
+      ]
+    },
+    "CompressionConfig": {
+      "description": "User-facing compression config. Defaults to [`Auto`](Self::Auto).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "none",
+            "gzip",
+            "zstd"
+          ]
+        },
+        {
+          "description": "Detect from filename suffix: `.gz` → Gzip, `.zst` → Zstd, anything else → None.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "CsvOptions": {
+      "description": "CSV dialect.",
+      "type": "object",
+      "properties": {
+        "delimiter": {
+          "description": "Field separator. A single character; `\"\\t\"` is accepted for tabs.",
+          "type": "string",
+          "default": ","
+        },
+        "has_headers": {
+          "description": "Whether the first row names the fields. When false, fields are named\n`column_0`, `column_1`, … — the same fallback the REST source and the\n`csv` connector already use. On write it decides whether a header row\nis written. `write_headers` is a deprecated name for it.",
+          "type": "boolean",
+          "default": true
+        },
+        "quote": {
+          "description": "Quote character. A single byte; default `\"`.",
+          "type": "string",
+          "default": "\""
+        },
+        "flexible": {
+          "description": "Whether rows may have a different number of fields than the header.\n`false` fails the read on the first ragged row, naming its line; `true`\nkeeps the fields the row has. Unset, each connector picks: the `file`\nsource is strict, the object-store sources and the REST source are\nlenient.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "null_values": {
+          "description": "Cell values read as `null` instead of a string (e.g. `[\"\", \"NULL\"]`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "on_unknown_field": {
+          "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
+          "$ref": "#/$defs/CsvUnknownField",
+          "default": "widen"
+        }
+      },
+      "additionalProperties": false,
+      "x-faucet-aliases": [
+        "write_headers"
+      ]
+    },
+    "CsvUnknownField": {
+      "description": "What a CSV writer does with a field that is not in the header.",
+      "oneOf": [
+        {
+          "description": "Add it as a new column; earlier rows get an empty cell for it.",
+          "type": "string",
+          "const": "widen"
+        },
+        {
+          "description": "Fix the header from the first page and drop the field, logging a\nwarning once per field.",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "Fix the header from the first page and fail the write naming the field.",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    },
+    "ExcelOptions": {
+      "description": "Excel worksheet selection.",
+      "type": "object",
+      "properties": {
+        "sheet": {
+          "description": "Worksheet name, or an index as a string. Default: the first sheet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header_row": {
+          "description": "0-based row supplying the field names.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "XmlOptions": {
+      "description": "XML record framing.\n\nXML has no canonical record boundary, so one must be declared. On read,\n`record_element` names the repeated element; without it the decoder falls\nback to \"the document's root children\", which is right for the common\n`<rows><row/>…</rows>` shape and wrong often enough that naming the element\nis recommended in the docs.",
+      "type": "object",
+      "properties": {
+        "record_element": {
+          "description": "Element that delimits one record. Read: select these. Write: wrap each\nrecord in one.",
+          "type": "string",
+          "default": "record"
+        },
+        "root_element": {
+          "description": "Document element wrapping the records. Write only.",
+          "type": "string",
+          "default": "records"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AvroOptions": {
+      "description": "Avro read/write options.",
+      "type": "object",
+      "properties": {
+        "schema": {
+          "description": "An Avro schema (the JSON form: an object, an array for a union, or a\nprimitive name). On a **source** it is the *reader* schema every file\nis resolved against — projection, aliases, defaults for added fields.\nOn a **sink** it is the *writer* schema; without it the schema is\ninferred from the records.",
+          "x-faucet-opaque": "Avro schema document"
+        },
+        "codec": {
+          "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
+          "$ref": "#/$defs/AvroCodec",
+          "default": "null"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AvroCodec": {
+      "description": "Block compression for written files.",
+      "oneOf": [
+        {
+          "description": "Uncompressed blocks — the Avro default and the most portable.",
+          "type": "string",
+          "const": "null"
+        },
+        {
+          "description": "Raw deflate (RFC 1951), readable by every Avro implementation.",
+          "type": "string",
+          "const": "deflate"
+        },
+        {
+          "description": "Snappy with the per-block CRC-32 the spec requires.",
+          "type": "string",
+          "const": "snappy"
+        },
+        {
+          "description": "Zstandard.",
+          "type": "string",
+          "const": "zstd"
+        }
+      ]
+    },
+    "OrcOptions": {
+      "description": "ORC read options.",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "description": "Top-level columns to read, in file order. Default: every column. A\nname the file does not have is an error, not an empty column.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ParquetReadOptions": {
+      "description": "Parquet reader options (the `parquet:` block of an object-store source).",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "description": "Decode only these top-level columns. A name missing from an object is\nan error naming the object and its columns. Unset: every column.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

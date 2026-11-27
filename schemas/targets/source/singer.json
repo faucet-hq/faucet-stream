@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SingerSourceConfig",
+  "description": "Configuration for the Singer tap bridge source.\n\nRuns an external [Singer](https://www.singer.io/) tap executable and adapts\nits stdout message stream into faucet records. **v0 is single-stream only**:\nexactly the stream named by [`stream`](Self::stream) is emitted; RECORD\nmessages for other streams are ignored.",
+  "type": "object",
+  "properties": {
+    "executable": {
+      "description": "The tap executable to run (looked up on `PATH`, or an absolute path),\ne.g. `tap-github` or `/opt/taps/tap-csv`.",
+      "type": "string",
+      "x-faucet-resource": "command"
+    },
+    "args": {
+      "description": "Extra positional/flag arguments appended after faucet's own\n`--config` / `--catalog` / `--state` flags.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "tap_config": {
+      "description": "The tap's configuration object. faucet's loader has already resolved any\n`${secret:…}` references before this reaches the source; it is\nmaterialized to a private temp file and passed as `--config`.",
+      "default": null,
+      "x-faucet-opaque": "the tap's own configuration object"
+    },
+    "catalog": {
+      "description": "Optional Singer catalog object, passed as `--catalog` when present.\nSelects streams/fields; required by most SDK-based taps.",
+      "default": null,
+      "x-faucet-opaque": "Singer catalog document"
+    },
+    "stream": {
+      "description": "The single stream to emit records for. RECORD messages for any other\nstream are dropped (v0 is single-stream).",
+      "type": "string"
+    },
+    "state_key": {
+      "description": "State-store key for the resume bookmark. Defaults to\n`singer:{executable}:{stream}` when unset.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "flush_on_state": {
+      "description": "Flush the current page whenever the tap emits a STATE message (so the\npipeline can checkpoint at the tap's own commit points). Default `true`.",
+      "type": "boolean",
+      "default": true
+    },
+    "idle_timeout_secs": {
+      "description": "Abort the run if no line arrives from the tap within this many seconds\n(default 3600). `null` waits indefinitely — a stalled tap then hangs\nthe run.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "default": 3600,
+      "x-faucet-unit": "seconds"
+    },
+    "max_line_bytes": {
+      "description": "Longest tap output line accepted, in bytes (default 64 MiB). A longer\nline — a huge RECORD, or binary output with no newline — fails the run\ninstead of exhausting memory.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 67108864
+    },
+    "on_malformed": {
+      "description": "How to handle a line that is not a Singer message. Default\n[`MalformedPolicy::Skip`]. A broken `RECORD` / `STATE` / `SCHEMA`\nmessage always fails the run.",
+      "$ref": "#/$defs/MalformedPolicy",
+      "default": "skip"
+    },
+    "inherit_env": {
+      "description": "Which of faucet's environment variables the tap receives: `true`\n(default) the whole environment, `false` only `PATH`, `HOME`, `LANG`,\n`LC_ALL` and `TMPDIR`, or a list of variable names passed on top of\nthat baseline. Set it to keep faucet's own credentials away from the tap.",
+      "$ref": "#/$defs/InheritEnv",
+      "default": true
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "executable",
+    "stream"
+  ],
+  "$defs": {
+    "MalformedPolicy": {
+      "description": "What to do when the tap emits a line that is not a Singer message (plain\ntext, a JSON log line without a `type`). A `RECORD`, `STATE` or `SCHEMA`\nmessage that cannot be read always fails the run, whatever this says:\nskipping it would lose a row or checkpoint past it.",
+      "oneOf": [
+        {
+          "description": "Log the line at `warn` and continue (default).",
+          "type": "string",
+          "const": "skip"
+        },
+        {
+          "description": "Abort the run with a [`faucet_core::FaucetError::Source`].",
+          "type": "string",
+          "const": "fail"
+        }
+      ]
+    },
+    "InheritEnv": {
+      "description": "The `inherit_env` setting of a Singer tap or target.\n\n`true` (the default) passes faucet's whole environment, as a shell would.\n`false` passes only [`BASELINE_ENV`], keeping credentials faucet holds in\nits environment (cloud keys, vault tokens, server secrets) away from the\nsubprocess. A list passes the baseline plus the named variables.",
+      "anyOf": [
+        {
+          "description": "`true` inherits everything; `false` only the baseline.",
+          "type": "boolean"
+        },
+        {
+          "description": "The baseline plus these variable names.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    }
+  }
+}

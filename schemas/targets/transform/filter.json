@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FilterConfig",
+  "type": "object",
+  "properties": {
+    "path": {
+      "description": "JSONPath subset: bare key, dot path, or bracketed string key.",
+      "type": "string",
+      "x-faucet-format": "jsonpath"
+    },
+    "op": {
+      "description": "One of `eq`, `ne`, `exists`, `in`, `not_in`.",
+      "$ref": "#/$defs/FilterOp"
+    },
+    "value": {
+      "description": "Required for `eq`/`ne`/`in`/`not_in`. For `in`/`not_in`, must be an array.",
+      "x-faucet-opaque": "comparison value of any JSON type; an array for `in` / `not_in`"
+    }
+  },
+  "required": [
+    "path",
+    "op"
+  ],
+  "$defs": {
+    "FilterOp": {
+      "description": "Comparison operator for [`FilterSpec`].",
+      "oneOf": [
+        {
+          "description": "`path == value` (JSON equality; missing path → false).",
+          "type": "string",
+          "const": "eq"
+        },
+        {
+          "description": "`path != value` (JSON inequality; missing path → true).",
+          "type": "string",
+          "const": "ne"
+        },
+        {
+          "description": "`path` is present and non-null.",
+          "type": "string",
+          "const": "exists"
+        },
+        {
+          "description": "`path`'s value is a member of `value` (must be an array).\nMissing path → false.",
+          "type": "string",
+          "const": "in"
+        },
+        {
+          "description": "`path`'s value is NOT a member of `value` (must be an array).\nMissing path → true.",
+          "type": "string",
+          "const": "not_in"
+        }
+      ]
+    }
+  }
+}

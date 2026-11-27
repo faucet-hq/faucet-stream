@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "StdoutSinkConfig",
+  "description": "Configuration for the stdout/stderr sink.",
+  "type": "object",
+  "properties": {
+    "destination": {
+      "description": "Which standard stream to write to.",
+      "$ref": "#/$defs/StdStream",
+      "default": "stdout"
+    },
+    "format": {
+      "description": "Output format.",
+      "$ref": "#/$defs/StdoutFormat",
+      "default": "json_lines"
+    },
+    "flush_per_record": {
+      "description": "Flush the underlying writer after every record instead of at batch boundaries.\nTradeoff: lower latency for live preview, slightly lower throughput.",
+      "type": "boolean",
+      "default": false
+    },
+    "max_records": {
+      "description": "Stop writing after this many records have been emitted. Subsequent\n`write_batch` calls become no-ops. `None` means unlimited.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": null
+    },
+    "batch_size": {
+      "description": "Records per upstream [`StreamPage`](faucet_core::StreamPage). The\nstdout sink writes records to the chosen standard stream one at a time\nthrough a buffered writer, so this field has **no behavioural impact**\nat the sink — it is exposed purely for config parity across every sink\nin the workspace. Defaults to [`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` (the \"no batching\" sentinel) and any positive value\nproduce byte-for-byte identical output for this sink: each record is\nserialised and written individually regardless of how upstream chunked\nthe page.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "StdStream": {
+      "description": "Which standard stream to write records to.",
+      "oneOf": [
+        {
+          "description": "Standard output (default). Honors shell redirection.",
+          "type": "string",
+          "const": "stdout"
+        },
+        {
+          "description": "Standard error. Useful when stdout is reserved for piping pipeline output.",
+          "type": "string",
+          "const": "stderr"
+        }
+      ]
+    },
+    "StdoutFormat": {
+      "description": "How each record should be serialized before writing.",
+      "oneOf": [
+        {
+          "description": "One compact JSON object per line (default — matches JSONL format).",
+          "type": "string",
+          "const": "json_lines"
+        },
+        {
+          "description": "Indented JSON, separated by newlines. Easier to read but not a single-line format.",
+          "type": "string",
+          "const": "pretty_json"
+        },
+        {
+          "description": "Tab-separated values, with each record's keys sorted alphabetically.\nScalars are emitted as-is; nested objects/arrays are emitted as compact JSON.",
+          "type": "string",
+          "const": "tsv"
+        },
+        {
+          "description": "RFC-4180 comma-separated values, with each record's keys sorted\nalphabetically. Same column-resolution as [`StdoutFormat::Tsv`] (one\nline per record, keys sorted, no header row); values containing commas,\nquotes, or newlines are properly quoted. Nested objects/arrays are\nemitted as compact JSON.",
+          "type": "string",
+          "const": "csv"
+        }
+      ]
+    }
+  }
+}

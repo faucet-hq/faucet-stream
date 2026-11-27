@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ZipColumnsSpec",
+  "description": "User-facing `zip_columns` config.",
+  "type": "object",
+  "properties": {
+    "columns_path": {
+      "description": "JSONPath to the column **names**. Point it at the name of each column\ndescriptor (`columns[*].name`) or at a plain array of strings\n(`columns`). Every matched value must be a string. Set exactly one of\n`columns_path` or `groups`.",
+      "type": "string",
+      "x-faucet-format": "jsonpath"
+    },
+    "rows_path": {
+      "description": "JSONPath to the **rows**. With `columns_path`, an array of positional\nvalue-arrays (`rows` or `rows[*]`), each exactly as wide as the column\nlist. With `groups`, the row objects (`rows[*]`).",
+      "type": "string",
+      "x-faucet-format": "jsonpath"
+    },
+    "groups": {
+      "description": "Column groups (#746): each row object holds several positional cell\narrays, each named by its own header list (a `runReport`-style\n`dimensionValues` / `metricValues` pair). Every group is zipped on its own and\nthe results are merged into one record; two groups naming the same\ncolumn is an error.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ColumnGroupSpec"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "rows_path"
+  ],
+  "$defs": {
+    "ColumnGroupSpec": {
+      "description": "One positional column group of a [`ZipColumnsSpec`].",
+      "type": "object",
+      "properties": {
+        "from": {
+          "description": "Field (dot path) of each row holding this group's cell array\n(`dimensionValues`). A row without it fails the page.",
+          "type": "string"
+        },
+        "header": {
+          "description": "JSONPath, evaluated against the **record**, to this group's header list\n(`$.dimensionHeaders[*].name`, or `$.dimensionHeaders[*]` with\n`header_label`).",
+          "type": "string"
+        },
+        "header_label": {
+          "description": "Field of each header object to use as the column name, when `header`\nmatches objects rather than strings.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "description": "Field (dot path) of each cell holding the value (`value`). Omit when\nthe cells are the values themselves. A cell without it yields `null`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from",
+        "header"
+      ]
+    }
+  }
+}

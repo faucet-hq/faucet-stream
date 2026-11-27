@@ -1,0 +1,437 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "IcebergSourceConfig",
+  "description": "Configuration for the Apache Iceberg source.\n\nReads an Iceberg table through a REST / Glue / SQL / HMS catalog (the same\ncatalog block as the Iceberg sink) with column projection, a pushed-down\nrow filter, time travel, and incremental reads between snapshots.",
+  "type": "object",
+  "properties": {
+    "catalog": {
+      "description": "Catalog type and connection settings.",
+      "$ref": "#/$defs/CatalogConfig"
+    },
+    "table": {
+      "description": "Table to read, as `namespace.table` (multi-level namespaces are\ndot-separated: `lake.analytics.events`).",
+      "type": "string"
+    },
+    "columns": {
+      "description": "Columns to read (projection). Empty reads every column.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "filter": {
+      "description": "Row filter pushed down to the scan, e.g.\n`status = 'active' and (amount >= 10 or vip is not null)`.\n\nOperators: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `in (…)`,\n`not in (…)`, `is null`, `is not null`, `starts_with`,\n`not starts_with`, combined with `and` / `or` / `not` and parentheses.\nLiterals are numbers, `'strings'`, `true` / `false`; dates and\ntimestamps are written as strings and typed against the column.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "snapshot_id": {
+      "description": "Time travel: read this snapshot id instead of the current one.\n`mode: full` only; mutually exclusive with `as_of_timestamp`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "default": null
+    },
+    "as_of_timestamp": {
+      "description": "Time travel: read the snapshot that was current at this RFC 3339\ninstant (e.g. `2026-01-31T00:00:00Z`). `mode: full` only.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "batch_size": {
+      "description": "Arrow batch size (rows per page). `0` emits one page per snapshot read.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "concurrency": {
+      "description": "Data files read concurrently.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 4
+    },
+    "mode": {
+      "description": "`full` (default) re-reads the table each run; `incremental` reads only\ndata appended since the bookmarked snapshot.",
+      "$ref": "#/$defs/ReadMode",
+      "default": "full"
+    },
+    "on_rewrite": {
+      "description": "Incremental only: reaction to an `overwrite` / `delete` snapshot since\nthe bookmark.",
+      "$ref": "#/$defs/OnRewrite",
+      "default": "fail"
+    },
+    "on_expired": {
+      "description": "Incremental only: reaction to a bookmarked snapshot that has expired.",
+      "$ref": "#/$defs/OnExpired",
+      "default": "fail"
+    },
+    "credential_refresh_secs": {
+      "description": "When the catalog vends the storage credentials: take fresh ones during\na read once they are this many seconds old (default `300`), by loading\nthe table again. The data files already being read finish first, so\nthe credentials must live longer than this plus the time those files\ntake. `0` takes fresh credentials before every data file, one file at a\ntime (for tests and diagnosis). Ignored for credentials the catalog did\nnot vend.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "catalog",
+    "table"
+  ],
+  "$defs": {
+    "CatalogConfig": {
+      "description": "Iceberg catalog type and its connection settings.\n\nUses serde's internally-tagged enum: the JSON/YAML `type` key selects the\nvariant. Each variant carries the same inner fields (`uri`, `warehouse`,\n`credential`, `properties`); the relevant set differs per catalog type and\nis documented in each variant.\n\n| Variant | Cargo feature required   |\n|---------|--------------------------|\n| `rest`  | `catalog-rest` (default) |\n| `glue`  | `catalog-glue`           |\n| `sql`   | `catalog-sql`            |\n| `hms`   | `catalog-hms`            |",
+      "oneOf": [
+        {
+          "description": "Apache Iceberg REST catalog. `uri` is the catalog endpoint; `credential`\nbecomes the REST bearer token.",
+          "type": "object",
+          "properties": {
+            "uri": {
+              "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "url"
+            },
+            "warehouse": {
+              "description": "Object-storage warehouse root, e.g. `s3://lake/warehouse`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "path"
+            },
+            "credential": {
+              "description": "REST bearer token or other catalog-specific credential.\n\nRedacted in `Debug` output — never logged.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "properties": {
+              "description": "Arbitrary catalog properties passed through to the catalog builder\nand the warehouse file IO (e.g. S3 region, endpoint, access key).\nKeys that name an endpoint (`*endpoint*`, `*uri`, `*url`, a proxy,\n`gcs.service.host`, `gcs.service.path`) or a local file (`*-file`, `*_file`, `*.file`,\n`warehouse`) are checked like the typed fields by a host that confines\nconfigs (`faucet serve`).",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "x-faucet-resource-keys": {
+                "*endpoint*": "url",
+                "*uri": "url",
+                "*url": "url",
+                "*proxy*": "url",
+                "gcs.service.host": "url",
+                "gcs.service.path": "url",
+                "*-file": "path",
+                "*_file": "path",
+                "*.file": "path",
+                "warehouse": "path"
+              }
+            },
+            "access_delegation": {
+              "description": "REST catalog only: how the catalog should give faucet access to table\nstorage. `vended_credentials` asks for short-lived storage credentials\nwith each table (it sends `X-Iceberg-Access-Delegation:\nvended-credentials`). A catalog that hands them out unasked needs no\nsetting. Refused on the `glue`, `sql` and `hms` catalogs.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AccessDelegation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "rest"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "AWS Glue catalog. `warehouse` is the S3 root; AWS credentials are\nsupplied via `properties` or the default AWS credential chain.",
+          "type": "object",
+          "properties": {
+            "uri": {
+              "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "url"
+            },
+            "warehouse": {
+              "description": "Object-storage warehouse root, e.g. `s3://lake/warehouse`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "path"
+            },
+            "credential": {
+              "description": "REST bearer token or other catalog-specific credential.\n\nRedacted in `Debug` output — never logged.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "properties": {
+              "description": "Arbitrary catalog properties passed through to the catalog builder\nand the warehouse file IO (e.g. S3 region, endpoint, access key).\nKeys that name an endpoint (`*endpoint*`, `*uri`, `*url`, a proxy,\n`gcs.service.host`, `gcs.service.path`) or a local file (`*-file`, `*_file`, `*.file`,\n`warehouse`) are checked like the typed fields by a host that confines\nconfigs (`faucet serve`).",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "x-faucet-resource-keys": {
+                "*endpoint*": "url",
+                "*uri": "url",
+                "*url": "url",
+                "*proxy*": "url",
+                "gcs.service.host": "url",
+                "gcs.service.path": "url",
+                "*-file": "path",
+                "*_file": "path",
+                "*.file": "path",
+                "warehouse": "path"
+              }
+            },
+            "access_delegation": {
+              "description": "REST catalog only: how the catalog should give faucet access to table\nstorage. `vended_credentials` asks for short-lived storage credentials\nwith each table (it sends `X-Iceberg-Access-Delegation:\nvended-credentials`). A catalog that hands them out unasked needs no\nsetting. Refused on the `glue`, `sql` and `hms` catalogs.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AccessDelegation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "glue"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "SQL-backed catalog (e.g. JDBC/postgres). `uri` is the connection string.",
+          "type": "object",
+          "properties": {
+            "uri": {
+              "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "url"
+            },
+            "warehouse": {
+              "description": "Object-storage warehouse root, e.g. `s3://lake/warehouse`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "path"
+            },
+            "credential": {
+              "description": "REST bearer token or other catalog-specific credential.\n\nRedacted in `Debug` output — never logged.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "properties": {
+              "description": "Arbitrary catalog properties passed through to the catalog builder\nand the warehouse file IO (e.g. S3 region, endpoint, access key).\nKeys that name an endpoint (`*endpoint*`, `*uri`, `*url`, a proxy,\n`gcs.service.host`, `gcs.service.path`) or a local file (`*-file`, `*_file`, `*.file`,\n`warehouse`) are checked like the typed fields by a host that confines\nconfigs (`faucet serve`).",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "x-faucet-resource-keys": {
+                "*endpoint*": "url",
+                "*uri": "url",
+                "*url": "url",
+                "*proxy*": "url",
+                "gcs.service.host": "url",
+                "gcs.service.path": "url",
+                "*-file": "path",
+                "*_file": "path",
+                "*.file": "path",
+                "warehouse": "path"
+              }
+            },
+            "access_delegation": {
+              "description": "REST catalog only: how the catalog should give faucet access to table\nstorage. `vended_credentials` asks for short-lived storage credentials\nwith each table (it sends `X-Iceberg-Access-Delegation:\nvended-credentials`). A catalog that hands them out unasked needs no\nsetting. Refused on the `glue`, `sql` and `hms` catalogs.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AccessDelegation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "sql"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Hive Metastore catalog. `uri` is the Thrift endpoint\n(`thrift://hms:9083`).",
+          "type": "object",
+          "properties": {
+            "uri": {
+              "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "url"
+            },
+            "warehouse": {
+              "description": "Object-storage warehouse root, e.g. `s3://lake/warehouse`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "path"
+            },
+            "credential": {
+              "description": "REST bearer token or other catalog-specific credential.\n\nRedacted in `Debug` output — never logged.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "properties": {
+              "description": "Arbitrary catalog properties passed through to the catalog builder\nand the warehouse file IO (e.g. S3 region, endpoint, access key).\nKeys that name an endpoint (`*endpoint*`, `*uri`, `*url`, a proxy,\n`gcs.service.host`, `gcs.service.path`) or a local file (`*-file`, `*_file`, `*.file`,\n`warehouse`) are checked like the typed fields by a host that confines\nconfigs (`faucet serve`).",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "x-faucet-resource-keys": {
+                "*endpoint*": "url",
+                "*uri": "url",
+                "*url": "url",
+                "*proxy*": "url",
+                "gcs.service.host": "url",
+                "gcs.service.path": "url",
+                "*-file": "path",
+                "*_file": "path",
+                "*.file": "path",
+                "warehouse": "path"
+              }
+            },
+            "access_delegation": {
+              "description": "REST catalog only: how the catalog should give faucet access to table\nstorage. `vended_credentials` asks for short-lived storage credentials\nwith each table (it sends `X-Iceberg-Access-Delegation:\nvended-credentials`). A catalog that hands them out unasked needs no\nsetting. Refused on the `glue`, `sql` and `hms` catalogs.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AccessDelegation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "hms"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "AccessDelegation": {
+      "description": "How a REST catalog gives the client access to table storage.",
+      "oneOf": [
+        {
+          "description": "Short-lived storage credentials returned with each table.",
+          "type": "string",
+          "const": "vended_credentials"
+        }
+      ]
+    },
+    "ReadMode": {
+      "description": "How much of the table each run reads.",
+      "oneOf": [
+        {
+          "description": "Read the whole table at the selected snapshot on every run.",
+          "type": "string",
+          "const": "full"
+        },
+        {
+          "description": "Read only the data files added by `append` snapshots since the\nbookmarked snapshot. The first run (no bookmark) reads the current\nsnapshot in full; the bookmark is the last processed snapshot id.",
+          "type": "string",
+          "const": "incremental"
+        }
+      ]
+    },
+    "OnRewrite": {
+      "description": "What an incremental run does when a snapshot since the bookmark rewrote\nexisting data (`overwrite` / `delete`), or the bookmark is no longer an\nancestor of the current snapshot (a rollback).",
+      "oneOf": [
+        {
+          "description": "Fail the run with a message naming the snapshot.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Re-read the current snapshot in full and move the bookmark to it.\nRows already delivered are delivered again — pair with an upsert or\noverwrite sink.",
+          "type": "string",
+          "const": "full_refresh"
+        }
+      ]
+    },
+    "OnExpired": {
+      "description": "What an incremental run does when the bookmarked snapshot (or one between\nit and the current snapshot) has been expired from the table metadata.",
+      "oneOf": [
+        {
+          "description": "Fail the run with guidance.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Re-read the current snapshot in full and move the bookmark to it.",
+          "type": "string",
+          "const": "full_refresh"
+        }
+      ]
+    }
+  }
+}

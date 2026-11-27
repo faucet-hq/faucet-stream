@@ -1,0 +1,226 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "description": "Policy grammar version. Only `1` exists.",
+      "default": 1
+    },
+    "description": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Free-form description shown by `faucet policy`."
+    },
+    "classifications": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Classification"
+      },
+      "description": "How columns get their labels.",
+      "default": []
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PolicyRule"
+      },
+      "description": "What each label demands of a destination.",
+      "default": []
+    }
+  },
+  "description": "A data-flow policy: **classifications** (which columns carry which label)\nand **rules** (what a labelled column requires of the sink it lands in).\nDeclared once — in a policy file passed with `--policy`, in a deployment\noverlay, or as a top-level `policy:` block — and evaluated against every\npipeline before any data moves; a value detector re-checks at run time.",
+  "title": "PolicySpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Classification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string",
+          "description": "The label this classification assigns (`pii`, `finance`, `health`, …)."
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Free-form note on what the label covers. Not used when classifying."
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Exact column names (top-level or dot-path) that carry the label."
+        },
+        "field_pattern": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Regex over the column's dot-path; a match assigns the label."
+        },
+        "value_detector": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Detector"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A value detector (`email`, `credit_card`, `credit_card_loose`, `ssn`,\n`phone`, `phone_loose`, `ipv4`): a column whose values look like the\nclass carries the label. Reuses the masking detectors, so a masked\ncolumn no longer matches. A missed match lets a value through, so use\nthe `_loose` detectors when every candidate must be classified."
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "description": "One way a column earns a label: by exact name, by a regex over the column\nname, or by a value detector (run at run time over the real values, and\nstatically over a sample when one is available)."
+    },
+    "Detector": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "email",
+          "description": "RFC-5322-ish email address."
+        },
+        {
+          "type": "string",
+          "const": "credit_card",
+          "description": "13–19 digit card number (spaces/dashes allowed, or a JSON integer)\nwith a card network's prefix and length (Visa, Mastercard, Amex,\nDiscover, JCB, Diners, UnionPay, Maestro, Mir, RuPay, Troy, Verve,\nUATP), passing the Luhn check. Epoch-millisecond timestamps never\nmatch; ids that begin like a card number match about one time in ten."
+        },
+        {
+          "type": "string",
+          "const": "ssn",
+          "description": "US Social Security Number `NNN-NN-NNNN`."
+        },
+        {
+          "type": "string",
+          "const": "phone",
+          "description": "E.164 (`+` then 8–15 digits) or a North-American number written with\nseparators; a bare run of digits never matches."
+        },
+        {
+          "type": "string",
+          "const": "ipv4",
+          "description": "IPv4 dotted-quad address."
+        },
+        {
+          "type": "string",
+          "const": "phone_loose",
+          "description": "Any 10–15 digit number, `+` and separators allowed, as a string or a\nJSON integer: the broad `phone` matcher of releases before faucet-core\n1.13. Catches bare and national formats `phone` skips, at the cost of\nmatching ids and epoch timestamps."
+        },
+        {
+          "type": "string",
+          "const": "credit_card_loose",
+          "description": "Any 13–19 digit number passing the Luhn check, as a string or a JSON\ninteger: the `credit_card` matcher of releases before faucet-core 1.18.\nCatches cards outside the known networks, at the cost of matching about\none in ten long ids and epoch-millisecond timestamps."
+        }
+      ],
+      "description": "Built-in value detectors. All are anchored full-string matches. Masking\nsilently rewrites data, so a false positive is a data-quality bug, not just\nnoise: the numeric detectors (`credit_card`, `credit_card_loose`,\n`phone_loose`) can still match ids that look like the class."
+    },
+    "PolicyRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Stable rule name — named in every violation, audit entry and metric."
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Free-form note on why the rule exists. Not used when evaluating."
+        },
+        "when": {
+          "$ref": "#/$defs/RuleWhen",
+          "description": "What the rule applies to."
+        },
+        "require": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "Sink attributes a labelled column's destination must carry, each with\nits allowed values: `{ residency: [eu], environment: [prod, staging] }`.\nA sink missing the attribute violates the rule."
+        },
+        "mask": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Mask actions that satisfy the rule instead: a column masked by one of\nthese (`redact` / `hash` / `tokenize` / `partial`) may land anywhere the\nrule would otherwise refuse. Empty = masking does not satisfy the rule."
+        },
+        "deny": {
+          "type": "boolean",
+          "description": "The labelled column may not reach a matching sink at all (unless a\nlisted `mask` action applies).",
+          "default": false
+        },
+        "on_runtime": {
+          "$ref": "#/$defs/RuntimeAction",
+          "description": "What a run does when a value detector finds the label at run time in a\ncolumn the static pass could not see: fail the run before the page is\nwritten, or quarantine the offending records to the DLQ.",
+          "default": "fail"
+        }
+      },
+      "required": [
+        "name",
+        "when"
+      ],
+      "description": "A rule over one label: which sinks it applies to, and what satisfies it."
+    },
+    "RuleWhen": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "type": "string",
+          "description": "The label the rule governs."
+        },
+        "sink_kind": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Only sinks of these connector kinds (empty = every sink)."
+        },
+        "sink": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": "Only sinks whose attributes match all of these (empty = every sink) —\ne.g. `{ environment: [prod] }` to govern production destinations only."
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "description": "The scope of a rule."
+    },
+    "RuntimeAction": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "Fail the run before the page reaches the sink."
+        },
+        {
+          "type": "string",
+          "const": "quarantine",
+          "description": "Route the offending records to the DLQ; the rest of the page is written."
+        }
+      ],
+      "description": "Runtime consequence of a value-detector hit that violates a rule."
+    }
+  }
+}

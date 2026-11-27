@@ -216,6 +216,7 @@ pub enum RecordCheck {
         /// The JSON Schema document, inline. Compiled once at config load —
         /// an invalid schema fails there, not on the first page. The first
         /// validation error becomes the DLQ/abort message.
+        #[schemars(extend("x-faucet-opaque" = "JSON Schema document"))]
         schema: Value,
         /// What a failure does: `quarantine` (row to the DLQ) or `abort`.
         on_failure: OnFailure,

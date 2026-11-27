@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FieldsConfig",
+  "type": "object",
+  "properties": {
+    "fields": {
+      "description": "Top-level field names to act on.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "fields"
+  ]
+}

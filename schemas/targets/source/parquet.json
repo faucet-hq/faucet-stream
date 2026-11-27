@@ -1,0 +1,296 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ParquetSourceConfig",
+  "description": "Configuration for the Parquet source connector.",
+  "type": "object",
+  "properties": {
+    "source": {
+      "description": "Where to read Parquet from — a local file, a local glob pattern, or S3.",
+      "$ref": "#/$defs/ParquetLocation"
+    },
+    "batch_size": {
+      "description": "Arrow `RecordBatch` size used as the per-page hint when streaming.\n\nPassed verbatim to\n`ParquetRecordBatchStreamBuilder::with_batch_size`, which is itself\nonly a hint — Arrow may emit smaller batches at row-group boundaries,\nso a single emitted [`faucet_core::StreamPage`] can hold fewer rows\nthan this number. Larger values improve throughput at the cost of\nmemory.\n\n`batch_size = 0` is the \"no batching\" sentinel: the call to\n`with_batch_size` is skipped and the underlying file's native\nrow-group size drives the page cadence (one page per row-group).\nUseful for sinks like SQL `COPY` / BigQuery load jobs that prefer one\nlarge request to many small ones.\n\nDefaults to [`DEFAULT_BATCH_SIZE`].",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "columns": {
+      "description": "Optional column projection (column pruning).\n\nWhen set, only the named columns are decoded — non-projected columns\nare skipped entirely at the Parquet level, reducing I/O. Errors out\nif a name does not exist in the file's schema.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      },
+      "default": null
+    },
+    "concurrency": {
+      "description": "Maximum number of files to read concurrently for `Glob` / S3 prefix\nmodes. Ignored for single-file modes.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 4
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "source"
+  ],
+  "deprecated": true,
+  "$defs": {
+    "ParquetLocation": {
+      "description": "Where to read Parquet data from.",
+      "oneOf": [
+        {
+          "description": "A single local file path.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "description": "Path of the Parquet file.",
+              "type": "string",
+              "x-faucet-resource": "path"
+            },
+            "type": {
+              "type": "string",
+              "const": "local_path"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ]
+        },
+        {
+          "description": "A local glob pattern that expands to zero or more files. All matched\nfiles must share the same Arrow schema.",
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "description": "Glob pattern, e.g. `data/*.parquet`.",
+              "type": "string",
+              "x-faucet-resource": "path"
+            },
+            "type": {
+              "type": "string",
+              "const": "glob"
+            }
+          },
+          "required": [
+            "type",
+            "pattern"
+          ]
+        },
+        {
+          "description": "An S3 location — either a single object key, or a prefix that\nexpands to multiple objects.",
+          "type": "object",
+          "properties": {
+            "bucket": {
+              "description": "S3 bucket name.",
+              "type": "string"
+            },
+            "key": {
+              "description": "A single object key (mutually exclusive with `prefix`).",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "prefix": {
+              "description": "An object key prefix to list and read (mutually exclusive with `key`).",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "region": {
+              "description": "AWS region. `None` uses the default-region resolution chain.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "endpoint_url": {
+              "description": "Custom endpoint URL for S3-compatible services (MinIO, LocalStack, …).",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "url"
+            },
+            "credentials": {
+              "description": "How to authenticate (default: the AWS default chain, i.e. the\nidentity of the host faucet runs on). `access_key` names keys in the\nconfig; `anonymous` sends unsigned requests (public buckets).",
+              "$ref": "#/$defs/S3Credentials",
+              "default": {
+                "type": "default"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "s3"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "bucket"
+          ],
+          "deprecated": true
+        }
+      ],
+      "deprecated": true
+    },
+    "S3Credentials": {
+      "description": "How to authenticate with S3.\n\nSerializes as `{ type: <method>, config: { … } }`, the auth wire shape\nevery faucet connector shares (the Kinesis / SQS / DynamoDB connectors use\nthe same variants).",
+      "oneOf": [
+        {
+          "description": "The AWS SDK default provider chain: environment variables, shared\nconfig/credentials files, container credentials, web-identity tokens\nand the instance profile. The identity of the host faucet runs on.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A named profile from the shared AWS config/credentials files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "profile"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Profile name (as in `~/.aws/credentials`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Static access keys. Prefer `${env:…}` / secrets-manager interpolation\nover literals in config files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "AWS access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "AWS secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (for temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Assume an IAM role via STS on top of the default provider chain.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "assume_role"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "role_arn": {
+                  "description": "ARN of the role to assume.",
+                  "type": "string"
+                },
+                "session_name": {
+                  "description": "Session name recorded in CloudTrail. Defaults to `faucet-stream`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "external_id": {
+                  "description": "Optional external id for cross-account trust policies.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "role_arn"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Web-identity federation (`AWS_WEB_IDENTITY_TOKEN_FILE` +\n`AWS_ROLE_ARN`), resolved by the default chain.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "web_identity"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Unsigned requests, for public buckets.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "anonymous"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    }
+  }
+}

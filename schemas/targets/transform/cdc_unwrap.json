@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CdcUnwrapSpec",
+  "description": "Spec for [`TransformStage::CdcUnwrap`]. Normalizes a CDC change-event\nenvelope (`{op, before, after, …}`) into a flat row plus a marker field,\nso a downstream upsert sink never needs to understand CDC. A 1→0|1 stage:\nDDL/truncate events are dropped, and an event with no usable row image\nfails the run unless `on_missing_image: drop`.",
+  "type": "object",
+  "properties": {
+    "op_field": {
+      "description": "Envelope field holding the operation. Default `\"op\"`.",
+      "type": "string",
+      "default": "op"
+    },
+    "after_field": {
+      "description": "Envelope field holding the post-image. Default `\"after\"`.",
+      "type": "string",
+      "default": "after"
+    },
+    "before_field": {
+      "description": "Envelope field holding the pre-image. Default `\"before\"`.",
+      "type": "string",
+      "default": "before"
+    },
+    "key_field": {
+      "description": "Optional fallback for the delete key when `before` is null (Mongo\ncarries the key in `document_key`). Default `\"document_key\"`.",
+      "type": "string",
+      "default": "document_key"
+    },
+    "marker_field": {
+      "description": "Field stamped on every emitted row. Default `\"__op\"`.",
+      "type": "string",
+      "default": "__op"
+    },
+    "delete_ops": {
+      "description": "`op` values that mean delete. Default `[\"d\", \"delete\"]` — the two\nspellings the built-in CDC sources emit (`postgres-cdc` uses the long\nform, `mysql-cdc` / `mongodb-cdc` / `mssql-cdc` the short one). Override\nfor a feed that spells deletes differently.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "d",
+        "delete"
+      ]
+    },
+    "drop_ops": {
+      "description": "`op` values dropped entirely (1→0). Default `[\"ddl\", \"truncate\"]`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "ddl",
+        "truncate"
+      ]
+    },
+    "on_missing_image": {
+      "description": "What to do with an event this stage cannot turn into a row: an insert or\nupdate with no `after` object (mongodb-cdc with `full_document: off`, a\nDynamoDB `KEYS_ONLY` / `OLD_IMAGE` stream), or a delete with neither a\n`before` object nor a `key_field` object. Default `fail`, because\ndropping it leaves the mirror silently out of date.",
+      "$ref": "#/$defs/CdcMissingImage",
+      "default": "fail"
+    },
+    "key": {
+      "description": "The row's key columns — the upsert sink's `key`. When an update's\n`before` image carries a different key than its `after` image (the\nsource changed the primary key), a delete row for the old key is\nemitted ahead of the upsert, so the mirror does not keep a stale row\nunder the old key. Empty (the default) disables the check.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "on_partial_row": {
+      "description": "What to do with an update whose `after` image is partial: the source\nlisted columns it did not re-send (Postgres unchanged-TOAST columns,\n`__unchanged_toast__`). Each such column is first filled from the\n`before` image when it carries one (`REPLICA IDENTITY FULL`). A column\nstill missing means the new row is unknown; an upsert sink would replace\nor null it. Default `fail`.",
+      "$ref": "#/$defs/CdcPartialRow",
+      "default": "fail"
+    }
+  },
+  "$defs": {
+    "CdcMissingImage": {
+      "description": "[`CdcUnwrapSpec::on_missing_image`] policy.",
+      "oneOf": [
+        {
+          "description": "Fail the run with a typed error naming the event.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Drop the event with a warning (the pre-1.x behaviour).",
+          "type": "string",
+          "const": "drop"
+        }
+      ]
+    },
+    "CdcPartialRow": {
+      "description": "[`CdcUnwrapSpec::on_partial_row`] policy.",
+      "oneOf": [
+        {
+          "description": "Fail the run with a typed error naming the table and the columns.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Emit the row without the missing columns. Safe only for a sink that\nappends or merges column-wise; an upsert that replaces the row loses\nthose columns' values.",
+          "type": "string",
+          "const": "pass"
+        }
+      ]
+    }
+  }
+}

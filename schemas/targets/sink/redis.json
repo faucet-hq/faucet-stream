@@ -1,0 +1,157 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RedisSinkConfig",
+  "description": "Configuration for the Redis sink connector.",
+  "type": "object",
+  "properties": {
+    "url": {
+      "description": "Redis connection URL (e.g. `\"redis://127.0.0.1:6379\"`).",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "sink_type": {
+      "description": "The type of Redis data structure to write to.",
+      "$ref": "#/$defs/RedisSinkType"
+    },
+    "tls": {
+      "description": "TLS settings for a `rediss://` URL: a private CA, a client\ncertificate for mutual TLS, or `insecure_skip_verify`.",
+      "$ref": "#/$defs/TlsOptions"
+    },
+    "batch_size": {
+      "description": "Maximum number of commands packed into a single Redis pipeline.\nDefaults to [`DEFAULT_BATCH_SIZE`] (1000), which is a comfortable\nper-pipeline working set for Redis: pipelined commands are cheap,\nso bigger windows amortise the round-trip but very large pipelines\ncan stall other clients sharing the server.\n\nWhen `write_batch` receives a slice larger than `batch_size`, the\nsink re-chunks it into `batch_size` slices and issues one Redis\npipeline per chunk. `batch_size = 0` is the **\"no batching\"\nsentinel**: the entire records slice is packed into a single\nRedis pipeline, no matter how large, preserving upstream\n[`StreamPage`](faucet_core::StreamPage) framing.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "ttl_secs": {
+      "description": "`KeyValue` only: expire every written key after this many seconds\n(`SET … EX`). Keys never expire when unset.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "stream_max_len": {
+      "description": "`Stream` only: cap the stream at about this many entries\n(`XADD … MAXLEN ~ n`), trimming the oldest. Unbounded when unset.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "url",
+    "sink_type"
+  ],
+  "$defs": {
+    "RedisSinkType": {
+      "description": "The type of Redis data structure to write to.",
+      "oneOf": [
+        {
+          "description": "Append records to a Redis list via `RPUSH`.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "description": "The list key.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "List"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "description": "Add entries to a Redis stream via `XADD`.",
+          "type": "object",
+          "properties": {
+            "key": {
+              "description": "The stream key.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "Stream"
+            }
+          },
+          "required": [
+            "type",
+            "key"
+          ]
+        },
+        {
+          "description": "Set individual keys via `SET`, using a field from each record as the key.",
+          "type": "object",
+          "properties": {
+            "key_field": {
+              "description": "The field name in each record whose value becomes the Redis key.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "KeyValue"
+            }
+          },
+          "required": [
+            "type",
+            "key_field"
+          ]
+        }
+      ]
+    },
+    "TlsOptions": {
+      "description": "Server verification and client-certificate settings for a connector that\ndials a TLS server itself (Redis, NATS, Elasticsearch).\n\nPure data: [`TlsOptions::load`] reads the files and each connector hands the\nPEM bytes to its own client library. A configured CA is the **only** trust\nanchor (the platform and bundled roots are not consulted), so a server\nsigned by any other CA is refused.",
+      "type": "object",
+      "properties": {
+        "ca_cert_path": {
+          "description": "PEM file of the CA certificate(s) that signed the server certificate,\nfor a server with a private CA. Mutually exclusive with `ca_cert_pem`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "ca_cert_pem": {
+          "description": "The same CA certificate(s) inline as PEM (e.g. from `${secret:…}`).\nMutually exclusive with `ca_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_cert_path": {
+          "description": "PEM client certificate (chain) for mutual TLS. Set together with\n`client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "client_key_path": {
+          "description": "PEM private key (PKCS#8, PKCS#1 or SEC1) for `client_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "insecure_skip_verify": {
+          "description": "Accept any server certificate without verification. Defaults to\n`false`; a run with it on logs a warning. Never use it in production.",
+          "type": "boolean",
+          "default": false,
+          "x-faucet-unverified": true
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,134 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "pricing_file": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "A YAML/JSON file holding a [`PricingSpec`], merged under the inline\n`pricing:` (inline wins). Relative to the config file's directory (the\nworking directory for a config with no file, such as a submitted one).",
+      "x-faucet-format": "path"
+    },
+    "pricing": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PricingOverrides"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Inline pricing overrides. Any field left unset keeps the shipped\ndefault."
+    }
+  },
+  "description": "The `usage:` block.",
+  "title": "UsageSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "PricingOverrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "currency": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "ISO 4217 code the rates are in. Informational: no conversion is done.\nDefault `USD`."
+        },
+        "egress_per_gb": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "Price per GB of data leaving the source's cloud, applied to the\nestimated bytes read unless source and sink are both local files.\nDefault 0 (not charged)."
+        },
+        "object_storage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObjectStorageOverrides"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Object storage request prices, per 1,000 requests."
+        },
+        "warehouse": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WarehouseOverrides"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Warehouse compute prices."
+        },
+        "hosted_elt_per_million_rows": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "What a hosted ELT service priced per row would charge for the same\nrecords written, per million rows. Default 15."
+        }
+      },
+      "description": "The inline / file form of [`PricingSpec`]: every field optional."
+    },
+    "ObjectStorageOverrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "read_per_1k_requests": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "Price per 1,000 read requests (get, head). Default 0.0004."
+        },
+        "write_per_1k_requests": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "Price per 1,000 write requests (put, post, copy, list). Default 0.005."
+        }
+      }
+    },
+    "WarehouseOverrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bigquery_per_tib_scanned": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "BigQuery on-demand analysis, per TiB of bytes billed or processed.\nDefault 6.25."
+        },
+        "bigquery_streaming_per_gib": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "BigQuery streaming inserts, per GiB streamed. Default 0.05."
+        },
+        "snowflake_per_credit": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "Snowflake, per credit (when a connector reports `credits`). Default 3."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SnowflakeSourceConfig",
+  "description": "Configuration for the Snowflake query source.",
+  "type": "object",
+  "properties": {
+    "account": {
+      "description": "Snowflake account identifier (e.g. `\"xy12345.us-east-1\"`).",
+      "type": "string"
+    },
+    "warehouse": {
+      "description": "Warehouse to use for the session.",
+      "type": "string",
+      "x-faucet-format": "name"
+    },
+    "database": {
+      "description": "Database name.",
+      "type": "string",
+      "x-faucet-format": "name"
+    },
+    "schema": {
+      "description": "Schema name.",
+      "type": "string"
+    },
+    "role": {
+      "description": "Optional role to assume for the session.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "auth": {
+      "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.\nA shared provider must yield a `Bearer` or `Token` credential, which\nmaps onto [`SnowflakeAuth::OAuth`]; key-pair JWT is always inline.",
+      "$ref": "#/$defs/AuthSpec"
+    },
+    "query": {
+      "description": "SQL statement to execute. May contain `${field.path}` placeholders that\nare resolved against the parent-record context at runtime; resolved\nvalues are sent as positional bind parameters at the position of their\ntoken, interleaved with [`params`](Self::params) in textual order.",
+      "type": "string",
+      "x-faucet-sql": true
+    },
+    "params": {
+      "description": "Positional bind parameters for the query, one per `?` marker the query\nholds, in order (a `?` inside a string literal, quoted identifier or\ncomment is not a marker). Snowflake's SQL REST API uses 1-based positional\nbinds in the JSON request body (see the `bindings` field in the\n[SQL API docs](https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests#using-bind-variables-in-a-statement)).",
+      "type": "array",
+      "items": true,
+      "default": [],
+      "x-faucet-opaque": "bind value of any JSON type"
+    },
+    "statement_timeout": {
+      "description": "Server-side statement timeout, sent as the `timeout` field of\n`POST /api/v2/statements`. Snowflake **cancels** a statement that runs\nlonger (error 000630). Defaults to `0`: Snowflake's maximum. This is not\nhow long the submit waits before going async — that is fixed by the\nSQL API; see [`poll_timeout`](Self::poll_timeout) for the client cap.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "poll_timeout": {
+      "description": "Maximum wall-clock time the source will spend polling an asynchronous\nstatement (one for which the initial `POST /api/v2/statements`\nreturns HTTP 202) before giving up with\n[`FaucetError::Source`](faucet_core::FaucetError::Source).\nWithout this cap a statement that never finishes would loop forever.\nThe statement is cancelled server-side when the cap is reached.\nDefaults to 172800 seconds (48 hours, Snowflake's own maximum statement\ntime), so a long extract is never cut short by the client. Set to `0`\nto disable the cap and poll indefinitely.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 172800,
+      "x-faucet-unit": "seconds"
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage).\n\nSnowflake's SQL REST API splits large result sets into *partitions* (one\nchunk of rows per HTTP response). The source re-frames partitions into\n`batch_size`-sized pages: rows accumulate in a buffer and are yielded as\nsoon as the buffer reaches `batch_size`. Defaults to\n[`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the **\"no batching\" sentinel**: the entire result\nset is buffered and emitted in a single page. Useful for small lookup\ntables, or for sinks (e.g. SQL `COPY`, BigQuery load jobs) that prefer\none large request to many small ones.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "partition_concurrency": {
+      "description": "How many result **partitions** to fetch concurrently (#621).\n\nSnowflake splits a large result into server-chosen partitions, each\nits own `GET …/partition={n}`. Fetching them one at a time makes the\nread latency-bound on the round trip rather than throughput-bound on\nthe data, and the partition count is the server's choice — not\nsomething `batch_size` can influence.\n\nDefaults to `4`. `0` and `1` both mean sequential. Partitions are\nfetched **in order** with a bounded look-ahead, so the emitted row\norder is unchanged and a failure is still attributed to the partition\nthat caused it. The look-ahead holds up to this many partitions'\ndecoded rows, so raise it for throughput and lower it for memory.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 4
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "account",
+    "warehouse",
+    "database",
+    "schema",
+    "auth",
+    "query"
+  ],
+  "$defs": {
+    "AuthSpec": {
+      "description": "A connector's `auth:` field: **either** an inline auth definition `A`\n(the `{ type, config }` shape), **or** a `{ ref: <name> }` reference to a\nshared provider defined in the top-level `auth:` catalog.\n\n`ref` is mutually exclusive with inline fields — supplying both is a\ndeserialization error.",
+      "anyOf": [
+        {
+          "description": "Inline auth, spelled out on the connector.",
+          "$ref": "#/$defs/SnowflakeAuth"
+        },
+        {
+          "description": "A reference to a shared provider in the top-level `auth:` catalog.",
+          "$ref": "#/$defs/AuthReference"
+        }
+      ],
+      "x-faucet-union": "key:ref"
+    },
+    "SnowflakeAuth": {
+      "description": "Authentication method for Snowflake.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector. `key_pair` is stateless (JWT minted locally);\n`oauth` carries a bearer token (and can be supplied via a shared\n`auth: { ref }` provider).",
+      "oneOf": [
+        {
+          "description": "JWT key-pair authentication.\n\nUses an RSA private key (PEM-encoded) to generate JWT tokens for the\nSnowflake SQL REST API.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "key_pair"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "user": {
+                  "description": "The Snowflake user account name.",
+                  "type": "string"
+                },
+                "private_key_pem": {
+                  "description": "PEM-encoded RSA private key.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "user",
+                "private_key_pem"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "OAuth2 bearer token (e.g. from an external identity provider).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "oauth"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The OAuth access token, sent as a bearer token.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "AuthReference": {
+      "description": "A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`\ncatalog. The only permitted key is `ref`.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Name of the provider in the top-level `auth:` catalog.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    }
+  }
+}

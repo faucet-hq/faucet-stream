@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HashConfig",
+  "type": "object",
+  "properties": {
+    "fields": {
+      "description": "One or more field names to hash. When `into` is set, exactly one.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "algorithm": {
+      "description": "Hash algorithm. Default: `sha256`.",
+      "$ref": "#/$defs/HashAlgorithm",
+      "default": "sha256"
+    },
+    "encoding": {
+      "description": "Digest encoding. Default: `hex`.",
+      "$ref": "#/$defs/HashEncoding",
+      "default": "hex"
+    },
+    "salt": {
+      "description": "Optional salt prepended before hashing. Recommend `${env:...}`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "into": {
+      "description": "Optional target key for the digest (source left intact). `null` =\nreplace in place. Only valid with a single field.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "fields"
+  ],
+  "$defs": {
+    "HashAlgorithm": {
+      "description": "Hash algorithm for [`RecordTransform::Hash`].",
+      "oneOf": [
+        {
+          "description": "SHA-256 (default).",
+          "type": "string",
+          "const": "sha256"
+        },
+        {
+          "description": "BLAKE3.",
+          "type": "string",
+          "const": "blake3"
+        }
+      ]
+    },
+    "HashEncoding": {
+      "description": "Output encoding for [`RecordTransform::Hash`] digests.",
+      "oneOf": [
+        {
+          "description": "Lowercase hexadecimal (default).",
+          "type": "string",
+          "const": "hex"
+        },
+        {
+          "description": "Standard (padded) base64.",
+          "type": "string",
+          "const": "base64"
+        }
+      ]
+    }
+  }
+}

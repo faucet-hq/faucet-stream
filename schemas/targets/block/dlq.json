@@ -1,0 +1,224 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "sink": {
+      "$ref": "#/$defs/ConnectorSpec",
+      "description": "The sink failed and quarantined records are written to."
+    },
+    "on_batch_error": {
+      "$ref": "#/$defs/OnBatchErrorSpec",
+      "description": "What to do when the sink rejects a whole page rather than individual records.",
+      "default": "propagate"
+    },
+    "max_failures_per_page": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "description": "Fail the run once one page sends more records than this to the DLQ\n(write failures and quarantines both count). Unset means no limit.",
+      "default": null
+    },
+    "max_failures_total": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "description": "Fail the run once more records than this have gone to the DLQ in total\n(write failures and quarantines both count). Unset means no limit.",
+      "default": null
+    },
+    "include_original_payload": {
+      "type": "boolean",
+      "description": "Include each failed record's original payload in its DLQ envelope.",
+      "default": true
+    },
+    "allow_duplicates_on_dlq_all": {
+      "type": "boolean",
+      "description": "Accept `on_batch_error: dlq_all` on a sink that may commit part of a\nfailed batch. Rows that already landed are sent to the DLQ too, so a\nreplay writes them twice. Without it that combination is refused.",
+      "default": false
+    }
+  },
+  "required": [
+    "sink"
+  ],
+  "description": "DLQ configuration block under `pipeline.dlq:`.",
+  "title": "DlqSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "ConnectorSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Connector type — matches the suffix of the underlying crate\n(e.g. `rest` for `faucet-source-rest`)."
+        },
+        "config": {
+          "description": "Connector-specific config object. Passed through verbatim to the\nconnector's `serde::Deserialize` impl.",
+          "default": {},
+          "x-faucet-opaque": "connector config; its fields depend on the connector type"
+        },
+        "transforms": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/TransformSpec"
+          },
+          "description": "Transforms bound to this source template. Applied after `T_pipeline`\nand before `T_row` for every matrix row that resolves to this template.\nRejected at expand time when this `ConnectorSpec` is used as a sink.",
+          "default": null
+        },
+        "inherit_transforms": {
+          "type": "boolean",
+          "description": "When `false`, drops upstream `T_pipeline` transforms for every matrix\nrow that resolves to this source template. Default `true`. Rejected\nat expand time on sinks.",
+          "default": true
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Readiness ladder for the *source* side of a row (#371). Governs whether\na row runs by default. Deep-merges from template → row `source` override\nlike any scalar. `None` resolves to the built-in default (`active`).\nMeaningful only on source templates; ignored on sinks."
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Free-form classification tags for the *source* template (#376).\nUnion-merged (not replaced) with a matrix row's own `tags:` to form the\nrow's effective tag set. Meaningful only on source templates; ignored on\nsinks. Validated at expand time (charset `^[a-z0-9][a-z0-9_-]*$`)."
+        },
+        "complete_for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompletenessClaim"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "**Completeness claim** for scoped cleanup (#478). Meaningful only on\nsource templates; rejected at expand time on sinks — only a source knows\nwhether a fetch returned every record for a scope."
+        },
+        "attributes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Destination attributes a data-flow policy (#702) reasons about —\n`residency: eu`, `environment: prod`, `region: eu-west-1`, … Free-form\nstring pairs; a policy rule's `require` / `when.sink` names them.\nMeaningful on sinks (a sink template carries them for every row that\nresolves to it; a matrix row's `sink.attributes` adds or overrides)."
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "description": "A `{ type, config }` block, the universal shape for both sources and sinks.\n\nSource templates may additionally carry `transforms:` and\n`inherit_transforms:`. Both are rejected on sink templates at expand time."
+    },
+    "TransformSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Transform identifier, e.g. `flatten`, `select`, `rename_field`, `cast`,\n`filter`, `explode`, `sql`. `faucet list` prints every transform this\nbuild supports and `faucet schema transform <name>` its config schema."
+        },
+        "config": {
+          "description": "Transform-specific config object (e.g. `{ separator: \"__\" }` for flatten).",
+          "default": {},
+          "x-faucet-opaque": "transform config; its fields depend on the transform type"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "description": "A single transform declaration."
+    },
+    "SourceStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "mandatory",
+          "description": "Always runs; cannot be narrowed out except by an explicit `--skip <id>`."
+        },
+        {
+          "type": "string",
+          "const": "active",
+          "description": "Runs by default (bare `faucet run`). The absent-default."
+        },
+        {
+          "type": "string",
+          "const": "available",
+          "description": "Ready, but opt-in: runs only when requested via `--status available`."
+        },
+        {
+          "type": "string",
+          "const": "draft",
+          "description": "Work-in-progress: runs only under `--status draft`."
+        },
+        {
+          "type": "string",
+          "const": "archived",
+          "description": "Retired, kept for history: runs only under `--status archived`."
+        }
+      ],
+      "description": "Readiness ladder for a matrix row's source (#371). A single ordered axis\nanswering \"when does this row run?\". Default (when absent) is [`Active`].\n\n[`Active`]: SourceStatus::Active"
+    },
+    "CompletenessClaim": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scope": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "The scope this fetch is authoritative for, keyed by **destination**\ncolumn names — the `DELETE` runs against destination columns, and a\ntransform chain may rename fields between source and sink. Values may\ncarry `${parent.path}` / `${now.*}` tokens, resolved per invocation like\nany other config value.",
+          "x-faucet-opaque": "destination column value of any JSON type"
+        },
+        "on_missing": {
+          "$ref": "#/$defs/OnMissing",
+          "description": "What to do about destination rows inside `scope` that this run did not\nwrite. Defaults to `ignore`, so adding a claim can never start deleting\ndata on its own.",
+          "default": "ignore"
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "description": "\"For these column values, this fetch returns *all* the records\" (#478).\n\nDeclared on the source because a sink sees a page and cannot tell a complete\nset from page 1 of 3. The claim alone never deletes anything: `on_missing`\ndefaults to `ignore`, so acting on it is a separate, explicit opt-in."
+    },
+    "OnMissing": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "ignore",
+          "description": "Leave them alone. The claim is recorded but inert (default)."
+        },
+        {
+          "type": "string",
+          "const": "delete",
+          "description": "Delete them — the only way an incremental sync can remove records that\nwere deleted at the source."
+        }
+      ],
+      "description": "Action for destination rows inside a completeness scope that a run did not\nwrite (#478)."
+    },
+    "OnBatchErrorSpec": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "propagate",
+          "description": "Fail the run (the default)."
+        },
+        {
+          "type": "string",
+          "const": "dlq_all",
+          "description": "Send every record of the failed page to the DLQ and continue. Use only\nwith sinks where a failed write lands nothing, or retried rows duplicate."
+        }
+      ],
+      "description": "What to do when the sink rejects a whole page rather than individual records."
+    }
+  }
+}

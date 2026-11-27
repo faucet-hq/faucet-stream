@@ -62,6 +62,7 @@ pub struct SignatureSpec {
     pub timestamp_header: Option<String>,
     /// Accepted clock difference for `timestamp_header`, in seconds (default 300).
     #[serde(default = "default_tolerance_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub tolerance_secs: u64,
 }
 

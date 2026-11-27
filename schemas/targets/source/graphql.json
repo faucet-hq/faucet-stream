@@ -1,0 +1,765 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GraphqlStreamConfig",
+  "description": "Configuration for the GraphQL source.",
+  "type": "object",
+  "properties": {
+    "endpoint": {
+      "description": "GraphQL endpoint URL.",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "query": {
+      "description": "The GraphQL query string.",
+      "type": "string",
+      "x-faucet-code": true
+    },
+    "variables": {
+      "description": "Variables to pass with the query. Defaults to an empty object.",
+      "default": {},
+      "x-faucet-opaque": "GraphQL variables of any JSON type"
+    },
+    "auth": {
+      "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+      "$ref": "#/$defs/AuthSpec"
+    },
+    "records_path": {
+      "description": "JSONPath expression to extract records from the response.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-format": "jsonpath"
+    },
+    "pagination": {
+      "description": "Pagination configuration. `None` for single-page queries. Accepts either\nthe Relay cursor block (no `type:`) or an offset block (`type: Offset`) —\nsee [`GraphqlPaginationSpec`].",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GraphqlPaginationSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "max_pages": {
+      "description": "Maximum number of pages to fetch.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage), and the\nvalue injected as the GraphQL `first:` cursor argument (or whatever\nvariable name [`GraphqlPagination::page_size_variable`] specifies).\nDefaults to [`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"no batching\" sentinel: the page-size variable\nis omitted from the request so the upstream uses its own default page\nsize, and the entire result set is emitted as a single page. If the\nupstream schema requires a non-null `first:` argument this will\nsurface as `FaucetError::Config` at stream-time.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "tls": {
+      "description": "Optional client-certificate (mutual TLS) config. When set, the source\npresents a client certificate on every request (data + inline auth token\nrequest). Requires the crate's `mtls` feature.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TlsClientConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "replication_method": {
+      "description": "`full_table` (default) re-reads everything each run; `incremental`\nfilters on [`replication_key`](Self::replication_key) and emits a\nbookmark on the final page so the next run resumes (#751).",
+      "$ref": "#/$defs/ReplicationMethod",
+      "default": {
+        "type": "FullTable"
+      }
+    },
+    "replication_key": {
+      "description": "Field used for incremental replication bookmarking: a top-level field\n(`updatedAt`), a dot path into nested objects (`node.updatedAt`), or a\nJSON Pointer (`/node/updatedAt`). Must resolve to one value per record.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "on_missing_key": {
+      "description": "What to do with a record whose `replication_key` is missing or `null`\nonce a start bookmark exists: `keep` (default), `drop`, or `fail`.",
+      "$ref": "#/$defs/OnMissingKey",
+      "default": "keep"
+    },
+    "start_replication_value": {
+      "description": "Initial bookmark used when no stored bookmark exists: records whose\n`replication_key` is not greater than it are filtered out, and a\n`replication_bind` renders it into the request.",
+      "x-faucet-opaque": "bookmark value of any JSON type"
+    },
+    "state_key": {
+      "description": "Identifier the pipeline persists this stream's bookmark under. Derived\nfrom the endpoint when unset and replicating incrementally.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "replication_bind": {
+      "description": "Bind the bookmark into a GraphQL variable (see [`GraphqlReplicationBind`]).\nRequires `replication_method: incremental` + `replication_key`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/GraphqlReplicationBind"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "replication_key_ordered": {
+      "description": "Declares that the query returns records in ascending `replication_key`\norder. An incremental run that stops before the last page (`max_pages`,\nor a cursor loop) can resume past the pages it read only with this set\nand a `replication_bind` pushing the bookmark to the server; otherwise\nthe run fails, since the bookmark could not advance. With `max_pages`,\n`validate` refuses this flag without a `replication_bind`.",
+      "type": "boolean"
+    },
+    "retry_on_response": {
+      "description": "Responses to treat as throttling and retry — including a `200` whose\nbody reports it (`match_success: true` with\n`body_path: \"$.errors[*].extensions.code\"`, `values: [THROTTLED]`). A\nrule's `backoff_from` reads the wait from the response (`cost_bucket`\nfor a leaky-bucket cost report, or a reset header / body value).\nChecked before the response's `errors[]` are classified; a match\nretries the whole request, so partial `data` is never emitted.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RetryMatcher"
+      }
+    },
+    "timeout": {
+      "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it. Defaults to `30`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "connect_timeout": {
+      "description": "Timeout for establishing a connection, in seconds. `null` disables it.\nDefaults to `10`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "default": 10,
+      "x-faucet-unit": "seconds"
+    }
+  },
+  "required": [
+    "endpoint",
+    "query",
+    "auth"
+  ],
+  "$defs": {
+    "AuthSpec": {
+      "description": "A connector's `auth:` field: **either** an inline auth definition `A`\n(the `{ type, config }` shape), **or** a `{ ref: <name> }` reference to a\nshared provider defined in the top-level `auth:` catalog.\n\n`ref` is mutually exclusive with inline fields — supplying both is a\ndeserialization error.",
+      "anyOf": [
+        {
+          "description": "Inline auth, spelled out on the connector.",
+          "$ref": "#/$defs/GraphqlAuth"
+        },
+        {
+          "description": "A reference to a shared provider in the top-level `auth:` catalog.",
+          "$ref": "#/$defs/AuthReference"
+        }
+      ],
+      "x-faucet-union": "key:ref"
+    },
+    "GraphqlAuth": {
+      "description": "Authentication for GraphQL endpoints.",
+      "oneOf": [
+        {
+          "description": "No authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Bearer token in the Authorization header.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bearer"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The token, sent as `Authorization: Bearer <token>`.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Custom headers (e.g. API keys, cookies).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "custom"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "headers": {
+                  "description": "Header name to value; each is sent on every request.",
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "headers"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "AuthReference": {
+      "description": "A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`\ncatalog. The only permitted key is `ref`.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Name of the provider in the top-level `auth:` catalog.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    },
+    "GraphqlPaginationSpec": {
+      "description": "Pagination style for the GraphQL source.\n\nDeserialized **untagged** so the legacy cursor block (which carries no\n`type:` discriminator) keeps working unchanged, while the offset block is\nselected by its required `type: Offset` field. The two field sets are\ndisjoint (cursor requires `cursor_path` / `has_next_page_path`; offset\nrequires `type` / `offset_variable` / `page_size`), so serde routes each\nconfig to exactly one variant. The cursor variant is tried first.",
+      "anyOf": [
+        {
+          "description": "Relay-style cursor pagination (the original, `type`-less shape).",
+          "$ref": "#/$defs/GraphqlPagination"
+        },
+        {
+          "description": "Offset-into-variable pagination — selected by `type: Offset`.",
+          "$ref": "#/$defs/GraphqlOffsetPagination"
+        }
+      ],
+      "x-faucet-union": "untagged:the cursor block has no type field; the offset block requires type"
+    },
+    "GraphqlPagination": {
+      "description": "Cursor-based pagination configuration for GraphQL.\n\nMost GraphQL APIs use the Relay cursor specification with\n`pageInfo { hasNextPage, endCursor }`.",
+      "type": "object",
+      "properties": {
+        "has_next_page_path": {
+          "description": "JSONPath to the `hasNextPage` boolean in the response.",
+          "type": "string",
+          "x-faucet-format": "jsonpath"
+        },
+        "cursor_path": {
+          "description": "JSONPath to the `endCursor` string in the response.",
+          "type": "string",
+          "x-faucet-format": "jsonpath"
+        },
+        "cursor_variable": {
+          "description": "Name of the cursor variable in the GraphQL query (default: `\"after\"`).",
+          "type": "string"
+        },
+        "page_size_variable": {
+          "description": "Name of the page size variable (default: `\"first\"`).\n\nThe per-page record count itself comes from\n[`GraphqlStreamConfig::batch_size`] — the variable named here is the\nGraphQL variable that the `batch_size` value is injected into on each\nrequest. The plain `batch_size = 0` sentinel omits the variable so the\nupstream uses its own default page size.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "has_next_page_path",
+        "cursor_path",
+        "cursor_variable",
+        "page_size_variable"
+      ]
+    },
+    "GraphqlOffsetPagination": {
+      "description": "Offset-into-query-variable pagination (query languages that embed `LIMIT … OFFSET …`).\n\nIncrements an integer offset injected into a GraphQL variable and\nterminates on a **short page** (fewer than `page_size` records) — unlike\ncursor pagination, which follows a `pageInfo` boolean. Suited to APIs whose\nquery language embeds `LIMIT … OFFSET …`: bake the limit\ninto the query string and parameterize only the offset with `${…}`.\n\nThe offset starts at `0`, is sent as a JSON number in the `variables` map on\nevery request, and advances by `page_size` after each page.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "description": "Discriminator — must be `Offset`.",
+          "$ref": "#/$defs/OffsetPaginationKind"
+        },
+        "offset_variable": {
+          "description": "Name of the GraphQL variable that receives the current offset. It is\ninjected as a JSON number (starting at `0`, advanced by the number of\nrecords each page returned). Reference it from the query string or as a variable\n(e.g. `${q_offset}` inside the query string).",
+          "type": "string"
+        },
+        "page_size": {
+          "description": "Records requested per page, used with `stop_when_short` to detect the\nfinal page; the offset advances by the records each page actually\nreturned. Must be greater than `0`. This value is **not** injected into the\nrequest — bake the limit into your query (`LIMIT 250 OFFSET ${q_offset}`).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "stop_when_short": {
+          "description": "Terminate when a page yields fewer than `page_size` records (default\n`false`: pagination continues until a fully empty page, an identical\nrepeated page, or `max_pages`). A server that caps the page below\n`page_size` returns short pages mid-stream, so enable this only when the\nAPI is known never to clamp.",
+          "type": "boolean",
+          "default": false
+        },
+        "substitute_in_query": {
+          "description": "Substitute `${offset_variable}` occurrences in the **query string** with\nthe current offset before each request, instead of sending it as a\nGraphQL variable. Required for query languages that embed the offset in a\nstring-literal argument — e.g.\n`reportQuery(query: \"… LIMIT 250 OFFSET ${q_offset}\")`, where a GraphQL\nvariable cannot interpolate into a string literal (#569). Default\n`false` (variable injection, the #550 behavior).",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "offset_variable",
+        "page_size"
+      ]
+    },
+    "OffsetPaginationKind": {
+      "description": "Discriminator for [`GraphqlOffsetPagination`]; serializes as `\"Offset\"`.\n\nA dedicated single-variant enum (rather than a bare `String`) so the\n`type: Offset` marker is validated at config-load time and gives the\nuntagged [`GraphqlPaginationSpec`] a reliable way to route an offset block.",
+      "oneOf": [
+        {
+          "description": "The offset pagination style.",
+          "type": "string",
+          "const": "Offset"
+        }
+      ]
+    },
+    "TlsClientConfig": {
+      "description": "Client-certificate (mutual TLS) configuration for the HTTP sources.\n\nSupply **either** a PEM certificate + key pair (`client_cert` + `client_key`)\n**or** a PKCS#12 identity file (`client_identity_pkcs12` [+ `pkcs12_password`]).\nPEM values may be inline or pulled in with `${file:…}` / `${secret:…}` /\n`${vault:…}`; the PKCS#12 value is a path to a `.p12`/`.pfx` file (its binary\ncontent can't be embedded in a text config).",
+      "type": "object",
+      "properties": {
+        "client_cert": {
+          "description": "PEM-encoded client certificate chain. Pair with `client_key`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "pem"
+        },
+        "client_key": {
+          "description": "PEM-encoded PKCS#8 private key. Pair with `client_cert`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_identity_pkcs12": {
+          "description": "Path to a PKCS#12 (`.p12`/`.pfx`) identity file — an alternative to the\nPEM pair.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "pkcs12_password": {
+          "description": "Password for the PKCS#12 file (omit or empty if the file is unencrypted).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "min_version": {
+          "description": "Minimum negotiated TLS version: `\"1.2\"` or `\"1.3\"`. Defaults to the\nTLS backend's own minimum when unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ReplicationMethod": {
+      "description": "Determines how records are replicated from the source.",
+      "oneOf": [
+        {
+          "description": "All records are fetched on every run (default).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "FullTable"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Only records where the `replication_key` field is strictly greater than\nthe stored bookmark (`start_replication_value`) are kept.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Incremental"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "OnMissingKey": {
+      "description": "What to do with a record whose replication key is missing or `null` (#747).",
+      "oneOf": [
+        {
+          "description": "Keep the record, count it, and warn (default): dropping it would be\nsilent data loss.",
+          "type": "string",
+          "const": "keep"
+        },
+        {
+          "description": "Drop the record (counted and warned, never silent).",
+          "type": "string",
+          "const": "drop"
+        },
+        {
+          "description": "Fail the run.",
+          "type": "string",
+          "const": "fail"
+        }
+      ]
+    },
+    "GraphqlReplicationBind": {
+      "description": "Binds the stored bookmark into a GraphQL **variable** (#751), so the server\nreturns only newer records. The client-side `replication_key` filter stays\nactive as a safety net.\n\n```yaml\nreplication_bind:\n  variable: since                    # or a JSON Pointer: /filter/updatedAt/gte\n  template: \"updated_at:>${bookmark}\"\n  format: iso8601\n```",
+      "type": "object",
+      "properties": {
+        "variable": {
+          "description": "The variable to set: a top-level variable name (`since`), or an RFC 6901\nJSON Pointer into `variables` (`/filter/updatedAt/gte`) that resolves to\nan existing value or to a new key of an existing object.",
+          "type": "string"
+        },
+        "template": {
+          "description": "Template rendered with `${bookmark}` replaced by the formatted bookmark.\nDefaults to the bare `${bookmark}`. When the bookmark sits inside a\nquery-language string filter (`query: \"updated_at:>…\"`), escaping is\nthe template author's job.",
+          "type": "string",
+          "default": "${bookmark}"
+        },
+        "format": {
+          "description": "How to format the bookmark before substitution.",
+          "$ref": "#/$defs/BindFormat",
+          "default": "raw"
+        },
+        "value_type": {
+          "description": "JSON type of the variable: `string` (default) or `number`.",
+          "$ref": "#/$defs/BindValueType",
+          "default": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "variable"
+      ]
+    },
+    "BindFormat": {
+      "description": "How the bookmark value is formatted before it is substituted into the\n[`ReplicationBind::template`].\n\nFor every non-[`Raw`](BindFormat::Raw) format the bookmark is first parsed\ninto an instant: a string is read as RFC 3339, a bare `YYYY-MM-DD` date\n(midnight UTC), or a naive `YYYY-MM-DDTHH:MM:SS` (assumed UTC); a JSON\nnumber is read as **epoch seconds**. It is then re-emitted in the target\nrepresentation, so `epoch_ms` ← ISO string and `iso8601` ← epoch number both\nwork. A JSON number under `epoch_s` / `epoch_ms` is taken to be in that\nunit already and emitted as its integer value.",
+      "oneOf": [
+        {
+          "description": "Emit the scalar verbatim (string as-is, number as its decimal form).\nThe default; no timestamp parsing.",
+          "type": "string",
+          "const": "raw"
+        },
+        {
+          "description": "RFC 3339 / ISO-8601 UTC timestamp, e.g. `2024-06-01T00:00:00Z`.",
+          "type": "string",
+          "const": "iso8601"
+        },
+        {
+          "description": "Unix epoch **seconds** (integer).",
+          "type": "string",
+          "const": "epoch_s"
+        },
+        {
+          "description": "Unix epoch **milliseconds** (integer).",
+          "type": "string",
+          "const": "epoch_ms"
+        },
+        {
+          "description": "Calendar date `YYYY-MM-DD` (UTC).",
+          "type": "string",
+          "const": "date"
+        }
+      ]
+    },
+    "BindValueType": {
+      "description": "The JSON type a body-target bind writes (#748).",
+      "oneOf": [
+        {
+          "description": "A JSON string (default).",
+          "type": "string",
+          "const": "string"
+        },
+        {
+          "description": "A JSON number (e.g. an `epoch_ms` bookmark an API requires unquoted).",
+          "type": "string",
+          "const": "number"
+        }
+      ]
+    },
+    "RetryMatcher": {
+      "description": "One `retry_on_response` rule: a response that matches every set condition\nis treated as throttling.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "HTTP statuses this rule applies to (empty = any non-2xx, or any status\nwith `match_success`).",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "default": []
+        },
+        "match_success": {
+          "description": "Also match 2xx responses, for APIs that report throttling inside a\nsuccessful response (GraphQL `THROTTLED` errors, `x-ratelimit-remaining:\n0`). Requires `body_path` or `header`.",
+          "type": "boolean"
+        },
+        "body_path": {
+          "description": "JSONPath into the (JSON) response body; any match equal to one of\n`values` satisfies the rule. A non-JSON body never matches.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "jsonpath"
+        },
+        "values": {
+          "description": "Values that match (numbers and strings compare by their text, so `17`\nmatches `\"17\"`). Required with `body_path`; with only `header`, they\nare compared against the header value.",
+          "type": "array",
+          "items": true,
+          "default": [],
+          "x-faucet-opaque": "match values of any JSON scalar type"
+        },
+        "header": {
+          "description": "A response header that must be present (and, without `body_path`,\nequal one of `values` when any are listed).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "backoff_from": {
+          "description": "Where the response says how long to wait. Takes precedence over\n`backoff_secs`; when the value is missing or unreadable the rule falls\nback to `backoff_secs`, then `Retry-After`, then exponential backoff.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackoffFrom"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "backoff_secs": {
+          "description": "Fixed wait before retrying. Without it the server's `Retry-After` is\nhonoured, else exponential backoff applies.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "x-faucet-unit": "seconds"
+        },
+        "max_wait_secs": {
+          "description": "Longest wait a matched response may ask for — from `backoff_from`,\n`backoff_secs` or `Retry-After` (default 3600). A longer one fails the\nrun with an error naming the reset instead of parking it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "x-faucet-unit": "seconds"
+        }
+      },
+      "additionalProperties": false
+    },
+    "BackoffFrom": {
+      "description": "Where a matched response states its wait.",
+      "oneOf": [
+        {
+          "description": "A response header (`x-ratelimit-reset`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "header"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Header name.",
+                  "type": "string"
+                },
+                "unit": {
+                  "description": "How to read the value.",
+                  "$ref": "#/$defs/WaitUnit"
+                }
+              },
+              "required": [
+                "name",
+                "unit"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A JSON-valued response header, read at a JSONPath\n(a usage header carrying a JSON object).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "header_json"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Header name.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "JSONPath into the parsed header value; the first number or string\nfound is used.",
+                  "type": "string",
+                  "x-faucet-format": "jsonpath"
+                },
+                "unit": {
+                  "description": "How to read the value.",
+                  "$ref": "#/$defs/WaitUnit"
+                }
+              },
+              "required": [
+                "name",
+                "path",
+                "unit"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A value in the JSON response body.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "body"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "JSONPath into the body; the first number or string found is used.",
+                  "type": "string",
+                  "x-faucet-format": "jsonpath"
+                },
+                "unit": {
+                  "description": "How to read the value.",
+                  "$ref": "#/$defs/WaitUnit"
+                }
+              },
+              "required": [
+                "path",
+                "unit"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A leaky-bucket cost report (a GraphQL cost extension): wait\n`ceil((requested - available) / restore_rate)` seconds, at least 1.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "cost_bucket"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "requested": {
+                  "description": "JSONPath to the cost the request asked for.",
+                  "type": "string"
+                },
+                "available": {
+                  "description": "JSONPath to the points currently available.",
+                  "type": "string"
+                },
+                "restore_rate": {
+                  "description": "JSONPath to the points restored per second.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "requested",
+                "available",
+                "restore_rate"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "WaitUnit": {
+      "description": "How a `backoff_from` value is read.",
+      "oneOf": [
+        {
+          "description": "A wait in seconds.",
+          "type": "string",
+          "const": "seconds"
+        },
+        {
+          "description": "A wait in milliseconds.",
+          "type": "string",
+          "const": "ms"
+        },
+        {
+          "description": "A wait in minutes.",
+          "type": "string",
+          "const": "minutes"
+        },
+        {
+          "description": "An absolute Unix time in seconds.",
+          "type": "string",
+          "const": "epoch_s"
+        },
+        {
+          "description": "An absolute Unix time in milliseconds.",
+          "type": "string",
+          "const": "epoch_ms"
+        },
+        {
+          "description": "An absolute RFC 3339 instant.",
+          "type": "string",
+          "const": "rfc3339"
+        }
+      ]
+    }
+  }
+}

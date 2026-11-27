@@ -1,0 +1,74 @@
+{
+  "type": "object",
+  "properties": {
+    "url": {
+      "type": "string",
+      "description": "Redis connection URL (`redis://` or `rediss://`).",
+      "x-faucet-resource": "url"
+    },
+    "namespace": {
+      "type": "string",
+      "description": "Prefix for every key, as `{namespace}:{key}`.",
+      "default": "faucet"
+    },
+    "tls": {
+      "$ref": "#/$defs/TlsOptions",
+      "description": "TLS for a `rediss://` URL: private CA, client certificate.",
+      "default": {
+        "insecure_skip_verify": false
+      }
+    }
+  },
+  "required": [
+    "url"
+  ],
+  "title": "redis state store",
+  "description": "Bookmarks as Redis keys under a namespace.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "TlsOptions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ca_cert_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "PEM file of the CA certificate(s) that signed the server certificate,\nfor a server with a private CA. Mutually exclusive with `ca_cert_pem`.",
+          "x-faucet-resource": "path"
+        },
+        "ca_cert_pem": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The same CA certificate(s) inline as PEM (e.g. from `${secret:…}`).\nMutually exclusive with `ca_cert_path`."
+        },
+        "client_cert_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "PEM client certificate (chain) for mutual TLS. Set together with\n`client_key_path`.",
+          "x-faucet-resource": "path"
+        },
+        "client_key_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "PEM private key (PKCS#8, PKCS#1 or SEC1) for `client_cert_path`.",
+          "x-faucet-resource": "path"
+        },
+        "insecure_skip_verify": {
+          "type": "boolean",
+          "description": "Accept any server certificate without verification. Defaults to\n`false`; a run with it on logs a warning. Never use it in production.",
+          "default": false,
+          "x-faucet-unverified": true
+        }
+      },
+      "description": "Server verification and client-certificate settings for a connector that\ndials a TLS server itself (Redis, NATS, Elasticsearch).\n\nPure data: [`TlsOptions::load`] reads the files and each connector hands the\nPEM bytes to its own client library. A configured CA is the **only** trust\nanchor (the platform and bundled roots are not consulted), so a server\nsigned by any other CA is refused."
+    }
+  }
+}

@@ -1,0 +1,255 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OracleCdcSourceConfig",
+  "description": "Configuration for the Oracle LogMiner CDC source.",
+  "type": "object",
+  "properties": {
+    "connect_string": {
+      "description": "Easy Connect (`host:1521/FREEPDB1`), TNS alias, or connect descriptor.\nMutually exclusive with `host`.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url",
+      "x-faucet-url-syntax": "oracle"
+    },
+    "host": {
+      "description": "Database host. Mutually exclusive with `connect_string`.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "port": {
+      "description": "Listener port. Defaults to 1521 (2484 when `tls.enabled`).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "service_name": {
+      "description": "Service name (e.g. a PDB such as `FREEPDB1`). Mutually exclusive with `sid`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sid": {
+      "description": "Legacy SID. Mutually exclusive with `service_name`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "username": {
+      "description": "Database user. Required unless `external_auth` is set.",
+      "type": "string",
+      "default": ""
+    },
+    "password": {
+      "description": "Password for `username`.",
+      "type": "string",
+      "default": ""
+    },
+    "external_auth": {
+      "description": "Authenticate with external credentials (OS authentication or a wallet\nholding the credentials) instead of `username` / `password`.",
+      "type": "boolean",
+      "default": false,
+      "x-faucet-host-credentials": true
+    },
+    "tls": {
+      "description": "Transport encryption (TCPS) for the `host` form.",
+      "$ref": "#/$defs/OracleTls",
+      "default": {
+        "enabled": false,
+        "server_dn_match": true
+      }
+    },
+    "tables": {
+      "description": "Tables to capture as `OWNER.TABLE`, in data-dictionary case (usually\nupper case). **Required and non-empty.**",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "start_position": {
+      "description": "Start position on a fresh run. Default `current`.",
+      "$ref": "#/$defs/StartPosition",
+      "default": {
+        "type": "current"
+      }
+    },
+    "poll_interval": {
+      "description": "Seconds to wait between polls that find nothing new. Default 1s.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 1
+    },
+    "idle_timeout": {
+      "description": "End the fetch cycle after this long without a captured change, counted\nonly once mining has reached the current SCN. Default 30s. A\nlong-running runtime re-invokes the source to keep tailing.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30
+    },
+    "max_scn_window": {
+      "description": "Largest SCN range mined per LogMiner session. Default 500000.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 500000
+    },
+    "max_staged_records": {
+      "description": "Abort when one in-flight transaction buffers more than this many\nchanges (bounded memory). Defaults to 1,000,000; `null` = unbounded.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000000,
+      "x-faucet-caller-max": 1000000
+    },
+    "max_staged_records_total": {
+      "description": "Abort when all open transactions together buffer more than this many\nchanges, counting LOB pieces and folded updates. Unset or `null` =\nunbounded.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": null,
+      "x-faucet-caller-max": 1000000,
+      "x-faucet-caller-set": true
+    },
+    "batch_size": {
+      "description": "`0` aggregates committed transactions into pages of up to 100,000\nrecords, emitted at least every `idle_timeout`, each with its bookmark;\notherwise each committed transaction is its own page. Default\n[`DEFAULT_BATCH_SIZE`].",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "max_connections": {
+      "description": "Maximum pooled sessions. Default 2.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 2
+    },
+    "statement_timeout_secs": {
+      "description": "Per-round-trip call timeout in seconds (`0` disables). Default 600.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 600
+    },
+    "flush_table": {
+      "description": "Table the source commits to before each mining window, forcing the log\nwriter to flush redo up to the window's end SCN. Created in the\nconnecting user's schema when missing. Default `FAUCET_LOGMNR_FLUSH`.",
+      "type": "string",
+      "default": "FAUCET_LOGMNR_FLUSH"
+    },
+    "on_unsupported": {
+      "description": "Handling of changes LogMiner cannot render. Default `fail`.",
+      "$ref": "#/$defs/OnUnsupported",
+      "default": "fail"
+    },
+    "state_key": {
+      "description": "Explicit state-store key. Derived as `oracle-cdc:<database>:<table>`\n(or a digest of several tables) when unset.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "tables"
+  ],
+  "x-faucet-follows-servers": true,
+  "$defs": {
+    "OracleTls": {
+      "description": "TCPS settings applied to a `host`-form connection.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Connect over TCPS. Defaults to `false`.",
+          "type": "boolean",
+          "default": false
+        },
+        "wallet_location": {
+          "description": "Directory holding the Oracle wallet (`cwallet.sso` / `ewallet.p12`) with\nthe trusted CA and, for mutual TLS, the client certificate.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "server_dn_match": {
+          "description": "Verify that the server certificate's DN matches the host. Defaults to `true`.",
+          "type": "boolean",
+          "default": true,
+          "x-faucet-unverified": [
+            false
+          ]
+        },
+        "server_cert_dn": {
+          "description": "Expected server certificate DN, when it differs from the host name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "StartPosition": {
+      "description": "Where to start mining on a fresh run (no persisted bookmark).",
+      "oneOf": [
+        {
+          "description": "The database's current SCN — only changes committed from now on\n(transactions already open are captured from their start). Default.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "current"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "The oldest SCN still present in the available redo (online + archived).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "earliest"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "OnUnsupported": {
+      "description": "What to do with a change LogMiner cannot render as SQL for a tracked table\n(`UNSUPPORTED` rows, or a *dictionary mismatch* after the table's structure\nchanged since the redo was written).",
+      "oneOf": [
+        {
+          "description": "Fail the run (default) — never silently drop a change.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Log a warning and skip the change.",
+          "type": "string",
+          "const": "skip"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,738 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KafkaSinkConfig",
+  "description": "Configuration for the Kafka sink connector.\n\nOnly [`brokers`](Self::brokers) and [`topic`](Self::topic) are required;\neverything else has a safe default (`acks: all` + `idempotent: true`).\nValidated at config load by [`validate`](Self::validate).",
+  "type": "object",
+  "properties": {
+    "brokers": {
+      "description": "Comma-separated `host:port` bootstrap brokers, passed straight through\nas librdkafka's `bootstrap.servers` (e.g. `\"b1:9092,b2:9092\"`).\nRequired; a blank value is rejected at config load.",
+      "type": "string",
+      "x-faucet-resource": "url",
+      "x-faucet-url-syntax": "url-list"
+    },
+    "topic": {
+      "description": "Destination topic. Either a fixed name\n(`{ type: fixed, name: events }`) or a per-record JSONPath lookup\n(`{ type: from_path, path: \"$.dest\" }`) for multi-topic routing.\nRequired.",
+      "$ref": "#/$defs/KafkaSinkTopic"
+    },
+    "auth": {
+      "description": "Broker authentication — SASL/PLAIN, SASL/SCRAM, SSL client certs, or\nSASL-over-SSL. Defaults to `{ type: none }` (plaintext brokers only).",
+      "$ref": "#/$defs/KafkaAuth",
+      "default": {
+        "type": "none"
+      }
+    },
+    "value_format": {
+      "description": "Encoding applied to each record to produce the message **value**.\nDefaults to `{ type: json }`. The Confluent Schema Registry formats\n(`confluent_avro` / `confluent_protobuf` / `confluent_json_schema`)\nadditionally require [`Self::value_schema`] and the crate's\n`schema-registry` feature.",
+      "$ref": "#/$defs/KafkaValueFormat",
+      "default": {
+        "type": "json"
+      }
+    },
+    "key_format": {
+      "description": "Encoding applied to the value extracted at [`Self::key_path`] to\nproduce the message **key**. When unset, the extracted value is used\nverbatim as UTF-8 key bytes (numbers and booleans are stringified) —\nset this only when the key needs a real encoder, e.g. a Schema\nRegistry format. Ignored when `key_path` is unset (no key is sent).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/KafkaValueFormat"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "value_schema": {
+      "description": "Schema text (Avro `.avsc` JSON, Protobuf `.proto`, or JSON Schema) for\nthe **value** when `value_format` is a Confluent Schema Registry format\n(`confluent_avro` / `confluent_protobuf` / `confluent_json_schema`).\nRegistered under the `{topic}-value` subject on first use. Required for\nthose formats; ignored otherwise.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "key_schema": {
+      "description": "Schema text for the **key**, used when `key_format` is a Confluent\nSchema Registry format. Registered under `{topic}-key`. Required for\nthose key formats; ignored otherwise.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "key_path": {
+      "description": "JSONPath to the field that becomes each message's key (the first match\nwins). Unset — the default — produces keyless messages, so the broker\npartitions round-robin and log compaction cannot key on them. A path\nthat resolves to nothing is handled per [`Self::on_key_error`].",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-format": "jsonpath"
+    },
+    "partition_path": {
+      "description": "JSONPath to an explicit destination partition for each message. The\nmatch must be an integer in `0..=i32::MAX`; anything else fails the\nrecord with [`FaucetError::Sink`]. Unset — the default — lets\nlibrdkafka pick the partition from the key (or round-robin when there\nis no key), which is almost always what you want.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-format": "jsonpath"
+    },
+    "headers_path": {
+      "description": "JSONPath to a flat JSON object whose entries become Kafka message\nheaders (values are stringified). Unset by default.\n\nApplied on both the at-least-once and the transactional (exactly-once)\nproduce paths. A JSON `null` becomes a **valueless** header rather than\nthe string `\"null\"`, which is what Kafka's header model actually\nexpresses. The commit-token record on the side-topic never carries these\n— it is faucet's own watermark, not a user record.\n\nA path that resolves to nothing yields no headers; one that resolves to\na non-object fails the batch, matching [`Self::partition_path`]'s\nstrictness: a header map the operator asked for and did not get is not\nsomething to paper over.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-format": "jsonpath"
+    },
+    "on_key_error": {
+      "description": "What to do when [`Self::key_path`] resolves to nothing for a record:\n`fail` (default) aborts the batch with [`FaucetError::Sink`], `skip`\ndrops the record (counted and warned once per batch), `round_robin`\nsends it with no key and lets the broker place it. Only consulted when\n`key_path` is set.",
+      "$ref": "#/$defs/OnKeyError",
+      "default": "fail"
+    },
+    "compression": {
+      "description": "Producer-side batch compression, set as librdkafka's\n`compression.type`: `none` (default), `gzip`, `snappy`, `lz4`, or\n`zstd`. `lz4` or `zstd` usually pays for itself on JSON payloads.",
+      "$ref": "#/$defs/CompressionType",
+      "default": "none"
+    },
+    "acks": {
+      "description": "Broker acknowledgement level (librdkafka `acks`): `all` (default, every\nin-sync replica), `leader` (leader only), or `none` (fire-and-forget).\nAnything but `all` can lose data on a broker failure, and\n[`Self::idempotent`] requires `all` — that combination is rejected at\nconfig load.",
+      "$ref": "#/$defs/Acks",
+      "default": "all"
+    },
+    "idempotent": {
+      "description": "Enable the librdkafka idempotent producer (`enable.idempotence`),\nwhich de-duplicates broker-side retries so a retried send cannot\nappend the message twice. Defaults to `true` and requires\n`acks: all`. Independent of `delivery: exactly_once`, which adds a\ntransactional producer plus a commit-token side-topic on top.",
+      "type": "boolean",
+      "default": true
+    },
+    "linger": {
+      "description": "How long the producer waits for more messages before sending a batch\n(librdkafka `linger.ms`). Raising it trades latency for larger,\nbetter-compressed batches. Defaults to 5 ms.\n\n**Config granularity is whole seconds**, so the sub-second default is\nnot expressible in YAML — omit the key to keep 5 ms (writing\n`linger: 0` *disables* lingering), and set `linger.ms` through\n[`Self::extra_client_config`] for any other sub-second value.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 0
+    },
+    "batch_size": {
+      "description": "Page-level cap on records awaiting a delivery report during a single\n[`Sink::write_batch`](faucet_core::Sink::write_batch) call.\nDefaults to [`DEFAULT_BATCH_SIZE`].\n\nWhen `batch_size > 0`, the producer's `queue.buffering.max.messages`\nlibrdkafka property is also set to this value (so the producer's\nbuffer matches the sink-side send window) unless the user has\nalready set it via `extra_client_config`. `QueueFull` errors still\nflow through the existing retry path (`queue_full_backoff` /\n`queue_full_max_retries`) — the only effect of the in-flight cap is\nto apply backpressure earlier inside the sink loop instead of\nqueueing the request and waiting for librdkafka to push back.\n\n`batch_size = 0` is the \"no batching\" sentinel: the window is bounded\nonly by `max_in_flight` and the librdkafka\n`queue.buffering.max.messages` knob is left at its default. Use it\nfor sources that emit a single page per run (small lookup tables,\none-shot drains) where forcing additional backpressure adds latency.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "message_timeout": {
+      "description": "Delivery deadline for a single message (librdkafka\n`message.timeout.ms`), in **whole seconds**. Defaults to 30 s. Also\nused as the timeout for `flush()`, for `init_transactions`, and as the\nfloor for the exactly-once `transaction.timeout.ms` (which is raised to\nat least 60 s so a long `message_timeout` cannot make\n`init_transactions` reject the producer).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "max_in_flight": {
+      "description": "Hard ceiling on records enqueued but not yet confirmed delivered\ninside one [`Sink::write_batch`](faucet_core::Sink::write_batch) call.\nDefaults to 1000 and must be at least 1. When [`Self::batch_size`] is\nnon-zero the effective window is `min(max_in_flight, batch_size)`, so\nthis is the cap that applies under the `batch_size = 0` sentinel. A\nsmall window caps how many records one produce request can carry;\n`1` sends one record at a time.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "queue_full_backoff": {
+      "description": "How long to wait before retrying a send that librdkafka rejected with\n`QueueFull`. Defaults to 100 ms. See\n[`Self::queue_full_max_retries`].\n\n**Config granularity is whole seconds**, so the sub-second default is\nnot expressible in YAML — omit the key to keep 100 ms (`0` retries\nimmediately with no pause).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "queue_full_max_retries": {
+      "description": "How many times to retry a `QueueFull` send before failing the batch.\nDefaults to 3; `0` fails on the first `QueueFull`. `QueueFull` means\nthe local producer buffer is saturated — raising\n`queue.buffering.max.messages` (via [`Self::extra_client_config`]) or\nlowering [`Self::batch_size`] treats the cause rather than the symptom.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 3
+    },
+    "exactly_once": {
+      "description": "Exactly-once knobs, grouped (#654 M20). Only consulted under\n`delivery: exactly_once`; when present it supersedes the four\ndeprecated flat keys below.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/KafkaExactlyOnceSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "transactional_id_prefix": {
+      "description": "**Deprecated** — use `exactly_once.transactional_id_prefix`.\n\nOptional namespace prefix for the producer's auto-derived\n`transactional.id` (exactly-once mode only). The id is\n`\"{prefix}.{sanitized_scope}\"`; `prefix` defaults to `\"faucet\"` when\nunset. Set this to isolate transactional ids across clusters or\nenvironments that share a pipeline scope namespace.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "commit_token_topic": {
+      "description": "**Deprecated** — use `exactly_once.commit_token_topic`.\n\nCompacted side-topic that holds one commit-token record per pipeline\nscope (exactly-once mode only). Auto-created with\n`cleanup.policy=compact` if absent.",
+      "type": "string",
+      "default": "__faucet_commit_token"
+    },
+    "commit_token_topic_partitions": {
+      "description": "**Deprecated** — use `exactly_once.commit_token_topic_partitions`.\n\nPartition count used when auto-creating the commit-token topic.",
+      "type": "integer",
+      "format": "int32",
+      "default": 1
+    },
+    "commit_token_topic_replication": {
+      "description": "**Deprecated** — use `exactly_once.commit_token_topic_replication`.\n\nReplication factor used when auto-creating the commit-token topic.\n`-1` means \"use the broker default\".",
+      "type": "integer",
+      "format": "int32",
+      "default": -1
+    },
+    "extra_client_config": {
+      "description": "Raw librdkafka producer properties, applied after everything this\nconfig derives. Empty by default. The escape hatch for a knob faucet\ndoes not model (`compression.level`, `batch.size`, …).\n\nOptions faucet derives from a typed field are refused when their\nvalue disagrees with it: `bootstrap.servers` / `metadata.broker.list`\n(use `brokers`), `acks` / `request.required.acks` (use `acks`) and\n`enable.idempotence` (use `idempotent`). `transactional.id` is always\nrefused: faucet derives it per pipeline under `delivery:\nexactly_once`. Restating faucet's own value is allowed. Other\noverrides (`compression.type`, `linger.ms`, `message.timeout.ms`,\n`queue.buffering.max.messages`, …) win over the typed fields.\n\nKeys that name a broker (`bootstrap.servers`, `metadata.broker.list`),\na URL (`*.url`) or a local file (`*.location`, `*.file`,\n`sasl.kerberos.keytab`) are checked like the typed fields by a host\nthat confines configs (`faucet serve`); keys that load or run a\nprogram (`plugin.library.paths`, `ssl.engine.location`,\n`ssl.providers`, `*.cmd`) are refused for configs it does not trust.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "x-faucet-unverified": {
+        "enable.ssl.certificate.verification": [
+          "false",
+          "f",
+          "0",
+          "no",
+          "n",
+          "off"
+        ],
+        "ssl.endpoint.identification.algorithm": [
+          "none",
+          ""
+        ]
+      },
+      "x-faucet-resource-keys": {
+        "bootstrap.servers": {
+          "kind": "url",
+          "syntax": "url-list"
+        },
+        "metadata.broker.list": {
+          "kind": "url",
+          "syntax": "url-list"
+        },
+        "*.url": "url",
+        "*.location": "path",
+        "*.file": "path",
+        "sasl.kerberos.keytab": "path",
+        "ssl.engine.location": "command",
+        "ssl.providers": "command",
+        "plugin.library.paths": "command",
+        "*.cmd": "command"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "brokers",
+    "topic"
+  ],
+  "x-faucet-follows-servers": true,
+  "$defs": {
+    "KafkaSinkTopic": {
+      "description": "Where each message's destination topic comes from.",
+      "oneOf": [
+        {
+          "description": "One fixed topic for every record.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Topic name. Must not be blank.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "fixed"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ]
+        },
+        {
+          "description": "Per-record routing: the topic is read from the record itself.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "description": "JSONPath to the topic name (first match wins). A record whose path\ndoes not resolve fails the batch. Must not be blank.",
+              "type": "string",
+              "x-faucet-format": "jsonpath"
+            },
+            "allow_internal_topics": {
+              "description": "Let records name internal topics (names starting with `__`, such\nas `__consumer_offsets`). Off by default: such a record fails its\nrow. The configured exactly-once commit-token topic is refused\neither way, since a record written there would move another\npipeline's committed position.",
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "from_path"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ]
+        }
+      ]
+    },
+    "KafkaAuth": {
+      "description": "Kafka broker authentication configuration.",
+      "oneOf": [
+        {
+          "description": "No authentication — plaintext brokers only.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "SASL/PLAIN username + password.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sasl_plain"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "description": "SASL user name.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "SASL password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "SASL/SCRAM-SHA-256 or SCRAM-SHA-512.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sasl_scram"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "mechanism": {
+                  "description": "Hash algorithm variant.",
+                  "$ref": "#/$defs/ScramMechanism"
+                },
+                "username": {
+                  "description": "SASL user name.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "SASL password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mechanism",
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "SSL/TLS client-certificate authentication (path-based).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ssl"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "ca_path": {
+                  "description": "Path to the CA certificate file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                },
+                "cert_path": {
+                  "description": "Path to the client certificate file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                },
+                "key_path": {
+                  "description": "Path to the client private key file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                },
+                "key_password": {
+                  "description": "Optional passphrase for the private key.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "ca_path",
+                "cert_path",
+                "key_path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "SASL over SSL — combines a SASL mechanism with TLS transport.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sasl_ssl"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "sasl": {
+                  "description": "Inner SASL auth (must be `SaslPlain` or `SaslScram`).",
+                  "$ref": "#/$defs/KafkaAuth"
+                },
+                "ssl": {
+                  "description": "TLS layer: `tls` (server-authenticated TLS, the usual shape for\nmanaged clusters), `ssl` (with a client certificate), or `none`\n(TLS with the system trust store).",
+                  "$ref": "#/$defs/KafkaAuth"
+                }
+              },
+              "required": [
+                "sasl",
+                "ssl"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Server-authenticated TLS without a client certificate. Inside\n`sasl_ssl` this is SASL over TLS; on its own it is an encrypted,\nunauthenticated connection.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "tls"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "ca_path": {
+                  "description": "CA certificate file to trust; the system trust store when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-faucet-resource": "path"
+                }
+              }
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "ScramMechanism": {
+      "description": "SCRAM hash algorithm used for SASL/SCRAM authentication.",
+      "oneOf": [
+        {
+          "description": "SCRAM-SHA-256",
+          "type": "string",
+          "const": "sha256"
+        },
+        {
+          "description": "SCRAM-SHA-512",
+          "type": "string",
+          "const": "sha512"
+        }
+      ]
+    },
+    "KafkaValueFormat": {
+      "description": "How a Kafka message value (or key) is encoded on the wire.",
+      "oneOf": [
+        {
+          "description": "Parse value bytes as a JSON document.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "json"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Treat value bytes as a UTF-8 string. Invalid UTF-8 fails per `OnDecodeError`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "raw_string"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Pass value bytes through as a base64-encoded string inside the JSON record.\nOn the sink side, expects a base64 string in the source record.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bytes"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Confluent-wire-format Avro: magic byte + schema_id + Avro binary.",
+          "type": "object",
+          "properties": {
+            "schema_registry": {
+              "$ref": "#/$defs/SchemaRegistryConfig"
+            },
+            "bytes_encoding": {
+              "description": "How the sink reads a JSON string for an Avro `bytes` / `fixed`\nfield: `base64` (default — the shape the Kafka source decodes those\nfields to, so records round-trip), `hex` (the source's rendering\nbefore #885) or `utf8` (the string's UTF-8 bytes, the reading before\nfaucet-common-kafka 1.1.1). A JSON array of byte numbers is accepted\neither way. Ignored by the source.",
+              "$ref": "#/$defs/BytesText",
+              "default": "base64"
+            },
+            "type": {
+              "type": "string",
+              "const": "confluent_avro"
+            }
+          },
+          "required": [
+            "type",
+            "schema_registry"
+          ]
+        },
+        {
+          "description": "Confluent-wire-format Protobuf: magic byte + schema_id + protobuf binary.",
+          "type": "object",
+          "properties": {
+            "schema_registry": {
+              "$ref": "#/$defs/SchemaRegistryConfig"
+            },
+            "type": {
+              "type": "string",
+              "const": "confluent_protobuf"
+            }
+          },
+          "required": [
+            "type",
+            "schema_registry"
+          ]
+        },
+        {
+          "description": "Confluent-wire-format JSON Schema: magic byte + schema_id + JSON payload.\nWhen `validate` is true, decoded JSON is validated against the registered schema.",
+          "type": "object",
+          "properties": {
+            "schema_registry": {
+              "$ref": "#/$defs/SchemaRegistryConfig"
+            },
+            "validate": {
+              "type": "boolean",
+              "default": false
+            },
+            "type": {
+              "type": "string",
+              "const": "confluent_json_schema"
+            }
+          },
+          "required": [
+            "type",
+            "schema_registry"
+          ]
+        }
+      ]
+    },
+    "SchemaRegistryConfig": {
+      "description": "Confluent Schema Registry connection settings.",
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "x-faucet-resource": "url"
+        },
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BasicAuth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cache_capacity": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 1024
+        },
+        "request_timeout": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 10
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
+    "BasicAuth": {
+      "description": "Basic username/password credentials reused across auth modes.",
+      "type": "object",
+      "properties": {
+        "username": {
+          "type": "string"
+        },
+        "password": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "username",
+        "password"
+      ]
+    },
+    "BytesText": {
+      "description": "How a JSON string is read for an Avro `bytes` / `fixed` value on encode.",
+      "oneOf": [
+        {
+          "description": "The string is standard base64, the shape [`datum_to_json`] produces.",
+          "type": "string",
+          "const": "base64"
+        },
+        {
+          "description": "The string is lowercase hex (the rendering before #885).",
+          "type": "string",
+          "const": "hex"
+        },
+        {
+          "description": "The string's UTF-8 bytes are the value.",
+          "type": "string",
+          "const": "utf8"
+        }
+      ]
+    },
+    "OnKeyError": {
+      "description": "What the sink does when key/partition extraction fails for a record.",
+      "oneOf": [
+        {
+          "description": "Drop the record (logs a warning).",
+          "type": "string",
+          "const": "skip"
+        },
+        {
+          "description": "Surface `FaucetError::Sink` and abort the batch.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Send the record with no key (librdkafka picks the partition).",
+          "type": "string",
+          "const": "round_robin"
+        }
+      ]
+    },
+    "CompressionType": {
+      "description": "Producer-side compression for outbound batches.",
+      "type": "string",
+      "enum": [
+        "none",
+        "gzip",
+        "snappy",
+        "lz4",
+        "zstd"
+      ]
+    },
+    "Acks": {
+      "description": "Broker acknowledgement level required before a send is considered\ndelivered — librdkafka's `acks`.",
+      "oneOf": [
+        {
+          "description": "`acks=0` — fire-and-forget: no acknowledgement is awaited, so a send\ncan be silently lost. Fastest and least safe.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "`acks=1` — the partition leader has written the message; it can still\nbe lost if the leader fails before the followers replicate it.",
+          "type": "string",
+          "const": "leader"
+        },
+        {
+          "description": "`acks=all` — every in-sync replica has written the message. The\ndefault, and the only level compatible with\n[`KafkaSinkConfig::idempotent`].",
+          "type": "string",
+          "const": "all"
+        }
+      ]
+    },
+    "KafkaExactlyOnceSpec": {
+      "description": "Exactly-once delivery knobs for the Kafka sink (#654 M20).\n\nThese apply **only** under `delivery: exactly_once` — the transactional\nproducer and its compacted commit-token side-topic. They used to sit flat\nbeside `brokers` / `linger_ms`, where nothing said they were inert in the\ndefault at-least-once mode; grouping them is what makes that legible.",
+      "type": "object",
+      "properties": {
+        "transactional_id_prefix": {
+          "description": "Namespace prefix for the producer's auto-derived `transactional.id`.\nThe id is `\"{prefix}.{sanitized_scope}\"`; defaults to `\"faucet\"`. Set it\nto isolate transactional ids across clusters or environments that share\na pipeline scope namespace.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commit_token_topic": {
+          "description": "Compacted side-topic holding one commit-token record per pipeline\nscope. Auto-created with `cleanup.policy=compact` if absent.",
+          "type": "string",
+          "default": "__faucet_commit_token"
+        },
+        "commit_token_topic_partitions": {
+          "description": "Partition count used when auto-creating the commit-token topic.",
+          "type": "integer",
+          "format": "int32",
+          "default": 1
+        },
+        "commit_token_topic_replication": {
+          "description": "Replication factor used when auto-creating the commit-token topic.\n`-1` means \"use the broker default\".",
+          "type": "integer",
+          "format": "int32",
+          "default": -1
+        },
+        "migrate_unprefixed_token": {
+          "description": "With a `transactional_id_prefix`, resume from the bare-scope token an\nunprefixed sink wrote until this sink commits its own (default `false`).\nTurn it on only for the one deployment that is adding a prefix to an\nexisting pipeline; another environment's token would skip its pages.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

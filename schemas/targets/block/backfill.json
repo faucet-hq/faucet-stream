@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "window": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Default window chunk when `--window` is not passed — a duration like\n`1d`, `6h`, `30m`, `45s`, or `1w`. Omitted = the whole range runs as a\nsingle unit."
+    },
+    "concurrency": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "description": "Default max concurrently-running window units when `--concurrency` is\nnot passed. Defaults to 1 (sequential)."
+    },
+    "timezone": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "IANA timezone (e.g. `America/New_York`) in which date boundaries like\n`--from 2026-06-01` are interpreted and `${now.*}` tokens render.\nDefaults to UTC."
+    }
+  },
+  "description": "Top-level `backfill:` defaults block.",
+  "title": "BackfillSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

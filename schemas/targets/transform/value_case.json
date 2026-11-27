@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ValueCaseConfig",
+  "type": "object",
+  "properties": {
+    "fields": {
+      "description": "String-valued fields to re-case.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "mode": {
+      "description": "Casing convention to apply to each listed field.",
+      "$ref": "#/$defs/ValueCaseMode"
+    }
+  },
+  "required": [
+    "fields",
+    "mode"
+  ],
+  "$defs": {
+    "ValueCaseMode": {
+      "description": "String-value casing mode for [`RecordTransform::ValueCase`].",
+      "oneOf": [
+        {
+          "description": "Lowercase the value.",
+          "type": "string",
+          "const": "lower"
+        },
+        {
+          "description": "Uppercase the value.",
+          "type": "string",
+          "const": "upper"
+        },
+        {
+          "description": "Trim leading/trailing whitespace from the value.",
+          "type": "string",
+          "const": "trim"
+        },
+        {
+          "description": "Title Case — upper-case the first letter of each whitespace-delimited\nword, lower-case the rest. ASCII/Unicode via `char::to_uppercase`.",
+          "type": "string",
+          "const": "title"
+        },
+        {
+          "description": "Capitalize — upper-case only the first character of the whole string,\nlower-case the rest.",
+          "type": "string",
+          "const": "capitalize"
+        }
+      ]
+    }
+  }
+}

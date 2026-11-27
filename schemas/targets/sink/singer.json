@@ -1,0 +1,231 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SingerSinkConfig",
+  "description": "Configuration for the Singer target bridge sink.\n\nRuns an external [Singer](https://www.singer.io/) target executable and\nfeeds it faucet records as one Singer stream (`SCHEMA` / `RECORD` /\n`STATE`, plus `ACTIVATE_VERSION` for `write_mode: overwrite`).",
+  "type": "object",
+  "properties": {
+    "target_command": {
+      "description": "The target executable to run (looked up on `PATH`, or an absolute\npath), e.g. `target-jsonl` or `/opt/targets/target-postgres`.",
+      "type": "string",
+      "x-faucet-resource": "command"
+    },
+    "args": {
+      "description": "Extra arguments appended after faucet's own `--config <file>` flag.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "target_config": {
+      "description": "The target's configuration object. Written to a private (0600) temp\nfile passed as `--config`; its string values are scrubbed from the\ntarget's echoed stderr.",
+      "default": {},
+      "x-faucet-opaque": "configuration object defined by the target program"
+    },
+    "env": {
+      "description": "Extra environment variables for the target process, set on top of\nwhatever `inherit_env` passes.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "inherit_env": {
+      "description": "Which of faucet's environment variables the target receives: `true`\n(default) the whole environment, `false` only `PATH`, `HOME`, `LANG`,\n`LC_ALL` and `TMPDIR`, or a list of variable names passed on top of\nthat baseline. Set it to keep faucet's own credentials away from the\ntarget.",
+      "$ref": "#/$defs/InheritEnv",
+      "default": true
+    },
+    "stream": {
+      "description": "The Singer stream name records are sent under. The `faucet` CLI fills\nit from the matrix row id (or the pipeline name for a single-row\nconfig) when unset; Template Hub sink templates set it to `${stream}`.\nLibrary callers default to `faucet`.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "schema": {
+      "description": "The JSON Schema sent in the stream's `SCHEMA` message. When unset the\n`faucet` CLI uses the pipeline's `contract:` (as JSON Schema) if one is\ndeclared; otherwise the schema is inferred from the records and a new\n`SCHEMA` is sent whenever a page widens it.",
+      "default": null,
+      "x-faucet-opaque": "JSON Schema document"
+    },
+    "key_properties": {
+      "description": "`key_properties` for the `SCHEMA` message. Defaults to `key` under\n`write_mode: upsert`, else empty.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "string"
+      },
+      "default": null
+    },
+    "flush_on": {
+      "description": "When written records count as persisted: `exit` (default) closes the\ntarget at every flush and waits for a clean exit; `state` keeps it\nrunning and waits for it to echo a `STATE`.",
+      "$ref": "#/$defs/FlushOn",
+      "default": "exit"
+    },
+    "flush_timeout_secs": {
+      "description": "How long a flush waits for the target to echo `STATE` (or to exit, with\n`flush_on: exit`) before failing, and how long one write may block on a\ntarget that stopped reading its stdin. Default 600.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 600,
+      "x-faucet-unit": "seconds"
+    },
+    "write_mode": {
+      "description": "Append (default), upsert, or delete.",
+      "$ref": "#/$defs/WriteMode",
+      "default": "append"
+    },
+    "key": {
+      "description": "Key columns. Required and non-empty for upsert/delete; ignored for append.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "delete_marker": {
+      "description": "Optional. Upsert only: rows whose `field` matches one of `values` are\ndeletes; all others are upserts. The marker field is stripped from\nupsert rows before writing.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeleteMarker"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rollback": {
+      "description": "Runtime rollback settings (#706): the run id to journal under, the\nrun-id column, and whether to journal before-images / keep a replaced\ntable. Injected per invocation by the CLI when a config has a\ntop-level `rollback:` block — not meant to be written by hand.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RollbackWriteSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "_activate_version": {
+      "description": "Internal: the table version for `write_mode: overwrite`, shared by\nevery writer of a run. Injected by the `faucet` CLI (the run clock in\nmilliseconds); library callers may leave it unset (a millisecond\ntimestamp is chosen on first use).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64",
+      "default": null
+    }
+  },
+  "required": [
+    "target_command"
+  ],
+  "$defs": {
+    "InheritEnv": {
+      "description": "The `inherit_env` setting of a Singer tap or target.\n\n`true` (the default) passes faucet's whole environment, as a shell would.\n`false` passes only [`BASELINE_ENV`], keeping credentials faucet holds in\nits environment (cloud keys, vault tokens, server secrets) away from the\nsubprocess. A list passes the baseline plus the named variables.",
+      "anyOf": [
+        {
+          "description": "`true` inherits everything; `false` only the baseline.",
+          "type": "boolean"
+        },
+        {
+          "description": "The baseline plus these variable names.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "FlushOn": {
+      "description": "When the sink treats written records as durably persisted by the target.\n\nMost Singer targets (including the Meltano SDK ones) emit `STATE` only when\nthey drain their buffers — usually at end of input — so `exit` is the\ndefault: it works with every target.",
+      "oneOf": [
+        {
+          "description": "Send a `STATE`, close the target's stdin and wait for a successful exit;\nthe next write starts a fresh target process (default).",
+          "type": "string",
+          "const": "exit"
+        },
+        {
+          "description": "Keep one long-lived target: send a `STATE` and wait for the target to\necho it back — the Singer contract for \"everything before this state is\npersisted\". For targets that echo `STATE` as soon as the preceding\nrecords are persisted.",
+          "type": "string",
+          "const": "state"
+        }
+      ]
+    },
+    "WriteMode": {
+      "description": "Write semantics for a sink. Serialized snake_case. Default `Append`.",
+      "oneOf": [
+        {
+          "description": "Insert every record (today's behaviour).",
+          "type": "string",
+          "const": "append"
+        },
+        {
+          "description": "Insert-or-update by `key`; optionally route delete-marked rows to deletes.",
+          "type": "string",
+          "const": "upsert"
+        },
+        {
+          "description": "Delete by `key` for every record.",
+          "type": "string",
+          "const": "delete"
+        },
+        {
+          "description": "Replace the entire destination with this run's records (truncate-load /\nfull refresh). The old contents are swapped out atomically only after the\nrun completes successfully, so a mid-run failure leaves them intact. No\n`key` is required — it is a whole-dataset operation, not a keyed one.",
+          "type": "string",
+          "const": "overwrite"
+        }
+      ]
+    },
+    "DeleteMarker": {
+      "description": "Identifies a record as a delete (vs. an upsert) by a marker field's value.\ne.g. `{ field: \"__op\", values: [\"d\", \"delete\"] }`.",
+      "type": "object",
+      "properties": {
+        "field": {
+          "description": "Field name whose value flags a delete.",
+          "type": "string"
+        },
+        "values": {
+          "description": "Values of `field` that mean \"this row is a delete\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "field",
+        "values"
+      ]
+    },
+    "RollbackWriteSpec": {
+      "description": "Runtime rollback settings the executor hands a sink through its\n[`WriteSpec`](crate::write_mode::WriteSpec) (`rollback:` field). Not user\nconfig: the top-level `rollback:` block decides these, and the CLI injects\nthem per invocation.",
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "description": "The run id this invocation writes under.",
+          "type": "string"
+        },
+        "run_id_column": {
+          "description": "The destination column carrying the run id (stamped by the metadata\ndecorator).",
+          "type": "string"
+        },
+        "journal": {
+          "description": "Record before-images of every upserted / deleted key.",
+          "type": "boolean",
+          "default": false
+        },
+        "keep_previous": {
+          "description": "Keep the replaced table of an overwrite as `<table>__faucet_prev`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "run_id_column"
+      ]
+    }
+  }
+}

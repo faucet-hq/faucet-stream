@@ -24,17 +24,24 @@ pub mod protobuf;
 /// Confluent Schema Registry connection settings.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SchemaRegistryConfig {
+    /// Base URL of the schema registry (`http://` or `https://`).
     #[schemars(extend("x-faucet-resource" = "url"))]
     pub url: String,
+    /// HTTP basic credentials for the registry. Omit for a registry without
+    /// authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<BasicAuth>,
+    /// Most schemas kept in the in-memory cache; the least recently used is
+    /// dropped first. At least 1. Default 1024.
     #[serde(default = "default_cache_capacity")]
     pub cache_capacity: usize,
+    /// Timeout of one registry request, in seconds. Default 10.
     #[serde(
         default = "default_request_timeout",
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub request_timeout: Duration,
 }
 

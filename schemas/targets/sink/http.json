@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HttpSinkConfig",
+  "description": "Configuration for the HTTP sink connector.",
+  "type": "object",
+  "properties": {
+    "url": {
+      "description": "Target endpoint URL.",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "method": {
+      "description": "HTTP method (default: POST).",
+      "type": "string",
+      "default": "POST"
+    },
+    "auth": {
+      "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.\nDefaults to no authentication.",
+      "$ref": "#/$defs/AuthSpec",
+      "default": {
+        "type": "none"
+      }
+    },
+    "batch_mode": {
+      "description": "How to batch records in requests (default: `Individual`).",
+      "$ref": "#/$defs/HttpBatchMode",
+      "default": {
+        "type": "Individual"
+      }
+    },
+    "max_retries": {
+      "description": "Number of retries on transient failures (default: 0).\nA `POST` / `PATCH` is not retried after a timeout or a\nconnection dropped mid-response, since the endpoint may already hold it.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 0
+    },
+    "concurrency": {
+      "description": "Maximum number of concurrent requests in Individual mode (default: 10).\nAbove 1 the records of a page are sent in parallel and can reach the\nendpoint out of order — use `1` for a last-write-wins endpoint that\nreceives several updates to one entity per page.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 10
+    },
+    "batch_size": {
+      "description": "Maximum number of records sent per outbound HTTP request. Defaults to\n[`DEFAULT_BATCH_SIZE`] (1000).\n\nInterpretation depends on [`batch_mode`](Self::batch_mode):\n\n- In [`HttpBatchMode::Array`] mode, `write_batch` re-chunks the\n  incoming slice into `batch_size`-row chunks and issues one POST\n  request per chunk, with each request body a JSON array of up to\n  `batch_size` records. `batch_size = 0` is the **\"no batching\"\n  sentinel**: the entire upstream `StreamPage` is forwarded as a\n  single JSON array — useful when the source already chunks to a\n  size the destination endpoint accepts.\n- In [`HttpBatchMode::Individual`] mode the sink already sends one\n  request per record, so `batch_size` has no effect on wire framing;\n  the field is accepted for config-shape parity with other sinks\n  and validated via [`faucet_core::validate_batch_size`] at load\n  time.\n\nRecommended value for HTTP POST endpoints that accept arrays:\nmatch the destination's documented batch limit (commonly 100–1000\nrecords per request).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "timeout": {
+      "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it. Defaults to `30`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "connect_timeout": {
+      "description": "Timeout for establishing a connection, in seconds. `null` disables it.\nDefaults to `10`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "default": 10,
+      "x-faucet-unit": "seconds"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "url"
+  ],
+  "$defs": {
+    "AuthSpec": {
+      "description": "A connector's `auth:` field: **either** an inline auth definition `A`\n(the `{ type, config }` shape), **or** a `{ ref: <name> }` reference to a\nshared provider defined in the top-level `auth:` catalog.\n\n`ref` is mutually exclusive with inline fields — supplying both is a\ndeserialization error.",
+      "anyOf": [
+        {
+          "description": "Inline auth, spelled out on the connector.",
+          "$ref": "#/$defs/HttpSinkAuth"
+        },
+        {
+          "description": "A reference to a shared provider in the top-level `auth:` catalog.",
+          "$ref": "#/$defs/AuthReference"
+        }
+      ],
+      "x-faucet-union": "key:ref"
+    },
+    "HttpSinkAuth": {
+      "description": "Authentication method for the HTTP sink.",
+      "oneOf": [
+        {
+          "description": "No authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Bearer token in the Authorization header.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bearer"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The token value (sent as `Authorization: Bearer <token>`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "HTTP Basic authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "basic"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "description": "Username.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "Password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Custom headers for authentication (e.g. API keys).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "custom"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "headers": {
+                  "description": "Header name → value map applied to every request.",
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "headers"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "AuthReference": {
+      "description": "A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`\ncatalog. The only permitted key is `ref`.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Name of the provider in the top-level `auth:` catalog.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    },
+    "HttpBatchMode": {
+      "description": "How records are sent in HTTP requests.",
+      "oneOf": [
+        {
+          "description": "Send one HTTP request per record.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Individual"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Send all records as a JSON array in a single request.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Array"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    }
+  }
+}

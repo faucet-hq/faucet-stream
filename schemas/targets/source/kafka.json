@@ -1,0 +1,550 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KafkaSourceConfig",
+  "type": "object",
+  "properties": {
+    "brokers": {
+      "description": "Comma-separated bootstrap server list, e.g. `\"broker1:9092,broker2:9092\"`.",
+      "type": "string",
+      "x-faucet-resource": "url",
+      "x-faucet-url-syntax": "url-list"
+    },
+    "topics": {
+      "description": "One or more topics to subscribe to.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "group_id": {
+      "description": "Consumer group ID; required by librdkafka and used for partition assignment.",
+      "type": "string"
+    },
+    "auth": {
+      "description": "How to authenticate to the brokers. Defaults to `none` (PLAINTEXT) —\noverride for SASL/TLS clusters.",
+      "$ref": "#/$defs/KafkaAuth",
+      "default": {
+        "type": "none"
+      }
+    },
+    "value_format": {
+      "description": "How to decode the message **value**. Defaults to `json`; the\nschema-registry formats need the `kafka-schema-registry` feature.",
+      "$ref": "#/$defs/KafkaValueFormat",
+      "default": {
+        "type": "json"
+      }
+    },
+    "key_format": {
+      "description": "Format for the message key. `None` (the default) decodes key bytes as\nUTF-8 (or `null` if there is no key on the message).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/KafkaValueFormat"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "auto_offset_reset": {
+      "description": "Where to start when the group has no committed offset: `latest`\n(default) consumes only new messages, `earliest` replays the retained\nlog. Ignored once a bookmark or committed offset exists.",
+      "$ref": "#/$defs/OffsetReset",
+      "default": "latest"
+    },
+    "max_messages": {
+      "description": "Stop after this many messages have been consumed.\nAt least one of `max_messages` and `idle_timeout` must be set.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "idle_timeout": {
+      "description": "Stop after this many seconds of no new messages.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "poll_timeout": {
+      "description": "Single-poll timeout (advisory). Default 1 second.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 1,
+      "x-faucet-unit": "seconds"
+    },
+    "session_timeout": {
+      "description": "Kafka `session.timeout.ms`. Default 30 seconds.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "on_decode_error": {
+      "description": "What a message that fails to decode does: fail the run (default), or\nskip the message and continue.",
+      "$ref": "#/$defs/OnDecodeError",
+      "default": "fail"
+    },
+    "extra_client_config": {
+      "description": "Raw librdkafka client properties to pass through, applied after\n`auth` and the typed fields. Use with care.\n\nOptions faucet sets itself are refused when their value disagrees\nwith it: `bootstrap.servers` / `metadata.broker.list` (use `brokers`),\n`group.id` (use `group_id`), `auto.offset.reset` (use\n`auto_offset_reset`), `enable.auto.commit` (must stay `false`: offsets\nare committed only after a page is written) and `isolation.level`\n(must stay `read_committed`). Restating faucet's own value is allowed.\n\nKeys that name a broker (`bootstrap.servers`, `metadata.broker.list`),\na URL (`*.url`) or a local file (`*.location`, `*.file`,\n`sasl.kerberos.keytab`) are checked like the typed fields by a host\nthat confines configs (`faucet serve`); keys that load or run a\nprogram (`plugin.library.paths`, `ssl.engine.location`,\n`ssl.providers`, `*.cmd`) are refused for configs it does not trust.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "x-faucet-unverified": {
+        "enable.ssl.certificate.verification": [
+          "false",
+          "f",
+          "0",
+          "no",
+          "n",
+          "off"
+        ],
+        "ssl.endpoint.identification.algorithm": [
+          "none",
+          ""
+        ]
+      },
+      "x-faucet-resource-keys": {
+        "bootstrap.servers": {
+          "kind": "url",
+          "syntax": "url-list"
+        },
+        "metadata.broker.list": {
+          "kind": "url",
+          "syntax": "url-list"
+        },
+        "*.url": "url",
+        "*.location": "path",
+        "*.file": "path",
+        "sasl.kerberos.keytab": "path",
+        "ssl.engine.location": "command",
+        "ssl.providers": "command",
+        "plugin.library.paths": "command",
+        "*.cmd": "command"
+      }
+    },
+    "batch_size": {
+      "description": "Messages per emitted [`StreamPage`](faucet_core::StreamPage). Messages\ndrained from the consumer are accumulated into an in-memory buffer and\nyielded whenever the buffer reaches this size or the idle window flushes\na partially-filled buffer. Defaults to [`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"drain-entire-run-window\" sentinel: the source\naccumulates **every** message produced by the run (until `max_messages`\nor `idle_timeout` fires) into a single page before yielding. This\ndefeats the point of streaming and exists only for tests or one-shot\ndrain scenarios; prefer a finite `batch_size` for production pipelines\nso each batch is durably committed via the state store as soon as the\nsink confirms the write.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "brokers",
+    "topics",
+    "group_id"
+  ],
+  "x-faucet-follows-servers": true,
+  "$defs": {
+    "KafkaAuth": {
+      "description": "Kafka broker authentication configuration.",
+      "oneOf": [
+        {
+          "description": "No authentication — plaintext brokers only.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "SASL/PLAIN username + password.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sasl_plain"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "description": "SASL user name.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "SASL password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "SASL/SCRAM-SHA-256 or SCRAM-SHA-512.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sasl_scram"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "mechanism": {
+                  "description": "Hash algorithm variant.",
+                  "$ref": "#/$defs/ScramMechanism"
+                },
+                "username": {
+                  "description": "SASL user name.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "SASL password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mechanism",
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "SSL/TLS client-certificate authentication (path-based).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ssl"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "ca_path": {
+                  "description": "Path to the CA certificate file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                },
+                "cert_path": {
+                  "description": "Path to the client certificate file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                },
+                "key_path": {
+                  "description": "Path to the client private key file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                },
+                "key_password": {
+                  "description": "Optional passphrase for the private key.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "ca_path",
+                "cert_path",
+                "key_path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "SASL over SSL — combines a SASL mechanism with TLS transport.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sasl_ssl"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "sasl": {
+                  "description": "Inner SASL auth (must be `SaslPlain` or `SaslScram`).",
+                  "$ref": "#/$defs/KafkaAuth"
+                },
+                "ssl": {
+                  "description": "TLS layer: `tls` (server-authenticated TLS, the usual shape for\nmanaged clusters), `ssl` (with a client certificate), or `none`\n(TLS with the system trust store).",
+                  "$ref": "#/$defs/KafkaAuth"
+                }
+              },
+              "required": [
+                "sasl",
+                "ssl"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Server-authenticated TLS without a client certificate. Inside\n`sasl_ssl` this is SASL over TLS; on its own it is an encrypted,\nunauthenticated connection.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "tls"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "ca_path": {
+                  "description": "CA certificate file to trust; the system trust store when omitted.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-faucet-resource": "path"
+                }
+              }
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "ScramMechanism": {
+      "description": "SCRAM hash algorithm used for SASL/SCRAM authentication.",
+      "oneOf": [
+        {
+          "description": "SCRAM-SHA-256",
+          "type": "string",
+          "const": "sha256"
+        },
+        {
+          "description": "SCRAM-SHA-512",
+          "type": "string",
+          "const": "sha512"
+        }
+      ]
+    },
+    "KafkaValueFormat": {
+      "description": "How a Kafka message value (or key) is encoded on the wire.",
+      "oneOf": [
+        {
+          "description": "Parse value bytes as a JSON document.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "json"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Treat value bytes as a UTF-8 string. Invalid UTF-8 fails per `OnDecodeError`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "raw_string"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Pass value bytes through as a base64-encoded string inside the JSON record.\nOn the sink side, expects a base64 string in the source record.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bytes"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Confluent-wire-format Avro: magic byte + schema_id + Avro binary.",
+          "type": "object",
+          "properties": {
+            "schema_registry": {
+              "$ref": "#/$defs/SchemaRegistryConfig"
+            },
+            "bytes_encoding": {
+              "description": "How the sink reads a JSON string for an Avro `bytes` / `fixed`\nfield: `base64` (default — the shape the Kafka source decodes those\nfields to, so records round-trip), `hex` (the source's rendering\nbefore #885) or `utf8` (the string's UTF-8 bytes, the reading before\nfaucet-common-kafka 1.1.1). A JSON array of byte numbers is accepted\neither way. Ignored by the source.",
+              "$ref": "#/$defs/BytesText",
+              "default": "base64"
+            },
+            "type": {
+              "type": "string",
+              "const": "confluent_avro"
+            }
+          },
+          "required": [
+            "type",
+            "schema_registry"
+          ]
+        },
+        {
+          "description": "Confluent-wire-format Protobuf: magic byte + schema_id + protobuf binary.",
+          "type": "object",
+          "properties": {
+            "schema_registry": {
+              "$ref": "#/$defs/SchemaRegistryConfig"
+            },
+            "type": {
+              "type": "string",
+              "const": "confluent_protobuf"
+            }
+          },
+          "required": [
+            "type",
+            "schema_registry"
+          ]
+        },
+        {
+          "description": "Confluent-wire-format JSON Schema: magic byte + schema_id + JSON payload.\nWhen `validate` is true, decoded JSON is validated against the registered schema.",
+          "type": "object",
+          "properties": {
+            "schema_registry": {
+              "$ref": "#/$defs/SchemaRegistryConfig"
+            },
+            "validate": {
+              "type": "boolean",
+              "default": false
+            },
+            "type": {
+              "type": "string",
+              "const": "confluent_json_schema"
+            }
+          },
+          "required": [
+            "type",
+            "schema_registry"
+          ]
+        }
+      ]
+    },
+    "SchemaRegistryConfig": {
+      "description": "Confluent Schema Registry connection settings.",
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "x-faucet-resource": "url"
+        },
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BasicAuth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cache_capacity": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 1024
+        },
+        "request_timeout": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 10
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
+    "BasicAuth": {
+      "description": "Basic username/password credentials reused across auth modes.",
+      "type": "object",
+      "properties": {
+        "username": {
+          "type": "string"
+        },
+        "password": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "username",
+        "password"
+      ]
+    },
+    "BytesText": {
+      "description": "How a JSON string is read for an Avro `bytes` / `fixed` value on encode.",
+      "oneOf": [
+        {
+          "description": "The string is standard base64, the shape [`datum_to_json`] produces.",
+          "type": "string",
+          "const": "base64"
+        },
+        {
+          "description": "The string is lowercase hex (the rendering before #885).",
+          "type": "string",
+          "const": "hex"
+        },
+        {
+          "description": "The string's UTF-8 bytes are the value.",
+          "type": "string",
+          "const": "utf8"
+        }
+      ]
+    },
+    "OffsetReset": {
+      "type": "string",
+      "enum": [
+        "earliest",
+        "latest"
+      ]
+    },
+    "OnDecodeError": {
+      "description": "What the source does when a single message fails to decode.",
+      "oneOf": [
+        {
+          "description": "Drop the message and continue (logs a warning).",
+          "type": "string",
+          "const": "skip"
+        },
+        {
+          "description": "Surface `FaucetError::Source` and abort the batch.",
+          "type": "string",
+          "const": "fail"
+        }
+      ]
+    }
+  }
+}

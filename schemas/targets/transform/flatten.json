@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FlattenConfig",
+  "description": "Inline-config schema for the `flatten` transform.",
+  "type": "object",
+  "properties": {
+    "separator": {
+      "description": "Separator joining nested keys (default: `\"__\"`).",
+      "type": "string",
+      "default": "__"
+    }
+  }
+}

@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JsonlSinkConfig",
+  "description": "Configuration for the JSON Lines file sink.",
+  "type": "object",
+  "properties": {
+    "path": {
+      "description": "Path to the output file.",
+      "type": "string",
+      "x-faucet-resource": "path"
+    },
+    "append": {
+      "description": "Whether to append to an existing file (default: false, truncates).",
+      "type": "boolean",
+      "default": false
+    },
+    "pretty": {
+      "description": "Whether to pretty-print each JSON record (default: false, compact).",
+      "type": "boolean",
+      "default": false
+    },
+    "batch_size": {
+      "description": "Records per upstream [`StreamPage`](faucet_core::StreamPage). The JSONL\nsink writes records to disk one at a time through a buffered async\nwriter, so this field has **no behavioural impact** at the sink — it is\nexposed purely for config parity across every sink in the workspace.\nDefaults to [`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` (the \"no batching\" sentinel) and any positive value\nproduce byte-for-byte identical output for this sink: each record is\nserialised and appended individually regardless of how upstream chunked\nthe page.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "compression": {
+      "description": "Compression codec for the output file. Defaults to\n[`CompressionConfig::Auto`](faucet_core::CompressionConfig::Auto) —\n`.gz` / `.zst` suffix selects gzip / zstd, anything else writes\nuncompressed. Requires the crate-local `compression` feature.",
+      "$ref": "#/$defs/CompressionConfig",
+      "default": "auto"
+    },
+    "encryption": {
+      "description": "Encryption at rest (#207): seal every record line with AES-256-GCM and\nwrite it base64-encoded (one sealed record per line, append-safe).\nThe natural fit for a file-backed DLQ holding sensitive failed rows;\n`faucet dlq inspect/replay/discard` decrypt transparently given the\nkey. Mutually exclusive with `compression`. Requires the crate-local\n`encryption` feature.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EncryptionSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "path"
+  ],
+  "deprecated": true,
+  "$defs": {
+    "CompressionConfig": {
+      "description": "User-facing compression config. Defaults to [`Auto`](Self::Auto).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "none",
+            "gzip",
+            "zstd"
+          ]
+        },
+        {
+          "description": "Detect from filename suffix: `.gz` → Gzip, `.zst` → Zstd, anything else → None.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "EncryptionSpec": {
+      "description": "The user-facing `encryption:` config block (state store / jsonl sink).\n\n```yaml\nencryption:\n  key: ${vault:secret/faucet#state-key}\n  # previous_keys: [\"${env:OLD_STATE_KEY}\"]   # rotation: read-only\n  # algorithm: aes-256-gcm                     # default\n```",
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "Key material used to seal new writes (and tried first on reads).\nShould come from a secrets manager; derived to a 32-byte AES key via\nSHA-256.",
+          "type": "string"
+        },
+        "previous_keys": {
+          "description": "Older keys tried (in order) when decrypting, for rotation. Never used\nto seal new writes.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "algorithm": {
+          "description": "AEAD algorithm. Only `aes-256-gcm` today.",
+          "$ref": "#/$defs/EncryptionAlgorithm",
+          "default": "aes-256-gcm"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key"
+      ]
+    },
+    "EncryptionAlgorithm": {
+      "description": "Supported AEAD algorithms. A single variant today; the format byte in the\non-disk header leaves room for more without breaking old files.",
+      "oneOf": [
+        {
+          "description": "AES-256-GCM authenticated encryption (the default and only option).",
+          "type": "string",
+          "const": "aes-256-gcm"
+        }
+      ]
+    }
+  }
+}

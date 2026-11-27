@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SqliteSourceConfig",
+  "description": "Configuration for the SQLite query source.",
+  "type": "object",
+  "properties": {
+    "database_url": {
+      "description": "SQLite database URL (file path or `sqlite::memory:`).",
+      "type": "string",
+      "x-faucet-resource": "path"
+    },
+    "query": {
+      "description": "SQL query to execute.",
+      "type": "string",
+      "x-faucet-sql": true
+    },
+    "max_connections": {
+      "description": "Maximum number of connections in the pool. Defaults to 10.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 10
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). Rows are\ndrained from the sqlx cursor and yielded whenever the buffer reaches\nthis size. Defaults to [`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"no batching\" sentinel: the cursor is fully\ndrained and the entire result set is emitted in a single page. Useful\nfor small lookup tables or for sinks (e.g. SQL `COPY`, BigQuery load\njobs) that prefer one large request to many small ones.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "shard": {
+      "description": "Optional primary-key range sharding for clustered (Mode B) execution.\n\nWhen set, the source advertises itself as shardable: the cluster\ncoordinator splits the query's `key` range into contiguous slices that\ndifferent workers process concurrently. Has **no effect** outside the\ncluster coordinator (a plain `faucet run` streams the whole query), so\nit is fully backward compatible. See [`ShardConfig`].\n\nNote: sharding a SQLite source across cluster workers requires every\nworker to reach the same database file (e.g. a shared volume).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ShardConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "sandbox": {
+      "description": "Confine the query to the opened database: every connection refuses\n`ATTACH` (and `VACUUM INTO`, which attaches its target). Extension\nloading is always off. Defaults to `false`. `faucet serve` forces it\non for every config it did not load from its own triggers file.",
+      "type": "boolean",
+      "x-faucet-sandbox": true
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "database_url",
+    "query"
+  ],
+  "$defs": {
+    "ShardConfig": {
+      "description": "Primary-key range sharding settings for the SQLite source.\n\nThe source is split by contiguous ranges of an **integer-typed** column:\neach shard runs `SELECT * FROM (<query>) WHERE \"key\" >= lo AND \"key\" < hi`.\nThe column must be present in the query's output and orderable as a 64-bit\ninteger (e.g. an `INTEGER PRIMARY KEY` rowid alias).\n\n**Nullable keys:** if the key column contains NULLs, those rows are not\nvisible to the `MIN`/`MAX` range enumeration. They are still read — exactly\none shard (the last) additionally matches `\"key\" IS NULL`, so NULL-key rows\nare covered by precisely one shard with no loss and no duplication.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "Integer column to range-partition on. Quoted as an identifier before use,\nso it is safe against injection but must name a real output column.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key"
+      ]
+    }
+  }
+}

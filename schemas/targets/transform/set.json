@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SetConfig",
+  "type": "object",
+  "properties": {
+    "values": {
+      "description": "Map of field name → constant value to set on every record.",
+      "type": "object",
+      "additionalProperties": true,
+      "x-faucet-opaque": "constant of any JSON type to set on the field"
+    }
+  },
+  "required": [
+    "values"
+  ]
+}

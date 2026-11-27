@@ -1,0 +1,300 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "description": "Schema version; must be `1`."
+    },
+    "origins": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Origin"
+      },
+      "description": "Remote origins to pull from. Each owns the id namespace named by its\n`prefix`; prefixes must not overlap."
+    }
+  },
+  "required": [
+    "version",
+    "origins"
+  ],
+  "description": "Top-level sync file. `version` must be `1`.",
+  "title": "SyncFile",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Operator-facing name, used in `--origin`, the console, logs and the audit\nrecord. Unique within the file."
+        },
+        "source": {
+          "$ref": "#/$defs/OriginSource",
+          "description": "Where the templates live."
+        },
+        "prefix": {
+          "type": "string",
+          "description": "Id namespace this origin owns. A remote file `tenant-sync.yaml` under an\norigin with `prefix: platform-` registers as `platform-tenant-sync`.\nMay be empty (the origin then owns the whole unprefixed namespace, and\ncan be the only origin).",
+          "default": ""
+        },
+        "launch": {
+          "$ref": "#/$defs/LaunchPolicy",
+          "description": "Whether a pull may move `stable`. Default `ignore`: pull registers and\nmoves nothing, preserving the #444 rule that a register moves nobody.",
+          "default": "ignore"
+        },
+        "prune": {
+          "$ref": "#/$defs/PrunePolicy",
+          "description": "What to do with a local template this origin owns that has vanished\nupstream. Default `keep`. Never deletes — a delete cascades to the\nlaunch log and would silently repoint `stable`.",
+          "default": "keep"
+        },
+        "interval_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Re-pull every this many seconds. `None` (default) = pull on start and on\ndemand only."
+        },
+        "trust": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Template namespaces (`<owner>`), ids (`<owner>/<name>`) or `\"*\"`\nwhose templates may read this server's environment, files or secrets,\nreference another part of the composed config, or run a program. A\ntemplate under an `<owner>/` directory not listed here is registered\nonly when it does none of those — except the `faucet-hq` namespace of\nthe `faucet-hq/template-hub` catalog at `main`."
+        }
+      },
+      "required": [
+        "name",
+        "source"
+      ],
+      "description": "One remote store of templates."
+    },
+    "OriginSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "github"
+            },
+            "config": {
+              "$ref": "#/$defs/GithubSource"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ],
+          "description": "A directory in a GitHub repository, read through the contents API — a\nprivate repo needs only a token, and no git binary."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "s3"
+            },
+            "config": {
+              "$ref": "#/$defs/S3Source"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ],
+          "description": "An S3 prefix."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "gcs"
+            },
+            "config": {
+              "$ref": "#/$defs/GcsSource"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ],
+          "description": "A Google Cloud Storage prefix."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "azure_blob"
+            },
+            "config": {
+              "$ref": "#/$defs/AzureBlobSource"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ],
+          "description": "An Azure Blob Storage prefix."
+        }
+      ],
+      "description": "The remote store behind an origin. Adjacently tagged (`{type, config}`) like\nevery other connector block."
+    },
+    "GithubSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "`owner/name`."
+        },
+        "ref": {
+          "type": "string",
+          "description": "Branch, tag, or commit SHA. Default `main`.",
+          "default": "main"
+        },
+        "path": {
+          "type": "string",
+          "description": "Directory of `*.yaml` / `*.json` templates. Default: the repo root.\nMutually exclusive with `paths`.",
+          "default": ""
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Several directories read as one origin — e.g. a Template Hub catalog's\n`[source-templates, sink-templates]`. Template stems must be unique\nacross them (a hub's source and sink names share one id namespace).\n`publish` writes to the first."
+        },
+        "token": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Personal-access or app token. Use `${env:…}` / `${secret:…}`; the value\nis registered for log redaction."
+        },
+        "api_base": {
+          "type": "string",
+          "description": "API base, for GitHub Enterprise. Default `https://api.github.com`.",
+          "default": "https://api.github.com"
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "description": "GitHub contents-API origin."
+    },
+    "S3Source": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bucket": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string",
+          "description": "Key prefix (directory) holding the templates.",
+          "default": ""
+        },
+        "region": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Custom endpoint for S3-compatible stores (MinIO, …)."
+        }
+      },
+      "required": [
+        "bucket"
+      ],
+      "description": "S3 origin. Credentials come from the SDK default chain (env, profile, IAM)."
+    },
+    "GcsSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bucket": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "required": [
+        "bucket"
+      ],
+      "description": "GCS origin. Credentials come from Application Default Credentials."
+    },
+    "AzureBlobSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "container": {
+          "type": "string"
+        },
+        "prefix": {
+          "type": "string",
+          "default": ""
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "container"
+      ],
+      "description": "Azure Blob origin. Credentials come from the `AZURE_*` environment."
+    },
+    "LaunchPolicy": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "ignore",
+          "description": "Register only; never move `stable`. The safe default."
+        },
+        {
+          "type": "string",
+          "const": "follow",
+          "description": "Launch a pulled version only when its sidecar says `launch: true`."
+        },
+        {
+          "type": "string",
+          "const": "always",
+          "description": "Launch **every** pulled version. GitOps mode: merging upstream changes\nwhat production triggers resolve to. Opt-in, and audited."
+        }
+      ],
+      "description": "Whether, and when, a pull may move `stable`."
+    },
+    "PrunePolicy": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "keep",
+          "description": "Report it as orphaned and leave it alone."
+        },
+        {
+          "type": "string",
+          "const": "deprecate",
+          "description": "Mark it deprecated (never delete)."
+        }
+      ],
+      "description": "What a pull does with a local, origin-owned template that is gone upstream."
+    }
+  }
+}
