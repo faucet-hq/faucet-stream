@@ -191,6 +191,19 @@ jobs:
         run: |
           python3 scripts/test_variant_coverage.py
           python3 scripts/variant-coverage.py
+      - name: Check config schema snapshots for breaking changes (#1030)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 scripts/test_schema_breaking.py
+          TAG=$(git ls-remote --tags --refs origin 'faucet-cli-v*' | sed 's#.*refs/tags/##' | sort -V | tail -1)
+          git fetch --no-tags --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          if [ -n "$BASE_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            python3 scripts/schema-breaking.py --baseline-ref "$TAG" --fallback-ref "$BASE_SHA"
+          else
+            python3 scripts/schema-breaking.py --baseline-ref "$TAG" --report-only
+          fi
 
   # The agent skills ship with the engine (#853): they link to docs pages and
   # cli/examples files that must exist, carry no version facts, and their

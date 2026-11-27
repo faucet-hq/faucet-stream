@@ -7,114 +7,21 @@
 //! build compiles in (all of them in the CI `--all-features` jobs).
 
 use faucet_cli::registry::{sink_kinds, sink_schema, source_kinds, source_schema};
-use faucet_core::resolve::RESOURCE_ANNOTATION;
+use faucet_conformance::schema_quality::{
+    alternatives, annotation, is_string_like, looks_like_resource,
+};
+use faucet_core::resolve::{FORMAT_ANNOTATION, RESOURCE_ANNOTATION};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const EXACT: &[&str] = &[
-    "path",
-    "paths",
-    "file",
-    "files",
-    "dir",
-    "directory",
-    "url",
-    "urls",
-    "uri",
-    "endpoint",
-    "command",
-    "executable",
-    "program",
-    "connection_string",
-    "warehouse",
-    "location",
-    "database",
-    "socket",
-    "host",
-    "hosts",
-    "brokers",
-    "servers",
-    "bootstrap_servers",
-    "connect_string",
-];
-
-const SUFFIXES: &[&str] = &[
-    "_path",
-    "_paths",
-    "_file",
-    "_files",
-    "_dir",
-    "_url",
-    "_urls",
-    "_uri",
-    "_endpoint",
-    "_command",
-    "_cert",
-    "_pkcs12",
-    "_location",
-    "_executable",
-    "_host",
-    "_hosts",
-    "_servers",
-    "_brokers",
-];
-
-fn looks_like_resource(name: &str) -> bool {
-    EXACT.contains(&name) || SUFFIXES.iter().any(|s| name.ends_with(s))
-}
-
-fn deref<'a>(root: &'a Value, mut node: &'a Value) -> &'a Value {
-    for _ in 0..64 {
-        match node
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|r| r.strip_prefix('#'))
-            .and_then(|p| root.pointer(p))
-        {
-            Some(next) => node = next,
-            None => return node,
-        }
-    }
-    node
-}
-
-fn alternatives<'a>(root: &'a Value, node: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
-    if depth > 16 {
-        return;
-    }
-    out.push(node);
-    let r = deref(root, node);
-    out.push(r);
-    for key in ["oneOf", "anyOf", "allOf"] {
-        if let Some(Value::Array(bs)) = r.get(key) {
-            for b in bs {
-                alternatives(root, b, out, depth + 1);
-            }
-        }
-    }
-}
-
-fn is_string(root: &Value, node: &Value) -> bool {
-    let mut alts = Vec::new();
-    alternatives(root, node, &mut alts, 0);
-    alts.iter().any(|a| {
-        let types: Vec<&str> = match a.get("type") {
-            Some(Value::String(t)) => vec![t.as_str()],
-            Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).collect(),
-            _ => Vec::new(),
-        };
-        types.contains(&"string")
-            || (types.contains(&"array")
-                && a.get("items")
-                    .filter(|i| i.is_object())
-                    .is_some_and(|i| is_string(root, i)))
-    })
-}
-
+/// A field is settled when it carries `x-faucet-resource`, or an
+/// `x-faucet-format` saying its text is not a path or URL the host could be
+/// made to read (a JSONPath, an object key, a name).
 fn is_annotated(root: &Value, node: &Value) -> bool {
-    let mut alts = Vec::new();
-    alternatives(root, node, &mut alts, 0);
-    alts.iter().any(|a| a.get(RESOURCE_ANNOTATION).is_some())
+    annotation(root, node, RESOURCE_ANNOTATION).is_some()
+        || annotation(root, node, FORMAT_ANNOTATION)
+            .and_then(Value::as_str)
+            .is_some_and(|f| !matches!(f, "path" | "uri"))
 }
 
 /// `(dotted path, annotated)` for every resource-looking string field.
@@ -128,9 +35,7 @@ fn resource_like_fields(
     if depth > 12 {
         return;
     }
-    let mut alts = Vec::new();
-    alternatives(root, node, &mut alts, 0);
-    for a in alts {
+    for a in alternatives(root, node) {
         if let Some(Value::Object(props)) = a.get("properties") {
             for (k, v) in props {
                 let p = if prefix.is_empty() {
@@ -138,7 +43,7 @@ fn resource_like_fields(
                 } else {
                     format!("{prefix}.{k}")
                 };
-                if looks_like_resource(k) && is_string(root, v) {
+                if looks_like_resource(k) && is_string_like(root, v) {
                     let annotated = is_annotated(root, v);
                     let e = out.entry(p.clone()).or_insert(annotated);
                     *e |= annotated;
@@ -227,6 +132,21 @@ fn every_resource_field_is_annotated_or_allow_listed() {
          longer look like a resource:\n  {}",
         stale.join("\n  ")
     );
+}
+
+#[test]
+fn a_format_hint_settles_a_field_only_when_it_is_not_a_path_or_url() {
+    let root = serde_json::json!({});
+    let field = |key: &str, value: &str| serde_json::json!({ "type": "string", key: value });
+    assert!(is_annotated(&root, &field(RESOURCE_ANNOTATION, "path")));
+    assert!(is_annotated(&root, &field(FORMAT_ANNOTATION, "jsonpath")));
+    assert!(is_annotated(&root, &field(FORMAT_ANNOTATION, "object-key")));
+    assert!(!is_annotated(&root, &field(FORMAT_ANNOTATION, "path")));
+    assert!(!is_annotated(&root, &field(FORMAT_ANNOTATION, "uri")));
+    assert!(!is_annotated(
+        &root,
+        &serde_json::json!({ "type": "string" })
+    ));
 }
 
 #[test]

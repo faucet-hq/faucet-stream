@@ -611,6 +611,12 @@ pub enum CliError {
     #[error("{failed} preflight probe(s) failed")]
     DoctorFailed { failed: usize },
 
+    /// `faucet conformance --schema` found config schemas that break a quality
+    /// rule. The report is printed by the command; `main` maps this to an exit
+    /// code equal to the finding count (clamped to 255).
+    #[error("{findings} config schema quality finding(s)")]
+    SchemaQualityFailed { findings: usize },
+
     /// One or more `faucet test` cases failed. The report is printed by the
     /// command; `main` maps this to an exit code equal to the failed-case
     /// count (clamped to 255).

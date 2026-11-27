@@ -89,6 +89,7 @@ pub mod resolve;
 pub mod retry;
 pub mod rollback;
 pub mod schema;
+pub mod schema_quality;
 pub mod shard;
 #[cfg(feature = "signature")]
 pub mod signature;

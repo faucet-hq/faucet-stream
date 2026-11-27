@@ -624,13 +624,14 @@ fn list_connectors(args: &Value) -> Result<String, String> {
 fn get_connector_schema(args: &Value) -> Result<String, String> {
     let kind = str_arg(args, "kind")?;
     let name = str_arg(args, "name")?;
-    let schema = match kind {
-        "source" => crate::registry::source_schema(name),
-        "sink" => crate::registry::sink_schema(name),
-        "transform" => crate::transforms::transform_schema(name),
+    use crate::commands::schema::{SchemaTargetId, TargetClass, target_schema};
+    let class = match kind {
+        "source" => TargetClass::Source,
+        "sink" => TargetClass::Sink,
+        "transform" => TargetClass::Transform,
         other => return Err(format!("kind must be source|sink|transform, got '{other}'")),
-    }
-    .map_err(|e| e.to_string())?;
+    };
+    let schema = target_schema(&SchemaTargetId::new(class, name)).map_err(|e| e.to_string())?;
     Ok(pretty(&schema))
 }
 

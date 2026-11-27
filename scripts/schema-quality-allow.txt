@@ -1,0 +1,20 @@
+# Config schema fields that keep a reasoned exception to the quality gate
+# (#1030, cli/tests/schema_quality.rs). One entry per line:
+#
+#   <check> <owner> <dotted.path>  # reason
+#
+# check: opaque  a field that takes any JSON by design; the reason equals the
+#                field's `x-faucet-opaque` annotation
+#        union   a union no property tells apart; the reason equals the text
+#                after `untagged:` in its `x-faucet-union` annotation
+#        unit    a number whose name only looks like a duration; the reason
+#                equals the text after `none:` in its `x-faucet-unit` annotation
+#        enum    a string whose description lists values but which stays open
+#                (a review item: nothing is added to the schema)
+# owner: <class>:<name> for a field of a target's root type (source:rest,
+#        transform:set, state:file, block:sla), or def:<DefName> for a field
+#        of a shared type, written once however many targets use it
+# path:  the field path the gate prints in brackets (`<bearer>.config.token`,
+#        `requests[]`), `-` for the owner itself
+#
+# A line no schema needs any more is refused.

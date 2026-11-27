@@ -468,7 +468,17 @@ fn collapse_whitespace(s: &str) -> String {
 }
 
 fn resolve_ref(schema: &Value, defs: Option<&Value>) -> Value {
-    resolve_ref_borrowed(schema, defs).clone()
+    let mut resolved = resolve_ref_borrowed(schema, defs).clone();
+    if schema.get("$ref").is_some()
+        && let Some(target) = resolved.as_object_mut()
+    {
+        for key in ["description", "default"] {
+            if let Some(own) = schema.get(key) {
+                target.insert(key.to_string(), own.clone());
+            }
+        }
+    }
+    resolved
 }
 
 fn resolve_ref_borrowed<'a>(schema: &'a Value, defs: Option<&'a Value>) -> &'a Value {
@@ -493,6 +503,53 @@ mod tests {
             let back: String = crate::yaml::from_str(&rendered).expect("valid yaml scalar");
             assert_eq!(back, s, "{rendered}");
         }
+    }
+
+    #[test]
+    fn a_ref_property_keeps_its_own_description_and_default() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "description": "How rows are written.",
+                    "$ref": "#/$defs/Mode",
+                    "default": "upsert"
+                },
+                "plain": { "$ref": "#/$defs/Mode" },
+                "limits": { "description": "Run ceilings.", "$ref": "#/$defs/Limits" },
+                "missing": { "description": "Kept as written.", "$ref": "#/$defs/Nope" }
+            },
+            "$defs": {
+                "Mode": {
+                    "description": "The write mode type.",
+                    "type": "string",
+                    "enum": ["append", "upsert"],
+                    "default": "append"
+                },
+                "Limits": {
+                    "description": "The limits type.",
+                    "type": "object",
+                    "properties": { "rows": { "type": "integer" } }
+                }
+            }
+        });
+        let out = schema_to_yaml_template(&schema, 0);
+        assert!(
+            out.contains("# mode: \"upsert\"    # How rows are written. — one of: append, upsert"),
+            "{out}"
+        );
+        assert!(
+            out.contains("# plain: \"append\"    # The write mode type. — one of: append, upsert"),
+            "{out}"
+        );
+        assert!(
+            out.contains("# limits: { ... }    # Run ceilings."),
+            "{out}"
+        );
+        assert!(
+            out.contains("# missing: null    # Kept as written."),
+            "{out}"
+        );
     }
 
     #[test]

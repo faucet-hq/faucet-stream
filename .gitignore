@@ -105,6 +105,9 @@ docs/superpowers/
 !/scripts/test_variant_coverage.py
 !/scripts/variant-coverage-exempt.txt
 !/scripts/test_decimal_f64.py
+!/scripts/schema-breaking.py
+!/scripts/test_schema_breaking.py
+!/scripts/schema-quality-allow.txt
 
 # Benchmark generated artifacts (harness + configs are tracked; outputs are not)
 /.bench-venv/

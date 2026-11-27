@@ -171,6 +171,8 @@ pub use declared::{
     DECLARED_INSTANT, assert_declared_columns_truthful, assert_declared_instants_exact,
     assert_declared_overwrite_empty_run, assert_declared_types_create, declared_corpus,
 };
+pub use faucet_core::schema_quality;
+pub use faucet_core::schema_quality::assert_config_schema_quality;
 
 use std::collections::HashMap;
 

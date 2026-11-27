@@ -1,0 +1,13 @@
+# Breaking config schema changes that are accepted for the next major release
+# (#1030, scripts/schema-breaking.py). One entry per line:
+#
+#   <baseline-tag> <target> <pointer> <kind>  # reason
+#
+# baseline-tag: the release the change is breaking against (the highest
+#               faucet-cli-v* tag); an entry for an older tag is refused
+# target:       <class>:<name> (source:rest, block:sla)
+# pointer:      the pointer the classifier prints, `-` for the target itself
+# kind:         the kind the classifier prints (property-removed, …)
+#
+# The classifier prints the exact line to add. Add one only for a breaking
+# change the owner has approved a major release for.

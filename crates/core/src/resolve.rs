@@ -39,6 +39,34 @@ pub use azure::{AzureConnKey, AzureConnSettings, is_valid_azure_account_name};
 /// resource. Its value is a [`ResourceKind`] (`"path"`, `"url"`, `"command"`).
 pub const RESOURCE_ANNOTATION: &str = "x-faucet-resource";
 
+/// The JSON Schema keyword on a config field that takes any JSON by design
+/// (an HTTP body, a query document). Its value is the reason, which a
+/// generated SDK shows as the field's documentation.
+///
+/// ```ignore
+/// #[schemars(extend("x-faucet-opaque" = "arbitrary HTTP JSON body"))]
+/// pub body: Option<Value>,
+/// ```
+pub const OPAQUE_ANNOTATION: &str = "x-faucet-opaque";
+
+/// The JSON Schema keyword on a `oneOf` / `anyOf` whose object branches share
+/// no `const` tag property, naming how a reader tells the branches apart:
+/// `"external"` (one distinct key per object branch), `"key:<name>"` (the
+/// presence of `<name>` selects one branch, the rest are const-tagged),
+/// `"by-type"` (the branches differ by JSON type) or `"untagged:<reason>"`.
+pub const UNION_ANNOTATION: &str = "x-faucet-union";
+
+/// The JSON Schema keyword on a numeric config field that holds a duration
+/// or an instant: `seconds`, `milliseconds`, `minutes`, `hours`, `days`,
+/// `unix-seconds`, `unix-milliseconds`, or `none:<reason>` for a field whose
+/// name only looks like one.
+pub const UNIT_ANNOTATION: &str = "x-faucet-unit";
+
+/// The JSON Schema keyword on a string config field naming what its text is:
+/// `uri`, `path`, `jsonpath`, `json-pointer`, `duration`, `email`,
+/// `object-key` or `name`.
+pub const FORMAT_ANNOTATION: &str = "x-faucet-format";
+
 /// The JSON Schema keyword on a free-form string map (object-store options,
 /// driver properties) naming which of its keys hold a resource: an object of
 /// key pattern → [`ResourceKind`], or → `{"kind": …, "syntax": …}` to also
