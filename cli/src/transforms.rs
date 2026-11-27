@@ -56,6 +56,7 @@ struct FieldsConfig {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SetConfig {
     /// Map of field name → constant value to set on every record.
+    #[schemars(extend("x-faucet-opaque" = "constant of any JSON type to set on the field"))]
     values: serde_json::Map<String, Value>,
 }
 
@@ -83,6 +84,7 @@ struct RedactConfig {
     fields: Vec<String>,
     /// Replacement value. Default: the string `"***"`.
     #[serde(default = "default_mask")]
+    #[schemars(extend("x-faucet-opaque" = "replacement value of any JSON type"))]
     mask: Value,
 }
 
@@ -177,6 +179,7 @@ struct CoalesceConfig {
     field: String,
     /// Literal default value. Mutually exclusive with `from`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "default value of any JSON type"))]
     default: Option<Value>,
     /// Fallback keys; the first non-null wins. Mutually exclusive with `default`.
     #[serde(default)]
@@ -217,11 +220,13 @@ struct JoinConfig {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct FilterConfig {
     /// JSONPath subset: bare key, dot path, or bracketed string key.
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     path: String,
     /// One of `eq`, `ne`, `exists`, `in`, `not_in`.
     op: faucet_core::FilterOp,
     /// Required for `eq`/`ne`/`in`/`not_in`. For `in`/`not_in`, must be an array.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "comparison value of any JSON type; an array for `in` / `not_in`"))]
     value: Option<Value>,
 }
 
@@ -229,6 +234,7 @@ struct FilterConfig {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ExplodeConfig {
     /// JSONPath subset: bare key, dot path, or bracketed string key.
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     path: String,
     /// Prefix prepended to object-element fields. Defaults to the last
     /// segment of `path`. Empty string = pure LATERAL FLATTEN (no prefix).
@@ -288,6 +294,7 @@ struct LookupOnConfig {
 struct LookupConfig {
     /// Inline reference rows. Mutually exclusive with `jsonl`.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "reference row; its columns are chosen by the config"))]
     values: Option<Vec<serde_json::Map<String, Value>>>,
     /// Path to a JSONL file of reference rows (one JSON object per line).
     /// Mutually exclusive with `values`.

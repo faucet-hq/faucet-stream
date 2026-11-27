@@ -67,6 +67,7 @@ pub struct PubsubSourceConfig {
     /// `idle_termination_secs` and `max_messages` must be set (mirrors the
     /// Kafka / Kinesis sources) — a batch run must terminate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_termination_secs: Option<u64>,
     /// Stop after this many messages in total.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +90,7 @@ pub struct PubsubSourceConfig {
     /// Renewed every 5 s (or every third of the window, if shorter). `0`
     /// disables renewal. Range 10–600. Default 60.
     #[serde(default = "default_ack_deadline_extension_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub ack_deadline_extension_secs: u32,
 }
 

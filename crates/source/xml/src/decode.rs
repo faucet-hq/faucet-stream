@@ -77,6 +77,7 @@ pub struct ParseSpec {
     /// JSONPath selecting the record array (json/xml). When omitted, an array
     /// body becomes the records and an object becomes a single record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub records_path: Option<String>,
     /// CSV delimiter byte (default `,`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +95,7 @@ pub struct ParseSpec {
 
 /// One step of the decode chain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("x-faucet-union" = "external"))]
 #[serde(untagged)]
 pub enum DecodeStep {
     /// Parameterless byte step (`base64` / `gunzip`).

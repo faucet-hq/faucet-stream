@@ -37,9 +37,15 @@ pub enum GrpcAuth {
     #[default]
     None,
     /// Bearer token sent as `authorization` metadata.
-    Bearer { token: String },
+    Bearer {
+        /// The token, sent as `authorization: Bearer <token>` metadata.
+        token: String,
+    },
     /// Custom metadata key-value pairs.
-    Metadata { entries: Vec<MetadataEntry> },
+    Metadata {
+        /// Metadata entries sent with every call.
+        entries: Vec<MetadataEntry>,
+    },
 }
 
 impl std::fmt::Debug for GrpcAuth {
@@ -78,6 +84,7 @@ pub struct GrpcStreamConfig {
     pub method_name: String,
     /// Request message as JSON. Fields are mapped to protobuf fields
     /// using the `FileDescriptorSet`.
+    #[schemars(extend("x-faucet-opaque" = "request message whose fields come from the protobuf descriptor"))]
     pub request: Value,
     /// Path to the compiled `FileDescriptorSet` file.
     #[schemars(extend("x-faucet-resource" = "path"))]
@@ -100,6 +107,7 @@ pub struct GrpcStreamConfig {
     pub domain_name: Option<String>,
     /// JSONPath to extract records from the response.
     /// If not set, the entire response is returned as a single record.
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub records_path: Option<String>,
     /// Records per emitted [`StreamPage`](faucet_core::StreamPage). Defaults
     /// to [`DEFAULT_BATCH_SIZE`].
@@ -141,6 +149,7 @@ pub struct GrpcStreamConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub reconnect_initial_backoff: Duration,
     /// For [`RpcKind::ServerStreaming`] reconnect: maximum backoff cap.
     /// Defaults to 30s.
@@ -149,6 +158,7 @@ pub struct GrpcStreamConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub reconnect_max_backoff: Duration,
     /// For [`RpcKind::ServerStreaming`] reconnect: maximum consecutive
     /// reconnect attempts before surfacing the error. Defaults to 10; the
@@ -195,6 +205,7 @@ pub struct GrpcStreamConfig {
         with = "faucet_core::config::duration_secs_option"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub connect_timeout: Option<Duration>,
     /// Seconds a unary call may take, and how long a server-streaming call may
     /// take to start (response headers). Defaults to 30; `null` waits
@@ -205,6 +216,7 @@ pub struct GrpcStreamConfig {
         with = "faucet_core::config::duration_secs_option"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout: Option<Duration>,
     /// For [`RpcKind::ServerStreaming`]: seconds to wait for the next message
     /// before treating the stream as stalled and reconnecting. Defaults to
@@ -215,6 +227,7 @@ pub struct GrpcStreamConfig {
         with = "faucet_core::config::duration_secs_option"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout: Option<Duration>,
 }
 

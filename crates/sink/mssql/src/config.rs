@@ -41,12 +41,17 @@ pub enum MssqlColumnMapping {
     /// Map top-level JSON keys to same-named table columns. IDENTITY columns are
     /// skipped (the server generates them).
     AutoColumns {
+        /// What to do with a record key that matches no table column. Defaults to
+        /// `warn`.
         #[serde(default)]
         on_unknown_field: OnUnknownField,
     },
     /// Serialize each record to a JSON string inserted into a single
     /// `NVARCHAR(MAX)` (or native `JSON`) column.
-    JsonColumn { column: String },
+    JsonColumn {
+        /// Name of the column each record is written to as a JSON string.
+        column: String,
+    },
 }
 
 impl Default for MssqlColumnMapping {
@@ -86,6 +91,7 @@ pub struct MssqlSinkConfig {
     pub isolate_row_failures: bool,
     /// Per-statement timeout in seconds (`0` disables). Defaults to 300.
     #[serde(default = "default_statement_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub statement_timeout_secs: u64,
     /// Create the target table if it does not exist (#580). Enabled by
     /// default: a first-ever sync cannot assume the destination already

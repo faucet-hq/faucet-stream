@@ -29,8 +29,10 @@ pub struct SnowflakeSourceConfig {
     /// Snowflake account identifier (e.g. `"xy12345.us-east-1"`).
     pub account: String,
     /// Warehouse to use for the session.
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub warehouse: String,
     /// Database name.
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub database: String,
     /// Schema name.
     pub schema: String,
@@ -54,6 +56,7 @@ pub struct SnowflakeSourceConfig {
     /// binds in the JSON request body (see the `bindings` field in the
     /// [SQL API docs](https://docs.snowflake.com/en/developer-guide/sql-api/submitting-requests#using-bind-variables-in-a-statement)).
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "bind value of any JSON type"))]
     pub params: Vec<Value>,
     /// Server-side statement timeout, sent as the `timeout` field of
     /// `POST /api/v2/statements`. Snowflake **cancels** a statement that runs
@@ -65,6 +68,7 @@ pub struct SnowflakeSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub statement_timeout: Duration,
     /// Maximum wall-clock time the source will spend polling an asynchronous
     /// statement (one for which the initial `POST /api/v2/statements`
@@ -80,6 +84,7 @@ pub struct SnowflakeSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub poll_timeout: Duration,
     /// Records per emitted [`StreamPage`](faucet_core::StreamPage).
     ///

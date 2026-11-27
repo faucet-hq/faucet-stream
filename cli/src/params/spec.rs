@@ -85,6 +85,7 @@ pub struct ParamSpec {
     /// Value used when the caller supplies none. Resolved like any other config
     /// scalar first, so `default: "${env:SINCE}"` works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "parameter value; its JSON type follows the declared `type`"))]
     pub default: Option<Value>,
 
     /// Marks the value as sensitive: it is registered with the redaction
@@ -123,6 +124,7 @@ pub struct ParamSpec {
     /// coercion a supplied value gets, so `values: [1, 2]` on an `int` param
     /// accepts the string `"1"` from a query string. Empty means unconstrained.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-faucet-opaque" = "parameter value; its JSON type follows the declared `type`"))]
     pub values: Vec<Value>,
 
     /// For a `list` param (#952): the spec every item is held to — a scalar

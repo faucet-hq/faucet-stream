@@ -73,9 +73,11 @@ pub struct RetryPolicy {
     /// Initial backoff in milliseconds (doubled per attempt, jittered).
     /// Default 100.
     #[serde(default = "default_base_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub initial_backoff_ms: u64,
     /// Backoff ceiling in milliseconds. Default 10000.
     #[serde(default = "default_max_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub max_backoff_ms: u64,
 }
 

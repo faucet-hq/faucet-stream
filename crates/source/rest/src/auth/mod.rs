@@ -111,18 +111,25 @@ fn mask_sensitive_members(text: &str) -> String {
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "config", rename_all = "snake_case")]
 pub enum Auth {
+    /// No authentication.
     None,
     /// Bearer token in the `Authorization` header.
     Bearer {
+        /// The token, sent as `Authorization: Bearer <token>`.
         token: String,
     },
+    /// HTTP Basic authentication (`Authorization: Basic <base64 username:password>`).
     Basic {
+        /// User name.
         username: String,
+        /// Password.
         password: String,
     },
     /// API key sent in a request header.
     ApiKey {
+        /// Name of the header that carries the key, e.g. `X-API-Key`.
         header: String,
+        /// The API key.
         value: String,
     },
     /// API key sent as a query parameter (e.g. `?api_key=secret`).
@@ -130,15 +137,23 @@ pub enum Auth {
     /// Some APIs require the key in the URL rather than a header. The `param`
     /// field is the query parameter name, and `value` is the key itself.
     ApiKeyQuery {
+        /// Name of the query parameter that carries the key.
         param: String,
+        /// The API key.
         value: String,
     },
+    /// OAuth 2.0 client-credentials grant: a token is fetched from `token_url`
+    /// and sent as a bearer token.
     #[serde(rename = "oauth2")]
     OAuth2 {
+        /// URL of the token endpoint.
         #[schemars(extend("x-faucet-resource" = "url"))]
         token_url: String,
+        /// OAuth client id.
         client_id: String,
+        /// OAuth client secret.
         client_secret: String,
+        /// Scopes to request, sent space-separated. May be empty.
         scopes: Vec<String>,
         /// Fraction of `expires_in` after which the cached token is considered
         /// expired and a new one is fetched. Must be in `(0.0, 1.0]`.
@@ -166,11 +181,14 @@ pub enum Auth {
         #[serde(skip, default)]
         headers: HeaderMap,
         /// Optional JSON body for the token request.
+        #[schemars(extend("x-faucet-opaque" = "arbitrary HTTP JSON body"))]
         body: Option<serde_json::Value>,
         /// JSONPath expression to extract the token string from the response.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         token_path: String,
         /// Optional JSONPath expression to extract the expiry (in seconds)
         /// from the response. When absent, the token is cached indefinitely.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         expiry_path: Option<String>,
         /// Fraction of the expiry after which the token is proactively refreshed.
         /// Must be in `(0.0, 1.0]`. Defaults to `0.9`.
@@ -190,6 +208,7 @@ pub enum Auth {
     /// Arbitrary headers attached to every request (e.g. multi-tenant routing,
     /// API keys split across several headers).
     Custom {
+        /// Header name to value; each is sent on every request.
         headers: HashMap<String, String>,
     },
 }

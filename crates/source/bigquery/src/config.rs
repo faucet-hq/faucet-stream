@@ -51,6 +51,7 @@ pub struct BigQuerySourceConfig {
     /// Optional location override for non-`US` jobs (`"EU"`, `"asia-east1"`).
     /// When `None`, BigQuery uses the default location for the queried tables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub location: Option<String>,
     /// Maximum rows per page when calling `jobs.getQueryResults`. Smaller
     /// values trade more HTTP round-trips for lower memory; larger values
@@ -65,6 +66,7 @@ pub struct BigQuerySourceConfig {
     /// `INT64`, any other number as `FLOAT64`, a boolean as `BOOL`, and
     /// everything else (strings, arrays, objects, null) as `STRING`.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "bind value of any JSON type"))]
     pub params: Vec<Value>,
     /// Per-statement server-side timeout. Forwarded to the
     /// `timeoutMs` field on `jobs.query`. Defaults to 60 seconds. If
@@ -76,6 +78,7 @@ pub struct BigQuerySourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub statement_timeout: Duration,
     /// Maximum wall-clock time the source will spend polling
     /// `jobs.getQueryResults` for a job that keeps reporting
@@ -90,6 +93,7 @@ pub struct BigQuerySourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub poll_timeout: Duration,
     /// Records per emitted [`StreamPage`](faucet_core::StreamPage). Rows
     /// returned by BigQuery are re-framed into pages of this size — every

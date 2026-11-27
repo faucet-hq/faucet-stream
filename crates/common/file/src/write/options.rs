@@ -143,6 +143,7 @@ pub struct ParquetField {
 
 /// A column type of an explicit Parquet schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("x-faucet-union" = "external"))]
 #[serde(rename_all = "snake_case")]
 pub enum ParquetType {
     /// `true` / `false`.

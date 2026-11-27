@@ -50,6 +50,7 @@ pub struct WebsocketSourceConfig {
         with = "faucet_core::config::duration_secs_option"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub ping_interval: Option<Duration>,
 
     /// Stop after this many messages. At least one of `max_messages` /
@@ -65,6 +66,7 @@ pub struct WebsocketSourceConfig {
         with = "faucet_core::config::duration_secs_option"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout: Option<Duration>,
 
     /// Reconnect on transport error / non-1000 close.
@@ -84,6 +86,7 @@ pub struct WebsocketSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub reconnect_backoff: Duration,
 
     /// Cap on *consecutive* failed reconnects (resets on a received data
@@ -122,6 +125,7 @@ pub struct WebsocketSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub connect_timeout: Duration,
 }
 
@@ -145,9 +149,15 @@ pub enum WebsocketAuth {
     #[default]
     None,
     /// `Authorization: Bearer <token>`.
-    Bearer { token: String },
+    Bearer {
+        /// The token.
+        token: String,
+    },
     /// Arbitrary request headers.
-    Custom { headers: BTreeMap<String, String> },
+    Custom {
+        /// Header name to value; each is sent on the upgrade request.
+        headers: BTreeMap<String, String>,
+    },
 }
 
 impl std::fmt::Debug for WebsocketAuth {

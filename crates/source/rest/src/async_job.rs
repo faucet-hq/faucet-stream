@@ -63,6 +63,7 @@ pub struct JobRequest {
     pub query: HashMap<String, String>,
     /// JSON request body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "arbitrary HTTP JSON body"))]
     pub json: Option<Value>,
     /// `fetch` only (#557): result-set continuation. Response header carrying a
     /// pagination locator (e.g. a bulk-export `X-Locator` header). While present
@@ -82,6 +83,7 @@ pub struct JobRequest {
     /// `fetch` only (#557): JSONPath for extracting records from each fetch page,
     /// overriding the source-level `records_path`. Applies to a JSON result body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub records_path: Option<String>,
     /// `fetch` only (#654 M24): locator values that mean **no more pages**,
     /// compared case-insensitively after trimming. Defaults to `["null"]` — one
@@ -117,6 +119,7 @@ pub struct PollSpec {
     /// query body, such as a GraphQL `node(id:)` lookup. `${job_id}` is
     /// substituted in every string leaf.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "arbitrary HTTP JSON body"))]
     pub json: Option<Value>,
     /// Ceiling on the poll cadence in seconds (default `5`). Polling starts at
     /// 1s and doubles up to this cap, so a job that finishes seconds after
@@ -125,9 +128,11 @@ pub struct PollSpec {
     /// polls, not a fixed wait. Values below 1 are treated as 1, so polls are
     /// never sent back-to-back.
     #[serde(default = "default_interval")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub interval_secs: u64,
     /// Give up after this many seconds (default `1800`).
     #[serde(default = "default_timeout")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout_secs: u64,
 }
 
@@ -136,6 +141,7 @@ pub struct PollSpec {
 #[serde(deny_unknown_fields)]
 pub struct JobStatus {
     /// JSONPath to the status value in the poll response.
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub path: String,
     /// Status values meaning "done — go fetch".
     pub success: Vec<String>,
@@ -146,6 +152,7 @@ pub struct JobStatus {
     /// bulk export job's `$.data.node.errorCode`), named in the error a
     /// failed job raises (#768).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub error_path: Option<String>,
 }
 
@@ -204,6 +211,7 @@ pub struct AsyncJobConfig {
     /// injection, `validate()`'s incremental gate, and the catalog/lineage
     /// dataset name.
     #[serde(default = "default_query_path")]
+    #[schemars(extend("x-faucet-format" = "json-pointer"))]
     pub query_path: String,
     /// Skip the job entirely and read through the source's **ordinary
     /// paginated path** when a cheap probe says the object is small (#629).
@@ -295,6 +303,7 @@ pub struct SubmitErrors {
     /// JSONPath to the error messages in the submit response, e.g.
     /// `$.data.bulkOperationRunQuery.userErrors[*].message`. A non-empty match
     /// fails the run with those messages.
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub path: String,
     /// Substrings marking a "busy" rejection — another job is still running —
     /// that is retried after [`retry_interval_secs`](Self::retry_interval_secs)
@@ -303,9 +312,11 @@ pub struct SubmitErrors {
     pub retry_on: Vec<String>,
     /// Wait between busy retries (default `30`).
     #[serde(default = "default_busy_interval")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub retry_interval_secs: u64,
     /// Stop retrying a busy rejection after this many seconds (default `900`).
     #[serde(default = "default_busy_timeout")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub retry_timeout_secs: u64,
 }
 
@@ -332,6 +343,7 @@ pub struct RowCountProbe {
     pub request: JobRequest,
     /// JSONPath to the count in the probe response. The match must be a
     /// number, or a string parsing as one.
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub count_path: String,
 }
 

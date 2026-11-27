@@ -118,10 +118,12 @@ pub struct RabbitMqConnectionConfig {
     /// Requested heartbeat interval in seconds (`0` disables heartbeats).
     /// Unset uses the broker's proposal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub heartbeat_secs: Option<u16>,
     /// Upper bound, in seconds, on establishing the connection (TCP + AMQP
     /// handshake, including any retries). Defaults to 30.
     #[serde(default = "default_connect_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub connect_timeout_secs: u64,
     /// Extra TCP connect attempts (exponential backoff) before giving up.
     /// Defaults to 0 — an unreachable broker fails immediately.

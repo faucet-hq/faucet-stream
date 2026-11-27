@@ -36,6 +36,7 @@ pub enum OrderingKey {
     /// A dot-path into the record (`a.b.c`, object keys only), stringified.
     Jsonpath {
         /// Dot path, e.g. `order.id`.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         path: String,
     },
 }

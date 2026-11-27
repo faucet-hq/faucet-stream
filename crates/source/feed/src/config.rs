@@ -55,6 +55,7 @@ pub struct FeedSourceConfig {
     /// source renews it every tenth of this while it runs. Default: 60 under
     /// `faucet run`, 300 for a delivery run under `faucet serve`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub claim_ttl_secs: Option<u64>,
     /// Most events one `faucet run` drain reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]

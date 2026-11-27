@@ -34,6 +34,7 @@ pub const UNITS: &[&str] = &[
 /// Values [`FORMAT_ANNOTATION`] takes.
 pub const FORMATS: &[&str] = &[
     "uri",
+    "host",
     "path",
     "jsonpath",
     "json-pointer",
@@ -41,6 +42,7 @@ pub const FORMATS: &[&str] = &[
     "email",
     "object-key",
     "name",
+    "pem",
 ];
 
 const RESOURCE_EXACT: &[&str] = &[

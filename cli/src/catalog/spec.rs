@@ -21,6 +21,7 @@ pub struct CatalogSpec {
     /// matching `serve-history-sqlite` / `serve-history-postgres` build
     /// feature. Point `faucet serve --history` at the same URL to browse the
     /// accumulated catalog in the control plane + web console.
+    #[schemars(extend("x-faucet-format" = "uri"))]
     pub url: String,
 
     /// How many records to sample per run for schema inference (per side).

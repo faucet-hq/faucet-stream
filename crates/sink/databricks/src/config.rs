@@ -132,14 +132,17 @@ pub struct DatabricksSinkConfig {
     pub max_statement_bytes: usize,
     /// Server-side wait before a statement goes async (`0` or `5`–`50` s).
     #[serde(default = "default_wait_timeout")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub wait_timeout_secs: u64,
     /// Poll cadence while a statement is queued or running (a serverless
     /// warehouse may take a minute to start). Default 1000 ms.
     #[serde(default = "default_poll_interval_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub poll_interval_ms: u64,
     /// Client deadline for one statement; the statement is cancelled when it
     /// is exceeded. `0` waits indefinitely. Default 3600 s.
     #[serde(default = "default_statement_timeout")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub statement_timeout_secs: u64,
     /// Retries on `429` / `503` and on Delta concurrent-write conflicts of
     /// idempotent statements. Default 5.
@@ -147,6 +150,7 @@ pub struct DatabricksSinkConfig {
     pub max_retries: u32,
     /// Base of the exponential retry backoff. Default 1000 ms.
     #[serde(default = "default_retry_backoff_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub retry_backoff_ms: u64,
     /// `write_mode` (`append` / `upsert` / `delete` / `overwrite`), `key`,
     /// `delete_marker`.

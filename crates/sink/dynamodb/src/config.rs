@@ -66,6 +66,7 @@ pub struct DynamoDbSinkConfig {
     pub expression_attribute_names: BTreeMap<String, String>,
     /// `ExpressionAttributeValues` (plain JSON) for `condition_expression`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-faucet-opaque" = "attribute values of any JSON type"))]
     pub expression_attribute_values: BTreeMap<String, Value>,
     /// What a failed condition means. Default `skip`.
     #[serde(default)]

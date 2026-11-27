@@ -33,6 +33,7 @@ pub enum RedshiftReplication {
         column: String,
         /// Lower bound (inclusive) used on the first run, before any bookmark
         /// is stored.
+        #[schemars(extend("x-faucet-opaque" = "cursor lower bound of any JSON type"))]
         initial_value: Value,
     },
 }
@@ -60,6 +61,7 @@ pub struct RedshiftSourceConfig {
     /// Positional bind parameters for the query, applied in `$1, $2, …` order
     /// before any context- or bookmark-derived values. Defaults to empty.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "bind value of any JSON type"))]
     pub params: Vec<Value>,
     /// Maximum number of connections in the pool. Defaults to 10.
     #[serde(default = "default_max_connections")]

@@ -137,6 +137,7 @@ impl ParquetSourceConfig {
 pub enum ParquetLocation {
     /// A single local file path.
     LocalPath {
+        /// Path of the Parquet file.
         #[schemars(extend("x-faucet-resource" = "path"))]
         path: String,
     },
@@ -144,6 +145,7 @@ pub enum ParquetLocation {
     /// A local glob pattern that expands to zero or more files. All matched
     /// files must share the same Arrow schema.
     Glob {
+        /// Glob pattern, e.g. `data/*.parquet`.
         #[schemars(extend("x-faucet-resource" = "path"))]
         pattern: String,
     },

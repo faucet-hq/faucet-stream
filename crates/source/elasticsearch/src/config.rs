@@ -18,6 +18,7 @@ pub struct ElasticsearchSourceConfig {
     pub index: String,
     /// Elasticsearch query DSL. Defaults to `{"match_all": {}}`.
     #[serde(default = "default_query")]
+    #[schemars(extend("x-faucet-opaque" = "query DSL document"))]
     pub query: Value,
     /// Scroll context keep-alive (e.g. `"5m"`), renewed by every scroll
     /// request — so it must outlast the slowest page *write* between two
@@ -44,11 +45,13 @@ pub struct ElasticsearchSourceConfig {
     pub batch_size: usize,
     /// Seconds to wait for a TCP/TLS connection to the cluster. Default `10`.
     #[serde(default = "default_connect_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub connect_timeout_secs: u64,
     /// Seconds one search or scroll request may take end to end before it
     /// fails the run (the source does not retry it). Default `300`, so a
     /// half-open connection or a wedged node cannot hang a run forever.
     #[serde(default = "default_request_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub request_timeout_secs: u64,
     /// TLS settings for an `https://` cluster: a private CA, a client
     /// certificate for mutual TLS, or `insecure_skip_verify`.

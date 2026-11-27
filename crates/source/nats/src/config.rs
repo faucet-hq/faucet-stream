@@ -59,6 +59,7 @@ pub struct NatsSourceConfig {
     /// Stop after this many seconds elapse with no new message. At least one of
     /// `max_messages` / `idle_timeout_secs` must be set so a run terminates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout_secs: Option<u64>,
 
     /// Messages per emitted [`StreamPage`](faucet_core::StreamPage). Drained
@@ -78,6 +79,7 @@ pub struct NatsSourceConfig {
     /// it below the consumer's `ack_wait` (30 s by default). `0` disables.
     /// Default 10.
     #[serde(default = "default_progress_interval_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub progress_interval_secs: u64,
 
     /// How a message payload becomes a record: `auto` (default — JSON when

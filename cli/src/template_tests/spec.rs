@@ -82,6 +82,7 @@ pub struct Case {
     pub name: String,
     /// Param values for this combination.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "template parameter value of any JSON type"))]
     pub params: BTreeMap<String, Value>,
     /// What the case asserts.
     #[serde(default)]
@@ -134,12 +135,14 @@ impl Expect {
 pub struct Combine {
     /// Param name → the values to sweep. The generated case count is the
     /// product of the list lengths (before `exclude` and `pairwise`).
+    #[schemars(extend("x-faucet-opaque" = "template parameter value of any JSON type"))]
     pub params: BTreeMap<String, Vec<Value>>,
     /// Combinations to drop — each entry is a partial assignment, and any
     /// generated combination that matches all of its keys is excluded. This is
     /// how a genuinely-invalid pairing (a sink that cannot take an option) is
     /// kept out without hand-writing every valid one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-faucet-opaque" = "template parameter value of any JSON type"))]
     pub exclude: Vec<BTreeMap<String, Value>>,
     /// Reduce to an **all-pairs** set rather than the full product.
     ///
@@ -186,6 +189,7 @@ pub struct Behavioral {
     pub name: String,
     /// Param values for the combination under test.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "template parameter value of any JSON type"))]
     pub params: BTreeMap<String, Value>,
     /// Records per page fed to the pipeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,8 +200,10 @@ pub struct Behavioral {
     pub row: Option<String>,
     /// Inline records, or a path to a `.jsonl` / `.json` / `.yaml` fixture —
     /// the same shapes `faucet test` accepts.
+    #[schemars(extend("x-faucet-opaque" = "fixture records of any JSON shape, or a fixture file path"))]
     pub input: Value,
     /// Expectations, in `faucet test`'s grammar.
+    #[schemars(extend("x-faucet-opaque" = "expectation block in the `faucet test` grammar, checked when the case runs"))]
     pub expect: Value,
     /// Extra attempts before the case is reported failed.
     #[serde(default, skip_serializing_if = "is_zero")]

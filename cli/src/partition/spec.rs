@@ -88,6 +88,7 @@ pub enum PartitionSpec {
 /// A discoverable upper bound for an integer range.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(untagged)]
+#[schemars(extend("x-faucet-union" = "by-type"))]
 #[allow(clippy::large_enum_variant)]
 pub enum IntBound {
     /// Known up front.
@@ -100,6 +101,7 @@ pub enum IntBound {
 /// A discoverable row count for an offset range.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(untagged)]
+#[schemars(extend("x-faucet-union" = "by-type"))]
 #[allow(clippy::large_enum_variant)]
 pub enum CountBound {
     Literal(u64),
@@ -119,6 +121,7 @@ pub struct BoundProbe {
     /// A full source config, `{type, config}`, run once before planning.
     pub from_source: crate::config::ConnectorSpec,
     /// JSONPath into the probe's **first** record, e.g. `$.max_id`.
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub value_path: String,
 }
 

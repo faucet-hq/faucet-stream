@@ -47,6 +47,7 @@ pub fn ensure_crypto_provider() {
 #[derive(Clone, Serialize, Deserialize, JsonSchema, Default, PartialEq, Eq)]
 pub struct TlsClientConfig {
     /// PEM-encoded client certificate chain. Pair with `client_key`.
+    #[schemars(extend("x-faucet-format" = "pem"))]
     pub client_cert: Option<String>,
     /// PEM-encoded PKCS#8 private key. Pair with `client_cert`.
     pub client_key: Option<String>,

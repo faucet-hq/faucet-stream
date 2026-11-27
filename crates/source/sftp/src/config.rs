@@ -165,6 +165,7 @@ pub struct SftpSourceConfig {
     /// stat of each symbolic link in it; a slower listing fails the run with
     /// an error naming this field. `0` is treated as `1`.
     #[serde(default = "default_list_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub list_timeout_secs: u64,
 }
 

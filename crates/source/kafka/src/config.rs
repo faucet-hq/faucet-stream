@@ -46,6 +46,7 @@ pub struct KafkaSourceConfig {
         with = "faucet_core::config::duration_secs_option"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout: Option<Duration>,
     /// Single-poll timeout (advisory). Default 1 second.
     #[serde(
@@ -53,6 +54,7 @@ pub struct KafkaSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub poll_timeout: Duration,
     /// Kafka `session.timeout.ms`. Default 30 seconds.
     #[serde(
@@ -60,6 +62,7 @@ pub struct KafkaSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub session_timeout: Duration,
     #[serde(default)]
     /// What a message that fails to decode does: fail the run (default), or

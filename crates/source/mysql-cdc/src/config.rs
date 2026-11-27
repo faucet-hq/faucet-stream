@@ -26,9 +26,18 @@ pub enum StartPosition {
     /// Start at the earliest available binlog (errors if purged at open).
     Earliest,
     /// Start after a specific executed GTID set.
-    GtidSet { value: String },
+    GtidSet {
+        /// The executed GTID set, e.g. `<server-uuid>:1-100`.
+        value: String,
+    },
     /// Start at an explicit binlog file + position.
-    FilePos { file: String, pos: u64 },
+    FilePos {
+        /// Binlog file name on the server, e.g. `mysql-bin.000003`.
+        #[schemars(extend("x-faucet-format" = "name"))]
+        file: String,
+        /// Byte offset in that file.
+        pos: u64,
+    },
 }
 
 /// TLS configuration for the binlog replication connection.
@@ -87,6 +96,7 @@ pub struct MysqlCdcSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout: Duration,
     /// Max records buffered for a single in-progress transaction before abort.
     /// Defaults to 1,000,000; `null` = unbounded. Also caps the rows held

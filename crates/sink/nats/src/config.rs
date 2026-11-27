@@ -62,6 +62,7 @@ pub struct NatsSinkConfig {
     /// DLQ; earlier batches keep their outcomes. A timed-out flush is retried
     /// by `resilience.retry`. Default `30`.
     #[serde(default = "default_publish_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub publish_timeout_secs: u64,
 }
 

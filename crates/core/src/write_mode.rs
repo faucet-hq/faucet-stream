@@ -68,8 +68,10 @@ pub enum OverwriteScope {
         /// The destination column to window on.
         column: String,
         /// Inclusive lower bound.
+        #[schemars(extend("x-faucet-opaque" = "window bound of any JSON scalar type"))]
         from: Value,
         /// Exclusive upper bound.
+        #[schemars(extend("x-faucet-opaque" = "window bound of any JSON scalar type"))]
         to: Value,
     },
 }

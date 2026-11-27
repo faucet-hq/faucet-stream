@@ -46,6 +46,7 @@ pub struct MysqlSourceConfig {
     /// idle eviction by a NAT or load balancer) otherwise leaves the read
     /// waiting forever, and a scheduled or served run stuck in "running".
     #[serde(default = "default_read_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub read_timeout_secs: u64,
     /// What to do with a number inside a JSON column that a 64-bit float
     /// cannot represent exactly (more than about 17 significant digits, or
@@ -60,6 +61,7 @@ pub struct MysqlSourceConfig {
     /// server default (60 s) kills large extracts behind a slow sink.
     /// Defaults to 3600; `0` keeps the server's setting.
     #[serde(default = "default_read_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub net_write_timeout_secs: u64,
     /// Replication mode. Defaults to [`MysqlReplication::Full`].
     #[serde(default)]
@@ -100,6 +102,7 @@ pub enum MysqlReplication {
         column: String,
         /// Lower bound (inclusive) used on the first run, before any bookmark
         /// is stored.
+        #[schemars(extend("x-faucet-opaque" = "cursor lower bound of any JSON type"))]
         initial_value: Value,
     },
 }

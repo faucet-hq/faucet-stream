@@ -80,6 +80,7 @@ pub struct LockedSuite {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_version: Option<u32>,
     /// The suite document itself.
+    #[schemars(extend("x-faucet-opaque" = "copy of a `kind: test-suite` document, checked when it was registered"))]
     pub suite: Value,
 }
 
@@ -125,9 +126,11 @@ pub struct Fixture {
     pub row: Option<String>,
     /// Param values bound before the template is materialized.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-faucet-opaque" = "template parameter value of any JSON type"))]
     pub params: BTreeMap<String, Value>,
     /// Inline records. A path is refused: the version stores the document
     /// only, so a fixture file would not travel with it.
+    #[schemars(extend("x-faucet-opaque" = "fixture records of any JSON shape"))]
     pub input: InputSpec,
     /// Records per page (`0` = one page).
     #[serde(default)]
@@ -135,6 +138,7 @@ pub struct Fixture {
     /// Fixed `${now.*}` clock (RFC 3339 or a date).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<String>,
+    /// What the case asserts about the run's outcome.
     pub expect: Expectation,
     /// Extra attempts before the case is reported failed.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -177,13 +181,16 @@ pub struct TestSuiteTemplate {
     pub version: u32,
     /// Short name; with `owner`, the id is `owner/name`.
     pub name: String,
+    /// Publisher namespace: a GitHub user or org login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// The suite's own semver release (`1.2.0`) — what `requires_suites`
     /// ranges select. One registered version per release.
     pub release: String,
+    /// One-line summary of the suite, shown in listings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Free-form discovery tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// Parameter-space cases run against the requiring template.

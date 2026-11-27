@@ -75,6 +75,7 @@ pub enum RedshiftCredentials {
         /// Lifetime of the temporary credentials, 900–3600 seconds. `None`
         /// uses the service default (900).
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
         duration_secs: Option<u32>,
         /// AWS credentials used to call the credentials API. Defaults to the
         /// SDK default chain.
@@ -241,6 +242,7 @@ pub struct RedshiftConnection {
     #[serde(default = "default_port")]
     pub port: u16,
     /// Database name.
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub database: String,
     /// Database user. Required for `password`; for a provisioned `iam`
     /// cluster it is the default `db_user`; unused by `redshift_data_api`.

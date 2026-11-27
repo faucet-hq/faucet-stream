@@ -25,6 +25,7 @@ pub struct MongoSinkConfig {
     #[schemars(extend("x-faucet-resource" = "url"))]
     pub connection_uri: String,
     /// Database name.
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub database: String,
     /// Collection name.
     pub collection: String,

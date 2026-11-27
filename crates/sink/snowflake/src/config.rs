@@ -18,8 +18,10 @@ pub struct SnowflakeSinkConfig {
     /// Snowflake account identifier (e.g. `"xy12345.us-east-1"`).
     pub account: String,
     /// Warehouse to use for the session.
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub warehouse: String,
     /// Database name.
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub database: String,
     /// Schema name.
     pub schema: String,
@@ -37,6 +39,7 @@ pub struct SnowflakeSinkConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub statement_timeout: Duration,
     /// Create the target table if it does not exist, inferring the column
     /// **names** from the first written page (#580), and add a nullable
@@ -108,6 +111,7 @@ pub struct SnowflakeSinkConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub poll_timeout: Duration,
     /// Arrow columnar **bulk-load** mode (#381): buffer Arrow `RecordBatch`es
     /// to Parquet, upload to an external cloud stage's backing storage, then

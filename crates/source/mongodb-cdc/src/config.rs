@@ -23,11 +23,18 @@ fn default_batch_size() -> usize {
 pub enum Scope {
     /// Watch one collection.
     Collection {
+        /// Database that holds the collection.
+        #[schemars(extend("x-faucet-format" = "name"))]
         database: String,
+        /// Collection to watch.
         collection: String,
     },
     /// Watch every collection in one database.
-    Database { database: String },
+    Database {
+        /// Database to watch.
+        #[schemars(extend("x-faucet-format" = "name"))]
+        database: String,
+    },
     /// Watch the whole deployment.
     #[default]
     Cluster,
@@ -43,9 +50,17 @@ pub enum StartFrom {
     /// Start at the oldest entry still in the oplog.
     Earliest,
     /// Resume after a specific opaque token.
-    ResumeToken { token: Value },
+    ResumeToken {
+        /// A change-stream resume token, as the server issued it.
+        #[schemars(extend("x-faucet-opaque" = "resume token document issued by the server"))]
+        token: Value,
+    },
     /// Start at a wall-clock second.
-    Timestamp { timestamp_secs: u32 },
+    Timestamp {
+        /// Seconds since the Unix epoch.
+        #[schemars(extend("x-faucet-unit" = "unix-seconds"))]
+        timestamp_secs: u32,
+    },
 }
 
 /// Post-image inclusion mode (maps to the driver `FullDocumentType`).
@@ -102,6 +117,7 @@ pub struct MongoCdcSourceConfig {
     /// Optional extra aggregation-pipeline stages, each a JSON object, appended
     /// after the operation-type `$match`.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "aggregation pipeline stage documents"))]
     pub aggregation_pipeline: Vec<Value>,
     /// Terminator: flush the buffer and end the fetch cycle after this much
     /// quiet. Default 30s.
@@ -110,9 +126,11 @@ pub struct MongoCdcSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout: Duration,
     /// Server-side blocking `getMore` wait. Must be `< idle_timeout`. Default 1000.
     #[serde(default = "default_max_await_time_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub max_await_time_ms: u64,
     /// Records per emitted `StreamPage`. `0` = drain until idle into one page.
     #[serde(default = "default_batch_size")]

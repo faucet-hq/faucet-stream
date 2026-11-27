@@ -102,6 +102,7 @@ pub struct ScheduleTemplate {
     /// `${schedule.tick}` (the scheduled instant, RFC 3339 UTC),
     /// `${schedule.name}` and `${schedule.fired_at}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-faucet-opaque" = "template parameter value of any JSON type"))]
     pub params: BTreeMap<String, serde_json::Value>,
     /// For a source template: the sink template to compose in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +181,7 @@ pub struct ScheduleRun {
     pub labels: BTreeMap<String, String>,
     /// Per-run timeout in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout_secs: Option<u64>,
     /// Run only some of the template's streams / rows (#741).
     #[serde(default, skip_serializing_if = "Option::is_none")]

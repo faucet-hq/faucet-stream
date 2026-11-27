@@ -45,6 +45,7 @@ pub enum DatabricksReplication {
         column: String,
         /// Lower bound (inclusive) used on the first run, before any bookmark
         /// is stored.
+        #[schemars(extend("x-faucet-opaque" = "cursor lower bound of any JSON type"))]
         initial_value: Value,
     },
 }
@@ -133,6 +134,7 @@ pub struct DatabricksParam {
     /// Parameter value. Sent to Databricks as its string form; `null` binds a
     /// typed NULL.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "bind value of any JSON type"))]
     pub value: Value,
     /// Optional Databricks SQL type (e.g. `INT`, `STRING`, `DATE`, `TIMESTAMP`).
     /// When omitted, Databricks treats the value as `STRING`.
@@ -171,13 +173,16 @@ pub struct DatabricksSourceConfig {
     /// Server-side wait before the statement goes async (seconds). Databricks
     /// accepts `0` (fully async) or `5`–`50`. Defaults to `50`.
     #[serde(default = "default_wait_timeout")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub wait_timeout_secs: u64,
     /// Client poll cadence while the statement is `PENDING`/`RUNNING` (seconds).
     #[serde(default = "default_poll_interval")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub poll_interval_secs: u64,
     /// Client deadline for the statement to finish, in seconds; on expiry it is
     /// cancelled and the read fails. `0` waits indefinitely. Defaults to 3600.
     #[serde(default = "default_statement_timeout")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub statement_timeout_secs: u64,
     /// Page size — rows accumulated before a `StreamPage` is emitted.
     /// Defaults to [`DEFAULT_BATCH_SIZE`](faucet_core::DEFAULT_BATCH_SIZE).

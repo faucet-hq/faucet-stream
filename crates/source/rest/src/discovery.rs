@@ -122,8 +122,10 @@ pub fn next_list_url_from(
 #[serde(deny_unknown_fields)]
 pub struct DiscoveryPredicate {
     /// JSONPath relative to the item.
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub path: String,
     /// Keep the item iff the extracted value equals this.
+    #[schemars(extend("x-faucet-opaque" = "comparison value of any JSON type"))]
     pub equals: Value,
 }
 

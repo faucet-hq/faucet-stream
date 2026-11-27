@@ -69,6 +69,7 @@ pub struct AdaptiveBatchConfig {
     pub cooldown_batches: usize,
     /// Optional latency target in ms. `None` = react to errors only.
     #[serde(default)]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub target_latency_ms: Option<u64>,
     /// Rolling window size for the p50 batch-write latency.
     #[serde(default = "default_latency_window")]

@@ -81,6 +81,7 @@ pub struct RabbitMqSinkConfig {
     /// error: a `resilience.poison` policy resubmits them, otherwise they go
     /// to the DLQ; earlier groups keep their outcomes. Default `60`.
     #[serde(default = "default_publish_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub publish_timeout_secs: u64,
 
     /// Enable publisher confirms: every batch waits for the broker to
