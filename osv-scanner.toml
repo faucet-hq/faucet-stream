@@ -100,3 +100,7 @@ reason = "chrono-tz: no maintained release; under arrow-array and orc-rust, and 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0542"
 reason = "humantime: no maintained release; only via object_store and deltalake-core, never a dependency of ours; drop when both release without it (2026-11-25)"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+reason = "5.x copy upgraded to 5.1.0; only curve25519-dalek 4.1.3 via async-nats -> nkeys remains (AVX-512 bug requires nightly build; workspace uses stable) (2026-12-10)"
