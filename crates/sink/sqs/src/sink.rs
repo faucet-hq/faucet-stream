@@ -225,6 +225,16 @@ impl Encoded {
     }
 }
 
+/// Erase a future's concrete coroutine type so rustc does not expand the
+/// whole `publish -> ship -> put_chunk_sized -> put_chunk -> send_attempts`
+/// chain past its default recursion limit against newer `aws-sdk-sqs` builds
+/// (#1133).
+fn box_fut<'a, T>(
+    fut: impl std::future::Future<Output = T> + Send + 'a,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>> {
+    Box::pin(fut)
+}
+
 impl SqsDriver {
     /// Send one chunk, retrying per-entry partial failures with backoff.
     /// Returns per-entry outcomes keyed by input index. A whole-request
@@ -237,7 +247,8 @@ impl SqsDriver {
         mut pending: Vec<Encoded>,
     ) -> Result<BTreeMap<usize, Result<(), FaucetError>>, FaucetError> {
         let mut outcomes = RowOutcomes::new();
-        match self.send_attempts(calls, &mut pending, &mut outcomes).await {
+        let attempt = box_fut(self.send_attempts(calls, &mut pending, &mut outcomes)).await;
+        match attempt {
             Ok(()) => Ok(outcomes.into_map()),
             Err(e) if !outcomes.has_decisions() => Err(e),
             Err(e) => {
@@ -603,7 +614,7 @@ impl MessageDriver for SqsDriver {
             .map(|(i, m)| Encoded::from_message(i, m))
             .collect();
         let mut shipped = RowOutcomes::new();
-        for (i, o) in self.ship(calls, encoded).await? {
+        for (i, o) in box_fut(self.ship(calls, encoded)).await? {
             shipped.decide(i, o);
         }
         let outcomes = shipped.into_rows(n, "sqs");

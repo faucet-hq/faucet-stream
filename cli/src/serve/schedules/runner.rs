@@ -126,9 +126,9 @@ impl Entry {
 
     /// The schedule's shortest gap between ticks, an hour when unknown;
     /// computed once per entry.
-    fn period(&mut self) -> chrono::Duration {
+    fn period(&mut self, now: DateTime<Utc>) -> chrono::Duration {
         *self.period.get_or_insert_with(|| {
-            super::validate::shortest_gap(&self.schedule, Utc::now())
+            super::validate::shortest_gap(&self.schedule, now)
                 .and_then(|d| chrono::Duration::from_std(d).ok())
                 .unwrap_or_else(|| chrono::Duration::hours(1))
         })
@@ -534,7 +534,7 @@ async fn hold_for_tzdata(
     if !super::tzdata::may_hold(state, zone) {
         return TzdataStep::Fire;
     }
-    let period = entry.period();
+    let period = entry.period(now);
     let found = match super::tzdata::peer_for(state, &name, zone, period, tick, now).await {
         Ok(found) => found,
         Err(e) => {
@@ -720,22 +720,21 @@ pub async fn step(state: &ServerState, entry: &mut Entry, now: DateTime<Utc>) {
     let targets = target_outcomes(&result);
     match &outcome {
         Outcome::Retrying(_) if history.degraded() => {
-            hold(entry, Utc::now());
+            hold(entry, now);
             return;
         }
         Outcome::Retrying(e) => {
             tracing::warn!(schedule = %name, %tick, error = %e, "tick did not start; retrying");
             metrics::tick(&name, "retried");
             metrics::healthy(&name, false);
-            entry.back_off(Utc::now());
+            entry.back_off(now);
             status::record_with_targets(&*history, &name, tick, outcome, &targets).await;
             return;
         }
         Outcome::Waiting(why) => {
             // `overlap: queue`: hold the tick and look again shortly.
             tracing::debug!(schedule = %name, %tick, reason = %why, "tick held for an earlier run");
-            entry.retry_at =
-                Some(Utc::now() + chrono::Duration::from_std(WAIT_POLL).unwrap_or_default());
+            entry.retry_at = Some(now + chrono::Duration::from_std(WAIT_POLL).unwrap_or_default());
             status::record_with_targets(&*history, &name, tick, outcome, &targets).await;
             return;
         }
@@ -762,7 +761,7 @@ pub async fn step(state: &ServerState, entry: &mut Entry, now: DateTime<Utc>) {
     }
     status::record_tick(&*history, &name, &entry.last_tick(tick)).await;
     status::record_with_targets(&*history, &name, tick, outcome, &targets).await;
-    if let Some(range) = entry.advance(tick, Utc::now())
+    if let Some(range) = entry.advance(tick, now)
         && let Err(e) = status::update(&*history, &name, |d| d.add_missed(range.clone())).await
     {
         tracing::warn!(schedule = %name, error = %e, "could not record missed ticks");
@@ -1139,7 +1138,10 @@ mod tests {
                 "{mode}"
             );
             if mode == "queue" {
-                assert!(e.retry_at.is_some(), "a held tick is looked at again");
+                assert_eq!(
+                    e.retry_at,
+                    Some(tick + chrono::Duration::from_std(WAIT_POLL).unwrap())
+                );
             }
         }
     }
@@ -1406,6 +1408,7 @@ mod tests {
             Some("retrying")
         );
         assert_eq!(e.attempts, 1);
+        assert_eq!(e.retry_at, Some(at("2026-09-26T11:00:02Z")));
     }
 
     #[tokio::test]
@@ -1852,6 +1855,22 @@ mod tests {
         assert!(state.history().degraded());
         assert!(e.held && !e.resumed, "held, not failed");
         assert_eq!(e.attempts, 1);
+        assert_eq!(e.retry_at, Some(at("2026-09-26T11:00:02Z")));
+    }
+
+    /// A fire whose history read trips into degraded mode holds the tick
+    /// using the step's `now`.
+    #[tokio::test]
+    async fn a_fire_that_trips_the_history_holds_the_tick() {
+        let (state, down) = crate::serve::test_support::flaky_state();
+        let mut e = entry("0 * * * *", at("2026-09-26T10:30:00Z"));
+        e.resumed = true;
+        down.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!state.history().degraded());
+        step(&state, &mut e, at("2026-09-26T11:00:00Z")).await;
+        assert!(state.history().degraded());
+        assert!(e.held, "held on degraded fire");
+        assert_eq!(e.retry_at, Some(at("2026-09-26T11:00:02Z")));
     }
 
     /// Once the history is back a held tick settles: the ticks it skipped

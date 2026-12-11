@@ -37,6 +37,15 @@ class Violations(unittest.TestCase):
     def test_nothing_is_checked_once_the_ignore_is_dropped(self):
         self.assertEqual(asc.violations(lock("0.38.1"), {"advisories": {"ignore": []}}), [])
 
+    def test_curve25519_dalek_allows_triaged_4_and_fixed_5_but_flags_5_0(self):
+        deny = {"advisories": {"ignore": [{"id": "RUSTSEC-2026-0620", "reason": "x"}]}}
+        ok = {"package": [{"name": "curve25519-dalek", "version": v} for v in ("4.1.3", "5.1.0")]}
+        self.assertEqual(asc.violations(ok, deny), [])
+        bad = {"package": [{"name": "curve25519-dalek", "version": v} for v in ("4.1.3", "5.0.0")]}
+        found = asc.violations(bad, deny)
+        self.assertEqual(len(found), 1)
+        self.assertIn("curve25519-dalek 5.0.0", found[0])
+
 
 def osv(*ids):
     return {"IgnoredVulns": [{"id": i, "reason": "x"} for i in ids]}

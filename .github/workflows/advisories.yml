@@ -26,7 +26,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-deny@0.19.7
       - name: cargo deny check advisories
@@ -39,9 +39,9 @@ jobs:
           failed=0
           for manifest in Cargo.toml fuzz/Cargo.toml; do
             json="$RUNNER_TEMP/deny-$(dirname "$manifest" | tr / _).json"
+            status=0
             cargo deny --manifest-path "$manifest" --all-features --format json --log-level warn \
-              check advisories 2> "$json"
-            status=$?
+              check advisories > "$json" 2>&1 || status=$?
             jq -R -r 'fromjson? | select(.type == "diagnostic") | .fields.message // empty' "$json" || true
             if [ "$status" -ne 0 ]; then
               failed=1
@@ -50,8 +50,9 @@ jobs:
                     "- [\(.fields.advisory.id)](https://rustsec.org/advisories/\(.fields.advisory.id)) in `\(.fields.advisory.package)`: \(.fields.advisory.title)"
                   else
                     "- \(.fields.code): \(.fields.message)"
-                  end' "$json" 2>/dev/null | sort -u)
+                  end' "$json" 2>/dev/null | sort -u || true)
               if [ -z "$found" ]; then
+                cat "$json"
                 found="- the scan failed without naming an advisory (a tool or network error); see the run log"
               fi
               printf '**%s**\n%s\n\n' "$manifest" "$found" >> "$REPORT"
@@ -70,8 +71,9 @@ jobs:
           body="The daily advisory scan failed: ${RUN_URL}
 
           $(cat "$REPORT")
+
           Fix the dependency (bump to a fixed release) or add a dated \`ignore\` entry with a reason to \`deny.toml\`. This issue closes itself after the next green scan."
-          existing=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          existing=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "$body"
           else
