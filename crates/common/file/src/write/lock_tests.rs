@@ -69,13 +69,41 @@ async fn an_empty_output_is_locked_and_released_with_growing_epochs() {
     );
 }
 
+async fn take_with(
+    b: &Arc<dyn StorageBackend>,
+    label: &str,
+    wait: Duration,
+    t: LockTimings,
+) -> Acquired {
+    acquire_with(
+        b,
+        label,
+        Purpose::Commit,
+        wait,
+        t,
+        &faucet_core::io::CallContext::new(),
+    )
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn a_second_writer_waits_while_the_holder_renews() {
     let mem = Arc::new(Mem::default());
     let b = remote(&mem);
-    let g = held_guard(take(&b, "t2", Duration::from_secs(1)).await);
+    let renewing = LockTimings {
+        lease: Duration::from_millis(1500),
+        renew: Duration::from_millis(30),
+        poll: Duration::from_millis(10),
+        wait_max: Duration::from_secs(10),
+        abort_wait: Duration::from_millis(300),
+    };
+    let g = held_guard(take_with(&b, "t2", Duration::from_secs(1), renewing).await);
     let b1 = b.clone();
-    let busy = tokio::spawn(async move { take(&b1, "t2", fast().lease * 2).await })
+    let busy =
+        tokio::spawn(
+            async move { take_with(&b1, "t2", Duration::from_millis(1800), renewing).await },
+        )
         .await
         .unwrap();
     assert!(
@@ -83,7 +111,14 @@ async fn a_second_writer_waits_while_the_holder_renews() {
         "a renewed lock is never taken over, however long the wait"
     );
     let b2 = b.clone();
-    let waiter = tokio::spawn(async move { take(&b2, "t2", Duration::from_secs(5)).await });
+    let waiter_timings = LockTimings {
+        lease: Duration::from_secs(30),
+        ..renewing
+    };
+    let waiter =
+        tokio::spawn(
+            async move { take_with(&b2, "t2", Duration::from_secs(5), waiter_timings).await },
+        );
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!waiter.is_finished());
     g.release().await;
@@ -111,8 +146,13 @@ async fn an_empty_lock_body_counts_as_alive() {
     let mem = Arc::new(Mem::default());
     let b = remote(&mem);
     b.write_side_file(&lock_name(1), "").await.unwrap();
+    let probe = LockTimings {
+        lease: Duration::from_secs(30),
+        wait_max: Duration::from_millis(150),
+        ..fast()
+    };
     assert!(matches!(
-        take(&b, "t4", fast().lease / 2).await,
+        take_with(&b, "t4", Duration::from_millis(150), probe).await,
         Acquired::Busy
     ));
     let g = held_guard(take(&b, "t4", Duration::from_secs(5)).await);
@@ -128,8 +168,8 @@ async fn racing_takers_get_one_epoch_each_never_the_same() {
         .await
         .unwrap();
     let (a, c) = tokio::join!(
-        take(&b, "t5a", Duration::from_secs(5)),
-        take(&b, "t5b", Duration::from_millis(900)),
+        take(&b, "t5a", Duration::from_millis(650)),
+        take(&b, "t5b", Duration::from_millis(650)),
     );
     let (winner, other) = match (a, c) {
         (Acquired::Held(g), other) | (other, Acquired::Held(g)) => (g, other),
