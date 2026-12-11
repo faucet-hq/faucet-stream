@@ -37,7 +37,7 @@ jobs:
           set -uo pipefail
           : > "$REPORT"
           failed=0
-          for manifest in Cargo.toml fuzz/Cargo.toml; do
+          for manifest in Cargo.toml fuzz/Cargo.toml examples/wasm-transforms/rust/Cargo.toml; do
             json="$RUNNER_TEMP/deny-$(dirname "$manifest" | tr / _).json"
             status=0
             cargo deny --manifest-path "$manifest" --all-features --format json --log-level warn \
@@ -49,7 +49,7 @@ jobs:
                 | if .fields.advisory then
                     "- [\(.fields.advisory.id)](https://rustsec.org/advisories/\(.fields.advisory.id)) in `\(.fields.advisory.package)`: \(.fields.advisory.title)"
                   else
-                    "- \(.fields.code): \(.fields.message)"
+                    "- \(.fields.code // "error"): \(.fields.message)"
                   end' "$json" 2>/dev/null | sort -u || true)
               if [ -z "$found" ]; then
                 cat "$json"
