@@ -1135,6 +1135,12 @@ jobs:
         with:
           manifest-path: fuzz/Cargo.toml
           command: check advisories
+      # The Rust WASM transform example is its own workspace with its own lockfile.
+      - name: Advisories (wasm transform example)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: examples/wasm-transforms/rust/Cargo.toml
+          command: check advisories
 
   # Every third-party crate in Cargo.lock is audited (imported from the
   # audit sets in supply-chain/config.toml) or listed as an exemption. A new
