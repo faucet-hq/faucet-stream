@@ -503,30 +503,55 @@ async fn an_overwrite_on_a_store_without_conditional_creates_commits_unlocked() 
     assert_eq!(output_keys(&mem), ["pre/d/part-00001.jsonl"]);
 }
 
+/// Lock timings that keep holders alive for 30s and let contended waiters wait
+/// cleanly across instrumentation pauses.
+fn hold_timings() -> crate::write::lock::LockTimings {
+    crate::write::lock::LockTimings {
+        lease: std::time::Duration::from_secs(30),
+        renew: std::time::Duration::from_millis(100),
+        poll: std::time::Duration::from_millis(15),
+        wait_max: std::time::Duration::from_secs(10),
+        abort_wait: std::time::Duration::from_millis(300),
+    }
+}
+
+/// Lock timings that time out a waiter quickly while keeping the holder's
+/// lease alive for 30s so instrumentation pauses cannot expire it.
+fn timeout_timings() -> crate::write::lock::LockTimings {
+    crate::write::lock::LockTimings {
+        wait_max: std::time::Duration::from_millis(150),
+        ..hold_timings()
+    }
+}
+
 /// A commit that cannot get the lock in time moves nothing.
 #[tokio::test]
 async fn a_commit_that_cannot_get_the_lock_moves_nothing() {
     let mem = Arc::new(Mem::default());
-    let w = overwrite_remote(&mem);
+    let w = overwrite_remote(&mem).with_lock_timings(timeout_timings());
     w.begin_overwrite().await.unwrap();
     w.write_rows(&rows(1)).await.unwrap();
     w.flush().await.unwrap();
-    let holder = overwrite_remote(&mem);
+    let holder = overwrite_remote(&mem).with_lock_timings(timeout_timings());
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let held = tokio::spawn(async move {
-        let g = holder
+        if let crate::write::lock::Acquired::Held(_guard) = holder
             .lock(Purpose::Commit, std::time::Duration::from_secs(1))
             .await
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-        drop(g);
+            .unwrap()
+        {
+            let _ = tx.send(());
+            std::future::pending::<()>().await;
+        }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    rx.await.unwrap();
     let e = w.commit_overwrite().await.unwrap_err().to_string();
     assert!(e.contains("still committing"), "{e}");
     held.abort();
 }
 
 /// Discarding a CSV appender releases the output it held.
+#[cfg(feature = "file-format-csv")]
 #[tokio::test]
 async fn discarding_an_appender_releases_its_hold() {
     let dir = tempfile::tempdir().unwrap();
@@ -1957,7 +1982,7 @@ async fn concurrent_local_overwrite_commits_never_blend() {
     let staged = |n: usize, tag: &'static str| {
         let (path, s) = (path.clone(), s.clone());
         async move {
-            let w = local(&path, "o-{part}.jsonl", s);
+            let w = local(&path, "o-{part}.jsonl", s).with_lock_timings(hold_timings());
             w.join_overwrite_run(&new_overwrite_run_token()).unwrap();
             w.begin_overwrite().await.unwrap();
             let rows: Vec<Value> = (0..n).map(|i| json!({ tag: i })).collect();
@@ -2134,7 +2159,7 @@ async fn concurrent_appends_to_one_local_line_file_keep_every_line() {
         let path = dir.path().to_path_buf();
         let tasks: Vec<_> = (0..3)
             .map(|i| {
-                let w = local(&path, name, s.clone());
+                let w = local(&path, name, s.clone()).with_lock_timings(hold_timings());
                 tokio::spawn(async move {
                     for j in 0..5 {
                         w.write_rows(&[json!({"w": i, "j": j})]).await.unwrap();
@@ -2170,13 +2195,13 @@ async fn a_csv_appender_holds_the_output_until_it_is_done() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = WriteSettings::new(FileFormat::Csv, Compression::None);
     s.if_exists = IfExists::Append;
-    let first = local(dir.path(), "t.csv", s.clone());
+    let first = local(dir.path(), "t.csv", s.clone()).with_lock_timings(hold_timings());
     first.write_rows(&[json!({"a": 1})]).await.unwrap();
     first.flush().await.unwrap();
     let path = dir.path().to_path_buf();
     let s2 = s.clone();
     let second = tokio::spawn(async move {
-        let w = local(&path, "t.csv", s2);
+        let w = local(&path, "t.csv", s2).with_lock_timings(hold_timings());
         w.write_rows(&[json!({"a": 2})]).await.unwrap();
         w.flush().await.unwrap();
         w.complete().await.unwrap();
@@ -2196,16 +2221,17 @@ async fn a_csv_appender_holds_the_output_until_it_is_done() {
 
 /// A CSV appender that waits longer than the lock wait gives up and writes
 /// nothing.
+#[cfg(feature = "file-format-csv")]
 #[tokio::test]
 async fn an_appender_that_waits_too_long_gives_up() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = WriteSettings::new(FileFormat::Csv, Compression::None);
     s.if_exists = IfExists::Append;
-    let first = local(dir.path(), "busy.csv", s.clone());
+    let first = local(dir.path(), "busy.csv", s.clone()).with_lock_timings(timeout_timings());
     first.write_rows(&[json!({"a": 1})]).await.unwrap();
     let path = dir.path().to_path_buf();
     let e = tokio::spawn(async move {
-        let second = local(&path, "busy.csv", s);
+        let second = local(&path, "busy.csv", s).with_lock_timings(timeout_timings());
         second
             .write_rows(&[json!({"a": 2})])
             .await

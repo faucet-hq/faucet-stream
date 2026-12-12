@@ -87,7 +87,7 @@ impl Purpose {
     }
 }
 
-/// What [`acquire`] came to.
+/// What [`acquire_with`] came to.
 pub(crate) enum Acquired {
     /// The lock is held until the guard is released.
     Held(LockGuard),
@@ -150,13 +150,26 @@ fn warn_once(set: &'static OnceLock<Mutex<HashSet<String>>>, key: &str) -> bool 
 static UNSUPPORTED_WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static PROBED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-/// Take the lock of the output `label` names, waiting up to `wait_max`
-/// while another writer holds it.
+/// [`acquire_with`] using the process [`timings`].
+#[cfg(test)]
 pub(crate) async fn acquire(
     backend: &Arc<dyn StorageBackend>,
     label: &str,
     purpose: Purpose,
     wait_max: Duration,
+    ctx: &CallContext,
+) -> Result<Acquired, FaucetError> {
+    acquire_with(backend, label, purpose, wait_max, timings(), ctx).await
+}
+
+/// Take the lock of the output `label` names, waiting up to `wait_max`
+/// while another writer holds it, using explicit `t` timings.
+pub(crate) async fn acquire_with(
+    backend: &Arc<dyn StorageBackend>,
+    label: &str,
+    purpose: Purpose,
+    wait_max: Duration,
+    t: LockTimings,
     ctx: &CallContext,
 ) -> Result<Acquired, FaucetError> {
     {
@@ -168,7 +181,6 @@ pub(crate) async fn acquire(
             )));
         }
     }
-    let t = timings();
     let owner = uuid::Uuid::new_v4().simple().to_string();
     let start = Instant::now();
     let mut seen: Option<(u64, String, Instant)> = None;

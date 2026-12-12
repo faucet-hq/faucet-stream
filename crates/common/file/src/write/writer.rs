@@ -335,6 +335,8 @@ pub struct FileWriter {
     overwrite_run: std::sync::OnceLock<String>,
     /// The run's call context: lock waits end on its cancel and deadline.
     calls: std::sync::Mutex<faucet_core::io::CallContext>,
+    #[cfg(test)]
+    lock_timings: Option<super::lock::LockTimings>,
 }
 
 impl FileWriter {
@@ -359,6 +361,8 @@ impl FileWriter {
             outputs: faucet_core::LocalOutputLog::new(),
             overwrite_run: std::sync::OnceLock::new(),
             calls: std::sync::Mutex::new(faucet_core::io::CallContext::new()),
+            #[cfg(test)]
+            lock_timings: None,
         })
     }
 
@@ -375,13 +379,35 @@ impl FileWriter {
             .describe(Area::Destination, &self.template.name)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_lock_timings(mut self, timings: super::lock::LockTimings) -> Self {
+        self.lock_timings = Some(timings);
+        self
+    }
+
+    fn lock_timings(&self) -> super::lock::LockTimings {
+        #[cfg(test)]
+        if let Some(t) = self.lock_timings {
+            return t;
+        }
+        super::lock::timings()
+    }
+
     async fn lock(
         &self,
         purpose: Purpose,
         wait: std::time::Duration,
     ) -> Result<Acquired, FaucetError> {
         let ctx = self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        super::lock::acquire(&self.backend, &self.lock_label(), purpose, wait, &ctx).await
+        super::lock::acquire_with(
+            &self.backend,
+            &self.lock_label(),
+            purpose,
+            wait,
+            self.lock_timings(),
+            &ctx,
+        )
+        .await
     }
 
     /// Whether an append adds to one shared line file per flush: the scratch
@@ -516,7 +542,7 @@ impl FileWriter {
         }
         let rebase = self.rebases();
         if append && !self.template.numbered() && !rebase && st.append_hold.is_none() {
-            let wait = super::lock::timings().wait_max;
+            let wait = self.lock_timings().wait_max;
             match self.lock(Purpose::Append, wait).await? {
                 Acquired::Held(g) => st.append_hold = Some(g),
                 Acquired::Unsupported => {}
@@ -687,7 +713,7 @@ impl FileWriter {
     /// Publish a [`rebases`](Self::rebases) file: under the output lock, add
     /// this writer's new lines to the stored object (or create it).
     async fn publish_rebased(&self, f: &mut OpenFile) -> Result<(), FaucetError> {
-        let wait = super::lock::timings().wait_max;
+        let wait = self.lock_timings().wait_max;
         let guard = match self.lock(Purpose::Append, wait).await? {
             Acquired::Held(g) => Some(g),
             Acquired::Unsupported => None,
@@ -1118,7 +1144,7 @@ impl FileWriter {
     pub async fn begin_overwrite(&self) -> Result<(), FaucetError> {
         self.backend.prepare(Area::Destination).await?;
         if self.needs_recovery().await? {
-            let wait = super::lock::timings().wait_max;
+            let wait = self.lock_timings().wait_max;
             let guard = match self.lock(Purpose::Commit, wait).await? {
                 Acquired::Held(g) => Some(g),
                 Acquired::Unsupported => None,
@@ -1146,7 +1172,7 @@ impl FileWriter {
     /// records.
     pub async fn commit_overwrite(&self) -> Result<(), FaucetError> {
         self.backend.settle().await?;
-        let wait = super::lock::timings().wait_max;
+        let wait = self.lock_timings().wait_max;
         let guard = match self.lock(Purpose::Commit, wait).await? {
             Acquired::Held(g) => Some(g),
             Acquired::Unsupported => None,
@@ -1266,7 +1292,7 @@ impl FileWriter {
         self.backend.cancel().await;
         if self.needs_recovery().await? {
             let guard = match self
-                .lock(Purpose::Commit, super::lock::timings().abort_wait)
+                .lock(Purpose::Commit, self.lock_timings().abort_wait)
                 .await?
             {
                 Acquired::Held(g) => Some(g),
