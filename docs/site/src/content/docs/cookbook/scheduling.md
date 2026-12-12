@@ -111,19 +111,13 @@ can move ticks in zones whose rules changed: tzdata 2026 releases changed
 
 What a cron does on a daylight-saving day depends on its kind:
 
-- **Fixed-time job**: the seconds, minutes and hours fields each hold exactly
-  one value (`30 2 * * *`, `0 0 * * *`, `@daily`).
-- **Interval job**: anything else, including lists and ranges
-  (`*/30 * * * *`, `0 * * * *`, `0 1,13 * * *`, `58 1-2 * * *`).
+- **Fixed-time job**: the seconds, minutes and hours fields hold no `*` or step (`/`), including single values, lists, ranges and fixed aliases (`30 2 * * *`, `0 1,13 * * *`, `58 1-2 * * *`, `@daily`).
+- **Interval job**: anything with `*` or a step (`/`) in seconds, minutes or hours (`*/30 * * * *`, `0 * * * *`, `5/5 1 * * *`, `@hourly`).
 
 | | Clocks skip ahead (a gap) | Clocks go back (an hour repeats) |
 |---|---|---|
-| Fixed-time job | Runs **once, at the first valid time after the gap**: `30 2 * * *` in `America/New_York` on 2025-03-09 runs at 03:00 EDT. It runs only if that time is still on a day the cron allows. | Runs **once**, in the first pass. |
-| Interval job, `*` or a step in the minute or hour field | Times in the gap are **skipped**: `*/30 2 * * *` has no run on 2025-03-09. | Runs in **both** passes, keeping its cadence: `*/30 * * * *` runs at 01:00 and 01:30 EDT, then 01:00 and 01:30 EST. |
-| Interval job, only numbers, lists and ranges in the minute and hour fields | Times in the gap are **skipped**: `0 2,14 * * *` has no 02:00 run on 2025-03-09, only 14:00. | Runs **once**, in the first pass (`0 1,13 * * *` runs at 01:00 EDT, not again at 01:00 EST). |
-
-The last row is classic cron behaviour. The cron library would run such a
-job in both passes; faucet skips the second pass on purpose (#1111).
+| Fixed-time job | Runs **once, at the first valid time after the gap**: `30 2 * * *` and `0 2,14 * * *` in `America/New_York` on 2025-03-09 both run at 03:00 EDT (`0 2,14 * * *` also runs at 14:00). Runs only if that time is still on a day the cron allows. | Runs **once**, in the first pass (`0 1,13 * * *` runs at 01:00 EDT, not again at 01:00 EST). |
+| Interval job | Times in the gap are **skipped**: `*/30 2 * * *` has no run on 2025-03-09. | Runs in **both** passes, keeping its cadence: `*/30 * * * *` runs at 01:00 and 01:30 EDT, then 01:00 and 01:30 EST. |
 
 **`${now.*}` on a repeated hour.** The two runs of a `*` or step job in the
 repeated hour have the same local `${now.date}` and `${now.hour}`. If a run

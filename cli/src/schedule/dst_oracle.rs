@@ -68,7 +68,6 @@ pub struct Pattern {
     months: Vec<u32>,
     weekdays: Option<Vec<u32>>,
     fixed: bool,
-    once_in_repeat: bool,
 }
 
 impl Pattern {
@@ -80,11 +79,9 @@ impl Pattern {
         let days = (f[2] != "*").then(|| field(f[2], 1, 31));
         let weekdays =
             (f[4] != "*").then(|| field(f[4], 0, 7).into_iter().map(|d| d % 7).collect());
-        let fixed = minutes.len() == 1 && hours.len() == 1;
         let plain = |s: &str| !s.contains(['*', '/']);
         Self {
-            fixed,
-            once_in_repeat: fixed || (plain(f[0]) && plain(f[1])),
+            fixed: plain(f[0]) && plain(f[1]),
             minutes,
             hours,
             days,
@@ -143,7 +140,7 @@ pub fn minutes(tz: Tz, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<Minute> {
 pub fn ticks(p: &Pattern, tz: Tz, mins: &[Minute]) -> Vec<DateTime<Utc>> {
     let mut out: Vec<DateTime<Utc>> = mins
         .iter()
-        .filter(|m| p.matches(m.wall) && !(p.once_in_repeat && m.later_pass))
+        .filter(|m| p.matches(m.wall) && !(p.fixed && m.later_pass))
         .map(|m| m.utc)
         .collect();
     if p.fixed && !mins.is_empty() {
@@ -151,16 +148,18 @@ pub fn ticks(p: &Pattern, tz: Tz, mins: &[Minute]) -> Vec<DateTime<Utc>> {
         let last = mins[mins.len() - 1].wall.date() + chrono::Duration::days(1);
         let mut d = first;
         while d <= last {
-            let intended = d
-                .and_hms_opt(p.hours[0], p.minutes[0], 0)
-                .expect("valid time of day");
-            if matches!(tz.from_local_datetime(&intended), LocalResult::None)
-                && p.day_ok(d)
-                && let Some(edge) = mins.iter().find(|m| m.wall > intended)
-                && p.day_ok(edge.wall.date())
-                && mins.first().is_some_and(|m| m.wall < intended)
-            {
-                out.push(edge.utc);
+            for &h in &p.hours {
+                for &m in &p.minutes {
+                    let intended = d.and_hms_opt(h, m, 0).expect("valid time of day");
+                    if matches!(tz.from_local_datetime(&intended), LocalResult::None)
+                        && p.day_ok(d)
+                        && let Some(edge) = mins.iter().find(|m| m.wall > intended)
+                        && p.day_ok(edge.wall.date())
+                        && mins.first().is_some_and(|m| m.wall < intended)
+                    {
+                        out.push(edge.utc);
+                    }
+                }
             }
             d += chrono::Duration::days(1);
         }

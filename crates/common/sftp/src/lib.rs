@@ -624,7 +624,8 @@ async fn authenticate_with(
     cfg: &SftpConnectionConfig,
     credential: &Credential,
 ) -> Result<SftpHandle, FaucetError> {
-    let handle = within_connect_timeout(cfg, authenticate_unbounded(cfg, credential)).await?;
+    let handle =
+        within_connect_timeout(cfg, Box::pin(authenticate_unbounded(cfg, credential))).await?;
     Ok(SftpHandle {
         handle,
         guard: InboundGuard::new(),
@@ -637,19 +638,22 @@ impl SftpHandle {
     /// Open the `sftp` subsystem on a new channel, within
     /// `connect_timeout_secs`.
     pub async fn open_session(&self) -> Result<SftpSession, FaucetError> {
-        tokio::time::timeout(self.limit, open_session(&self.handle, &self.guard))
-            .await
-            .map_err(|_| {
-                FaucetError::Custom(
-                    format!(
-                        "SFTP session to {} did not start within {}s (connect_timeout_secs)",
-                        self.server,
-                        self.limit.as_secs()
-                    )
-                    .into(),
+        tokio::time::timeout(
+            self.limit,
+            Box::pin(open_session(&self.handle, &self.guard)),
+        )
+        .await
+        .map_err(|_| {
+            FaucetError::Custom(
+                format!(
+                    "SFTP session to {} did not start within {}s (connect_timeout_secs)",
+                    self.server,
+                    self.limit.as_secs()
                 )
-            })?
-            .map_err(|e| self.explain(e))
+                .into(),
+            )
+        })?
+        .map_err(|e| self.explain(e))
     }
 
     /// Open a short-lived listing channel, within `connect_timeout_secs`.
@@ -982,10 +986,14 @@ pub async fn connect_with_extensions(
     cfg: &SftpConnectionConfig,
 ) -> Result<SftpConnection, FaucetError> {
     let credential = Credential::load(cfg)?;
-    let handle = authenticate_with(cfg, &credential).await?;
-    let session = handle.open_session().await?;
+    let handle = Box::pin(authenticate_with(cfg, &credential)).await?;
+    let session = Box::pin(handle.open_session()).await?;
     let raw_guard = InboundGuard::new();
-    let probed = tokio::time::timeout(handle.limit, probe_extensions(&handle, &raw_guard)).await;
+    let probed = tokio::time::timeout(
+        handle.limit,
+        Box::pin(probe_extensions(&handle, &raw_guard)),
+    )
+    .await;
     let mut single_session = false;
     let (raw, posix_rename) = match probed {
         Ok(Ok((raw, posix))) => (Some(raw), posix),
@@ -1098,22 +1106,26 @@ async fn authenticate_unbounded(
         port: cfg.port,
     };
 
-    let mut session = russh::client::connect(config, (cfg.host.as_str(), cfg.port), handler)
-        .await
-        .map_err(map_handler_err)?;
+    let mut session = Box::pin(russh::client::connect(
+        config,
+        (cfg.host.as_str(), cfg.port),
+        handler,
+    ))
+    .await
+    .map_err(map_handler_err)?;
 
     let authenticated = match credential {
-        Credential::Password(password) => session
-            .authenticate_password(&cfg.username, password)
-            .await
-            .map_err(map_ssh_err)?,
-        Credential::Key(key) => session
-            .authenticate_publickey(
-                &cfg.username,
-                russh::keys::PrivateKeyWithHashAlg::new(key.clone(), None),
-            )
-            .await
-            .map_err(map_ssh_err)?,
+        Credential::Password(password) => {
+            Box::pin(session.authenticate_password(&cfg.username, password))
+                .await
+                .map_err(map_ssh_err)?
+        }
+        Credential::Key(key) => Box::pin(session.authenticate_publickey(
+            &cfg.username,
+            russh::keys::PrivateKeyWithHashAlg::new(key.clone(), None),
+        ))
+        .await
+        .map_err(map_ssh_err)?,
     };
 
     if !authenticated.success() {

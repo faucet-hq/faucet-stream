@@ -136,7 +136,7 @@ impl SftpObjects {
             }
             *guard = None;
         }
-        let s = Arc::new(connect_with_extensions(&self.connection).await?);
+        let s = Arc::new(Box::pin(connect_with_extensions(&self.connection)).await?);
         *guard = Some(s.clone());
         Ok(s)
     }

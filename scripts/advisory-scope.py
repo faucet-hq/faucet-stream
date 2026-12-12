@@ -24,12 +24,13 @@ SCOPED = {
     ("RUSTSEC-2026-0459",): ("libsqlite3-sys", {"0.30.1"}, (0, 39, 0)),
     ("RUSTSEC-2026-0398", "RUSTSEC-2026-0403", "RUSTSEC-2026-0395", "RUSTSEC-2026-0396", "RUSTSEC-2026-0397", "RUSTSEC-2026-0399", "RUSTSEC-2026-0400", "RUSTSEC-2026-0401", "RUSTSEC-2026-0402", "RUSTSEC-2026-0404", "RUSTSEC-2026-0405", "RUSTSEC-2026-0406"): ("zstd-safe", {"7.3.0"}, (8, 2, 0)),
     ("RUSTSEC-2026-0620",): ("curve25519-dalek", {"4.1.3"}, (5, 1, 0)),
+    ("RUSTSEC-2023-0071",): ("rsa", {"0.9.10"}, (0, 10, 0)),
 }
 
 
 def version_tuple(v):
-    core = v.split("-", 1)[0].split("+", 1)[0]
-    return tuple(int(p) for p in core.split("."))
+    core, _, pre = v.partition("+")[0].partition("-")
+    return (*tuple(int(p) for p in core.split(".")), 0 if pre else 1, pre)
 
 
 def violations(lock, deny):
@@ -38,8 +39,9 @@ def violations(lock, deny):
     for ids, (pkg, triaged, fixed) in SCOPED.items():
         if not ignored.intersection(ids):
             continue
+        fixed_key = (*fixed, 1, "")
         for p in lock.get("package", []):
-            if p["name"] == pkg and version_tuple(p["version"]) < fixed and p["version"] not in triaged:
+            if p["name"] == pkg and version_tuple(p["version"]) < fixed_key and p["version"] not in triaged:
                 found.append(f"{pkg} {p['version']} is affected by {', '.join(ids)} but was not triaged")
     return found
 

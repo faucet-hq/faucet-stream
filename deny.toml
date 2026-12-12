@@ -31,13 +31,13 @@ ignore = [
     # parents yet (#929 section 3). Drop each when its parent moves.
     { id = "RUSTSEC-2024-0436", reason = "paste via parquet 58, oracle, metainfo/volo (iceberg HMS) (2026-10-27)" },
     { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 via mysql-common-derive and validator_derive (2026-10-27)" },
-    # 2026-10-16 — no fixed release (Marvin timing side channel). Our own JWT
-    # signing moved to aws-lc-rs (#818); `rsa` is left only upstream: opendal's
-    # reqsign (Google service-account signing for Iceberg warehouses), russh
-    # client auth (rsa 0.10 rc), and sqlx-mysql's public-key password
-    # encryption (not a private-key operation). An attacker needs precise
-    # timing of many signatures on the signing host.
-    { id = "RUSTSEC-2023-0071", reason = "no fix; upstream signers only (reqsign, russh) (2026-10-16)" },
+    # 2026-10-16 — no fixed release on 0.9 (Marvin timing side channel; russh
+    # moved to rsa 0.10.0 on 2026-12-12). Our own JWT signing moved to
+    # aws-lc-rs (#818); `rsa 0.9.10` is left only upstream: opendal's reqsign
+    # (Google service-account signing for Iceberg warehouses) and sqlx-mysql's
+    # public-key password encryption (not a private-key operation). An attacker
+    # needs precise timing of many signatures on the signing host.
+    { id = "RUSTSEC-2023-0071", reason = "no 0.9 fix; upstream signers only (reqsign, sqlx-mysql) (2026-10-16)" },
     # 2026-10-24 — crypto-bigint timing branches (RUSTSEC-2026-0387). The 0.7
     # line is on the patched 0.7.6; only 0.5.5 remains, via aws-sigv4 (SigV4a
     # request signing) -> ecdsa 0.16 -> elliptic-curve 0.13, with no fixed 0.5.x.

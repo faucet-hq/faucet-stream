@@ -127,12 +127,13 @@ const GOLDEN: &[(&str, &str, &str, &[&str])] = &[
         &["2025-11-02T06:30Z", "2025-11-02T07:00Z"],
     ),
     // New York spring-forward 2025-03-09 02:00 EST -> 03:00 EDT.
-    // Interval jobs skip the missing times.
+    // Interval jobs skip the missing times; fixed-time list and range jobs run once at 03:00 EDT.
     (
         "0 2,14 * * *",
         "America/New_York",
         "2025-03-09T05:00:00Z",
         &[
+            "2025-03-09T07:00Z",
             "2025-03-09T18:00Z",
             "2025-03-10T06:00Z",
             "2025-03-10T18:00Z",
@@ -155,6 +156,7 @@ const GOLDEN: &[(&str, &str, &str, &[&str])] = &[
         "2025-03-09T05:00:00Z",
         &[
             "2025-03-09T06:58Z",
+            "2025-03-09T07:00Z",
             "2025-03-10T05:58Z",
             "2025-03-10T06:58Z",
             "2025-03-11T05:58Z",
