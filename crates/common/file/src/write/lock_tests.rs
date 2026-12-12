@@ -522,4 +522,49 @@ async fn release_never_lets_an_in_flight_renewal_clobber_released() {
             "iteration {i}: an in-flight renewal overwrote `released`"
         );
     }
+
+    let mem = Arc::new(Mem::default());
+    mem.delay_ms.store(30, SeqCst);
+    let mb = remote(&mem);
+    let slow_renew = LockTimings {
+        lease: Duration::from_secs(30),
+        renew: Duration::from_millis(5),
+        ..fast()
+    };
+    let g = held_guard(take_with(&mb, "rel-slow", Duration::from_secs(1), slow_renew).await);
+    tokio::time::sleep(Duration::from_millis(12)).await;
+    g.release().await;
+    assert_eq!(mem.text(&format!("{LOCKS}{}", lock_name(1))), RELEASED);
+}
+
+#[tokio::test]
+async fn cancelling_context_fences_a_held_guard_and_dropped_lost_guard_keeps_lock() {
+    let mem = Arc::new(Mem::default());
+    let b = remote(&mem);
+    let cancel = faucet_core::CancellationToken::new();
+    let ctx = CallContext::new().with_cancel(cancel.clone());
+    let hold = LockTimings {
+        lease: Duration::from_secs(30),
+        renew: Duration::from_secs(60),
+        ..fast()
+    };
+    let g = held_guard(
+        acquire_with(
+            &b,
+            "t16",
+            Purpose::Commit,
+            Duration::from_secs(1),
+            hold,
+            &ctx,
+        )
+        .await
+        .unwrap(),
+    );
+    cancel.cancel();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let err = g.check().unwrap_err().to_string();
+    assert!(err.contains("lost its hold"), "{err}");
+    drop(g);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_ne!(mem.text(&format!("{LOCKS}{}", lock_name(1))), RELEASED);
 }

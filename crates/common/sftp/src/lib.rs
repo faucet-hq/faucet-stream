@@ -635,25 +635,30 @@ async fn authenticate_with(
 }
 
 impl SftpHandle {
+    fn open_session_fut(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<SftpSession, FaucetError>> + Send + '_>,
+    > {
+        Box::pin(open_session(&self.handle, &self.guard))
+    }
+
     /// Open the `sftp` subsystem on a new channel, within
     /// `connect_timeout_secs`.
     pub async fn open_session(&self) -> Result<SftpSession, FaucetError> {
-        tokio::time::timeout(
-            self.limit,
-            Box::pin(open_session(&self.handle, &self.guard)),
-        )
-        .await
-        .map_err(|_| {
-            FaucetError::Custom(
-                format!(
-                    "SFTP session to {} did not start within {}s (connect_timeout_secs)",
-                    self.server,
-                    self.limit.as_secs()
+        tokio::time::timeout(self.limit, self.open_session_fut())
+            .await
+            .map_err(|_| {
+                FaucetError::Custom(
+                    format!(
+                        "SFTP session to {} did not start within {}s (connect_timeout_secs)",
+                        self.server,
+                        self.limit.as_secs()
+                    )
+                    .into(),
                 )
-                .into(),
-            )
-        })?
-        .map_err(|e| self.explain(e))
+            })?
+            .map_err(|e| self.explain(e))
     }
 
     /// Open a short-lived listing channel, within `connect_timeout_secs`.

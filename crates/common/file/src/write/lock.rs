@@ -487,18 +487,13 @@ impl Drop for LockGuard {
             return;
         }
         self.stop.cancel();
-        let renewal = self.renewal.take();
+        let renewal = self.renewal.take().expect("unreleased guard owns renewal");
         forget(&self.label);
-        if self.shared.lost.load(Ordering::SeqCst) {
-            return;
-        }
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             let (backend, name, shared) =
                 (self.backend.clone(), self.name.clone(), self.shared.clone());
             h.spawn(async move {
-                if let Some(t) = renewal {
-                    let _ = t.await;
-                }
+                let _ = renewal.await;
                 if !shared.lost.load(Ordering::SeqCst) {
                     let _ = backend.write_side_file(&name, RELEASED).await;
                 }

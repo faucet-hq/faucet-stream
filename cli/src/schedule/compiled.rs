@@ -196,10 +196,7 @@ impl CompiledSchedule {
                 };
             }
         };
-        Ok(Some(strictly_after(
-            after,
-            found.with_nanosecond(0).unwrap_or(found),
-        )?))
+        strictly_after(after, found.with_nanosecond(0).unwrap_or(found)).map(Some)
     }
 
     /// [`Self::try_next_after`] with an error read as "no next tick". Kept for
