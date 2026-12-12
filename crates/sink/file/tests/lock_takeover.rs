@@ -7,8 +7,20 @@ use faucet_sink_file::FileSink;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+static TIMINGS_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct ResetTimings;
+
+impl Drop for ResetTimings {
+    fn drop(&mut self) {
+        set_lock_timings(None);
+    }
+}
+
 #[tokio::test]
 async fn a_crashed_holders_lock_is_taken_over_after_its_lease() {
+    let _serial = TIMINGS_GUARD.lock().await;
+    let _reset = ResetTimings;
     set_lock_timings(Some(LockTimings {
         lease: Duration::from_millis(600),
         renew: Duration::from_millis(100),
@@ -52,5 +64,38 @@ async fn a_crashed_holders_lock_is_taken_over_after_its_lease() {
         std::fs::read_to_string(side.join(&locks[0])).unwrap(),
         "released"
     );
+}
+
+#[tokio::test]
+async fn a_commit_past_its_fence_stops_and_is_finished_by_a_later_commit() {
+    let _serial = TIMINGS_GUARD.lock().await;
+    let _reset = ResetTimings;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "path": dir.path().join("f-{part}.jsonl").to_string_lossy(),
+        "write_mode": "overwrite",
+        "max_records_per_file": 1,
+    });
+    let sink = || FileSink::new(serde_json::from_value(cfg.clone()).unwrap()).unwrap();
+    sink().begin_overwrite().await.unwrap();
+    let w = sink();
+    let rows: Vec<_> = (0..30).map(|n| json!({"n": n})).collect();
+    w.write_batch(&rows).await.unwrap();
+    w.flush().await.unwrap();
+
+    set_lock_timings(Some(LockTimings {
+        lease: Duration::from_millis(2),
+        renew: Duration::from_secs(60),
+        poll: Duration::from_millis(1),
+        wait_max: Duration::from_secs(5),
+        abort_wait: Duration::from_millis(300),
+    }));
+    let err = sink().commit_overwrite().await.unwrap_err().to_string();
+    assert!(err.contains("lost its hold"), "{err}");
+
     set_lock_timings(None);
+    sink().commit_overwrite().await.unwrap();
+    for i in 1..=30 {
+        assert!(dir.path().join(format!("f-{i:05}.jsonl")).exists());
+    }
 }

@@ -46,6 +46,15 @@ class Violations(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("curve25519-dalek 5.0.0", found[0])
 
+    def test_rsa_allows_0_9_10_and_0_10_0_but_flags_0_10_0_rc(self):
+        deny = {"advisories": {"ignore": [{"id": "RUSTSEC-2023-0071", "reason": "x"}]}}
+        ok = {"package": [{"name": "rsa", "version": v} for v in ("0.9.10", "0.10.0")]}
+        self.assertEqual(asc.violations(ok, deny), [])
+        bad = {"package": [{"name": "rsa", "version": v} for v in ("0.9.10", "0.10.0-rc.18")]}
+        found = asc.violations(bad, deny)
+        self.assertEqual(len(found), 1)
+        self.assertIn("rsa 0.10.0-rc.18", found[0])
+
 
 def osv(*ids):
     return {"IgnoredVulns": [{"id": i, "reason": "x"} for i in ids]}

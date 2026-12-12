@@ -7,12 +7,35 @@ use crate::write::{RemoteBackend, object_layout};
 use serde_json::json;
 use std::sync::atomic::Ordering::SeqCst;
 
+/// Lock timings that keep holders alive for 30s and let contended waiters wait
+/// cleanly across instrumentation pauses.
+fn hold_timings() -> crate::write::lock::LockTimings {
+    crate::write::lock::LockTimings {
+        lease: std::time::Duration::from_secs(30),
+        renew: std::time::Duration::from_millis(100),
+        poll: std::time::Duration::from_millis(15),
+        wait_max: std::time::Duration::from_secs(10),
+        abort_wait: std::time::Duration::from_millis(300),
+    }
+}
+
+/// Lock timings that time out a waiter quickly while keeping the holder's
+/// lease alive for 30s so instrumentation pauses cannot expire it.
+fn timeout_timings() -> crate::write::lock::LockTimings {
+    crate::write::lock::LockTimings {
+        wait_max: std::time::Duration::from_millis(150),
+        ..hold_timings()
+    }
+}
+
 fn local(dir: &Path, path: &str, s: WriteSettings) -> FileWriter {
     let full = dir.join(path);
     let (d, t) =
         NameTemplate::from_path(full.to_str().unwrap(), s.format, s.codec, s.rolls_over()).unwrap();
     let b = LocalBackend::new(&d, &t, true);
-    FileWriter::new(s, t, Arc::new(b)).unwrap()
+    FileWriter::new(s, t, Arc::new(b))
+        .unwrap()
+        .with_lock_timings(hold_timings())
 }
 
 fn remote(mem: &Arc<Mem>, path: Option<&str>, s: WriteSettings, uploads: usize) -> FileWriter {
@@ -21,7 +44,9 @@ fn remote(mem: &Arc<Mem>, path: Option<&str>, s: WriteSettings, uploads: usize) 
     let b = RemoteBackend::new(mem.clone(), base, &t, None)
         .unwrap()
         .with_upload_concurrency(uploads);
-    FileWriter::new(s, t, Arc::new(b)).unwrap()
+    FileWriter::new(s, t, Arc::new(b))
+        .unwrap()
+        .with_lock_timings(hold_timings())
 }
 
 /// The output's keys, without its side files (lock, claims, ledger).
@@ -501,27 +526,6 @@ async fn an_overwrite_on_a_store_without_conditional_creates_commits_unlocked() 
     w.flush().await.unwrap();
     w.commit_overwrite().await.unwrap();
     assert_eq!(output_keys(&mem), ["pre/d/part-00001.jsonl"]);
-}
-
-/// Lock timings that keep holders alive for 30s and let contended waiters wait
-/// cleanly across instrumentation pauses.
-fn hold_timings() -> crate::write::lock::LockTimings {
-    crate::write::lock::LockTimings {
-        lease: std::time::Duration::from_secs(30),
-        renew: std::time::Duration::from_millis(100),
-        poll: std::time::Duration::from_millis(15),
-        wait_max: std::time::Duration::from_secs(10),
-        abort_wait: std::time::Duration::from_millis(300),
-    }
-}
-
-/// Lock timings that time out a waiter quickly while keeping the holder's
-/// lease alive for 30s so instrumentation pauses cannot expire it.
-fn timeout_timings() -> crate::write::lock::LockTimings {
-    crate::write::lock::LockTimings {
-        wait_max: std::time::Duration::from_millis(150),
-        ..hold_timings()
-    }
 }
 
 /// A commit that cannot get the lock in time moves nothing.
@@ -1982,7 +1986,7 @@ async fn concurrent_local_overwrite_commits_never_blend() {
     let staged = |n: usize, tag: &'static str| {
         let (path, s) = (path.clone(), s.clone());
         async move {
-            let w = local(&path, "o-{part}.jsonl", s).with_lock_timings(hold_timings());
+            let w = local(&path, "o-{part}.jsonl", s);
             w.join_overwrite_run(&new_overwrite_run_token()).unwrap();
             w.begin_overwrite().await.unwrap();
             let rows: Vec<Value> = (0..n).map(|i| json!({ tag: i })).collect();
@@ -2012,7 +2016,7 @@ async fn concurrent_local_overwrite_commits_never_blend() {
 #[tokio::test]
 async fn a_commit_that_loses_its_lock_stops_and_keeps_its_marker() {
     let mem = Arc::new(Mem::default());
-    let w = overwrite_remote(&mem);
+    let w = overwrite_remote(&mem).with_lock_timings(crate::write::lock::timings());
     w.begin_overwrite().await.unwrap();
     w.write_rows(&rows(20)).await.unwrap();
     w.flush().await.unwrap();
@@ -2159,7 +2163,7 @@ async fn concurrent_appends_to_one_local_line_file_keep_every_line() {
         let path = dir.path().to_path_buf();
         let tasks: Vec<_> = (0..3)
             .map(|i| {
-                let w = local(&path, name, s.clone()).with_lock_timings(hold_timings());
+                let w = local(&path, name, s.clone());
                 tokio::spawn(async move {
                     for j in 0..5 {
                         w.write_rows(&[json!({"w": i, "j": j})]).await.unwrap();
@@ -2195,13 +2199,13 @@ async fn a_csv_appender_holds_the_output_until_it_is_done() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = WriteSettings::new(FileFormat::Csv, Compression::None);
     s.if_exists = IfExists::Append;
-    let first = local(dir.path(), "t.csv", s.clone()).with_lock_timings(hold_timings());
+    let first = local(dir.path(), "t.csv", s.clone());
     first.write_rows(&[json!({"a": 1})]).await.unwrap();
     first.flush().await.unwrap();
     let path = dir.path().to_path_buf();
     let s2 = s.clone();
     let second = tokio::spawn(async move {
-        let w = local(&path, "t.csv", s2).with_lock_timings(hold_timings());
+        let w = local(&path, "t.csv", s2);
         w.write_rows(&[json!({"a": 2})]).await.unwrap();
         w.flush().await.unwrap();
         w.complete().await.unwrap();

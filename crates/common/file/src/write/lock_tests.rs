@@ -167,9 +167,16 @@ async fn racing_takers_get_one_epoch_each_never_the_same() {
     b.write_side_file(&lock_name(1), "owner=dead beat=0 wall=1 purpose=commit")
         .await
         .unwrap();
+    let race = LockTimings {
+        lease: Duration::from_millis(800),
+        renew: Duration::from_millis(20),
+        poll: Duration::from_millis(10),
+        wait_max: Duration::from_millis(1200),
+        abort_wait: Duration::from_millis(300),
+    };
     let (a, c) = tokio::join!(
-        take(&b, "t5a", Duration::from_millis(650)),
-        take(&b, "t5b", Duration::from_millis(650)),
+        take_with(&b, "t5a", Duration::from_millis(1200), race),
+        take_with(&b, "t5b", Duration::from_millis(1200), race),
     );
     let (winner, other) = match (a, c) {
         (Acquired::Held(g), other) | (other, Acquired::Held(g)) => (g, other),
@@ -232,6 +239,60 @@ async fn a_paused_holder_is_fenced_by_either_clock_and_its_calls_cut_off() {
     );
     assert!(g.check().is_err());
     g.release().await;
+}
+
+#[tokio::test]
+async fn fenced_never_polls_past_the_fence_and_rejects_post_poll_loss() {
+    let mem = Arc::new(Mem::default());
+    let b = remote(&mem);
+    let long = LockTimings {
+        lease: Duration::from_millis(40),
+        renew: Duration::from_secs(60),
+        poll: Duration::from_millis(5),
+        wait_max: Duration::from_secs(5),
+        abort_wait: Duration::from_millis(300),
+    };
+    let g = held_guard(take_with(&b, "t7b", Duration::from_secs(1), long).await);
+    let ran_past_fence = Arc::new(AtomicBool::new(false));
+    let flag = ran_past_fence.clone();
+    let res = g
+        .fenced(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+    assert!(
+        res.unwrap_err().to_string().contains("lost its hold"),
+        "expected fence timeout error"
+    );
+    assert!(!ran_past_fence.load(Ordering::SeqCst));
+    assert!(g.check().is_err());
+    g.release().await;
+
+    let b2 = remote(&Arc::new(Mem::default()));
+    let g2 = held_guard(
+        take_with(
+            &b2,
+            "t7c",
+            Duration::from_secs(1),
+            LockTimings {
+                lease: Duration::from_secs(30),
+                ..long
+            },
+        )
+        .await,
+    );
+    let err = g2
+        .fenced(async {
+            g2.shared.lost.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("lost its hold"), "{err}");
+    g2.release().await;
 }
 
 #[tokio::test]
@@ -377,10 +438,19 @@ async fn a_cancelled_wait_ends_the_acquire() {
 async fn a_dropped_guard_releases_in_the_background() {
     let mem = Arc::new(Mem::default());
     let b = remote(&mem);
-    let g = held_guard(take(&b, "t14", Duration::from_secs(1)).await);
+    let hold = LockTimings {
+        lease: Duration::from_secs(30),
+        ..fast()
+    };
+    let started = std::time::Instant::now();
+    let g = held_guard(take_with(&b, "t14", Duration::from_secs(1), hold).await);
     drop(g);
-    let g = held_guard(take(&b, "t14", Duration::from_millis(300)).await);
+    let g = held_guard(take_with(&b, "t14", Duration::from_secs(5), hold).await);
     assert_eq!(g.epoch(), 2, "taken without waiting out the lease");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "waited out the 30s lease"
+    );
     g.release().await;
 }
 
@@ -392,14 +462,18 @@ async fn a_local_output_is_locked_with_exclusive_creates() {
         &template(),
         true,
     ));
-    let g = held_guard(take(&b, "t15", Duration::from_secs(1)).await);
+    let hold = LockTimings {
+        lease: Duration::from_secs(30),
+        ..fast()
+    };
+    let g = held_guard(take_with(&b, "t15", Duration::from_secs(1), hold).await);
     let side = dir.path().join(".faucet-overwrite-out.jsonl.commits");
     assert!(side.join(lock_name(1)).is_file());
     assert_eq!(
         b.create_side_file(&lock_name(1), "x").await.unwrap(),
         SideCreate::Exists
     );
-    let busy = take(&b, "t15b", Duration::from_millis(50)).await;
+    let busy = take_with(&b, "t15b", Duration::from_millis(50), hold).await;
     assert!(matches!(busy, Acquired::Busy));
     g.release().await;
     let crashed = std::fs::read_to_string(side.join(lock_name(1))).unwrap();
@@ -416,4 +490,81 @@ async fn a_local_output_is_locked_with_exclusive_creates() {
         b.list_side_files(LOCK_PREFIX).await.unwrap(),
         vec![lock_name(3)]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_never_lets_an_in_flight_renewal_clobber_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let b: Arc<dyn StorageBackend> = Arc::new(LocalBackend::new(
+        dir.path().to_str().unwrap(),
+        &template(),
+        true,
+    ));
+    let fast_renew = LockTimings {
+        lease: Duration::from_secs(30),
+        renew: Duration::from_millis(1),
+        ..fast()
+    };
+    for i in 0..20 {
+        let g = held_guard(
+            take_with(&b, &format!("rel-{i}"), Duration::from_secs(1), fast_renew).await,
+        );
+        let epoch = g.epoch();
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        g.release().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(
+            b.read_side_file(&lock_name(epoch))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(RELEASED),
+            "iteration {i}: an in-flight renewal overwrote `released`"
+        );
+    }
+
+    let mem = Arc::new(Mem::default());
+    mem.delay_ms.store(30, SeqCst);
+    let mb = remote(&mem);
+    let slow_renew = LockTimings {
+        lease: Duration::from_secs(30),
+        renew: Duration::from_millis(5),
+        ..fast()
+    };
+    let g = held_guard(take_with(&mb, "rel-slow", Duration::from_secs(1), slow_renew).await);
+    tokio::time::sleep(Duration::from_millis(12)).await;
+    g.release().await;
+    assert_eq!(mem.text(&format!("{LOCKS}{}", lock_name(1))), RELEASED);
+}
+
+#[tokio::test]
+async fn cancelling_context_fences_a_held_guard_and_dropped_lost_guard_keeps_lock() {
+    let mem = Arc::new(Mem::default());
+    let b = remote(&mem);
+    let cancel = faucet_core::CancellationToken::new();
+    let ctx = CallContext::new().with_cancel(cancel.clone());
+    let hold = LockTimings {
+        lease: Duration::from_secs(30),
+        renew: Duration::from_secs(60),
+        ..fast()
+    };
+    let g = held_guard(
+        acquire_with(
+            &b,
+            "t16",
+            Purpose::Commit,
+            Duration::from_secs(1),
+            hold,
+            &ctx,
+        )
+        .await
+        .unwrap(),
+    );
+    cancel.cancel();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let err = g.check().unwrap_err().to_string();
+    assert!(err.contains("lost its hold"), "{err}");
+    drop(g);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_ne!(mem.text(&format!("{LOCKS}{}", lock_name(1))), RELEASED);
 }

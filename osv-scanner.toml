@@ -15,7 +15,7 @@ reason = "proc-macro-error2 via mysql-common-derive and validator_derive (2026-1
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2023-0071"
-reason = "no fix; upstream signers only (reqsign, russh) (2026-10-16)"
+reason = "no 0.9 fix; upstream signers only (reqsign, sqlx-mysql) (2026-10-16)"
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0387"

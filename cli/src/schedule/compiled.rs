@@ -4,14 +4,11 @@
 
 use crate::error::{CliError, CliResult};
 use crate::schedule::spec::{OverlapPolicy, ScheduleOnFailure, ScheduleSpec};
-use chrono::{DateTime, Datelike, LocalResult, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
 use croner::Cron;
-use croner::parser::{CronParser, Seconds};
+use croner::parser::{CronParser, FixedTimeRule, Seconds};
 use faucet_core::time::ChronoZone as Tz;
 use std::time::Duration;
-
-/// Matches skipped in the later pass of one repeated hour before the search gives up.
-const MAX_REPEATED_SKIPS: usize = 100_000;
 
 /// Why the next tick of a schedule could not be computed. Never "the schedule
 /// ended": that is `Ok(None)` from [`CompiledSchedule::try_next_after`].
@@ -34,8 +31,6 @@ pub enum NextTickError {
 pub struct CompiledSchedule {
     cron: Cron,
     tz: Tz,
-    /// List and range jobs run once in a repeated hour (classic cron); see `try_next_after`.
-    once_in_repeated_hour: bool,
     /// The last year of an explicit year field, when it has one.
     last_year: Option<i32>,
     pub overlap_policy: OverlapPolicy,
@@ -47,33 +42,16 @@ pub struct CompiledSchedule {
     pub shutdown_grace: Duration,
 }
 
-/// The parser every runtime uses: optional seconds, and `5/5`-style steps
-/// without a range accepted as croner 3 did.
+/// The parser every runtime uses: optional seconds, `5/5`-style steps without a
+/// range accepted as croner 3 did, and `FixedTimeRule::NoWildcard` so jobs
+/// without `*` or a step in seconds/minutes/hours run once in a repeated hour
+/// and once after a spring-forward gap.
 fn parser() -> CronParser {
     CronParser::builder()
         .seconds(Seconds::Optional)
         .sloppy_ranges(true)
+        .fixed_time_rule(FixedTimeRule::NoWildcard)
         .build()
-}
-
-/// The minute and hour fields of a cron, or `None` for an `@` alias.
-fn minute_and_hour(cron: &str) -> Option<(&str, &str)> {
-    let f: Vec<&str> = cron.split_whitespace().collect();
-    match f.len() {
-        5 => Some((f[0], f[1])),
-        6 | 7 => Some((f[1], f[2])),
-        _ => None,
-    }
-}
-
-/// Whether a match in the later pass of a repeated hour is skipped: the
-/// minute and hour fields hold no `*` and no step.
-fn runs_once_in_repeated_hour(cron: &str) -> bool {
-    let cron = cron.trim();
-    if cron.starts_with('@') {
-        return !cron.eq_ignore_ascii_case("@hourly");
-    }
-    minute_and_hour(cron).is_some_and(|(m, h)| !(m.contains(['*', '/']) || h.contains(['*', '/'])))
 }
 
 /// Refuse a weekday range from Sunday to `SUN` (`SUN-SUN`, `0-SUN`): croner
@@ -148,7 +126,6 @@ impl CompiledSchedule {
             .then(|| cron.pattern.years.values().last().map(|y| i32::from(*y)))
             .flatten();
         let compiled = Self {
-            once_in_repeated_hour: runs_once_in_repeated_hour(&spec.cron),
             last_year,
             cron,
             tz,
@@ -191,51 +168,35 @@ impl CompiledSchedule {
     /// year field whose last year has been reached ends. Any other failure is
     /// `Err`, so a caller never mistakes a failed search for the end.
     ///
-    /// Daylight-saving rule. A *fixed-time* job has one value each in its
-    /// seconds, minutes and hours fields (`30 2 * * *`); anything else is an
-    /// *interval* job (`*/30 * * * *`, `0 * * * *`, `0 1,13 * * *`, `58 1-2 * * *`).
-    /// - Spring-forward gap: a fixed-time job runs once, at the first valid time
-    ///   after the gap, if that time is still on a day the cron allows; an
-    ///   interval job skips the missing times (`0 2,14 * * *` has no 02:00 run).
+    /// Daylight-saving rule (`croner` `FixedTimeRule::NoWildcard`). A
+    /// *fixed-time* job has no `*` or step in its seconds, minutes or hours
+    /// fields (`30 2 * * *`, `0 1,13 * * *`, `58 1-2 * * *`, `@daily`);
+    /// anything else is an *interval* job (`*/30 * * * *`, `0 * * * *`,
+    /// `5/5 1 * * *`, `* 0 1 * * *`, `@hourly`).
+    /// - Spring-forward gap: a fixed-time job runs once, at the first valid
+    ///   time after the gap, if that time is still on a day the cron allows
+    ///   (`0 2,14 * * *` runs at 03:00 and 14:00 EDT); an interval job skips the
+    ///   missing times (`*/30 2 * * *` has no run on 2025-03-09).
     /// - Repeated (fall-back) hour: a fixed-time job runs once, in the first
-    ///   pass. An interval job whose minute or hour field has `*` or a step runs
-    ///   in both passes; one whose minute and hour fields are only numbers, lists
-    ///   and ranges runs once, in the first pass (faucet skips croner's
-    ///   later-pass match, the classic-cron rule; see #1111).
+    ///   pass (`0 1,13 * * *` runs at 01:00 EDT, not again at 01:00 EST); an
+    ///   interval job runs in both passes.
     pub fn try_next_after(
         &self,
         after: DateTime<Utc>,
     ) -> Result<Option<DateTime<Utc>>, NextTickError> {
-        let mut cursor = after;
-        for _ in 0..MAX_REPEATED_SKIPS {
-            let found = match self
-                .cron
-                .find_next_occurrence(&cursor.with_timezone(&self.tz), false)
-            {
-                Ok(t) => t.with_timezone(&Utc),
-                Err(e) => {
-                    return match self.last_year {
-                        Some(last) if cursor.with_timezone(&self.tz).year() >= last => Ok(None),
-                        _ => Err(NextTickError::Search(e.to_string())),
-                    };
-                }
-            };
-            let t = strictly_after(cursor, found.with_nanosecond(0).unwrap_or(found))?;
-            if self.once_in_repeated_hour && self.in_later_pass(t) {
-                cursor = t;
-                continue;
+        let found = match self
+            .cron
+            .find_next_occurrence(&after.with_timezone(&self.tz), false)
+        {
+            Ok(t) => t.with_timezone(&Utc),
+            Err(e) => {
+                return match self.last_year {
+                    Some(last) if after.with_timezone(&self.tz).year() >= last => Ok(None),
+                    _ => Err(NextTickError::Search(e.to_string())),
+                };
             }
-            return Ok(Some(t));
-        }
-        Err(NextTickError::Search(format!(
-            "more than {MAX_REPEATED_SKIPS} matches in one repeated hour"
-        )))
-    }
-
-    /// Whether `t` is the later of two instants with the same local wall time.
-    fn in_later_pass(&self, t: DateTime<Utc>) -> bool {
-        let wall = t.with_timezone(&self.tz).naive_local();
-        matches!(self.tz.from_local_datetime(&wall), LocalResult::Ambiguous(_, later) if later.with_timezone(&Utc) == t)
+        };
+        strictly_after(after, found.with_nanosecond(0).unwrap_or(found)).map(Some)
     }
 
     /// [`Self::try_next_after`] with an error read as "no next tick". Kept for
@@ -562,24 +523,33 @@ mod tests {
     }
 
     #[test]
-    fn which_crons_run_once_in_a_repeated_hour() {
-        for (cron, once) in [
-            ("0 1,13 * * *", true),
-            ("58 1-2 * * *", true),
-            ("30 1 * * *", true),
-            ("0 * * * *", false),
-            ("*/30 1 * * *", false),
-            ("0 */2 * * *", false),
-            ("5/5 1 * * *", false),
-            ("10 0 1 * * *", true),
-            ("* 0 1 * * *", true),
-            ("0 0 1 1 1 * 2030", true),
-            ("@daily", true),
-            ("@HOURLY", false),
-            ("garbage", false),
-        ] {
-            assert_eq!(runs_once_in_repeated_hour(cron), once, "{cron}");
-        }
+    fn fixed_time_rule_governs_gap_and_repeated_hour() {
+        // List and range crons without wildcards/steps are fixed-time: they run once after a
+        // spring-forward gap (03:00 EDT = 07:00Z) and once in the first pass of a fall-back hour.
+        let list = CompiledSchedule::compile(&spec("0 2,14 * * *", "America/New_York")).unwrap();
+        assert_eq!(
+            list.try_next_after(Utc.with_ymd_and_hms(2025, 3, 9, 5, 0, 0).unwrap()),
+            Ok(Some(Utc.with_ymd_and_hms(2025, 3, 9, 7, 0, 0).unwrap()))
+        );
+        let range = CompiledSchedule::compile(&spec("58 1-2 * * *", "America/New_York")).unwrap();
+        assert_eq!(
+            range.try_next_after(Utc.with_ymd_and_hms(2025, 3, 9, 6, 58, 0).unwrap()),
+            Ok(Some(Utc.with_ymd_and_hms(2025, 3, 9, 7, 0, 0).unwrap()))
+        );
+
+        // 6-field cron with fixed seconds, minute, and hour runs once in the fall-back hour,
+        // whereas `*` in seconds is an interval job and runs in both passes.
+        let fixed_sec =
+            CompiledSchedule::compile(&spec("0 0 1 * * *", "America/New_York")).unwrap();
+        assert_eq!(
+            fixed_sec.try_next_after(Utc.with_ymd_and_hms(2025, 11, 2, 5, 0, 0).unwrap()),
+            Ok(Some(Utc.with_ymd_and_hms(2025, 11, 3, 6, 0, 0).unwrap()))
+        );
+        let wild_sec = CompiledSchedule::compile(&spec("* 0 1 * * *", "America/New_York")).unwrap();
+        assert_eq!(
+            wild_sec.try_next_after(Utc.with_ymd_and_hms(2025, 11, 2, 5, 59, 59).unwrap()),
+            Ok(Some(Utc.with_ymd_and_hms(2025, 11, 2, 6, 0, 0).unwrap()))
+        );
     }
 
     #[test]

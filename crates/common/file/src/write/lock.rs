@@ -16,8 +16,8 @@
 //! only grow and a writer that lost its lock never meets a recycled one.
 
 use super::backend::{SideCreate, StorageBackend};
-use faucet_core::FaucetError;
 use faucet_core::io::CallContext;
+use faucet_core::{CancellationToken, FaucetError};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -339,6 +339,7 @@ pub(crate) struct LockGuard {
     epoch: u64,
     owner: String,
     shared: Arc<Shared>,
+    stop: CancellationToken,
     renewal: Option<tokio::task::JoinHandle<()>>,
     done: bool,
 }
@@ -362,6 +363,7 @@ impl LockGuard {
             fence: t.lease / 2,
         });
         let name = lock_name(epoch);
+        let stop = CancellationToken::new();
         held()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -375,6 +377,7 @@ impl LockGuard {
             shared.clone(),
             t.renew,
             ctx,
+            stop.clone(),
         ));
         Self {
             backend,
@@ -383,6 +386,7 @@ impl LockGuard {
             epoch,
             owner,
             shared,
+            stop,
             renewal: Some(renewal),
             done: false,
         }
@@ -426,26 +430,35 @@ impl LockGuard {
 
     /// Run `fut` only while the hold lasts: refused when it already lapsed,
     /// cut off at the instant it would.
+    #[allow(clippy::disallowed_methods)] // lock fence polls sleep_until before fut; not a retry backoff wait
     pub(crate) async fn fenced<T>(
         &self,
         fut: impl std::future::Future<Output = Result<T, FaucetError>>,
     ) -> Result<T, FaucetError> {
         self.check()?;
         let at = tokio::time::Instant::from_std(self.shared.fence_at());
-        match tokio::time::timeout_at(at, fut).await {
-            Ok(r) => r,
-            Err(_) => {
+        let sleep = tokio::time::sleep_until(at);
+        tokio::pin!(fut);
+        tokio::pin!(sleep);
+        std::future::poll_fn(|cx| {
+            if self.shared.fenced() || sleep.as_mut().poll(cx).is_ready() {
                 self.shared.lost.store(true, Ordering::SeqCst);
-                Err(self.lost_error())
+                return std::task::Poll::Ready(Err(self.lost_error()));
             }
-        }
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(r) => std::task::Poll::Ready(self.check().and(r)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await
     }
 
     /// Stop renewing and mark the lock released.
     pub(crate) async fn release(mut self) {
         self.done = true;
+        self.stop.cancel();
         if let Some(t) = self.renewal.take() {
-            t.abort();
+            let _ = t.await;
         }
         forget(&self.label);
         if !self.shared.lost.load(Ordering::SeqCst)
@@ -473,17 +486,17 @@ impl Drop for LockGuard {
         if self.done {
             return;
         }
-        if let Some(t) = self.renewal.take() {
-            t.abort();
-        }
+        self.stop.cancel();
+        let renewal = self.renewal.take().expect("unreleased guard owns renewal");
         forget(&self.label);
-        if self.shared.lost.load(Ordering::SeqCst) {
-            return;
-        }
         if let Ok(h) = tokio::runtime::Handle::try_current() {
-            let (backend, name) = (self.backend.clone(), self.name.clone());
+            let (backend, name, shared) =
+                (self.backend.clone(), self.name.clone(), self.shared.clone());
             h.spawn(async move {
-                let _ = backend.write_side_file(&name, RELEASED).await;
+                let _ = renewal.await;
+                if !shared.lost.load(Ordering::SeqCst) {
+                    let _ = backend.write_side_file(&name, RELEASED).await;
+                }
             });
         }
     }
@@ -499,11 +512,18 @@ async fn renew(
     shared: Arc<Shared>,
     every: Duration,
     ctx: CallContext,
+    stop: CancellationToken,
 ) {
     loop {
-        if ctx.wait(every).await.is_err() {
-            shared.lost.store(true, Ordering::SeqCst);
-            return;
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            r = ctx.wait(every) => {
+                if r.is_err() {
+                    shared.lost.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
         }
         let sent = (Instant::now(), SystemTime::now());
         let still_ours = async {
@@ -519,13 +539,20 @@ async fn renew(
             )
         };
         let beat = shared.beat.fetch_add(1, Ordering::SeqCst) + 1;
-        let ok = match still_ours.await {
-            Ok(true) => backend
+        let ours = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            r = still_ours => r,
+        };
+        let ok = matches!(ours, Ok(true))
+            && !stop.is_cancelled()
+            && backend
                 .write_side_file(&name, &body(&owner, beat, purpose))
                 .await
-                .is_ok(),
-            _ => false,
-        };
+                .is_ok();
+        if stop.is_cancelled() {
+            return;
+        }
         if !ok {
             shared.lost.store(true, Ordering::SeqCst);
             return;
