@@ -1098,3 +1098,292 @@ async fn postgres_exists_deletes_match_the_not_in_deletes() {
         );
     }
 }
+
+/// A database of its own on the test server, so damage done to it (the schema
+/// version included) never reaches the other tests.
+async fn isolated_database(url: &str) -> String {
+    use sqlx::Connection as _;
+    let name = unique("dmg").replace('-', "_");
+    let mut admin = sqlx::PgConnection::connect(url).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    format!("{base}/{name}")
+}
+
+async fn exec(url: &str, sql: &str) {
+    use sqlx::Connection as _;
+    let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+    let done = sqlx::query(sql).execute(&mut conn).await.unwrap();
+    assert!(done.rows_affected() >= 1, "{sql}");
+}
+
+async fn text(url: &str, sql: &str) -> Option<String> {
+    use sqlx::{Connection as _, Row as _};
+    let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+    let row = sqlx::query(sql).fetch_one(&mut conn).await.unwrap();
+    row.try_get::<Option<String>, _>(0).unwrap()
+}
+
+/// #1126: the PostgreSQL statements that cast stored text no longer fail on a
+/// value that is no number. Each of these aborted its statement before.
+#[tokio::test]
+async fn postgres_statements_survive_damaged_stored_numbers() {
+    use faucet_cli::serve::history::{RunLogLine, ShardInsert, sql};
+    let Some((_pg, server)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&server).await;
+    let connect = |instance: &'static str, lease: Duration| {
+        PostgresHistory::connect(&url, Duration::from_secs(3600), lease, instance.into())
+    };
+    let h = connect("pg-dmg", Duration::ZERO).await.unwrap();
+    let line = |seq: u64| RunLogLine {
+        seq,
+        ts: Utc::now().to_rfc3339(),
+        level: "INFO".into(),
+        line: format!("line {seq}"),
+        attrs: Default::default(),
+    };
+
+    h.record_run_logs("dr", &[line(1), line(2)]).await.unwrap();
+    h.log_ship_add_dropped("dr", 2).await.unwrap();
+    h.log_ship_add_dropped("dr", 3).await.unwrap();
+    assert_eq!(h.log_ship_row("dr").await.unwrap().unwrap().dropped, 5);
+    exec(
+        &url,
+        "UPDATE faucet_serve_log_ship SET dropped = 'many' WHERE run_id = 'dr'",
+    )
+    .await;
+    assert_eq!(h.log_ship_row("dr").await.unwrap().unwrap().dropped, 0);
+    assert!(
+        h.log_ship_claim("dr", Duration::from_secs(60))
+            .await
+            .unwrap()
+    );
+    h.log_ship_add_dropped("dr", 4).await.unwrap();
+    assert!(h.log_ship_ack("dr", 2).await.unwrap());
+    assert_eq!(h.log_ship_row("dr").await.unwrap().unwrap().dropped, 4);
+
+    h.record_run_logs("dp", &[line(1), line(2), line(3)])
+        .await
+        .unwrap();
+    exec(
+        &url,
+        "UPDATE faucet_serve_log_ship SET delivered_seq = 'zzz', total_seq = '3', \
+         dropped = 'x' WHERE run_id = 'dp'",
+    )
+    .await;
+    let row = h.log_ship_row("dp").await.unwrap().unwrap();
+    assert!(row.damaged && row.delivered_seq.is_none());
+    assert!(
+        h.log_ship_claim("dp", Duration::from_secs(60))
+            .await
+            .unwrap()
+    );
+    assert!(!h.log_ship_repair("dp").await.unwrap().position_reset);
+    h.log_ship_writer_done("dp").await.unwrap();
+    let done = h.log_ship_repair("dp").await.unwrap();
+    assert!(done.position_reset && done.total_reset);
+    assert_eq!(done.lost_lines, 3);
+    let row = h.log_ship_row("dp").await.unwrap().unwrap();
+    assert_eq!(
+        (row.damaged, row.delivered_seq, row.total_seq, row.dropped),
+        (false, Some(3), 3, 3)
+    );
+
+    exec(
+        &url,
+        "UPDATE faucet_serve_log_ship SET owner = 'gone', lease_expires_at = '~never' \
+         WHERE run_id = 'dp'",
+    )
+    .await;
+    assert!(
+        !h.log_ship_claim("dp", Duration::from_secs(60))
+            .await
+            .unwrap()
+    );
+    h.log_ship_rows(false).await.unwrap();
+    assert!(
+        h.log_ship_claim("dp", Duration::from_secs(60))
+            .await
+            .unwrap()
+    );
+
+    h.record_run_logs("lg", &(1..=4).map(line).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    exec(
+        &url,
+        &format!(
+            "UPDATE faucet_serve_run_logs SET seq = '!bad' WHERE run_id = 'lg' AND seq = '{}'",
+            sql::pad_seq(1)
+        ),
+    )
+    .await;
+    let page = h.list_run_logs("lg", None, 2).await.unwrap();
+    assert_eq!(
+        page.lines.iter().map(|l| l.seq).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    let stats = h.run_log_stats("lg", None, None).await.unwrap();
+    assert_eq!(
+        (stats.lines, stats.min_seq, stats.max_seq),
+        (3, Some(2), Some(4))
+    );
+    assert!(
+        h.log_ship_claim("lg", Duration::from_secs(60))
+            .await
+            .unwrap()
+    );
+    assert_eq!(h.delete_damaged_run_logs("lg").await.unwrap(), 1);
+    assert_eq!(h.log_ship_row("lg").await.unwrap().unwrap().dropped, 1);
+
+    exec(
+        &url,
+        "UPDATE faucet_serve_log_writers SET persisted_seq = 'zz' WHERE run_id = 'lg'",
+    )
+    .await;
+    assert_eq!(
+        h.log_ship_writer_floor("lg", Duration::from_secs(120))
+            .await
+            .unwrap(),
+        Some(0)
+    );
+    h.log_ship_writer_mark("lg", 9).await.unwrap();
+    assert_eq!(
+        h.log_ship_writer_floor("lg", Duration::from_secs(120))
+            .await
+            .unwrap(),
+        Some(9)
+    );
+
+    let mut parent = rec("sh", RunStatus::Sharded);
+    parent.config_body = Some("version: 1".into());
+    h.upsert(&parent).await.unwrap();
+    let shards: Vec<ShardInsert> = [5u64, 9, 7]
+        .iter()
+        .enumerate()
+        .map(|(i, size)| ShardInsert {
+            shard_id: i.to_string(),
+            descriptor: serde_json::json!({}),
+            size_estimate: Some(*size),
+        })
+        .collect();
+    h.insert_shards("sh", &shards).await.unwrap();
+    exec(
+        &url,
+        "UPDATE faucet_serve_shards SET size_estimate = 'big' WHERE shard_id = '1'",
+    )
+    .await;
+    let claimed = h
+        .claim_shards(10, &faucet_cli::serve::pools::default_only())
+        .await
+        .unwrap();
+    assert_eq!(
+        claimed
+            .iter()
+            .map(|c| c.shard_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["2", "0", "1"]
+    );
+    exec(
+        &url,
+        "UPDATE faucet_serve_shards SET attempt = 'two' WHERE shard_id = '0'",
+    )
+    .await;
+    let report = h.reclaim_shards(5).await.unwrap();
+    assert_eq!((report.failed, report.requeued), (1, 2));
+
+    assert!(h.trigger_edge_rise("depth").await.unwrap().is_some());
+    h.trigger_edge_rearm("depth").await.unwrap();
+    exec(
+        &url,
+        "UPDATE faucet_serve_trigger_edges SET ordinal = 'next'",
+    )
+    .await;
+    let err = h.trigger_edge_rise("depth").await.unwrap_err().to_string();
+    assert!(err.contains("'next'"), "{err}");
+    assert_eq!(
+        text(&url, "SELECT ordinal FROM faucet_serve_trigger_edges")
+            .await
+            .as_deref(),
+        Some("next")
+    );
+
+    let draft = |id: &str| faucet_cli::serve::history::templates::TemplateDraft {
+        id: faucet_cli::serve::history::templates::TemplateId::parse(id).unwrap(),
+        name: Some(id.to_string()),
+        description: None,
+        body: format!("version: 1\nname: {id}\n"),
+        format: faucet_cli::serve::load::ConfigFormat::Yaml,
+        params: Default::default(),
+        created_by: None,
+        kind: faucet_cli::hub::TemplateKind::Pipeline,
+    };
+    for _ in 0..2 {
+        h.template_register(&draft("orders")).await.unwrap();
+    }
+    h.template_launch("orders", 1, None, None).await.unwrap();
+    exec(
+        &url,
+        "UPDATE faucet_template_launches SET seq = '#1' WHERE id = 'orders'",
+    )
+    .await;
+    let err = h.template_launches("orders").await.unwrap_err();
+    assert!(sql::stored_number_damaged(&err), "{err}");
+    assert!(h.template_launch("orders", 2, None, None).await.is_err());
+    exec(
+        &url,
+        "UPDATE faucet_serve_meta SET value = 'high' WHERE key = 'template_hwm:orders'",
+    )
+    .await;
+    let err = h.template_register(&draft("orders")).await.unwrap_err();
+    assert!(sql::stored_number_damaged(&err), "{err}");
+    assert_eq!(h.template_versions("orders").await.unwrap(), vec![2, 1]);
+    exec(
+        &url,
+        "UPDATE faucet_templates SET version = 'two' WHERE id = 'orders' AND version = '2'",
+    )
+    .await;
+    assert!(h.template_get("orders", None).await.unwrap().is_some());
+    assert!(h.template_versions("orders").await.is_err());
+
+    exec(
+        &url,
+        "UPDATE faucet_serve_schema SET version = 'six' WHERE id = 'min_readable'",
+    )
+    .await;
+    connect("pg-dmg-2", Duration::ZERO).await.unwrap();
+    assert_eq!(
+        text(
+            &url,
+            "SELECT version FROM faucet_serve_schema WHERE id = 'min_readable'"
+        )
+        .await,
+        Some(sql::MIN_READABLE_SCHEMA.to_string())
+    );
+    exec(
+        &url,
+        "UPDATE faucet_serve_schema SET version = 'ten' WHERE id = 'schema'",
+    )
+    .await;
+    let err = connect("pg-dmg-3", Duration::ZERO).await.err().unwrap();
+    assert!(
+        sql::schema_version_damaged(&err) && !err.is_retriable(),
+        "{err}"
+    );
+    let started = faucet_cli::serve::history::connect(
+        &faucet_cli::serve::config::HistoryBackendSpec::Postgres(url.clone()),
+        Duration::from_secs(3600),
+        Duration::ZERO,
+        "pg-dmg-4",
+    )
+    .await;
+    assert!(
+        started.is_err(),
+        "startup is refused instead of running on in-memory history"
+    );
+}

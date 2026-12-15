@@ -50,6 +50,111 @@ fn inexact_as_f64(array: &dyn arrow::array::Array) -> bool {
     }
 }
 
+fn decimal_has_fraction<D>(array: &dyn arrow::array::Array, scale: i8, ten: D::Native) -> bool
+where
+    D: arrow::datatypes::DecimalType,
+{
+    use arrow::array::AsArray;
+    use arrow::datatypes::ArrowNativeTypeOp;
+    if scale <= 0 {
+        return false;
+    }
+    let values = array.as_primitive::<D>();
+    let unit = ten.pow_checked(scale as u32).ok();
+    values.iter().flatten().any(|value| {
+        value != D::Native::ZERO
+            && unit.is_none_or(|unit| {
+                value
+                    .mod_checked(unit)
+                    .is_ok_and(|remainder| remainder != D::Native::ZERO)
+            })
+    })
+}
+
+fn has_fraction(array: &dyn arrow::array::Array) -> bool {
+    use arrow::array::AsArray;
+    use arrow::datatypes::{
+        Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type, Float16Type, Float32Type,
+        Float64Type, i256,
+    };
+    match array.data_type() {
+        DataType::Float16 => array
+            .as_primitive::<Float16Type>()
+            .iter()
+            .flatten()
+            .map(|v| v.to_f32())
+            .any(|v| v.is_finite() && v.fract() != 0.0),
+        DataType::Float64 => array
+            .as_primitive::<Float64Type>()
+            .iter()
+            .flatten()
+            .any(|v| v.is_finite() && v.fract() != 0.0),
+        DataType::Float32 => array
+            .as_primitive::<Float32Type>()
+            .iter()
+            .flatten()
+            .any(|v| v.is_finite() && v.fract() != 0.0),
+        DataType::Decimal32(_, scale) => decimal_has_fraction::<Decimal32Type>(array, *scale, 10),
+        DataType::Decimal64(_, scale) => decimal_has_fraction::<Decimal64Type>(array, *scale, 10),
+        DataType::Decimal128(_, scale) => decimal_has_fraction::<Decimal128Type>(array, *scale, 10),
+        DataType::Decimal256(_, scale) => {
+            decimal_has_fraction::<Decimal256Type>(array, *scale, i256::from_i128(10))
+        }
+        _ => false,
+    }
+}
+
+fn integer_input(
+    array: &arrow::array::ArrayRef,
+    target: &DataType,
+) -> Result<arrow::array::ArrayRef, arrow::error::ArrowError> {
+    use arrow::array::{Array, AsArray, UInt64Array};
+    let unwrapped = match array.data_type() {
+        DataType::Dictionary(..) => {
+            let dictionary = array.as_any_dictionary();
+            arrow::compute::take(dictionary.values(), dictionary.keys(), None)?
+        }
+        DataType::RunEndEncoded(_, values) => arrow::compute::cast(array, values.data_type())?,
+        DataType::FixedSizeList(_, 1) => {
+            let list = array.as_fixed_size_list();
+            let indices = UInt64Array::from_iter(
+                (0..list.len()).map(|i| list.is_valid(i).then_some(i as u64)),
+            );
+            arrow::compute::take(list.values(), &indices, None)?
+        }
+        DataType::Union(fields, _) => {
+            let chosen = fields
+                .iter()
+                .find(|(_, f)| f.data_type() == target)
+                .or_else(|| {
+                    fields.iter().find(|(_, f)| {
+                        let from = f.data_type();
+                        from.is_integer() && from.is_signed_integer() == target.is_signed_integer()
+                    })
+                })
+                .or_else(|| {
+                    fields
+                        .iter()
+                        .find(|(_, f)| arrow::compute::can_cast_types(f.data_type(), target))
+                });
+            let Some((id, _)) = chosen else {
+                return Ok(array.clone());
+            };
+            arrow::compute::union_extract_by_id(array.as_union(), id)?
+        }
+        _ => return Ok(array.clone()),
+    };
+    integer_input(&unwrapped, target)
+}
+
+fn fraction_err(column: &str, target: &DataType) -> FaucetError {
+    FaucetError::Sink(format!(
+        "parquet: column '{column}' holds a number that is not whole, but the column is \
+         {target}; storing it would drop the fraction — declare the column as a float or a \
+         decimal, or round it with a transform"
+    ))
+}
+
 fn rounding_err(column: &str) -> FaucetError {
     FaucetError::Sink(format!(
         "parquet: column '{column}' holds whole numbers beyond 2^53 and a fraction; storing it \
@@ -295,21 +400,33 @@ fn project(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch, Fauce
             Some(c) if f.data_type().is_floating() && inexact_as_f64(c.as_ref()) => {
                 Err(rounding_err(f.name()))
             }
-            Some(c) => arrow::compute::cast_with_options(
-                c,
-                f.data_type(),
-                &arrow::compute::CastOptions {
-                    safe: false,
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| {
-                FaucetError::Sink(format!(
-                    "parquet: column '{}' cannot be converted to {}: {e}",
-                    f.name(),
-                    f.data_type()
-                ))
-            }),
+            Some(c) => {
+                let convert_err = |e| {
+                    FaucetError::Sink(format!(
+                        "parquet: column '{}' cannot be converted to {}: {e}",
+                        f.name(),
+                        f.data_type()
+                    ))
+                };
+                let input = if f.data_type().is_integer() {
+                    let input = integer_input(c, f.data_type()).map_err(convert_err)?;
+                    if has_fraction(input.as_ref()) {
+                        return Err(fraction_err(f.name(), f.data_type()));
+                    }
+                    input
+                } else {
+                    c.clone()
+                };
+                arrow::compute::cast_with_options(
+                    &input,
+                    f.data_type(),
+                    &arrow::compute::CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    },
+                )
+                .map_err(convert_err)
+            }
             None => Ok(new_null_array(f.data_type(), batch.num_rows())),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -564,6 +681,184 @@ mod tests {
             let e = project(&batch, &target).unwrap_err();
             assert!(e.to_string().contains(&format!("'{field}'")), "{e}");
         }
+    }
+
+    #[test]
+    fn project_refuses_to_drop_a_fraction_into_an_integer_column() {
+        use arrow::array::{
+            AsArray, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
+            Float32Array, Float64Array,
+        };
+        use arrow::datatypes::i256;
+        let dec = |v: i128| {
+            Decimal128Array::from(vec![Some(v), None])
+                .with_precision_and_scale(10, 2)
+                .unwrap()
+        };
+        let big = |v: i128| {
+            Decimal256Array::from(vec![Some(i256::from_i128(v))])
+                .with_precision_and_scale(40, 2)
+                .unwrap()
+        };
+        let half = |v: f32| {
+            arrow::compute::cast(&Float32Array::from(vec![v]), &DataType::Float16).unwrap()
+        };
+        let truncated = arrow::compute::cast_with_options(
+            &Float64Array::from(vec![3.7]),
+            &DataType::Int64,
+            &arrow::compute::CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            truncated
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(0),
+            3,
+            "the cast alone truncates, which is why `project` checks first"
+        );
+        let cases: Vec<(arrow::array::ArrayRef, bool)> = vec![
+            (Arc::new(Float64Array::from(vec![Some(3.7), None])), true),
+            (Arc::new(Float64Array::from(vec![Some(3.0), None])), false),
+            (Arc::new(Float32Array::from(vec![1.5f32])), true),
+            (Arc::new(Float32Array::from(vec![2.0f32])), false),
+            (half(0.5), true),
+            (half(4.0), false),
+            (
+                Arc::new(
+                    Decimal32Array::from(vec![375])
+                        .with_precision_and_scale(6, 2)
+                        .unwrap(),
+                ),
+                true,
+            ),
+            (
+                Arc::new(
+                    Decimal32Array::from(vec![37])
+                        .with_precision_and_scale(6, -2)
+                        .unwrap(),
+                ),
+                false,
+            ),
+            (
+                Arc::new(
+                    Decimal64Array::from(vec![-375])
+                        .with_precision_and_scale(12, 2)
+                        .unwrap(),
+                ),
+                true,
+            ),
+            (
+                Arc::new(
+                    Decimal64Array::from(vec![-300])
+                        .with_precision_and_scale(12, 2)
+                        .unwrap(),
+                ),
+                false,
+            ),
+            (Arc::new(dec(1250)), true),
+            (Arc::new(dec(1200)), false),
+            (Arc::new(big(1201)), true),
+            (Arc::new(big(1200)), false),
+        ];
+        for (column, refused) in cases {
+            let from = Arc::new(Schema::new(vec![Field::new(
+                "n",
+                column.data_type().clone(),
+                true,
+            )]));
+            let batch = RecordBatch::try_new(from, vec![column.clone()]).unwrap();
+            let target = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]));
+            let out = project(&batch, &target);
+            assert_eq!(out.is_err(), refused, "{:?}", column.data_type());
+            if let Err(e) = out {
+                assert!(e.to_string().contains("not whole"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn integer_projection_checks_logical_values_of_encoded_arrays() {
+        use arrow::array::{
+            ArrayRef, DictionaryArray, FixedSizeListArray, Float64Array, Int32Array, RunArray,
+            UnionArray,
+        };
+        use arrow::buffer::NullBuffer;
+        use arrow::datatypes::{Int32Type, UnionFields};
+
+        let floats: ArrayRef = Arc::new(Float64Array::from(vec![3.5, 8.0]));
+        let item = Arc::new(Field::new("item", DataType::Float64, true));
+        let dictionary = |keys| {
+            Arc::new(
+                DictionaryArray::<Int32Type>::try_new(Int32Array::from(keys), floats.clone())
+                    .unwrap(),
+            ) as ArrayRef
+        };
+        let run =
+            RunArray::<Int32Type>::try_new(&Int32Array::from(vec![2, 4]), floats.as_ref()).unwrap();
+        let list = |first_valid| {
+            Arc::new(FixedSizeListArray::new(
+                item.clone(),
+                1,
+                floats.clone(),
+                Some(NullBuffer::from(vec![first_valid, true])),
+            )) as ArrayRef
+        };
+        let union = Arc::new(
+            UnionArray::try_new(
+                UnionFields::try_new(
+                    [0, 1],
+                    [
+                        item.clone(),
+                        Arc::new(Field::new("int", DataType::Int32, true)),
+                    ],
+                )
+                .unwrap(),
+                vec![0, 1].into(),
+                None,
+                vec![
+                    floats.clone(),
+                    Arc::new(Int32Array::from(vec![None, Some(8)])),
+                ],
+            )
+            .unwrap(),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]));
+        let project_array = |column: ArrayRef| {
+            let from = Arc::new(Schema::new(vec![Field::new(
+                "n",
+                column.data_type().clone(),
+                true,
+            )]));
+            project(&RecordBatch::try_new(from, vec![column]).unwrap(), &schema)
+        };
+        for column in [
+            dictionary(vec![Some(0), Some(1)]),
+            Arc::new(run.clone()),
+            list(true),
+        ] {
+            assert!(
+                project_array(column)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not whole")
+            );
+        }
+        for column in [dictionary(vec![None, Some(1)]), list(false), union] {
+            let got = project_array(column).unwrap();
+            assert!(got.column(0).is_null(0));
+            assert_eq!(
+                faucet_core::columnar::record_batch_to_values(&got).unwrap()[1],
+                json!({"n": 8})
+            );
+        }
+        let got = project_array(Arc::new(run.slice(2, 2))).unwrap();
+        assert_eq!(
+            faucet_core::columnar::record_batch_to_values(&got).unwrap(),
+            vec![json!({"n": 8}); 2]
+        );
     }
 
     #[test]

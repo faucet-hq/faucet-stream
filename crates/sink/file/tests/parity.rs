@@ -216,3 +216,29 @@ async fn a_parquet_widening_never_rounds_a_large_integer() {
         "the row already written keeps its exact value"
     );
 }
+
+#[tokio::test]
+async fn an_explicit_integer_schema_rejects_a_fraction_without_changing_the_file() {
+    use arrow::array::{Float64Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = p(dir.path(), "whole.parquet");
+    let s = sink(json!({"path": out, "parquet": {"schema": [{"name": "n", "type": "int64"}]}}));
+    let batch = |values| {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Float64, true)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Float64Array::from(values))]).unwrap()
+    };
+    s.write_batch_columnar(&batch(vec![2.0])).await.unwrap();
+    s.flush().await.unwrap();
+
+    let error = s
+        .write_batch_columnar(&batch(vec![4.0, 3.7]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("'n'") && error.contains("Int64"), "{error}");
+    s.flush().await.unwrap();
+    assert_eq!(read_parquet(&out).0, vec![json!({"n": 2})]);
+}

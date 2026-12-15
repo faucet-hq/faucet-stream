@@ -65,6 +65,17 @@ pub fn record_unparseable_timestamp(table: &'static str) {
         .increment(1);
 }
 
+/// Stored run-history numbers that did not parse were read (#1126). Counts
+/// reads, not rows.
+pub fn record_unparseable_values(table: &'static str, column: &'static str, n: u64) {
+    metrics::counter!(
+        "faucet_serve_history_unparseable_values_total",
+        "table" => table,
+        "column" => column
+    )
+    .increment(n);
+}
+
 /// Count an idempotency-key replay hit.
 pub fn record_idempotency_hit() {
     metrics::counter!("faucet_serve_idempotency_hits_total").increment(1);

@@ -994,6 +994,20 @@ pub struct LogShipRow {
     pub lease_expires_at: Option<DateTime<Utc>>,
     pub notified_failure: bool,
     pub notified_drop: bool,
+    /// The stored `total_seq` or `delivered_seq` is unreadable (#1126): the
+    /// row is repaired under its lease before anything acts on it.
+    pub damaged: bool,
+}
+
+/// What [`RunHistory::log_ship_repair`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogShipRepair {
+    /// The unreadable delivery position was reset to the newest buffered line.
+    pub position_reset: bool,
+    /// Buffered lines the reset position passed over.
+    pub lost_lines: u64,
+    /// The unreadable highest captured sequence was recomputed.
+    pub total_reset: bool,
 }
 
 impl LogShipRow {
@@ -1731,6 +1745,22 @@ pub trait RunHistory: Send + Sync {
     async fn log_ship_release(&self, run_id: &str) -> Result<(), HistoryError> {
         let _ = run_id;
         Ok(())
+    }
+
+    /// Repair a delivery row whose stored sequences are unreadable, under this
+    /// instance's lease: the delivery position moves to the newest buffered
+    /// line (those lines are counted as dropped) and the highest captured
+    /// sequence is recomputed. Default: nothing to repair.
+    async fn log_ship_repair(&self, run_id: &str) -> Result<LogShipRepair, HistoryError> {
+        let _ = run_id;
+        Ok(LogShipRepair::default())
+    }
+
+    /// Delete and count unreadable persisted log lines under this instance's lease.
+    /// Returns how many. Default: none.
+    async fn delete_damaged_run_logs(&self, run_id: &str) -> Result<u64, HistoryError> {
+        let _ = run_id;
+        Ok(0)
     }
 
     /// Count `n` lines of a run as dropped before delivery.
@@ -2967,7 +2997,7 @@ async fn connect_postgres(
     })
     .await;
     if let Err(e) = &result
-        && sql::schema_too_new(e)
+        && (sql::schema_too_new(e) || sql::schema_version_damaged(e))
     {
         return Err(crate::error::CliError::Serve(e.to_string()));
     }
@@ -3009,7 +3039,7 @@ async fn connect_sqlite(
     })
     .await;
     if let Err(e) = &result
-        && sql::schema_too_new(e)
+        && (sql::schema_too_new(e) || sql::schema_version_damaged(e))
     {
         return Err(crate::error::CliError::Serve(e.to_string()));
     }

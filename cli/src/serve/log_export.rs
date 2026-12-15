@@ -79,6 +79,8 @@ pub struct MaintainSummary {
     pub purged: usize,
     pub dropped_max_age: u64,
     pub dropped_max_bytes: u64,
+    /// Lines passed over or deleted because a stored sequence was unreadable.
+    pub dropped_position_lost: u64,
     pub gauges: BufferGauges,
 }
 
@@ -302,13 +304,70 @@ impl LogExport {
             // The listing may predate another instance's ack: ship from the
             // row as it is now that the lease is ours.
             let row = history.log_ship_row(&row.run_id).await?.unwrap_or(row);
-            let res = self.ship_run(history, &row, settle, &mut summary).await;
-            if let Err(e) = history.log_ship_release(&row.run_id).await {
-                tracing::warn!(run_id = %row.run_id, error = %e, "releasing the log-delivery lease failed");
+            let run_id = row.run_id.clone();
+            let res = match self.repaired(history, row).await {
+                Ok((Some(row), _)) if !row.damaged => {
+                    self.ship_run(history, &row, settle, &mut summary).await
+                }
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = history.log_ship_release(&run_id).await {
+                tracing::warn!(run_id = %run_id, error = %e, "releasing the log-delivery lease failed");
             }
             res?;
         }
         Ok(summary)
+    }
+
+    /// Refresh the row after attempting repair under the held lease.
+    async fn repaired(
+        &self,
+        history: &dyn RunHistory,
+        row: LogShipRow,
+    ) -> Result<(Option<LogShipRow>, u64), HistoryError> {
+        if !row.damaged {
+            return Ok((Some(row), 0));
+        }
+        let done = history.log_ship_repair(&row.run_id).await?;
+        if done.position_reset {
+            metrics::dropped(DropReason::PositionLost, done.lost_lines);
+            tracing::warn!(
+                run_id = %row.run_id,
+                lost_lines = done.lost_lines,
+                "the stored log-delivery position of this run was unreadable; delivery resumes \
+                 after the newest buffered line and the lines before it are counted as dropped"
+            );
+            if done.lost_lines > 0 {
+                self.notify_dropped(history, &row.run_id).await?;
+            }
+        }
+        let row = history.log_ship_row(&row.run_id).await?;
+        Ok((row, done.lost_lines))
+    }
+
+    /// Notify a run's dropped lines once.
+    async fn notify_dropped(
+        &self,
+        history: &dyn RunHistory,
+        run_id: &str,
+    ) -> Result<(), HistoryError> {
+        let (row, st) = Self::delivery(history, run_id).await?;
+        if row.is_some_and(|r| !r.notified_drop) {
+            let rec = history.get(run_id).await?;
+            self.notify(
+                history,
+                rec.as_ref(),
+                run_id,
+                &st,
+                "buffered log lines were dropped before delivery",
+            )
+            .await;
+            history
+                .log_ship_mark_notified(run_id, st.failing_since.is_some(), true)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn exporter_ready(&self) -> bool {
@@ -526,6 +585,24 @@ impl LogExport {
                 .log_ship_row(&listed.run_id)
                 .await?
                 .unwrap_or(listed);
+            let (row, lost) = self.repaired(history, row).await?;
+            s.dropped_position_lost += lost;
+            let Some(row) = row else {
+                continue;
+            };
+            let unreadable = history.delete_damaged_run_logs(&row.run_id).await?;
+            if unreadable > 0 {
+                s.purged += unreadable as usize;
+                metrics::dropped(DropReason::PositionLost, unreadable);
+                s.dropped_position_lost += unreadable;
+                tracing::warn!(
+                    run_id = %row.run_id,
+                    lines = unreadable,
+                    "deleted buffered log lines whose stored sequence was unreadable; they are \
+                     counted as dropped"
+                );
+                dropped_runs.push(row.run_id.clone());
+            }
             if let (Some(d), Some(at)) = (row.delivered_seq, row.delivered_at)
                 && now - at >= chrono::Duration::from_std(self.retention).unwrap_or_default()
             {
@@ -594,21 +671,7 @@ impl LogExport {
         dropped_runs.sort();
         dropped_runs.dedup();
         for run_id in dropped_runs {
-            let (row, st) = Self::delivery(history, &run_id).await?;
-            if row.is_some_and(|r| !r.notified_drop) {
-                let rec = history.get(&run_id).await?;
-                self.notify(
-                    history,
-                    rec.as_ref(),
-                    &run_id,
-                    &st,
-                    "buffered log lines were dropped before delivery",
-                )
-                .await;
-                history
-                    .log_ship_mark_notified(&run_id, st.failing_since.is_some(), true)
-                    .await?;
-            }
+            self.notify_dropped(history, &run_id).await?;
         }
         Ok(())
     }

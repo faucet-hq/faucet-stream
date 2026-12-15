@@ -13,6 +13,8 @@ pub enum DropReason {
     QueueFull,
     /// The collector refused the line itself as malformed.
     Rejected,
+    /// The stored delivery position or line sequence was unreadable.
+    PositionLost,
 }
 
 impl DropReason {
@@ -23,6 +25,7 @@ impl DropReason {
             Self::MaxLines => "max_lines",
             Self::QueueFull => "queue_full",
             Self::Rejected => "rejected",
+            Self::PositionLost => "position_lost",
         }
     }
 }
@@ -103,6 +106,7 @@ mod tests {
         assert_eq!(DropReason::MaxBytes.as_str(), "max_bytes");
         assert_eq!(DropReason::MaxLines.as_str(), "max_lines");
         assert_eq!(DropReason::QueueFull.as_str(), "queue_full");
+        assert_eq!(DropReason::PositionLost.as_str(), "position_lost");
         describe();
         shipped(1);
         dropped(DropReason::MaxAge, 0);

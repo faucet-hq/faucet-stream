@@ -121,12 +121,26 @@ pub fn decode_log_ship(c: LogShipColumns) -> crate::serve::history::LogShipRow {
         .as_deref()
         .map(|raw| parse_stored_ts(raw, StoredTs::LogShip, &run));
     let notified = c.notified.unwrap_or_default();
+    let total_seq = parse_stored_seq(&c.total_seq, StoredRow::LogShip, "total_seq", &run);
+    let delivered_seq = c
+        .delivered_seq
+        .as_deref()
+        .map(|raw| parse_stored_seq(raw, StoredRow::LogShip, "delivered_seq", &run));
+    let dropped = c.dropped.as_deref().and_then(|raw| {
+        if (1..=18).contains(&raw.len()) && raw.bytes().all(|byte| byte.is_ascii_digit()) {
+            raw.parse().ok()
+        } else {
+            note_unparseable_value(StoredRow::LogShip, "dropped", &run, raw);
+            None
+        }
+    });
     crate::serve::history::LogShipRow {
         run_id: c.run_id,
-        total_seq: unpad_seq(&c.total_seq),
-        delivered_seq: c.delivered_seq.as_deref().map(unpad_seq),
+        damaged: total_seq.is_none() || delivered_seq == Some(None),
+        total_seq: total_seq.unwrap_or(0),
+        delivered_seq: delivered_seq.flatten(),
         delivered_at: ts(c.delivered_at),
-        dropped: c.dropped.and_then(|d| d.parse().ok()).unwrap_or(0),
+        dropped: dropped.unwrap_or(0),
         last_error: c.last_error,
         last_attempt_at: ts(c.last_attempt_at),
         failing_since,
@@ -177,6 +191,32 @@ pub fn schema_too_new(e: &HistoryError) -> bool {
     e.to_string().contains(SCHEMA_TOO_NEW)
 }
 
+/// The marker [`schema_version_damaged`] recognises.
+const SCHEMA_VERSION_DAMAGED: &str = "stored run-history schema version";
+
+/// Whether a connect error is a stored schema version that is no number:
+/// fatal at startup, like [`schema_too_new`].
+pub fn schema_version_damaged(e: &HistoryError) -> bool {
+    e.to_string().contains(SCHEMA_VERSION_DAMAGED)
+}
+
+/// The `faucet_serve_schema` version of the `schema` row. Text that is no
+/// number is refused: reading it as 0 would skip the newer-schema refusal.
+pub fn stored_schema_version(raw: &str) -> Result<u32, HistoryError> {
+    parse_stored_num(raw, StoredRow::Schema, "version", "schema").ok_or_else(|| {
+        HistoryError::BackendClassified {
+            message: format!(
+                "the {SCHEMA_VERSION_DAMAGED} is not a number ('{}'). Set it to the schema \
+                 version of the newest faucet release that wrote this database (this binary \
+                 writes v{SCHEMA_VERSION}): UPDATE faucet_serve_schema SET version='<N>' \
+                 WHERE id='schema'",
+                shown_stored(raw)
+            ),
+            transience: Transience::Permanent,
+        }
+    })
+}
+
 /// The refusal for a database stamped `found` (> [`SCHEMA_VERSION`]).
 pub fn newer_schema_error(found: u32) -> HistoryError {
     HistoryError::Backend(format!(
@@ -219,16 +259,25 @@ macro_rules! migrate {
                     .map(|r| r.try_get::<String, _>("version"))
                     .transpose()
                     .map_err(|e| ctx("reading the run-history schema version", e))?;
-            let found: u32 = found.and_then(|v| v.parse().ok()).unwrap_or(0);
+            let found: u32 = match found {
+                None => 0,
+                Some(raw) => $crate::serve::history::sql::stored_schema_version(&raw)?,
+            };
+            let readable: Option<u32> =
+                sqlx::query("SELECT version FROM faucet_serve_schema WHERE id='min_readable'")
+                    .fetch_optional($pool)
+                    .await
+                    .map_err(|e| ctx("reading the run-history schema version", e))?
+                    .and_then(|r| r.try_get::<String, _>("version").ok())
+                    .and_then(|raw| {
+                        $crate::serve::history::sql::parse_stored_num(
+                            &raw,
+                            $crate::serve::history::sql::StoredRow::Schema,
+                            "version",
+                            "min_readable",
+                        )
+                    });
             if found > SCHEMA_VERSION {
-                let readable: Option<u32> = sqlx::query(
-                    "SELECT version FROM faucet_serve_schema WHERE id='min_readable'",
-                )
-                .fetch_optional($pool)
-                .await
-                .map_err(|e| ctx("reading the run-history schema version", e))?
-                .and_then(|r| r.try_get::<String, _>("version").ok())
-                .and_then(|v| v.parse().ok());
                 if !$crate::serve::history::sql::readable_by_this_binary(readable) {
                     return Err($crate::serve::history::sql::newer_schema_error(found));
                 }
@@ -299,7 +348,8 @@ macro_rules! migrate {
             // during a rolling upgrade) gets them from its body (#958). Each
             // pass reads only runs submitted since the previous one began,
             // less a margin for clock skew and in-flight inserts.
-            let backfill_from = $crate::serve::history::sql::label_backfill_mark(chrono::Utc::now());
+            let backfill_from =
+                $crate::serve::history::sql::label_backfill_mark(chrono::Utc::now());
             let since: Option<String> = sqlx::query(&format!(
                 "SELECT version FROM faucet_serve_schema WHERE id='{}'",
                 $crate::serve::history::sql::LABEL_BACKFILL_ID
@@ -311,13 +361,15 @@ macro_rules! migrate {
             let scan = "SELECT r.run_id, r.body FROM faucet_serve_runs r WHERE NOT EXISTS \
                  (SELECT 1 FROM faucet_serve_run_labels l WHERE l.run_id = r.run_id)";
             let rows = match &since {
-                Some(from) => sqlx::query(&format!(
-                    "{scan} AND r.submitted_at >= {}",
-                    $crate::serve::history::sql::bind_mark(&*$pool, 1)
-                ))
-                .bind(from)
-                .fetch_all($pool)
-                .await,
+                Some(from) => {
+                    sqlx::query(&format!(
+                        "{scan} AND r.submitted_at >= {}",
+                        $crate::serve::history::sql::bind_mark(&*$pool, 1)
+                    ))
+                    .bind(from)
+                    .fetch_all($pool)
+                    .await
+                }
                 None => sqlx::query(scan).fetch_all($pool).await,
             }
             .map_err(|e| ctx("backfilling run labels", e))?;
@@ -360,14 +412,24 @@ macro_rules! migrate {
             }
             // Both stamps only ever rise, so an older binary racing a newer
             // one cannot lower them.
-            for (id, version) in [("schema", SCHEMA_VERSION), ("min_readable", MIN_READABLE_SCHEMA)] {
+            for (id, version) in [
+                ("schema", SCHEMA_VERSION),
+                ("min_readable", MIN_READABLE_SCHEMA),
+            ] {
                 sqlx::query(&format!(
                     "INSERT INTO faucet_serve_schema (id, version) VALUES ({}, {}) \
-                     ON CONFLICT (id) DO UPDATE SET version = CASE \
-                     WHEN CAST(faucet_serve_schema.version AS INTEGER) < CAST(excluded.version AS INTEGER) \
-                     THEN excluded.version ELSE faucet_serve_schema.version END",
+                     ON CONFLICT (id) DO UPDATE SET version = CASE WHEN {} THEN \
+                     CASE WHEN CAST(faucet_serve_schema.version AS BIGINT) \
+                     < CAST(excluded.version AS BIGINT) \
+                     THEN excluded.version ELSE faucet_serve_schema.version END \
+                     WHEN faucet_serve_schema.id = 'min_readable' THEN excluded.version \
+                     ELSE faucet_serve_schema.version END",
                     $crate::serve::history::sql::bind_mark(&*$pool, 1),
-                    $crate::serve::history::sql::bind_mark(&*$pool, 2)
+                    $crate::serve::history::sql::bind_mark(&*$pool, 2),
+                    $crate::serve::history::sql::is_count(
+                        $crate::serve::history::sql::dialect_of(&*$pool),
+                        "faucet_serve_schema.version"
+                    )
                 ))
                 .bind(id)
                 .bind(version.to_string())
@@ -426,6 +488,15 @@ impl BindMark for sqlx::SqlitePool {
 /// [`BindMark::mark`] as a function (macro-friendly).
 pub fn bind_mark<P: BindMark + ?Sized>(pool: &P, n: usize) -> String {
     pool.mark(n)
+}
+
+/// The dialect a pool speaks.
+pub fn dialect_of<P: BindMark + ?Sized>(pool: &P) -> Dialect {
+    if pool.mark(1).starts_with('$') {
+        Dialect::Postgres
+    } else {
+        Dialect::Sqlite
+    }
 }
 
 /// DDL run at connect time. Valid verbatim on both Postgres and SQLite (only
@@ -928,6 +999,8 @@ pub struct Stmts {
     pub shards_exist: String,
     pub trigger_edge_init: String,
     pub trigger_edge_rise: String,
+    /// The ordinal of an armed edge. Param: trigger.
+    pub trigger_edge_armed: String,
     pub trigger_edge_rearm: String,
     pub trigger_edge_retract: String,
     pub trigger_edge_current: String,
@@ -1021,6 +1094,15 @@ pub struct Stmts {
     pub log_ship_release: String,
     /// Params: n (bigint), run_id.
     pub log_ship_add_dropped: String,
+    /// Params: delivered_seq, delivered_at, lost lines (bigint), run_id, owner,
+    /// the damaged delivered_seq text.
+    pub log_ship_repair_delivered: String,
+    pub log_ship_lock: String,
+    pub log_ship_active_run: String,
+    /// Params: total_seq, run_id, owner, the damaged total_seq text.
+    pub log_ship_repair_total: String,
+    /// Params: run_id, the damaged lease text.
+    pub log_ship_clear_lease: String,
     /// Params: notified flags, run_id.
     pub log_ship_notified: String,
     /// Param: run_id.
@@ -1035,6 +1117,11 @@ pub struct Stmts {
     pub log_writer_floor: String,
     /// Params: run_id, sentinel, after, after, through, through.
     pub run_log_stats: String,
+    /// Params: run_id, sentinel.
+    pub delete_damaged_run_logs: String,
+    pub has_damaged_run_logs: String,
+    /// Count and highest sequence of a run's readable lines. Params: run_id, sentinel.
+    pub run_log_valid_range: String,
     /// Params: run_id, through, sentinel.
     pub delete_run_logs_through: String,
     // ── Data Movement Catalog (#279) ─────────────────────────────────────────
@@ -1224,8 +1311,6 @@ pub struct Stmts {
     /// One config snapshot. Param: pipeline.
     pub catalog_delete_config_snapshot: String,
     // ── Pipeline templates (#444) ────────────────────────────────────────────
-    /// Highest existing version for a template id (0 when new). Param: id.
-    pub template_max_version: String,
     /// Insert one template version. Params: id, version, name, created_at, body.
     pub template_insert: String,
     /// One template version's body. Params: id, version.
@@ -1874,9 +1959,14 @@ impl Stmts {
             trigger_edge_init: "INSERT INTO faucet_serve_trigger_edges (trigger_name, ordinal, armed) \
                 VALUES ($1, $2, '1') ON CONFLICT (trigger_name) DO NOTHING"
                 .into(),
-            trigger_edge_rise: "UPDATE faucet_serve_trigger_edges \
-                SET ordinal = CAST(CAST(ordinal AS BIGINT) + 1 AS TEXT), armed = '0' \
-                WHERE trigger_name = $1 AND armed = '1' RETURNING ordinal"
+            trigger_edge_rise: format!(
+                "UPDATE faucet_serve_trigger_edges \
+                 SET ordinal = CAST(CAST(ordinal AS BIGINT) + 1 AS TEXT), armed = '0' \
+                 WHERE trigger_name = $1 AND armed = '1' AND {} RETURNING ordinal",
+                is_count(Dialect::Postgres, "ordinal")
+            ),
+            trigger_edge_armed: "SELECT ordinal FROM faucet_serve_trigger_edges \
+                WHERE trigger_name = $1 AND armed = '1'"
                 .into(),
             trigger_edge_rearm: "UPDATE faucet_serve_trigger_edges SET armed = '1' \
                 WHERE trigger_name = $1 AND armed = '0'"
@@ -1937,13 +2027,15 @@ impl Stmts {
                 VALUES ($1,$2,$3,$4,'pending','0') \
                 ON CONFLICT (run_id, shard_id) DO NOTHING"
                 .into(),
-            claim_shards_select: "SELECT s.run_id, s.shard_id, s.descriptor, r.body \
-                FROM faucet_serve_shards s JOIN faucet_serve_runs r ON r.run_id = s.run_id \
-                WHERE s.status = 'pending' AND r.cancel_requested IS NULL \
-                AND strpos($1, ',' || COALESCE(r.pool, 'default') || ',') > 0 \
-                ORDER BY CAST(COALESCE(s.size_estimate, '0') AS BIGINT) DESC, s.run_id, s.shard_id \
-                LIMIT $2"
-                .into(),
+            claim_shards_select: format!(
+                "SELECT s.run_id, s.shard_id, s.descriptor, r.body \
+                 FROM faucet_serve_shards s JOIN faucet_serve_runs r ON r.run_id = s.run_id \
+                 WHERE s.status = 'pending' AND r.cancel_requested IS NULL \
+                 AND strpos($1, ',' || COALESCE(r.pool, 'default') || ',') > 0 \
+                 ORDER BY {} DESC, s.run_id, s.shard_id \
+                 LIMIT $2",
+                total_cast(Dialect::Postgres, "s.size_estimate")
+            ),
             claim_shard_one: "UPDATE faucet_serve_shards \
                 SET owner = $1, status = 'running', lease_expires_at = $2 \
                 WHERE run_id = $3 AND shard_id = $4 AND status = 'pending'"
@@ -2046,9 +2138,18 @@ impl Stmts {
                 .into(),
             log_ship_select_all: LOG_SHIP_SELECT.into(),
             log_ship_select_pending: format!(
-                "{LOG_SHIP_SELECT} WHERE delivered_seq IS NULL OR total_seq > delivered_seq"
+                "{LOG_SHIP_SELECT} WHERE delivered_seq IS NULL OR total_seq > delivered_seq
+                OR NOT ({}) OR NOT ({})",
+                valid_seq(Dialect::Postgres, "delivered_seq"),
+                valid_seq(Dialect::Postgres, "total_seq"),
             ),
             log_ship_select_one: format!("{LOG_SHIP_SELECT} WHERE run_id = $1"),
+            log_ship_lock: "SELECT lease_expires_at FROM faucet_serve_log_ship
+                WHERE run_id = $1 AND owner = $2 FOR UPDATE"
+                .into(),
+            log_ship_active_run: "SELECT 1 FROM faucet_serve_runs WHERE run_id = $1
+                AND status NOT IN ('completed', 'failed', 'cancelled')"
+                .into(),
             log_ship_claim: "UPDATE faucet_serve_log_ship SET owner = $1, lease_expires_at = $2 \
                 WHERE run_id = $3 AND (owner IS NULL OR owner = $4 \
                 OR lease_expires_at IS NULL OR lease_expires_at < $5)"
@@ -2066,32 +2167,63 @@ impl Stmts {
             log_ship_release: "UPDATE faucet_serve_log_ship SET owner = NULL, \
                 lease_expires_at = NULL WHERE run_id = $1 AND owner = $2"
                 .into(),
-            log_ship_add_dropped: "UPDATE faucet_serve_log_ship SET dropped = \
-                CAST(CAST(COALESCE(dropped, '0') AS BIGINT) + $1 AS TEXT) WHERE run_id = $2"
+            log_ship_add_dropped: format!(
+                "UPDATE faucet_serve_log_ship SET dropped = {} WHERE run_id = $2",
+                add_to_count(Dialect::Postgres, "dropped", "$1::bigint")
+            ),
+            log_ship_repair_delivered: format!(
+                "UPDATE faucet_serve_log_ship SET delivered_seq = $1, \
+                 delivered_at = $2, dropped = {} \
+                 WHERE run_id = $4 AND owner = $5 \
+                 AND delivered_seq = $6",
+                add_to_count(Dialect::Postgres, "dropped", "$3::bigint")
+            ),
+            log_ship_repair_total: "UPDATE faucet_serve_log_ship SET total_seq = $1 \
+                WHERE run_id = $2 AND owner = $3 AND total_seq = $4"
+                .into(),
+            log_ship_clear_lease: "UPDATE faucet_serve_log_ship SET lease_expires_at = NULL \
+                WHERE run_id = $1 AND lease_expires_at = $2"
                 .into(),
             log_ship_notified: "UPDATE faucet_serve_log_ship SET notified = $1 WHERE run_id = $2"
                 .into(),
             log_ship_delete: "DELETE FROM faucet_serve_log_ship WHERE run_id = $1".into(),
-            log_writer_mark: "INSERT INTO faucet_serve_log_writers \
-                (run_id, instance, persisted_seq, updated_at) VALUES ($1,$2,$3,$4) \
-                ON CONFLICT (run_id, instance) DO UPDATE SET persisted_seq = \
-                CASE WHEN excluded.persisted_seq > faucet_serve_log_writers.persisted_seq \
-                THEN excluded.persisted_seq ELSE faucet_serve_log_writers.persisted_seq END, \
-                updated_at = excluded.updated_at"
-                .into(),
+            log_writer_mark: format!(
+                "INSERT INTO faucet_serve_log_writers \
+                 (run_id, instance, persisted_seq, updated_at) VALUES ($1,$2,$3,$4) \
+                 ON CONFLICT (run_id, instance) DO UPDATE SET persisted_seq = \
+                 CASE WHEN NOT {} \
+                 OR excluded.persisted_seq > faucet_serve_log_writers.persisted_seq \
+                 THEN excluded.persisted_seq ELSE faucet_serve_log_writers.persisted_seq END, \
+                 updated_at = excluded.updated_at",
+                valid_seq(Dialect::Postgres, "faucet_serve_log_writers.persisted_seq")
+            ),
             log_writer_done: "DELETE FROM faucet_serve_log_writers \
                 WHERE run_id = $1 AND instance = $2"
                 .into(),
             log_writer_delete: "DELETE FROM faucet_serve_log_writers WHERE run_id = $1".into(),
-            log_writer_floor: "SELECT MIN(persisted_seq) AS floor FROM faucet_serve_log_writers \
+            log_writer_floor: "SELECT instance, persisted_seq FROM faucet_serve_log_writers \
                 WHERE run_id = $1 AND updated_at >= $2"
                 .into(),
             run_log_stats: "SELECT COUNT(*) AS n, \
                 CAST(COALESCE(SUM(OCTET_LENGTH(line)), 0) AS BIGINT) AS b, \
                 MIN(seq) AS lo, MAX(seq) AS hi FROM faucet_serve_run_logs \
                 WHERE run_id = $1 AND seq <> $2 AND ($3::text IS NULL OR seq > $4::text) \
-                AND ($5::text IS NULL OR seq <= $6::text)"
-                .into(),
+                AND ($5::text IS NULL OR seq <= $6::text) AND "
+                .to_string()
+                + &valid_seq(Dialect::Postgres, "seq"),
+            has_damaged_run_logs: format!(
+                "SELECT 1 FROM faucet_serve_run_logs WHERE run_id = $1 AND NOT {} LIMIT 1",
+                valid_seq(Dialect::Postgres, "seq")
+            ),
+            delete_damaged_run_logs: format!(
+                "DELETE FROM faucet_serve_run_logs WHERE run_id = $1 AND seq <> $2 AND NOT {}",
+                valid_seq(Dialect::Postgres, "seq")
+            ),
+            run_log_valid_range: format!(
+                "SELECT COUNT(*) AS n, MAX(seq) AS hi FROM faucet_serve_run_logs \
+                 WHERE run_id = $1 AND seq <> $2 AND {}",
+                valid_seq(Dialect::Postgres, "seq")
+            ),
             delete_run_logs_through: "DELETE FROM faucet_serve_run_logs \
                 WHERE run_id = $1 AND seq <= $2 AND seq <> $3"
                 .into(),
@@ -2309,9 +2441,11 @@ impl Stmts {
                 (dataset_id, version, recorded_at, body) VALUES ($1,$2,$3,$4) \
                 ON CONFLICT (dataset_id, version) DO NOTHING"
                 .into(),
-            catalog_select_schema_versions: "SELECT body FROM faucet_catalog_schema_versions \
-                WHERE dataset_id=$1 ORDER BY CAST(version AS BIGINT) ASC"
-                .into(),
+            catalog_select_schema_versions: format!(
+                "SELECT body FROM faucet_catalog_schema_versions \
+                 WHERE dataset_id=$1 ORDER BY {} ASC",
+                total_cast(Dialect::Postgres, "version")
+            ),
             catalog_upsert_edge: "INSERT INTO faucet_catalog_edges \
                 (src_id, dst_id, last_seen, body) VALUES ($1,$2,$3,$4) \
                 ON CONFLICT (src_id, dst_id) DO UPDATE SET \
@@ -2367,23 +2501,20 @@ impl Stmts {
             catalog_select_snapshot_pipelines: "SELECT pipeline FROM faucet_config_snapshots".into(),
             catalog_delete_config_snapshot:
                 "DELETE FROM faucet_config_snapshots WHERE pipeline=$1".into(),
-            template_max_version: "SELECT GREATEST(\
-                COALESCE((SELECT MAX(CAST(version AS BIGINT)) FROM faucet_templates WHERE id=$1), 0), \
-                COALESCE((SELECT CAST(value AS BIGINT) FROM faucet_serve_meta \
-                    WHERE key='template_hwm:' || $1), 0)) AS v"
-                .into(),
             template_insert: "INSERT INTO faucet_templates \
                 (id, version, name, created_at, body) VALUES ($1,$2,$3,$4,$5)"
                 .into(),
             template_select_version:
                 "SELECT body FROM faucet_templates WHERE id=$1 AND version=$2".into(),
-            template_select_latest: "SELECT body FROM faucet_templates WHERE id=$1 \
-                ORDER BY CAST(version AS BIGINT) DESC LIMIT 1"
-                .into(),
+            template_select_latest: format!(
+                "SELECT body FROM faucet_templates WHERE id=$1 ORDER BY {} DESC LIMIT 1",
+                total_cast(Dialect::Postgres, "version")
+            ),
             template_select_all: "SELECT body FROM faucet_templates".into(),
-            template_versions: "SELECT version FROM faucet_templates WHERE id=$1 \
-                ORDER BY CAST(version AS BIGINT) DESC"
-                .into(),
+            template_versions: format!(
+                "SELECT version FROM faucet_templates WHERE id=$1 ORDER BY {} DESC",
+                total_cast(Dialect::Postgres, "version")
+            ),
             template_delete_version: "DELETE FROM faucet_templates WHERE id=$1 AND version=$2"
                 .into(),
             template_delete_all: "DELETE FROM faucet_templates WHERE id=$1".into(),
@@ -2399,15 +2530,18 @@ impl Stmts {
             template_delete_tags_all: "DELETE FROM faucet_template_tags WHERE id=$1".into(),
             template_delete_tags_for_version:
                 "DELETE FROM faucet_template_tags WHERE id=$1 AND version=$2".into(),
-            template_max_launch_seq: "SELECT COALESCE(MAX(CAST(seq AS BIGINT)), 0) AS v \
-                FROM faucet_template_launches WHERE id=$1"
-                .into(),
+            template_max_launch_seq: format!(
+                "SELECT COALESCE(MAX({}), 0) AS v FROM faucet_template_launches WHERE id=$1",
+                total_cast(Dialect::Postgres, "seq")
+            ),
             template_insert_launch: "INSERT INTO faucet_template_launches \
                 (id, seq, version, launched_at, launched_by, evidence) VALUES ($1,$2,$3,$4,$5,$6)"
                 .into(),
-            template_select_launches: "SELECT seq, version, launched_at, launched_by, evidence \
-                FROM faucet_template_launches WHERE id=$1 ORDER BY CAST(seq AS BIGINT) DESC"
-                .into(),
+            template_select_launches: format!(
+                "SELECT seq, version, launched_at, launched_by, evidence \
+                 FROM faucet_template_launches WHERE id=$1 ORDER BY {} DESC",
+                total_cast(Dialect::Postgres, "seq")
+            ),
             template_delete_launches_all: "DELETE FROM faucet_template_launches WHERE id=$1".into(),
             template_delete_launches_for_version:
                 "DELETE FROM faucet_template_launches WHERE id=$1 AND version=$2".into(),
@@ -2426,10 +2560,11 @@ impl Stmts {
                 ON CONFLICT (id, version) DO UPDATE SET deprecated_at=excluded.deprecated_at, \
                 deprecated_by=excluded.deprecated_by, reason=excluded.reason"
                 .into(),
-            template_select_version_deprecations: "SELECT version, deprecated_at, deprecated_by, reason \
-                FROM faucet_template_version_deprecations WHERE id=$1 \
-                ORDER BY CAST(version AS BIGINT) DESC"
-                .into(),
+            template_select_version_deprecations: format!(
+                "SELECT version, deprecated_at, deprecated_by, reason \
+                 FROM faucet_template_version_deprecations WHERE id=$1 ORDER BY {} DESC",
+                total_cast(Dialect::Postgres, "version")
+            ),
             template_delete_version_deprecation:
                 "DELETE FROM faucet_template_version_deprecations WHERE id=$1 AND version=$2".into(),
             template_delete_version_deprecations_all:
@@ -2437,10 +2572,10 @@ impl Stmts {
             template_insert_test: "INSERT INTO faucet_template_test_results \
                 (result_id, id, version, recorded_at, body) VALUES ($1,$2,$3,$4,$5)"
                 .into(),
-            template_select_tests: "SELECT body FROM faucet_template_test_results \
+            template_select_tests: "SELECT version, body FROM faucet_template_test_results \
                 WHERE id=$1 ORDER BY recorded_at DESC LIMIT $2"
                 .into(),
-            template_select_tests_version: "SELECT body FROM faucet_template_test_results \
+            template_select_tests_version: "SELECT version, body FROM faucet_template_test_results \
                 WHERE id=$1 AND version=$2 ORDER BY recorded_at DESC LIMIT $3"
                 .into(),
             template_prune_tests: "DELETE FROM faucet_template_test_results \
@@ -2611,9 +2746,14 @@ impl Stmts {
             trigger_edge_init: "INSERT INTO faucet_serve_trigger_edges (trigger_name, ordinal, armed) \
                 VALUES (?, ?, '1') ON CONFLICT (trigger_name) DO NOTHING"
                 .into(),
-            trigger_edge_rise: "UPDATE faucet_serve_trigger_edges \
-                SET ordinal = CAST(CAST(ordinal AS INTEGER) + 1 AS TEXT), armed = '0' \
-                WHERE trigger_name = ? AND armed = '1' RETURNING ordinal"
+            trigger_edge_rise: format!(
+                "UPDATE faucet_serve_trigger_edges \
+                 SET ordinal = CAST(CAST(ordinal AS INTEGER) + 1 AS TEXT), armed = '0' \
+                 WHERE trigger_name = ? AND armed = '1' AND {} RETURNING ordinal",
+                is_count(Dialect::Sqlite, "ordinal")
+            ),
+            trigger_edge_armed: "SELECT ordinal FROM faucet_serve_trigger_edges \
+                WHERE trigger_name = ? AND armed = '1'"
                 .into(),
             trigger_edge_rearm: "UPDATE faucet_serve_trigger_edges SET armed = '1' \
                 WHERE trigger_name = ? AND armed = '0'"
@@ -2674,13 +2814,15 @@ impl Stmts {
                 VALUES (?,?,?,?,'pending','0') \
                 ON CONFLICT (run_id, shard_id) DO NOTHING"
                 .into(),
-            claim_shards_select: "SELECT s.run_id, s.shard_id, s.descriptor, r.body \
-                FROM faucet_serve_shards s JOIN faucet_serve_runs r ON r.run_id = s.run_id \
-                WHERE s.status = 'pending' AND r.cancel_requested IS NULL \
-                AND instr(?, ',' || COALESCE(r.pool, 'default') || ',') > 0 \
-                ORDER BY CAST(COALESCE(s.size_estimate, '0') AS INTEGER) DESC, s.run_id, s.shard_id \
-                LIMIT ?"
-                .into(),
+            claim_shards_select: format!(
+                "SELECT s.run_id, s.shard_id, s.descriptor, r.body \
+                 FROM faucet_serve_shards s JOIN faucet_serve_runs r ON r.run_id = s.run_id \
+                 WHERE s.status = 'pending' AND r.cancel_requested IS NULL \
+                 AND instr(?, ',' || COALESCE(r.pool, 'default') || ',') > 0 \
+                 ORDER BY {} DESC, s.run_id, s.shard_id \
+                 LIMIT ?",
+                total_cast(Dialect::Sqlite, "s.size_estimate")
+            ),
             claim_shard_one: "UPDATE faucet_serve_shards \
                 SET owner = ?, status = 'running', lease_expires_at = ? \
                 WHERE run_id = ? AND shard_id = ? AND status = 'pending'"
@@ -2783,9 +2925,18 @@ impl Stmts {
                 .into(),
             log_ship_select_all: LOG_SHIP_SELECT.into(),
             log_ship_select_pending: format!(
-                "{LOG_SHIP_SELECT} WHERE delivered_seq IS NULL OR total_seq > delivered_seq"
+                "{LOG_SHIP_SELECT} WHERE delivered_seq IS NULL OR total_seq > delivered_seq
+                OR NOT ({}) OR NOT ({})",
+                valid_seq(Dialect::Sqlite, "delivered_seq"),
+                valid_seq(Dialect::Sqlite, "total_seq"),
             ),
             log_ship_select_one: format!("{LOG_SHIP_SELECT} WHERE run_id = ?"),
+            log_ship_lock: "SELECT lease_expires_at FROM faucet_serve_log_ship
+                WHERE run_id = ? AND owner = ?"
+                .into(),
+            log_ship_active_run: "SELECT 1 FROM faucet_serve_runs WHERE run_id = ?
+                AND status NOT IN ('completed', 'failed', 'cancelled')"
+                .into(),
             log_ship_claim: "UPDATE faucet_serve_log_ship SET owner = ?, lease_expires_at = ? \
                 WHERE run_id = ? AND (owner IS NULL OR owner = ? \
                 OR lease_expires_at IS NULL OR lease_expires_at < ?)"
@@ -2803,32 +2954,63 @@ impl Stmts {
             log_ship_release: "UPDATE faucet_serve_log_ship SET owner = NULL, \
                 lease_expires_at = NULL WHERE run_id = ? AND owner = ?"
                 .into(),
-            log_ship_add_dropped: "UPDATE faucet_serve_log_ship SET dropped = \
-                CAST(CAST(COALESCE(dropped, '0') AS INTEGER) + ? AS TEXT) WHERE run_id = ?"
+            log_ship_add_dropped: format!(
+                "UPDATE faucet_serve_log_ship SET dropped = {} WHERE run_id = ?2",
+                add_to_count(Dialect::Sqlite, "dropped", "?1")
+            ),
+            log_ship_repair_delivered: format!(
+                "UPDATE faucet_serve_log_ship SET delivered_seq = ?1, \
+                 delivered_at = ?2, dropped = {} \
+                 WHERE run_id = ?4 AND owner = ?5 \
+                 AND delivered_seq = ?6",
+                add_to_count(Dialect::Sqlite, "dropped", "?3")
+            ),
+            log_ship_repair_total: "UPDATE faucet_serve_log_ship SET total_seq = ? \
+                WHERE run_id = ? AND owner = ? AND total_seq = ?"
+                .into(),
+            log_ship_clear_lease: "UPDATE faucet_serve_log_ship SET lease_expires_at = NULL \
+                WHERE run_id = ? AND lease_expires_at = ?"
                 .into(),
             log_ship_notified: "UPDATE faucet_serve_log_ship SET notified = ? WHERE run_id = ?"
                 .into(),
             log_ship_delete: "DELETE FROM faucet_serve_log_ship WHERE run_id = ?".into(),
-            log_writer_mark: "INSERT INTO faucet_serve_log_writers \
-                (run_id, instance, persisted_seq, updated_at) VALUES (?,?,?,?) \
-                ON CONFLICT (run_id, instance) DO UPDATE SET persisted_seq = \
-                CASE WHEN excluded.persisted_seq > faucet_serve_log_writers.persisted_seq \
-                THEN excluded.persisted_seq ELSE faucet_serve_log_writers.persisted_seq END, \
-                updated_at = excluded.updated_at"
-                .into(),
+            log_writer_mark: format!(
+                "INSERT INTO faucet_serve_log_writers \
+                 (run_id, instance, persisted_seq, updated_at) VALUES (?,?,?,?) \
+                 ON CONFLICT (run_id, instance) DO UPDATE SET persisted_seq = \
+                 CASE WHEN NOT {} \
+                 OR excluded.persisted_seq > faucet_serve_log_writers.persisted_seq \
+                 THEN excluded.persisted_seq ELSE faucet_serve_log_writers.persisted_seq END, \
+                 updated_at = excluded.updated_at",
+                valid_seq(Dialect::Sqlite, "faucet_serve_log_writers.persisted_seq")
+            ),
             log_writer_done: "DELETE FROM faucet_serve_log_writers \
                 WHERE run_id = ? AND instance = ?"
                 .into(),
             log_writer_delete: "DELETE FROM faucet_serve_log_writers WHERE run_id = ?".into(),
-            log_writer_floor: "SELECT MIN(persisted_seq) AS floor FROM faucet_serve_log_writers \
+            log_writer_floor: "SELECT instance, persisted_seq FROM faucet_serve_log_writers \
                 WHERE run_id = ? AND updated_at >= ?"
                 .into(),
             run_log_stats: "SELECT COUNT(*) AS n, \
                 CAST(COALESCE(SUM(LENGTH(CAST(line AS BLOB))), 0) AS INTEGER) AS b, \
                 MIN(seq) AS lo, MAX(seq) AS hi FROM faucet_serve_run_logs \
                 WHERE run_id = ? AND seq <> ? AND (? IS NULL OR seq > ?) \
-                AND (? IS NULL OR seq <= ?)"
-                .into(),
+                AND (? IS NULL OR seq <= ?) AND "
+                .to_string()
+                + &valid_seq(Dialect::Sqlite, "seq"),
+            has_damaged_run_logs: format!(
+                "SELECT 1 FROM faucet_serve_run_logs WHERE run_id = ? AND NOT {} LIMIT 1",
+                valid_seq(Dialect::Sqlite, "seq")
+            ),
+            delete_damaged_run_logs: format!(
+                "DELETE FROM faucet_serve_run_logs WHERE run_id = ? AND seq <> ? AND NOT {}",
+                valid_seq(Dialect::Sqlite, "seq")
+            ),
+            run_log_valid_range: format!(
+                "SELECT COUNT(*) AS n, MAX(seq) AS hi FROM faucet_serve_run_logs \
+                 WHERE run_id = ? AND seq <> ? AND {}",
+                valid_seq(Dialect::Sqlite, "seq")
+            ),
             delete_run_logs_through: "DELETE FROM faucet_serve_run_logs \
                 WHERE run_id = ? AND seq <= ? AND seq <> ?"
                 .into(),
@@ -3044,9 +3226,11 @@ impl Stmts {
                 (dataset_id, version, recorded_at, body) VALUES (?,?,?,?) \
                 ON CONFLICT (dataset_id, version) DO NOTHING"
                 .into(),
-            catalog_select_schema_versions: "SELECT body FROM faucet_catalog_schema_versions \
-                WHERE dataset_id=? ORDER BY CAST(version AS INTEGER) ASC"
-                .into(),
+            catalog_select_schema_versions: format!(
+                "SELECT body FROM faucet_catalog_schema_versions \
+                 WHERE dataset_id=? ORDER BY {} ASC",
+                total_cast(Dialect::Sqlite, "version")
+            ),
             catalog_upsert_edge: "INSERT INTO faucet_catalog_edges \
                 (src_id, dst_id, last_seen, body) VALUES (?,?,?,?) \
                 ON CONFLICT (src_id, dst_id) DO UPDATE SET \
@@ -3102,23 +3286,20 @@ impl Stmts {
             catalog_select_snapshot_pipelines: "SELECT pipeline FROM faucet_config_snapshots".into(),
             catalog_delete_config_snapshot:
                 "DELETE FROM faucet_config_snapshots WHERE pipeline=?".into(),
-            template_max_version: "SELECT MAX(\
-                COALESCE((SELECT MAX(CAST(version AS INTEGER)) FROM faucet_templates WHERE id=?1), 0), \
-                COALESCE((SELECT CAST(value AS INTEGER) FROM faucet_serve_meta \
-                    WHERE key='template_hwm:' || ?1), 0)) AS v"
-                .into(),
             template_insert: "INSERT INTO faucet_templates \
                 (id, version, name, created_at, body) VALUES (?,?,?,?,?)"
                 .into(),
             template_select_version: "SELECT body FROM faucet_templates WHERE id=? AND version=?"
                 .into(),
-            template_select_latest: "SELECT body FROM faucet_templates WHERE id=? \
-                ORDER BY CAST(version AS INTEGER) DESC LIMIT 1"
-                .into(),
+            template_select_latest: format!(
+                "SELECT body FROM faucet_templates WHERE id=? ORDER BY {} DESC LIMIT 1",
+                total_cast(Dialect::Sqlite, "version")
+            ),
             template_select_all: "SELECT body FROM faucet_templates".into(),
-            template_versions: "SELECT version FROM faucet_templates WHERE id=? \
-                ORDER BY CAST(version AS INTEGER) DESC"
-                .into(),
+            template_versions: format!(
+                "SELECT version FROM faucet_templates WHERE id=? ORDER BY {} DESC",
+                total_cast(Dialect::Sqlite, "version")
+            ),
             template_delete_version: "DELETE FROM faucet_templates WHERE id=? AND version=?".into(),
             template_delete_all: "DELETE FROM faucet_templates WHERE id=?".into(),
             template_upsert_tag: "INSERT INTO faucet_template_tags \
@@ -3133,15 +3314,18 @@ impl Stmts {
             template_delete_tags_all: "DELETE FROM faucet_template_tags WHERE id=?".into(),
             template_delete_tags_for_version:
                 "DELETE FROM faucet_template_tags WHERE id=? AND version=?".into(),
-            template_max_launch_seq: "SELECT COALESCE(MAX(CAST(seq AS INTEGER)), 0) AS v \
-                FROM faucet_template_launches WHERE id=?"
-                .into(),
+            template_max_launch_seq: format!(
+                "SELECT COALESCE(MAX({}), 0) AS v FROM faucet_template_launches WHERE id=?",
+                total_cast(Dialect::Sqlite, "seq")
+            ),
             template_insert_launch: "INSERT INTO faucet_template_launches \
                 (id, seq, version, launched_at, launched_by, evidence) VALUES (?,?,?,?,?,?)"
                 .into(),
-            template_select_launches: "SELECT seq, version, launched_at, launched_by, evidence \
-                FROM faucet_template_launches WHERE id=? ORDER BY CAST(seq AS INTEGER) DESC"
-                .into(),
+            template_select_launches: format!(
+                "SELECT seq, version, launched_at, launched_by, evidence \
+                 FROM faucet_template_launches WHERE id=? ORDER BY {} DESC",
+                total_cast(Dialect::Sqlite, "seq")
+            ),
             template_delete_launches_all: "DELETE FROM faucet_template_launches WHERE id=?".into(),
             template_delete_launches_for_version:
                 "DELETE FROM faucet_template_launches WHERE id=? AND version=?".into(),
@@ -3160,10 +3344,11 @@ impl Stmts {
                 ON CONFLICT (id, version) DO UPDATE SET deprecated_at=excluded.deprecated_at, \
                 deprecated_by=excluded.deprecated_by, reason=excluded.reason"
                 .into(),
-            template_select_version_deprecations: "SELECT version, deprecated_at, deprecated_by, reason \
-                FROM faucet_template_version_deprecations WHERE id=? \
-                ORDER BY CAST(version AS BIGINT) DESC"
-                .into(),
+            template_select_version_deprecations: format!(
+                "SELECT version, deprecated_at, deprecated_by, reason \
+                 FROM faucet_template_version_deprecations WHERE id=? ORDER BY {} DESC",
+                total_cast(Dialect::Sqlite, "version")
+            ),
             template_delete_version_deprecation:
                 "DELETE FROM faucet_template_version_deprecations WHERE id=? AND version=?".into(),
             template_delete_version_deprecations_all:
@@ -3171,10 +3356,10 @@ impl Stmts {
             template_insert_test: "INSERT INTO faucet_template_test_results \
                 (result_id, id, version, recorded_at, body) VALUES (?,?,?,?,?)"
                 .into(),
-            template_select_tests: "SELECT body FROM faucet_template_test_results \
+            template_select_tests: "SELECT version, body FROM faucet_template_test_results \
                 WHERE id=? ORDER BY recorded_at DESC LIMIT ?"
                 .into(),
-            template_select_tests_version: "SELECT body FROM faucet_template_test_results \
+            template_select_tests_version: "SELECT version, body FROM faucet_template_test_results \
                 WHERE id=? AND version=? ORDER BY recorded_at DESC LIMIT ?"
                 .into(),
             template_prune_tests: "DELETE FROM faucet_template_test_results \
@@ -3350,13 +3535,95 @@ pub fn parse_edge_ordinal(raw: &str) -> Result<u64, HistoryError> {
         .map_err(|e| HistoryError::Backend(format!("trigger edge ordinal '{raw}': {e}")))
 }
 
+/// The stored ordinal of an armed edge the raise statement left alone: an
+/// ordinal that is no count is refused; a concurrent raise is not.
+pub fn edge_ordinal_to_raise(trigger: &str, stored: &str) -> Result<(), HistoryError> {
+    if stored.len() <= 18 && !stored.is_empty() && stored.bytes().all(|b| b.is_ascii_digit()) {
+        return Ok(());
+    }
+    note_unparseable_value(StoredRow::Trigger, "ordinal", trigger, stored);
+    Err(HistoryError::BackendClassified {
+        message: format!(
+            "trigger edge ordinal '{}' of trigger '{trigger}' is not a number; the edge was \
+             not raised",
+            shown_stored(stored)
+        ),
+        transience: Transience::Permanent,
+    })
+}
+
 pub fn pad_seq(seq: u64) -> String {
     format!("{seq:020}")
 }
 
-/// Inverse of [`pad_seq`]; a malformed value falls back to 0.
-pub fn unpad_seq(raw: &str) -> u64 {
-    raw.trim_start_matches('0').parse().unwrap_or(0)
+/// Inverse of [`pad_seq`]: a stored sequence in its fixed 20-digit form. Any
+/// other text is damage: the SQL statements compare these columns as text.
+pub fn try_parse_seq(raw: &str) -> Option<u64> {
+    (raw.len() == 20 && raw.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse().ok())
+        .flatten()
+}
+
+/// [`try_parse_seq`] for `table`'s row `row`; damage is logged and counted.
+pub fn parse_stored_seq(
+    raw: &str,
+    table: StoredRow,
+    column: &'static str,
+    row: &str,
+) -> Option<u64> {
+    let parsed = try_parse_seq(raw);
+    if parsed.is_none() {
+        note_unparseable_value(table, column, row, raw);
+    }
+    parsed
+}
+
+/// A SQL predicate: the TEXT `column` holds 1 to 18 digits.
+pub fn is_count(dialect: Dialect, column: &str) -> String {
+    match dialect {
+        Dialect::Postgres => format!("({column} ~ '^[0-9]{{1,18}}$')"),
+        Dialect::Sqlite => {
+            format!(
+                "(length({column}) BETWEEN 1 AND 18 AND length({column}) = length(CAST({column} AS BLOB)) AND {column} NOT GLOB '*[^0-9]*')"
+            )
+        }
+    }
+}
+
+/// A SQL integer for a TEXT column holding 1 to 18 digits; anything else is 0.
+pub fn total_cast(dialect: Dialect, column: &str) -> String {
+    let (ok, int) = (is_count(dialect, column), int_type(dialect));
+    format!("(CASE WHEN {ok} THEN CAST({column} AS {int}) ELSE 0 END)")
+}
+
+fn int_type(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => "BIGINT",
+        Dialect::Sqlite => "INTEGER",
+    }
+}
+
+/// `SET dropped = …` adding the integer parameter `n` to a count stored as
+/// TEXT; a stored value that is no count is replaced by `n`.
+pub fn add_to_count(dialect: Dialect, column: &str, n: &str) -> String {
+    let old = total_cast(dialect, column);
+    let min = match dialect {
+        Dialect::Postgres => "LEAST",
+        Dialect::Sqlite => "MIN",
+    };
+    let max = 999_999_999_999_999_999_i64;
+    format!("CAST({min}({max}, {old} + {min}({max}, {n})) AS TEXT)")
+}
+
+/// A SQL predicate: `column` holds a sequence [`try_parse_seq`] accepts.
+pub fn valid_seq(dialect: Dialect, column: &str) -> String {
+    let max = pad_seq(u64::MAX);
+    match dialect {
+        Dialect::Postgres => format!("({column} ~ '^[0-9]{{20}}$' AND {column} <= '{max}')"),
+        Dialect::Sqlite => format!(
+            "(length({column}) = 20 AND length(CAST({column} AS BLOB)) = 20 AND {column} NOT GLOB '*[^0-9]*' AND {column} <= '{max}')"
+        ),
+    }
 }
 
 /// Inverse of [`fmt_ts`]. An unparseable value reads as the Unix epoch rather
@@ -3368,14 +3635,20 @@ pub fn parse_ts(raw: &str) -> DateTime<Utc> {
     try_parse_ts(raw).unwrap_or(DateTime::UNIX_EPOCH)
 }
 
+/// Whether stored text reads as a timestamp.
+pub fn is_stored_ts(raw: &str) -> bool {
+    try_parse_ts(raw).is_some()
+}
+
 fn try_parse_ts(raw: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw).ok().map(|d| d.to_utc())
 }
 
-/// The tables whose stored timestamps are read leniently; the `table` label
-/// of `faucet_serve_history_unparseable_timestamps_total`.
+/// The tables whose stored values are read leniently; the `table` label of
+/// `faucet_serve_history_unparseable_timestamps_total` and
+/// `faucet_serve_history_unparseable_values_total`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StoredTs {
+pub enum StoredRow {
     Audit,
     TemplateLaunch,
     TemplateDeprecation,
@@ -3383,18 +3656,33 @@ pub enum StoredTs {
     LogShip,
     CatalogStats,
     Instance,
+    Shard,
+    RunLog,
+    LogWriter,
+    Schema,
+    Template,
+    Trigger,
 }
 
-impl StoredTs {
+/// The name [`StoredRow`] had while it labelled timestamps only (#1112).
+pub type StoredTs = StoredRow;
+
+impl StoredRow {
     pub fn label(self) -> &'static str {
         match self {
-            StoredTs::Audit => "audit",
-            StoredTs::TemplateLaunch => "template_launches",
-            StoredTs::TemplateDeprecation => "template_deprecations",
-            StoredTs::TemplateVersionDeprecation => "template_version_deprecations",
-            StoredTs::LogShip => "log_ship",
-            StoredTs::CatalogStats => "catalog_stats",
-            StoredTs::Instance => "instances",
+            StoredRow::Audit => "audit",
+            StoredRow::TemplateLaunch => "template_launches",
+            StoredRow::TemplateDeprecation => "template_deprecations",
+            StoredRow::TemplateVersionDeprecation => "template_version_deprecations",
+            StoredRow::LogShip => "log_ship",
+            StoredRow::CatalogStats => "catalog_stats",
+            StoredRow::Instance => "instances",
+            StoredRow::Shard => "shards",
+            StoredRow::RunLog => "run_logs",
+            StoredRow::LogWriter => "log_writers",
+            StoredRow::Schema => "schema",
+            StoredRow::Template => "templates",
+            StoredRow::Trigger => "trigger_edges",
         }
     }
 }
@@ -3403,21 +3691,32 @@ impl StoredTs {
 /// only counted.
 const UNPARSEABLE_WARN_CAP: usize = 1024;
 
-/// Count a stored timestamp that did not parse, and name its row in the log
-/// once per process.
-fn note_unparseable(table: StoredTs, row: &str, raw: &str) {
-    crate::serve::metrics::record_unparseable_timestamp(table.label());
-    static WARNED: std::sync::Mutex<Option<std::collections::HashSet<(StoredTs, String)>>> =
-        std::sync::Mutex::new(None);
+/// Whether (table, row, column) is named in the log now: once per process,
+/// under one cap shared by every kind of value.
+fn first_sighting(table: StoredRow, row: &str, column: &'static str) -> bool {
+    type Seen = std::collections::HashSet<(StoredRow, String, &'static str)>;
+    static WARNED: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
     let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
     let warned = warned.get_or_insert_with(Default::default);
-    if warned.len() >= UNPARSEABLE_WARN_CAP || !warned.insert((table, row.to_string())) {
-        return;
-    }
-    let shown: String = crate::secrets::registry::redact(raw)
+    warned.len() < UNPARSEABLE_WARN_CAP && warned.insert((table, row.to_string(), column))
+}
+
+/// Stored text as it may appear in a log line or an error.
+pub fn shown_stored(raw: &str) -> String {
+    crate::secrets::registry::redact(raw)
         .chars()
         .take(64)
-        .collect();
+        .collect()
+}
+
+/// Count a stored timestamp that did not parse, and name its row in the log
+/// once per process.
+fn note_unparseable(table: StoredRow, row: &str, raw: &str) {
+    crate::serve::metrics::record_unparseable_timestamp(table.label());
+    if !first_sighting(table, row, "") {
+        return;
+    }
+    let shown = shown_stored(raw);
     tracing::warn!(
         table = table.label(),
         row,
@@ -3426,6 +3725,94 @@ fn note_unparseable(table: StoredTs, row: &str, raw: &str) {
          marker value until the row is repaired",
         table.label()
     );
+}
+
+/// Count a stored number that did not parse, and name its row and column in
+/// the log once per process.
+pub fn note_unparseable_value(table: StoredRow, column: &'static str, row: &str, raw: &str) {
+    note_unparseable_values(table, column, row, raw, 1);
+}
+
+/// [`note_unparseable_value`] for `n` values of one row key.
+pub fn note_unparseable_values(
+    table: StoredRow,
+    column: &'static str,
+    row: &str,
+    raw: &str,
+    n: u64,
+) {
+    crate::serve::metrics::record_unparseable_values(table.label(), column, n);
+    if !first_sighting(table, row, column) {
+        return;
+    }
+    let shown = shown_stored(raw);
+    tracing::warn!(
+        table = table.label(),
+        row,
+        column,
+        stored = %shown,
+        "run history: the stored {column} of {} row {row} is not a number; it reads as the \
+         value that causes no side effect until the row is repaired",
+        table.label()
+    );
+}
+
+/// A stored number of `table`'s row `row`, parsed as written. One that does
+/// not parse reads as absent, and is logged and counted.
+pub fn parse_stored_num<T: std::str::FromStr>(
+    raw: &str,
+    table: StoredRow,
+    column: &'static str,
+    row: &str,
+) -> Option<T> {
+    let parsed = raw.parse().ok();
+    if parsed.is_none() {
+        note_unparseable_value(table, column, row, raw);
+    }
+    parsed
+}
+
+/// The marker [`stored_number_damaged`] recognises.
+const STORED_NUMBER_DAMAGED: &str = "is not a readable number";
+
+/// Whether an error is a read refused by [`require_stored_num`].
+pub fn stored_number_damaged(e: &HistoryError) -> bool {
+    e.to_string().contains(STORED_NUMBER_DAMAGED)
+}
+
+/// A stored number a read cannot go on without: damage is logged, counted and
+/// returned as an error naming the row, the column and the stored text.
+pub fn require_stored_num<T: std::str::FromStr>(
+    raw: &str,
+    table: StoredRow,
+    column: &'static str,
+    row: &str,
+) -> Result<T, HistoryError> {
+    parse_stored_num(raw, table, column, row).ok_or_else(|| HistoryError::BackendClassified {
+        message: format!(
+            "the stored {column} of {} row {row} {STORED_NUMBER_DAMAGED} ('{}'); repair or \
+                 delete the row",
+            table.label(),
+            shown_stored(raw)
+        ),
+        transience: Transience::Permanent,
+    })
+}
+
+pub(crate) fn test_result_version(raw: &str, id: &str) -> Result<u32, HistoryError> {
+    raw.parse::<u32>()
+        .ok()
+        .filter(|version| version.to_string() == raw)
+        .ok_or_else(|| {
+            note_unparseable_value(StoredRow::Template, "test_result_version", id, raw);
+            HistoryError::BackendClassified {
+                message: format!(
+                    "the stored test_result_version of template row {id} {STORED_NUMBER_DAMAGED} ('{}'); repair or delete the row",
+                    shown_stored(raw)
+                ),
+                transience: Transience::Permanent,
+            }
+        })
 }
 
 /// A stored timestamp of `table`'s row `row`. One that does not parse reads
@@ -3777,6 +4164,33 @@ macro_rules! impl_sql_history {
                     .map_err(backend)?;
                 let us: i64 = row.try_get("now_us").map_err(backend)?;
                 $crate::serve::history::sql::from_epoch_micros(us)
+            }
+
+            async fn lock_log_ship(
+                &self,
+                tx: &mut sqlx::Transaction<'_, <$pool as $crate::serve::history::sql::PoolDb>::Db>,
+                run_id: &str,
+            ) -> Result<Option<chrono::DateTime<chrono::Utc>>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
+                let backend = sql::classify_backend_error;
+                let row = sqlx::query(&self.stmts.log_ship_lock)
+                    .bind(run_id)
+                    .bind(&self.instance_id)
+                    .fetch_optional(&mut **tx)
+                    .await
+                    .map_err(backend)?;
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                let lease: Option<String> = row.try_get("lease_expires_at").map_err(backend)?;
+                let clock = sqlx::query(&self.stmts.db_now)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(backend)?;
+                let us: i64 = clock.try_get("now_us").map_err(backend)?;
+                let now = sql::from_epoch_micros(us)?;
+                Ok(lease.filter(|raw| sql::parse_ts(raw) > now).map(|_| now))
             }
 
             /// The members that write their leases on the database's clock.
@@ -5310,14 +5724,24 @@ macro_rules! impl_sql_history {
                     let instance_id: String = r.try_get("instance_id").map_err(backend)?;
                     let parse_dt =
                         |s: &str| sql::parse_stored_ts(s, sql::StoredTs::Instance, &instance_id);
+                    let num = |raw: &Option<String>, column: &'static str| {
+                        raw.as_deref().and_then(|raw| {
+                            sql::parse_stored_num::<u32>(
+                                raw,
+                                sql::StoredRow::Instance,
+                                column,
+                                &instance_id,
+                            )
+                        })
+                    };
                     out.push(InstanceRecord {
                         started_at: parse_dt(&started),
                         last_heartbeat: parse_dt(&hb),
                         instance_id: instance_id.clone(),
                         listen: r.try_get("listen").map_err(backend)?,
-                        max_concurrent: mc.and_then(|s| s.parse().ok()).unwrap_or(0),
-                        in_flight: inf.and_then(|s| s.parse().ok()).unwrap_or(0),
-                        state_format: fmt.and_then(|s| s.parse().ok()).unwrap_or(0),
+                        max_concurrent: num(&mc, "max_concurrent").unwrap_or(0),
+                        in_flight: num(&inf, "in_flight").unwrap_or(0),
+                        state_format: num(&fmt, "state_format").unwrap_or(0),
                         pools: $crate::serve::pools::decode(pools.as_deref()),
                         capabilities: caps.map(|c| {
                             c.split(',')
@@ -5325,7 +5749,14 @@ macro_rules! impl_sql_history {
                                 .map(str::to_string)
                                 .collect()
                         }),
-                        clock_offset_ms: offset.and_then(|s| s.parse().ok()),
+                        clock_offset_ms: offset.as_deref().and_then(|raw| {
+                            sql::parse_stored_num(
+                                raw,
+                                sql::StoredRow::Instance,
+                                "clock_offset_ms",
+                                &instance_id,
+                            )
+                        }),
                     });
                 }
                 Ok(out)
@@ -5493,7 +5924,13 @@ macro_rules! impl_sql_history {
                     let run_id: String = row.try_get("run_id").map_err(backend)?;
                     let shard_id: String = row.try_get("shard_id").map_err(backend)?;
                     let attempt_s: String = row.try_get("attempt").map_err(backend)?;
-                    let attempt: u32 = attempt_s.parse().unwrap_or(0);
+                    let attempt: u32 = sql::parse_stored_num(
+                        &attempt_s,
+                        sql::StoredRow::Shard,
+                        "attempt",
+                        &format!("{run_id}/{shard_id}"),
+                    )
+                    .unwrap_or(max_attempts);
                     if attempt < max_attempts {
                         let next = (attempt + 1).to_string();
                         let n = sqlx::query(&self.stmts.reclaim_shard_requeue)
@@ -5640,6 +6077,15 @@ macro_rules! impl_sql_history {
                     .await
                     .map_err(backend)?;
                 let Some(row) = row else {
+                    let armed = sqlx::query(&self.stmts.trigger_edge_armed)
+                        .bind(trigger)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(backend)?;
+                    if let Some(armed) = armed {
+                        let stored: String = armed.try_get("ordinal").map_err(backend)?;
+                        $crate::serve::history::sql::edge_ordinal_to_raise(trigger, &stored)?;
+                    }
                     return Ok(None);
                 };
                 let ordinal: String = row.try_get("ordinal").map_err(backend)?;
@@ -5996,30 +6442,42 @@ macro_rules! impl_sql_history {
                 use $crate::serve::history::{RunLogLine, RunLogPage, RUN_LOG_TRUNCATED_SEQ};
                 let backend = $crate::serve::history::sql::classify_backend_error;
                 let sentinel = sql::pad_seq(RUN_LOG_TRUNCATED_SEQ);
-                let after = after_seq.map(sql::pad_seq);
-                let limit = limit.max(1) as i64;
-                let rows = sqlx::query(&self.stmts.list_run_logs)
-                    .bind(run_id)
-                    .bind(&sentinel)
-                    .bind(after.as_deref())
-                    .bind(after.as_deref())
-                    .bind(limit)
-                    .fetch_all(&self.pool)
-                    .await
-                    .map_err(backend)?;
-                let mut out = Vec::with_capacity(rows.len());
-                for r in &rows {
-                    let seq: String = r.try_get("seq").map_err(backend)?;
-                    let attrs: Option<String> = r.try_get("attrs").map_err(backend)?;
-                    out.push(RunLogLine {
-                        seq: sql::unpad_seq(&seq),
-                        ts: r.try_get("ts").map_err(backend)?,
-                        level: r.try_get("level").map_err(backend)?,
-                        line: r.try_get("line").map_err(backend)?,
-                        attrs: attrs
-                            .and_then(|a| serde_json::from_str(&a).ok())
-                            .unwrap_or_default(),
-                    });
+                let mut after = after_seq.map(sql::pad_seq);
+                let limit = limit.max(1);
+                let mut out = Vec::new();
+                while out.len() < limit {
+                    let want = limit - out.len();
+                    let rows = sqlx::query(&self.stmts.list_run_logs)
+                        .bind(run_id)
+                        .bind(&sentinel)
+                        .bind(after.as_deref())
+                        .bind(after.as_deref())
+                        .bind(want as i64)
+                        .fetch_all(&self.pool)
+                        .await
+                        .map_err(backend)?;
+                    for r in &rows {
+                        let raw: String = r.try_get("seq").map_err(backend)?;
+                        let seq =
+                            sql::parse_stored_seq(&raw, sql::StoredRow::RunLog, "seq", run_id);
+                        after = Some(raw);
+                        let Some(seq) = seq else {
+                            continue;
+                        };
+                        let attrs: Option<String> = r.try_get("attrs").map_err(backend)?;
+                        out.push(RunLogLine {
+                            seq,
+                            ts: r.try_get("ts").map_err(backend)?,
+                            level: r.try_get("level").map_err(backend)?,
+                            line: r.try_get("line").map_err(backend)?,
+                            attrs: attrs
+                                .and_then(|a| serde_json::from_str(&a).ok())
+                                .unwrap_or_default(),
+                        });
+                    }
+                    if rows.len() < want {
+                        break;
+                    }
                 }
                 let truncated = sqlx::query(&self.stmts.run_log_truncated)
                     .bind(run_id)
@@ -6060,11 +6518,175 @@ macro_rules! impl_sql_history {
                 } else {
                     &self.stmts.log_ship_select_all
                 };
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
                 let rows = sqlx::query(stmt)
                     .fetch_all(&self.pool)
                     .await
-                    .map_err($crate::serve::history::sql::classify_backend_error)?;
+                    .map_err(sql::classify_backend_error)?;
+                for r in &rows {
+                    let lease: Option<String> = r
+                        .try_get("lease_expires_at")
+                        .map_err(sql::classify_backend_error)?;
+                    let Some(lease) = lease.filter(|l| !sql::is_stored_ts(l)) else {
+                        continue;
+                    };
+                    let run_id: String =
+                        r.try_get("run_id").map_err(sql::classify_backend_error)?;
+                    if let Err(e) = sqlx::query(&self.stmts.log_ship_clear_lease)
+                        .bind(&run_id)
+                        .bind(&lease)
+                        .execute(&self.pool)
+                        .await
+                    {
+                        tracing::warn!(
+                            run_id = %run_id, error = %e,
+                            "clearing an unreadable log-delivery lease failed; retried next pass"
+                        );
+                    }
+                }
                 rows.iter().map(Self::decode_log_ship_row).collect()
+            }
+
+            async fn log_ship_repair(
+                &self,
+                run_id: &str,
+            ) -> Result<
+                $crate::serve::history::LogShipRepair,
+                $crate::serve::history::HistoryError,
+            > {
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
+                let backend = sql::classify_backend_error;
+                let mut done = $crate::serve::history::LogShipRepair::default();
+                let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
+                let Some(now) = self.lock_log_ship(&mut tx, run_id).await? else {
+                    return Ok(done);
+                };
+                let Some(row) = sqlx::query(&self.stmts.log_ship_select_one)
+                    .bind(run_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(backend)?
+                else {
+                    return Ok(done);
+                };
+                let total: String = row.try_get("total_seq").map_err(backend)?;
+                let delivered: Option<String> = row.try_get("delivered_seq").map_err(backend)?;
+                let total = Some(total).filter(|t| sql::try_parse_seq(t).is_none());
+                let mut delivered = delivered.filter(|d| sql::try_parse_seq(d).is_none());
+                if delivered.is_some() {
+                    let live = now - chrono::Duration::from_std(
+                        $crate::serve::log_export::WRITER_STALE,
+                    )
+                    .unwrap_or_default();
+                    let active_run = sqlx::query(&self.stmts.log_ship_active_run)
+                        .bind(run_id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(backend)?
+                        .is_some();
+                    let active_writer = sqlx::query(&self.stmts.log_writer_floor)
+                        .bind(run_id)
+                        .bind(sql::fmt_ts(live))
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(backend)?
+                        .is_some();
+                    if active_run || active_writer {
+                        delivered = None;
+                    }
+                }
+                if total.is_none() && delivered.is_none() {
+                    return Ok(done);
+                }
+                let range = sqlx::query(&self.stmts.run_log_valid_range)
+                    .bind(run_id)
+                    .bind(sql::pad_seq($crate::serve::history::RUN_LOG_TRUNCATED_SEQ))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+                let lines: i64 = range.try_get("n").map_err(backend)?;
+                let newest: Option<String> = range.try_get("hi").map_err(backend)?;
+                if let Some(damaged) = delivered {
+                    let lost = lines.max(0);
+                    let at = newest.as_ref().map(|_| sql::fmt_ts(now));
+                    let n = sqlx::query(&self.stmts.log_ship_repair_delivered)
+                        .bind(newest.as_deref())
+                        .bind(at)
+                        .bind(lost)
+                        .bind(run_id)
+                        .bind(&self.instance_id)
+                        .bind(&damaged)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?
+                        .rows_affected();
+                    if n == 1 {
+                        done.position_reset = true;
+                        done.lost_lines = lost as u64;
+                    }
+                }
+                if let Some(damaged) = total {
+                    let n = sqlx::query(&self.stmts.log_ship_repair_total)
+                        .bind(newest.unwrap_or_else(|| sql::pad_seq(0)))
+                        .bind(run_id)
+                        .bind(&self.instance_id)
+                        .bind(&damaged)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?
+                        .rows_affected();
+                    done.total_reset = n == 1;
+                }
+                tx.commit().await.map_err(backend)?;
+                Ok(done)
+            }
+
+            async fn delete_damaged_run_logs(
+                &self,
+                run_id: &str,
+            ) -> Result<u64, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                let backend = sql::classify_backend_error;
+                let found = sqlx::query(&self.stmts.has_damaged_run_logs)
+                    .bind(run_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                if found.is_none() {
+                    return Ok(0);
+                }
+                let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
+                if self.lock_log_ship(&mut tx, run_id).await?.is_none() {
+                    return Ok(0);
+                }
+                let n = sqlx::query(&self.stmts.delete_damaged_run_logs)
+                    .bind(run_id)
+                    .bind(sql::pad_seq($crate::serve::history::RUN_LOG_TRUNCATED_SEQ))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(sql::classify_backend_error)?
+                    .rows_affected();
+                if n > 0 {
+                    sqlx::query(&self.stmts.log_ship_add_dropped)
+                        .bind(i64::try_from(n).unwrap_or(i64::MAX))
+                        .bind(run_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                }
+                tx.commit().await.map_err(backend)?;
+                if n > 0 {
+                    sql::note_unparseable_values(
+                        sql::StoredRow::RunLog,
+                        "seq",
+                        run_id,
+                        "(deleted lines)",
+                        n,
+                    );
+                }
+                Ok(n)
             }
 
             async fn log_ship_row(
@@ -6239,15 +6861,28 @@ macro_rules! impl_sql_history {
                 use $crate::serve::history::sql;
                 let live = self.read_db_now().await?
                     - chrono::Duration::from_std(stale_after).unwrap_or_default();
-                let r = sqlx::query(&self.stmts.log_writer_floor)
+                let rows = sqlx::query(&self.stmts.log_writer_floor)
                     .bind(run_id)
                     .bind(sql::fmt_ts(live))
-                    .fetch_one(&self.pool)
+                    .fetch_all(&self.pool)
                     .await
                     .map_err(sql::classify_backend_error)?;
-                let floor: Option<String> =
-                    r.try_get("floor").map_err(sql::classify_backend_error)?;
-                Ok(floor.as_deref().map(sql::unpad_seq))
+                let mut floor: Option<u64> = None;
+                for r in &rows {
+                    let instance: String =
+                        r.try_get("instance").map_err(sql::classify_backend_error)?;
+                    let raw: String =
+                        r.try_get("persisted_seq").map_err(sql::classify_backend_error)?;
+                    let seq = sql::parse_stored_seq(
+                        &raw,
+                        sql::StoredRow::LogWriter,
+                        "persisted_seq",
+                        &format!("{run_id}/{instance}"),
+                    )
+                    .unwrap_or(0);
+                    floor = Some(floor.map_or(seq, |f| f.min(seq)));
+                }
+                Ok(floor)
             }
 
             async fn run_log_stats(
@@ -6281,8 +6916,12 @@ macro_rules! impl_sql_history {
                 Ok($crate::serve::history::RunLogStats {
                     lines: n.max(0) as u64,
                     bytes: b.max(0) as u64,
-                    min_seq: lo.as_deref().map(sql::unpad_seq),
-                    max_seq: hi.as_deref().map(sql::unpad_seq),
+                    min_seq: lo.as_deref().and_then(|raw| {
+                        sql::parse_stored_seq(raw, sql::StoredRow::RunLog, "seq", run_id)
+                    }),
+                    max_seq: hi.as_deref().and_then(|raw| {
+                        sql::parse_stored_seq(raw, sql::StoredRow::RunLog, "seq", run_id)
+                    }),
                 })
             }
 
@@ -6529,6 +7168,14 @@ macro_rules! impl_sql_history {
                     let recorded: String = r.try_get("recorded_at").map_err(backend)?;
                     let run_id: String = r.try_get("run_id").map_err(backend)?;
                     let records: String = r.try_get("records").map_err(backend)?;
+                    let Some(records) = sql::parse_stored_num(
+                        &records,
+                        sql::StoredRow::CatalogStats,
+                        "records",
+                        &format!("{id}/{run_id}"),
+                    ) else {
+                        continue;
+                    };
                     stats.push(catalog::CatalogStatsPoint {
                         recorded_at: $crate::serve::history::sql::parse_stored_ts(
                             &recorded,
@@ -6536,7 +7183,7 @@ macro_rules! impl_sql_history {
                             &format!("{id}/{run_id}"),
                         ),
                         run_id,
-                        records: records.parse().unwrap_or(0),
+                        records,
                     });
                 }
 
@@ -7868,12 +8515,23 @@ macro_rules! impl_sql_history {
                         }
                         Err(e) => return Err(backend(e)),
                     };
-                    let row = match sqlx::query(&self.stmts.template_max_version)
+                    let stored = match sqlx::query(&self.stmts.template_versions)
                         .bind(&id)
-                        .fetch_one(&mut *tx)
+                        .fetch_all(&mut *tx)
                         .await
                     {
-                        Ok(row) => row,
+                        Ok(rows) => match sqlx::query(&self.stmts.meta_select)
+                            .bind(format!("template_hwm:{id}"))
+                            .fetch_optional(&mut *tx)
+                            .await
+                        {
+                            Ok(mark) => Ok((rows, mark)),
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    };
+                    let (rows, mark) = match stored {
+                        Ok(stored) => stored,
                         Err(e) if attempt < sql::CLAIM_ATTEMPTS => {
                             let _ = tx.rollback().await;
                             tracing::debug!(
@@ -7887,7 +8545,25 @@ macro_rules! impl_sql_history {
                             return Err(backend(e));
                         }
                     };
-                    let max: i64 = row.try_get("v").map_err(backend)?;
+                    let mut max: u32 = 0;
+                    for r in &rows {
+                        let v: String = r.try_get("version").map_err(backend)?;
+                        max = max.max(sql::require_stored_num(
+                            &v,
+                            sql::StoredRow::Template,
+                            "version",
+                            &id,
+                        )?);
+                    }
+                    if let Some(mark) = mark {
+                        let v: String = mark.try_get("value").map_err(backend)?;
+                        max = max.max(sql::require_stored_num(
+                            &v,
+                            sql::StoredRow::Template,
+                            "version_high_water_mark",
+                            &id,
+                        )?);
+                    }
                     let latest = match sqlx::query(&self.stmts.template_select_latest)
                         .bind(&id)
                         .fetch_optional(&mut *tx)
@@ -7920,7 +8596,7 @@ macro_rules! impl_sql_history {
                             });
                         }
                     }
-                    let next = (max as u32).saturating_add(1);
+                    let next = max.saturating_add(1);
                     let record = templates::TemplateRecord {
                         id: id.clone(),
                         version: next,
@@ -8070,9 +8746,12 @@ macro_rules! impl_sql_history {
                 let mut out = Vec::with_capacity(rows.len());
                 for r in &rows {
                     let v: String = r.try_get("version").map_err(backend)?;
-                    if let Ok(n) = v.parse::<u32>() {
-                        out.push(n);
-                    }
+                    out.push($crate::serve::history::sql::require_stored_num(
+                        &v,
+                        $crate::serve::history::sql::StoredRow::Template,
+                        "version",
+                        id,
+                    )?);
                 }
                 Ok(out)
             }
@@ -8227,13 +8906,17 @@ macro_rules! impl_sql_history {
                     let tag: String = r.try_get("tag").map_err(backend)?;
                     let version: String = r.try_get("version").map_err(backend)?;
                     let evidence: Option<String> = r.try_get("evidence").map_err(backend)?;
-                    if let Ok(version) = version.parse::<u32>() {
-                        out.push($crate::serve::history::templates::TagRecord {
-                            tag,
-                            version,
-                            evidence,
-                        });
-                    }
+                    let version = $crate::serve::history::sql::require_stored_num(
+                        &version,
+                        $crate::serve::history::sql::StoredRow::Template,
+                        "tag_version",
+                        &format!("{id}:{tag}"),
+                    )?;
+                    out.push($crate::serve::history::templates::TagRecord {
+                        tag,
+                        version,
+                        evidence,
+                    });
                 }
                 Ok(out)
             }
@@ -8330,9 +9013,13 @@ macro_rules! impl_sql_history {
                 for r in &rows {
                     let tag: String = r.try_get("tag").map_err(backend)?;
                     let version: String = r.try_get("version").map_err(backend)?;
-                    if let Ok(n) = version.parse::<u32>() {
-                        out.insert(tag, n);
-                    }
+                    let n = $crate::serve::history::sql::require_stored_num(
+                        &version,
+                        $crate::serve::history::sql::StoredRow::Template,
+                        "tag_version",
+                        &format!("{id}:{tag}"),
+                    )?;
+                    out.insert(tag, n);
                 }
                 Ok(out)
             }
@@ -8417,11 +9104,21 @@ macro_rules! impl_sql_history {
                         Err(_) if attempt < sql::CLAIM_ATTEMPTS => continue,
                         Err(e) => return Err(backend(e)),
                     };
-                    if newest.as_deref() == Some(version.to_string().as_str()) {
+                    let found: Option<u32> = newest
+                        .as_deref()
+                        .map(|raw| {
+                            sql::require_stored_num(
+                                raw,
+                                sql::StoredRow::TemplateLaunch,
+                                "version",
+                                id,
+                            )
+                        })
+                        .transpose()?;
+                    if found == Some(version) {
                         return Ok(None);
                     }
                     if let Some(expected) = expect_stable {
-                        let found = newest.as_deref().and_then(|v| v.parse::<u32>().ok());
                         if found != expected {
                             return Err(HistoryError::LaunchRaced {
                                 id: id.to_string(),
@@ -8516,11 +9213,14 @@ macro_rules! impl_sql_history {
                     let launched_at: String = r.try_get("launched_at").map_err(backend)?;
                     let launched_by: Option<String> = r.try_get("launched_by").map_err(backend)?;
                     let evidence: Option<String> = r.try_get("evidence").map_err(backend)?;
-                    // Skip an unparseable row rather than failing the whole read —
-                    // a corrupt entry must not make a template unusable.
-                    let (Ok(seq), Ok(version)) = (seq.parse::<u32>(), version.parse::<u32>()) else {
-                        continue;
-                    };
+                    let seq: u32 =
+                        sql::require_stored_num(&seq, sql::StoredRow::TemplateLaunch, "seq", id)?;
+                    let version: u32 = sql::require_stored_num(
+                        &version,
+                        sql::StoredRow::TemplateLaunch,
+                        "version",
+                        &format!("{id}#{seq}"),
+                    )?;
                     out.push(templates::LaunchRecord {
                         seq,
                         version,
@@ -8653,14 +9353,17 @@ macro_rules! impl_sql_history {
                 let mut out = Vec::with_capacity(rows.len());
                 let mut broken = std::collections::BTreeSet::new();
                 for r in &rows {
-                    let version: String = r.try_get("version").map_err(backend)?;
+                    let raw: String = r.try_get("version").map_err(backend)?;
                     let body: String = r.try_get("body").map_err(backend)?;
-                    match sql::decode_json(&body, "template test result") {
-                        Ok(t) => out.push(t),
-                        Err(_) => {
-                            if let Ok(v) = version.parse::<u32>() {
-                                broken.insert(v);
-                            }
+                    let Ok(version) = sql::test_result_version(&raw, id) else {
+                        continue;
+                    };
+                    match sql::decode_json::<$crate::serve::history::templates::TemplateTestResult>(
+                        &body, "template test result",
+                    ) {
+                        Ok(result) if result.version == version => out.push(result),
+                        _ => {
+                            broken.insert(version);
                         }
                     }
                 }
@@ -8696,8 +9399,19 @@ macro_rules! impl_sql_history {
                 .map_err(backend)?;
                 let mut out = Vec::with_capacity(rows.len());
                 for r in &rows {
+                    let raw: String = r.try_get("version").map_err(backend)?;
                     let body: String = r.try_get("body").map_err(backend)?;
-                    out.push(sql::decode_json(&body, "template test result")?);
+                    let version = sql::test_result_version(&raw, id)?;
+                    let result = sql::decode_json::<$crate::serve::history::templates::TemplateTestResult>(
+                        &body, "template test result",
+                    )?;
+                    if result.version != version {
+                        return Err($crate::serve::history::HistoryError::BackendClassified {
+                            message: format!("template {id} test result version differs from its row"),
+                            transience: $crate::serve::history::Transience::Permanent,
+                        });
+                    }
+                    out.push(result);
                 }
                 Ok(out)
             }
@@ -8752,9 +9466,12 @@ macro_rules! impl_sql_history {
                 let mut out = Vec::with_capacity(rows.len());
                 for row in rows {
                     let version: String = row.try_get("version").map_err(backend)?;
-                    let Ok(version) = version.parse::<u32>() else {
-                        continue;
-                    };
+                    let version: u32 = sql::require_stored_num(
+                        &version,
+                        sql::StoredRow::TemplateVersionDeprecation,
+                        "version",
+                        id,
+                    )?;
                     let at: String = row.try_get("deprecated_at").map_err(backend)?;
                     out.push(templates::VersionDeprecation {
                         version,
@@ -8894,6 +9611,136 @@ mod tests {
         let row = super::decode_log_ship(columns(&good));
         assert!(row.delivered_at.is_some() && row.lease_expires_at.is_some());
         assert_eq!(row.failing_since.map(super::fmt_ts), Some(good));
+    }
+
+    /// #1126: a sequence reads only in its stored form, and an all-zero one
+    /// is the number 0, not damage.
+    #[test]
+    fn a_stored_sequence_reads_only_in_its_padded_form() {
+        use super::{pad_seq, try_parse_seq};
+        for seq in [0, 1, 42, u64::MAX - 1, u64::MAX] {
+            assert_eq!(try_parse_seq(&pad_seq(seq)), Some(seq));
+        }
+        for raw in [
+            "",
+            "7",
+            "x",
+            "0000000000000000000x",
+            "+0000000000000000007",
+            "99999999999999999999",
+            "000000000000000000007",
+        ] {
+            assert_eq!(try_parse_seq(raw), None, "{raw:?}");
+        }
+    }
+
+    /// #1126: damage is counted under its table and column, a parsed or
+    /// refused value is what the reader asked for, and the refusal is typed
+    /// permanent and shows at most 64 characters of the stored text.
+    #[test]
+    fn a_damaged_number_is_counted_and_a_required_one_is_refused() {
+        use super::{StoredRow, parse_stored_num, parse_stored_seq, require_stored_num};
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let long = "z".repeat(200);
+        let err = metrics::with_local_recorder(&recorder, || {
+            assert_eq!(
+                parse_stored_num::<u32>("12", StoredRow::Shard, "attempt", "unit/a"),
+                Some(12)
+            );
+            assert_eq!(
+                parse_stored_num::<u32>("-1", StoredRow::Shard, "attempt", "unit/a"),
+                None
+            );
+            assert_eq!(
+                parse_stored_num::<i64>("-1", StoredRow::Instance, "clock_offset_ms", "unit"),
+                Some(-1)
+            );
+            assert_eq!(
+                parse_stored_seq("12", StoredRow::RunLog, "seq", "unit-run"),
+                None
+            );
+            assert_eq!(
+                require_stored_num::<u32>("3", StoredRow::Template, "version", "unit-t").unwrap(),
+                3
+            );
+            require_stored_num::<u32>(&long, StoredRow::Template, "version", "unit-t").unwrap_err()
+        });
+        assert!(super::stored_number_damaged(&err), "{err}");
+        assert!(!err.is_retriable());
+        let text = err.to_string();
+        assert!(
+            text.contains("unit-t") && text.contains("version"),
+            "{text}"
+        );
+        assert!(text.contains(&"z".repeat(64)) && !text.contains(&"z".repeat(65)));
+        let counted: std::collections::BTreeMap<String, u64> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "faucet_serve_history_unparseable_values_total")
+            .map(|(key, _, _, v)| {
+                let labels: Vec<_> = key.key().labels().map(|l| l.value().to_string()).collect();
+                match v {
+                    DebugValue::Counter(n) => (labels.join("."), n),
+                    other => panic!("{other:?}"),
+                }
+            })
+            .collect();
+        assert_eq!(counted.len(), 3, "{counted:?}");
+        assert!(counted.values().all(|n| *n == 1), "{counted:?}");
+
+        let labels: std::collections::HashSet<_> = [
+            StoredRow::Shard,
+            StoredRow::RunLog,
+            StoredRow::LogWriter,
+            StoredRow::Schema,
+            StoredRow::Template,
+            StoredRow::Trigger,
+        ]
+        .map(StoredRow::label)
+        .into();
+        assert_eq!(labels.len(), 6);
+    }
+
+    /// #1126: a schema version that is no number is refused with the repair
+    /// statement; an edge ordinal the raise statement would not cast is too.
+    #[test]
+    fn a_damaged_schema_version_or_edge_ordinal_is_refused() {
+        assert_eq!(super::stored_schema_version("10").unwrap(), 10);
+        let err = super::stored_schema_version("1O").unwrap_err();
+        assert!(super::schema_version_damaged(&err) && !err.is_retriable());
+        assert!(!super::schema_too_new(&err));
+        assert!(
+            err.to_string()
+                .contains("UPDATE faucet_serve_schema SET version='<N>' WHERE id='schema'"),
+            "{err}"
+        );
+        assert!(!super::schema_version_damaged(&super::newer_schema_error(
+            99
+        )));
+
+        assert!(super::edge_ordinal_to_raise("unit", "1732700000000").is_ok());
+        for raw in ["", "next", "-1", "1234567890123456789"] {
+            let err = super::edge_ordinal_to_raise("unit", raw).unwrap_err();
+            assert!(err.to_string().contains("trigger 'unit'"), "{err}");
+        }
+    }
+
+    /// #1126: the casts and predicates are total in both dialects.
+    #[test]
+    fn the_sql_number_tests_cover_both_dialects() {
+        use super::{Dialect, add_to_count, is_count, total_cast, valid_seq};
+        assert!(is_count(Dialect::Postgres, "c").contains("~ '^[0-9]{1,18}$'"));
+        assert!(is_count(Dialect::Sqlite, "c").contains("NOT GLOB '*[^0-9]*'"));
+        assert!(total_cast(Dialect::Postgres, "c").ends_with("THEN CAST(c AS BIGINT) ELSE 0 END)"));
+        assert!(total_cast(Dialect::Sqlite, "c").ends_with("THEN CAST(c AS INTEGER) ELSE 0 END)"));
+        let add = add_to_count(Dialect::Postgres, "dropped", "$1::bigint");
+        assert_eq!(add.matches("$1::bigint").count(), 2, "{add}");
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            assert!(valid_seq(dialect, "seq").contains("seq <= '18446744073709551615'"));
+        }
     }
 
     #[test]
