@@ -859,6 +859,53 @@ async fn a_template_with_a_damaged_number_is_refused_not_resolved() {
     assert_eq!(s.template_state("fine").await.unwrap().stable, Some(1));
 }
 
+#[tokio::test]
+async fn template_evidence_requires_the_stored_and_body_versions_to_agree() {
+    use faucet_cli::template_tests::result::{BundleOutcome, TemplateTestResult};
+
+    let db = db().await;
+    let s = &db.store;
+    let record = s.template_register(&draft("evidence")).await.unwrap();
+    let mut result = TemplateTestResult::new(
+        "evidence",
+        record.version,
+        String::new(),
+        BundleOutcome::default(),
+        None,
+    );
+    result.passed = true;
+    s.template_record_test(&result).await.unwrap();
+    assert_eq!(
+        s.template_test_results("evidence", Some(record.version), 1)
+            .await
+            .unwrap(),
+        vec![result]
+    );
+
+    db.damage("UPDATE faucet_template_test_results SET version = '2' WHERE id = 'evidence'")
+        .await;
+    let (results, broken) = s.template_test_results_lenient("evidence").await.unwrap();
+    assert!(results.is_empty());
+    assert_eq!(broken.into_iter().collect::<Vec<_>>(), vec![2]);
+    assert!(
+        s.template_test_results("evidence", Some(2), 1)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("differs from its row")
+    );
+
+    db.damage("UPDATE faucet_template_test_results SET version = '+1' WHERE id = 'evidence'")
+        .await;
+    let (results, broken) = s.template_test_results_lenient("evidence").await.unwrap();
+    assert!(results.is_empty() && broken.is_empty());
+    refused(
+        s.template_test_results("evidence", None, 1).await,
+        "evidence",
+        "'+1'",
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_damaged_version_high_water_mark_refuses_a_new_version() {
     let db = db().await;
