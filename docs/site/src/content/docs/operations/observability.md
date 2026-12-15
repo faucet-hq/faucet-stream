@@ -425,7 +425,7 @@ dropped.
 | `faucet_logs_buffered_bytes` | — | Bytes of those lines. |
 | `faucet_logs_oldest_undelivered_seconds` | — | Age of the oldest undelivered line. |
 | `faucet_logs_shipped_lines_total` | — | Lines the collector acknowledged. |
-| `faucet_logs_dropped_lines_total` | `reason` (`max_age`/`max_bytes`/`max_lines`/`queue_full`/`rejected`) | Lines dropped before delivery. |
+| `faucet_logs_dropped_lines_total` | `reason` (`max_age`/`max_bytes`/`max_lines`/`queue_full`/`rejected`/`position_lost`) | Lines dropped before delivery. `position_lost` (`faucet serve` only): the stored delivery position or a line's stored sequence was unreadable, so the lines were passed over or deleted; they may or may not have been delivered. |
 | `faucet_logs_export_errors_total` | — | Failed export attempts (also `faucet_otel_export_failures_total{signal="logs"}`). |
 | `faucet_logs_local_write_failures_total` | — | Lines that could not be written to the local buffer. |
 

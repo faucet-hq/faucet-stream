@@ -13,6 +13,7 @@ lineage, transform and test crates below.
 Cargo.toml                    — workspace manifest
 crates/
   core/                       — faucet-core: shared types, traits, pipeline, transforms, config
+    tests/fixtures/orc/       — ORC timestamp, writer-zone and decoder regression fixtures
   auth/                       — faucet-auth: shared OAuth2 / token-endpoint providers
   registry/                   — faucet-registry: build any connector from its `type:` name + JSON config, and the shared auth catalog (for embedders; the CLI re-exports it)
   source/                     — source connectors (rest, graphql, xml, grpc, *-cdc, kafka, s3, azure-blob, redshift, clickhouse, pubsub, delta, databricks, iceberg, dynamodb, oracle, oracle-cdc, singer, duckdb, sqs, nats, rabbitmq, sftp, file, feed, …)
@@ -30,6 +31,7 @@ cli/                          — faucet-cli: `faucet` binary, YAML/JSON pipelin
   examples/                   — ready-to-run pipeline YAMLs
   examples/feeds/             — a feeds file for `faucet serve --feeds` and its delivery pipeline
   tests/                      — assert_cmd + wiremock + testcontainers integration tests
+    serve_history_damaged_values.rs — SQLite run-history corruption and repair tests
 hub/                          — Template Hub: sink templates + example source templates
 skills/                       — agent skills (Claude Code / Codex plugin), versioned with faucet-cli
   .claude-plugin/ .codex-plugin/ — plugin manifests (version = faucet-cli)

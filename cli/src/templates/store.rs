@@ -926,12 +926,25 @@ fn unresolved_channel(id: &str, channel: VersionChannel, state: &TemplateState) 
 /// assembling the state per row keeps the list and detail views consistent by
 /// construction rather than by convention.
 pub async fn list_with_state(store: &TemplateStore) -> CliResult<Vec<TemplateSummary>> {
-    let mut out = store
+    let all = store
         .template_list()
         .await
         .map_err(|e| crate::templates::store::registry_err("template registry read", e))?;
-    for summary in &mut out {
-        summary.state = Some(template_state(store, &summary.id).await?);
+    let mut out = Vec::with_capacity(all.len());
+    for mut summary in all {
+        let mut state = match store.template_state(&summary.id).await {
+            Ok(state) => state,
+            Err(e) if crate::serve::history::sql::stored_number_damaged(&e) => continue,
+            Err(e) => {
+                return Err(crate::templates::store::registry_err(
+                    "template registry read",
+                    e,
+                ));
+            }
+        };
+        crate::templates::bundle::annotate(store, &summary.id, &mut state).await?;
+        summary.state = Some(state);
+        out.push(summary);
     }
     Ok(out)
 }

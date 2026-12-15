@@ -14,7 +14,7 @@ use faucet_cli::logship::LogExportStatus;
 use faucet_cli::serve::ServeConfig;
 use faucet_cli::serve::history::memory::MemoryHistory;
 use faucet_cli::serve::history::sqlite::SqliteHistory;
-use faucet_cli::serve::history::{RunHistory, RunLogLine, RunRecord};
+use faucet_cli::serve::history::{RunHistory, RunLogLine, RunRecord, RunStatus};
 use faucet_cli::serve::log_export::{LogExport, seq_at};
 use otlp_mock::{start_grpc, start_http};
 use std::collections::BTreeMap;
@@ -1060,4 +1060,121 @@ async fn a_sealed_runs_stored_notifications_are_unsealed_or_skipped() {
     let sent = hook.received_requests().await.unwrap();
     assert_eq!(sent.len(), 1, "the unsealed channel is notified");
     assert_eq!(sent[0].url.path(), "/sealed-hook");
+}
+
+async fn damage(path: &std::path::Path, sql: &str) {
+    use sqlx::Connection as _;
+    let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let done = sqlx::query(sql).execute(&mut conn).await.unwrap();
+    assert!(done.rows_affected() >= 1, "{sql}");
+}
+
+/// #1126: an unreadable delivery position is neither re-shipped from the
+/// start nor held for ever. Whichever loop sees the row resets it once; the
+/// lines it passes are counted as dropped and the run ships its new lines.
+#[tokio::test]
+async fn an_unreadable_delivery_position_is_reset_and_shipping_resumes() {
+    let (col, ep) = start_grpc().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.db");
+    let h = sqlite(&path, "a", Duration::from_secs(30)).await;
+    let mut cfg = export_config(Some(otel(&ep, faucet_core::OtelProtocol::Grpc)));
+    cfg.log_retention = Duration::from_secs(3600);
+    let ex = LogExport::from_config(&cfg);
+
+    record_run(&h, "high", "p", None).await;
+    h.record_run_logs("high", &lines_at(Duration::from_secs(10), 3, "h"))
+        .await
+        .unwrap();
+    ex.ship_with(&h, Duration::ZERO).await.unwrap();
+    assert_eq!(col.records_where("serve_run_id", "high").len(), 3);
+    damage(
+        &path,
+        "UPDATE faucet_serve_log_ship SET delivered_seq = 'zzz' WHERE run_id = 'high'",
+    )
+    .await;
+    ex.ship_with(&h, Duration::ZERO).await.unwrap();
+    assert_eq!(
+        col.records_where("serve_run_id", "high").len(),
+        3,
+        "nothing is shipped again"
+    );
+    assert!(h.log_ship_row("high").await.unwrap().unwrap().damaged);
+    let mut rec = h.get("high").await.unwrap().unwrap();
+    rec.status = RunStatus::Completed;
+    h.upsert(&rec).await.unwrap();
+    h.log_ship_writer_done("high").await.unwrap();
+    let m = ex.maintain(&h).await.unwrap();
+    assert_eq!(m.dropped_position_lost, 3);
+    assert_eq!(m.purged, 0, "the passed lines wait for retention");
+    let row = h.log_ship_row("high").await.unwrap().unwrap();
+    assert!(!row.damaged && row.owner.is_none());
+    assert_eq!((row.dropped, row.notified_drop), (3, true));
+    h.record_run_logs("high", &lines_at(Duration::ZERO, 2, "new"))
+        .await
+        .unwrap();
+    ex.ship_with(&h, Duration::ZERO).await.unwrap();
+    assert_eq!(col.records_where("serve_run_id", "high").len(), 5);
+    let rec = h.get("high").await.unwrap().unwrap();
+    let v = ex.view(&h, &rec).await;
+    assert_eq!((v.dropped_lines, v.pending_lines), (3, 0));
+
+    record_run(&h, "low", "p", None).await;
+    h.record_run_logs("low", &lines_at(Duration::from_secs(10), 2, "l"))
+        .await
+        .unwrap();
+    damage(
+        &path,
+        "UPDATE faucet_serve_log_ship SET delivered_seq = '!' WHERE run_id = 'low'",
+    )
+    .await;
+    ex.ship_with(&h, Duration::ZERO).await.unwrap();
+    assert!(
+        col.records_where("serve_run_id", "low").is_empty(),
+        "lines of unknown delivery are not sent again"
+    );
+    let row = h.log_ship_row("low").await.unwrap().unwrap();
+    assert_eq!((row.damaged, row.dropped), (true, 0));
+    h.log_ship_writer_done("low").await.unwrap();
+    assert_eq!(ex.maintain(&h).await.unwrap().dropped_position_lost, 0);
+    let mut rec = h.get("low").await.unwrap().unwrap();
+    rec.status = RunStatus::Completed;
+    h.upsert(&rec).await.unwrap();
+    ex.ship_with(&h, Duration::ZERO).await.unwrap();
+    let row = h.log_ship_row("low").await.unwrap().unwrap();
+    assert_eq!((row.damaged, row.dropped), (false, 2));
+    assert_eq!(ex.maintain(&h).await.unwrap().dropped_position_lost, 0);
+}
+
+/// #1126: a line whose stored sequence is unreadable is never exported; the
+/// retention pass deletes and counts it, and the readable lines ship.
+#[tokio::test]
+async fn lines_with_an_unreadable_sequence_are_dropped_and_the_rest_ship() {
+    let (col, ep) = start_grpc().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.db");
+    let h = sqlite(&path, "a", Duration::from_secs(30)).await;
+    let cfg = export_config(Some(otel(&ep, faucet_core::OtelProtocol::Grpc)));
+    let ex = LogExport::from_config(&cfg);
+    record_run(&h, "mix", "p", None).await;
+    let lines = lines_at(Duration::from_secs(10), 4, "m");
+    h.record_run_logs("mix", &lines).await.unwrap();
+    damage(
+        &path,
+        &format!(
+            "UPDATE faucet_serve_run_logs SET seq = 'not-a-seq' WHERE run_id = 'mix' AND seq = '{:020}'",
+            lines[1].seq
+        ),
+    )
+    .await;
+    ex.ship_with(&h, Duration::ZERO).await.unwrap();
+    assert_eq!(col.records_where("serve_run_id", "mix").len(), 3);
+    let rec = h.get("mix").await.unwrap().unwrap();
+    assert_eq!(ex.view(&h, &rec).await.pending_lines, 0);
+    let m = ex.maintain(&h).await.unwrap();
+    assert_eq!((m.dropped_position_lost, m.purged), (1, 1));
+    assert_eq!(h.log_ship_row("mix").await.unwrap().unwrap().dropped, 1);
+    assert_eq!(ex.maintain(&h).await.unwrap().dropped_position_lost, 0);
 }

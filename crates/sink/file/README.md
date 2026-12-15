@@ -131,7 +131,8 @@ from RFC 3339 text or epoch numbers), `decimal` (precision 1–38). With a schem
 the file has exactly those columns and never widens: a record field the schema
 does not name fails the write naming it, a value that does not fit its type
 fails naming the column, and a non-nullable column that is missing fails. On
-the columnar path batches are cast to the schema.
+the columnar path batches are cast to the schema. An integer column rejects a
+fractional float or decimal and names the column.
 
 ## Encryption
 

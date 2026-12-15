@@ -692,6 +692,15 @@ impl RunHistory for FallbackHistory {
     async fn log_ship_release(&self, run_id: &str) -> Result<(), HistoryError> {
         via!(self, p => p.log_ship_release(run_id), f => f.log_ship_release(run_id))
     }
+    async fn log_ship_repair(
+        &self,
+        run_id: &str,
+    ) -> Result<crate::serve::history::LogShipRepair, HistoryError> {
+        via!(self, p => p.log_ship_repair(run_id), f => f.log_ship_repair(run_id))
+    }
+    async fn delete_damaged_run_logs(&self, run_id: &str) -> Result<u64, HistoryError> {
+        via!(self, p => p.delete_damaged_run_logs(run_id), f => f.delete_damaged_run_logs(run_id))
+    }
     async fn log_ship_add_dropped(&self, run_id: &str, n: u64) -> Result<(), HistoryError> {
         via!(self, p => p.log_ship_add_dropped(run_id, n), f => f.log_ship_add_dropped(run_id, n))
     }

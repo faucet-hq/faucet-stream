@@ -358,6 +358,23 @@ a file with a writer whose zone is an IANA name (`America/Los_Angeles`, `UTC`).
 A file that damages the reader in another way fails with an error too, never a
 crash, and emits no partial stripe.
 
+### Timestamps at the edge of the range
+
+A `timestamp` column is read with nanosecond precision, which covers
+1677-09-21 to 2262-04-11. A value outside that range fails the read. That
+includes a value whose wall time in the writer's zone falls outside it while
+the instant itself does not: the ORC reader would return NULL for such a value,
+so faucet checks every batch that has a null timestamp against a second decode
+of the same rows and stops with an error naming the column and its location.
+
+```text
+orc: timestamp column "expires_at", row 1500: its wall time in the writer time zone (Asia/Shanghai) is outside the range a nanosecond timestamp can hold …
+```
+
+The second decoder opens only if a projected timestamp contains a null in a
+file written with a nonzero-offset zone. It reads the affected root columns
+and can hold a second stripe’s projected data while checking a batch.
+
 ## The columnar path for Avro and ORC
 
 Both formats decode to Arrow `RecordBatch`es. On S3, GCS, Azure Blob, SFTP and

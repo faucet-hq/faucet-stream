@@ -21,3 +21,35 @@ zones = pa.table({
     "at": pa.array([datetime.datetime(2024, 2, 29, 12, 0, 0)] * n, pa.timestamp("ns")),
 })
 orc.write_table(zones, "zones.orc", compression="uncompressed", stripe_size=1, batch_size=1024)
+
+# extremes.orc: two stripes, uncompressed (the tests patch the writer zone as
+# for zones.orc). Row 1500 holds a wall time just past the nanosecond range
+# (`hi`, `nested`, `listed`, `mapped`) or just before it (`lo`); every seventh
+# row is null.
+row = 1500
+ok = datetime.datetime(2024, 2, 29, 12, 0, 0)
+past_max = datetime.datetime(2262, 4, 12, 3, 0, 0)
+before_min = datetime.datetime(1677, 9, 20, 22, 0, 0)
+
+
+def col(limit, typ):
+    return pa.array([None if i % 7 == 3 else (limit if i == row else ok) for i in range(n)], typ)
+
+
+us = pa.timestamp("us")
+plain = col(ok, pa.timestamp("ns"))
+hi = col(past_max, us)
+lo = col(before_min, us)
+nested = pa.StructArray.from_arrays([hi], names=["at"])
+listed = pa.array([None if i % 7 == 3 else [past_max if i == row else ok, None] for i in range(n)], pa.list_(us))
+mapped = pa.array([None if i % 7 == 3 else [("k", past_max if i == row else ok)] for i in range(n)], pa.map_(pa.string(), us))
+table = pa.table({
+    "id": pa.array(range(n), pa.int64()),
+    "plain": plain,
+    "hi": hi,
+    "lo": lo,
+    "nested": nested,
+    "listed": listed,
+    "mapped": mapped,
+})
+orc.write_table(table, "extremes.orc", compression="uncompressed", stripe_size=1, batch_size=1024)

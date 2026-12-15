@@ -676,6 +676,33 @@ start or heartbeat time of a cluster member. Each read of a damaged value is
 counted in `faucet_serve_history_unparseable_timestamps_total{table}` and the
 row is named once in the server log (WARN).
 
+A stored number that is no number (#1126) is handled the same way: it is never
+read as 0 when 0 would cause a side effect, it is named once in the server log
+(WARN, with the table, row, column and the first 64 redacted characters) and
+each read is counted in
+`faucet_serve_history_unparseable_values_total{table,column}`. An absent value
+is not damage and keeps its default. What each one reads as:
+
+| Stored value | When it is no number |
+|---|---|
+| A run's log-delivery position | After the run and its log writers settle, the server holding the delivery lease resets it once to the newest buffered line. The age and size limits apply while delivery waits. The lines up to there are counted as dropped (`faucet_logs_dropped_lines_total{reason="position_lost"}`, the run's `dropped_lines`): they may or may not have reached the collector. Lines captured afterwards ship as usual. The run is not re-shipped from its first line. |
+| A run's highest captured log sequence | Recomputed from the buffered lines. |
+| A run's dropped-line count | Shown as 0; the next drop replaces the stored text with its own count. |
+| A log-delivery lease time | Cleared, so another server can take the run. |
+| A log writer's persisted position | Holds the run's log delivery until that writer records its position again, finishes or goes stale (120 s). |
+| A buffered log line's sequence | The line is not shown or exported; the retention pass deletes it and counts it as dropped (`position_lost`). |
+| A shard's attempt count | The shard is failed when its lease expires, not retried. |
+| A cluster member's state format, concurrency, in-flight count or clock offset | 0 (absent for the clock offset). While a member's state format reads 0, runs keep writing state in the format every member reads; the member's next heartbeat rewrites the row. |
+| A catalogued dataset's record count for one run | That point is left out of the dataset's statistics. |
+| A template's version, channel, launch or version-deprecation number, or its version high-water mark | Reads of that template fail with an error naming the row, the column and the stored text, and no new version or launch is written for it. Listings leave the template out and show the others. Repair or delete the row. |
+| A trigger's edge ordinal | The edge is not raised and the fire fails with an error naming the trigger. |
+| The schema version (`faucet_serve_schema`, row `schema`) | The server refuses to start, with the stored text and the statement that repairs it (`UPDATE faucet_serve_schema SET version='<N>' WHERE id='schema'`, `N` being the schema version of the newest release that wrote the database). It never starts on in-memory history instead. |
+| The oldest readable schema version (row `min_readable`) | Rewritten at startup. |
+
+A sequence column (`total_seq`, `delivered_seq`, a line's `seq`, a writer's
+`persisted_seq`) is readable only in its stored 20-digit form, because the
+server compares these columns as text.
+
 ### One order of checks for every operation
 
 Every endpoint, MCP tool, trigger fire and approved change request that loads
@@ -2082,6 +2109,10 @@ tick's upkeep still running), `faucet_serve_history_call_timeouts_total`
 timestamp that is no timestamp; `table` is one of `audit`,
 `template_launches`, `template_deprecations`,
 `template_version_deprecations`, `log_ship`, `catalog_stats`, `instances`),
+`faucet_serve_history_unparseable_values_total{table,column}` (reads of a
+stored number that is no number; `table` is one of `log_ship`, `log_writers`,
+`run_logs`, `shards`, `instances`, `catalog_stats`, `schema`, `templates`,
+`template_launches`, `template_version_deprecations`, `trigger_edges`),
 `faucet_serve_policy_merge_failures_total{tenant}` (a tenant's policy no
 longer merges with the server's; its runs are refused) and
 `faucet_serve_history_unreachable` (the last
