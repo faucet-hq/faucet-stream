@@ -44,7 +44,7 @@ jobs:
     outputs:
       release: ${{ steps.detect.outputs.release }}
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - id: detect
@@ -79,7 +79,7 @@ jobs:
       group: release-plz-pr-${{ github.ref }}
       cancel-in-progress: false
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Checkout
@@ -89,7 +89,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
 
@@ -104,7 +104,7 @@ jobs:
 
       - name: Run release-plz
         id: release-plz
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release-pr
           config: release-plz.toml
@@ -169,7 +169,7 @@ jobs:
       group: release-plz-release-${{ github.ref }}
       cancel-in-progress: false
     steps:
-      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Checkout
@@ -179,7 +179,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
 
@@ -223,7 +223,7 @@ jobs:
       - name: Publish to crates.io (first attempt)
         id: publish1
         continue-on-error: true
-        uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release
           config: release-plz.toml
