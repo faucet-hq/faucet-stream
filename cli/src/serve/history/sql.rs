@@ -2138,16 +2138,16 @@ impl Stmts {
                 .into(),
             log_ship_select_all: LOG_SHIP_SELECT.into(),
             log_ship_select_pending: format!(
-                "{LOG_SHIP_SELECT} WHERE delivered_seq IS NULL OR total_seq > delivered_seq
+                "{LOG_SHIP_SELECT} WHERE delivered_seq IS NULL OR total_seq > delivered_seq \
                 OR NOT ({}) OR NOT ({})",
                 valid_seq(Dialect::Postgres, "delivered_seq"),
                 valid_seq(Dialect::Postgres, "total_seq"),
             ),
             log_ship_select_one: format!("{LOG_SHIP_SELECT} WHERE run_id = $1"),
-            log_ship_lock: "SELECT lease_expires_at FROM faucet_serve_log_ship
+            log_ship_lock: "SELECT lease_expires_at FROM faucet_serve_log_ship \
                 WHERE run_id = $1 AND owner = $2 FOR UPDATE"
                 .into(),
-            log_ship_active_run: "SELECT 1 FROM faucet_serve_runs WHERE run_id = $1
+            log_ship_active_run: "SELECT 1 FROM faucet_serve_runs WHERE run_id = $1 \
                 AND status NOT IN ('completed', 'failed', 'cancelled')"
                 .into(),
             log_ship_claim: "UPDATE faucet_serve_log_ship SET owner = $1, lease_expires_at = $2 \
@@ -2925,16 +2925,16 @@ impl Stmts {
                 .into(),
             log_ship_select_all: LOG_SHIP_SELECT.into(),
             log_ship_select_pending: format!(
-                "{LOG_SHIP_SELECT} WHERE delivered_seq IS NULL OR total_seq > delivered_seq
+                "{LOG_SHIP_SELECT} WHERE delivered_seq IS NULL OR total_seq > delivered_seq \
                 OR NOT ({}) OR NOT ({})",
                 valid_seq(Dialect::Sqlite, "delivered_seq"),
                 valid_seq(Dialect::Sqlite, "total_seq"),
             ),
             log_ship_select_one: format!("{LOG_SHIP_SELECT} WHERE run_id = ?"),
-            log_ship_lock: "SELECT lease_expires_at FROM faucet_serve_log_ship
+            log_ship_lock: "SELECT lease_expires_at FROM faucet_serve_log_ship \
                 WHERE run_id = ? AND owner = ?"
                 .into(),
-            log_ship_active_run: "SELECT 1 FROM faucet_serve_runs WHERE run_id = ?
+            log_ship_active_run: "SELECT 1 FROM faucet_serve_runs WHERE run_id = ? \
                 AND status NOT IN ('completed', 'failed', 'cancelled')"
                 .into(),
             log_ship_claim: "UPDATE faucet_serve_log_ship SET owner = ?, lease_expires_at = ? \
@@ -9736,8 +9736,14 @@ mod tests {
         assert!(is_count(Dialect::Sqlite, "c").contains("NOT GLOB '*[^0-9]*'"));
         assert!(total_cast(Dialect::Postgres, "c").ends_with("THEN CAST(c AS BIGINT) ELSE 0 END)"));
         assert!(total_cast(Dialect::Sqlite, "c").ends_with("THEN CAST(c AS INTEGER) ELSE 0 END)"));
-        let add = add_to_count(Dialect::Postgres, "dropped", "$1::bigint");
-        assert_eq!(add.matches("$1::bigint").count(), 2, "{add}");
+        for (dialect, param, cap) in [
+            (Dialect::Postgres, "$1::bigint", "LEAST("),
+            (Dialect::Sqlite, "?1", "MIN("),
+        ] {
+            let add = add_to_count(dialect, "dropped", param);
+            assert_eq!(add.matches(param).count(), 1, "{add}");
+            assert_eq!(add.matches(cap).count(), 2, "{add}");
+        }
         for dialect in [Dialect::Postgres, Dialect::Sqlite] {
             assert!(valid_seq(dialect, "seq").contains("seq <= '18446744073709551615'"));
         }

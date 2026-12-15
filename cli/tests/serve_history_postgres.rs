@@ -1183,10 +1183,11 @@ async fn postgres_statements_survive_damaged_stored_numbers() {
             .await
             .unwrap()
     );
-    assert!(!h.log_ship_repair("dp").await.unwrap().position_reset);
+    let while_writing = h.log_ship_repair("dp").await.unwrap();
+    assert!(!while_writing.position_reset && while_writing.total_reset);
     h.log_ship_writer_done("dp").await.unwrap();
     let done = h.log_ship_repair("dp").await.unwrap();
-    assert!(done.position_reset && done.total_reset);
+    assert!(done.position_reset && !done.total_reset);
     assert_eq!(done.lost_lines, 3);
     let row = h.log_ship_row("dp").await.unwrap().unwrap();
     assert_eq!(
