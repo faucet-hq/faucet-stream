@@ -1,0 +1,332 @@
+use crate::error::FaucetError;
+use apache_avro::Schema;
+use apache_avro::schema::{NamesRef, NamespaceRef, RecordField, RecordSchema, ResolvedSchema};
+use std::collections::HashSet;
+
+const MAX_COMPARISONS: usize = 65_536;
+const MAX_DEPTH: usize = 128;
+
+pub(super) fn check(writer: &Schema, reader: &Schema) -> Result<(), FaucetError> {
+    if writer == reader {
+        return Ok(());
+    }
+    let reader_refs = ResolvedSchema::new(reader).map_err(resolve_error)?;
+    let writer_refs = ResolvedSchema::new(writer)
+        .or_else(|_| {
+            ResolvedSchema::new_with_known_schemata(vec![writer], None, reader_refs.get_names())
+        })
+        .map_err(resolve_error)?;
+    AvroComparison {
+        reader_refs: reader_refs.get_names(),
+        writer_refs: writer_refs.get_names(),
+        seen_records: HashSet::new(),
+        comparisons: 0,
+    }
+    .visit(
+        SchemaNode::root(writer),
+        SchemaNode::root(reader),
+        "",
+        false,
+        0,
+    )
+}
+
+fn resolve_error(error: apache_avro::Error) -> FaucetError {
+    FaucetError::Source(format!("cannot compare the Avro schemas: {error}"))
+}
+
+fn field_loss(path: &str) -> FaucetError {
+    FaucetError::Source(format!(
+        "Avro field `{path}` could be dropped by the inferred reader schema. \
+         Set `avro.schema` to a reader schema that includes it"
+    ))
+}
+
+fn field_named<'a>(record: &'a RecordSchema, name: &str) -> Option<&'a RecordField> {
+    let field = &record.fields[*record.lookup.get(name)?];
+    if field.name == name {
+        Some(field)
+    } else {
+        record.fields.iter().find(|field| field.name == name)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SchemaNode<'a> {
+    schema: &'a Schema,
+    namespace: NamespaceRef<'a>,
+}
+
+impl<'a> SchemaNode<'a> {
+    fn root(schema: &'a Schema) -> Self {
+        Self {
+            schema,
+            namespace: schema.namespace(),
+        }
+    }
+
+    fn child(self, schema: &'a Schema) -> Self {
+        Self {
+            schema,
+            namespace: schema.namespace().or(self.namespace),
+        }
+    }
+
+    fn resolve(self, refs: &NamesRef<'a>, fallback: &NamesRef<'a>) -> Result<Self, FaucetError> {
+        let Schema::Ref { name } = self.schema else {
+            return Ok(self);
+        };
+        let name = name.fully_qualified_name(self.namespace);
+        refs.get(name.as_ref())
+            .or_else(|| fallback.get(name.as_ref()))
+            .map(|schema| self.child(schema))
+            .ok_or_else(|| FaucetError::Source(format!("unresolved Avro schema reference {name}")))
+    }
+}
+
+struct AvroComparison<'a> {
+    reader_refs: &'a NamesRef<'a>,
+    writer_refs: &'a NamesRef<'a>,
+    seen_records: HashSet<(*const Schema, *const Schema)>,
+    comparisons: usize,
+}
+
+impl<'a> AvroComparison<'a> {
+    fn visit(
+        &mut self,
+        writer: SchemaNode<'a>,
+        reader: SchemaNode<'a>,
+        path: &str,
+        reader_union_branch: bool,
+        depth: usize,
+    ) -> Result<(), FaucetError> {
+        self.comparisons += 1;
+        if self.comparisons > MAX_COMPARISONS || depth > MAX_DEPTH {
+            return Err(FaucetError::Source(
+                "inferred Avro schema comparison exceeded its limit. Set `avro.schema` explicitly"
+                    .into(),
+            ));
+        }
+        let writer = writer.resolve(self.writer_refs, self.reader_refs)?;
+        let reader = reader.resolve(self.reader_refs, self.reader_refs)?;
+        let next = depth + 1;
+
+        match (writer.schema, reader.schema) {
+            (Schema::Union(union), _) => {
+                for schema in union.variants() {
+                    self.visit(
+                        writer.child(schema),
+                        reader,
+                        path,
+                        reader_union_branch,
+                        next,
+                    )?;
+                }
+            }
+            (_, Schema::Union(union)) => {
+                for schema in union.variants() {
+                    let branch = reader
+                        .child(schema)
+                        .resolve(self.reader_refs, self.reader_refs)?;
+                    self.visit(writer, branch, path, true, next)?;
+                    if matches!(
+                        writer.schema,
+                        Schema::Record(_) | Schema::Map(_) | Schema::Array(_)
+                    ) && writer.schema == branch.schema
+                        && exact_value_shape(branch.schema, next)
+                    {
+                        break;
+                    }
+                }
+            }
+            (Schema::Record(w), Schema::Record(r)) => {
+                if reader_union_branch
+                    && r.fields.iter().any(|field| {
+                        field.default.is_none() && field_named(w, &field.name).is_none()
+                    })
+                {
+                    return Ok(());
+                }
+                if self.seen_records.insert((
+                    std::ptr::from_ref(writer.schema),
+                    std::ptr::from_ref(reader.schema),
+                )) {
+                    for field in &w.fields {
+                        let field_path = if path.is_empty() {
+                            field.name.clone()
+                        } else {
+                            format!("{path}.{}", field.name)
+                        };
+                        let Some(reader_field) = field_named(r, &field.name) else {
+                            return Err(field_loss(&field_path));
+                        };
+                        self.visit(
+                            writer.child(&field.schema),
+                            reader.child(&reader_field.schema),
+                            &field_path,
+                            false,
+                            next,
+                        )?;
+                    }
+                }
+            }
+            (Schema::Array(w), Schema::Array(r)) => {
+                self.visit(
+                    writer.child(&w.items),
+                    reader.child(&r.items),
+                    &format!("{path}[]"),
+                    false,
+                    next,
+                )?;
+            }
+            (Schema::Map(w), Schema::Map(r)) => {
+                self.visit(
+                    writer.child(&w.types),
+                    reader.child(&r.types),
+                    &format!("{path}{{}}"),
+                    false,
+                    next,
+                )?;
+            }
+            (Schema::Map(_), Schema::Record(_)) => return Err(field_loss(&format!("{path}{{}}"))),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn exact_value_shape(schema: &Schema, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    match schema {
+        Schema::Null
+        | Schema::Boolean
+        | Schema::Int
+        | Schema::Long
+        | Schema::Float
+        | Schema::Double
+        | Schema::String
+        | Schema::Bytes => true,
+        Schema::Array(array) => exact_value_shape(&array.items, depth + 1),
+        Schema::Map(map) => exact_value_shape(&map.types, depth + 1),
+        Schema::Record(record) => record
+            .fields
+            .iter()
+            .all(|field| exact_value_shape(&field.schema, depth + 1)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema(json: &str) -> Schema {
+        Schema::parse_str(json).unwrap()
+    }
+
+    #[test]
+    fn recursive_records_are_compared_in_their_own_namespaces() {
+        let writer = schema(
+            r#"{"type":"record","name":"example.Root","fields":[
+            {"name":"head","type":{"type":"record","name":"Node","fields":[
+                {"name":"next","type":["null","Node"],"default":null},
+                {"name":"value","type":"int"}
+            ]}},
+            {"name":"another","type":"Node"}
+        ]}"#,
+        );
+        let wider_reader = schema(
+            r#"{"type":"record","name":"example.Root","fields":[
+            {"name":"head","type":{"type":"record","name":"Node","fields":[
+                {"name":"value","type":"long"},
+                {"name":"next","type":["Node","null"],"default":null},
+                {"name":"label","type":"string","default":""}
+            ]}},
+            {"name":"another","type":"Node"}
+        ]}"#,
+        );
+        check(&writer, &wider_reader).unwrap();
+        let error = check(&wider_reader, &writer).unwrap_err().to_string();
+        assert!(error.contains("head.label"), "{error}");
+    }
+
+    #[test]
+    fn an_earlier_compatible_union_record_can_drop_fields() {
+        let writer = schema(
+            r#"{"type":"record","name":"Root","fields":[
+            {"name":"item","type":{"type":"record","name":"Full","fields":[
+                {"name":"id","type":"long"},{"name":"value","type":"string"}
+            ]}}
+        ]}"#,
+        );
+        let reader = schema(
+            r#"{"type":"record","name":"Root","fields":[
+            {"name":"item","type":[
+                {"type":"record","name":"Short","fields":[{"name":"id","type":"long"}]},
+                {"type":"record","name":"Full","fields":[
+                    {"name":"id","type":"long"},{"name":"value","type":"string"}
+                ]}
+            ]}
+        ]}"#,
+        );
+        let error = check(&writer, &reader).unwrap_err().to_string();
+        assert!(error.contains("item.value"), "{error}");
+    }
+
+    #[test]
+    fn an_inapplicable_union_record_does_not_prevent_resolution() {
+        let writer =
+            schema(r#"{"type":"record","name":"A","fields":[{"name":"id","type":"int"}]}"#);
+        let reader = schema(
+            r#"[
+            {"type":"record","name":"B","fields":[{"name":"label","type":"string"}]},
+            {"type":"record","name":"A","fields":[{"name":"id","type":"long"}]}
+        ]"#,
+        );
+        check(&writer, &reader).unwrap();
+    }
+
+    #[test]
+    fn a_defaulted_alias_does_not_preserve_the_original_field() {
+        let writer =
+            schema(r#"{"type":"record","name":"R","fields":[{"name":"id","type":"int"}]}"#);
+        let reader = schema(
+            r#"{"type":"record","name":"R","fields":[
+            {"name":"other","aliases":["id"],"type":"int","default":0}
+        ]}"#,
+        );
+        let error = check(&writer, &reader).unwrap_err().to_string();
+        assert!(error.contains("`id`"), "{error}");
+    }
+
+    #[test]
+    fn a_guaranteed_union_branch_excludes_later_projections() {
+        let writer = schema(r#"{"type":"map","values":"long"}"#);
+        let reader = schema(
+            r#"[
+            {"type":"map","values":"long"},
+            {"type":"record","name":"Empty","fields":[]}
+        ]"#,
+        );
+        check(&writer, &reader).unwrap();
+    }
+
+    #[test]
+    fn map_keys_and_fields_in_map_values_are_never_dropped() {
+        let writer = schema(
+            r#"{"type":"map","values":{
+            "type":"record","name":"Item","fields":[{"name":"id","type":"int"}]
+        }}"#,
+        );
+        let reader =
+            schema(r#"{"type":"map","values":{"type":"record","name":"Item","fields":[]}}"#);
+        let error = check(&writer, &reader).unwrap_err().to_string();
+        assert!(error.contains("`{}.id`"), "{error}");
+
+        let reader = schema(r#"{"type":"record","name":"Empty","fields":[]}"#);
+        let error = check(&writer, &reader).unwrap_err().to_string();
+        assert!(error.contains("`{}`"), "{error}");
+    }
+}

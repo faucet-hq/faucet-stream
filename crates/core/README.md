@@ -1004,6 +1004,10 @@ wrapper with `faucet_conformance::forwarding::assert_sink_forwards_every_hook` /
 
 ## Feature flags
 
+For Avro reads across files, `ContainerDecoder` checks the inferred reader
+schema for fields that could be dropped at any depth. An explicit
+`avro.schema` enables the projection that it declares.
+
 Defaults: `transform-flatten`, `transform-rename-keys`, `transform-keys-case`.
 
 | Feature | Enables |

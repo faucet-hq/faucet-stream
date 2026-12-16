@@ -198,7 +198,8 @@ pub(crate) fn read_with<R: std::io::Read>(
         super::avro_bound::Bounded::new(reader, max_decoded_bytes, reader_schema, failure.clone());
     let builder = apache_avro::Reader::builder(reader);
     let r = match reader_schema {
-        Some(s) => builder.reader_schema(s).build(),
+        // Decode named references against the writer before applying the reader schema.
+        Some(s) => builder.schemata(Vec::new()).reader_schema(s).build(),
         None => builder.build(),
     }
     .map_err(|e| refusal(e, "avro header"))?;

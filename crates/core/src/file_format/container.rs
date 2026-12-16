@@ -9,9 +9,8 @@
 //!   schema, is the reader schema for every file. A later file written with an
 //!   evolved schema is resolved against it (fields it lacks take their
 //!   defaults); a file that cannot be resolved fails with an error naming both
-//!   files. Without a configured schema, a later file that adds top-level
-//!   fields fails too, naming them, rather than having them dropped for the
-//!   whole run.
+//!   files. Without a configured schema, a later file that adds fields at any
+//!   depth fails before decoding its records if the reader could discard them.
 //! - **ORC** — the first file's (projected) Arrow schema is the reference; a
 //!   file whose schema differs fails with an error naming both files.
 //!
@@ -27,6 +26,9 @@
 use super::{FileFormat, FormatOptions};
 use crate::error::FaucetError;
 use serde_json::Value;
+
+#[cfg(feature = "file-format-avro")]
+mod avro_schema;
 
 /// Where one container file's bytes come from.
 #[derive(Debug)]
@@ -189,6 +191,7 @@ impl ContainerDecoder {
                         f,
                     )
                 });
+                drop(check);
                 self.finish_avro(name, reader_schema, result)
             }
             #[cfg(feature = "file-format-orc")]
@@ -247,6 +250,7 @@ impl ContainerDecoder {
                     )
                 });
                 let arrow = result.as_ref().ok().map(|(_, a)| a.clone());
+                drop(check);
                 self.finish_avro(name, reader_schema, result.map(|(s, _)| s))?;
                 Ok(arrow.expect("finish_avro succeeded only on Ok"))
             }
@@ -264,40 +268,16 @@ impl ContainerDecoder {
         }
     }
 
-    /// When the reader schema is the first file's writer schema (no
-    /// configured `avro.schema`), refuse a later file whose writer schema has
-    /// top-level fields the anchor lacks: Avro resolution would silently drop
-    /// them for the whole run (CORE-38).
     #[cfg(feature = "file-format-avro")]
     #[allow(clippy::type_complexity)]
-    fn avro_writer_check(&self) -> Option<Box<super::avro::WriterCheck<'static>>> {
+    fn avro_writer_check(&self) -> Option<Box<super::avro::WriterCheck<'_>>> {
         if self.configured {
             return None;
         }
         let Some((_, Anchor::Avro(anchor))) = &self.anchor else {
             return None;
         };
-        let known: std::collections::HashSet<String> =
-            record_field_names(anchor).into_iter().collect();
-        Some(Box::new(move |writer: &apache_avro::Schema| {
-            let extra: Vec<String> = record_field_names(writer)
-                .into_iter()
-                .filter(|n| !known.contains(n))
-                .collect();
-            if extra.is_empty() {
-                Ok(())
-            } else {
-                Err(FaucetError::Source(format!(
-                    "it has field(s) {} the reader schema lacks, which would be dropped — \
-                     set `avro.schema` to a reader schema that includes them",
-                    extra
-                        .iter()
-                        .map(|n| format!("`{n}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )))
-            }
-        }))
+        Some(Box::new(move |writer| avro_schema::check(writer, anchor)))
     }
 
     #[cfg(feature = "file-format-avro")]
@@ -401,14 +381,6 @@ where
             }
         }
     })
-}
-
-#[cfg(feature = "file-format-avro")]
-fn record_field_names(schema: &apache_avro::Schema) -> Vec<String> {
-    match schema {
-        apache_avro::Schema::Record(r) => r.fields.iter().map(|f| f.name.clone()).collect(),
-        _ => Vec::new(),
-    }
 }
 
 #[cfg(feature = "file-format-avro")]
@@ -676,6 +648,126 @@ mod tests {
             .expect_err("conflict");
         let msg = err.to_string();
         assert!(msg.contains("c.avro") && msg.contains("a.avro"), "{msg}");
+    }
+
+    #[cfg(feature = "file-format-avro")]
+    #[test]
+    fn inferred_avro_rejects_nested_fields_before_emitting() {
+        let first = avro(&[json!({"items": [{"id": 1}]})]);
+        let later = avro(&[json!({"items": [{"id": 2, "extra": "present"}]})]);
+
+        let mut rows = ContainerDecoder::new(FileFormat::Avro, &FormatOptions::default()).unwrap();
+        rows.decode_all("first.avro", FileInput::Bytes(first.clone()))
+            .unwrap();
+        let error = rows
+            .records(
+                "later.avro",
+                FileInput::Bytes(later.clone()),
+                1,
+                &mut |_| panic!("emitted a projected row"),
+            )
+            .unwrap_err();
+        let message = error.to_string();
+        for expected in ["first.avro", "later.avro", "items[].extra", "avro.schema"] {
+            assert!(message.contains(expected), "{message}");
+        }
+
+        #[cfg(feature = "arrow")]
+        {
+            let mut batches =
+                ContainerDecoder::new(FileFormat::Avro, &FormatOptions::default()).unwrap();
+            batches
+                .decode_batches("first.avro", FileInput::Bytes(first), 1)
+                .unwrap();
+            let error = batches
+                .batches("later.avro", FileInput::Bytes(later), 1, &mut |_| {
+                    panic!("emitted a projected batch")
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[cfg(feature = "file-format-avro")]
+    #[test]
+    fn an_explicit_avro_reader_can_project_nested_fields() {
+        let opts = FormatOptions {
+            avro: super::super::AvroOptions {
+                schema: Some(json!({
+                    "type": "record", "name": "faucet_record",
+                    "fields": [{
+                        "name": "items",
+                        "type": {"type": "array", "items": {
+                            "type": "record", "name": "item",
+                            "fields": [{"name": "id", "type": "long"}]
+                        }}
+                    }]
+                })),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut decoder = ContainerDecoder::new(FileFormat::Avro, &opts).unwrap();
+        let rows = decoder
+            .decode_all(
+                "project.avro",
+                FileInput::Bytes(avro(&[json!({"items": [{"id": 1, "extra": true}]})])),
+            )
+            .unwrap();
+        assert_eq!(rows, vec![json!({"items": [{"id": 1}]})]);
+    }
+
+    #[cfg(feature = "file-format-avro")]
+    #[test]
+    fn named_avro_references_are_decoded_in_writer_field_order() {
+        let encode = |order: [&str; 2], row: Value| {
+            let schema = json!({
+                "type": "record", "name": "Root",
+                "fields": [
+                    {"name": "head", "type": {"type": "record", "name": "Node", "fields": [
+                        {"name": order[0], "type": "long"},
+                        {"name": order[1], "type": "long"}
+                    ]}},
+                    {"name": "tail", "type": "Node"}
+                ]
+            });
+            super::super::avro::encode(
+                &[row],
+                &super::super::AvroOptions {
+                    schema: Some(schema),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let first = json!({"head": {"a": 1, "b": 2}, "tail": {"a": 3, "b": 4}});
+        let later = json!({"head": {"a": 5, "b": 6}, "tail": {"a": 7, "b": 8}});
+        let old = encode(["a", "b"], first.clone());
+        let new = encode(["b", "a"], later.clone());
+        let mut decoder =
+            ContainerDecoder::new(FileFormat::Avro, &FormatOptions::default()).unwrap();
+        assert_eq!(
+            decoder
+                .decode_all("first.avro", FileInput::Bytes(old))
+                .unwrap(),
+            vec![first]
+        );
+        assert_eq!(
+            decoder
+                .decode_all("later.avro", FileInput::Bytes(new.clone()))
+                .unwrap(),
+            vec![later.clone()]
+        );
+        #[cfg(feature = "arrow")]
+        {
+            let (_, batches) = decoder
+                .decode_batches("later.avro", FileInput::Bytes(new), 1)
+                .unwrap();
+            assert_eq!(
+                crate::columnar::record_batch_to_values(&batches[0]).unwrap(),
+                vec![later]
+            );
+        }
     }
 
     #[cfg(feature = "file-format-avro")]
