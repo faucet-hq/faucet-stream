@@ -1071,8 +1071,9 @@ names a local path, a URL the connector calls or a program it runs still needs
 policy. For that lint, a format other than `path` or `uri` settles a field
 without an allow-list line.
 
-**Run the check.** `faucet new` scaffolds the assertion into
-`tests/conformance.rs`; add it to an existing connector:
+**Run the check.** The assertion is available in the workspace's
+`faucet-conformance` crate. Add it to an in-workspace connector's
+`tests/conformance.rs`.
 
 ```rust
 use faucet_conformance::assert_config_schema_quality;
