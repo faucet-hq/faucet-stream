@@ -671,6 +671,7 @@ async fn a_failing_sink_halves_the_batch_until_one_event_stalls_and_a_skip_moves
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut srv = Srv::start(root, &[]).await;
+    srv.state.feeds().stop_scheduling();
     register(&srv.state, "orders_lake", &root.join("state")).await;
     // The sink's directory is a file: every write fails.
     let blocker = root.join("blocked");
