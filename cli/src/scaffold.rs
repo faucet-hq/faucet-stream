@@ -282,8 +282,8 @@ pub struct {config_ty} {{
 //! resumable, `assert_errors_not_panics` against a config that must fail.
 
 use faucet_conformance::{{
-    assert_config_schema_quality, assert_config_schema_valid, assert_connector_name_nonempty,
-    assert_descriptor_matches_source, assert_preflight_check_wellformed,
+    assert_config_schema_valid, assert_connector_name_nonempty, assert_descriptor_matches_source,
+    assert_preflight_check_wellformed,
 }};
 use faucet_core::check::CheckContext;
 use faucet_core::Source;
@@ -302,11 +302,6 @@ fn conformance_descriptor_matches() {{
 #[test]
 fn conformance_config_schema_valid() {{
     assert_config_schema_valid(&source());
-}}
-
-#[test]
-fn conformance_config_schema_quality() {{
-    assert_config_schema_quality("{name}", &source().config_schema());
 }}
 
 #[test]
@@ -330,8 +325,8 @@ async fn conformance_preflight_check_wellformed() {{
 //! exactly-once writes.
 
 use faucet_conformance::{{
-    assert_batch_atomicity_declared, assert_config_schema_quality,
-    assert_config_schema_valid_value, assert_connector_name_nonempty_value,
+    assert_batch_atomicity_declared, assert_config_schema_valid_value,
+    assert_connector_name_nonempty_value,
     assert_descriptor_matches_sink, assert_sink_preflight_check_wellformed,
 }};
 use faucet_core::check::CheckContext;
@@ -352,11 +347,6 @@ fn conformance_descriptor_matches() {{
 fn conformance_config_schema_valid() {{
     let sink = sink();
     assert_config_schema_valid_value(&sink.config_schema(), sink.connector_name());
-}}
-
-#[test]
-fn conformance_config_schema_quality() {{
-    assert_config_schema_quality("{name}", &sink().config_schema());
 }}
 
 #[test]
@@ -788,10 +778,6 @@ mod tests {
                 "{conformance}"
             );
             assert!(conformance.contains("assert_descriptor_matches_"));
-            assert!(
-                conformance.contains("assert_config_schema_quality(\"acme\", &"),
-                "{conformance}"
-            );
             assert!(file("src/lib.rs").contains("pub const DESCRIPTOR"));
             assert!(conformance.contains("example_setting: None"));
             assert!(conformance.contains("cargo test --test conformance"));

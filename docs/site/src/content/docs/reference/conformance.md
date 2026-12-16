@@ -163,8 +163,8 @@ item and does not fail the assertion. The rules and each annotation's values
 are in
 [Authoring connectors](/faucet-stream/extending/authoring-connectors/#schema-quality).
 
-The assertion takes the schema, so it needs no backend. `faucet new` adds it to
-the scaffolded `tests/conformance.rs`. `faucet conformance --schema` runs the
+The assertion takes the schema, so it needs no backend. `faucet new` uses
+the published schema validity checks. `faucet conformance --schema` runs the
 same checker (`faucet_core::schema_quality`) over every connector compiled into
 a binary. In this repository `cli/tests/schema_quality.rs` runs it over every
 `faucet schema` target, so it is not one of the per-capability requirements
