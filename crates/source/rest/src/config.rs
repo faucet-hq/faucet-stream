@@ -97,6 +97,7 @@ pub struct RestStreamConfig {
     /// URL path, relative to `base_url`. May contain `{key}` placeholders that
     /// are substituted per-partition (e.g. `"/orgs/{org_id}/users"`).
     #[serde(default)]
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub path: String,
     /// HTTP method for the data request. Defaults to `GET`; use `POST` for
     /// search-style APIs that take a query `body`.
@@ -138,6 +139,7 @@ pub struct RestStreamConfig {
     /// the same rule, and neither keeps credentials when it changes the
     /// scheme. An `https` base never follows a link to plain `http`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-faucet-format" = "host"))]
     pub trusted_hosts: Vec<String>,
     /// Static query-string parameters, rendered as `?k=v`. Values honor
     /// `{placeholder}` context substitution for child sources. Empty by
@@ -165,6 +167,7 @@ pub struct RestStreamConfig {
     pub query_params_multi: HashMap<String, Vec<String>>,
     /// JSON request body, for `POST`/`PUT`-style reads. Ignored for `GET`.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "arbitrary HTTP JSON body"))]
     pub body: Option<Value>,
 
     // ── Pagination ────────────────────────────────────────────────────────────
@@ -177,6 +180,7 @@ pub struct RestStreamConfig {
     /// `$.data.items`. When unset the body is expected to *be* the array (or a
     /// single object, which is emitted as one record).
     #[serde(default)]
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub records_path: Option<String>,
     /// Accept a response in which `records_path` resolves to nothing (the key
     /// is absent) as an empty page. Off by default: a missing key usually means
@@ -222,6 +226,7 @@ pub struct RestStreamConfig {
     /// `Retry-After` honoured by the retry path.
     #[serde(with = "faucet_core::config::duration_secs_option", default)]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub request_delay: Option<Duration>,
 
     // ── Reliability ───────────────────────────────────────────────────────────
@@ -233,6 +238,7 @@ pub struct RestStreamConfig {
     /// run, so a paginated extract is bounded per page. A streamed `async_job`
     /// result download is bounded per connect and per idle read instead.
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout: Option<Duration>,
     /// Number of retries (after the first attempt) for transient request
     /// failures. Default `3`.
@@ -252,6 +258,7 @@ pub struct RestStreamConfig {
     #[serde(with = "faucet_core::config::duration_secs")]
     #[schemars(with = "u64")]
     #[serde(default = "default_retry_backoff")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub retry_backoff: Duration,
     /// HTTP status codes that should **not** cause an error. Responses with
     /// these codes are treated as empty pages (no records, no further pages).
@@ -292,6 +299,7 @@ pub struct RestStreamConfig {
     /// Bookmark value: records where `record[replication_key] <= start_replication_value`
     /// are filtered out when `replication_method` is `Incremental`.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "bookmark value of any JSON type"))]
     pub start_replication_value: Option<Value>,
     /// Opt-in identifier used by [`Pipeline::with_state_store`](faucet_core::Pipeline::with_state_store)
     /// to persist this stream's bookmark across runs. When set, the pipeline
@@ -311,6 +319,7 @@ pub struct RestStreamConfig {
     pub primary_keys: Vec<String>,
     /// JSON Schema describing the structure of each record.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "JSON Schema document"))]
     pub schema: Option<Value>,
     /// Maximum number of records to sample when inferring the schema via
     /// [`crate::stream::RestStream::infer_schema`].  `0` means sample all
@@ -326,6 +335,7 @@ pub struct RestStreamConfig {
     /// than one entry, each entry reads from and stores its own bookmark. The
     /// pre-#670 spelling `partitions:` is still accepted.
     #[serde(default, rename = "requests", alias = "partitions")]
+    #[schemars(extend("x-faucet-opaque" = "context values of any JSON type"))]
     pub partitions: Vec<HashMap<String, Value>>,
     /// `request_concurrency:` — maximum number of `requests` entries fetched
     /// concurrently (`partition_concurrency:` is still accepted).
@@ -530,6 +540,7 @@ pub struct RestStreamConfig {
 pub struct RecordsMultiSpec {
     /// JSONPath selecting an array of records (e.g. `"$.added[*]"`).
     #[serde(default)]
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub path: String,
     /// Op marker stamped onto each record from `path` under
     /// [`RestStreamConfig::op_field`] (e.g. `upsert` / `delete`, or `u` / `d`).
@@ -650,6 +661,7 @@ pub struct EmitSpec {
     /// templated. Optional for mechanisms whose selection patch is implicit
     /// (OData sets `odata.entity` itself).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "partial source config merged into each dataset"))]
     pub config: Option<Value>,
     /// Sink `table_id` template (e.g. `"raw_${name_snake}"`). Rendered per
     /// dataset into the descriptor's `sink_patch`.

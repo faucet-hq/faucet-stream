@@ -19,6 +19,7 @@ pub enum StartPosition {
     /// granularity).
     AtTimestamp {
         /// Unix epoch seconds.
+        #[schemars(extend("x-faucet-unit" = "unix-seconds"))]
         timestamp_secs: i64,
     },
     /// The record with exactly this sequence number.
@@ -79,6 +80,7 @@ pub struct KinesisSourceConfig {
     /// Base wait between `GetRecords` calls per shard, in milliseconds.
     /// Floored at 200 ms (the per-shard 5 reads/sec API limit). Default 1000.
     #[serde(default = "default_poll_interval_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub poll_interval_ms: u64,
     /// `GetRecords` `Limit` per request (1–10000). Default 500.
     #[serde(default = "default_records_per_request")]
@@ -92,6 +94,7 @@ pub struct KinesisSourceConfig {
     /// At least one of `idle_termination_secs` and `max_messages` must be
     /// set (mirrors the Kafka source) — a batch run must terminate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_termination_secs: Option<u64>,
     /// Stop after this many records in total.
     #[serde(default, skip_serializing_if = "Option::is_none")]

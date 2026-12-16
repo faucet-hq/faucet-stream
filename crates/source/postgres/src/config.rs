@@ -17,6 +17,7 @@ pub struct PostgresSourceConfig {
     pub query: String,
     /// Bind parameters for the query. Defaults to empty.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "bind value of any JSON type"))]
     pub params: Vec<Value>,
     /// Maximum number of connections in the pool. Defaults to 10.
     #[serde(default = "default_max_connections")]
@@ -51,6 +52,7 @@ pub struct PostgresSourceConfig {
     /// idle eviction by a NAT or load balancer) otherwise leaves the read
     /// waiting forever, and a scheduled or served run stuck in "running".
     #[serde(default = "default_read_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub read_timeout_secs: u64,
     /// What to do with a number inside a JSON column that a 64-bit float
     /// cannot represent exactly (more than about 17 significant digits, or
@@ -98,6 +100,7 @@ pub enum PostgresReplication {
         column: String,
         /// Lower bound (inclusive) used on the first run, before any bookmark
         /// is stored.
+        #[schemars(extend("x-faucet-opaque" = "cursor lower bound of any JSON type"))]
         initial_value: Value,
     },
 }

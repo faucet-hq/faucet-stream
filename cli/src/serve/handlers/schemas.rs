@@ -58,22 +58,71 @@ pub async fn get_schema(
     State(_state): State<ServerState>,
     Path((kind, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, ServeError> {
-    let schema = match kind.as_str() {
-        "source" => crate::registry::source_schema(&name),
-        "sink" => crate::registry::sink_schema(&name),
-        "transform" => crate::transforms::transform_schema(&name),
-        "block" => {
-            return crate::commands::schema::block_schema(&name)
-                .map(Json)
-                .ok_or(ServeError::NotFound);
-        }
-        "state" => {
-            return crate::state::state_store_schema(&name)
-                .map(Json)
-                .ok_or(ServeError::NotFound);
-        }
+    use crate::commands::schema::{SchemaTargetId, TargetClass, block_schema, target_schema};
+    let class = match kind.as_str() {
+        "source" => TargetClass::Source,
+        "sink" => TargetClass::Sink,
+        "transform" => TargetClass::Transform,
+        "state" => TargetClass::State,
+        "block" => return block_schema(&name).map(Json).ok_or(ServeError::NotFound),
         _ => return Err(ServeError::NotFound),
+    };
+    target_schema(&SchemaTargetId::new(class, name))
+        .map(Json)
+        .map_err(|_| ServeError::NotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn fetch(kind: &str, name: &str) -> Result<Value, ServeError> {
+        let state = crate::serve::test_support::test_state();
+        get_schema(State(state), Path((kind.to_string(), name.to_string())))
+            .await
+            .map(|Json(schema)| schema)
     }
-    .map_err(|_| ServeError::NotFound)?;
-    Ok(Json(schema))
+
+    #[tokio::test]
+    async fn one_schema_per_kind_and_name() {
+        for (kind, name) in [
+            #[cfg(feature = "source-postgres")]
+            ("source", "postgres"),
+            #[cfg(feature = "sink-stdout")]
+            ("sink", "stdout"),
+            #[cfg(feature = "transforms")]
+            ("transform", "flatten"),
+            ("state", "file"),
+            ("state", "memory"),
+            ("block", "state"),
+            ("block", "dlq"),
+            ("block", "schema"),
+        ] {
+            let schema = fetch(kind, name)
+                .await
+                .unwrap_or_else(|_| panic!("{kind}/{name}"));
+            assert!(schema.is_object(), "{kind}/{name}");
+        }
+        let file = fetch("state", "file").await.unwrap();
+        assert_eq!(file["required"], serde_json::json!(["path"]));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_kind_or_name_is_not_found() {
+        for (kind, name) in [
+            ("source", "definitely-not-a-source"),
+            ("sink", "definitely-not-a-sink"),
+            ("transform", "definitely-not-a-transform"),
+            ("state", "definitely-not-a-store"),
+            ("block", "triggers"),
+            ("block", "definitely-not-a-block"),
+            ("grammar", "secrets"),
+            ("config", "config"),
+        ] {
+            assert!(
+                matches!(fetch(kind, name).await, Err(ServeError::NotFound)),
+                "{kind}/{name}"
+            );
+        }
+    }
 }

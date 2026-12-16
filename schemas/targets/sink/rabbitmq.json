@@ -1,0 +1,305 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RabbitMqSinkConfig",
+  "description": "Configuration for [`RabbitMqSink`](crate::RabbitMqSink).\n\nExactly one of `routing_key` (static), `routing_key_field` (top-level\nrecord field) or `routing_key_jsonpath` (JSONPath into the record) selects\neach message's routing key. With the default exchange (`\"\"`) the routing\nkey is the destination queue name.\n\n```yaml\nurl: \"amqp://guest:guest@127.0.0.1:5672/%2f\"\nexchange: events\nexchange_kind: topic\nrouting_key_field: event_type\n```",
+  "type": "object",
+  "properties": {
+    "url": {
+      "description": "Full AMQP URI, e.g. `amqp://user:pass@rabbit:5672/%2f` (the vhost is\nURL-encoded; `%2f` is `/`). `amqps://` selects TLS. Mutually exclusive\nwith `host`/`port`/`vhost`.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "host": {
+      "description": "Broker host. Defaults to `127.0.0.1` when `url` is not set.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "port": {
+      "description": "Broker port. Defaults to `5672` (`5671` with TLS).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "vhost": {
+      "description": "Virtual host. Defaults to `/`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "auth": {
+      "description": "Authentication. Defaults to [`RabbitMqAuth::None`].",
+      "$ref": "#/$defs/RabbitMqAuth",
+      "default": {
+        "type": "none"
+      }
+    },
+    "tls": {
+      "description": "TLS settings. Disabled by default.",
+      "$ref": "#/$defs/RabbitMqTls",
+      "default": {
+        "enabled": false
+      }
+    },
+    "connection_name": {
+      "description": "Client connection name shown in the RabbitMQ management UI.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "heartbeat_secs": {
+      "description": "Requested heartbeat interval in seconds (`0` disables heartbeats).\nUnset uses the broker's proposal.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "minimum": 0,
+      "maximum": 65535,
+      "x-faucet-unit": "seconds"
+    },
+    "connect_timeout_secs": {
+      "description": "Upper bound, in seconds, on establishing the connection (TCP + AMQP\nhandshake, including any retries). Defaults to 30.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "connect_retries": {
+      "description": "Extra TCP connect attempts (exponential backoff) before giving up.\nDefaults to 0 — an unreachable broker fails immediately.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 0
+    },
+    "exchange": {
+      "description": "Exchange to publish to. Defaults to `\"\"`, the default exchange, which\nroutes each message to the queue named by its routing key.",
+      "type": "string",
+      "default": ""
+    },
+    "exchange_kind": {
+      "description": "When set, `exchange` is declared (durable) with this type before the\nfirst publish; otherwise it must already exist. Not allowed with the\ndefault exchange.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RabbitMqExchangeKind"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "routing_key": {
+      "description": "Static routing key for every message.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "routing_key_field": {
+      "description": "Top-level record field whose value (string, number or bool) is the\nrouting key.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "routing_key_jsonpath": {
+      "description": "JSONPath (e.g. `$.meta.route`) whose first match is the routing key.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "value_format": {
+      "description": "How records encode into message bodies. Defaults to `json`.",
+      "$ref": "#/$defs/RabbitMqValueFormat",
+      "default": "json"
+    },
+    "persistent": {
+      "description": "Publish with delivery mode 2 (persisted to disk on durable queues).\nDefaults to `true`.",
+      "type": "boolean",
+      "default": true
+    },
+    "mandatory": {
+      "description": "Publish with the `mandatory` flag: a message no queue is bound to\nreceive is returned by the broker and surfaces as a per-row error\n(DLQ-routable) instead of being silently dropped. Takes effect with\n`confirm` (returns are matched to rows through the confirms) and is\nignored without it. Defaults to `true`.",
+      "type": "boolean",
+      "default": true
+    },
+    "publish_timeout_secs": {
+      "description": "Seconds one publish group (its publishes and their confirms) may take\n— a broker under a memory or disk alarm blocks publishers indefinitely.\nOn a timeout the rows not yet confirmed fail with a `timeout`-class row\nerror: a `resilience.poison` policy resubmits them, otherwise they go\nto the DLQ; earlier groups keep their outcomes. Default `60`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 60,
+      "x-faucet-unit": "seconds"
+    },
+    "confirm": {
+      "description": "Enable publisher confirms: every batch waits for the broker to\nacknowledge each message before the write returns. Defaults to `true`\n(the reliable setting — without it a broker-side failure is invisible).",
+      "type": "boolean",
+      "default": true
+    },
+    "batch_size": {
+      "description": "Messages published before waiting on their confirms. Defaults to\n[`DEFAULT_BATCH_SIZE`]. `0` publishes the whole batch handed over by\nthe pipeline at once.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    }
+  },
+  "$defs": {
+    "RabbitMqAuth": {
+      "description": "RabbitMQ authentication.\n\nSerializes with an adjacent `{ \"type\": <method>, \"config\": { … } }` tag in\nsnake_case, matching every other faucet connector's auth shape. The\nhand-written [`std::fmt::Debug`] never prints the password.",
+      "oneOf": [
+        {
+          "description": "No explicit credentials: the userinfo embedded in `url` is used, or the\nAMQP default (`guest`/`guest`, which RabbitMQ only accepts from\nloopback).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "SASL `PLAIN` username + password. Overrides any userinfo in `url`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "plain"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "description": "The username.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "The password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "SASL `EXTERNAL` — the broker authenticates the TLS client certificate\n(requires `tls.enabled` plus `tls.client_cert_path`/`client_key_path`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "external"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "RabbitMqTls": {
+      "description": "TLS (`amqps://`) settings. Server certificates are always verified — there\nis no insecure mode.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Connect over TLS. Also implied by an `amqps://` `url`. Requires the\nconnector's `tls` Cargo feature.",
+          "type": "boolean",
+          "default": false
+        },
+        "ca_cert_path": {
+          "description": "PEM file of extra CA certificates to trust (in addition to the\nplatform's native root store) — for brokers with a private CA.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "client_cert_path": {
+          "description": "PEM client certificate for mutual TLS. Must be set together with\n`client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "client_key_path": {
+          "description": "PEM PKCS#8 private key for `client_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RabbitMqExchangeKind": {
+      "description": "An AMQP exchange type, used when a connector declares an exchange.",
+      "oneOf": [
+        {
+          "description": "Route on an exact routing-key match.",
+          "type": "string",
+          "const": "direct"
+        },
+        {
+          "description": "Broadcast to every bound queue, ignoring the routing key.",
+          "type": "string",
+          "const": "fanout"
+        },
+        {
+          "description": "Route on a dotted routing-key pattern (`*` one word, `#` zero or more).",
+          "type": "string",
+          "const": "topic"
+        },
+        {
+          "description": "Route on message header values.",
+          "type": "string",
+          "const": "headers"
+        }
+      ]
+    },
+    "RabbitMqValueFormat": {
+      "description": "How a message body maps to and from a JSON record.",
+      "oneOf": [
+        {
+          "description": "The body is a JSON document. The source fails (or skips, per\n`on_decode_error`) a body that is not valid JSON; the sink serializes\neach record as JSON.",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "The body is UTF-8 text, emitted as a JSON string. The sink requires\nstring records.",
+          "type": "string",
+          "const": "string"
+        },
+        {
+          "description": "The body is opaque bytes, emitted as a standard base64 JSON string. The\nsink requires base64 string records.",
+          "type": "string",
+          "const": "bytes"
+        }
+      ]
+    }
+  }
+}

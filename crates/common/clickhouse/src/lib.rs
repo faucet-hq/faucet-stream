@@ -75,6 +75,7 @@ pub struct ClickHouseConnection {
     pub tls: bool,
     /// Target database. Defaults to [`DEFAULT_DATABASE`] (`"default"`).
     #[serde(default = "default_database")]
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub database: String,
     /// ClickHouse user. When set, sent as the `X-ClickHouse-User` header.
     #[serde(default, skip_serializing_if = "Option::is_none")]

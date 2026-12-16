@@ -1,0 +1,552 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "S3SourceConfig",
+  "description": "Configuration for the S3 source connector.",
+  "type": "object",
+  "properties": {
+    "bucket": {
+      "description": "S3 bucket name.",
+      "type": "string"
+    },
+    "prefix": {
+      "description": "Object key prefix filter.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "include": {
+      "description": "Glob over the whole object key selecting which listed objects to read\n(e.g. `exports/*.parquet`). Without it, folder markers and objects\nwith a `_`- or `.`-prefixed path segment below the prefix (`_SUCCESS`,\n`_temporary/`, `.crc`) are skipped; with it, exactly the matching keys\nare read.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "region": {
+      "description": "AWS region. `None` uses the SDK default.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "endpoint_url": {
+      "description": "Custom endpoint URL for S3-compatible services (e.g. MinIO).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null,
+      "x-faucet-resource": "url"
+    },
+    "credentials": {
+      "description": "How to authenticate (default: the AWS default chain, i.e. the\nidentity of the host faucet runs on). `access_key` names keys in the\nconfig; `anonymous` sends unsigned requests (public buckets).",
+      "$ref": "#/$defs/S3Credentials",
+      "default": {
+        "type": "default"
+      }
+    },
+    "file_format": {
+      "description": "Format of the files to read. Defaults to `json_lines`.",
+      "$ref": "#/$defs/S3FileFormat",
+      "default": "json_lines"
+    },
+    "max_objects": {
+      "description": "Maximum number of objects to read.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": null
+    },
+    "concurrency": {
+      "description": "Maximum number of concurrent object reads (default: 10).\n\nThese `#[serde(default)]`s are the same oversight the REST source\ncarried: without them every field here was **required**, so a config\nnaming only `bucket` could not deserialize at all (#609). `bucket` is\nthe one genuinely required field.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 10
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). For\n`JsonLines` and `RawText` formats, the object body is decoded\nline-by-line via [`tokio::io::AsyncBufReadExt`] and a page is yielded\nwhenever the buffer reaches this size; multi-object scans flatten so\na single page may contain lines from any object. For `JsonArray`,\neach object is buffered fully before its records are chunked into\npages of this size (see the README \"Streaming and batching\" section\nfor the caveat). Defaults to [`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"no batching\" sentinel: every page is one\ncomplete object — no within-object chunking. Useful for small\nlookup files, or for sinks (e.g. SQL `COPY`, BigQuery load jobs)\nthat prefer one large request per file to many small ones.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "verify_length": {
+      "description": "Verify each object's byte length against the length the store\nadvertises, failing the read with\n[`FaucetError::Source`](faucet_core::FaucetError::Source) on a short\n(truncated) or over-long transfer (#161). Cheap — a byte counter over\na body that is read anyway — so it defaults to `true`.\n\nSkipped (with a debug log, not a failure) when the store advertises no\nlength. Applied whatever the object's `Content-Encoding`: S3 serves an\nobject's bytes as stored and never transcodes them, so the advertised\nlength always matches the body on the wire.",
+      "type": "boolean",
+      "default": true
+    },
+    "verify_checksum": {
+      "description": "Verify each object's body against the checksum the store advertises\n(#161). Stronger than the length check but costs a hash over the full\nbody, so it defaults to `false`. When the store advertises no usable\nchecksum for an object, verification is skipped for that object (a\ndebug log notes it); the length check still applies. A JSON Lines\nobject is then read whole (up to `max_object_bytes`) and verified\nbefore any of its records is emitted.",
+      "type": "boolean",
+      "default": false
+    },
+    "max_object_bytes": {
+      "description": "Largest object, once decompressed, that a format read whole (JSON\narray, raw text, CSV, XML, Excel, Avro, ORC, buffered Parquet, and\nJSON Lines under `verify_checksum`) may reach; a larger one fails with\nan error instead of exhausting memory. It also bounds one line of a\nstreamed JSON Lines object, so an object with no newline fails the same\nway. Default 2 GiB.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 2147483648
+    },
+    "max_decoded_bytes": {
+      "description": "Most bytes one object may decode to in memory where a format can\nexpand past its input: an Avro file's records (per batch where the file\nstreams), an Excel workbook's parts and shared strings. A file past it\nfails with an error instead of exhausting memory. Default 64 ×\n`max_object_bytes`, at most 16 GiB.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "compression": {
+      "description": "Compression codec applied to each downloaded object. Defaults to\n[`CompressionConfig::Auto`](faucet_core::CompressionConfig::Auto) —\nthe codec is resolved per-object-key, so a single source can read a\nmix of compressed and uncompressed objects. Requires the\ncrate-local `compression` feature.",
+      "$ref": "#/$defs/CompressionConfig",
+      "default": "auto"
+    },
+    "csv": {
+      "description": "CSV dialect, used when `file_format: csv` (#604).",
+      "$ref": "#/$defs/CsvOptions",
+      "default": {
+        "delimiter": ",",
+        "has_headers": true,
+        "quote": "\"",
+        "on_unknown_field": "widen"
+      }
+    },
+    "excel": {
+      "description": "Worksheet selection, used when `file_format: xlsx` (#604).",
+      "$ref": "#/$defs/ExcelOptions",
+      "default": {
+        "header_row": 0
+      }
+    },
+    "xml": {
+      "description": "Record framing, used when `file_format: xml` (#604).",
+      "$ref": "#/$defs/XmlOptions",
+      "default": {
+        "record_element": "record",
+        "root_element": "records"
+      }
+    },
+    "avro": {
+      "description": "Reader schema, used when `file_format: avro` (#719).",
+      "$ref": "#/$defs/AvroOptions",
+      "default": {
+        "codec": "null"
+      }
+    },
+    "orc": {
+      "description": "Column projection, used when `file_format: orc` (#719).",
+      "$ref": "#/$defs/OrcOptions",
+      "default": {}
+    },
+    "parquet": {
+      "description": "Column projection, used when `file_format: parquet` (#777): only\n`parquet.columns` are decoded, before any row group is read.",
+      "$ref": "#/$defs/ParquetReadOptions",
+      "default": {}
+    }
+  },
+  "required": [
+    "bucket"
+  ],
+  "$defs": {
+    "S3Credentials": {
+      "description": "How to authenticate with S3.\n\nSerializes as `{ type: <method>, config: { … } }`, the auth wire shape\nevery faucet connector shares (the Kinesis / SQS / DynamoDB connectors use\nthe same variants).",
+      "oneOf": [
+        {
+          "description": "The AWS SDK default provider chain: environment variables, shared\nconfig/credentials files, container credentials, web-identity tokens\nand the instance profile. The identity of the host faucet runs on.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A named profile from the shared AWS config/credentials files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "profile"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Profile name (as in `~/.aws/credentials`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Static access keys. Prefer `${env:…}` / secrets-manager interpolation\nover literals in config files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "AWS access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "AWS secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (for temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Assume an IAM role via STS on top of the default provider chain.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "assume_role"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "role_arn": {
+                  "description": "ARN of the role to assume.",
+                  "type": "string"
+                },
+                "session_name": {
+                  "description": "Session name recorded in CloudTrail. Defaults to `faucet-stream`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "external_id": {
+                  "description": "Optional external id for cross-account trust policies.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "role_arn"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Web-identity federation (`AWS_WEB_IDENTITY_TOKEN_FILE` +\n`AWS_ROLE_ARN`), resolved by the default chain.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "web_identity"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Unsigned requests, for public buckets.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "anonymous"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "S3FileFormat": {
+      "description": "Format of files stored in S3.",
+      "oneOf": [
+        {
+          "description": "Each line in the file is a separate JSON record.",
+          "type": "string",
+          "const": "json_lines"
+        },
+        {
+          "description": "The entire file is a JSON array of records.",
+          "type": "string",
+          "const": "json_array"
+        },
+        {
+          "description": "Each file becomes a single record with `\"key\"` and `\"content\"` fields.",
+          "type": "string",
+          "const": "raw_text"
+        },
+        {
+          "description": "Apache Parquet objects. Each object is decoded via the Arrow Parquet\nreader; its `RecordBatch`es feed both the row path (converted to JSON\nrecords) and the **columnar** fast path\n([`Source::stream_batches`](faucet_core::Source::stream_batches)) so an\n`s3(parquet) → parquet`/`delta` chain never materializes\n`serde_json::Value`. Requires the crate-local `arrow` feature\n(RFC 0002 / #375).",
+          "type": "string",
+          "const": "parquet"
+        },
+        {
+          "description": "Delimited text, decoded through\n[`faucet_core::file_format`] so the records match what every other\nconnector produces for the same file. Dialect from\n[`csv`](S3SourceConfig::csv). Requires `file-format-csv` (#604).",
+          "type": "string",
+          "const": "csv"
+        },
+        {
+          "description": "XML, decoded to the compact element→object mapping. The repeated\nelement is named by [`xml`](S3SourceConfig::xml). Requires\n`file-format-xml` (#604).",
+          "type": "string",
+          "const": "xml"
+        },
+        {
+          "description": "An Excel workbook. Sheet and header row from\n[`excel`](S3SourceConfig::excel). **Buffered whole** — a workbook is a\nzip container whose directory sits at the end, so peak memory is the\nobject, not the page. Requires `file-format-excel` (#604).",
+          "type": "string",
+          "const": "xlsx"
+        },
+        {
+          "description": "Apache Avro Object Container Files. Each file's embedded writer\nschema is resolved against [`avro.schema`](S3SourceConfig::avro) when\nset, else against the first object's schema, so the prefix reads as one\nshape. Joins the columnar path with the `arrow` feature. Requires\n`file-format-avro` (#719).",
+          "type": "string",
+          "const": "avro"
+        },
+        {
+          "description": "Apache ORC, projected by [`orc.columns`](S3SourceConfig::orc).\n**Buffered whole** (the footer sits at the end) and decoded stripe by\nstripe; joins the columnar path. Requires `file-format-orc` (#719).",
+          "type": "string",
+          "const": "orc"
+        }
+      ]
+    },
+    "CompressionConfig": {
+      "description": "User-facing compression config. Defaults to [`Auto`](Self::Auto).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "none",
+            "gzip",
+            "zstd"
+          ]
+        },
+        {
+          "description": "Detect from filename suffix: `.gz` → Gzip, `.zst` → Zstd, anything else → None.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "CsvOptions": {
+      "description": "CSV dialect.",
+      "type": "object",
+      "properties": {
+        "delimiter": {
+          "description": "Field separator. A single character; `\"\\t\"` is accepted for tabs.",
+          "type": "string",
+          "default": ","
+        },
+        "has_headers": {
+          "description": "Whether the first row names the fields. When false, fields are named\n`column_0`, `column_1`, … — the same fallback the REST source and the\n`csv` connector already use. On write it decides whether a header row\nis written. `write_headers` is a deprecated name for it.",
+          "type": "boolean",
+          "default": true
+        },
+        "quote": {
+          "description": "Quote character. A single byte; default `\"`.",
+          "type": "string",
+          "default": "\""
+        },
+        "flexible": {
+          "description": "Whether rows may have a different number of fields than the header.\n`false` fails the read on the first ragged row, naming its line; `true`\nkeeps the fields the row has. Unset, each connector picks: the `file`\nsource is strict, the object-store sources and the REST source are\nlenient.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "null_values": {
+          "description": "Cell values read as `null` instead of a string (e.g. `[\"\", \"NULL\"]`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "on_unknown_field": {
+          "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
+          "$ref": "#/$defs/CsvUnknownField",
+          "default": "widen"
+        }
+      },
+      "additionalProperties": false,
+      "x-faucet-aliases": [
+        "write_headers"
+      ]
+    },
+    "CsvUnknownField": {
+      "description": "What a CSV writer does with a field that is not in the header.",
+      "oneOf": [
+        {
+          "description": "Add it as a new column; earlier rows get an empty cell for it.",
+          "type": "string",
+          "const": "widen"
+        },
+        {
+          "description": "Fix the header from the first page and drop the field, logging a\nwarning once per field.",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "Fix the header from the first page and fail the write naming the field.",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    },
+    "ExcelOptions": {
+      "description": "Excel worksheet selection.",
+      "type": "object",
+      "properties": {
+        "sheet": {
+          "description": "Worksheet name, or an index as a string. Default: the first sheet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header_row": {
+          "description": "0-based row supplying the field names.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "XmlOptions": {
+      "description": "XML record framing.\n\nXML has no canonical record boundary, so one must be declared. On read,\n`record_element` names the repeated element; without it the decoder falls\nback to \"the document's root children\", which is right for the common\n`<rows><row/>…</rows>` shape and wrong often enough that naming the element\nis recommended in the docs.",
+      "type": "object",
+      "properties": {
+        "record_element": {
+          "description": "Element that delimits one record. Read: select these. Write: wrap each\nrecord in one.",
+          "type": "string",
+          "default": "record"
+        },
+        "root_element": {
+          "description": "Document element wrapping the records. Write only.",
+          "type": "string",
+          "default": "records"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AvroOptions": {
+      "description": "Avro read/write options.",
+      "type": "object",
+      "properties": {
+        "schema": {
+          "description": "An Avro schema (the JSON form: an object, an array for a union, or a\nprimitive name). On a **source** it is the *reader* schema every file\nis resolved against — projection, aliases, defaults for added fields.\nOn a **sink** it is the *writer* schema; without it the schema is\ninferred from the records.",
+          "x-faucet-opaque": "Avro schema document"
+        },
+        "codec": {
+          "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
+          "$ref": "#/$defs/AvroCodec",
+          "default": "null"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AvroCodec": {
+      "description": "Block compression for written files.",
+      "oneOf": [
+        {
+          "description": "Uncompressed blocks — the Avro default and the most portable.",
+          "type": "string",
+          "const": "null"
+        },
+        {
+          "description": "Raw deflate (RFC 1951), readable by every Avro implementation.",
+          "type": "string",
+          "const": "deflate"
+        },
+        {
+          "description": "Snappy with the per-block CRC-32 the spec requires.",
+          "type": "string",
+          "const": "snappy"
+        },
+        {
+          "description": "Zstandard.",
+          "type": "string",
+          "const": "zstd"
+        }
+      ]
+    },
+    "OrcOptions": {
+      "description": "ORC read options.",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "description": "Top-level columns to read, in file order. Default: every column. A\nname the file does not have is an error, not an empty column.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ParquetReadOptions": {
+      "description": "Parquet reader options (the `parquet:` block of an object-store source).",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "description": "Decode only these top-level columns. A name missing from an object is\nan error naming the object and its columns. Unset: every column.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

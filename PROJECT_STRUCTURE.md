@@ -13,6 +13,8 @@ lineage, transform and test crates below.
 Cargo.toml                    — workspace manifest
 crates/
   core/                       — faucet-core: shared types, traits, pipeline, transforms, config
+    src/schema_quality.rs     — the config schema quality checker (rules for typed, documented config schemas)
+    src/file_format/container/avro_schema.rs — inferred Avro schema checks across files
     tests/fixtures/orc/       — ORC timestamp, writer-zone and decoder regression fixtures
   auth/                       — faucet-auth: shared OAuth2 / token-endpoint providers
   registry/                   — faucet-registry: build any connector from its `type:` name + JSON config, and the shared auth catalog (for embedders; the CLI re-exports it)
@@ -29,6 +31,7 @@ faucet-stream/                — umbrella crate with feature-gated re-exports
 cli/                          — faucet-cli: `faucet` binary, YAML/JSON pipeline runner
   src/serve/feeds/            — feeds for `faucet serve`: ingest, the delivery scheduler, the stores and the management rules (`src/commands/feed.rs` is the `faucet feed` command)
   examples/                   — ready-to-run pipeline YAMLs
+  tests/schema_quality.rs     — the schema quality gate over every `faucet schema` target, and the snapshot checks
   examples/feeds/             — a feeds file for `faucet serve --feeds` and its delivery pipeline
   tests/                      — assert_cmd + wiremock + testcontainers integration tests
     serve_history_damaged_values.rs — SQLite run-history corruption and repair tests
@@ -38,6 +41,9 @@ skills/                       — agent skills (Claude Code / Codex plugin), ver
   faucet-connector/examples/  — example connector crates (not workspace members, never published)
 .claude-plugin/ .agents/      — marketplace manifests pointing at skills/
 schemas/                      — committed JSON Schema for pipeline configs (editor validation)
+  faucet.schema.json          — the composed schema of a whole config document
+  targets/<class>/<name>.json — one generated snapshot per `faucet schema` target (see targets/README.md)
+  breaking-accepted.txt       — breaking config schema changes accepted for the next major
 examples/                     — repo-level examples: docker-compose infra stack + run index
   orchestration/              — ELT recipe: faucet (EL) + dbt (T) + Airflow/Dagster
   wasm-transforms/            — reference `wasm` transform modules (hand-written .wat, Rust, AssemblyScript)
@@ -45,6 +51,7 @@ fuzz/                         — cargo-fuzz targets (own workspace, nightly, ne
 fuzz/seeds/<target>/          — committed regression inputs, zipped as each target's seed corpus
 .clusterfuzzlite/             — ClusterFuzzLite build for fuzz/ (run on PRs by cflite_pr.yml)
 benchmarks/                   — benchmark harness and configs
+  postgres-parquet/           — PostgreSQL to Parquet parity and timing probe
 observability/                — Prometheus alert rules and Grafana dashboards
 Dockerfile                    — multi-stage image build (name-based connector selection)
 deploy/                       — container + Kubernetes assets
@@ -55,6 +62,8 @@ deploy/                       — container + Kubernetes assets
   otel/                       — log-shipping recipes (Alloy → Loki, OTel Collector → S3/GCS/Azure)
 supply-chain/                 — cargo-vet audits, imports and exemptions (checked by `cargo vet --locked` in CI)
 scripts/                      — helper and CI-check scripts (try-local.sh, build-image.sh, chaos/run.sh, …)
+  schema-breaking.py          — classifies schema snapshot changes against the newest release tag (test_schema_breaking.py)
+  schema-quality-allow.txt    — ledger of reasoned exceptions to the config schema quality gate
 docs/site/                    — Astro Starlight documentation site (pages under docs/site/src/content/docs, generated reference pages under docs/site/generated)
 rfcs/                         — design RFCs
 .github/workflows/            — ci.yml, release-plz.yml, docs.yml, docker-images.yml, chaos.yml, codeql.yml, scorecard.yml, …

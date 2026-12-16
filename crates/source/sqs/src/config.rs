@@ -33,6 +33,7 @@ pub struct SqsSourceConfig {
     /// `idle_timeout_secs` and `max_messages` must be set (mirrors the Kafka /
     /// Kinesis sources) — a batch run must terminate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout_secs: Option<u64>,
     /// Stop after this many messages in total.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +41,7 @@ pub struct SqsSourceConfig {
 
     /// Long-poll wait per `ReceiveMessage` call, in seconds (0–20). Default 10.
     #[serde(default = "default_wait_time_seconds")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub wait_time_seconds: i32,
 
     /// Records per emitted [`StreamPage`](faucet_core::StreamPage). `0` is the
@@ -56,6 +58,7 @@ pub struct SqsSourceConfig {
     /// holds the messages. `0` disables renewal and leaves the queue's own
     /// visibility timeout in charge. Default 60.
     #[serde(default = "default_visibility_extension_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub visibility_extension_secs: u32,
     /// Wrap each record as `{ message_id, attributes, payload }`: the SQS
     /// `MessageId` (for downstream deduplication of redeliveries) and the

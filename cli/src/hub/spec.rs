@@ -167,7 +167,10 @@ pub struct StreamSource {
     /// template's main `source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
+    /// Connector config keys for this stream, deep-merged onto the chosen
+    /// source's `config`. Must be a mapping; default empty.
     #[serde(default = "empty_object")]
+    #[schemars(extend("x-faucet-opaque" = "partial connector config; its keys depend on the source connector"))]
     pub config: Value,
 }
 
@@ -196,6 +199,7 @@ pub struct Stream {
     /// value of `${stream}` in the sink template's `per_stream` block (so it is
     /// the destination table name). `^[a-z0-9][a-z0-9_]*$`.
     pub name: String,
+    /// What the stream holds, shown in listings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Source-config override for this stream.
@@ -363,6 +367,8 @@ pub struct SourceTemplate {
     /// with no owner is an unscoped template (a private hub's shortcut).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// One-line summary of the template, shown in hub listings. `faucet hub
+    /// lint` warns when it is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Free-form discovery tags (`finance`, `hr`, `saas`, …).
@@ -379,6 +385,7 @@ pub struct SourceTemplate {
     /// Shared auth providers (`auth: { ref }` targets), same as a pipeline's
     /// top-level `auth:` catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "auth provider spec; its fields depend on the provider type"))]
     pub auth: Option<HashMap<String, Value>>,
     /// The source connector every stream shares (unless a stream names one of
     /// `sources` via `source.ref`).
@@ -394,6 +401,7 @@ pub struct SourceTemplate {
     pub transforms: Vec<TransformSpec>,
     /// Optional data contract, passed through as `pipeline.contract`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `contract` block, checked when the template is composed"))]
     pub contract: Option<Value>,
     /// The execution pool `faucet serve` runs this source in (#957), passed
     /// through as the composed config's `pool:` — e.g. replicas on a private
@@ -535,6 +543,7 @@ pub struct SinkTemplate {
     /// requirement such as `">=1.15"`); an older or newer binary refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_faucet: Option<String>,
+    /// Document version; must be `1`.
     #[serde(default = "default_version")]
     pub version: u32,
     /// Hub id.
@@ -543,15 +552,25 @@ pub struct SinkTemplate {
     /// directory the file lives in; `faucet-hq` for the hub's maintained set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// One-line summary of the template, shown in hub listings. `faucet hub
+    /// lint` warns when it is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Free-form discovery tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Link to the destination's documentation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docs: Option<String>,
+    /// Trigger-time parameters (`${param.NAME}`), same grammar as a pipeline's
+    /// `params:` block. Merged with the source template's params at compose
+    /// time; a name declared by both with different specs is an error.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: ParamsSpec,
+    /// Shared auth providers (`auth: { ref }` targets), same as a pipeline's
+    /// top-level `auth:` catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "auth provider spec; its fields depend on the provider type"))]
     pub auth: Option<HashMap<String, Value>>,
     /// The sink connector. `write_mode` / `key` must **not** be set here — the
     /// composer injects them per stream.
@@ -561,6 +580,7 @@ pub struct SinkTemplate {
     /// `{ table_id: "${stream}" }` for a warehouse, or
     /// `{ path: "./out/${source}/${stream}.jsonl" }` for a file sink. This is
     /// what makes one sink template serve every stream of every source.
+    #[schemars(extend("x-faucet-opaque" = "sink config value of any JSON type; its keys depend on the sink connector"))]
     pub per_stream: BTreeMap<String, Value>,
     /// Write modes this template **satisfies by construction** with a mode
     /// the connector natively supports: `{ overwrite: append }` on a file sink
@@ -725,6 +745,7 @@ pub const DEPLOYMENT_BLOCKS: &[&str] = &[
 pub struct StreamOverlay {
     /// Replaces the deployment's `sla:` for this stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `sla` block, checked when the overlay is applied"))]
     pub sla: Option<Value>,
     /// Replaces the deployment's `dlq:` for this stream; `null` turns it off.
     #[serde(
@@ -732,9 +753,11 @@ pub struct StreamOverlay {
         deserialize_with = "present_or_null",
         skip_serializing_if = "Option::is_none"
     )]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `dlq` block, checked when the overlay is applied"))]
     pub dlq: Option<Option<Value>>,
     /// Replaces the deployment's `delivery:` for this stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `delivery` value, checked when the overlay is applied"))]
     pub delivery: Option<Value>,
 }
 
@@ -764,13 +787,18 @@ pub struct DeploymentTemplate {
     /// requirement such as `">=1.15"`); an older or newer binary refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires_faucet: Option<String>,
+    /// Document version; must be `1`.
     #[serde(default = "default_version")]
     pub version: u32,
+    /// Short name. With `owner`, the overlay's id is `owner/name`.
     pub name: String,
+    /// Publisher namespace: a GitHub user or org login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// One-line summary of the overlay, shown in listings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Free-form discovery tags.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// Parameters the operational blocks reference (a state-store DSN, a
@@ -780,39 +808,51 @@ pub struct DeploymentTemplate {
     pub params: ParamsSpec,
     /// → `pipeline.state` of the composed run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `state` block, checked when the overlay is applied"))]
     pub state: Option<Value>,
     /// → `pipeline.dlq`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `dlq` block, checked when the overlay is applied"))]
     pub dlq: Option<Value>,
     /// → top-level `notifications`.
     #[serde(default, alias = "notify", skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `notifications` block, checked when the overlay is applied"))]
     pub notifications: Option<Value>,
     /// → top-level `sla`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `sla` block, checked when the overlay is applied"))]
     pub sla: Option<Value>,
     /// → top-level `profiling` (#708).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `profiling` block, checked when the overlay is applied"))]
     pub profiling: Option<Value>,
     /// → top-level `policy` (#702).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `policy` block, checked when the overlay is applied"))]
     pub policy: Option<Value>,
     /// → top-level `usage` (#704): the pricing table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `usage` block, checked when the overlay is applied"))]
     pub usage: Option<Value>,
     /// → top-level `budget` (#703): run ceilings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `budget` block, checked when the overlay is applied"))]
     pub budget: Option<Value>,
     /// → top-level `resilience`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `resilience` block, checked when the overlay is applied"))]
     pub resilience: Option<Value>,
     /// → top-level `execution`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `execution` block, checked when the overlay is applied"))]
     pub execution: Option<Value>,
     /// → top-level `delivery`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `delivery` value, checked when the overlay is applied"))]
     pub delivery: Option<Value>,
     /// → top-level `schedule` (read by `faucet schedule`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline `schedule` block, checked when the overlay is applied"))]
     pub schedule: Option<Value>,
     /// Per-stream overrides, keyed by the source template's stream name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

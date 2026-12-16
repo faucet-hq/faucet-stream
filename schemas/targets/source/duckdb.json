@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DuckdbSourceConfig",
+  "description": "Configuration for the DuckDB query source.",
+  "type": "object",
+  "properties": {
+    "database": {
+      "description": "Path to the DuckDB database file, or `:memory:` for an in-memory\ndatabase. A `duckdb://` / `duckdb:` scheme prefix is accepted and\nstripped.",
+      "type": "string",
+      "x-faucet-resource": "path"
+    },
+    "query": {
+      "description": "SQL query to execute.",
+      "type": "string",
+      "x-faucet-sql": true
+    },
+    "read_only": {
+      "description": "Open the database read-only. Defaults to `false` (read-write).\n\nSet `true` to attach to a database file another process holds open —\nDuckDB permits multiple read-only connections to one file but only a\nsingle read-write connection.",
+      "type": "boolean",
+      "default": false
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). Rows are\ndrained from the DuckDB result and yielded whenever the buffer reaches\nthis size. Defaults to [`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"no batching\" sentinel: the entire result set is\nemitted in a single page. Useful for small lookup tables.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "sandbox": {
+      "description": "Confine the query to the opened database: no file or network access\n(`read_text`, `read_csv`, `ATTACH`, `COPY`, httpfs), no extension\ninstall/autoload, and the configuration locked so the query cannot\n`SET` it back. Defaults to `false`. `faucet serve` forces it on for\nevery config it did not load from its own triggers file.",
+      "type": "boolean",
+      "x-faucet-sandbox": true
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "database",
+    "query"
+  ]
+}

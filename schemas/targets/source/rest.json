@@ -1,0 +1,2687 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RestStreamConfig",
+  "description": "Configuration for a RestStream.\n\n`#[serde(default)]` at the container level: every field falls back to its\nvalue from the [`Default`] impl below when omitted. Without it, **22 fields\nwere required** — a config had to spell out `max_retries`, `retry_backoff`,\n`tolerated_http_errors`, `primary_keys`, `partitions`,\n`schema_sample_size` and more before it would deserialize at all. That is\nwhy the shipped examples are so verbose, and several of them still omitted\none field and could not run; nothing caught it because `faucet validate`\ndid not deserialize connector configs until #609.\n\n`base_url` stays required — in serde *and* in the generated JSON Schema, so\n`faucet init` still marks it `# REQUIRED`. Everything else defaults to the\nvalue in the [`Default`] impl below.",
+  "type": "object",
+  "properties": {
+    "base_url": {
+      "description": "Base URL of the API, e.g. `https://api.example.com/v2`. Required. Joined\nwith [`path`](Self::path); any trailing slash is handled either way.",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "path": {
+      "description": "URL path, relative to `base_url`. May contain `{key}` placeholders that\nare substituted per-partition (e.g. `\"/orgs/{org_id}/users\"`).",
+      "type": "string",
+      "default": "",
+      "x-faucet-format": "name"
+    },
+    "method": {
+      "description": "HTTP method for the data request. Defaults to `GET`; use `POST` for\nsearch-style APIs that take a query `body`.",
+      "type": "string",
+      "default": "GET"
+    },
+    "auth": {
+      "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+      "$ref": "#/$defs/AuthSpec",
+      "default": {
+        "type": "none"
+      }
+    },
+    "headers": {
+      "description": "Static request headers sent on **every** request (data pages, async-job\nsubmit/poll/fetch requests, and OData `$metadata` discovery probes).\nApplied *before* the auth provider's header placements, so an auth\nheader of the same name always wins on a clash. Values honor\n`${env:}` / `${param.*}` load-time interpolation and pass through the\nsecrets/redaction boundary like other config strings. Invalid header\nnames/values are rejected at config load\n([`FaucetError::Config`](faucet_core::FaucetError::Config)), never a\nmid-run panic.\n\n```yaml\nheaders:\n  Prefer: transient\n  Accept: application/json\n```",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "trusted_hosts": {
+      "description": "Extra hosts that may receive this source's credentials when a\nserver-given URL (a next-page link, an async-job URL, a discovery\nlisting's next link) points at them, or a redirect leads to them.\nCredentials — the `auth` block and a shared provider's headers — are\notherwise sent only to the scheme, host and port of `base_url`; a link\nor redirect elsewhere is fetched without them and with only standard\nheaders (`Accept`, `User-Agent`, …). An entry is a host on any port\n(`files.example.com`), a host and port (`files.example.com:8443`, that\nport only), or a `*.example.com` wildcard; a link and a redirect follow\nthe same rule, and neither keeps credentials when it changes the\nscheme. An `https` base never follows a link to plain `http`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "x-faucet-format": "host"
+    },
+    "query_params": {
+      "description": "Static query-string parameters, rendered as `?k=v`. Values honor\n`{placeholder}` context substitution for child sources. Empty by\ndefault.\n\nThe `#[serde(default)]` here is load-bearing: without it this field was\n**required**, so any config omitting it failed to deserialize — while\nits siblings `headers` and `query_params_multi` both defaulted. Several\nshipped examples omitted it and could not run at all, which nothing\ncaught because `faucet validate` did not deserialize connector configs\nuntil #609.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "query_params_multi": {
+      "description": "Repeated / array-valued query params (#536), rendered as repeated keys —\ne.g. `{ \"group_by[]\": [\"api_key_id\", \"model\"] }` → `?group_by[]=api_key_id&group_by[]=model`.\nApplied alongside (in addition to) [`query_params`](Self::query_params);\nuse this for APIs that need a key to appear more than once (`group_by[]`,\nrepeated `expand`/`fields`). Values honor `{placeholder}` context\nsubstitution for child sources, like `query_params`. Empty by default.\nQuery parameters that may repeat, e.g. `{ \"fields\": [\"id\", \"name\"] }`\nrenders `?fields=id&fields=name`. Use this rather than `query_params`\nwhen the API expects a key more than once.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "body": {
+      "description": "JSON request body, for `POST`/`PUT`-style reads. Ignored for `GET`.",
+      "default": null,
+      "x-faucet-opaque": "arbitrary HTTP JSON body"
+    },
+    "pagination": {
+      "description": "How to walk pages. Defaults to `none` (a single request). Each style\ncarries its own termination guard — see the crate README's pagination\ntable.",
+      "$ref": "#/$defs/PaginationStyle",
+      "default": {
+        "type": "None"
+      }
+    },
+    "records_path": {
+      "description": "JSONPath to the array of records inside the response body, e.g.\n`$.data.items`. When unset the body is expected to *be* the array (or a\nsingle object, which is emitted as one record).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null,
+      "x-faucet-format": "jsonpath"
+    },
+    "allow_missing_records_path": {
+      "description": "Accept a response in which `records_path` resolves to nothing (the key\nis absent) as an empty page. Off by default: a missing key usually means\nan error body served with HTTP 200 or a renamed field, and treating it\nas \"no more records\" ends the run green with rows unread. Enable it\nonly for APIs that omit the records key on an empty result.",
+      "type": "boolean"
+    },
+    "max_pages": {
+      "description": "Optional cap on pages fetched per pass, across every pagination style.\nUnset by default: each pagination style already stops on its own end\nsignal and loop guards. When the cap cuts a pass short, a persisted\ncursor bookmark (`persist_cursor`) is kept, since it names the next\nunread page. An incremental or windowed\npass the cap cuts short fails the run instead — its record-derived or\nwindow bookmark would skip the unread pages, and keeping none would\nre-read the same pages forever — unless `assume_ordered` is set.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": null
+    },
+    "allow_repeated_pages": {
+      "description": "Keep paging when a `PageNumber` / `Offset` / `OffsetInBody` page holds\nthe same records as an earlier, non-adjacent page of the pass, instead\nof failing the run. For feeds whose pages can legitimately repeat (a\nsparse report returning `[{\"count\": 0}]` on several pages). Requires\n`max_pages`, which then bounds a server that cycles pages. A page\nidentical to the page just before it still ends paging.",
+      "type": "boolean"
+    },
+    "assume_ordered": {
+      "description": "The feed returns records in ascending `replication_key` order, so an\nincremental pass that `max_pages` cuts short may persist the largest key\nit read and resume from it next run. Without it such a pass fails the\nrun. Requires a `replication_bind` when `max_pages` is set: only a\nbookmark the server filters on moves the next run past the pages\nalready read. The bind must compare **inclusively** (`>=`, e.g. a\n`gte|${bookmark}` template): rows sharing the last key read may sit on\nthe first unread page, and an exclusive (`>`) server filter would skip\nthem; the client-side filter is inclusive, so the re-read rows at that\nkey arrive again (pair with an upsert sink). Ignored for windowed\npasses; with several `requests:` entries it applies to each entry's\nown pass.",
+      "type": "boolean"
+    },
+    "request_delay": {
+      "description": "Fixed delay between page requests, in seconds — a politeness knob for\nAPIs that rate-limit by request frequency. Applied *in addition* to any\n`Retry-After` honoured by the retry path.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "default": null,
+      "x-faucet-unit": "seconds"
+    },
+    "timeout": {
+      "description": "Per-request timeout in seconds. Covers one HTTP request, not the whole\nrun, so a paginated extract is bounded per page. A streamed `async_job`\nresult download is bounded per connect and per idle read instead.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "max_retries": {
+      "description": "Number of retries (after the first attempt) for transient request\nfailures. Default `3`.\n\n**Precedence note:** the REST source predates the unified pipeline\n`resilience:` policy. When this field (or [`retry_backoff`](Self::retry_backoff))\nis left at its default, an injected `RetryPolicy` (e.g. from a\npipeline-level `resilience:` block, via\n[`RestStream::with_retry_policy`](crate::RestStream::with_retry_policy))\ngoverns the retry budget. Setting this field away from its default makes\nit win — an explicit per-connector value is never silently overridden by\na pipeline-wide default.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 3
+    },
+    "retry_backoff": {
+      "description": "Base exponential-backoff delay between retries. Default `1s`. Shares the\nlegacy-field precedence rule documented on [`max_retries`](Self::max_retries).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 1,
+      "x-faucet-unit": "seconds"
+    },
+    "tolerated_http_errors": {
+      "description": "HTTP status codes that should **not** cause an error. Responses with\nthese codes are treated as empty pages (no records, no further pages).",
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "format": "uint16",
+        "minimum": 0,
+        "maximum": 65535
+      },
+      "default": []
+    },
+    "retry_on_response": {
+      "description": "Responses to treat as throttling and retry, for APIs that signal a rate\nlimit with a 4xx other than 429 plus an error code in the body (e.g.\nHTTP 400 with `error.code` 17 / 80004), or inside a 2xx\n(`match_success`). A rule's `backoff_from` reads the wait from the\nresponse (a reset header, a JSON header, the body). A matching response\ncounts as a rate-limit response (`faucet_source_throttled_total`,\n`faucet_source_retries_total{class=\"rate_limited\"}`) and is retried up\nto `max_retries` times in a row before the original error is surfaced.\nChecked before `tolerated_http_errors`. Applies to data pages,\n`async_job` submit/poll requests and discovery requests.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RetryMatcher"
+      },
+      "default": []
+    },
+    "replication_method": {
+      "description": "`full_table` (default) re-reads everything each run; `incremental`\nfilters on [`replication_key`](Self::replication_key) and emits a\nbookmark so the next run resumes.",
+      "$ref": "#/$defs/ReplicationMethod",
+      "default": {
+        "type": "FullTable"
+      }
+    },
+    "replication_key": {
+      "description": "Field used for incremental replication bookmarking: a top-level field\nname (`updated_at`), a dot path into nested objects (`fields.updated`;\nnumeric segments index arrays, and a literal top-level field of that\nexact name wins), or a JSON Pointer (`/fields/updated`) for field names\nthat contain dots. Not a JSONPath: it must resolve to one value.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "on_missing_key": {
+      "description": "What to do with a record whose `replication_key` is missing or `null`\nonce a start bookmark exists: `keep` (default — kept, counted in\n`faucet_source_replication_key_missing_total`, warned once per run),\n`drop` (counted and warned), or `fail` the run.",
+      "$ref": "#/$defs/OnMissingKey",
+      "default": "keep"
+    },
+    "start_replication_value": {
+      "description": "Bookmark value: records where `record[replication_key] <= start_replication_value`\nare filtered out when `replication_method` is `Incremental`.",
+      "default": null,
+      "x-faucet-opaque": "bookmark value of any JSON type"
+    },
+    "state_key": {
+      "description": "Opt-in identifier used by [`Pipeline::with_state_store`](faucet_core::Pipeline::with_state_store)\nto persist this stream's bookmark across runs. When set, the pipeline\nwill load any previously-stored bookmark before fetching and write the\nnew bookmark only after the sink confirms the batch.\n\nKeys must satisfy [`faucet_core::state::validate_state_key`].",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "name": {
+      "description": "Human-readable stream name (used in logging and Singer SCHEMA messages).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "primary_keys": {
+      "description": "Field names that uniquely identify a record (Singer `key_properties`).",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "schema": {
+      "description": "JSON Schema describing the structure of each record.",
+      "default": null,
+      "x-faucet-opaque": "JSON Schema document"
+    },
+    "schema_sample_size": {
+      "description": "Maximum number of records to sample when inferring the schema via\n[`crate::stream::RestStream::infer_schema`].  `0` means sample all\navailable records (up to `max_pages`, when set).  Defaults to `100`.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 100
+    },
+    "requests": {
+      "description": "`requests:` — one entry per request: a context map whose values are\nsubstituted into `path` placeholders. The stream is executed once per\nentry and results are concatenated. Empty means run once with no\nsubstitution. With incremental replication (or `window:`) and more\nthan one entry, each entry reads from and stores its own bookmark. The\npre-#670 spelling `partitions:` is still accepted.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "default": [],
+      "x-faucet-opaque": "context values of any JSON type"
+    },
+    "request_concurrency": {
+      "description": "`request_concurrency:` — maximum number of `requests` entries fetched\nconcurrently (`partition_concurrency:` is still accepted).\n`None` (and `0`/`1`) means sequential processing — the default.\n\nHonoured on **both** read paths since #624: the buffering `fetch_all`\nand the `stream_pages` path the pipeline actually drives, where it used\nto be silently ignored. Above 1, partition pages **interleave**: the\nstreams are polled together, so a page from partition 3 can arrive\nbefore partition 1 has finished. Each entry keeps its own bookmark,\nso this changes throughput rather than the resume position — but a downstream that\nassumed partition-at-a-time page order no longer gets it.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": null
+    },
+    "tls": {
+      "description": "Optional client-certificate (mutual TLS) config. When set, the source\npresents a client certificate on **every** request — data requests and\nany inline auth token request (both go through the same HTTP client).\nRequires the crate's `mtls` feature; a `tls` block on a build without it\nis a load-time error rather than being silently ignored.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TlsClientConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "response_format": {
+      "description": "How to parse the response body. `json` (default) uses JSONPath\nextraction (`records_path`); `csv` / `excel` parse a tabular **file**\nbody into records — for authenticated file endpoints such as a cloud-drive\n`…/content` download or any signed export\nURL. In file mode a single response is fetched (pagination must be\n`none`) and `records_path` does not apply. `excel` requires the crate's\n`excel` feature.",
+      "$ref": "#/$defs/ResponseFormat",
+      "default": "json"
+    },
+    "csv_delimiter": {
+      "description": "CSV field delimiter byte (default `,`). Used only when\n`response_format: csv`.",
+      "type": "integer",
+      "format": "uint8",
+      "minimum": 0,
+      "maximum": 255,
+      "default": 44
+    },
+    "csv_has_headers": {
+      "description": "Whether the first CSV row is a header row supplying field names\n(default `true`). When `false`, fields are named `column_0`, `column_1`, …",
+      "type": "boolean",
+      "default": true
+    },
+    "csv_quote": {
+      "description": "CSV quote character (default `\"`). Set it when the export quotes with\nsomething else — without this knob a `'`-quoted export parsed as literal\nquote characters inside every field (#670 L29). `response_format: csv`\nand the `parse: csv` decode step both honour it.",
+      "type": "integer",
+      "format": "uint8",
+      "minimum": 0,
+      "maximum": 255,
+      "default": 34
+    },
+    "csv_null_values": {
+      "description": "CSV fields equal to any of these strings decode as JSON `null` instead\nof a string (default: none). Some bulk-export APIs write a\nnull as an empty field, so their templates set `[\"\"]`; other APIs list\nsentinels such as `\"NULL\"` or `\"#N/A\"`. Headers are never mapped, and a\nquoted empty field (`\"\"`) is mapped like an unquoted one — the CSV\nreader does not report quoting per field. `response_format: csv` only.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "excel_sheet": {
+      "description": "Excel worksheet to read: a sheet name, or a 0-based index as a string.\nWhen omitted, the first worksheet is used. `response_format: excel` only.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "excel_header_row": {
+      "description": "0-based index of the Excel header row (default `0`). Rows above it are\nskipped; the header row supplies field names. `response_format: excel` only.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 0
+    },
+    "replication_bind": {
+      "description": "Bind the stored bookmark into the outgoing request (query param / header /\nbody field / path) so the server returns only new rows. Composes with the\nexisting `replication_key` client-side filter, which stays active as a\nsafety net. Requires `replication_method: incremental` + `replication_key`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReplicationBind"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "odata": {
+      "description": "Speak the OData protocol: `@odata.nextLink` paging, the `$.value`\nenvelope, `$select`/`$filter`/`$expand`/`$orderby` sugar, and\n`$metadata` (EDMX) → schema discovery. When set, it derives the\npagination, `records_path`, query params, and `Prefer` header at load\ntime (explicit values still win). See [`ODataConfig`].",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ODataConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "drop_key_prefixes": {
+      "description": "Drop per-record keys starting with any of these prefixes (#654 M24).\n\nProtocol control fields — OData's `@odata.etag` / `@odata.editLink`,\nJSON:API's `links`, HAL's `_links` — are metadata, not data, and are\noften invalid column names downstream. An `odata:` block implies\n`@odata.` (the prefix that used to be hardcoded), so existing configs\nneed no change; list prefixes here for any other protocol envelope.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "decode": {
+      "description": "Decode the response body before record extraction: a chain of\n`extract` (JSONPath) / `base64` / `gunzip` / `unzip` / `parse`\n(json|csv|xlsx|xml) steps. Lets a source consume base64/compressed/file\npayloads (e.g. a base64 XLSX inside a SOAP body, or a gzipped-CSV export).\nWhen set, it replaces the `response_format` body parsing, and pagination\nmust be `none`. See [`DecodeStep`](crate::decode::DecodeStep).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DecodeStep"
+      }
+    },
+    "async_job": {
+      "description": "Run a submit→poll→fetch job lifecycle instead of a single GET, for\nbulk/export/report-run APIs (bulk export jobs, report runs, …). The\nfetched result flows through `decode:` / `response_format`. When set,\npagination must be `none`. See [`AsyncJobConfig`](crate::async_job::AsyncJobConfig).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AsyncJobConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "window": {
+      "description": "Bound each request to a rolling `[start, end)` window between the stored\nbookmark and `now`, iterating the windows within one run (each `step`\nwide) with per-window bookmark durability. For APIs that require — or cap —\na bounded date range (analytics/ads/reporting feeds). Parity with Airbyte's\n`DatetimeBasedCursor`. Requires `replication_method: incremental` +\n`replication_key`, and a start bookmark (from state, or\n`start_replication_value`). See [`WindowSpec`](faucet_core::WindowSpec).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WindowSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "record_ancestors": {
+      "description": "When `records_path` selects a **nested** array element (e.g.\n`$.data[*].data.object`), copy fields from the enclosing `[*]`\narray-element ancestor onto each emitted record. The map is\n`dest_field: ancestor_relative_path` — for each matched leaf, the source\nwalks up to the array-element ancestor and copies the named path onto the\nrecord under `dest_field`. Absent ⇒ records are emitted unchanged.\n\n```yaml\nrecords_path: \"$.data[*].data.object\"\nrecord_ancestors: { event_id: \"id\", event_created: \"created\" }\n```\n\nRequires `records_path` to contain an array wildcard `[*]`; mutually\nexclusive with [`records_multi`](Self::records_multi).",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "records_multi": {
+      "description": "Emit several record arrays from one response in a single page (sharing one\npagination advance), each stamped with a user-defined op marker under\n[`op_field`](Self::op_field). Composes with a downstream\n`write_mode: upsert` + `delete_marker` so added/modified/removed feeds\nroute correctly. Mutually exclusive with `records_path` /\n`record_ancestors`, and requires `response_format: json` with no\n`decode:` pipeline.\n\n```yaml\nrecords_multi:\n  - { path: \"$.added[*]\",    op: upsert }\n  - { path: \"$.modified[*]\", op: upsert }\n  - { path: \"$.removed[*]\",  op: delete }\nop_field: _op\n```",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RecordsMultiSpec"
+      }
+    },
+    "op_field": {
+      "description": "Field name each [`records_multi`](Self::records_multi) record is stamped\nwith its spec's `op` value. Defaults to `_op` when omitted.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "records_route": {
+      "description": "Route each record to a named stream by its GID type or a discriminator\nfield, stamping the stream into `stream_field` — so one bulk job's\nparents and children reach separate sinks. See\n[`RecordsRoute`](crate::route::RecordsRoute).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RecordsRoute"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "persist_cursor": {
+      "description": "Persist the terminal pagination cursor as this run's bookmark (riding the\nexisting `StreamPage.bookmark` / `StateStore` path — no core trait change)\nand, on resume, seed the stored bookmark back into the first request\n(query param for `cursor`, request body field for `cursor_in_body`) before\npaging. With a `state:` block this alone makes the source resume (no\nincremental settings needed). Only meaningful with `pagination: cursor`\n/ `cursor_in_body`; mutually exclusive with `window` slicing, several\n`requests:` entries and incremental replication (`replication_method:\nincremental`, `replication_key`, `replication_bind`), which would share\nits bookmark. Default `false`.",
+      "type": "boolean",
+      "default": false
+    },
+    "discovery": {
+      "description": "Generic, vendor-neutral discovery recipe: declare which API calls to make\nand how to extract datasets from their JSON responses (reusing this\nsource's `auth` / `base_url` / `headers`). Powers `faucet discover` and\nrun-time fan-out for any REST API with a listing / describe shape, with no\nconnector-specific code. See [`DiscoverySpec`](crate::discovery::DiscoverySpec).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DiscoverySpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "base_url"
+  ],
+  "x-faucet-aliases": [
+    "partitions",
+    "partition_concurrency"
+  ],
+  "$defs": {
+    "AuthSpec": {
+      "description": "A connector's `auth:` field: **either** an inline auth definition `A`\n(the `{ type, config }` shape), **or** a `{ ref: <name> }` reference to a\nshared provider defined in the top-level `auth:` catalog.\n\n`ref` is mutually exclusive with inline fields — supplying both is a\ndeserialization error.",
+      "anyOf": [
+        {
+          "description": "Inline auth, spelled out on the connector.",
+          "$ref": "#/$defs/Auth"
+        },
+        {
+          "description": "A reference to a shared provider in the top-level `auth:` catalog.",
+          "$ref": "#/$defs/AuthReference"
+        }
+      ],
+      "x-faucet-union": "key:ref"
+    },
+    "Auth": {
+      "description": "Supported authentication methods.",
+      "oneOf": [
+        {
+          "description": "No authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Bearer token in the `Authorization` header.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bearer"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The token, sent as `Authorization: Bearer <token>`.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "HTTP Basic authentication (`Authorization: Basic <base64 username:password>`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "basic"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "description": "User name.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "Password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "API key sent in a request header.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "api_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "header": {
+                  "description": "Name of the header that carries the key, e.g. `X-API-Key`.",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "The API key.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "header",
+                "value"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "API key sent as a query parameter (e.g. `?api_key=secret`).\n\nSome APIs require the key in the URL rather than a header. The `param`\nfield is the query parameter name, and `value` is the key itself.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "api_key_query"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "param": {
+                  "description": "Name of the query parameter that carries the key.",
+                  "type": "string"
+                },
+                "value": {
+                  "description": "The API key.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "param",
+                "value"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "OAuth 2.0 client-credentials grant: a token is fetched from `token_url`\nand sent as a bearer token.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "oauth2"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token_url": {
+                  "description": "URL of the token endpoint.",
+                  "type": "string",
+                  "x-faucet-resource": "url"
+                },
+                "client_id": {
+                  "description": "OAuth client id.",
+                  "type": "string"
+                },
+                "client_secret": {
+                  "description": "OAuth client secret.",
+                  "type": "string"
+                },
+                "scopes": {
+                  "description": "Scopes to request, sent space-separated. May be empty.",
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "expiry_ratio": {
+                  "description": "Fraction of `expires_in` after which the cached token is considered\nexpired and a new one is fetched. Must be in `(0.0, 1.0]`.\nDefaults to `0.9` (refresh after 90 % of the token lifetime).",
+                  "type": "number",
+                  "format": "double",
+                  "default": 0.9
+                }
+              },
+              "required": [
+                "token_url",
+                "client_id",
+                "client_secret",
+                "scopes"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Fetch a token from an arbitrary HTTP endpoint.\n\nThe endpoint is called, the token is extracted from the JSON response\nusing `token_path` (a JSONPath expression), and then used as a Bearer\ntoken (or in a custom header if `header_name` is set).\n\nTokens are cached and refreshed automatically when `expiry_path`\nis provided and the server returns an expiry value.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "token_endpoint"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "url": {
+                  "description": "URL of the token endpoint.",
+                  "type": "string",
+                  "x-faucet-resource": "url"
+                },
+                "method": {
+                  "description": "HTTP method for the token request (e.g. GET, POST).",
+                  "type": "string"
+                },
+                "body": {
+                  "description": "Optional JSON body for the token request.",
+                  "x-faucet-opaque": "arbitrary HTTP JSON body"
+                },
+                "token_path": {
+                  "description": "JSONPath expression to extract the token string from the response.",
+                  "type": "string",
+                  "x-faucet-format": "jsonpath"
+                },
+                "expiry_path": {
+                  "description": "Optional JSONPath expression to extract the expiry (in seconds)\nfrom the response. When absent, the token is cached indefinitely.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-faucet-format": "jsonpath"
+                },
+                "expiry_ratio": {
+                  "description": "Fraction of the expiry after which the token is proactively refreshed.\nMust be in `(0.0, 1.0]`. Defaults to `0.9`.",
+                  "type": "number",
+                  "format": "double",
+                  "default": 0.9
+                },
+                "encoding": {
+                  "description": "Body encoding: `json` (default) or `form`\n(`application/x-www-form-urlencoded`, required by RFC-6749 OAuth\ntoken endpoints).",
+                  "$ref": "#/$defs/TokenBodyEncoding",
+                  "default": "json"
+                }
+              },
+              "required": [
+                "url",
+                "method",
+                "token_path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Arbitrary headers attached to every request (e.g. multi-tenant routing,\nAPI keys split across several headers).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "custom"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "headers": {
+                  "description": "Header name to value; each is sent on every request.",
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "headers"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "TokenBodyEncoding": {
+      "description": "Body encoding for the token-endpoint request.",
+      "oneOf": [
+        {
+          "description": "JSON body (`application/json`) — the default (back-compat).",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "Form-urlencoded body (`application/x-www-form-urlencoded`) — required by\nRFC-6749 OAuth token endpoints (most OAuth servers),\nwhich reject a JSON body with `unsupported_grant_type`.",
+          "type": "string",
+          "const": "form"
+        }
+      ]
+    },
+    "AuthReference": {
+      "description": "A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`\ncatalog. The only permitted key is `ref`.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Name of the provider in the top-level `auth:` catalog.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    },
+    "PaginationStyle": {
+      "description": "Supported pagination strategies.",
+      "oneOf": [
+        {
+          "description": "No pagination: one request.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "None"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Cursor pagination: a token read from each response is sent as a query\nparameter on the next request. Stops when the token is null or absent.",
+          "type": "object",
+          "properties": {
+            "next_token_path": {
+              "description": "JSONPath to the next-page token in the response body.",
+              "type": "string",
+              "x-faucet-format": "jsonpath"
+            },
+            "param_name": {
+              "description": "Query parameter the token is sent as on the next request.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "Cursor"
+            }
+          },
+          "required": [
+            "type",
+            "next_token_path",
+            "param_name"
+          ]
+        },
+        {
+          "description": "POST-search pagination: the next-page cursor is read from the response\nbody via `next_token_path` and written **into the request JSON body** at\n`body_cursor_field` for the next request (rather than a query param).\n\nThe first request uses `config.body` unchanged; each subsequent request\nsets `body[body_cursor_field] = <extracted cursor>`. Pagination stops when\n`next_token_path` is null/absent, and a repeated cursor trips the same\nloop guard as [`PaginationStyle::Cursor`]. Used by e.g. CRM object\nsearch (`POST /crm/v3/objects/{obj}/search`, `$.paging.next.after` → `after`).\n\n`body_cursor_field` may also be an RFC 6901 JSON Pointer\n(`/variables/after`) for a nested location — e.g. a GraphQL request\nsent through the REST source. The pointer must resolve to an existing\nvalue, or to a new key of an existing object (#751).",
+          "type": "object",
+          "properties": {
+            "next_token_path": {
+              "description": "JSONPath to the next-page cursor in the response body.",
+              "type": "string",
+              "x-faucet-format": "jsonpath"
+            },
+            "body_cursor_field": {
+              "description": "Request-body key, or JSON Pointer, the cursor is written to.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "CursorInBody"
+            }
+          },
+          "required": [
+            "type",
+            "next_token_path",
+            "body_cursor_field"
+          ]
+        },
+        {
+          "description": "Follows the `rel=\"next\"` URL of the `Link` response header (RFC 8288).\nStops when the header has no next link.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "LinkHeader"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "The full URL of the next page is embedded in the response body.\n`next_link_path` is a JSONPath expression pointing to that URL field\n(e.g. `\"$.next_link\"`).  Pagination stops when the field is absent,\nnull, or an empty string.",
+          "type": "object",
+          "properties": {
+            "next_link_path": {
+              "description": "JSONPath to the next-page URL in the response body.",
+              "type": "string",
+              "x-faucet-format": "jsonpath"
+            },
+            "type": {
+              "type": "string",
+              "const": "NextLinkInBody"
+            }
+          },
+          "required": [
+            "type",
+            "next_link_path"
+          ]
+        },
+        {
+          "description": "Page-number pagination: a page counter is sent as a query parameter.\nStops on a page with no records.",
+          "type": "object",
+          "properties": {
+            "param_name": {
+              "description": "Query parameter the page number is sent as.",
+              "type": "string"
+            },
+            "start_page": {
+              "description": "Number of the first page, usually `0` or `1`.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "page_size": {
+              "description": "Page size to request. Sent only when `page_size_param` is also set.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0
+            },
+            "page_size_param": {
+              "description": "Query parameter the page size is sent as.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "PageNumber"
+            }
+          },
+          "required": [
+            "type",
+            "param_name",
+            "start_page"
+          ]
+        },
+        {
+          "description": "Offset/limit pagination in the query string. The offset advances by the\nrows of each page; stops at the total, or on an empty page.",
+          "type": "object",
+          "properties": {
+            "offset_param": {
+              "description": "Query parameter the offset is sent as.",
+              "type": "string"
+            },
+            "limit_param": {
+              "description": "Query parameter the page limit is sent as.",
+              "type": "string"
+            },
+            "limit": {
+              "description": "Rows requested per page.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "total_path": {
+              "description": "JSONPath to the total row count; pagination stops once the offset\nreaches it.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-faucet-format": "jsonpath"
+            },
+            "rows_path": {
+              "description": "JSONPath whose matches are counted to advance the offset, instead of\nthe extracted record count. Required when `records_path` fans out\nto nested children or `record_ancestors` is set, where the record\ncount is not the number of server rows (API-36). An array counts its\nelements, an object 1, null or no match 0 (which ends pagination).",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-faucet-format": "jsonpath"
+            },
+            "stop_when_short": {
+              "description": "Stop on a page shorter than `limit` (default `false`). Only for\nservers that never cap a page below `limit` — a capped page would\nend the run with rows unread — but reject an offset past the end\n(a `400`/`416` on the extra request) instead of returning an empty\npage. A readable `total_path` still wins.",
+              "type": "boolean",
+              "default": false
+            },
+            "type": {
+              "type": "string",
+              "const": "Offset"
+            }
+          },
+          "required": [
+            "type",
+            "offset_param",
+            "limit_param",
+            "limit"
+          ]
+        },
+        {
+          "description": "Offset/limit pagination that writes the offset and limit into the JSON\n**request body** (POST-query APIs), rather than the query string\n([`Offset`](Self::Offset)) or a cursor token\n([`CursorInBody`](Self::CursorInBody)). Each request sends\n`body[offset_field] = <offset>` and `body[limit_field] = <limit>`; the\noffset advances by the page's record count (or by `rows_path`, which\nis required when `records_path` fans out to nested children or\n`record_ancestors` is set, as for [`Offset`](Self::Offset)). A\nzero-record page ends pagination, a readable `total_path` ends it once\nthe offset reaches the total, and a repeated identical page trips a\nloop guard. With `stop_when_short` (default `false`) a page shorter than\n`limit` also ends it — only for servers that never cap a page below\n`limit`, since a capped page would end the run with rows unread.\nEither field may be a JSON Pointer (`/page/offset`) for a nested\nlocation, with the same rules as `CursorInBody.body_cursor_field`.",
+          "type": "object",
+          "properties": {
+            "offset_field": {
+              "description": "Request-body key, or JSON Pointer, the offset is written to.",
+              "type": "string"
+            },
+            "limit_field": {
+              "description": "Request-body key, or JSON Pointer, the page limit is written to.",
+              "type": "string"
+            },
+            "limit": {
+              "description": "Rows requested per page.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "stop_when_short": {
+              "description": "Stop on a page shorter than `limit` (default `false`).",
+              "type": "boolean",
+              "default": false
+            },
+            "rows_path": {
+              "description": "JSONPath whose matches are counted to advance the offset and detect a\nshort page, instead of the extracted record count — for report APIs\nwhose whole response is one record (`$.rows`). An array counts its\nelements, an object 1, null or no match 0 (which ends pagination).",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-faucet-format": "jsonpath"
+            },
+            "total_path": {
+              "description": "JSONPath to the total row count; pagination stops once the offset\nreaches it. A missing or non-numeric total falls back to the\nshort-page rule.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-faucet-format": "jsonpath"
+            },
+            "type": {
+              "type": "string",
+              "const": "OffsetInBody"
+            }
+          },
+          "required": [
+            "type",
+            "offset_field",
+            "limit_field",
+            "limit"
+          ]
+        },
+        {
+          "description": "Keyset pagination by the running max/min of a record field (#554). After\neach page the aggregate of `field` over its records is injected into the\nnext request (as a query param or body field per `into`) at `param`. With\n`stop_when_short` (default `true`) a page shorter than `page_size` ends\npagination; a zero-record page always ends it, and a non-advancing cursor\ntrips a loop guard.\n\nWith the default exclusive bound the server must return rows strictly\npast the cursor, so `field` must be unique: rows sharing the boundary\nvalue at a page cut are never read (a warning names it when a page ends\non such a tie). Set `inclusive: true` for a server that returns rows\n`>=` the cursor: rows already emitted at the boundary value are dropped\nby whole-record fingerprint, so a non-unique field (`updated_at`) reads\nevery row exactly once.",
+          "type": "object",
+          "properties": {
+            "field": {
+              "description": "Record field whose value drives the cursor.",
+              "type": "string"
+            },
+            "into": {
+              "description": "Where the cursor is injected on the next request (default `query`).",
+              "$ref": "#/$defs/RecordCursorTarget",
+              "default": "query"
+            },
+            "param": {
+              "description": "Request parameter/body-field name the cursor is written to.",
+              "type": "string"
+            },
+            "agg": {
+              "description": "Aggregation over the page (default `max`).",
+              "$ref": "#/$defs/RecordCursorAgg",
+              "default": "max"
+            },
+            "stop_when_short": {
+              "description": "Stop when a page returns fewer than `page_size` records (default `true`).",
+              "type": "boolean",
+              "default": true
+            },
+            "page_size": {
+              "description": "Expected page size, used for the short-page stop check.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "inclusive": {
+              "description": "The server returns rows `>=` the cursor (default `false`: strictly\ngreater/less). Required for a non-unique cursor field.",
+              "type": "boolean",
+              "default": false
+            },
+            "type": {
+              "type": "string",
+              "const": "RecordFieldCursor"
+            }
+          },
+          "required": [
+            "type",
+            "field",
+            "param",
+            "page_size"
+          ]
+        }
+      ]
+    },
+    "RecordCursorTarget": {
+      "description": "Where a [`PaginationStyle::RecordFieldCursor`] keyset value is injected on the\nnext request.",
+      "oneOf": [
+        {
+          "description": "Inject the cursor as a query parameter (default).",
+          "type": "string",
+          "const": "query"
+        },
+        {
+          "description": "Inject the cursor into the JSON request body.",
+          "type": "string",
+          "const": "body"
+        }
+      ]
+    },
+    "RecordCursorAgg": {
+      "description": "How a [`PaginationStyle::RecordFieldCursor`] aggregates the cursor field over\na page.",
+      "oneOf": [
+        {
+          "description": "The maximum value seen so far (ascending keyset, the default).",
+          "type": "string",
+          "const": "max"
+        },
+        {
+          "description": "The minimum value seen so far (descending keyset).",
+          "type": "string",
+          "const": "min"
+        }
+      ]
+    },
+    "RetryMatcher": {
+      "description": "One `retry_on_response` rule: a response that matches every set condition\nis treated as throttling.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "HTTP statuses this rule applies to (empty = any non-2xx, or any status\nwith `match_success`).",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "default": []
+        },
+        "match_success": {
+          "description": "Also match 2xx responses, for APIs that report throttling inside a\nsuccessful response (GraphQL `THROTTLED` errors, `x-ratelimit-remaining:\n0`). Requires `body_path` or `header`.",
+          "type": "boolean"
+        },
+        "body_path": {
+          "description": "JSONPath into the (JSON) response body; any match equal to one of\n`values` satisfies the rule. A non-JSON body never matches.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "jsonpath"
+        },
+        "values": {
+          "description": "Values that match (numbers and strings compare by their text, so `17`\nmatches `\"17\"`). Required with `body_path`; with only `header`, they\nare compared against the header value.",
+          "type": "array",
+          "items": true,
+          "default": [],
+          "x-faucet-opaque": "match values of any JSON scalar type"
+        },
+        "header": {
+          "description": "A response header that must be present (and, without `body_path`,\nequal one of `values` when any are listed).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "backoff_from": {
+          "description": "Where the response says how long to wait. Takes precedence over\n`backoff_secs`; when the value is missing or unreadable the rule falls\nback to `backoff_secs`, then `Retry-After`, then exponential backoff.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackoffFrom"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "backoff_secs": {
+          "description": "Fixed wait before retrying. Without it the server's `Retry-After` is\nhonoured, else exponential backoff applies.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "x-faucet-unit": "seconds"
+        },
+        "max_wait_secs": {
+          "description": "Longest wait a matched response may ask for — from `backoff_from`,\n`backoff_secs` or `Retry-After` (default 3600). A longer one fails the\nrun with an error naming the reset instead of parking it.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "x-faucet-unit": "seconds"
+        }
+      },
+      "additionalProperties": false
+    },
+    "BackoffFrom": {
+      "description": "Where a matched response states its wait.",
+      "oneOf": [
+        {
+          "description": "A response header (`x-ratelimit-reset`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "header"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Header name.",
+                  "type": "string"
+                },
+                "unit": {
+                  "description": "How to read the value.",
+                  "$ref": "#/$defs/WaitUnit"
+                }
+              },
+              "required": [
+                "name",
+                "unit"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A JSON-valued response header, read at a JSONPath\n(a usage header carrying a JSON object).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "header_json"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Header name.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "JSONPath into the parsed header value; the first number or string\nfound is used.",
+                  "type": "string",
+                  "x-faucet-format": "jsonpath"
+                },
+                "unit": {
+                  "description": "How to read the value.",
+                  "$ref": "#/$defs/WaitUnit"
+                }
+              },
+              "required": [
+                "name",
+                "path",
+                "unit"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A value in the JSON response body.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "body"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "JSONPath into the body; the first number or string found is used.",
+                  "type": "string",
+                  "x-faucet-format": "jsonpath"
+                },
+                "unit": {
+                  "description": "How to read the value.",
+                  "$ref": "#/$defs/WaitUnit"
+                }
+              },
+              "required": [
+                "path",
+                "unit"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A leaky-bucket cost report (a GraphQL cost extension): wait\n`ceil((requested - available) / restore_rate)` seconds, at least 1.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "cost_bucket"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "requested": {
+                  "description": "JSONPath to the cost the request asked for.",
+                  "type": "string"
+                },
+                "available": {
+                  "description": "JSONPath to the points currently available.",
+                  "type": "string"
+                },
+                "restore_rate": {
+                  "description": "JSONPath to the points restored per second.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "requested",
+                "available",
+                "restore_rate"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "WaitUnit": {
+      "description": "How a `backoff_from` value is read.",
+      "oneOf": [
+        {
+          "description": "A wait in seconds.",
+          "type": "string",
+          "const": "seconds"
+        },
+        {
+          "description": "A wait in milliseconds.",
+          "type": "string",
+          "const": "ms"
+        },
+        {
+          "description": "A wait in minutes.",
+          "type": "string",
+          "const": "minutes"
+        },
+        {
+          "description": "An absolute Unix time in seconds.",
+          "type": "string",
+          "const": "epoch_s"
+        },
+        {
+          "description": "An absolute Unix time in milliseconds.",
+          "type": "string",
+          "const": "epoch_ms"
+        },
+        {
+          "description": "An absolute RFC 3339 instant.",
+          "type": "string",
+          "const": "rfc3339"
+        }
+      ]
+    },
+    "ReplicationMethod": {
+      "description": "Determines how records are replicated from the source.",
+      "oneOf": [
+        {
+          "description": "All records are fetched on every run (default).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "FullTable"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Only records where the `replication_key` field is strictly greater than\nthe stored bookmark (`start_replication_value`) are kept.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "Incremental"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "OnMissingKey": {
+      "description": "What to do with a record whose replication key is missing or `null` (#747).",
+      "oneOf": [
+        {
+          "description": "Keep the record, count it, and warn (default): dropping it would be\nsilent data loss.",
+          "type": "string",
+          "const": "keep"
+        },
+        {
+          "description": "Drop the record (counted and warned, never silent).",
+          "type": "string",
+          "const": "drop"
+        },
+        {
+          "description": "Fail the run.",
+          "type": "string",
+          "const": "fail"
+        }
+      ]
+    },
+    "TlsClientConfig": {
+      "description": "Client-certificate (mutual TLS) configuration for the HTTP sources.\n\nSupply **either** a PEM certificate + key pair (`client_cert` + `client_key`)\n**or** a PKCS#12 identity file (`client_identity_pkcs12` [+ `pkcs12_password`]).\nPEM values may be inline or pulled in with `${file:…}` / `${secret:…}` /\n`${vault:…}`; the PKCS#12 value is a path to a `.p12`/`.pfx` file (its binary\ncontent can't be embedded in a text config).",
+      "type": "object",
+      "properties": {
+        "client_cert": {
+          "description": "PEM-encoded client certificate chain. Pair with `client_key`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "pem"
+        },
+        "client_key": {
+          "description": "PEM-encoded PKCS#8 private key. Pair with `client_cert`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_identity_pkcs12": {
+          "description": "Path to a PKCS#12 (`.p12`/`.pfx`) identity file — an alternative to the\nPEM pair.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "pkcs12_password": {
+          "description": "Password for the PKCS#12 file (omit or empty if the file is unencrypted).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "min_version": {
+          "description": "Minimum negotiated TLS version: `\"1.2\"` or `\"1.3\"`. Defaults to the\nTLS backend's own minimum when unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "ResponseFormat": {
+      "description": "How to parse the response body into records.",
+      "oneOf": [
+        {
+          "description": "JSON — extract records via `records_path` (JSONPath). The default.",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "CSV — parse a tabular file body (each row → a JSON object). For\nauthenticated file endpoints (e.g. an export URL). Always available.",
+          "type": "string",
+          "const": "csv"
+        },
+        {
+          "description": "Excel (`.xlsx`/`.xls`) — parse a workbook body. Requires the crate's\n`excel` feature.",
+          "type": "string",
+          "const": "excel"
+        },
+        {
+          "description": "JSON Lines — one JSON object per line (a bulk export job's\nresult, #768). An async-job fetch is decoded line by line into pages\nof `batch_size`, so the file is never held in memory whole.",
+          "type": "string",
+          "const": "jsonl"
+        }
+      ]
+    },
+    "ReplicationBind": {
+      "description": "Declarative binding of the stored bookmark into the **outgoing request** —\n\"server-side incremental push-down\" (#513).\n\nToday faucet tracks bookmarks and filters incrementally *client-side* (after\ndownload). A bind lets a source instead push the bookmark into the request\n(query param / header / body field / path) so the server returns only the\nnew rows. The existing client-side [`filter_incremental`] stays active as a\nsafety net for servers that don't honour the filter exactly.",
+      "type": "object",
+      "properties": {
+        "into": {
+          "description": "Where to place the rendered value.",
+          "$ref": "#/$defs/BindTarget",
+          "default": "query"
+        },
+        "name": {
+          "description": "The parameter / header / body-field / path-placeholder name. Optional\nonly for `into: body` with a `path`.",
+          "type": "string",
+          "default": ""
+        },
+        "path": {
+          "description": "`into: body` only: an RFC 6901 JSON Pointer into the configured `body`\n(`/filterGroups/0/filters/0/value`) instead of a top-level `name` (#748).\nIt must resolve to an existing scalar or to a new key of an existing\nobject; array elements are never created.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "json-pointer"
+        },
+        "value_type": {
+          "description": "JSON type written by a body bind: `string` (default) or `number`.",
+          "$ref": "#/$defs/BindValueType",
+          "default": "string"
+        },
+        "template": {
+          "description": "Template rendered with [`BIND_PLACEHOLDER`] (`${bookmark}`) replaced by\nthe formatted bookmark. Defaults to the bare `${bookmark}`; set e.g.\n`\"gte|${bookmark}\"` (an operator-prefixed filter) or `\"[${bookmark} TO *]\"` (Lucene).",
+          "type": "string",
+          "default": "${bookmark}"
+        },
+        "format": {
+          "description": "How to format the bookmark before substitution.",
+          "$ref": "#/$defs/BindFormat",
+          "default": "raw"
+        },
+        "advance_from": {
+          "description": "Optional JSONPath into the response body to advance the bookmark from,\ninstead of `max(record[replication_key])`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "BindTarget": {
+      "description": "Where a rendered bookmark is injected into the outgoing request.",
+      "oneOf": [
+        {
+          "description": "A query-string parameter (default) — e.g. `?updated_after=…`.",
+          "type": "string",
+          "const": "query"
+        },
+        {
+          "description": "A request header — e.g. `If-Modified-Since: …`.",
+          "type": "string",
+          "const": "header"
+        },
+        {
+          "description": "A field of the JSON request body (POST-search APIs): a top-level field\nnamed by `name`, or any existing location addressed by a JSON Pointer\n`path` (#748).",
+          "type": "string",
+          "const": "body"
+        },
+        {
+          "description": "A `{name}` placeholder in the request path.",
+          "type": "string",
+          "const": "path"
+        }
+      ]
+    },
+    "BindValueType": {
+      "description": "The JSON type a body-target bind writes (#748).",
+      "oneOf": [
+        {
+          "description": "A JSON string (default).",
+          "type": "string",
+          "const": "string"
+        },
+        {
+          "description": "A JSON number (e.g. an `epoch_ms` bookmark an API requires unquoted).",
+          "type": "string",
+          "const": "number"
+        }
+      ]
+    },
+    "BindFormat": {
+      "description": "How the bookmark value is formatted before it is substituted into the\n[`ReplicationBind::template`].\n\nFor every non-[`Raw`](BindFormat::Raw) format the bookmark is first parsed\ninto an instant: a string is read as RFC 3339, a bare `YYYY-MM-DD` date\n(midnight UTC), or a naive `YYYY-MM-DDTHH:MM:SS` (assumed UTC); a JSON\nnumber is read as **epoch seconds**. It is then re-emitted in the target\nrepresentation, so `epoch_ms` ← ISO string and `iso8601` ← epoch number both\nwork. A JSON number under `epoch_s` / `epoch_ms` is taken to be in that\nunit already and emitted as its integer value.",
+      "oneOf": [
+        {
+          "description": "Emit the scalar verbatim (string as-is, number as its decimal form).\nThe default; no timestamp parsing.",
+          "type": "string",
+          "const": "raw"
+        },
+        {
+          "description": "RFC 3339 / ISO-8601 UTC timestamp, e.g. `2024-06-01T00:00:00Z`.",
+          "type": "string",
+          "const": "iso8601"
+        },
+        {
+          "description": "Unix epoch **seconds** (integer).",
+          "type": "string",
+          "const": "epoch_s"
+        },
+        {
+          "description": "Unix epoch **milliseconds** (integer).",
+          "type": "string",
+          "const": "epoch_ms"
+        },
+        {
+          "description": "Calendar date `YYYY-MM-DD` (UTC).",
+          "type": "string",
+          "const": "date"
+        }
+      ]
+    },
+    "ODataConfig": {
+      "description": "OData protocol options for the REST source (#512).\n\nA minimal block — `{ entity: Orders }` — is enough; it derives paging,\nthe `$.value` envelope, and (for `faucet discover`) `$metadata` parsing.\nThe query-option fields render into the standard `$select`/`$filter`/\n`$expand`/`$orderby` params.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "description": "Protocol version (default `v4`).",
+          "$ref": "#/$defs/ODataVersion",
+          "default": "v4"
+        },
+        "entity": {
+          "description": "Entity set to read (appended to `base_url` as the path, e.g. `Orders`).\nOptional when the path already names the entity.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "select": {
+          "description": "`$select` — columns to return.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expand": {
+          "description": "`$expand` — related entities to inline (one level).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "filter": {
+          "description": "`$filter` — server-side filter expression (verbatim).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "orderby": {
+          "description": "`$orderby` — server-side ordering (verbatim).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page_size": {
+          "description": "Server page size, sent as `Prefer: odata.maxpagesize=<n>`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "fan_out": {
+          "description": "**Experimental** (PRINCIPLES.md §3): the fan-out key group may change\nshape in a minor release; changes are called out in the changelog.\n\nFan out **at run time**: when `true`, `faucet run` / `faucet serve` turn the\n[`objects`](Self::objects) list into one matrix row per entity set (each\nwith its `odata.entity` selected and its sink `table_id` rendered from\n[`emit`](Self::emit)), so one generic template with\n`objects: \"${param.objects}\"` syncs any entity set passed at trigger — no\npre-generated matrix, no field discovery needed (OData returns every column\nby default). Default `false` (the block then only affects a single-entity\nrun / `faucet discover`). Same key and semantics as `discovery.fan_out`.",
+          "type": "boolean",
+          "default": false
+        },
+        "objects": {
+          "description": "Entity sets to select — a YAML list **or** a comma-separated string (so a\nsingle string run-param can drive it: `objects: \"${param.objects}\"`).\nEmpty means fall back to `$metadata` discovery of every declared entity\nset (`faucet discover`). Same key and semantics as `discovery.objects`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "emit": {
+          "description": "What each discovered/fanned-out entity emits (sink `table_id` template,\nsink routing, extra per-entity config). Same shape as `discovery.emit`.\nUnset ⇒ defaults (`table_id: \"${name_snake}\"`, the default sink).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EmitSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "key_ranges": {
+          "description": "`key_ranges:` — split large entities into contiguous primary-key\nranges fetched concurrently, instead of one sequential\n`@odata.nextLink` page walk. See [`PartitionSpec`]. The pre-#670\nspelling `partition:` is still accepted.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PartitionSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "x-faucet-aliases": [
+        "partition"
+      ]
+    },
+    "ODataVersion": {
+      "description": "OData protocol version, which selects the paging-link key.",
+      "oneOf": [
+        {
+          "description": "OData v2 — JSON-light next link `odata.nextLink`.",
+          "type": "string",
+          "const": "v2"
+        },
+        {
+          "description": "OData v4 (default) — next link `@odata.nextLink`.",
+          "type": "string",
+          "const": "v4"
+        }
+      ]
+    },
+    "EmitSpec": {
+      "description": "**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.\n\nWhat each discovered dataset **emits** — shared by every discovery mechanism\n(`discovery.emit` and `odata.emit`), so the vocabulary is identical wherever\ndatasets fan out. All string leaves are templates over the dataset:\n`${name}` (verbatim), `${name_snake}`, `${name_lower}`, and (where a\n`describe` step ran) `${field_names}`.",
+      "type": "object",
+      "properties": {
+        "config": {
+          "description": "A JSON object deep-merged into the dataset's source config (e.g. an\n`async_job` query, or extra per-entity overrides). Every string leaf is\ntemplated. Optional for mechanisms whose selection patch is implicit\n(OData sets `odata.entity` itself).",
+          "x-faucet-opaque": "partial source config merged into each dataset"
+        },
+        "table_id": {
+          "description": "Sink `table_id` template (e.g. `\"raw_${name_snake}\"`). Rendered per\ndataset into the descriptor's `sink_patch`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sink_ref": {
+          "description": "Sink template (an entry under `pipeline.sinks`) each fanned-out dataset\nroutes to. Unset ⇒ the default (singular `pipeline.sink`) template, with\nthe rendered `table_id` merged in.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PartitionSpec": {
+      "description": "**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.\n\nKey-range partitioned extraction of a paged dataset (`odata.partition`):\ntile the dataset's integer primary-key space into contiguous ranges and\nfetch them concurrently. Range planning is\n[`faucet_core::shard::plan_pk_shards`] — the same primitive the SQL sources\nshard with, including its unbounded first/last ranges (rows inserted below\nMIN / above MAX during the run are still read).",
+      "type": "object",
+      "properties": {
+        "objects": {
+          "description": "With `fan_out`: which datasets to partition (a YAML list or a\ncomma-separated string). Each listed dataset whose `$metadata` declares a\n**single integer** key partitions on it; others fall back to sequential\npaging. Empty on a single-entity run (where [`key`](Self::key) applies\ndirectly).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "key": {
+          "description": "Integer key column to range-split on. On the fan-out path this is derived\nfrom `$metadata` per dataset; set it explicitly for a single-entity run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workers": {
+          "description": "Concurrent range readers (default [`DEFAULT_PARTITION_WORKERS`], clamped\nto [`MAX_PARTITION_WORKERS`]).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "count": {
+          "description": "Number of ranges to tile into (default `workers ×`\n[`RANGES_PER_WORKER`], clamped to [`MAX_PARTITION_COUNT`]).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "DecodeStep": {
+      "description": "One step of the decode chain.",
+      "anyOf": [
+        {
+          "description": "Parameterless byte step (`base64` / `gunzip`).",
+          "$ref": "#/$defs/SimpleStep"
+        },
+        {
+          "description": "Pull a (string) field out of a JSON body first.",
+          "type": "object",
+          "properties": {
+            "extract": {
+              "description": "JSONPath to a string field whose value becomes the buffer.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "extract"
+          ]
+        },
+        {
+          "description": "Select a member from a zip archive.",
+          "type": "object",
+          "properties": {
+            "unzip": {
+              "description": "Member selector.",
+              "$ref": "#/$defs/UnzipSpec"
+            }
+          },
+          "required": [
+            "unzip"
+          ]
+        },
+        {
+          "description": "Terminal parse into records.",
+          "type": "object",
+          "properties": {
+            "parse": {
+              "description": "Parse options.",
+              "$ref": "#/$defs/ParseSpec"
+            }
+          },
+          "required": [
+            "parse"
+          ]
+        }
+      ],
+      "x-faucet-union": "external"
+    },
+    "SimpleStep": {
+      "description": "A byte-chain step with no parameters (`- base64`, `- gunzip`).",
+      "oneOf": [
+        {
+          "description": "Base64-decode the (UTF-8 text) buffer into bytes.",
+          "type": "string",
+          "const": "base64"
+        },
+        {
+          "description": "Gzip-decompress the buffer.",
+          "type": "string",
+          "const": "gunzip"
+        }
+      ]
+    },
+    "UnzipSpec": {
+      "description": "Select a member of a zip archive.",
+      "type": "object",
+      "properties": {
+        "member": {
+          "description": "Glob (`*.csv`, `prefix*`, `*mid*`, or an exact name) selecting the member.\nWhen omitted, the first file entry is used.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ParseSpec": {
+      "description": "Parse the decoded bytes into records.",
+      "type": "object",
+      "properties": {
+        "format": {
+          "description": "Output format.",
+          "$ref": "#/$defs/ParseFormat"
+        },
+        "records_path": {
+          "description": "JSONPath selecting the record array (json/xml). When omitted, an array\nbody becomes the records and an object becomes a single record.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "jsonpath"
+        },
+        "delimiter": {
+          "description": "CSV delimiter byte (default `,`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "has_headers": {
+          "description": "Whether the first CSV row is a header (default `true`).",
+          "type": "boolean",
+          "default": true
+        },
+        "sheet": {
+          "description": "Excel worksheet name / index-as-string (default: first).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header_row": {
+          "description": "0-based Excel header row (default `0`).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "format"
+      ]
+    },
+    "ParseFormat": {
+      "description": "Final-parse format for a decode chain.",
+      "oneOf": [
+        {
+          "description": "JSON (default).",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "Delimited text.",
+          "type": "string",
+          "const": "csv"
+        },
+        {
+          "description": "Excel workbook (requires the crate's `excel` feature).",
+          "type": "string",
+          "const": "xlsx"
+        },
+        {
+          "description": "XML → JSON.",
+          "type": "string",
+          "const": "xml"
+        }
+      ]
+    },
+    "AsyncJobConfig": {
+      "description": "The `async_job:` config block.",
+      "type": "object",
+      "properties": {
+        "submit": {
+          "description": "Job-creation request.",
+          "$ref": "#/$defs/JobRequest"
+        },
+        "job_id": {
+          "description": "JSONPath to the job id in the submit response.",
+          "type": "string"
+        },
+        "poll": {
+          "description": "Status polling.",
+          "$ref": "#/$defs/PollSpec"
+        },
+        "status": {
+          "description": "Terminal-state classification.",
+          "$ref": "#/$defs/JobStatus"
+        },
+        "fetch": {
+          "description": "Result-download request.",
+          "$ref": "#/$defs/JobRequest"
+        },
+        "lookback": {
+          "description": "Incremental replication only: re-read margin subtracted from the\npersisted bookmark, same grammar as `window.lookback` (`45s` / `30m` /\n`6h` / `30d`; default `5m`). The bookmark is the client's run-start\nclock, so without a margin a client clock running *ahead* of the server\nwould permanently skip records stamped in the gap; the margin turns\nthat loss into a bounded re-read (deduped by an upsert sink).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "query_path": {
+          "description": "Where the bulk **statement** sits inside the [`submit`](Self::submit)\nbody, as an RFC 6901 JSON Pointer (#654 M23). Defaults to `/query` — the\ntop-level `query` key that used to be hardcoded, so an API putting its\nstatement at `sql`, `statement`, or a nested path silently lost\nincremental push-down and collapsed every object onto one dataset\nidentity. Three behaviours read it: the incremental predicate\ninjection, `validate()`'s incremental gate, and the catalog/lineage\ndataset name.",
+          "type": "string",
+          "default": "/query",
+          "x-faucet-format": "json-pointer"
+        },
+        "sync_below_rows": {
+          "description": "Skip the job entirely and read through the source's **ordinary\npaginated path** when a cheap probe says the object is small (#629).\n\nAn async bulk API has a fixed async floor — job queue plus processing,\nmeasured at ~14s of a 22s 701-row bulk-export run — that is paid\nwhatever the row count. A synchronous query API answers the same\nrequest immediately. Bulk is still right for the large objects it was\ndesigned for, so the choice is per-run and made from data rather than\nfrom a guess baked into the config.\n\nRequires [`count`](Self::count). The source's own `path` / `params` /\n`pagination` describe the synchronous read, so a config that opts in\ncarries both shapes and faucet picks between them.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "count": {
+          "description": "Row-count probe for [`sync_below_rows`](Self::sync_below_rows) — a\nrequest plus a JSONPath to the count in its response.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RowCountProbe"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "incremental": {
+          "description": "How an incremental run pushes its bookmark into the submit body (#768).\nAbsent means `inject: { mode: sql }` — the `WHERE` predicate at\n[`query_path`](Self::query_path).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AsyncJobIncremental"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "submit_errors": {
+          "description": "Errors a submit can return with a `200` and no job id — GraphQL\n`userErrors`, or a \"job already running\" rejection (#768).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubmitErrors"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "submit",
+        "job_id",
+        "poll",
+        "status",
+        "fetch"
+      ]
+    },
+    "JobRequest": {
+      "description": "One HTTP request in a job lifecycle (submit / fetch).",
+      "type": "object",
+      "properties": {
+        "method": {
+          "description": "HTTP method (default `GET`; set `POST` for `submit`).",
+          "type": "string",
+          "default": "GET"
+        },
+        "url": {
+          "description": "URL — absolute, or a `base_url`-relative path. `${job_id}` is substituted.\n\nRequired for `submit`. For `fetch`, set **exactly one** of `url` (a fixed\ntemplate) or [`url_from`](Self::url_from) (a JSONPath into the poll body).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "url"
+        },
+        "url_from": {
+          "description": "`fetch` only (#543): resolve the download URL from the **last poll\nresponse body** via JSONPath, instead of rendering [`url`](Self::url).\nFor APIs that return a one-time signed download link in the poll body\n(e.g. a report run's `result.url`) rather than at a deterministic\n`/{job_id}` path. The matched value must be a string; an absolute URL is\nused verbatim, a relative one is resolved against `base_url`. Mutually\nexclusive with [`url`](Self::url).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "description": "Extra headers.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "query": {
+          "description": "Extra query params.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "json": {
+          "description": "JSON request body.",
+          "x-faucet-opaque": "arbitrary HTTP JSON body"
+        },
+        "locator_header": {
+          "description": "`fetch` only (#557): result-set continuation. Response header carrying a\npagination locator (e.g. a bulk-export `X-Locator` header). While present\n(and not empty / `\"null\"`), the fetch is repeated with the locator sent as\n[`locator_param`](Self::locator_param), appending records across pages.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "locator_body": {
+          "description": "`fetch` only (#557): JSONPath into the fetch response **body** for the\ncontinuation locator, when it rides the body rather than a header.\nAlternative to [`locator_header`](Self::locator_header).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "locator_param": {
+          "description": "`fetch` only (#557): query-param name the locator is sent as on each\ncontinuation request. Required when a locator source is configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "records_path": {
+          "description": "`fetch` only (#557): JSONPath for extracting records from each fetch page,\noverriding the source-level `records_path`. Applies to a JSON result body.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "jsonpath"
+        },
+        "locator_terminal_values": {
+          "description": "`fetch` only (#654 M24): locator values that mean **no more pages**,\ncompared case-insensitively after trimming. Defaults to `[\"null\"]` — one\nvendor's sentinel, which used to be hardcoded in the pagination loop, so\nan API signalling completion with `none` / `-1` / `EOF` needed a code\nchange. An empty/whitespace locator is always terminal regardless of\nthis list; set it to `[]` to make *only* emptiness terminal.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PollSpec": {
+      "description": "The poll request + cadence.",
+      "type": "object",
+      "properties": {
+        "method": {
+          "description": "HTTP method (default `GET`).",
+          "type": "string",
+          "default": "GET"
+        },
+        "url": {
+          "description": "Status URL — absolute or `base_url`-relative; `${job_id}` substituted.",
+          "type": "string",
+          "x-faucet-resource": "url"
+        },
+        "headers": {
+          "description": "Extra headers.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "query": {
+          "description": "Extra query params.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "json": {
+          "description": "JSON request body (#768) — for status checks that are a `POST` with a\nquery body, such as a GraphQL `node(id:)` lookup. `${job_id}` is\nsubstituted in every string leaf.",
+          "x-faucet-opaque": "arbitrary HTTP JSON body"
+        },
+        "interval_secs": {
+          "description": "Ceiling on the poll cadence in seconds (default `5`). Polling starts at\n1s and doubles up to this cap, so a job that finishes seconds after\nsubmit is noticed quickly while a long-running one isn't hammered. Set\nit to the slowest acceptable poll rate — it is the maximum gap between\npolls, not a fixed wait. Values below 1 are treated as 1, so polls are\nnever sent back-to-back.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 5,
+          "x-faucet-unit": "seconds"
+        },
+        "timeout_secs": {
+          "description": "Give up after this many seconds (default `1800`).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 1800,
+          "x-faucet-unit": "seconds"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ]
+    },
+    "JobStatus": {
+      "description": "How to read the job's terminal state from a poll response.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "JSONPath to the status value in the poll response.",
+          "type": "string",
+          "x-faucet-format": "jsonpath"
+        },
+        "success": {
+          "description": "Status values meaning \"done — go fetch\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "failure": {
+          "description": "Status values meaning \"failed — abort\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error_path": {
+          "description": "JSONPath to an error code or message in the poll response (e.g. a\nbulk export job's `$.data.node.errorCode`), named in the error a\nfailed job raises (#768).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "jsonpath"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "success"
+      ]
+    },
+    "RowCountProbe": {
+      "description": "A cheap row-count request, used to decide between the async-job and the\nsynchronous read paths (#629).",
+      "type": "object",
+      "properties": {
+        "method": {
+          "description": "HTTP method (default `GET`; set `POST` for `submit`).",
+          "type": "string",
+          "default": "GET"
+        },
+        "url": {
+          "description": "URL — absolute, or a `base_url`-relative path. `${job_id}` is substituted.\n\nRequired for `submit`. For `fetch`, set **exactly one** of `url` (a fixed\ntemplate) or [`url_from`](Self::url_from) (a JSONPath into the poll body).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "url"
+        },
+        "url_from": {
+          "description": "`fetch` only (#543): resolve the download URL from the **last poll\nresponse body** via JSONPath, instead of rendering [`url`](Self::url).\nFor APIs that return a one-time signed download link in the poll body\n(e.g. a report run's `result.url`) rather than at a deterministic\n`/{job_id}` path. The matched value must be a string; an absolute URL is\nused verbatim, a relative one is resolved against `base_url`. Mutually\nexclusive with [`url`](Self::url).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "headers": {
+          "description": "Extra headers.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "query": {
+          "description": "Extra query params.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "json": {
+          "description": "JSON request body.",
+          "x-faucet-opaque": "arbitrary HTTP JSON body"
+        },
+        "locator_header": {
+          "description": "`fetch` only (#557): result-set continuation. Response header carrying a\npagination locator (e.g. a bulk-export `X-Locator` header). While present\n(and not empty / `\"null\"`), the fetch is repeated with the locator sent as\n[`locator_param`](Self::locator_param), appending records across pages.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "locator_body": {
+          "description": "`fetch` only (#557): JSONPath into the fetch response **body** for the\ncontinuation locator, when it rides the body rather than a header.\nAlternative to [`locator_header`](Self::locator_header).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "locator_param": {
+          "description": "`fetch` only (#557): query-param name the locator is sent as on each\ncontinuation request. Required when a locator source is configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "records_path": {
+          "description": "`fetch` only (#557): JSONPath for extracting records from each fetch page,\noverriding the source-level `records_path`. Applies to a JSON result body.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "jsonpath"
+        },
+        "locator_terminal_values": {
+          "description": "`fetch` only (#654 M24): locator values that mean **no more pages**,\ncompared case-insensitively after trimming. Defaults to `[\"null\"]` — one\nvendor's sentinel, which used to be hardcoded in the pagination loop, so\nan API signalling completion with `none` / `-1` / `EOF` needed a code\nchange. An empty/whitespace locator is always terminal regardless of\nthis list; set it to `[]` to make *only* emptiness terminal.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "null"
+          ]
+        },
+        "count_path": {
+          "description": "JSONPath to the count in the probe response. The match must be a\nnumber, or a string parsing as one.",
+          "type": "string",
+          "x-faucet-format": "jsonpath"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "count_path"
+      ]
+    },
+    "AsyncJobIncremental": {
+      "description": "The `async_job.incremental:` block (#768).",
+      "type": "object",
+      "properties": {
+        "inject": {
+          "description": "Where and how the bookmark is written into the submit body.",
+          "$ref": "#/$defs/IncrementalInject",
+          "default": {
+            "mode": "sql",
+            "format": "raw",
+            "initial": ""
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "IncrementalInject": {
+      "description": "The `inject:` block of [`AsyncJobIncremental`].",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "`sql` (default) or `template`.",
+          "$ref": "#/$defs/InjectMode",
+          "default": "sql"
+        },
+        "template": {
+          "description": "`template` mode: the filter text, with `${bookmark}` replaced by the\nformatted bookmark — e.g. `updated_at:>'${bookmark}'`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "description": "`template` mode: how the bookmark is formatted (default `raw`).",
+          "$ref": "#/$defs/BindFormat",
+          "default": "raw"
+        },
+        "initial": {
+          "description": "`template` mode: what `${faucet.filter}` renders to when there is no\nbookmark yet (the first run, or `full_table`). Default empty.",
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
+    "InjectMode": {
+      "description": "How the incremental bookmark reaches the submit body.",
+      "oneOf": [
+        {
+          "description": "`WHERE <replication_key> > <bookmark>` injected into the SQL statement\nat `query_path` (#630). The default.",
+          "type": "string",
+          "const": "sql"
+        },
+        {
+          "description": "Render [`IncrementalInject::template`] and substitute it for every\n`${faucet.filter}` placeholder in the submit body — for search-syntax\nfilters such as `updated_at:>'…'`.",
+          "type": "string",
+          "const": "template"
+        }
+      ]
+    },
+    "SubmitErrors": {
+      "description": "Submit-time rejections (#768).",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "JSONPath to the error messages in the submit response, e.g.\n`$.data.bulkOperationRunQuery.userErrors[*].message`. A non-empty match\nfails the run with those messages.",
+          "type": "string",
+          "x-faucet-format": "jsonpath"
+        },
+        "retry_on": {
+          "description": "Substrings marking a \"busy\" rejection — another job is still running —\nthat is retried after [`retry_interval_secs`](Self::retry_interval_secs)\ninstead of failing. Matched case-insensitively.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "retry_interval_secs": {
+          "description": "Wait between busy retries (default `30`).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 30,
+          "x-faucet-unit": "seconds"
+        },
+        "retry_timeout_secs": {
+          "description": "Stop retrying a busy rejection after this many seconds (default `900`).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 900,
+          "x-faucet-unit": "seconds"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
+    },
+    "WindowSpec": {
+      "description": "Declarative in-run datetime window slicing (#527).",
+      "type": "object",
+      "properties": {
+        "step": {
+          "description": "Window size — `45s` / `30m` / `6h` / `30d`, or a bare integer (= seconds).\nAbsolute UTC durations (`d` = 24h); calendar/DST-correct windows are a\n[`faucet backfill`] concern, not the incremental cursor.",
+          "type": "string"
+        },
+        "lower": {
+          "description": "Lower-bound bind, rendered with the window **start**.",
+          "$ref": "#/$defs/WindowBind"
+        },
+        "upper": {
+          "description": "Upper-bound bind, rendered with the window **end**. Optional: omit it when\n`lower.template` renders both bounds through `${window.end}`; only the\n`lower` bind is then applied.",
+          "$ref": "#/$defs/WindowBind"
+        },
+        "granularity": {
+          "description": "Subtract this from each window's *rendered* upper bound so `[start, end]`\nis non-overlapping for inclusive-inclusive APIs (Airbyte\n`cursor_granularity`). Same grammar as `step`. The **persisted bookmark is\nalways the true half-open boundary**, so resume never gaps or overlaps —\nonly the value sent to the server is adjusted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lookback": {
+          "description": "Re-scan this much *before* the bookmark on the first window, to catch\nlate-arriving updates without a full replay. Same grammar as `step`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_windows": {
+          "description": "Safety cap on the number of windows enumerated in one run. On overflow the\nsweep is truncated (logged, never silently), and the next run resumes from\nthe last window's end.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 10000
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "step",
+        "lower"
+      ]
+    },
+    "WindowBind": {
+      "description": "Injects a rendered window boundary into the outgoing request — the window\nanalogue of [`ReplicationBind`](crate::ReplicationBind). Reuses the same\n[`BindTarget`] placement and [`BindFormat`] formatting.",
+      "type": "object",
+      "properties": {
+        "into": {
+          "description": "Where to place the rendered boundary (query param / header / body field /\npath placeholder).",
+          "$ref": "#/$defs/BindTarget",
+          "default": "query"
+        },
+        "name": {
+          "description": "The parameter / header / body-field / path-placeholder name. Optional\nonly for `into: body` with a `path`.",
+          "type": "string",
+          "default": ""
+        },
+        "path": {
+          "description": "`into: body` only: an RFC 6901 JSON Pointer into the configured `body`\n(`/dateRanges/0/startDate`) instead of a top-level `name` (#748).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "json-pointer"
+        },
+        "value_type": {
+          "description": "JSON type written by a body bind: `string` (default) or `number`.",
+          "$ref": "#/$defs/BindValueType",
+          "default": "string"
+        },
+        "template": {
+          "description": "Template rendered with [`WINDOW_PLACEHOLDER`] (`${window}`) replaced by the\nformatted boundary. Defaults to the bare `${window}`; set e.g.\n`\"gte|${window}\"` or `\"[${window} TO *]\"`. `${window.start}` and\n`${window.end}` render the window's start and (granularity-adjusted) end\nin any bind, so one bind can carry both bounds\n(`\"segments.date BETWEEN '${window.start}' AND '${window.end}'\"`). The\nrendered value is not escaped for any query language.",
+          "type": "string",
+          "default": "${window}"
+        },
+        "format": {
+          "description": "How to format the boundary before substitution.",
+          "$ref": "#/$defs/BindFormat",
+          "default": "raw"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RecordsMultiSpec": {
+      "description": "One entry in a [`RestStreamConfig::records_multi`] fan-out (#548): a JSONPath\nselecting an array of records, plus the op marker each is stamped with.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "JSONPath selecting an array of records (e.g. `\"$.added[*]\"`).",
+          "type": "string",
+          "default": "",
+          "x-faucet-format": "jsonpath"
+        },
+        "op": {
+          "description": "Op marker stamped onto each record from `path` under\n[`RestStreamConfig::op_field`] (e.g. `upsert` / `delete`, or `u` / `d`).",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "op"
+      ]
+    },
+    "RecordsRoute": {
+      "description": "The `records_route:` block.",
+      "type": "object",
+      "properties": {
+        "by": {
+          "description": "`id_type` (default) or `field`.",
+          "$ref": "#/$defs/RouteBy",
+          "default": "id_type"
+        },
+        "field": {
+          "description": "`by: field` only: the top-level discriminator field.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "routes": {
+          "description": "Route key → target. Keys are object types (`Order`), `child_of:<Type>`\nfor id-less children, or discriminator values under `by: field`.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/RouteTarget"
+          }
+        },
+        "stream_field": {
+          "description": "Column each routed row is stamped with its stream name (default `_stream`).",
+          "type": "string",
+          "default": "_stream"
+        },
+        "only": {
+          "description": "Emit only these streams; rows of the other configured routes are\nskipped deliberately (not counted as unknown). Empty = every route.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "strict": {
+          "description": "Fail the run on a row no route names, instead of dropping it with a\none-shot warning per type. Default `false`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "routes"
+      ]
+    },
+    "RouteBy": {
+      "description": "What a route key is read from.",
+      "oneOf": [
+        {
+          "description": "The object type in a GID (`gid://<app>/<Type>/<id>`) in the row's `id`.\nA row without one is keyed `child_of:<ParentType>` from `__parentId`.",
+          "type": "string",
+          "const": "id_type"
+        },
+        {
+          "description": "The value of a top-level [`RecordsRoute::field`] (e.g. `__typename`).",
+          "type": "string",
+          "const": "field"
+        }
+      ]
+    },
+    "RouteTarget": {
+      "description": "Where one route's rows go.",
+      "type": "object",
+      "properties": {
+        "stream": {
+          "description": "Stream name stamped into [`RecordsRoute::stream_field`].",
+          "type": "string"
+        },
+        "parent_key_as": {
+          "description": "Copy `__parentId` into this column so the child stream joins back.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stream"
+      ]
+    },
+    "DiscoverySpec": {
+      "description": "A generic discovery recipe on a REST source.\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
+      "type": "object",
+      "properties": {
+        "list": {
+          "description": "Step 1 — enumerate datasets from a listing endpoint. Optional: omit it and\nsupply [`objects`](Self::objects) directly (e.g. from a run param).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiscoveryList"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "objects": {
+          "description": "Datasets supplied directly — a YAML list **or** a comma-separated string\n(`\"A,B,C\"`), so a single string run-param can drive it\n(`objects: \"${param.objects}\"`). Used instead of `list` when non-empty.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "describe": {
+          "description": "Step 2 — per-dataset field discovery (builds a typed schema + a field list\nto template into `emit`). Optional: omit when the dataset needs no field\nenumeration (e.g. an API that returns every column by default).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiscoveryDescribe"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "emit": {
+          "description": "Step 3 — what each discovered dataset emits (the source `config_patch`\nthat selects it, an optional sink `table_id` template, and sink routing).\nShared shape with `odata.emit` ([`EmitSpec`](crate::config::EmitSpec));\n`emit.config` is required here — it is what selects the dataset.",
+          "$ref": "#/$defs/EmitSpec"
+        },
+        "fan_out": {
+          "description": "Fan out **at run time**: `faucet run` / `serve` turn the discovered\ndatasets into one matrix row each, before `expand`. Default `false`\n(the block then only powers `faucet discover`). Same key and semantics\nas `odata.fan_out`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "emit"
+      ]
+    },
+    "DiscoveryList": {
+      "description": "Step 1 — the listing request + how to read dataset names out of its response.",
+      "type": "object",
+      "properties": {
+        "get": {
+          "description": "Request path (relative to the source `base_url`); `GET`.",
+          "type": "string"
+        },
+        "items": {
+          "description": "JSONPath selecting the array of listing items (e.g. `$.objects[*]`).",
+          "type": "string"
+        },
+        "name": {
+          "description": "JSONPath, relative to each item, yielding its name (e.g. `$.name`).",
+          "type": "string"
+        },
+        "keep_if": {
+          "description": "Optional keep-if predicate over each item (e.g. `queryable == true`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiscoveryPredicate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exclude_name_suffixes": {
+          "description": "Drop any dataset whose name ends with one of these suffixes (e.g.\n`[ChangeEvent, Feed, Share, History]`). Vendor-neutral name filtering.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "next": {
+          "description": "JSONPath to the next listing page's URL (absolute, a path relative to\n`base_url` — a root-relative path that already starts with `base_url`'s\npath is not prefixed twice — or a query-only `?…` for the same listing)\nin each response, e.g. `$.next`. Pages are followed until it\nis absent, null, empty or repeats. Without it only the first page is\nread, so set it for a paginated listing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "get",
+        "items",
+        "name"
+      ]
+    },
+    "DiscoveryPredicate": {
+      "description": "A keep-if predicate: keep a listing item when the value at `path` equals\n`equals`.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "JSONPath relative to the item.",
+          "type": "string",
+          "x-faucet-format": "jsonpath"
+        },
+        "equals": {
+          "description": "Keep the item iff the extracted value equals this.",
+          "x-faucet-opaque": "comparison value of any JSON type"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "equals"
+      ]
+    },
+    "DiscoveryDescribe": {
+      "description": "Step 2 — the per-dataset describe request + how to read fields + types.",
+      "type": "object",
+      "properties": {
+        "get": {
+          "description": "Request path template (relative to `base_url`), with `${name}` for the\ndataset (e.g. `/catalog/objects/${name}/fields`); `GET`.",
+          "type": "string"
+        },
+        "fields": {
+          "description": "JSONPath selecting the array of field objects (e.g. `$.fields[*]`).",
+          "type": "string"
+        },
+        "field_name": {
+          "description": "JSONPath, relative to each field, yielding its name.",
+          "type": "string"
+        },
+        "field_type": {
+          "description": "JSONPath, relative to each field, yielding its raw type string. Absent ⇒\nno typed schema is built (fields are still listed for templating).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "field_nullable": {
+          "description": "JSONPath, relative to each field, yielding a truthy \"is nullable\" flag.\nAbsent ⇒ every column is nullable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type_map": {
+          "description": "Raw-type → JSON-Schema-type map (`integer` / `number` / `boolean` /\n`string` / `object` / `array`). Key `\"*\"` is the fallback; absent ⇒\n`string`.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "skip_types": {
+          "description": "Drop fields whose raw type is one of these (e.g. compound / blob types\nnot selectable in a query).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "get",
+        "fields",
+        "field_name"
+      ]
+    }
+  }
+}

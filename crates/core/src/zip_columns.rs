@@ -32,10 +32,12 @@ pub struct ZipColumnsSpec {
     /// (`columns`). Every matched value must be a string. Set exactly one of
     /// `columns_path` or `groups`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub columns_path: String,
     /// JSONPath to the **rows**. With `columns_path`, an array of positional
     /// value-arrays (`rows` or `rows[*]`), each exactly as wide as the column
     /// list. With `groups`, the row objects (`rows[*]`).
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub rows_path: String,
     /// Column groups (#746): each row object holds several positional cell
     /// arrays, each named by its own header list (a `runReport`-style

@@ -1,0 +1,250 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ElasticsearchSourceConfig",
+  "description": "Configuration for the Elasticsearch search source.",
+  "type": "object",
+  "properties": {
+    "base_url": {
+      "description": "Base URL of the Elasticsearch cluster (e.g. `\"http://localhost:9200\"`).",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "index": {
+      "description": "Index name to search.",
+      "type": "string"
+    },
+    "query": {
+      "description": "Elasticsearch query DSL. Defaults to `{\"match_all\": {}}`.",
+      "default": {
+        "match_all": {}
+      },
+      "x-faucet-opaque": "query DSL document"
+    },
+    "scroll_timeout": {
+      "description": "Scroll context keep-alive (e.g. `\"5m\"`), renewed by every scroll\nrequest — so it must outlast the slowest page *write* between two\nrequests, or the context expires mid-run. Defaults to `\"5m\"`.",
+      "type": "string",
+      "default": "5m"
+    },
+    "auth": {
+      "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+      "$ref": "#/$defs/AuthSpec"
+    },
+    "max_pages": {
+      "description": "Maximum number of scroll pages to fetch. `None` means no limit.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage), which is\nalso the `size` parameter passed to the Elasticsearch scroll API\n(`POST /{index}/_search?scroll={timeout}&size={batch_size}`). Each\nscroll response becomes exactly one `StreamPage`. Defaults to\n[`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"no batching\" sentinel: the whole result set\nis drained through the scroll API (10 000 documents per request) and\nemitted as one `StreamPage`. Use it for small indices or for sinks\n(e.g. SQL `COPY`, BigQuery load jobs) that prefer one large request to\nmany small ones.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "connect_timeout_secs": {
+      "description": "Seconds to wait for a TCP/TLS connection to the cluster. Default `10`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 10,
+      "x-faucet-unit": "seconds"
+    },
+    "request_timeout_secs": {
+      "description": "Seconds one search or scroll request may take end to end before it\nfails the run (the source does not retry it). Default `300`, so a\nhalf-open connection or a wedged node cannot hang a run forever.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
+    "tls": {
+      "description": "TLS settings for an `https://` cluster: a private CA, a client\ncertificate for mutual TLS, or `insecure_skip_verify`.",
+      "$ref": "#/$defs/TlsOptions"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "base_url",
+    "index",
+    "auth"
+  ],
+  "$defs": {
+    "AuthSpec": {
+      "description": "A connector's `auth:` field: **either** an inline auth definition `A`\n(the `{ type, config }` shape), **or** a `{ ref: <name> }` reference to a\nshared provider defined in the top-level `auth:` catalog.\n\n`ref` is mutually exclusive with inline fields — supplying both is a\ndeserialization error.",
+      "anyOf": [
+        {
+          "description": "Inline auth, spelled out on the connector.",
+          "$ref": "#/$defs/ElasticsearchAuth"
+        },
+        {
+          "description": "A reference to a shared provider in the top-level `auth:` catalog.",
+          "$ref": "#/$defs/AuthReference"
+        }
+      ],
+      "x-faucet-union": "key:ref"
+    },
+    "ElasticsearchAuth": {
+      "description": "Authentication method for Elasticsearch.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector.",
+      "oneOf": [
+        {
+          "description": "No authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "HTTP Basic authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "basic"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "description": "User name.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "Password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Bearer token authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bearer"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The token, sent as `Authorization: Bearer <token>`.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "API key authentication (sent as `ApiKey` in the `Authorization` header).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "api_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "description": "The encoded API key, sent verbatim as\n`Authorization: ApiKey <key>`.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "AuthReference": {
+      "description": "A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`\ncatalog. The only permitted key is `ref`.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Name of the provider in the top-level `auth:` catalog.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    },
+    "TlsOptions": {
+      "description": "Server verification and client-certificate settings for a connector that\ndials a TLS server itself (Redis, NATS, Elasticsearch).\n\nPure data: [`TlsOptions::load`] reads the files and each connector hands the\nPEM bytes to its own client library. A configured CA is the **only** trust\nanchor (the platform and bundled roots are not consulted), so a server\nsigned by any other CA is refused.",
+      "type": "object",
+      "properties": {
+        "ca_cert_path": {
+          "description": "PEM file of the CA certificate(s) that signed the server certificate,\nfor a server with a private CA. Mutually exclusive with `ca_cert_pem`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "ca_cert_pem": {
+          "description": "The same CA certificate(s) inline as PEM (e.g. from `${secret:…}`).\nMutually exclusive with `ca_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_cert_path": {
+          "description": "PEM client certificate (chain) for mutual TLS. Set together with\n`client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "client_key_path": {
+          "description": "PEM private key (PKCS#8, PKCS#1 or SEC1) for `client_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "insecure_skip_verify": {
+          "description": "Accept any server certificate without verification. Defaults to\n`false`; a run with it on logs a warning. Never use it in production.",
+          "type": "boolean",
+          "default": false,
+          "x-faucet-unverified": true
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

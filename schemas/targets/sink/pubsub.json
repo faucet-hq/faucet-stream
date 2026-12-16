@@ -1,0 +1,239 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PubsubSinkConfig",
+  "description": "Configuration for [`PubsubSink`](crate::PubsubSink).",
+  "type": "object",
+  "properties": {
+    "topic": {
+      "description": "Topic id (short name, not the fully-qualified path). The client forms\n`projects/<project>/topics/<id>` from the connection's project.",
+      "type": "string"
+    },
+    "project_id": {
+      "description": "GCP project id that owns the topic / subscription. Required for real\nPub/Sub; the emulator infers it from `PUBSUB_PROJECT_ID` when unset.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "endpoint": {
+      "description": "Override the Pub/Sub API endpoint (host:port or URL). Rarely needed —\nprefer `emulator_host` for the emulator.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "emulator_host": {
+      "description": "Point the client at a Pub/Sub emulator (`host:port`). When set, auth is\nskipped and the endpoint is taken from this value — mirrors the\n`PUBSUB_EMULATOR_HOST` environment variable the SDK honours.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "credentials": {
+      "description": "How to authenticate. Defaults to Application Default Credentials.",
+      "$ref": "#/$defs/PubsubCredentials",
+      "default": {
+        "type": "application_default"
+      }
+    },
+    "value_format": {
+      "description": "Record payload encoding. Default: `json`.",
+      "$ref": "#/$defs/ValueFormat",
+      "default": "json"
+    },
+    "ordering_key": {
+      "description": "Ordering-key derivation. Default: `none`.",
+      "$ref": "#/$defs/OrderingKey",
+      "default": {
+        "type": "none"
+      }
+    },
+    "attributes_field": {
+      "description": "Optional record field holding a JSON object of message attributes.\nValues are stringified; the field is stripped from the payload before\nencoding. Absent field → no attributes (not an error).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "batch_size": {
+      "description": "Records per publish batch (1–1000). Default 100.\n\n**The house `batch_size = 0` \"no batching\" sentinel does not apply\nhere** — Pub/Sub caps a single `Publish` request at\n[`MAX_BATCH`](crate::MAX_BATCH) (1000) messages, so an\nunbatched whole-page request is not expressible. `0` (and anything\nabove 1000) is rejected at config load; pages larger than `batch_size`\nare re-chunked into several publishes.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 100
+    },
+    "concurrency": {
+      "description": "Bounded concurrent in-flight publishes. Default 4.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 4
+    }
+  },
+  "required": [
+    "topic"
+  ],
+  "$defs": {
+    "PubsubCredentials": {
+      "description": "How to authenticate with Google Cloud Pub/Sub.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector:\n`{ type: service_account_json_file, config: { path: \"/run/secrets/sa.json\" } }`.",
+      "oneOf": [
+        {
+          "description": "Application Default Credentials — honours\n`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_APPLICATION_CREDENTIALS_JSON`,\ngcloud user creds, and the GCE/GKE metadata server, in that order.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "application_default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Path to a service-account JSON key file on disk.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_file"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Filesystem path to the service-account key JSON.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Service-account JSON key as an inline string. Pair with\n`${env:GCP_SA_JSON}` / `${secret:…}` interpolation in CLI configs so\nthe key never sits in the config file verbatim.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_inline"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "json": {
+                  "description": "The service-account key JSON document.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "json"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "No credentials. Use with the Pub/Sub emulator, which does not validate\nbearer tokens — the SDK otherwise tries to fetch ADC tokens at startup\nand fails in environments without GCP credentials.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "anonymous"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "ValueFormat": {
+      "description": "How each record is encoded into the Pub/Sub message `data` blob.",
+      "oneOf": [
+        {
+          "description": "Serialize the whole record as JSON bytes.",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "The record must be a JSON string → raw UTF-8 bytes.",
+          "type": "string",
+          "const": "string"
+        },
+        {
+          "description": "The record must be a base64 JSON string → decoded bytes.",
+          "type": "string",
+          "const": "bytes"
+        }
+      ]
+    },
+    "OrderingKey": {
+      "description": "How each message's ordering key is derived. When any non-empty ordering key\nis produced, message ordering is enabled on the publisher.\n\nSerializes as `{ type: <strategy>, … }` (snake_case discriminators).",
+      "oneOf": [
+        {
+          "description": "No ordering key — messages may be delivered in any order (default).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A top-level field's value, stringified. A record missing the field (or\nwith a null / container value) fails per-record (DLQ-routable).",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Top-level field name.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "field"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ]
+        },
+        {
+          "description": "A dot-path into the record (`a.b.c`, object keys only), stringified.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "description": "Dot path, e.g. `order.id`.",
+              "type": "string",
+              "x-faucet-format": "jsonpath"
+            },
+            "type": {
+              "type": "string",
+              "const": "jsonpath"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ]
+        }
+      ]
+    }
+  }
+}

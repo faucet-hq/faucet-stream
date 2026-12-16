@@ -6,10 +6,14 @@ use serde::{Deserialize, Serialize};
 
 /// How to map JSON records to table columns.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("x-faucet-union" = "external"))]
 #[serde(rename_all = "snake_case")]
 pub enum DuckdbColumnMapping {
     /// Insert each record as a single JSON text column.
-    Json { column: String },
+    Json {
+        /// Name of the text column each record is written to as JSON.
+        column: String,
+    },
     /// Map top-level JSON keys directly to table columns. A key with no
     /// matching column is added to the table (`ALTER TABLE … ADD COLUMN`)
     /// when `create_table` is true, and fails the write when it is false.

@@ -1,0 +1,135 @@
+# Config schema fields that keep a reasoned exception to the quality gate
+# (#1030, cli/tests/schema_quality.rs). One entry per line:
+#
+#   <check> <owner> <dotted.path>  # reason
+#
+# check: opaque  a field that takes any JSON by design; the reason equals the
+#                field's `x-faucet-opaque` annotation
+#        union   a union no property tells apart; the reason equals the text
+#                after `untagged:` in its `x-faucet-union` annotation
+#        unit    a number whose name only looks like a duration; the reason
+#                equals the text after `none:` in its `x-faucet-unit` annotation
+#        enum    a string whose description lists values but which stays open
+#                (a review item: nothing is added to the schema)
+# owner: <class>:<name> for a field of a target's root type (source:rest,
+#        transform:set, state:file, block:sla), or def:<DefName> for a field
+#        of a shared type, written once however many targets use it
+# path:  the field path the gate prints in brackets (`<bearer>.config.token`,
+#        `requests[]`), `-` for the owner itself
+#
+# A line no schema needs any more is refused.
+enum def:ParquetOpts compression  # matched case-insensitively at run time
+enum def:PartitionField transform  # parameterised value (`bucket[N]`, `truncate[N]`)
+enum def:RetryMatcher header  # any response header name; the description names sibling fields, not values
+enum def:RunTemplate name  # run name template with `{field}` tokens; the names listed are the tokens, not values
+enum def:Stream for_each  # a `${param.NAME}` reference; the names listed are the fields it renders, not values
+enum def:TableOverride write_mode  # copied into the sink config as given; the sink's own write-mode check refuses an unknown value
+enum sink:kafka value_schema  # schema document text; the description names `value_format` values, not this field's
+enum source:pubsub attributes_key  # any JSON key; the description lists the record fields it must differ from
+enum transform:zip_columns columns_path  # a JSONPath; the description names sibling fields, not values
+opaque block:deployment budget  # pipeline `budget` block, checked when the overlay is applied
+opaque block:deployment delivery  # pipeline `delivery` value, checked when the overlay is applied
+opaque block:deployment dlq  # pipeline `dlq` block, checked when the overlay is applied
+opaque block:deployment execution  # pipeline `execution` block, checked when the overlay is applied
+opaque block:deployment notifications  # pipeline `notifications` block, checked when the overlay is applied
+opaque block:deployment policy  # pipeline `policy` block, checked when the overlay is applied
+opaque block:deployment profiling  # pipeline `profiling` block, checked when the overlay is applied
+opaque block:deployment resilience  # pipeline `resilience` block, checked when the overlay is applied
+opaque block:deployment schedule  # pipeline `schedule` block, checked when the overlay is applied
+opaque block:deployment sla  # pipeline `sla` block, checked when the overlay is applied
+opaque block:deployment state  # pipeline `state` block, checked when the overlay is applied
+opaque block:deployment usage  # pipeline `usage` block, checked when the overlay is applied
+opaque block:params default  # parameter value; its JSON type follows the declared `type`
+opaque block:params values  # parameter value; its JSON type follows the declared `type`
+opaque block:sink-template auth  # auth provider spec; its fields depend on the provider type
+opaque block:sink-template per_stream  # sink config value of any JSON type; its keys depend on the sink connector
+opaque block:source-template auth  # auth provider spec; its fields depend on the provider type
+opaque block:source-template contract  # pipeline `contract` block, checked when the template is composed
+opaque def:Auth <token_endpoint>.config.body  # arbitrary HTTP JSON body
+opaque def:AvroOptions schema  # Avro schema document
+opaque def:Behavioral expect  # expectation block in the `faucet test` grammar, checked when the case runs
+opaque def:Behavioral input  # fixture records of any JSON shape, or a fixture file path
+opaque def:Behavioral params  # template parameter value of any JSON type
+opaque def:Case params  # template parameter value of any JSON type
+opaque def:ClickHouseReplication <incremental>.initial_value  # cursor lower bound of any JSON type
+opaque def:Combine exclude  # template parameter value of any JSON type
+opaque def:Combine params  # template parameter value of any JSON type
+opaque def:CompletenessClaim scope  # destination column value of any JSON type
+opaque def:ConnectorSpec config  # connector config; its fields depend on the connector type
+opaque def:DatabricksParam value  # bind value of any JSON type
+opaque def:DatabricksReplication <incremental>.initial_value  # cursor lower bound of any JSON type
+opaque def:DeliveryTemplate params  # template parameter value of any JSON type
+opaque def:DiscoveryPredicate equals  # comparison value of any JSON type
+opaque def:EmitSpec config  # partial source config merged into each dataset
+opaque def:Expectation dlq  # expected record of any JSON shape
+opaque def:Expectation records  # expected record of any JSON shape
+opaque def:FieldContract enum  # allowed values of the field's declared type
+opaque def:Fixture input  # fixture records of any JSON shape
+opaque def:Fixture params  # template parameter value of any JSON type
+opaque def:JobRequest json  # arbitrary HTTP JSON body
+opaque def:LockedSuite suite  # copy of a `kind: test-suite` document, checked when it was registered
+opaque def:MaskAction <redact>.mask  # replacement value of any JSON scalar type
+opaque def:MssqlReplication <incremental>.initial_value  # cursor lower bound of any JSON type
+opaque def:MysqlReplication <incremental>.initial_value  # cursor lower bound of any JSON type
+opaque def:OracleReplication <incremental>.initial_value  # cursor lower bound of any JSON type
+opaque def:OverwriteScope window.from  # window bound of any JSON scalar type
+opaque def:OverwriteScope window.to  # window bound of any JSON scalar type
+opaque def:ParamSpec default  # parameter value; its JSON type follows the declared `type`
+opaque def:ParamSpec values  # parameter value; its JSON type follows the declared `type`
+opaque def:PollSpec json  # arbitrary HTTP JSON body
+opaque def:PostgresReplication <incremental>.initial_value  # cursor lower bound of any JSON type
+opaque def:RecordCheck <compare>.value  # comparison operand of any JSON type
+opaque def:RecordCheck <json_schema>.schema  # JSON Schema document
+opaque def:RecordCheck <not_in_set>.values  # set members of any JSON type
+opaque def:RecordCheck <value_in_set>.values  # set members of any JSON type
+opaque def:RedshiftReplication <incremental>.initial_value  # cursor lower bound of any JSON type
+opaque def:RelationSource <values>.rows  # cell value of any JSON type
+opaque def:RetryMatcher values  # match values of any JSON scalar type
+opaque def:RowCountProbe json  # arbitrary HTTP JSON body
+opaque def:ScheduleTemplate params  # template parameter value of any JSON type
+opaque def:SpannerReplication <incremental>.initial_value  # scalar cursor lower bound: string, number or boolean
+opaque def:StartFrom <resume_token>.token  # resume token document issued by the server
+opaque def:StreamOverlay delivery  # pipeline `delivery` value, checked when the overlay is applied
+opaque def:StreamOverlay dlq  # pipeline `dlq` block, checked when the overlay is applied
+opaque def:StreamOverlay sla  # pipeline `sla` block, checked when the overlay is applied
+opaque def:StreamSource config  # partial connector config; its keys depend on the source connector
+opaque def:TableOverride sink  # partial sink config; its keys depend on the sink connector
+opaque def:TableOverride snapshot  # partial source config; its keys depend on the snapshot source connector
+opaque def:TablesSpec destination  # partial sink config; its keys depend on the sink connector
+opaque def:TemplateTrigger params  # template parameter value of any JSON type
+opaque def:TestCase input  # fixture records of any JSON shape, or a fixture file path
+opaque def:TransformSpec config  # transform config; its fields depend on the transform type
+opaque def:TriggerSpec config  # pipeline config file path or inline pipeline config document
+opaque def:WebhookConfig extra_fields  # static JSON value of any type merged into the webhook body
+opaque sink:bigquery schema  # JSON Schema document
+opaque sink:dynamodb expression_attribute_values  # attribute values of any JSON type
+opaque sink:singer schema  # JSON Schema document
+opaque sink:singer target_config  # configuration object defined by the target program
+opaque source:bigquery params  # bind value of any JSON type
+opaque source:dynamodb expression_attribute_values  # attribute value of any JSON type
+opaque source:elasticsearch query  # query DSL document
+opaque source:graphql start_replication_value  # bookmark value of any JSON type
+opaque source:graphql variables  # GraphQL variables of any JSON type
+opaque source:grpc request  # request message whose fields come from the protobuf descriptor
+opaque source:mongodb filter  # query filter document
+opaque source:mongodb projection  # projection document
+opaque source:mongodb sort  # sort specification document
+opaque source:mongodb-cdc aggregation_pipeline  # aggregation pipeline stage documents
+opaque source:mssql params  # bind value of any JSON type
+opaque source:oracle params  # bind value of any JSON type
+opaque source:postgres params  # bind value of any JSON type
+opaque source:redshift params  # bind value of any JSON type
+opaque source:rest body  # arbitrary HTTP JSON body
+opaque source:rest requests  # context values of any JSON type
+opaque source:rest schema  # JSON Schema document
+opaque source:rest start_replication_value  # bookmark value of any JSON type
+opaque source:singer catalog  # Singer catalog document
+opaque source:singer tap_config  # the tap's own configuration object
+opaque source:snowflake params  # bind value of any JSON type
+opaque source:spanner params  # scalar bind value: string, number or boolean
+opaque transform:coalesce default  # default value of any JSON type
+opaque transform:filter value  # comparison value of any JSON type; an array for `in` / `not_in`
+opaque transform:lookup values  # reference row; its columns are chosen by the config
+opaque transform:redact mask  # replacement value of any JSON type
+opaque transform:set values  # constant of any JSON type to set on the field
+union def:GraphqlPaginationSpec -  # the cursor block has no type field; the offset block requires type

@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MssqlSourceConfig",
+  "description": "Configuration for [`MssqlSource`](crate::MssqlSource).",
+  "type": "object",
+  "properties": {
+    "connection_url": {
+      "description": "`mssql://user:pass@host:1433/database` URL form. Mutually exclusive with\n[`connection_string`](Self::connection_string).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "connection_string": {
+      "description": "ADO.NET-style connection string handed straight to `tiberius`, e.g.\n`Server=tcp:host,1433;Database=db;User Id=sa;Password=...;`. Mutually\nexclusive with [`connection_url`](Self::connection_url).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url",
+      "x-faucet-url-syntax": "ado"
+    },
+    "tls": {
+      "description": "TLS / encryption settings. Defaults to [`MssqlTlsMode::Prefer`].",
+      "$ref": "#/$defs/MssqlTls",
+      "default": {
+        "type": "prefer"
+      }
+    },
+    "query": {
+      "description": "SQL query to run. Use `@P1`, `@P2`, … for [`params`](Self::params), and\nthe literal `@bookmark` token to bind the incremental cursor server-side.",
+      "type": "string",
+      "x-faucet-sql": true
+    },
+    "params": {
+      "description": "Positional bind parameters for the query (`@P1`…`@Pn`). Defaults to empty.",
+      "type": "array",
+      "items": true,
+      "default": [],
+      "x-faucet-opaque": "bind value of any JSON type"
+    },
+    "max_connections": {
+      "description": "Maximum pooled connections. Defaults to 10.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 10
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). `0` emits the\nwhole result set as a single page. Defaults to [`DEFAULT_BATCH_SIZE`].",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "statement_timeout_secs": {
+      "description": "Per-query timeout in seconds (`0` disables). Defaults to 300.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
+    "replication": {
+      "description": "Replication mode. Defaults to [`MssqlReplication::Full`].",
+      "$ref": "#/$defs/MssqlReplication",
+      "default": {
+        "type": "full"
+      }
+    },
+    "state_key": {
+      "description": "Explicit state-store key for the bookmark. When unset, a key is derived\nfrom the server's host, port and database and a query fingerprint.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "shard": {
+      "description": "Optional primary-key range sharding for clustered (Mode B) execution.\n\nWhen set, the source advertises itself as shardable: the cluster\ncoordinator splits the query's `key` range into contiguous slices that\ndifferent workers process concurrently. Has **no effect** outside the\ncluster coordinator (a plain `faucet run` streams the whole query), so\nit is fully backward compatible. See [`ShardConfig`].",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ShardConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "$defs": {
+    "MssqlTls": {
+      "description": "TLS configuration for an MSSQL connection.\n\nMatches the YAML shape `tls: { type: <mode>, ca_cert_path: <path> }`.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "description": "Encryption mode. Defaults to [`MssqlTlsMode::Prefer`].",
+          "$ref": "#/$defs/MssqlTlsMode",
+          "default": "prefer",
+          "x-faucet-unverified": [
+            "trust_server_certificate"
+          ]
+        },
+        "ca_cert_path": {
+          "description": "Optional path to a CA certificate (PEM/DER) to trust for server\nvalidation, in addition to the system trust store. Ignored when `mode`\nis [`MssqlTlsMode::Disable`].",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        }
+      }
+    },
+    "MssqlTlsMode": {
+      "description": "MSSQL encryption mode.",
+      "oneOf": [
+        {
+          "description": "The default; encrypts the connection and **fails** against a server\nthat offers no encryption (there is no plaintext fallback — tiberius\ncannot negotiate one without panicking). Same as `require`.",
+          "type": "string",
+          "const": "prefer"
+        },
+        {
+          "description": "Require encryption; fail if the server does not offer it. Maps to\n`EncryptionLevel::Required`.",
+          "type": "string",
+          "const": "require"
+        },
+        {
+          "description": "Encrypt and accept the server certificate without validating its chain\n(self-signed dev servers); `ca_cert_path` cannot be combined with it.\n**Insecure against MITM — never use in production.**",
+          "type": "string",
+          "const": "trust_server_certificate"
+        },
+        {
+          "description": "No transport encryption. Maps to `EncryptionLevel::NotSupported`.",
+          "type": "string",
+          "const": "disable"
+        }
+      ]
+    },
+    "MssqlReplication": {
+      "description": "How the source replicates rows across runs.\n\nSerializes as `{ type: full }` or\n`{ type: incremental, column: \"...\", initial_value: ... }`.",
+      "oneOf": [
+        {
+          "description": "Every run fetches the full result set (default).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "full"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) AS q WHERE q.[column] >= <bookmark> ORDER BY q.[column]`\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late commits, `DATETIME`'s 1/300 s\nticks) are never skipped. Every page carries a bookmark, so a crash\nreplays at most one page. Write `@bookmark` in the query (with `>=`)\nto apply the cursor further inside it, e.g. in a subquery or join; a\nstrict `>` is refused. The query must not have a top-level `ORDER BY` (without\n`TOP` / `OFFSET`) or start with a CTE, and every column must be named:\nT-SQL forbids those in a derived table, and `validate` refuses the\nfirst two. Rows whose `column` is NULL are never read.",
+          "type": "object",
+          "properties": {
+            "column": {
+              "description": "Column whose value is the replication cursor (e.g. `updated_at`).",
+              "type": "string"
+            },
+            "initial_value": {
+              "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
+              "x-faucet-opaque": "cursor lower bound of any JSON type"
+            },
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            }
+          },
+          "required": [
+            "type",
+            "column",
+            "initial_value"
+          ]
+        }
+      ]
+    },
+    "ShardConfig": {
+      "description": "Primary-key range sharding settings for the MSSQL source.\n\nThe source is split by contiguous ranges of an **integer-typed** column:\neach shard runs `SELECT * FROM (<query>) WHERE [key] >= lo AND [key] < hi`.\nThe column must be present in the query's output and orderable as a 64-bit\ninteger (e.g. a `BIGINT`/`INT` `IDENTITY` primary key).\n\n**`ORDER BY`:** T-SQL forbids `ORDER BY` inside a derived table (without\n`TOP`/`OFFSET`), so a sharded query must not end in a top-level `ORDER BY`\n— ordering across concurrently-executing shards is meaningless anyway.\n\n**Nullable keys:** if the key column contains NULLs, those rows are not\nvisible to the `MIN`/`MAX` range enumeration. They are still read — exactly\none shard (the last) additionally matches `[key] IS NULL`, so NULL-key rows\nare covered by precisely one shard with no loss and no duplication.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "Integer column to range-partition on. Quoted as an identifier (brackets)\nbefore use, so it is safe against injection but must name a real output\ncolumn.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key"
+      ]
+    }
+  }
+}

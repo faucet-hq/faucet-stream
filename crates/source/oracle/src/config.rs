@@ -43,6 +43,7 @@ pub enum OracleReplication {
         column: String,
         /// Lower bound (inclusive) used on the first run, before any bookmark
         /// is stored.
+        #[schemars(extend("x-faucet-opaque" = "cursor lower bound of any JSON type"))]
         initial_value: Value,
     },
 }
@@ -69,6 +70,7 @@ pub struct OracleSourceConfig {
     pub query: String,
     /// Positional bind values for `:1`…`:n`.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "bind value of any JSON type"))]
     pub params: Vec<Value>,
     /// Maximum pooled sessions. Defaults to 10.
     #[serde(default = "default_max_connections")]
@@ -79,6 +81,7 @@ pub struct OracleSourceConfig {
     pub batch_size: usize,
     /// Per-round-trip call timeout in seconds (`0` disables). Defaults to 300.
     #[serde(default = "default_statement_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub statement_timeout_secs: u64,
     /// Replication mode. Defaults to [`OracleReplication::Full`].
     #[serde(default)]

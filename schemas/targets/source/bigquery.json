@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BigQuerySourceConfig",
+  "description": "Configuration for the BigQuery query source.",
+  "type": "object",
+  "properties": {
+    "project_id": {
+      "description": "GCP project ID against which the query is billed and run.",
+      "type": "string"
+    },
+    "auth": {
+      "description": "Authentication — the `auth` field, consistent with every other connector.",
+      "$ref": "#/$defs/BigQueryCredentials"
+    },
+    "query": {
+      "description": "SQL statement to execute. May contain `${field.path}` placeholders that\nare resolved against the parent-record context at runtime as\npositional `?` markers; matched values are appended to\n[`params`](Self::params) when the query is sent.",
+      "type": "string",
+      "x-faucet-sql": true
+    },
+    "use_legacy_sql": {
+      "description": "Whether to use BigQuery's legacy SQL dialect. Defaults to `false`\n(Standard SQL). Set to `true` only for tables that use legacy\n`[project:dataset.table]` references.",
+      "type": "boolean",
+      "default": false
+    },
+    "location": {
+      "description": "Optional location override for non-`US` jobs (`\"EU\"`, `\"asia-east1\"`).\nWhen `None`, BigQuery uses the default location for the queried tables.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-format": "name"
+    },
+    "max_results_per_page": {
+      "description": "Maximum rows per page when calling `jobs.getQueryResults`. Smaller\nvalues trade more HTTP round-trips for lower memory; larger values\ntrade memory for fewer requests. Defaults to 1000.",
+      "type": "integer",
+      "format": "int32",
+      "default": 1000
+    },
+    "params": {
+      "description": "Positional bind parameters for the query, sent as\n[`POSITIONAL`](https://cloud.google.com/bigquery/docs/parameterized-queries)\nquery parameters, each bound to the next `?` the query holds; a\n`{token}` from a parent record binds at its own position in the\ntext. Each value is typed from its JSON form: an integer as\n`INT64`, any other number as `FLOAT64`, a boolean as `BOOL`, and\neverything else (strings, arrays, objects, null) as `STRING`.",
+      "type": "array",
+      "items": true,
+      "default": [],
+      "x-faucet-opaque": "bind value of any JSON type"
+    },
+    "statement_timeout": {
+      "description": "Per-statement server-side timeout. Forwarded to the\n`timeoutMs` field on `jobs.query`. Defaults to 60 seconds. If\nBigQuery does not finish the query within this window it responds\nwith `jobComplete=false`; the source then polls\n`jobs.getQueryResults` until the job completes.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 60,
+      "x-faucet-unit": "seconds"
+    },
+    "poll_timeout": {
+      "description": "Maximum wall-clock time the source will spend polling\n`jobs.getQueryResults` for a job that keeps reporting\n`jobComplete=false`, before giving up with\n[`FaucetError::Source`](faucet_core::FaucetError::Source).\nWithout this cap a job that never completes would loop forever.\nDefaults to 300 seconds. Set to `0` to disable the cap and poll\nindefinitely. Only the *completion* wait is bounded; once the job is\ncomplete, ordinary `pageToken` paging is unaffected.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). Rows\nreturned by BigQuery are re-framed into pages of this size — every\ntime the buffer reaches `batch_size`, a page is yielded. Defaults to\n[`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the **\"no batching\" sentinel**: the entire\nresult set is buffered and emitted in a single page. Useful for\nsmall lookup tables, or for sinks that prefer one large request to\nmany small ones.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "read_api": {
+      "description": "Arrow columnar **Storage Read API** mode (#380). When `true`, the source\nreads [`read_table`](Self::read_table) directly via the BigQuery Storage\nRead gRPC API as Arrow `RecordBatch`es (no `jobs.query`), driving the\ncolumnar fast path when the sink is also columnar and decoding Arrow →\nJSON on the row path otherwise. Requires a binary built with this\ncrate's `arrow` feature and a `read_table`; the `query` field is ignored\nin this mode. Full extract only — no incremental bookmark.",
+      "type": "boolean",
+      "default": false
+    },
+    "read_table": {
+      "description": "Table to read in `read_api` mode: `dataset.table` (billed to\n`project_id`) or a fully-qualified `project.dataset.table`. Required\nwhen `read_api` is set; ignored otherwise.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "row_restriction": {
+      "description": "Optional Storage Read API `row_restriction` — a SQL predicate (e.g.\n`state = \"CA\"`) pushed to the read session so BigQuery filters rows\nserver-side. Only used in `read_api` mode.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "selected_fields": {
+      "description": "Optional column projection for `read_api` mode — the columns to read.\nEmpty means all columns.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "max_streams": {
+      "description": "Maximum number of Storage Read API streams to request (`read_api`\nmode). Defaults to 1 (a single ordered stream). Higher values let\nBigQuery shard large tables; the source reads the returned streams\nsequentially.",
+      "type": "integer",
+      "format": "int32",
+      "default": 1
+    },
+    "stream_concurrency": {
+      "description": "How many Storage Read streams to consume concurrently (#621).\n\n`max_streams` asks BigQuery to shard the table; this says how many of\nthose shards to read at once. Consuming them one at a time made the\nrequest pointless — the read stayed as slow as a single stream.\nDefaults to `4`; `0` and `1` both mean sequential.\n\nBatches from different streams **interleave**. The Storage Read API\ngives no ordering guarantee across streams — that is what sharding\nmeans — so this costs nothing a caller could have relied on. Each\nin-flight stream carries its own decode buffer, so this is also the\nmemory knob.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 4
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "project_id",
+    "auth",
+    "query"
+  ],
+  "$defs": {
+    "BigQueryCredentials": {
+      "description": "How to authenticate with Google BigQuery.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector.",
+      "oneOf": [
+        {
+          "description": "Path to a service account JSON key file.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_key_path"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Filesystem path to the service-account JSON key.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Inline service account JSON key content.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "json": {
+                  "description": "Service-account JSON key as an inline string.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "json"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Use application default credentials (e.g. workload identity, `gcloud auth`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "application_default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    }
+  }
+}

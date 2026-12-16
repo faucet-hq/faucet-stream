@@ -1,0 +1,322 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "type": "string",
+      "description": "Stable, human-readable name. Used in metric labels, dedupe keys, and\nlog lines — keep it unique across rules."
+    },
+    "on": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/EventKind"
+      },
+      "description": "Event kinds this rule fires on. **Empty = every kind.**",
+      "default": []
+    },
+    "min_severity": {
+      "$ref": "#/$defs/Severity",
+      "description": "Only deliver events at or above this severity. Defaults to `info`\n(deliver everything the `on` selector matches).",
+      "default": "info"
+    },
+    "dedupe_window_secs": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "description": "Coalesce repeated identical events (same rule + dedupe key) within this\nmany seconds — leading-edge: the first event fires, subsequent ones\ninside the window are dropped as `coalesced`. Absent / `0` disables\ncoalescing.",
+      "default": null,
+      "x-faucet-unit": "seconds"
+    },
+    "dlq_threshold": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "description": "For the `dlq_threshold` event only: fire when a run routed **at least**\nthis many rows to the DLQ. Defaults to `1` (any DLQ traffic).",
+      "default": null
+    },
+    "channel": {
+      "$ref": "#/$defs/ChannelSpec",
+      "description": "The delivery channel."
+    }
+  },
+  "required": [
+    "name",
+    "channel"
+  ],
+  "description": "A single notification rule.",
+  "title": "NotificationSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "EventKind": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "run_failure",
+          "description": "A pipeline run (or its final flush) failed."
+        },
+        {
+          "type": "string",
+          "const": "run_success",
+          "description": "A pipeline run completed successfully."
+        },
+        {
+          "type": "string",
+          "const": "sla_breach",
+          "description": "A post-run SLA check was violated (staleness / min_rows / volume)."
+        },
+        {
+          "type": "string",
+          "const": "circuit_open",
+          "description": "The resilience circuit breaker tripped open."
+        },
+        {
+          "type": "string",
+          "const": "contract_abort",
+          "description": "A data contract breach aborted the run (`on_breach: fail`)."
+        },
+        {
+          "type": "string",
+          "const": "dlq_threshold",
+          "description": "A run routed rows to the dead-letter queue at/over the configured\nthreshold."
+        },
+        {
+          "type": "string",
+          "const": "scheduler_stuck",
+          "description": "The cron scheduler appears stuck (no heartbeat / consecutive-failure\nexit). Emitted by `faucet schedule`."
+        },
+        {
+          "type": "string",
+          "const": "profile_drift",
+          "description": "A column's learned profile drifted from its baseline (#708), under\n`profiling.on_drift: notify` or `fail`. One event per finding."
+        },
+        {
+          "type": "string",
+          "const": "change_requested",
+          "description": "A change request was proposed and awaits approval (#703). Emitted\nthrough the proposed config's own `notifications:` block, so the\nchannels it names are the approvers'."
+        },
+        {
+          "type": "string",
+          "const": "budget_exceeded",
+          "description": "A run crossed a `budget:` ceiling (#703) and was stopped."
+        },
+        {
+          "type": "string",
+          "const": "connection_needs_reauth",
+          "description": "A tenant connection's grant was revoked and it needs re-authorization\n(#709). Emitted through the tenant's own `notifications:`."
+        },
+        {
+          "type": "string",
+          "const": "log_export_failed",
+          "description": "A run's log export has been failing past `notify_after_secs`, or its\nbuffered log lines were dropped before delivery (#806)."
+        },
+        {
+          "type": "string",
+          "const": "feed_near_full",
+          "description": "A feed's undelivered events crossed one of its `retention.warn_at`\nthresholds (#1034): past the limits it refuses new events. Emitted\nonce per crossing through each delivery's `notifications:` and, for a\ntenant feed, the tenant's."
+        },
+        {
+          "type": "string",
+          "const": "feed_stalled",
+          "description": "A feed delivery stalled on one event that keeps failing (#1034): no\nrun starts until an operator skips it, replays or resumes. Emitted\nonce, through the delivery's `notifications:` and, for a tenant feed,\nthe tenant's."
+        }
+      ],
+      "description": "The lifecycle / health events a rule can subscribe to."
+    },
+    "Severity": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "info",
+          "description": "Informational (e.g. `run_success`)."
+        },
+        {
+          "type": "string",
+          "const": "warning",
+          "description": "A degraded but non-failing condition (e.g. `sla_breach`, `dlq_threshold`)."
+        },
+        {
+          "type": "string",
+          "const": "error",
+          "description": "A failure that stopped the run (e.g. `run_failure`, `contract_abort`)."
+        },
+        {
+          "type": "string",
+          "const": "critical",
+          "description": "A systemic failure needing immediate attention (e.g. `circuit_open`,\n`scheduler_stuck`)."
+        }
+      ],
+      "description": "Event severity — ordered so `min_severity` can gate with `>=`. A rule with\nno `min_severity` defaults to the lowest floor (`info`), so it delivers\neverything it subscribes to."
+    },
+    "ChannelSpec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "slack"
+            },
+            "config": {
+              "$ref": "#/$defs/SlackConfig"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ],
+          "description": "Slack incoming webhook."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "pagerduty"
+            },
+            "config": {
+              "$ref": "#/$defs/PagerdutyConfig"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ],
+          "description": "PagerDuty Events API v2 (trigger + auto-resolve)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "webhook"
+            },
+            "config": {
+              "$ref": "#/$defs/WebhookConfig"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ],
+          "description": "Generic HTTP POST with an optional HMAC-SHA256 signature."
+        }
+      ],
+      "description": "A delivery channel. Adjacently tagged `{ type, config }` to match the\nproject-wide connector / auth / lineage-transport shape."
+    },
+    "SlackConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "webhook_url": {
+          "type": "string",
+          "description": "Incoming-webhook URL. Supply via `${env:...}` / `${secret:...}` so it is\nredacted from logs.",
+          "x-faucet-format": "uri"
+        },
+        "channel": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional channel override (`#alerts`).",
+          "default": null
+        },
+        "username": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional bot username override.",
+          "default": null
+        }
+      },
+      "required": [
+        "webhook_url"
+      ],
+      "description": "Slack incoming-webhook config."
+    },
+    "PagerdutyConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "routing_key": {
+          "type": "string",
+          "description": "Events API v2 integration (routing) key."
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional `source` field for the PD payload (defaults to the pipeline\nname).",
+          "default": null
+        },
+        "endpoint": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Override the events endpoint (tests / EU service region). Defaults to\nthe global US endpoint.",
+          "default": null,
+          "x-faucet-format": "uri"
+        }
+      },
+      "required": [
+        "routing_key"
+      ],
+      "description": "PagerDuty Events API v2 config."
+    },
+    "WebhookConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Destination URL.",
+          "x-faucet-format": "uri"
+        },
+        "method": {
+          "type": "string",
+          "description": "HTTP method — defaults to `POST`.",
+          "default": "POST"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra headers sent with every request.",
+          "default": {}
+        },
+        "hmac_secret": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "If set, sign the JSON body with HMAC-SHA256 and send the lowercase-hex\ndigest in `signature_header`. Supply via `${env:...}` / `${secret:...}`.",
+          "default": null
+        },
+        "signature_header": {
+          "type": "string",
+          "description": "Header carrying the HMAC signature (default `X-Faucet-Signature`).",
+          "default": "X-Faucet-Signature"
+        },
+        "extra_fields": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Static fields merged into the emitted JSON body (#480), so a callback can\nbe tagged with a tenant, environment, or external job id. Values go\nthrough the normal interpolation pass, so `${env:...}` / `${vars.X}` /\n`${secret:...}` all work.\n\nKeys that collide with a field faucet itself emits (`event`, `severity`,\n`pipeline`, `row`, `title`, `message`, `details`, `run_id`,\n`invocation_id`, `started_at`, `finished_at`, `duration_secs`) are\nrejected at load time. A typo'd `event` key would otherwise let a config\nsilently spoof the success/failure signal a receiver keys off, so this\nfails fast rather than dropping the key at render time.",
+          "x-faucet-opaque": "static JSON value of any type merged into the webhook body"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "description": "Generic signed-webhook config."
+    }
+  }
+}

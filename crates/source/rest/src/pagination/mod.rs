@@ -57,9 +57,15 @@ pub enum RecordCursorAgg {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type")]
 pub enum PaginationStyle {
+    /// No pagination: one request.
     None,
+    /// Cursor pagination: a token read from each response is sent as a query
+    /// parameter on the next request. Stops when the token is null or absent.
     Cursor {
+        /// JSONPath to the next-page token in the response body.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         next_token_path: String,
+        /// Query parameter the token is sent as on the next request.
         param_name: String,
     },
     /// POST-search pagination: the next-page cursor is read from the response
@@ -77,27 +83,48 @@ pub enum PaginationStyle {
     /// sent through the REST source. The pointer must resolve to an existing
     /// value, or to a new key of an existing object (#751).
     CursorInBody {
+        /// JSONPath to the next-page cursor in the response body.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         next_token_path: String,
+        /// Request-body key, or JSON Pointer, the cursor is written to.
         body_cursor_field: String,
     },
+    /// Follows the `rel="next"` URL of the `Link` response header (RFC 8288).
+    /// Stops when the header has no next link.
     LinkHeader,
     /// The full URL of the next page is embedded in the response body.
     /// `next_link_path` is a JSONPath expression pointing to that URL field
     /// (e.g. `"$.next_link"`).  Pagination stops when the field is absent,
     /// null, or an empty string.
     NextLinkInBody {
+        /// JSONPath to the next-page URL in the response body.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         next_link_path: String,
     },
+    /// Page-number pagination: a page counter is sent as a query parameter.
+    /// Stops on a page with no records.
     PageNumber {
+        /// Query parameter the page number is sent as.
         param_name: String,
+        /// Number of the first page, usually `0` or `1`.
         start_page: usize,
+        /// Page size to request. Sent only when `page_size_param` is also set.
         page_size: Option<usize>,
+        /// Query parameter the page size is sent as.
         page_size_param: Option<String>,
     },
+    /// Offset/limit pagination in the query string. The offset advances by the
+    /// rows of each page; stops at the total, or on an empty page.
     Offset {
+        /// Query parameter the offset is sent as.
         offset_param: String,
+        /// Query parameter the page limit is sent as.
         limit_param: String,
+        /// Rows requested per page.
         limit: usize,
+        /// JSONPath to the total row count; pagination stops once the offset
+        /// reaches it.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         total_path: Option<String>,
         /// JSONPath whose matches are counted to advance the offset, instead of
         /// the extracted record count. Required when `records_path` fans out
@@ -105,6 +132,7 @@ pub enum PaginationStyle {
         /// count is not the number of server rows (API-36). An array counts its
         /// elements, an object 1, null or no match 0 (which ends pagination).
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         rows_path: Option<String>,
         /// Stop on a page shorter than `limit` (default `false`). Only for
         /// servers that never cap a page below `limit` — a capped page would
@@ -130,9 +158,13 @@ pub enum PaginationStyle {
     /// Either field may be a JSON Pointer (`/page/offset`) for a nested
     /// location, with the same rules as `CursorInBody.body_cursor_field`.
     OffsetInBody {
+        /// Request-body key, or JSON Pointer, the offset is written to.
         offset_field: String,
+        /// Request-body key, or JSON Pointer, the page limit is written to.
         limit_field: String,
+        /// Rows requested per page.
         limit: usize,
+        /// Stop on a page shorter than `limit` (default `false`).
         #[serde(default)]
         stop_when_short: bool,
         /// JSONPath whose matches are counted to advance the offset and detect a
@@ -140,11 +172,13 @@ pub enum PaginationStyle {
         /// whose whole response is one record (`$.rows`). An array counts its
         /// elements, an object 1, null or no match 0 (which ends pagination).
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         rows_path: Option<String>,
         /// JSONPath to the total row count; pagination stops once the offset
         /// reaches it. A missing or non-numeric total falls back to the
         /// short-page rule.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         total_path: Option<String>,
     },
     /// Keyset pagination by the running max/min of a record field (#554). After

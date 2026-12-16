@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MongoSinkConfig",
+  "description": "Configuration for the MongoDB sink connector.\n\n# Example\n\n```\nuse faucet_sink_mongodb::MongoSinkConfig;\n\nlet config = MongoSinkConfig::new(\n    \"mongodb://localhost:27017\",\n    \"my_database\",\n    \"my_collection\",\n)\n.with_batch_size(1000);\n```",
+  "type": "object",
+  "properties": {
+    "connection_uri": {
+      "description": "MongoDB connection URI (e.g. `mongodb://localhost:27017`).",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "database": {
+      "description": "Database name.",
+      "type": "string",
+      "x-faucet-format": "name"
+    },
+    "collection": {
+      "description": "Collection name.",
+      "type": "string"
+    },
+    "batch_size": {
+      "description": "Maximum number of documents per `insert_many` call. Defaults to\n[`DEFAULT_BATCH_SIZE`] (1000), which is a good balance for MongoDB's\nper-request limits and round-trip cost.\n\nWhen `write_batch` is handed a slice larger than `batch_size`, the\nsink re-chunks it into `batch_size` slices and issues one\n`insert_many` per chunk. `batch_size = 0` is the **\"no batching\"\nsentinel** — the records slice is forwarded as a single\n`insert_many`, no matter how large, so upstream `StreamPage` framing\nflows through untouched.\n\n**Not applied on the exactly-once path**: `write_batch_idempotent`\nalways writes the whole page in one transaction (one page = one\ntransaction), so re-chunking would break page↔watermark atomicity.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "ordered": {
+      "description": "Whether `insert_many` is **ordered**. Default `false` (unordered).\n\nWith the MongoDB default of `ordered = true`, the first failing\ndocument (a duplicate `_id`, a validation error, …) aborts the rest of\nthe batch — the documents before it commit, those after are silently\ndropped. Unordered (`false`) instead attempts every document and only\nthe genuinely-bad ones fail, so a single poison record can't drop the\nrest of the batch (#78/#20).",
+      "type": "boolean",
+      "default": false
+    },
+    "write_mode": {
+      "description": "Append (default), upsert, or delete.",
+      "$ref": "#/$defs/WriteMode",
+      "default": "append"
+    },
+    "key": {
+      "description": "Key columns. Required and non-empty for upsert/delete; ignored for append.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "delete_marker": {
+      "description": "Optional. Upsert only: rows whose `field` matches one of `values` are\ndeletes; all others are upserts. The marker field is stripped from\nupsert rows before writing.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeleteMarker"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rollback": {
+      "description": "Runtime rollback settings (#706): the run id to journal under, the\nrun-id column, and whether to journal before-images / keep a replaced\ntable. Injected per invocation by the CLI when a config has a\ntop-level `rollback:` block — not meant to be written by hand.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RollbackWriteSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "connection_uri",
+    "database",
+    "collection"
+  ],
+  "$defs": {
+    "WriteMode": {
+      "description": "Write semantics for a sink. Serialized snake_case. Default `Append`.",
+      "oneOf": [
+        {
+          "description": "Insert every record (today's behaviour).",
+          "type": "string",
+          "const": "append"
+        },
+        {
+          "description": "Insert-or-update by `key`; optionally route delete-marked rows to deletes.",
+          "type": "string",
+          "const": "upsert"
+        },
+        {
+          "description": "Delete by `key` for every record.",
+          "type": "string",
+          "const": "delete"
+        },
+        {
+          "description": "Replace the entire destination with this run's records (truncate-load /\nfull refresh). The old contents are swapped out atomically only after the\nrun completes successfully, so a mid-run failure leaves them intact. No\n`key` is required — it is a whole-dataset operation, not a keyed one.",
+          "type": "string",
+          "const": "overwrite"
+        }
+      ]
+    },
+    "DeleteMarker": {
+      "description": "Identifies a record as a delete (vs. an upsert) by a marker field's value.\ne.g. `{ field: \"__op\", values: [\"d\", \"delete\"] }`.",
+      "type": "object",
+      "properties": {
+        "field": {
+          "description": "Field name whose value flags a delete.",
+          "type": "string"
+        },
+        "values": {
+          "description": "Values of `field` that mean \"this row is a delete\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "field",
+        "values"
+      ]
+    },
+    "RollbackWriteSpec": {
+      "description": "Runtime rollback settings the executor hands a sink through its\n[`WriteSpec`](crate::write_mode::WriteSpec) (`rollback:` field). Not user\nconfig: the top-level `rollback:` block decides these, and the CLI injects\nthem per invocation.",
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "description": "The run id this invocation writes under.",
+          "type": "string"
+        },
+        "run_id_column": {
+          "description": "The destination column carrying the run id (stamped by the metadata\ndecorator).",
+          "type": "string"
+        },
+        "journal": {
+          "description": "Record before-images of every upserted / deleted key.",
+          "type": "boolean",
+          "default": false
+        },
+        "keep_previous": {
+          "description": "Keep the replaced table of an overwrite as `<table>__faucet_prev`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "run_id_column"
+      ]
+    }
+  }
+}

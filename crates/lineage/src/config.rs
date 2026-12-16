@@ -45,6 +45,7 @@ pub struct LineageConfig {
         default = "default_heartbeat"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub heartbeat_interval: Duration,
 }
 
@@ -66,19 +67,26 @@ pub enum LineageKind {
 pub enum Transport {
     /// POST each event to an OpenLineage HTTP endpoint (e.g. Marquez).
     Http {
+        /// URL events are POSTed to (the OpenLineage endpoint, typically
+        /// ending in `/api/v1/lineage`).
         #[schemars(extend("x-faucet-resource" = "url"))]
         url: String,
+        /// Timeout of one POST, in seconds. Default 10.
         #[serde(
             with = "faucet_core::config::duration_secs",
             default = "default_http_timeout"
         )]
         #[schemars(with = "u64")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
         timeout_secs: Duration,
+        /// Credentials sent with each POST. Omit for an endpoint that needs none.
         #[serde(default)]
         auth: Option<HttpAuth>,
     },
     /// Append each event as one JSON line to a local file.
     File {
+        /// Local file the events are appended to. Missing parent directories
+        /// are created.
         #[schemars(extend("x-faucet-resource" = "path"))]
         path: PathBuf,
     },
@@ -86,8 +94,10 @@ pub enum Transport {
     #[cfg(feature = "transport-kafka")]
     #[schemars(extend("x-faucet-follows-servers" = true))]
     Kafka {
+        /// Comma-separated `host:port` list of bootstrap brokers.
         #[schemars(extend("x-faucet-resource" = "url", "x-faucet-url-syntax" = "url-list"))]
         brokers: String,
+        /// Topic each event is produced to.
         topic: String,
     },
 }
@@ -97,7 +107,11 @@ pub enum Transport {
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "config", rename_all = "snake_case")]
 pub enum HttpAuth {
-    Bearer { token: String },
+    /// Send `Authorization: Bearer <token>`.
+    Bearer {
+        /// The bearer token.
+        token: String,
+    },
 }
 
 impl std::fmt::Debug for HttpAuth {
@@ -110,7 +124,9 @@ impl std::fmt::Debug for HttpAuth {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ParentJob {
+    /// Namespace of the parent job.
     pub namespace: String,
+    /// Name of the parent job.
     pub name: String,
     /// The parent's run id. Without it no parent facet is emitted.
     #[serde(default)]
@@ -121,14 +137,20 @@ pub struct ParentJob {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EmitOn {
+    /// Emit a `START` event when a run begins. Default `true`.
     #[serde(default = "default_true")]
     pub start: bool,
+    /// Emit `RUNNING` heartbeat events while a run is in progress, every
+    /// `heartbeat_interval`. Default `false`.
     #[serde(default)]
     pub running: bool,
+    /// Emit a `COMPLETE` event when a run succeeds. Default `true`.
     #[serde(default = "default_true")]
     pub complete: bool,
+    /// Emit a `FAIL` event when a run fails. Default `true`.
     #[serde(default = "default_true")]
     pub fail: bool,
+    /// Emit an `ABORT` event when a run is cancelled. Default `true`.
     #[serde(default = "default_true")]
     pub abort: bool,
 }

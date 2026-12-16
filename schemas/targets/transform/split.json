@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SplitConfig",
+  "type": "object",
+  "properties": {
+    "field": {
+      "description": "String field to split into an array.",
+      "type": "string"
+    },
+    "delimiter": {
+      "description": "Delimiter to split on.",
+      "type": "string"
+    },
+    "trim": {
+      "description": "Trim whitespace from each element. Default: `false`.",
+      "type": "boolean",
+      "default": false
+    },
+    "into": {
+      "description": "Optional target key for the array. `null` = replace in place.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "field",
+    "delimiter"
+  ]
+}

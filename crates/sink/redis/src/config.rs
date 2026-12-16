@@ -58,6 +58,7 @@ pub struct RedisSinkConfig {
     /// `KeyValue` only: expire every written key after this many seconds
     /// (`SET … EX`). Keys never expire when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub ttl_secs: Option<u64>,
     /// `Stream` only: cap the stream at about this many entries
     /// (`XADD … MAXLEN ~ n`), trimming the oldest. Unbounded when unset.

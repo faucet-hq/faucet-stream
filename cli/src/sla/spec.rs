@@ -32,6 +32,7 @@ pub struct SlaSpec {
     /// `faucet_pipeline_sla_last_success_unix_seconds` gauge for that. Requires
     /// a `state:` block to persist the last-success timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub max_staleness_secs: Option<u64>,
 
     /// Static volume floor: a successful run that writes fewer records than
@@ -59,6 +60,7 @@ pub struct SlaSpec {
     /// Maximum age, in seconds, of the oldest change the source has not yet
     /// delivered (MongoDB, SQL Server, Kinesis).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub max_lag_seconds: Option<u64>,
 }
 

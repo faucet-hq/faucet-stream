@@ -1,0 +1,96 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "url": {
+      "type": "string",
+      "description": "Where the catalog is stored: `sqlite:<path>` (e.g.\n`sqlite:./faucet-catalog.db`), a `postgres://…` URL, or `memory`\n(process-lifetime only — useful for tests). SQL backends require the\nmatching `serve-history-sqlite` / `serve-history-postgres` build\nfeature. Point `faucet serve --history` at the same URL to browse the\naccumulated catalog in the control plane + web console.",
+      "x-faucet-format": "uri"
+    },
+    "sample_records": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "description": "How many records to sample per run for schema inference (per side).\nThe sample bounds memory; the schema timeline only ever stores the\ninferred schema, never the records.",
+      "default": 100
+    },
+    "datasets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DatasetAnnotationSpec"
+      },
+      "description": "Dataset annotations (#707): owners and declared external consumers,\nmerged into the catalog after every run that touches the dataset.\nPipelines that read a dataset are consumers automatically (lineage);\nlist here what the catalog cannot see — dashboards, models, exports —\nso `faucet plan --impact` can name who a change affects."
+    }
+  },
+  "required": [
+    "url"
+  ],
+  "description": "The top-level `catalog:` block: opts a `faucet run` / `schedule` /\n`replicate` pipeline into recording the Data Movement Catalog after every\nsuccessful root invocation. `faucet serve` records into its `--history`\nbackend automatically — this block is for the non-serve runtimes (and for\n`faucet catalog`, which reads the same store).",
+  "title": "CatalogSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "DatasetAnnotationSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dataset": {
+          "type": "string",
+          "description": "The dataset's canonical URI exactly as `faucet catalog datasets` prints\nit (credential-redacted, `${now.*}` segments as tokens), or its 16-hex\nid. Matched against the run's source and sink datasets."
+        },
+        "owners": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Owners — a team, an email, a pager rotation."
+        },
+        "consumers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ConsumerSpec"
+          },
+          "description": "External consumers."
+        }
+      },
+      "required": [
+        "dataset"
+      ],
+      "description": "One dataset's owners + consumers (#707)."
+    },
+    "ConsumerSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Unique per dataset."
+        },
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "`dashboard`, `model`, `export`, `report`, … (free-form)."
+        },
+        "contact": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Who to tell — an email, a channel, a URL."
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The columns it reads. Empty = every column."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "description": "One declared consumer (#707)."
+    }
+  }
+}

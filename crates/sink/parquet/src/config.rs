@@ -193,6 +193,8 @@ pub enum ParquetDestination {
     /// (single-file mode — only valid without rollover) or a directory; in
     /// directory mode each rolled-over file is named `<uuid>.parquet`.
     LocalPath {
+        /// Local file ending in `.parquet`, or a directory that receives one
+        /// `<uuid>.parquet` file per rollover.
         #[schemars(extend("x-faucet-resource" = "path"))]
         path: String,
     },

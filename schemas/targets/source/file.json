@@ -1,0 +1,497 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FileSourceConfig",
+  "description": "Configuration for the local (and `http(s)://`) file source.\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
+  "type": "object",
+  "properties": {
+    "path": {
+      "description": "A file, a directory, a glob (`data/**/*.jsonl`), or one `http://` /\n`https://` URL. A directory lists its regular files (descending into\nsubdirectories with `recursive: true`); every listing is sorted by path.",
+      "type": "string",
+      "x-faucet-resource": "path"
+    },
+    "format": {
+      "description": "File format, `auto` (by extension, per file) by default. Under `auto`\na file with no recognised extension is skipped with a warning, or\nrefused when `strict: true`. JSON Lines, Avro, ORC and Parquet stream;\nJSON arrays, CSV, XML and Excel are read whole per file.",
+      "$ref": "#/$defs/FileFormatChoice",
+      "default": "auto"
+    },
+    "compression": {
+      "description": "Compression codec. `auto` (default) resolves per file from its suffix\n(`.gz`, `.zst`).",
+      "$ref": "#/$defs/CompressionConfig",
+      "default": "auto"
+    },
+    "recursive": {
+      "description": "Descend into subdirectories when `path` is a directory.",
+      "type": "boolean",
+      "default": false
+    },
+    "concurrency": {
+      "description": "Files opened ahead of the one being decoded (ordered prefetch). `0`\nreads serially.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 4
+    },
+    "batch_size": {
+      "description": "Records per emitted page. `0` emits one page per file.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "incremental": {
+      "description": "Read only files that are new since the previous run. Needs a\npipeline `state:` block; the bookmark is kept under `file:<path>`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/IncrementalSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "stable_for_secs": {
+      "description": "Skip files modified less than this many seconds ago — files still\nbeing written. They are read by a later run once they settle.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "strict": {
+      "description": "Refuse (instead of skipping with a warning) a file whose extension\nnames no format under `format: auto`.",
+      "type": "boolean",
+      "default": false
+    },
+    "max_object_bytes": {
+      "description": "Largest file, once decompressed, that a format read whole (JSON array,\nXML, Excel, compressed or remote Avro/ORC/Parquet, encrypted files) may\nreach; a larger one fails with an error instead of exhausting memory.\nDefault 2 GiB.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 2147483648
+    },
+    "max_decoded_bytes": {
+      "description": "Most bytes one object may decode to in memory where a format can\nexpand past its input: an Avro file's records (per batch where the file\nstreams), an Excel workbook's parts and shared strings. A file past it\nfails with an error instead of exhausting memory. Default 64 ×\n`max_object_bytes`, at most 16 GiB.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "max_files": {
+      "description": "Read at most this many files (after sorting and filtering).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "headers": {
+      "description": "Request headers for an `http(s)://` path (e.g. `Authorization`).",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "http_retries": {
+      "description": "Retries for a failed HTTP request (connection error, 429, 5xx), with\nexponential backoff that honours `Retry-After`.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 3
+    },
+    "http_connect_timeout_secs": {
+      "description": "Seconds to wait for an HTTP connection to open. A timeout is retried.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "http_read_timeout_secs": {
+      "description": "Seconds an HTTP response may go without sending a byte — waiting for\nthe headers or mid-body. A timeout before the body starts is retried;\none mid-body fails the file.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
+    "csv": {
+      "description": "CSV dialect, used for CSV files.",
+      "$ref": "#/$defs/CsvOptions",
+      "default": {
+        "delimiter": ",",
+        "has_headers": true,
+        "quote": "\"",
+        "on_unknown_field": "widen"
+      }
+    },
+    "excel": {
+      "description": "Worksheet selection, used for Excel files.",
+      "$ref": "#/$defs/ExcelOptions",
+      "default": {
+        "header_row": 0
+      }
+    },
+    "xml": {
+      "description": "Record framing, used for XML files.",
+      "$ref": "#/$defs/XmlOptions",
+      "default": {
+        "record_element": "record",
+        "root_element": "records"
+      }
+    },
+    "avro": {
+      "description": "Reader schema, used for Avro files.",
+      "$ref": "#/$defs/AvroOptions",
+      "default": {
+        "codec": "null"
+      }
+    },
+    "orc": {
+      "description": "Column projection, used for ORC files.",
+      "$ref": "#/$defs/OrcOptions",
+      "default": {}
+    },
+    "parquet": {
+      "description": "Column projection, used for Parquet files.",
+      "$ref": "#/$defs/ParquetReadOptions",
+      "default": {}
+    },
+    "encryption": {
+      "description": "Decrypt files sealed by the file or jsonl sink's `encryption` block\n(AES-256-GCM). An encrypted file is read into memory whole: JSON Lines\nand raw text written line by line are then opened one line at a time,\nevery other file as one sealed body. A file that is not sealed fails\nthe read.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EncryptionSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "path"
+  ],
+  "$defs": {
+    "FileFormatChoice": {
+      "description": "Which format a file is in: resolved from its extension (`auto`) or fixed.",
+      "oneOf": [
+        {
+          "description": "Resolve per file from its extension, looking through a compression\nsuffix (`.csv.gz` is CSV): `.jsonl`/`.ndjson`, `.json`, `.csv`, `.xml`,\n`.xlsx`, `.parquet`, `.avro`, `.orc`, `.txt`.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "One JSON value per line.",
+          "type": "string",
+          "const": "json_lines"
+        },
+        {
+          "description": "A JSON array (a lone object is one record).",
+          "type": "string",
+          "const": "json_array"
+        },
+        {
+          "description": "Delimited text; dialect from `csv`.",
+          "type": "string",
+          "const": "csv"
+        },
+        {
+          "description": "XML; record framing from `xml`.",
+          "type": "string",
+          "const": "xml"
+        },
+        {
+          "description": "An Excel workbook; sheet from `excel`.",
+          "type": "string",
+          "const": "xlsx"
+        },
+        {
+          "description": "Apache Parquet.",
+          "type": "string",
+          "const": "parquet"
+        },
+        {
+          "description": "Unparsed text, one record per file.",
+          "type": "string",
+          "const": "raw_text"
+        },
+        {
+          "description": "Apache Avro Object Container File; schema and codec from `avro`.",
+          "type": "string",
+          "const": "avro"
+        },
+        {
+          "description": "Apache ORC (read-only); projection from `orc`.",
+          "type": "string",
+          "const": "orc"
+        }
+      ]
+    },
+    "CompressionConfig": {
+      "description": "User-facing compression config. Defaults to [`Auto`](Self::Auto).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "none",
+            "gzip",
+            "zstd"
+          ]
+        },
+        {
+          "description": "Detect from filename suffix: `.gz` → Gzip, `.zst` → Zstd, anything else → None.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "IncrementalSpec": {
+      "description": "Incremental mode: re-runs pick up only new files.",
+      "type": "object",
+      "properties": {
+        "by": {
+          "description": "What makes a file new.",
+          "$ref": "#/$defs/IncrementalBy"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "by"
+      ]
+    },
+    "IncrementalBy": {
+      "description": "What makes a file \"new\" in incremental mode.",
+      "oneOf": [
+        {
+          "description": "Modification time: a run reads files modified after the newest one the\nprevious run read (ties broken by path), so a rewritten file is read\nagain. Over HTTP the `Last-Modified` header is the modification time.",
+          "type": "string",
+          "const": "mtime"
+        },
+        {
+          "description": "Name: a run reads files whose path sorts after the last one read —\nthe right choice for dated names (`export-2026-09-27.csv`) that are\nnever rewritten.",
+          "type": "string",
+          "const": "name"
+        }
+      ]
+    },
+    "CsvOptions": {
+      "description": "CSV dialect.",
+      "type": "object",
+      "properties": {
+        "delimiter": {
+          "description": "Field separator. A single character; `\"\\t\"` is accepted for tabs.",
+          "type": "string",
+          "default": ","
+        },
+        "has_headers": {
+          "description": "Whether the first row names the fields. When false, fields are named\n`column_0`, `column_1`, … — the same fallback the REST source and the\n`csv` connector already use. On write it decides whether a header row\nis written. `write_headers` is a deprecated name for it.",
+          "type": "boolean",
+          "default": true
+        },
+        "quote": {
+          "description": "Quote character. A single byte; default `\"`.",
+          "type": "string",
+          "default": "\""
+        },
+        "flexible": {
+          "description": "Whether rows may have a different number of fields than the header.\n`false` fails the read on the first ragged row, naming its line; `true`\nkeeps the fields the row has. Unset, each connector picks: the `file`\nsource is strict, the object-store sources and the REST source are\nlenient.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "null_values": {
+          "description": "Cell values read as `null` instead of a string (e.g. `[\"\", \"NULL\"]`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "on_unknown_field": {
+          "description": "What a streaming CSV writer does with a field the header does not\nhave. See [`CsvUnknownField`]. Whole-object encoders always write the\nunion of every record's fields, so it only affects the `file` sink.",
+          "$ref": "#/$defs/CsvUnknownField",
+          "default": "widen"
+        }
+      },
+      "additionalProperties": false,
+      "x-faucet-aliases": [
+        "write_headers"
+      ]
+    },
+    "CsvUnknownField": {
+      "description": "What a CSV writer does with a field that is not in the header.",
+      "oneOf": [
+        {
+          "description": "Add it as a new column; earlier rows get an empty cell for it.",
+          "type": "string",
+          "const": "widen"
+        },
+        {
+          "description": "Fix the header from the first page and drop the field, logging a\nwarning once per field.",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "Fix the header from the first page and fail the write naming the field.",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    },
+    "ExcelOptions": {
+      "description": "Excel worksheet selection.",
+      "type": "object",
+      "properties": {
+        "sheet": {
+          "description": "Worksheet name, or an index as a string. Default: the first sheet.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header_row": {
+          "description": "0-based row supplying the field names.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "XmlOptions": {
+      "description": "XML record framing.\n\nXML has no canonical record boundary, so one must be declared. On read,\n`record_element` names the repeated element; without it the decoder falls\nback to \"the document's root children\", which is right for the common\n`<rows><row/>…</rows>` shape and wrong often enough that naming the element\nis recommended in the docs.",
+      "type": "object",
+      "properties": {
+        "record_element": {
+          "description": "Element that delimits one record. Read: select these. Write: wrap each\nrecord in one.",
+          "type": "string",
+          "default": "record"
+        },
+        "root_element": {
+          "description": "Document element wrapping the records. Write only.",
+          "type": "string",
+          "default": "records"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AvroOptions": {
+      "description": "Avro read/write options.",
+      "type": "object",
+      "properties": {
+        "schema": {
+          "description": "An Avro schema (the JSON form: an object, an array for a union, or a\nprimitive name). On a **source** it is the *reader* schema every file\nis resolved against — projection, aliases, defaults for added fields.\nOn a **sink** it is the *writer* schema; without it the schema is\ninferred from the records.",
+          "x-faucet-opaque": "Avro schema document"
+        },
+        "codec": {
+          "description": "Block codec for written files: `null` (default), `deflate`, `snappy`,\n`zstd`. Reading detects the codec from the file header.",
+          "$ref": "#/$defs/AvroCodec",
+          "default": "null"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AvroCodec": {
+      "description": "Block compression for written files.",
+      "oneOf": [
+        {
+          "description": "Uncompressed blocks — the Avro default and the most portable.",
+          "type": "string",
+          "const": "null"
+        },
+        {
+          "description": "Raw deflate (RFC 1951), readable by every Avro implementation.",
+          "type": "string",
+          "const": "deflate"
+        },
+        {
+          "description": "Snappy with the per-block CRC-32 the spec requires.",
+          "type": "string",
+          "const": "snappy"
+        },
+        {
+          "description": "Zstandard.",
+          "type": "string",
+          "const": "zstd"
+        }
+      ]
+    },
+    "OrcOptions": {
+      "description": "ORC read options.",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "description": "Top-level columns to read, in file order. Default: every column. A\nname the file does not have is an error, not an empty column.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ParquetReadOptions": {
+      "description": "Parquet reader options (the `parquet:` block of an object-store source).",
+      "type": "object",
+      "properties": {
+        "columns": {
+          "description": "Decode only these top-level columns. A name missing from an object is\nan error naming the object and its columns. Unset: every column.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "EncryptionSpec": {
+      "description": "The user-facing `encryption:` config block (state store / jsonl sink).\n\n```yaml\nencryption:\n  key: ${vault:secret/faucet#state-key}\n  # previous_keys: [\"${env:OLD_STATE_KEY}\"]   # rotation: read-only\n  # algorithm: aes-256-gcm                     # default\n```",
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "Key material used to seal new writes (and tried first on reads).\nShould come from a secrets manager; derived to a 32-byte AES key via\nSHA-256.",
+          "type": "string"
+        },
+        "previous_keys": {
+          "description": "Older keys tried (in order) when decrypting, for rotation. Never used\nto seal new writes.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "algorithm": {
+          "description": "AEAD algorithm. Only `aes-256-gcm` today.",
+          "$ref": "#/$defs/EncryptionAlgorithm",
+          "default": "aes-256-gcm"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key"
+      ]
+    },
+    "EncryptionAlgorithm": {
+      "description": "Supported AEAD algorithms. A single variant today; the format byte in the\non-disk header leaves room for more without breaking old files.",
+      "oneOf": [
+        {
+          "description": "AES-256-GCM authenticated encryption (the default and only option).",
+          "type": "string",
+          "const": "aes-256-gcm"
+        }
+      ]
+    }
+  }
+}

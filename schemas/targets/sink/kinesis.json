@@ -1,0 +1,453 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KinesisSinkConfig",
+  "description": "Configuration for [`KinesisSink`](crate::KinesisSink).",
+  "type": "object",
+  "properties": {
+    "stream_name": {
+      "description": "Kinesis Data Stream name.",
+      "type": "string"
+    },
+    "region": {
+      "description": "AWS region. `None` uses the SDK default chain.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "endpoint_url": {
+      "description": "Custom endpoint URL for LocalStack / VPC endpoints.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "credentials": {
+      "description": "AWS credentials. Defaults to the SDK default provider chain.",
+      "$ref": "#/$defs/KinesisCredentials",
+      "default": {
+        "type": "default"
+      }
+    },
+    "partition_key": {
+      "description": "Partition-key derivation strategy. Default: `random`.",
+      "$ref": "#/$defs/PartitionKey",
+      "default": {
+        "type": "random"
+      }
+    },
+    "explicit_hash_key": {
+      "description": "Optional explicit hash-key override.",
+      "$ref": "#/$defs/ExplicitHashKey",
+      "default": {
+        "type": "none"
+      }
+    },
+    "value_format": {
+      "description": "Record payload encoding. Default: `json`.",
+      "$ref": "#/$defs/ValueFormat",
+      "default": "json"
+    },
+    "batch_size": {
+      "description": "Max entries per `PutRecords` request (1–500). Default 500.\n\n**The house `batch_size = 0` \"no batching\" sentinel does not apply\nhere** — `PutRecords` caps a request at 500 entries, so an unbatched\nwhole-page request is not expressible. `0` (and anything above 500) is\nrejected at config load; pages larger than `batch_size` are re-chunked\ninto several requests (also re-chunked to stay under\n[`Self::max_request_bytes`]).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 500
+    },
+    "max_record_size_bytes": {
+      "description": "Per-record size ceiling in bytes (data + partition key; ≤ 1 MiB).\nOversized records fail per-record (DLQ-routable), never sent.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1048576
+    },
+    "max_request_bytes": {
+      "description": "Per-request size ceiling in bytes (≤ 5 MiB); batches re-chunk to it.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 5242880
+    },
+    "concurrency": {
+      "description": "Bounded concurrent in-flight `PutRecords` requests. Default 4.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 4
+    },
+    "retry": {
+      "description": "Per-record retry for partial failures, grouped (#654 M20). When\npresent it supersedes the three deprecated flat `retry_*` keys below.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PartialRetrySpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "retry_max_attempts": {
+      "description": "**Deprecated** — use `retry.max_attempts`.\n\nPer-record retry budget for partial failures. Default 5.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 5
+    },
+    "retry_initial_backoff_ms": {
+      "description": "**Deprecated** — use `retry.initial_backoff_ms`.\n\nInitial retry backoff (milliseconds). Default 100.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 100,
+      "x-faucet-unit": "milliseconds"
+    },
+    "retry_max_backoff_ms": {
+      "description": "**Deprecated** — use `retry.max_backoff_ms`.\n\nBackoff ceiling (milliseconds). Default 30000.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30000,
+      "x-faucet-unit": "milliseconds"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "stream_name"
+  ],
+  "$defs": {
+    "KinesisCredentials": {
+      "description": "How to authenticate with AWS Kinesis.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector.",
+      "oneOf": [
+        {
+          "description": "The AWS SDK default provider chain: environment variables, shared\nconfig/credentials files, ECS/EKS container credentials, web-identity\ntokens (`AWS_WEB_IDENTITY_TOKEN_FILE` / EKS IRSA), and EC2 instance\nprofiles — with automatic refresh/rotation.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A named profile from the shared AWS config/credentials files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "profile"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Profile name (as in `~/.aws/credentials`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Static access keys. Prefer `${env:…}` / secrets-manager interpolation\nover literals in config files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "AWS access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "AWS secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (for temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Assume an IAM role via STS on top of the default provider chain.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "assume_role"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "role_arn": {
+                  "description": "ARN of the role to assume.",
+                  "type": "string"
+                },
+                "session_name": {
+                  "description": "Session name recorded in CloudTrail. Defaults to `faucet-stream`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "external_id": {
+                  "description": "Optional external id for cross-account trust policies.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "role_arn"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Web-identity federation (e.g. EKS IRSA). Equivalent to the `default`\nchain, which honors `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` —\nkept as an explicit variant so intent is visible in configs.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "web_identity"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "PartitionKey": {
+      "description": "How each record's Kinesis partition key is derived.\n\nSerializes as `{ type: <strategy>, … }` (snake_case discriminators).",
+      "oneOf": [
+        {
+          "description": "A fresh UUID v4 per record — uniform shard spread, no ordering.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "random"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A top-level field's value, stringified. A record missing the field\n(or with a null / container value) fails per-record (DLQ-routable).",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Top-level field name.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "field"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ]
+        },
+        {
+          "description": "A dot-path into the record (`a.b.c` — object keys only), stringified.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "description": "Dot path, e.g. `user.id`.",
+              "type": "string",
+              "x-faucet-format": "jsonpath"
+            },
+            "type": {
+              "type": "string",
+              "const": "jsonpath"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ]
+        },
+        {
+          "description": "The dot-path value MD5-hashed for even distribution over hot keys.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "description": "Dot path, e.g. `event.id`.",
+              "type": "string",
+              "x-faucet-format": "jsonpath"
+            },
+            "type": {
+              "type": "string",
+              "const": "hash"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ]
+        },
+        {
+          "description": "A constant key — every record lands in one shard (rarely correct).",
+          "type": "object",
+          "properties": {
+            "value": {
+              "description": "The constant partition key.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "static"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        }
+      ]
+    },
+    "ExplicitHashKey": {
+      "description": "Optional explicit hash key override (routes by hash instead of the\npartition key's MD5).",
+      "oneOf": [
+        {
+          "description": "No override (route by the partition key).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A top-level field's value (must stringify to a 0..2^128 integer).",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Top-level field name.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "field"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ]
+        },
+        {
+          "description": "A dot-path into the record.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "description": "Dot path, e.g. `routing.hash_key`.",
+              "type": "string",
+              "x-faucet-format": "jsonpath"
+            },
+            "type": {
+              "type": "string",
+              "const": "jsonpath"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ]
+        }
+      ]
+    },
+    "ValueFormat": {
+      "description": "How each record is encoded into the Kinesis `Data` blob.",
+      "oneOf": [
+        {
+          "description": "Serialize the whole record as JSON bytes.",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "The record must be a JSON string → raw UTF-8 bytes.",
+          "type": "string",
+          "const": "string"
+        },
+        {
+          "description": "The record must be a base64 JSON string → decoded bytes.",
+          "type": "string",
+          "const": "bytes"
+        }
+      ]
+    },
+    "PartialRetrySpec": {
+      "description": "Per-record retry budget for a sink whose bulk API reports **partial**\nfailures (#654 M20).\n\nAWS batch APIs (`PutRecords`, `SendMessageBatch`) return a 200 whose body\nmarks individual entries as failed; the sink retries just those entries with\njittered exponential backoff. The three knobs that describe it used to sit\nflat and byte-identical in two connector configs, beside unrelated sizing\nkeys — one block, one definition, per Principle 4.",
+      "type": "object",
+      "properties": {
+        "max_attempts": {
+          "description": "Attempts per record before it is reported failed (DLQ-routable).\nDefault 5; `1` means \"no retry\".",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 5
+        },
+        "initial_backoff_ms": {
+          "description": "First backoff, in milliseconds. Doubles per attempt, jittered by the\nshared [`apply_jitter`]. Default 100.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 100,
+          "x-faucet-unit": "milliseconds"
+        },
+        "max_backoff_ms": {
+          "description": "Backoff ceiling in milliseconds, applied before jitter. Default 30000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 30000,
+          "x-faucet-unit": "milliseconds"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

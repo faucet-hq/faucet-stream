@@ -33,14 +33,18 @@ pub struct MongoSourceConfig {
     #[schemars(extend("x-faucet-resource" = "url"))]
     pub connection_uri: String,
     /// Database name.
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub database: String,
     /// Collection name.
     pub collection: String,
     /// Optional query filter as JSON, converted to a BSON `Document` at query time.
+    #[schemars(extend("x-faucet-opaque" = "query filter document"))]
     pub filter: Option<Value>,
     /// Optional field projection as JSON.
+    #[schemars(extend("x-faucet-opaque" = "projection document"))]
     pub projection: Option<Value>,
     /// Optional sort specification as JSON.
+    #[schemars(extend("x-faucet-opaque" = "sort specification document"))]
     pub sort: Option<Value>,
     /// Maximum number of documents to return.
     pub limit: Option<i64>,

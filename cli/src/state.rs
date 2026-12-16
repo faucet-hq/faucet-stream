@@ -174,7 +174,7 @@ pub fn state_store_schema(kind: &str) -> Option<serde_json::Value> {
         "postgres" => schemars::schema_for!(PostgresStateConfig),
         _ => return None,
     };
-    serde_json::to_value(schema).ok()
+    Some(schema.to_value())
 }
 
 fn decode<T: serde::de::DeserializeOwned>(name: &str, config: serde_json::Value) -> CliResult<T> {

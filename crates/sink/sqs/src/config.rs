@@ -72,11 +72,13 @@ pub struct SqsSinkConfig {
     ///
     /// Initial retry backoff (milliseconds). Default 100.
     #[serde(default = "default_retry_initial_backoff_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub retry_initial_backoff_ms: u64,
     /// **Deprecated** — use `retry.max_backoff_ms`.
     ///
     /// Backoff ceiling (milliseconds). Default 30000.
     #[serde(default = "default_retry_max_backoff_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub retry_max_backoff_ms: u64,
 }
 

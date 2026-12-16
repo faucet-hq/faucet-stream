@@ -231,9 +231,11 @@ pub struct PartialRetrySpec {
     /// First backoff, in milliseconds. Doubles per attempt, jittered by the
     /// shared [`apply_jitter`]. Default 100.
     #[serde(default = "default_partial_retry_initial_backoff_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub initial_backoff_ms: u64,
     /// Backoff ceiling in milliseconds, applied before jitter. Default 30000.
     #[serde(default = "default_partial_retry_max_backoff_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub max_backoff_ms: u64,
 }
 

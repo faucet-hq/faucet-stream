@@ -63,11 +63,13 @@ pub struct ElasticsearchSinkConfig {
     pub write: faucet_core::WriteSpec,
     /// Seconds to wait for a TCP/TLS connection to the cluster. Default `10`.
     #[serde(default = "default_connect_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub connect_timeout_secs: u64,
     /// Seconds one HTTP request (a `_bulk`, `_delete_by_query`, mapping call)
     /// may take end to end before it fails as retriable. Default `300`, so a
     /// half-open connection or wedged node cannot hang a run forever.
     #[serde(default = "default_request_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub request_timeout_secs: u64,
     /// TLS settings for an `https://` cluster: a private CA, a client
     /// certificate for mutual TLS, or `insecure_skip_verify`.

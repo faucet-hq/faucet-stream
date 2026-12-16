@@ -1,0 +1,128 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "columns": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Top-level columns to profile. Empty (the default) profiles every\ncolumn the run writes, up to `max_columns`."
+    },
+    "exclude": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Columns to leave out, exact names or `prefix*` globs. Defaults to\n`[\"_faucet_*\"]` so the run-metadata columns are never profiled.",
+      "default": [
+        "_faucet_*"
+      ]
+    },
+    "max_columns": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "description": "Maximum columns profiled per run (default 200). Columns beyond the cap\nare skipped and the profile is marked truncated.",
+      "default": 200
+    },
+    "top_values": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "description": "How many most-frequent values to keep per categorical column (default\n10). `0` disables top values entirely.",
+      "default": 10
+    },
+    "categorical_max_distinct": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "description": "A column whose estimated distinct count exceeds this is treated as\nhigh-cardinality: only null / type / length metrics are kept for it and\nno values are published (default 100).",
+      "default": 100
+    },
+    "window": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "description": "Rolling-window size: how many recent successful-run profiles form the\nbaseline (default 20; must be ≥ `min_history`).",
+      "default": 20
+    },
+    "min_history": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "description": "Minimum baseline runs before drift detection starts (default 5; at\nleast 2).",
+      "default": 5
+    },
+    "method": {
+      "$ref": "#/$defs/AnomalyMethod",
+      "description": "How a numeric metric (null rate, distinct count, mean, …) is compared\nagainst its baseline series. Default `zscore`.",
+      "default": "zscore"
+    },
+    "sensitivity": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double",
+      "description": "Detection threshold for numeric metrics. `zscore`: max |x − mean| / std\n(default 3.0). `iqr`: Tukey fence multiplier (default 1.5)."
+    },
+    "new_value_min_share": {
+      "type": "number",
+      "format": "double",
+      "description": "A categorical value never seen in the baseline is reported once its\nshare of the run's values reaches this fraction (default 0.05).",
+      "default": 0.05
+    },
+    "psi_threshold": {
+      "type": "number",
+      "format": "double",
+      "description": "Population stability index above which a categorical column's value\ndistribution counts as drifted (default 0.2; the conventional\n\"significant shift\" threshold).",
+      "default": 0.2
+    },
+    "on_drift": {
+      "$ref": "#/$defs/OnProfileDrift",
+      "description": "What a detected drift does to the run. Default `warn`.",
+      "default": "warn"
+    }
+  },
+  "description": "Learned column profiles with drift detection. Every run profiles the\nrecords it wrote (null rate, distinct count, min / max / mean, string\nlength, type mix, top values) into a bounded-memory sketch, compares the\nresult against a rolling baseline of earlier successful runs, and reports\nstatistically significant changes per column — no thresholds to write.",
+  "title": "ProfilingSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "AnomalyMethod": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "zscore",
+          "description": "Flag when |x − mean| / std exceeds the sensitivity."
+        },
+        {
+          "type": "string",
+          "const": "iqr",
+          "description": "Flag when x falls outside the Tukey fences [Q1 − k·IQR, Q3 + k·IQR]\nwith k = the sensitivity."
+        }
+      ],
+      "description": "How an observation is flagged as anomalous against the rolling baseline."
+    },
+    "OnProfileDrift": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "warn",
+          "description": "Log a warning and count `faucet_profile_drift_total`; the run succeeds."
+        },
+        {
+          "type": "string",
+          "const": "notify",
+          "description": "As `warn`, plus a `profile_drift` notification event per finding."
+        },
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "As `notify`, and the run is reported as failed (the data is already\nwritten; the failure marks the run so operators look)."
+        }
+      ],
+      "description": "The action taken when a column's profile drifts from its baseline."
+    }
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KeysCaseConfig",
+  "type": "object",
+  "properties": {
+    "mode": {
+      "description": "Output convention for every key in the record.",
+      "$ref": "#/$defs/KeyCaseMode"
+    },
+    "on_collision": {
+      "description": "What to do when two distinct keys re-case to the same name:\n`error` (default — fail loudly) or `suffix` (write the keys listed in\n`suffix_keys` as the re-cased name plus `_` and a short hash of the\nsource key, in every record; a collision between unlisted keys still\nfails).",
+      "$ref": "#/$defs/KeyCollision",
+      "default": "error"
+    },
+    "suffix_keys": {
+      "description": "With `on_collision: suffix`: the source keys always written under a\nsuffixed name (`Account_Id__c` → `account_id_c_<hash>`), so each\nsource key keeps one column in every record and run. List every\nspelling but the one that should keep the base name.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    }
+  },
+  "required": [
+    "mode"
+  ],
+  "$defs": {
+    "KeyCaseMode": {
+      "description": "Output convention for [`RecordTransform::KeysCase`].\n\nThe transform tokenises each key on whitespace, `_`, `-`, dropped\npunctuation, and lower→upper transitions, then re-joins the tokens in\nthe requested style.",
+      "oneOf": [
+        {
+          "description": "`snake_case` — words separated by `_`, all lowercase.",
+          "type": "string",
+          "const": "snake"
+        },
+        {
+          "description": "`camelCase` — first token lowercase, subsequent tokens capitalised,\nno separator.",
+          "type": "string",
+          "const": "camel"
+        },
+        {
+          "description": "`PascalCase` — every token capitalised, no separator.",
+          "type": "string",
+          "const": "pascal"
+        },
+        {
+          "description": "`kebab-case` — words separated by `-`, all lowercase.",
+          "type": "string",
+          "const": "kebab"
+        },
+        {
+          "description": "`SCREAMING_SNAKE_CASE` — words separated by `_`, all uppercase.",
+          "type": "string",
+          "const": "screaming_snake"
+        },
+        {
+          "description": "`dot.case` — words separated by `.`, all lowercase. Useful for\ndotted-field backends (some search / metrics systems).",
+          "type": "string",
+          "const": "dot"
+        }
+      ]
+    },
+    "KeyCollision": {
+      "description": "Policy for [`RecordTransform::KeysCase`] when two distinct source keys\nre-case to the same name (common on wide, vendor-namespaced sources such\nwith custom-field suffixes, e.g. `AccountId__c` + `Account_Id__c` → `account_id_c`).",
+      "oneOf": [
+        {
+          "description": "Fail the record with a `Transform` error naming the colliding key\n(the default — never silently drops a column).",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "Write the source keys listed in `suffix_keys` under the base name\nplus `_` and 8 hex digits derived from the source key itself\n(`Account_Id__c` → `account_id_c_<hash>`), always — whether or not\nthe key it collides with is in the record. Every other key keeps the\nbase name. The column is therefore a function of the source key alone:\nthe same in every record, run and invocation, and no two source keys\nshare one. A collision between two keys that are not listed fails the\nrecord, naming the keys to list.",
+          "type": "string",
+          "const": "suffix"
+        }
+      ]
+    }
+  }
+}

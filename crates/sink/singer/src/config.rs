@@ -48,6 +48,7 @@ pub struct SingerSinkConfig {
     /// file passed as `--config`; its string values are scrubbed from the
     /// target's echoed stderr.
     #[serde(default = "empty_object")]
+    #[schemars(extend("x-faucet-opaque" = "configuration object defined by the target program"))]
     pub target_config: Value,
 
     /// Extra environment variables for the target process, set on top of
@@ -75,6 +76,7 @@ pub struct SingerSinkConfig {
     /// declared; otherwise the schema is inferred from the records and a new
     /// `SCHEMA` is sent whenever a page widens it.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "JSON Schema document"))]
     pub schema: Option<Value>,
 
     /// `key_properties` for the `SCHEMA` message. Defaults to `key` under
@@ -92,6 +94,7 @@ pub struct SingerSinkConfig {
     /// `flush_on: exit`) before failing, and how long one write may block on a
     /// target that stopped reading its stdin. Default 600.
     #[serde(default = "default_flush_timeout")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub flush_timeout_secs: u64,
 
     /// Write mode: `append` (default), `upsert` (sets `key_properties` from

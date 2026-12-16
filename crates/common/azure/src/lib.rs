@@ -335,9 +335,11 @@ pub struct AzureConnection {
     /// default) means no limit, since a blob body is read at the pace of the
     /// sink and a total deadline would cut long reads off mid-body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout_secs: Option<u64>,
     /// Seconds to wait for a connection to the storage endpoint. Defaults to 10.
     #[serde(default = "default_connect_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub connect_timeout_secs: u64,
     /// Retries of a failed request, including resuming an interrupted body
     /// read. Defaults to 10.
@@ -348,6 +350,7 @@ pub struct AzureConnection {
     /// lifetime of the credential (a SAS token or bearer token), since a
     /// retry reuses the original request's credentials.
     #[serde(default = "default_retry_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub retry_timeout_secs: u64,
 }
 

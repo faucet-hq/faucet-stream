@@ -133,6 +133,7 @@ pub struct FieldContract {
     /// and every value must match the declared `type`. Use `nullable` for
     /// null — `null` is not allowed inside `enum`.
     #[serde(rename = "enum", default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "allowed values of the field's declared type"))]
     pub allowed_values: Option<Vec<Value>>,
 
     /// Regex the value must match. `string` fields only.

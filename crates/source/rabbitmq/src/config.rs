@@ -131,6 +131,7 @@ pub struct RabbitMqSourceConfig {
     /// Stop after this many seconds with no new message. At least one of
     /// `max_messages` / `idle_timeout_secs` must be set so a run terminates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout_secs: Option<u64>,
 
     /// Messages per emitted page (and per acknowledgement under

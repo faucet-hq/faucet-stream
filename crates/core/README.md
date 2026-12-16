@@ -390,6 +390,32 @@ location's scheme) builds the upload store through
 task may not use the host's identity; `staging_host_identity(config,
 pointer)` is the descriptor's answer for a `staging:` block.
 
+## Config schema quality
+
+`faucet_core::schema_quality` checks that a config schema is usable by the
+tools that read it (`faucet schema`, `faucet init`, editors, generated SDKs).
+It is pure: `check(target, &schema, &Options::default())` returns one `Finding`
+per broken rule, each with a JSON pointer, the `Check` (`untyped`,
+`description`, `union`, `format`, and the review item `enum`), a message, and
+the owning type and field path. `inspect` also returns the `Waiver`s: the
+annotations that state a reason. `assert_config_schema_quality(kind, &schema)`
+is the test assertion (`faucet-conformance` re-exports it).
+
+The annotations it reads are constants in `faucet_core::resolve`, set with
+`#[schemars(extend("<keyword>" = "<value>"))]`:
+
+| Constant | Keyword | On | Values |
+|---|---|---|---|
+| `OPAQUE_ANNOTATION` | `x-faucet-opaque` | a field that takes any JSON by design | the reason |
+| `UNION_ANNOTATION` | `x-faucet-union` | a union with no `const` tag | `external`, `key:<name>`, `by-type`, `untagged:<reason>` |
+| `UNIT_ANNOTATION` | `x-faucet-unit` | a duration-like number | `seconds`, `milliseconds`, `minutes`, `hours`, `days`, `unix-seconds`, `unix-milliseconds`, `none:<reason>` |
+| `FORMAT_ANNOTATION` | `x-faucet-format` | a path, URL or host-like string | `uri`, `host`, `path`, `jsonpath`, `json-pointer`, `duration`, `email`, `object-key`, `name`, `pem` |
+
+`schema_quality::UNITS` and `FORMATS` hold the value lists, and
+`looks_like_resource(name)` is the one name test shared with the
+`x-faucet-resource` lint. The rules are described in the
+[connector authoring guide](https://faucet-hq.github.io/faucet-stream/extending/authoring-connectors/#schema-quality).
+
 ## Error types
 
 `FaucetError` covers every failure mode:
@@ -968,6 +994,7 @@ wrapper with `faucet_conformance::forwarding::assert_sink_forwards_every_hook` /
 | `tls` | `TlsOptions`, `LoadedTls`, `ClientPem` (server verification + client certificates), `TlsClientConfig` (HTTP-source mTLS), `ensure_crypto_provider` (the process-wide rustls provider) |
 | `batching` | `chunks`, `into_chunks`, `map_concurrent`, `for_each_concurrent`, `prefetch_ordered`, `ConcurrencyLimit` |
 | `schema` | `infer_schema` from record samples |
+| `schema_quality` | `check`, `inspect`, `assert_config_schema_quality`, `Finding`, `Waiver`, `Options`: the config schema quality rules |
 | `check` | `CheckContext`, `Probe`, `CheckReport` for `faucet doctor` |
 | `observability` | Pipeline-internal `tracing`/`metrics` decorators; `install_observability` |
 | `time-zones` | `faucet_core::time::Zone`: named IANA zones from the compiled-in database (pulls `jiff` with `jiff-tzdb`) |
@@ -976,6 +1003,10 @@ wrapper with `faucet_conformance::forwarding::assert_sink_forwards_every_hook` /
 | `util` | `quote_ident`, `extract_records`, `check_http_response`, `redact_uri_credentials`, `encode_url_component` (percent-encode one URL path segment or query value) |
 
 ## Feature flags
+
+For Avro reads across files, `ContainerDecoder` checks the inferred reader
+schema for fields that could be dropped at any depth. An explicit
+`avro.schema` enables the projection that it declares.
 
 Defaults: `transform-flatten`, `transform-rename-keys`, `transform-keys-case`.
 

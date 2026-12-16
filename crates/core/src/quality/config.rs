@@ -151,6 +151,7 @@ pub enum RecordCheck {
         /// The allowed values. Must be non-empty. Compared by JSON equality
         /// with no type coercion, so the string `"5"` does not match the
         /// number `5`.
+        #[schemars(extend("x-faucet-opaque" = "set members of any JSON type"))]
         values: Vec<Value>,
         /// What a failure does: `quarantine` (row to the DLQ) or `abort`.
         on_failure: OnFailure,
@@ -162,6 +163,7 @@ pub enum RecordCheck {
         field: String,
         /// The forbidden values. Must be non-empty. Compared by JSON equality
         /// with no type coercion.
+        #[schemars(extend("x-faucet-opaque" = "set members of any JSON type"))]
         values: Vec<Value>,
         /// What a failure does: `quarantine` (row to the DLQ) or `abort`.
         on_failure: OnFailure,
@@ -176,6 +178,7 @@ pub enum RecordCheck {
         /// (`gt`/`gte`/`lt`/`lte`) require a JSON number here — anything else
         /// is rejected at config load — and also require the record's value to
         /// be a number; `eq`/`ne` accept any JSON value.
+        #[schemars(extend("x-faucet-opaque" = "comparison operand of any JSON type"))]
         value: Value,
         /// What a failure does: `quarantine` (row to the DLQ) or `abort`.
         on_failure: OnFailure,
@@ -213,6 +216,7 @@ pub enum RecordCheck {
         /// The JSON Schema document, inline. Compiled once at config load —
         /// an invalid schema fails there, not on the first page. The first
         /// validation error becomes the DLQ/abort message.
+        #[schemars(extend("x-faucet-opaque" = "JSON Schema document"))]
         schema: Value,
         /// What a failure does: `quarantine` (row to the DLQ) or `abort`.
         on_failure: OnFailure,

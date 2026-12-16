@@ -379,6 +379,7 @@ pub struct AvroOptions {
     /// On a **sink** it is the *writer* schema; without it the schema is
     /// inferred from the records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "Avro schema document"))]
     pub schema: Option<Value>,
     /// Block codec for written files: `null` (default), `deflate`, `snappy`,
     /// `zstd`. Reading detects the codec from the file header.

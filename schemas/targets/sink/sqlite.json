@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SqliteSinkConfig",
+  "description": "Configuration for the SQLite sink.",
+  "type": "object",
+  "properties": {
+    "database_url": {
+      "description": "SQLite database URL (file path or `:memory:`).",
+      "type": "string",
+      "x-faucet-resource": "path"
+    },
+    "table_name": {
+      "description": "Target table name.",
+      "type": "string"
+    },
+    "column_mapping": {
+      "description": "How to map JSON records to columns.",
+      "$ref": "#/$defs/SqliteColumnMapping"
+    },
+    "batch_size": {
+      "description": "Maximum number of rows per multi-row INSERT. Defaults to\n[`DEFAULT_BATCH_SIZE`] (1000); the recommended value for SQLite.\n\nWhen the upstream `StreamPage` carries more records than `batch_size`,\nthe sink slices the page into `batch_size`-row chunks and issues one\nmulti-row INSERT per chunk, each wrapped in its own `BEGIN`/`COMMIT`\ntransaction. When `batch_size = 0`, the entire slice is written as a\nsingle multi-row INSERT inside one transaction — useful when the\nsource already emits pages sized for SQLite (e.g. a Postgres source\nconfigured with `batch_size: 1000`).\n\n`batch_size = 0` is the \"no batching\" sentinel: upstream framing is\npreserved exactly, no internal re-chunking is performed.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "max_connections": {
+      "description": "Maximum number of connections in the pool. Defaults to `1`.\n\nSQLite serializes writers at the file level, so a single SQLite file\ncan only ever have one writer at a time. A multi-connection pool against\none file therefore races for the write lock and risks `SQLITE_BUSY`\nerrors under concurrency; one writer is the safe default. Raise this only\nif your workload is read-heavy against a WAL database (the sink opens the\npool in WAL mode with a `busy_timeout`, so extra connections can still\nread concurrently with the single writer).",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 1
+    },
+    "create_table": {
+      "description": "Create the target table if it does not exist, inferring the columns\nfrom the first written page (#580). Enabled by default: a first-ever\nsync cannot assume the destination already exists.\n\nEvery inferred column is created **nullable** — a column that happened\nto be present in page 1 is not required forever, and a `NOT NULL`\ninferred from one page turns page 2 into a hard failure the first time\na record omits the field. Narrowing is the `schema:` drift policy's job.\n\nSet `false` to require the table to pre-exist and fail fast when it is\nmissing (the schema is managed externally, and a missing table means a\ntypo rather than a first run).",
+      "type": "boolean",
+      "default": true
+    },
+    "busy_timeout_secs": {
+      "description": "How long a write waits for another connection's write lock before\nfailing with `SQLITE_BUSY`, in seconds. Defaults to 60.\n\nSQLite has one writer per database file. When several pipelines (matrix\nrows, mirrored tables) write one file, a long write transaction — a\nlarge page or an overwrite commit — holds the lock; raise this when such\na transaction can last longer.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 60,
+      "x-faucet-unit": "seconds"
+    },
+    "write_mode": {
+      "description": "Append (default), upsert, or delete.",
+      "$ref": "#/$defs/WriteMode",
+      "default": "append"
+    },
+    "key": {
+      "description": "Key columns. Required and non-empty for upsert/delete; ignored for append.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "delete_marker": {
+      "description": "Optional. Upsert only: rows whose `field` matches one of `values` are\ndeletes; all others are upserts. The marker field is stripped from\nupsert rows before writing.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeleteMarker"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rollback": {
+      "description": "Runtime rollback settings (#706): the run id to journal under, the\nrun-id column, and whether to journal before-images / keep a replaced\ntable. Injected per invocation by the CLI when a config has a\ntop-level `rollback:` block — not meant to be written by hand.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RollbackWriteSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "database_url",
+    "table_name",
+    "column_mapping"
+  ],
+  "$defs": {
+    "SqliteColumnMapping": {
+      "description": "How to map JSON records to table columns.",
+      "oneOf": [
+        {
+          "description": "Insert each record as a single JSON text column. The column name\ndefaults to `\"data\"` but can be overridden.",
+          "type": "object",
+          "properties": {
+            "json": {
+              "type": "object",
+              "properties": {
+                "column": {
+                  "description": "Name of the text column each record is written to as JSON.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "column"
+              ]
+            }
+          },
+          "required": [
+            "json"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "Map top-level JSON keys directly to table columns.\nOnly keys that match existing columns are inserted; extra keys are ignored.",
+          "type": "string",
+          "const": "auto_map"
+        }
+      ],
+      "x-faucet-union": "external"
+    },
+    "WriteMode": {
+      "description": "Write semantics for a sink. Serialized snake_case. Default `Append`.",
+      "oneOf": [
+        {
+          "description": "Insert every record (today's behaviour).",
+          "type": "string",
+          "const": "append"
+        },
+        {
+          "description": "Insert-or-update by `key`; optionally route delete-marked rows to deletes.",
+          "type": "string",
+          "const": "upsert"
+        },
+        {
+          "description": "Delete by `key` for every record.",
+          "type": "string",
+          "const": "delete"
+        },
+        {
+          "description": "Replace the entire destination with this run's records (truncate-load /\nfull refresh). The old contents are swapped out atomically only after the\nrun completes successfully, so a mid-run failure leaves them intact. No\n`key` is required — it is a whole-dataset operation, not a keyed one.",
+          "type": "string",
+          "const": "overwrite"
+        }
+      ]
+    },
+    "DeleteMarker": {
+      "description": "Identifies a record as a delete (vs. an upsert) by a marker field's value.\ne.g. `{ field: \"__op\", values: [\"d\", \"delete\"] }`.",
+      "type": "object",
+      "properties": {
+        "field": {
+          "description": "Field name whose value flags a delete.",
+          "type": "string"
+        },
+        "values": {
+          "description": "Values of `field` that mean \"this row is a delete\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "field",
+        "values"
+      ]
+    },
+    "RollbackWriteSpec": {
+      "description": "Runtime rollback settings the executor hands a sink through its\n[`WriteSpec`](crate::write_mode::WriteSpec) (`rollback:` field). Not user\nconfig: the top-level `rollback:` block decides these, and the CLI injects\nthem per invocation.",
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "description": "The run id this invocation writes under.",
+          "type": "string"
+        },
+        "run_id_column": {
+          "description": "The destination column carrying the run id (stamped by the metadata\ndecorator).",
+          "type": "string"
+        },
+        "journal": {
+          "description": "Record before-images of every upserted / deleted key.",
+          "type": "boolean",
+          "default": false
+        },
+        "keep_previous": {
+          "description": "Keep the replaced table of an overwrite as `<table>__faucet_prev`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "run_id_column"
+      ]
+    }
+  }
+}

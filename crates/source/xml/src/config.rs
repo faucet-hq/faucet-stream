@@ -14,11 +14,22 @@ pub enum XmlAuth {
     /// No authentication.
     None,
     /// Bearer token.
-    Bearer { token: String },
+    Bearer {
+        /// The token, sent as `Authorization: Bearer <token>`.
+        token: String,
+    },
     /// Basic authentication.
-    Basic { username: String, password: String },
+    Basic {
+        /// User name.
+        username: String,
+        /// Password.
+        password: String,
+    },
     /// Custom headers (e.g. SOAP action headers, API keys).
-    Custom { headers: HashMap<String, String> },
+    Custom {
+        /// Header name to value; each is sent on every request.
+        headers: HashMap<String, String>,
+    },
 }
 
 impl std::fmt::Debug for XmlAuth {
@@ -166,9 +177,13 @@ impl SoapConfig {
 pub enum XmlPagination {
     /// Page-number pagination with a query parameter.
     PageNumber {
+        /// Query parameter the page number is sent as.
         param_name: String,
+        /// Number of the first page, usually `0` or `1`.
         start_page: usize,
+        /// Page size to request. Sent only when `page_size_param` is also set.
         page_size: Option<usize>,
+        /// Query parameter the page size is sent as.
         page_size_param: Option<String>,
         /// Stop on a page shorter than `page_size` (default `false`). Only for
         /// servers that never clamp the page size and reject a page past the
@@ -178,8 +193,11 @@ pub enum XmlPagination {
     },
     /// Offset/limit pagination.
     Offset {
+        /// Query parameter the offset is sent as.
         offset_param: String,
+        /// Query parameter the page limit is sent as.
         limit_param: String,
+        /// Rows requested per page.
         limit: usize,
         /// Stop on a page shorter than `limit` (default `false`). Only for
         /// servers that never clamp `limit` and reject an offset past the end;
@@ -195,6 +213,7 @@ pub enum XmlPagination {
     /// that page with a `readMore`/`resultId` handle (an XML gateway's continuation).
     BodyCursor {
         /// Dot-path to the continuation-token element in the response.
+        #[schemars(extend("x-faucet-format" = "name"))]
         next_token_path: String,
         /// Request-body template for pages after the first; `${next_token}` is
         /// substituted with the captured token.
@@ -210,6 +229,7 @@ pub struct XmlStreamConfig {
     #[schemars(extend("x-faucet-resource" = "url"))]
     pub base_url: String,
     /// Request path (appended to base_url).
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub path: String,
     /// HTTP method (GET or POST for SOAP).
     #[serde(with = "crate::serde_helpers::http_method")]
@@ -232,6 +252,7 @@ pub struct XmlStreamConfig {
     pub soap: Option<SoapConfig>,
     /// Dot-separated path to the repeating element in the XML response
     /// (e.g. `"Envelope.Body.GetUsersResponse.Users.User"`).
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub records_element_path: Option<String>,
     /// Pagination configuration.
     pub pagination: Option<XmlPagination>,
@@ -290,6 +311,7 @@ pub struct XmlStreamConfig {
         default = "default_request_timeout"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout: Option<std::time::Duration>,
     /// Timeout for establishing a connection, in seconds. `null` disables it.
     /// Defaults to `10`.
@@ -298,6 +320,7 @@ pub struct XmlStreamConfig {
         default = "default_connect_timeout"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub connect_timeout: Option<std::time::Duration>,
 }
 

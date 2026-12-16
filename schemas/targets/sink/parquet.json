@@ -1,0 +1,347 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ParquetSinkConfig",
+  "description": "Configuration for the Parquet sink connector.",
+  "type": "object",
+  "properties": {
+    "destination": {
+      "description": "Where to write the Parquet files (local filesystem or S3).",
+      "$ref": "#/$defs/ParquetDestination"
+    },
+    "schema": {
+      "description": "How the Arrow schema is determined. `None` means infer from the first\nbatch using `DEFAULT_SAMPLE_SIZE` records.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SchemaSource"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "compression": {
+      "description": "Compression codec for column data.",
+      "$ref": "#/$defs/ParquetCompression",
+      "default": "snappy"
+    },
+    "row_group_size": {
+      "description": "Maximum rows per Parquet row group. Defaults to `DEFAULT_ROW_GROUP_SIZE`.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1048576
+    },
+    "max_rows_per_file": {
+      "description": "Roll over to a new file once the current writer has accepted this many\nrows. `None` writes everything to a single file (until `flush()`).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": null
+    },
+    "max_bytes_per_file": {
+      "description": "Roll over to a new file once the writer's `bytes_written()` exceeds this\nthreshold. Compared after each batch — so the actual file size may\nslightly exceed the limit by one batch worth of data.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": null
+    },
+    "batch_size": {
+      "description": "Re-chunk size for [`Sink::write_batch`](faucet_core::Sink::write_batch).\nWhen `batch_size > 0` and an incoming page exceeds this many records,\nthe sink slices the page into `batch_size`-sized chunks and runs the\ninternal write path once per chunk. When `batch_size = 0` (the \"no\nbatching\" sentinel) the page is written through as-is. Defaults to\n[`DEFAULT_BATCH_SIZE`].\n\nThis is purely a knob for downstream callers that want tighter control\nthan the upstream source provides; for Parquet/S3 the source-defined\npage size is usually optimal, so leaving this at the default (or even\nat `0`) is recommended. The independent row/byte rollover thresholds\n(`max_rows_per_file`, `max_bytes_per_file`) still apply regardless of\n`batch_size`.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "destination"
+  ],
+  "deprecated": true,
+  "$defs": {
+    "ParquetDestination": {
+      "description": "Where the sink writes Parquet files.",
+      "oneOf": [
+        {
+          "description": "Local filesystem. `path` is either a file path ending in `.parquet`\n(single-file mode — only valid without rollover) or a directory; in\ndirectory mode each rolled-over file is named `<uuid>.parquet`.",
+          "type": "object",
+          "properties": {
+            "path": {
+              "description": "Local file ending in `.parquet`, or a directory that receives one\n`<uuid>.parquet` file per rollover.",
+              "type": "string",
+              "x-faucet-resource": "path"
+            },
+            "type": {
+              "type": "string",
+              "const": "local_path"
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ]
+        },
+        {
+          "description": "S3 bucket. Each written object is `<prefix><run id>-<part>.parquet`.",
+          "type": "object",
+          "properties": {
+            "bucket": {
+              "description": "S3 bucket name.",
+              "type": "string"
+            },
+            "prefix": {
+              "description": "Key prefix for written objects. Empty string writes to the bucket root.",
+              "type": "string",
+              "default": ""
+            },
+            "region": {
+              "description": "AWS region. `None` uses the SDK default.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "endpoint_url": {
+              "description": "Custom endpoint URL for S3-compatible services (e.g. MinIO, LocalStack).",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "url"
+            },
+            "credentials": {
+              "description": "How to authenticate (default: the AWS default chain, i.e. the\nidentity of the host faucet runs on). `access_key` names keys in the\nconfig; `anonymous` sends unsigned requests.",
+              "$ref": "#/$defs/S3Credentials",
+              "default": {
+                "type": "default"
+              }
+            },
+            "allow_http": {
+              "description": "Accepted for compatibility: the S3 client takes an `http://`\n`endpoint_url` (e.g. for LocalStack) without it.",
+              "type": "boolean",
+              "default": false
+            },
+            "type": {
+              "type": "string",
+              "const": "s3"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "bucket"
+          ],
+          "deprecated": true
+        }
+      ],
+      "deprecated": true
+    },
+    "S3Credentials": {
+      "description": "How to authenticate with S3.\n\nSerializes as `{ type: <method>, config: { … } }`, the auth wire shape\nevery faucet connector shares (the Kinesis / SQS / DynamoDB connectors use\nthe same variants).",
+      "oneOf": [
+        {
+          "description": "The AWS SDK default provider chain: environment variables, shared\nconfig/credentials files, container credentials, web-identity tokens\nand the instance profile. The identity of the host faucet runs on.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A named profile from the shared AWS config/credentials files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "profile"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Profile name (as in `~/.aws/credentials`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Static access keys. Prefer `${env:…}` / secrets-manager interpolation\nover literals in config files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "AWS access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "AWS secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (for temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Assume an IAM role via STS on top of the default provider chain.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "assume_role"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "role_arn": {
+                  "description": "ARN of the role to assume.",
+                  "type": "string"
+                },
+                "session_name": {
+                  "description": "Session name recorded in CloudTrail. Defaults to `faucet-stream`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "external_id": {
+                  "description": "Optional external id for cross-account trust policies.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "role_arn"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Web-identity federation (`AWS_WEB_IDENTITY_TOKEN_FILE` +\n`AWS_ROLE_ARN`), resolved by the default chain.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "web_identity"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Unsigned requests, for public buckets.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "anonymous"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "SchemaSource": {
+      "description": "How the sink obtains its Arrow schema.",
+      "oneOf": [
+        {
+          "description": "Infer from the first batch using up to `sample_size` records.",
+          "type": "object",
+          "properties": {
+            "sample_size": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "inferred"
+            }
+          },
+          "required": [
+            "type",
+            "sample_size"
+          ]
+        },
+        {
+          "description": "Use an explicit Arrow schema. Reserved for a future revision.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "explicit"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ],
+      "deprecated": true
+    },
+    "ParquetCompression": {
+      "description": "Parquet compression codec.",
+      "type": "string",
+      "enum": [
+        "uncompressed",
+        "snappy",
+        "gzip",
+        "zstd",
+        "lz4"
+      ],
+      "deprecated": true
+    }
+  }
+}

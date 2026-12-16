@@ -106,6 +106,7 @@ pub struct DynamoDbSourceConfig {
     pub expression_attribute_names: BTreeMap<String, String>,
     /// `ExpressionAttributeValues` (`:value` → plain JSON value).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-faucet-opaque" = "attribute value of any JSON type"))]
     pub expression_attribute_values: BTreeMap<String, Value>,
     /// Strongly consistent reads (table and local secondary indexes only).
     #[serde(default)]
@@ -140,6 +141,7 @@ pub struct DynamoDbSourceConfig {
     pub resnapshot_max_keys: usize,
     /// Base wait between `GetRecords` calls per shard, in ms (floored at 200).
     #[serde(default = "default_poll_interval_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub poll_interval_ms: u64,
     /// `GetRecords` `Limit` per request (1–1000). Default 1000.
     #[serde(default = "default_records_per_request")]
@@ -151,6 +153,7 @@ pub struct DynamoDbSourceConfig {
     /// one of `idle_termination_secs` / `max_messages` is required in streams
     /// mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_termination_secs: Option<u64>,
     /// Streams: stop after this many change records.
     #[serde(default, skip_serializing_if = "Option::is_none")]

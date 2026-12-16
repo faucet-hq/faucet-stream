@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CsvSourceConfig",
+  "description": "Configuration for the CSV file source.",
+  "type": "object",
+  "properties": {
+    "path": {
+      "description": "Path to the CSV file.",
+      "type": "string",
+      "x-faucet-resource": "path"
+    },
+    "has_headers": {
+      "description": "Whether the file has a header row. Defaults to `true`.",
+      "type": "boolean",
+      "default": true
+    },
+    "delimiter": {
+      "description": "Field delimiter byte. Defaults to `b','`.",
+      "type": "integer",
+      "format": "uint8",
+      "minimum": 0,
+      "maximum": 255,
+      "default": 44
+    },
+    "quote": {
+      "description": "Quote character byte. Defaults to `b'\"'`.",
+      "type": "integer",
+      "format": "uint8",
+      "minimum": 0,
+      "maximum": 255,
+      "default": 34
+    },
+    "flexible": {
+      "description": "Whether to tolerate rows with a field count that differs from the\nheader (or from the first data row when header-less). Defaults to\n`false` (strict).\n\nWhen `false` (the default), a row whose field count does not match the\nexpected width is a structural defect and aborts the run with a typed\n[`FaucetError::Source`](faucet_core::FaucetError::Source) naming the\noffending line — silently emitting an incomplete record would corrupt\ndownstream consumers. Set to `true` only when ragged rows are expected\nand acceptable (short rows yield records missing the trailing columns;\nlong rows gain `column_N` keys).",
+      "type": "boolean",
+      "default": false
+    },
+    "null_values": {
+      "description": "Fields equal to any of these strings decode as JSON `null` instead of a\nstring (default: none, every field is a string). `[\"\"]` treats empty\nfields as null; sentinels such as `\"NULL\"` or `\"#N/A\"` can be listed.\nHeaders are never mapped, and a quoted empty field is mapped like an\nunquoted one (the reader does not report quoting per field).",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). Rows are\nparsed line-by-line from a tokio `BufReader` and yielded whenever the\nbuffer reaches this size. Defaults to [`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"no batching\" sentinel: the file is fully\ndrained and the entire result set is emitted in a single page. Useful\nfor small lookup tables or for sinks (e.g. SQL `COPY`, BigQuery load\njobs) that prefer one large request to many small ones.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "compression": {
+      "description": "Compression codec for the input file. Defaults to\n[`CompressionConfig::Auto`](faucet_core::CompressionConfig::Auto) —\n`.gz` / `.zst` suffix selects gzip / zstd. Requires the crate-local\n`compression` feature.",
+      "$ref": "#/$defs/CompressionConfig",
+      "default": "auto"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "path"
+  ],
+  "deprecated": true,
+  "$defs": {
+    "CompressionConfig": {
+      "description": "User-facing compression config. Defaults to [`Auto`](Self::Auto).",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "none",
+            "gzip",
+            "zstd"
+          ]
+        },
+        {
+          "description": "Detect from filename suffix: `.gz` → Gzip, `.zst` → Zstd, anything else → None.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    }
+  }
+}

@@ -55,11 +55,23 @@ pub enum ElasticsearchAuth {
     /// No authentication.
     None,
     /// HTTP Basic authentication.
-    Basic { username: String, password: String },
+    Basic {
+        /// User name.
+        username: String,
+        /// Password.
+        password: String,
+    },
     /// Bearer token authentication.
-    Bearer { token: String },
+    Bearer {
+        /// The token, sent as `Authorization: Bearer <token>`.
+        token: String,
+    },
     /// API key authentication (sent as `ApiKey` in the `Authorization` header).
-    ApiKey { key: String },
+    ApiKey {
+        /// The encoded API key, sent verbatim as
+        /// `Authorization: ApiKey <key>`.
+        key: String,
+    },
 }
 
 /// Map a [`Credential`] from a shared [`faucet_core::AuthProvider`] onto an

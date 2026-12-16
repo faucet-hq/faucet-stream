@@ -1,0 +1,229 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "description": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Human-readable description of the policy (documentation metadata)."
+    },
+    "key": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Secret key for keyed hashing/tokenization (`hash` / `tokenize`\nactions). When present, masked values are HMAC-SHA256 keyed digests, so\nthe mapping cannot be reversed by an attacker who lacks the key yet stays\ndeterministic (equal inputs → equal tokens) so masked values remain\njoinable downstream. Pull it from a secrets manager\n(`${vault:...}` / `${aws-sm:...}` / …) rather than hard-coding it.\n\nWhen absent, `hash` / `tokenize` fall back to an *unkeyed* SHA-256\ndigest — still deterministic, but not secret (anyone can recompute it)."
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MaskRule"
+      },
+      "description": "The masking rules. Must be non-empty. Evaluated in declared order; the\nfirst rule that matches a given field wins for that field."
+    }
+  },
+  "required": [
+    "rules"
+  ],
+  "description": "The `masking:` config block: a declarative, destination-scoped policy that\nclassifies sensitive fields (by field-name pattern, by value detector, or\nby explicit field list) and applies a masking action per page. The masking\npass runs *first* — before the quality, contract, and schema-drift passes\nand before every sink write — so PII never reaches a sink, the DLQ, or a\nlineage sample unmasked.\n\nMasking never fails a run or quarantines records: every matching field is\nrewritten in place. Rules are evaluated in declared order; for a given\nfield, the first matching rule wins.",
+  "title": "MaskingSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "MaskRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional stable label for this rule — surfaced in logs and as the\n`rule` metric label. Defaults to a generated `rule_<n>` when absent."
+        },
+        "match": {
+          "$ref": "#/$defs/MatchSpec",
+          "description": "How this rule decides a field is sensitive. At least one of\n`field_pattern` / `value_detector` / `fields` must be set."
+        },
+        "action": {
+          "$ref": "#/$defs/MaskAction",
+          "description": "What to do with a matching field's value."
+        },
+        "applies_to": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Destination sinks this rule applies to, by template name (e.g.\n`default`, `secure`) or connector kind (e.g. `bigquery`). Empty (the\ndefault) means the rule applies to every sink — so the same source can\nbe fully masked to one sink and partially masked to another by scoping\nrules per destination."
+        }
+      },
+      "required": [
+        "match",
+        "action"
+      ],
+      "description": "One masking rule: a matcher + the action to apply to matching fields,\noptionally scoped to a subset of destination sinks."
+    },
+    "MatchSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "field_pattern": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Regex matched against each field's dot-path (e.g. `user.email`,\n`contacts.0.phone`). Case-sensitive unless the pattern opts in with\n`(?i)`. Name-based classification — cheap and precise when you know\nyour field names."
+        },
+        "value_detector": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Detector"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Value-based PII detector run over each *string* field value (and\ninteger values, for `credit_card`, `credit_card_loose` and\n`phone_loose`). Every detector is fully anchored; numeric detectors can\nstill match ids that look like the class, so scope a rule to columns by\nname where ids are numeric."
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Explicit dot-paths to mask unconditionally — the pre-classification /\ntagging escape hatch."
+        }
+      },
+      "description": "How a rule classifies a field as sensitive. Any combination is allowed;\na field matches the rule if *any* configured criterion matches (name\npattern OR value detector OR explicit field name)."
+    },
+    "Detector": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "email",
+          "description": "RFC-5322-ish email address."
+        },
+        {
+          "type": "string",
+          "const": "credit_card",
+          "description": "13–19 digit card number (spaces/dashes allowed, or a JSON integer)\nwith a card network's prefix and length (Visa, Mastercard, Amex,\nDiscover, JCB, Diners, UnionPay, Maestro, Mir, RuPay, Troy, Verve,\nUATP), passing the Luhn check. Epoch-millisecond timestamps never\nmatch; ids that begin like a card number match about one time in ten."
+        },
+        {
+          "type": "string",
+          "const": "ssn",
+          "description": "US Social Security Number `NNN-NN-NNNN`."
+        },
+        {
+          "type": "string",
+          "const": "phone",
+          "description": "E.164 (`+` then 8–15 digits) or a North-American number written with\nseparators; a bare run of digits never matches."
+        },
+        {
+          "type": "string",
+          "const": "ipv4",
+          "description": "IPv4 dotted-quad address."
+        },
+        {
+          "type": "string",
+          "const": "phone_loose",
+          "description": "Any 10–15 digit number, `+` and separators allowed, as a string or a\nJSON integer: the broad `phone` matcher of releases before faucet-core\n1.13. Catches bare and national formats `phone` skips, at the cost of\nmatching ids and epoch timestamps."
+        },
+        {
+          "type": "string",
+          "const": "credit_card_loose",
+          "description": "Any 13–19 digit number passing the Luhn check, as a string or a JSON\ninteger: the `credit_card` matcher of releases before faucet-core 1.18.\nCatches cards outside the known networks, at the cost of matching about\none in ten long ids and epoch-millisecond timestamps."
+        }
+      ],
+      "description": "Built-in value detectors. All are anchored full-string matches. Masking\nsilently rewrites data, so a false positive is a data-quality bug, not just\nnoise: the numeric detectors (`credit_card`, `credit_card_loose`,\n`phone_loose`) can still match ids that look like the class."
+    },
+    "MaskAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mask": {
+              "description": "Replacement value. Defaults to the JSON string `\"***\"`. Set it to an\nexplicit `null` to null the field (e.g. for a nullable DB column),\nor to any other JSON scalar you prefer.",
+              "default": "***",
+              "x-faucet-opaque": "replacement value of any JSON scalar type"
+            },
+            "type": {
+              "type": "string",
+              "const": "redact"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "description": "Replace the value wholesale with a fixed mask (default `\"***\"`).\nIrreversible and not joinable — use for values you never need again."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "hash"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false,
+          "description": "Replace the value with its hex HMAC-SHA256 (keyed) / SHA-256 (unkeyed)\ndigest. Deterministic → joinable; irreversible."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "prefix": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Literal prefix prepended to every token (e.g. `\"tok_\"`)."
+            },
+            "type": {
+              "type": "string",
+              "const": "tokenize"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "description": "Replace the value with a short opaque token derived from a keyed digest,\noptionally with a stable prefix (e.g. `tok_`). Deterministic → joinable."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "keep_last": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0,
+              "description": "Number of trailing characters to keep in the clear. Default `4`.",
+              "default": 4
+            },
+            "mask_char": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 1,
+              "description": "Character used for the masked prefix. Default `*`."
+            },
+            "type": {
+              "type": "string",
+              "const": "partial"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "description": "Reveal only the last `keep_last` characters, replacing the rest with\n`mask_char` (default `*`). Preserves format/length for readability\n(e.g. `****1234`). `keep_last: 0` masks everything."
+        }
+      ],
+      "description": "What to do with a value once a rule matches it."
+    }
+  }
+}

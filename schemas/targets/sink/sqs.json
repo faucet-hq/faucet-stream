@@ -1,0 +1,268 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SqsSinkConfig",
+  "description": "Configuration for [`SqsSink`](crate::SqsSink).",
+  "type": "object",
+  "properties": {
+    "queue_url": {
+      "description": "SQS queue URL (e.g. `https://sqs.us-east-1.amazonaws.com/1234/my-q`).",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "region": {
+      "description": "AWS region. `None` uses the SDK default chain.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "endpoint_url": {
+      "description": "Custom endpoint URL for LocalStack / VPC endpoints.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "credentials": {
+      "description": "AWS credentials. Defaults to the SDK default provider chain.",
+      "$ref": "#/$defs/SqsCredentials",
+      "default": {
+        "type": "default"
+      }
+    },
+    "message_group_id": {
+      "description": "FIFO message group id, applied to every message. Required by FIFO\nqueues; omit for standard queues. Default: none.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "message_deduplication_id_field": {
+      "description": "Record field whose (stringified) value becomes each message's\n`MessageDeduplicationId` on a FIFO queue. A record missing the field\n(or with a non-scalar value) fails per-record (DLQ-routable). Only used\nwhen set. Default: none.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "batch_size": {
+      "description": "Max entries per `SendMessageBatch` request (1–10). Default 10.\n\n**The house `batch_size = 0` \"no batching\" sentinel does not apply\nhere** — `SendMessageBatch` caps a request at\n[`MAX_ENTRIES_PER_REQUEST`](crate::MAX_ENTRIES_PER_REQUEST)\n(10) entries, so an unbatched whole-page request is not expressible.\n`0` (and anything above 10) is rejected at config load; pages larger\nthan `batch_size` are re-chunked into several requests (also\nre-chunked to stay under the 1 MiB per-request payload limit, and\nre-split into 256 KiB requests where a queue still enforces that).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 10
+    },
+    "concurrency": {
+      "description": "Bounded concurrent in-flight `SendMessageBatch` requests. Default 4.\nA FIFO queue (`.fifo`) always sends one request at a time, so a\nmessage group's order is preserved.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 4
+    },
+    "retry": {
+      "description": "Per-record retry for partial failures, grouped (#654 M20). When\npresent it supersedes the three deprecated flat `retry_*` keys below.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PartialRetrySpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "retry_max_attempts": {
+      "description": "**Deprecated** — use `retry.max_attempts`.\n\nPer-record retry budget for partial failures. Default 5.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 5
+    },
+    "retry_initial_backoff_ms": {
+      "description": "**Deprecated** — use `retry.initial_backoff_ms`.\n\nInitial retry backoff (milliseconds). Default 100.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 100,
+      "x-faucet-unit": "milliseconds"
+    },
+    "retry_max_backoff_ms": {
+      "description": "**Deprecated** — use `retry.max_backoff_ms`.\n\nBackoff ceiling (milliseconds). Default 30000.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30000,
+      "x-faucet-unit": "milliseconds"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "queue_url"
+  ],
+  "$defs": {
+    "SqsCredentials": {
+      "description": "How to authenticate with AWS SQS.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector.",
+      "oneOf": [
+        {
+          "description": "The AWS SDK default provider chain: environment variables, shared\nconfig/credentials files, ECS/EKS container credentials, web-identity\ntokens (`AWS_WEB_IDENTITY_TOKEN_FILE` / EKS IRSA), and EC2 instance\nprofiles — with automatic refresh/rotation.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A named profile from the shared AWS config/credentials files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "profile"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Profile name (as in `~/.aws/credentials`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Static access keys. Prefer `${env:…}` / secrets-manager interpolation\nover literals in config files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "AWS access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "AWS secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (for temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Assume an IAM role via STS on top of the default provider chain.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "assume_role"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "role_arn": {
+                  "description": "ARN of the role to assume.",
+                  "type": "string"
+                },
+                "session_name": {
+                  "description": "Session name recorded in CloudTrail. Defaults to `faucet-stream`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "external_id": {
+                  "description": "Optional external id for cross-account trust policies.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "role_arn"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Web-identity federation (e.g. EKS IRSA). Equivalent to the `default`\nchain, which honors `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` —\nkept as an explicit variant so intent is visible in configs.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "web_identity"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "PartialRetrySpec": {
+      "description": "Per-record retry budget for a sink whose bulk API reports **partial**\nfailures (#654 M20).\n\nAWS batch APIs (`PutRecords`, `SendMessageBatch`) return a 200 whose body\nmarks individual entries as failed; the sink retries just those entries with\njittered exponential backoff. The three knobs that describe it used to sit\nflat and byte-identical in two connector configs, beside unrelated sizing\nkeys — one block, one definition, per Principle 4.",
+      "type": "object",
+      "properties": {
+        "max_attempts": {
+          "description": "Attempts per record before it is reported failed (DLQ-routable).\nDefault 5; `1` means \"no retry\".",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 5
+        },
+        "initial_backoff_ms": {
+          "description": "First backoff, in milliseconds. Doubles per attempt, jittered by the\nshared [`apply_jitter`]. Default 100.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 100,
+          "x-faucet-unit": "milliseconds"
+        },
+        "max_backoff_ms": {
+          "description": "Backoff ceiling in milliseconds, applied before jitter. Default 30000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 30000,
+          "x-faucet-unit": "milliseconds"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

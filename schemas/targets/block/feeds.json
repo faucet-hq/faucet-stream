@@ -1,0 +1,632 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "description": "Schema version; must be `1`."
+    },
+    "feeds": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FeedSpec"
+      },
+      "description": "The feeds. Names are unique per tenant.",
+      "default": []
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "description": "The `--feeds` file.",
+  "title": "FeedsFile",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "FeedSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Unique name (per tenant): letters, digits, `_` and `-`, at most 64\ncharacters. Names the feed in URLs, metrics and the runs it starts."
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What the feed is for, shown in the console."
+        },
+        "tenant": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The tenant the feed belongs to. Its deliveries run on behalf of that\ntenant (limits, budget, state namespace)."
+        },
+        "store": {
+          "type": "string",
+          "description": "The server-defined store that holds the feed's events. Default\n`default`, which follows the run-history backend."
+        },
+        "ingest": {
+          "$ref": "#/$defs/IngestSpec",
+          "description": "How senders push events in.",
+          "default": {
+            "auth": {},
+            "accept": [
+              "application/json",
+              "application/x-ndjson",
+              "application/x-www-form-urlencoded",
+              "text/plain"
+            ],
+            "max_event_bytes": "1MiB",
+            "max_request_bytes": "10MiB"
+          }
+        },
+        "retention": {
+          "$ref": "#/$defs/RetentionSpec",
+          "description": "How long events are kept.",
+          "default": {
+            "max_age": "7d",
+            "undelivered": {
+              "max_age": "30d",
+              "max_bytes": "50GiB"
+            },
+            "warn_at": [
+              0.5,
+              0.8
+            ]
+          }
+        },
+        "seal": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Seal event payloads with the server's vault key. Default: on for a\ntenant feed, off otherwise."
+        },
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeliverySpec"
+          },
+          "description": "Where the events go: each delivery runs a pipeline over the feed with\nits own position."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "description": "One feed: how events get in, how long they are kept and where they go."
+    },
+    "IngestSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "auth": {
+          "$ref": "#/$defs/IngestAuth",
+          "description": "What a sender must present.",
+          "default": {}
+        },
+        "accept": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Accepted request content types.",
+          "default": [
+            "application/json",
+            "application/x-ndjson",
+            "application/x-www-form-urlencoded",
+            "text/plain"
+          ]
+        },
+        "max_event_bytes": {
+          "$ref": "#/$defs/Size",
+          "description": "Largest single event. Default 1 MiB.",
+          "default": "1MiB"
+        },
+        "max_request_bytes": {
+          "$ref": "#/$defs/Size",
+          "description": "Largest request body. Default 10 MiB.",
+          "default": "10MiB"
+        },
+        "dedupe": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DedupeSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Drop an event a sender retried."
+        },
+        "rate_limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Most events a second this feed accepts."
+        },
+        "url_token": {
+          "type": "boolean",
+          "description": "Accept the feed token in a `?token=` query parameter, for senders\nthat can only be given a URL. Default off."
+        }
+      },
+      "description": "How senders push events into a feed."
+    },
+    "IngestAuth": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tokens": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`managed`: write-only feed tokens issued through the API, stored hashed."
+        },
+        "signature": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SignatureSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "An HMAC signature over the request body."
+        },
+        "allowed_addresses": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Sender addresses or CIDR ranges that may push; empty = any."
+        }
+      },
+      "description": "What a sender must present to push events."
+    },
+    "TokenMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "managed",
+          "description": "Issued and revoked through the API."
+        }
+      ],
+      "description": "How feed tokens are managed."
+    },
+    "SignatureSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "header": {
+          "type": "string",
+          "description": "Request header carrying the signature (e.g. `X-Signature-256`)."
+        },
+        "secret": {
+          "type": "string",
+          "description": "The shared signing secret."
+        },
+        "algorithm": {
+          "$ref": "#/$defs/HmacAlgorithm",
+          "description": "HMAC digest (default `sha256`).",
+          "default": "sha256"
+        },
+        "encoding": {
+          "$ref": "#/$defs/DigestEncoding",
+          "description": "How the digest is written in the header (default `hex`).",
+          "default": "hex"
+        },
+        "prefix": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Text before the digest in the header value (e.g. `sha256=`)."
+        },
+        "timestamp_header": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Header carrying the Unix-seconds timestamp the sender signed. When set,\nthe signed content is `<timestamp>.<body>` and a timestamp more than\n`tolerance_secs` from now is rejected."
+        },
+        "tolerance_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Accepted clock difference for `timestamp_header`, in seconds (default 300).",
+          "default": 300,
+          "x-faucet-unit": "seconds"
+        }
+      },
+      "required": [
+        "header",
+        "secret"
+      ],
+      "description": "HMAC signature verification over the raw request body."
+    },
+    "HmacAlgorithm": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "sha256",
+          "description": "HMAC-SHA256."
+        },
+        {
+          "type": "string",
+          "const": "sha512",
+          "description": "HMAC-SHA512."
+        }
+      ],
+      "description": "HMAC digest of a request signature."
+    },
+    "DigestEncoding": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "hex",
+          "description": "Hexadecimal (case-insensitive)."
+        },
+        {
+          "type": "string",
+          "const": "base64",
+          "description": "Standard base64."
+        }
+      ],
+      "description": "Text encoding of a signature digest."
+    },
+    "Size": {
+      "description": "bytes: a number, or text such as 512KiB, 64MiB or 50GiB.",
+      "type": [
+        "string",
+        "integer"
+      ],
+      "minimum": 0
+    },
+    "DedupeSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "header": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The request header that carries the event's key."
+        },
+        "body_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A path into a JSON event that holds its key (`id`, `event.id`).",
+          "x-faucet-format": "name"
+        },
+        "window": {
+          "$ref": "#/$defs/Span",
+          "description": "How long a key is remembered. Default 24h.",
+          "default": "1d"
+        },
+        "on_duplicate": {
+          "$ref": "#/$defs/OnDuplicate",
+          "description": "What a sender of a duplicate is told. Default `accept` (202 with\n`duplicate: true`).",
+          "default": "accept"
+        }
+      },
+      "description": "Drop an event whose key was already seen within `window`."
+    },
+    "Span": {
+      "description": "seconds: a number, or text such as 90s, 15m, 24h or 7d.",
+      "type": [
+        "string",
+        "integer"
+      ],
+      "minimum": 0
+    },
+    "OnDuplicate": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "accept",
+          "description": "`202` with `duplicate: true`."
+        },
+        {
+          "type": "string",
+          "const": "conflict",
+          "description": "`409`."
+        }
+      ],
+      "description": "The answer to a duplicate event."
+    },
+    "RateLimit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "events_per_sec": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Events a second, sustained."
+        },
+        "burst": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Events accepted in a burst. Default: `events_per_sec`."
+        }
+      },
+      "required": [
+        "events_per_sec"
+      ],
+      "description": "A feed's ingest rate limit."
+    },
+    "RetentionSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_age": {
+          "$ref": "#/$defs/Span",
+          "description": "How long a delivered event stays replayable. Default 7d.",
+          "default": "7d"
+        },
+        "undelivered": {
+          "$ref": "#/$defs/UndeliveredSpec",
+          "description": "The hard limits for events some delivery has not delivered yet: past\nthem the feed refuses new events instead of dropping old ones.",
+          "default": {
+            "max_age": "30d",
+            "max_bytes": "50GiB"
+          }
+        },
+        "warn_at": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          },
+          "description": "Fractions of the undelivered limits at which a warning is raised.\nDefault `[0.5, 0.8]`.",
+          "default": [
+            0.5,
+            0.8
+          ]
+        }
+      },
+      "description": "How long a feed keeps events."
+    },
+    "UndeliveredSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_age": {
+          "$ref": "#/$defs/Span",
+          "description": "Oldest undelivered event. Default 30d.",
+          "default": "30d"
+        },
+        "max_bytes": {
+          "$ref": "#/$defs/Size",
+          "description": "Most undelivered bytes. Default 50 GiB.",
+          "default": "50GiB"
+        }
+      },
+      "description": "The hard limits for undelivered events."
+    },
+    "DeliverySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Unique within the feed: letters, digits, `_` and `-`."
+        },
+        "template": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeliveryTemplate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The registered template each run uses. Its source must be `type: feed`."
+        },
+        "pipeline": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A pipeline config file on the server (`--feeds` file only), relative\nto the feeds file. Its source must be `type: feed`.",
+          "x-faucet-resource": "path"
+        },
+        "flush": {
+          "$ref": "#/$defs/FlushSpec",
+          "description": "When a run starts.",
+          "default": {
+            "max_events": 5000,
+            "max_bytes": "64MiB",
+            "max_age": "1m",
+            "min_interval": "10s"
+          }
+        },
+        "max_batch": {
+          "$ref": "#/$defs/MaxBatch",
+          "description": "The most one run delivers; a backlog drains in consecutive runs.",
+          "default": {
+            "events": 10000,
+            "bytes": "64MiB"
+          }
+        },
+        "start": {
+          "$ref": "#/$defs/StartSpec",
+          "description": "Where a new delivery starts: `earliest` (default), `latest`,\n`seq:<n>` or `time:<RFC 3339>`.",
+          "default": "earliest"
+        },
+        "retries": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Failed runs of a single event before the delivery stalls. Default 5.",
+          "default": 5
+        },
+        "pool": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The execution pool the runs go to."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Per-run timeout in seconds. Default 3600.",
+          "default": 3600,
+          "x-faucet-unit": "seconds"
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Static labels added to every run."
+        },
+        "paused": {
+          "type": "boolean",
+          "description": "A paused delivery keeps its position but starts no runs."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "description": "One delivery: a pipeline that reads the feed with its own position."
+    },
+    "DeliveryTemplate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Template id."
+        },
+        "version": {
+          "description": "Version: a number or a channel. Default `stable`.",
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Values for the template's `params:`.",
+          "x-faucet-opaque": "template parameter value of any JSON type"
+        },
+        "sink": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "For a source template: the sink template to compose in."
+        },
+        "sink_version": {
+          "description": "The sink template's version: a number or a channel.",
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "overlay": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A registered deployment overlay."
+        },
+        "overlay_version": {
+          "description": "The overlay's version: a number or a channel.",
+          "type": [
+            "string",
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "description": "The registered template a delivery runs."
+    },
+    "FlushSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_events": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Undelivered events. Default 5000.",
+          "default": 5000
+        },
+        "max_bytes": {
+          "$ref": "#/$defs/Size",
+          "description": "Undelivered bytes. Default 64 MiB.",
+          "default": "64MiB"
+        },
+        "max_age": {
+          "$ref": "#/$defs/Span",
+          "description": "Age of the oldest undelivered event. Default 60s.",
+          "default": "1m"
+        },
+        "min_interval": {
+          "$ref": "#/$defs/Span",
+          "description": "Shortest gap between two runs. Default 10s.",
+          "default": "10s",
+          "x-faucet-unit": "seconds"
+        }
+      },
+      "description": "When a delivery run starts: as soon as any of the three limits is\nreached, but no more often than `min_interval`."
+    },
+    "MaxBatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "events": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Events. Default 10000.",
+          "default": 10000
+        },
+        "bytes": {
+          "$ref": "#/$defs/Size",
+          "description": "Payload bytes. Default 64 MiB.",
+          "default": "64MiB"
+        }
+      },
+      "description": "The most one run delivers."
+    },
+    "StartSpec": {
+      "description": "`earliest`, `latest`, `seq:<n>` or `time:<RFC 3339>`.",
+      "type": "string"
+    }
+  }
+}

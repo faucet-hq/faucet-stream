@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JoinConfig",
+  "type": "object",
+  "properties": {
+    "field": {
+      "description": "Array field to join into a string.",
+      "type": "string"
+    },
+    "delimiter": {
+      "description": "Delimiter placed between elements.",
+      "type": "string"
+    },
+    "into": {
+      "description": "Optional target key for the string. `null` = replace in place.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "field",
+    "delimiter"
+  ]
+}

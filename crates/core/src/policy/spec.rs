@@ -47,6 +47,7 @@ pub struct Classification {
     /// The label this classification assigns (`pii`, `finance`, `health`, …).
     pub label: String,
 
+    /// Free-form note on what the label covers. Not used when classifying.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 
@@ -74,6 +75,7 @@ pub struct PolicyRule {
     /// Stable rule name — named in every violation, audit entry and metric.
     pub name: String,
 
+    /// Free-form note on why the rule exists. Not used when evaluating.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 

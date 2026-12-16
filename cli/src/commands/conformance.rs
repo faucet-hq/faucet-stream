@@ -27,6 +27,16 @@ pub async fn run(args: ConformanceArgs) -> CliResult<()> {
         }
     };
 
+    if args.schema {
+        let checked = schema_findings(args.name.as_deref(), kind_filter)?;
+        let (report, failing) = render_schema_report(&checked, args.json)?;
+        println!("{report}");
+        return match failing {
+            0 => Ok(()),
+            findings => Err(CliError::SchemaQualityFailed { findings }),
+        };
+    }
+
     // Parse the optional `--min-tier` gate up front so a typo fails fast.
     let min_tier = match args.min_tier.as_deref() {
         None => None,
@@ -136,6 +146,104 @@ pub async fn run(args: ConformanceArgs) -> CliResult<()> {
     Ok(())
 }
 
+/// One connector's result under `faucet conformance --schema`.
+#[derive(Debug, serde::Serialize)]
+struct SchemaChecked {
+    kind: &'static str,
+    name: String,
+    findings: Vec<SchemaFinding>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SchemaFinding {
+    pointer: String,
+    check: &'static str,
+    review: bool,
+    message: String,
+}
+
+/// Run the schema quality checker over every compiled-in connector the
+/// filters select.
+fn schema_findings(name: Option<&str>, only: Option<&str>) -> CliResult<Vec<SchemaChecked>> {
+    use faucet_core::schema_quality::{Options, check};
+    let sources = crate::registry::source_kinds()
+        .into_iter()
+        .map(|k| ("source", k));
+    let sinks = crate::registry::sink_kinds()
+        .into_iter()
+        .map(|k| ("sink", k));
+    let mut out = Vec::new();
+    for (kind, connector) in sources.chain(sinks) {
+        if only.is_some_and(|k| k != kind) || name.is_some_and(|n| n != connector) {
+            continue;
+        }
+        let schema = match kind {
+            "source" => crate::registry::source_schema(connector)?,
+            _ => crate::registry::sink_schema(connector)?,
+        };
+        let findings = check(&format!("{kind}:{connector}"), &schema, &Options::default())
+            .into_iter()
+            .map(|f| SchemaFinding {
+                pointer: f.pointer,
+                check: f.check.as_str(),
+                review: f.check.is_review(),
+                message: f.message,
+            })
+            .collect();
+        out.push(SchemaChecked {
+            kind,
+            name: connector.to_string(),
+            findings,
+        });
+    }
+    match (out.is_empty(), name) {
+        (true, Some(name)) => Err(CliError::Config(format!(
+            "no connector named '{name}' is compiled into this binary (try `faucet list`)"
+        ))),
+        (true, None) => Err(CliError::Config(
+            "no connectors matched the filter".to_string(),
+        )),
+        (false, _) => Ok(out),
+    }
+}
+
+/// The `--schema` report and the number of findings that are not review items.
+fn render_schema_report(checked: &[SchemaChecked], json: bool) -> CliResult<(String, usize)> {
+    let all = || checked.iter().flat_map(|c| &c.findings);
+    let failing = all().filter(|f| !f.review).count();
+    let review = all().filter(|f| f.review).count();
+    if json {
+        let text = serde_json::to_string_pretty(checked)
+            .map_err(|e| CliError::Config(format!("serialize schema report: {e}")))?;
+        return Ok((text, failing));
+    }
+    let mut out = format!(
+        "faucet config schema quality  ({} connectors)\n",
+        checked.len()
+    );
+    for c in checked.iter().filter(|c| !c.findings.is_empty()) {
+        out.push_str(&format!("\n{} {}\n", c.kind, c.name));
+        for f in &c.findings {
+            let mark = if f.review { " (review)" } else { "" };
+            out.push_str(&format!(
+                "  {}: {}{mark}: {}\n",
+                if f.pointer.is_empty() {
+                    "/"
+                } else {
+                    &f.pointer
+                },
+                f.check,
+                f.message
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "\n{failing} finding(s), {review} review item(s) across {} connector(s).",
+        checked.len()
+    ));
+    Ok((out, failing))
+}
+
 /// `faucet conformance --export`: print the Connector Hub export.
 fn export(require_all: bool) -> CliResult<()> {
     let doc =
@@ -168,7 +276,105 @@ mod tests {
             matrix: false,
             export: false,
             require_all: false,
+            schema: false,
         }
+    }
+
+    #[tokio::test]
+    async fn schema_flag_checks_every_connector_and_exits_with_the_finding_count() {
+        for json in [false, true] {
+            let mut a = args(None, None, json);
+            a.schema = true;
+            match run(a).await {
+                Ok(()) => {}
+                Err(CliError::SchemaQualityFailed { findings }) => assert!(findings > 0),
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+        let all = schema_findings(None, None).unwrap();
+        let sinks = schema_findings(None, Some("sink")).unwrap();
+        assert!(!sinks.is_empty() && sinks.len() < all.len());
+        assert!(sinks.iter().all(|c| c.kind == "sink"));
+        let one = schema_findings(Some("postgres"), Some("source")).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].kind, one[0].name.as_str()), ("source", "postgres"));
+    }
+
+    #[tokio::test]
+    async fn schema_flag_refuses_an_unknown_connector_or_an_empty_filter() {
+        let mut a = args(Some("definitely-not-a-connector"), None, false);
+        a.schema = true;
+        let err = run(a).await.unwrap_err().to_string();
+        assert!(err.contains("no connector named"), "{err}");
+        let mut a = args(None, Some("neither"), false);
+        a.schema = true;
+        assert!(run(a).await.is_err());
+    }
+
+    #[test]
+    fn schema_report_counts_rules_apart_from_review_items() {
+        let finding = |pointer: &str, check: &'static str, review| SchemaFinding {
+            pointer: pointer.to_string(),
+            check,
+            review,
+            message: "why".to_string(),
+        };
+        let checked = vec![
+            SchemaChecked {
+                kind: "source",
+                name: "a".to_string(),
+                findings: vec![
+                    finding("/properties/body", "untyped", false),
+                    finding("", "union", false),
+                    finding("/properties/codec", "enum", true),
+                ],
+            },
+            SchemaChecked {
+                kind: "sink",
+                name: "clean".to_string(),
+                findings: Vec::new(),
+            },
+        ];
+        let (text, failing) = render_schema_report(&checked, false).unwrap();
+        assert_eq!(failing, 2);
+        assert!(text.starts_with("faucet config schema quality  (2 connectors)\n\nsource a\n"));
+        assert!(
+            text.contains("  /properties/body: untyped: why\n"),
+            "{text}"
+        );
+        assert!(text.contains("  /: union: why\n"), "{text}");
+        assert!(
+            text.contains("  /properties/codec: enum (review): why\n"),
+            "{text}"
+        );
+        assert!(!text.contains("sink clean"), "{text}");
+        assert!(text.ends_with("2 finding(s), 1 review item(s) across 2 connector(s)."));
+        let (json, failing) = render_schema_report(&checked, true).unwrap();
+        assert_eq!(failing, 2);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed[0]["findings"][2]["review"], true);
+        assert_eq!(parsed[1]["name"], "clean");
+        let (_, none) = render_schema_report(&checked[1..], false).unwrap();
+        assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn schema_flag_excludes_the_scoring_modes() {
+        use clap::Parser;
+        for other in ["--matrix", "--export", "--min-tier=stable"] {
+            let argv = ["faucet", "conformance", "--schema", other];
+            assert!(crate::cli::Cli::try_parse_from(argv).is_err(), "{other}");
+        }
+        assert!(
+            crate::cli::Cli::try_parse_from([
+                "faucet",
+                "conformance",
+                "--schema",
+                "rest",
+                "--json"
+            ])
+            .is_ok()
+        );
     }
 
     #[tokio::test]

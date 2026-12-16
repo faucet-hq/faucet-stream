@@ -104,6 +104,7 @@ pub struct OracleSinkConfig {
     pub max_connections: u32,
     /// Per-round-trip call timeout in seconds (`0` disables). Defaults to 300.
     #[serde(default = "default_statement_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub statement_timeout_secs: u64,
     /// Create the target table when it does not exist. Defaults to `true`.
     ///

@@ -1,0 +1,17 @@
+{
+  "oneOf": [
+    {
+      "type": "string",
+      "const": "at_least_once",
+      "description": "Today's behaviour: a page may be re-delivered after a crash between the\nsink write and the bookmark persist. Downstream must tolerate duplicates."
+    },
+    {
+      "type": "string",
+      "const": "exactly_once",
+      "description": "The sink durably records a per-page commit token atomically with the\ndata; on resume the pipeline skips already-committed pages. Requires a\nstate store, an idempotent sink, and a deterministic-replay source."
+    }
+  ],
+  "description": "Delivery guarantee for a pipeline run.",
+  "title": "DeliveryMode",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

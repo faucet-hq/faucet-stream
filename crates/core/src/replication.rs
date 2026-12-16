@@ -730,6 +730,7 @@ pub struct ReplicationBind {
     /// It must resolve to an existing scalar or to a new key of an existing
     /// object; array elements are never created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "json-pointer"))]
     pub path: Option<String>,
     /// JSON type written by a body bind: `string` (default) or `number`.
     #[serde(default)]

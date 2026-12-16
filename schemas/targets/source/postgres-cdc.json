@@ -1,0 +1,253 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PostgresCdcSourceConfig",
+  "description": "Configuration for [`PostgresCdcSource`](crate::PostgresCdcSource).",
+  "type": "object",
+  "properties": {
+    "connection_url": {
+      "description": "Connection URL pointing at the database whose WAL we want to read.\nThe crate internally upgrades the connection to `replication=database`\n— callers do **not** need to add it themselves.",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "slot_name": {
+      "description": "Logical replication slot name. Must match the Postgres naming rules:\n1–63 chars, lowercase letters / digits / underscores only.",
+      "type": "string"
+    },
+    "publication_name": {
+      "description": "Publication name on the server. Must already exist (faucet does not\ncreate publications — they're a DBA-level concern that determines\nwhich tables are replicated).",
+      "type": "string"
+    },
+    "create_slot_if_missing": {
+      "description": "If the slot does not exist, create it as a logical/`pgoutput` slot\nat connection time. Default: `true`.",
+      "type": "boolean",
+      "default": true
+    },
+    "slot_type": {
+      "description": "Lifetime of a newly-created slot. Only `permanent` (the default) is\naccepted: a `temporary` slot is dropped with the session that creates\nit, before replication can start on its own connection, so it is\nrefused at config load.\n\n**A permanent slot pins WAL on the server until it is consumed or\ndropped** — an abandoned permanent slot fills `pg_wal` and can take the\nwhole instance down. Drop an unused slot explicitly with\n[`PostgresCdcSource::drop_slot`](crate::PostgresCdcSource::drop_slot).",
+      "$ref": "#/$defs/SlotType",
+      "default": "permanent"
+    },
+    "slot_acquire_retries": {
+      "description": "Number of times to retry acquiring the replication slot when the server\nreports it is still **active** (held by a not-yet-released prior\nconnection). On a rapid restart — a scheduler or `serve` re-running the\npipeline before the previous backend has dropped the slot — both the\npre-stream `pg_replication_slot_advance` and `START_REPLICATION` fail\nwith *\"replication slot … is active for PID …\"*. Each retry waits an\nexponentially increasing backoff (250 ms, doubling, capped at 4 s).\n`0` disables retries (fail fast). Defaults to 10.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 10
+    },
+    "tls": {
+      "description": "TLS settings for the replication connection. Default `from_url`: the\n`sslmode` (and `sslrootcert`) in `connection_url` apply to both the\ncontrol-plane and the replication connection; without one the\nconnection is plaintext and a warning is logged. An explicit mode that\ncontradicts the URL's `sslmode` is refused (#789 SUPPLY-06).",
+      "$ref": "#/$defs/CdcTls",
+      "default": {
+        "mode": "from_url"
+      }
+    },
+    "start_lsn": {
+      "description": "Optional starting LSN override (e.g. `\"0/16A4F88\"`). Ignored when a\nstate-store-managed bookmark is present (that bookmark wins).\nWhen neither is set, replication starts from the slot's\n`confirmed_flush_lsn`.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
+    "proto_version": {
+      "description": "pgoutput protocol version. Only `1` is fully exercised in v1; `2` is\naccepted but streaming-transaction messages (S/E/c/A) are not yet\ndecoded. Default: `1`.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 1
+    },
+    "idle_timeout": {
+      "description": "Maximum time to wait for new replication messages before returning\nthe current batch. Default: 30 s.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "max_messages": {
+      "description": "Optional cap on the number of change events drained per fetch call.\nActs as a safety bound — `idle_timeout` is the primary terminator.\n\n**Note:** the cap is checked **after each COMMIT**, never mid-\ntransaction. A single transaction larger than `max_messages` will\nstill be emitted atomically (the fetch returns only after that\ntransaction's COMMIT and may produce more records than `max_messages`).\nTo bound the memory a *single* in-progress transaction can consume,\nuse [`max_staged_records`](Self::max_staged_records) instead.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": null
+    },
+    "max_cycle_duration": {
+      "description": "Longest a fetch cycle runs before it ends at the next transaction\nboundary. Default: 300 s; `0` means no bound.\n\nThe slot's `confirmed_flush_lsn` advances only at the start of a cycle,\nfrom the bookmark the previous cycle persisted. Under steady writes\n`idle_timeout` never fires, so without this bound a cycle — and the WAL\nthe slot pins — would grow until the primary's disk filled. `faucet\nmirror` starts the next cycle straight away; under `faucet schedule`\nthe next tick resumes; a one-shot `faucet run` (or `serve` run) ends.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
+    "max_staged_records": {
+      "description": "Maximum number of change records buffered in memory for a *single*\nin-progress transaction before it is aborted.\n\nLogical replication requires a transaction to be buffered until its\nCOMMIT so it can be emitted atomically (partial transactions must\nnever leak downstream). A single bulk `UPDATE`/`DELETE`/`COPY` of\nmillions of rows therefore buffers every decoded row as a\n`serde_json::Value` in RAM, which can OOM the process. This bound is a\nsafety valve: when an in-progress transaction's staged record count\nexceeds it, the source aborts with a typed\n[`FaucetError::Source`] rather than\nbeing OOM-killed.\n\nDefaults to 1,000,000. `null` means unbounded — atomic delivery of\narbitrarily large transactions at the cost of unbounded memory. Size it\nto your available memory if you replicate tables subject to large bulk\nwrites.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000000,
+      "x-faucet-caller-max": 1000000
+    },
+    "max_buffered_events": {
+      "description": "Replication events read ahead while the pipeline is busy writing a\npage. Reading ahead keeps the replication client sending its status\nupdates, so a long sink write does not let the server's\n`wal_sender_timeout` (default 60 s) end the connection. Past this many\nbuffered events reading pauses until the pipeline catches up — keep a\npage write well under `wal_sender_timeout`, or raise it, if a page\nwrite can outlast that much change volume. Default 100 000.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 100000
+    },
+    "max_buffered_bytes": {
+      "description": "Upper bound, in bytes of decoded change data, on the read-ahead\nbuffer described under `max_buffered_events`; reading pauses at\nwhichever limit is reached first. This memory is held in addition to\n`max_staged_records`. Default 268 435 456 (256 MiB).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 268435456
+    },
+    "status_update_interval": {
+      "description": "Interval at which Standby Status Update keepalives are sent to the\nserver. Must be shorter than `idle_timeout` and well under the\nserver's `wal_sender_timeout` (default 60 s). Default: 10 s.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 10,
+      "x-faucet-unit": "seconds"
+    },
+    "tcp_keepalive": {
+      "description": "Accepted for compatibility and ignored: the replication client sets no\nsocket keepalive (a non-default value logs a warning). A dead\nreplication connection is detected through `status_update_interval`\nand the server's `wal_sender_timeout`. Default: 60 s.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 60
+    },
+    "batch_size": {
+      "description": "Advisory page size for\n[`Source::stream_pages`](faucet_core::Source::stream_pages). The CDC\nsource emits **one `StreamPage` per committed transaction** so the\npipeline gets per-transaction durability via its per-page bookmark\npersist. Because transactions are atomic units they are never split\nacross pages — a single transaction whose record count exceeds\n`batch_size` still emits as one page. Defaults to\n[`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"no batching\" sentinel: every committed\ntransaction during the run window is accumulated into a single page\nthat is emitted at the end with `bookmark = max(commit_lsn)`. This\nnegates per-transaction durability and is only useful for tests or\ninitial-snapshot style runs.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "connection_url",
+    "slot_name",
+    "publication_name"
+  ],
+  "$defs": {
+    "SlotType": {
+      "description": "Lifetime of a newly-created replication slot.",
+      "oneOf": [
+        {
+          "description": "Survives disconnect; pins WAL until consumed or dropped. Default.",
+          "type": "string",
+          "const": "permanent"
+        },
+        {
+          "description": "Refused at config load: dropped with the session that creates it,\nbefore replication starts.",
+          "type": "string",
+          "const": "temporary"
+        }
+      ]
+    },
+    "CdcTls": {
+      "description": "TLS configuration for the CDC replication connection.",
+      "oneOf": [
+        {
+          "description": "No TLS — plaintext.",
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "disable"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "description": "Require TLS but do not verify the server certificate.",
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "require"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "description": "Require TLS and verify the certificate chain against `ca_path` (or the\nsystem roots when `None`).",
+          "type": "object",
+          "properties": {
+            "ca_path": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-faucet-resource": "path"
+            },
+            "mode": {
+              "type": "string",
+              "const": "verify_ca"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "description": "Require TLS and verify both the certificate chain and the hostname.",
+          "type": "object",
+          "properties": {
+            "ca_path": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-faucet-resource": "path"
+            },
+            "mode": {
+              "type": "string",
+              "const": "verify_full"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "description": "Follow the `sslmode` / `sslrootcert` of `connection_url` (default);\nplaintext when it sets none.",
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "from_url"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "description": "TLS when the server offers it, else plaintext, without verifying the\ncertificate (libpq's `prefer`; open to downgrade).",
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "prefer"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        }
+      ]
+    }
+  }
+}

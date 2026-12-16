@@ -35,6 +35,7 @@ pub struct NotificationSpec {
     /// inside the window are dropped as `coalesced`. Absent / `0` disables
     /// coalescing.
     #[serde(default)]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub dedupe_window_secs: Option<u64>,
 
     /// For the `dlq_threshold` event only: fire when a run routed **at least**
@@ -187,6 +188,7 @@ impl ChannelSpec {
 pub struct SlackConfig {
     /// Incoming-webhook URL. Supply via `${env:...}` / `${secret:...}` so it is
     /// redacted from logs.
+    #[schemars(extend("x-faucet-format" = "uri"))]
     pub webhook_url: String,
     /// Optional channel override (`#alerts`).
     #[serde(default)]
@@ -209,6 +211,7 @@ pub struct PagerdutyConfig {
     /// Override the events endpoint (tests / EU service region). Defaults to
     /// the global US endpoint.
     #[serde(default)]
+    #[schemars(extend("x-faucet-format" = "uri"))]
     pub endpoint: Option<String>,
 }
 
@@ -217,6 +220,7 @@ pub struct PagerdutyConfig {
 #[serde(deny_unknown_fields)]
 pub struct WebhookConfig {
     /// Destination URL.
+    #[schemars(extend("x-faucet-format" = "uri"))]
     pub url: String,
     /// HTTP method — defaults to `POST`.
     #[serde(default = "default_webhook_method")]
@@ -244,6 +248,7 @@ pub struct WebhookConfig {
     /// silently spoof the success/failure signal a receiver keys off, so this
     /// fails fast rather than dropping the key at render time.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[schemars(extend("x-faucet-opaque" = "static JSON value of any type merged into the webhook body"))]
     pub extra_fields: std::collections::BTreeMap<String, serde_json::Value>,
 }
 

@@ -1,0 +1,553 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DatabricksSinkConfig",
+  "description": "Configuration for the Databricks SQL warehouse sink.\n\nWrites into a Delta table through a SQL warehouse's\n[Statement Execution API](https://docs.databricks.com/api/workspace/statementexecution).\n`write_mode` / `key` / `delete_marker` are flattened in from\n[`WriteSpec`](faucet_core::WriteSpec).",
+  "type": "object",
+  "properties": {
+    "workspace_url": {
+      "description": "Workspace base URL, e.g. `https://dbc-abc123.cloud.databricks.com`.",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "warehouse_id": {
+      "description": "Target SQL warehouse id.",
+      "type": "string"
+    },
+    "auth": {
+      "description": "Authentication (PAT / OAuth bearer), inline or via a shared `auth: { ref }`\n(use an `oauth2` client-credentials provider for an M2M service principal).",
+      "$ref": "#/$defs/AuthSpec"
+    },
+    "catalog": {
+      "description": "Unity Catalog catalog. When unset, the warehouse's default catalog.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema": {
+      "description": "Target schema.",
+      "type": "string"
+    },
+    "table": {
+      "description": "Target table.",
+      "type": "string"
+    },
+    "create_table": {
+      "description": "Create the table from the first page's inferred schema when it does not\nexist. Default `true`.",
+      "type": "boolean",
+      "default": true
+    },
+    "load_method": {
+      "description": "Load path. Default `auto`.",
+      "$ref": "#/$defs/DatabricksLoadMethod",
+      "default": "auto"
+    },
+    "staging": {
+      "description": "Staging location for `copy_into` / `auto`.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DatabricksStagingConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "copy_threshold_bytes": {
+      "description": "`auto` stages a page whose estimated size is at least this many bytes.\nDefault 1 MiB.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1048576
+    },
+    "batch_size": {
+      "description": "Rows per `INSERT` / `MERGE` statement on the insert path (`0` = no row\nlimit — statements are then bounded only by `max_statement_bytes`).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "max_statement_bytes": {
+      "description": "Upper bound on one statement's SQL text on the insert path; a page is\nsplit into several statements above it. Default 8 MiB (the API accepts\nup to 16 MiB).",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 8388608
+    },
+    "wait_timeout_secs": {
+      "description": "Server-side wait before a statement goes async (`0` or `5`–`50` s).",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 50,
+      "x-faucet-unit": "seconds"
+    },
+    "poll_interval_ms": {
+      "description": "Poll cadence while a statement is queued or running (a serverless\nwarehouse may take a minute to start). Default 1000 ms.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 1000,
+      "x-faucet-unit": "milliseconds"
+    },
+    "statement_timeout_secs": {
+      "description": "Client deadline for one statement; the statement is cancelled when it\nis exceeded. `0` waits indefinitely. Default 3600 s.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 3600,
+      "x-faucet-unit": "seconds"
+    },
+    "max_retries": {
+      "description": "Retries on `429` / `503` and on Delta concurrent-write conflicts of\nidempotent statements. Default 5.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 5
+    },
+    "retry_backoff_ms": {
+      "description": "Base of the exponential retry backoff. Default 1000 ms.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 1000,
+      "x-faucet-unit": "milliseconds"
+    },
+    "write_mode": {
+      "description": "Append (default), upsert, or delete.",
+      "$ref": "#/$defs/WriteMode",
+      "default": "append"
+    },
+    "key": {
+      "description": "Key columns. Required and non-empty for upsert/delete; ignored for append.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "delete_marker": {
+      "description": "Optional. Upsert only: rows whose `field` matches one of `values` are\ndeletes; all others are upserts. The marker field is stripped from\nupsert rows before writing.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeleteMarker"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rollback": {
+      "description": "Runtime rollback settings (#706): the run id to journal under, the\nrun-id column, and whether to journal before-images / keep a replaced\ntable. Injected per invocation by the CLI when a config has a\ntop-level `rollback:` block — not meant to be written by hand.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RollbackWriteSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "workspace_url",
+    "warehouse_id",
+    "auth",
+    "schema",
+    "table"
+  ],
+  "$defs": {
+    "AuthSpec": {
+      "description": "A connector's `auth:` field: **either** an inline auth definition `A`\n(the `{ type, config }` shape), **or** a `{ ref: <name> }` reference to a\nshared provider defined in the top-level `auth:` catalog.\n\n`ref` is mutually exclusive with inline fields — supplying both is a\ndeserialization error.",
+      "anyOf": [
+        {
+          "description": "Inline auth, spelled out on the connector.",
+          "$ref": "#/$defs/DatabricksAuth"
+        },
+        {
+          "description": "A reference to a shared provider in the top-level `auth:` catalog.",
+          "$ref": "#/$defs/AuthReference"
+        }
+      ],
+      "x-faucet-union": "key:ref"
+    },
+    "DatabricksAuth": {
+      "description": "Authentication for the Databricks SQL Statement Execution API.\n\nBoth variants send `Authorization: Bearer <token>` — Databricks accepts a\nPersonal Access Token (PAT) or an OAuth machine-to-machine (M2M) access\ntoken in the same header. Uses the project-wide adjacently-tagged\n`{ type, config }` shape, e.g. `auth: { type: pat, config: { token: … } }`.\nA shared `auth: { ref: <name> }` provider that yields a `Bearer`/`Token`\ncredential maps onto [`DatabricksAuth::Token`] — that is how an OAuth M2M\nservice principal is wired: an `oauth2` client-credentials provider against\n`{workspace_url}/oidc/v1/token` with scope `all-apis`, which refreshes the\ntoken before it expires.",
+      "oneOf": [
+        {
+          "description": "Databricks Personal Access Token.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "pat"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The token string (use `${env:…}` / `${vault:…}` to inject).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A pre-obtained OAuth (M2M) bearer token.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "token"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The bearer token string.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "AuthReference": {
+      "description": "A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`\ncatalog. The only permitted key is `ref`.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Name of the provider in the top-level `auth:` catalog.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    },
+    "DatabricksLoadMethod": {
+      "description": "How a page is loaded into the table.",
+      "oneOf": [
+        {
+          "description": "Stage the page when `staging` is configured and the page is at least\n`copy_threshold_bytes`; otherwise a multi-row `INSERT` (the default).",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Always a multi-row `INSERT … SELECT … FROM VALUES` through the\nStatement Execution API. No staging location needed.",
+          "type": "string",
+          "const": "insert"
+        },
+        {
+          "description": "Always stage the page as Parquet, then `COPY INTO` (append) or read it\nwith `read_files` (upsert / delete / exactly-once). Requires `staging`.",
+          "type": "string",
+          "const": "copy_into"
+        }
+      ]
+    },
+    "DatabricksStagingConfig": {
+      "description": "Where staged Parquet files are written before the warehouse loads them.",
+      "type": "object",
+      "properties": {
+        "location": {
+          "description": "Staging root. Either a Unity Catalog volume path\n(`/Volumes/<catalog>/<schema>/<volume>[/prefix]`, uploaded through the\nFiles API with the sink's own credentials) or a cloud location the\nwarehouse can read through an external location: `s3://bucket/prefix`,\n`gs://bucket/prefix`, or\n`abfss://container@account.dfs.core.windows.net/prefix`. Cloud locations\nneed the crate's `staging` feature and ambient cloud credentials for the\nupload.",
+          "type": "string",
+          "x-faucet-resource": "url"
+        },
+        "cleanup": {
+          "description": "When staged files are deleted after a load. Default `always`.",
+          "$ref": "#/$defs/StagingCleanup",
+          "default": "always"
+        },
+        "copy_options": {
+          "description": "Extra `COPY_OPTIONS` entries appended verbatim to the append path's\n`COPY INTO`, e.g. `'mergeSchema' = 'false'`. The operator owns their\ncorrectness.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credentials": {
+          "description": "How faucet authenticates to a cloud location when it uploads the\nfiles (default: the store's default chain, i.e. the identity of the\nhost faucet runs on). Must stay unset for a volume, which uploads with\nthe sink's own credentials.",
+          "$ref": "#/$defs/StagingCredentials"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "location"
+      ]
+    },
+    "StagingCleanup": {
+      "description": "When staged objects are deleted after a load.",
+      "oneOf": [
+        {
+          "description": "Delete staged objects whether the load succeeded or failed (the default —\nkeeps the stage tidy).",
+          "type": "string",
+          "const": "always"
+        },
+        {
+          "description": "Delete only after a successful load; leave them on failure for inspection.",
+          "type": "string",
+          "const": "on_success"
+        },
+        {
+          "description": "Never delete — the caller/operator manages the stage lifecycle.",
+          "type": "string",
+          "const": "never"
+        }
+      ]
+    },
+    "StagingCredentials": {
+      "description": "How faucet authenticates to a staging location. Serializes as\n`{ type: <method>, config: { … } }`, the variant shapes of the S3, GCS and\nAzure connectors' credentials.",
+      "oneOf": [
+        {
+          "description": "The store's default chain (environment, instance or workload role,\nlocal credential files): the identity of the host faucet runs on.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Static S3 access keys (`s3://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "Access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "Secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A GCS service-account JSON key file (`gs://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_file"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Path to the key file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A GCS service-account JSON key, inline (`gs://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_inline"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "json": {
+                  "description": "The key JSON.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "json"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "An Azure storage-account access key (`az://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "account_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "account_key": {
+                  "description": "Base64 account key.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "account_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "An Azure shared-access-signature token (`az://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sas_token"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "sas_token": {
+                  "description": "SAS token string.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sas_token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "WriteMode": {
+      "description": "Write semantics for a sink. Serialized snake_case. Default `Append`.",
+      "oneOf": [
+        {
+          "description": "Insert every record (today's behaviour).",
+          "type": "string",
+          "const": "append"
+        },
+        {
+          "description": "Insert-or-update by `key`; optionally route delete-marked rows to deletes.",
+          "type": "string",
+          "const": "upsert"
+        },
+        {
+          "description": "Delete by `key` for every record.",
+          "type": "string",
+          "const": "delete"
+        },
+        {
+          "description": "Replace the entire destination with this run's records (truncate-load /\nfull refresh). The old contents are swapped out atomically only after the\nrun completes successfully, so a mid-run failure leaves them intact. No\n`key` is required — it is a whole-dataset operation, not a keyed one.",
+          "type": "string",
+          "const": "overwrite"
+        }
+      ]
+    },
+    "DeleteMarker": {
+      "description": "Identifies a record as a delete (vs. an upsert) by a marker field's value.\ne.g. `{ field: \"__op\", values: [\"d\", \"delete\"] }`.",
+      "type": "object",
+      "properties": {
+        "field": {
+          "description": "Field name whose value flags a delete.",
+          "type": "string"
+        },
+        "values": {
+          "description": "Values of `field` that mean \"this row is a delete\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "field",
+        "values"
+      ]
+    },
+    "RollbackWriteSpec": {
+      "description": "Runtime rollback settings the executor hands a sink through its\n[`WriteSpec`](crate::write_mode::WriteSpec) (`rollback:` field). Not user\nconfig: the top-level `rollback:` block decides these, and the CLI injects\nthem per invocation.",
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "description": "The run id this invocation writes under.",
+          "type": "string"
+        },
+        "run_id_column": {
+          "description": "The destination column carrying the run id (stamped by the metadata\ndecorator).",
+          "type": "string"
+        },
+        "journal": {
+          "description": "Record before-images of every upserted / deleted key.",
+          "type": "boolean",
+          "default": false
+        },
+        "keep_previous": {
+          "description": "Keep the replaced table of an overwrite as `<table>__faucet_prev`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "run_id_column"
+      ]
+    }
+  }
+}

@@ -405,11 +405,15 @@ watcher with `--debounce-ms`.
 
 ```bash
 faucet schema --list          # enumerate every valid target in this binary
+faucet schema --list --json   # every concrete target by name, as JSON
 faucet schema config          # the WHOLE config document (top-level grammar)
 faucet schema source rest
 faucet schema sink bigquery
 faucet schema transform keys_case
+faucet schema state file
 faucet schema dlq
+faucet schema delivery
+faucet schema schema
 faucet schema execution
 faucet schema contract
 faucet schema masking
@@ -425,7 +429,33 @@ faucet schema partition
 `faucet schema --list` prints every valid `<target>` compiled into this binary
 (feature-gated targets appear only when their feature is on), so you can discover
 the set without reading the docs — `source`, `sink`, and `transform` are shown
-with a `<name>` placeholder because they take a connector/transform name.
+with a `<name>` placeholder because they take a connector/transform name, and
+so is `state`.
+
+`faucet schema --list --json` expands those placeholders. It prints one row
+per concrete target this binary can emit: each source, sink, transform and
+state store by name, each block, the composed `config` and the `secrets`
+grammar reference.
+
+```json
+[
+  { "target": "config", "class": "config", "name": "config" },
+  { "target": "source rest", "class": "source", "name": "rest" },
+  { "target": "state file", "class": "state", "name": "file" },
+  { "target": "sla", "class": "block", "name": "sla" },
+  { "target": "secrets", "class": "grammar", "name": "secrets" }
+]
+```
+
+`target` is the argument list that prints the schema (`faucet schema source
+rest`). `class` is `config`, `source`, `sink`, `transform`, `state`, `block` or
+`grammar`. `--json` needs `--list`.
+
+`faucet schema state <name>` prints the schema of one state store's
+`state.config` (`memory`, `file`, and `redis` / `postgres` when compiled in).
+`faucet schema delivery` prints the schema of the top-level `delivery:`
+setting, and `faucet schema schema` that of the `schema:` (schema-drift policy)
+block. An unknown or uncompiled name is an error, never an empty schema.
 
 `faucet schema config` prints a composed JSON Schema for the **entire**
 `faucet.yaml` / `faucet.json` document — the top-level grammar (`version`,
@@ -607,6 +637,29 @@ shields.io **badge URL** third-party authors can drop into their crate README.
 The per-connector tier is mirrored in `cli/connectors/registry.json` (validated
 against this score in CI) and shown in `faucet list` and the
 [connector conformance & tiers](/faucet-stream/reference/conformance/) page.
+
+### `--schema`: config schema quality
+
+`faucet conformance --schema` checks the config schema of every compiled-in
+connector, plugins included, against the
+[schema quality rules](/faucet-stream/extending/authoring-connectors/#schema-quality):
+every field described, no untyped field without a stated reason, unions that
+can be told apart, units on duration-like numbers and format hints on path,
+URL and host-like strings. It does not score.
+
+```bash
+faucet conformance --schema                  # every connector
+faucet conformance --schema rest             # one connector, by name
+faucet conformance --schema --kind sink      # sinks only
+faucet conformance --schema --json           # per connector: kind, name, findings[]
+```
+
+Each finding names a JSON pointer into the connector's schema, the check
+(`untyped`, `description`, `union`, `format`, or `enum`) and what to change. An
+`enum` finding is a review item: it is printed with `(review)` and does not
+count. The exit code is the number of other findings, capped at 255, so `0`
+means every checked schema passes. `--schema` cannot be combined with
+`--matrix`, `--export` or `--min-tier`.
 
 ### `--export`: the Connector Hub feed
 

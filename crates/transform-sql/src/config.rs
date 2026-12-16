@@ -80,6 +80,7 @@ pub enum RelationSource {
         /// Column names, in declaration order.
         columns: Vec<String>,
         /// Rows of cell values; each inner row must have the same length as `columns`.
+        #[schemars(extend("x-faucet-opaque" = "cell value of any JSON type"))]
         rows: Vec<Vec<Value>>,
     },
     /// Rows fetched from a small REST endpoint **once** at compile/first-use and
@@ -100,6 +101,7 @@ pub enum RelationSource {
         /// `$.items[*]`). If omitted, the whole body is used and must be a JSON
         /// array. Every selected element must be a JSON object (one table row).
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         records_path: Option<String>,
     },
 }

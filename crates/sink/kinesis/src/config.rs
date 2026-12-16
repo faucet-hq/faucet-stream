@@ -29,11 +29,13 @@ pub enum PartitionKey {
     /// A dot-path into the record (`a.b.c` — object keys only), stringified.
     Jsonpath {
         /// Dot path, e.g. `user.id`.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         path: String,
     },
     /// The dot-path value MD5-hashed for even distribution over hot keys.
     Hash {
         /// Dot path, e.g. `event.id`.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         path: String,
     },
     /// A constant key — every record lands in one shard (rarely correct).
@@ -59,6 +61,7 @@ pub enum ExplicitHashKey {
     /// A dot-path into the record.
     Jsonpath {
         /// Dot path, e.g. `routing.hash_key`.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         path: String,
     },
 }
@@ -137,11 +140,13 @@ pub struct KinesisSinkConfig {
     ///
     /// Initial retry backoff (milliseconds). Default 100.
     #[serde(default = "default_retry_initial_backoff_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub retry_initial_backoff_ms: u64,
     /// **Deprecated** — use `retry.max_backoff_ms`.
     ///
     /// Backoff ceiling (milliseconds). Default 30000.
     #[serde(default = "default_retry_max_backoff_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub retry_max_backoff_ms: u64,
 }
 

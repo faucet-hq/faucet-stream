@@ -31,6 +31,7 @@ pub struct TriggerSpec {
     /// The pipeline to enqueue when the trigger fires (path string or inline
     /// doc). Exactly one of `config` and `template`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "pipeline config file path or inline pipeline config document"))]
     pub config: Option<PipelineRef>,
     /// A registered template to trigger instead of a config (needs the
     /// `templates` feature).
@@ -63,12 +64,22 @@ pub enum PipelineRef {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TriggerKind {
+    /// Fires when new objects appear under an object-store prefix, found by
+    /// listing the prefix on an interval.
     ObjectArrival {
+        /// The bucket and prefix to watch.
         store: StoreSpec,
+        /// Seconds between listings of the prefix. Default 30.
         #[serde(default = "default_poll_secs")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
         poll_interval_secs: u64,
+        /// Whether each new object starts its own run (`per_object`, the
+        /// default) or all objects found by one poll start one run (`batch`).
         #[serde(default)]
         mode: ArrivalMode,
+        /// Whether objects already under the prefix when the trigger first
+        /// starts are fired (`beginning`) or only later ones (`now`, the
+        /// default).
         #[serde(default)]
         start_at: StartAt,
         /// How far behind the newest fired object a newly listed object is
@@ -78,6 +89,7 @@ pub enum TriggerKind {
         /// fired; every object within this window is remembered and fired
         /// once. Default: 86400 (24 hours).
         #[serde(default = "default_lookback_secs")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
         lookback_secs: u64,
         /// Longest one poll (listing the prefix and firing what is new) may
         /// take before it counts as failed. Default: no limit on the whole
@@ -85,9 +97,13 @@ pub enum TriggerKind {
         /// `max(poll_interval_secs, 60)` seconds, so a stalled request fails
         /// while a long listing of a large prefix keeps going.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
         poll_timeout_secs: Option<u64>,
     },
+    /// Fires on an HTTP request to `/v1/triggers/{name}` on the server.
     Webhook {
+        /// HTTP methods the endpoint accepts. Default `[POST]`; must not be
+        /// empty.
         #[serde(default = "default_webhook_methods")]
         methods: Vec<String>,
         /// Header whose value is used as the idempotency key (else per-request UUID).
@@ -96,6 +112,7 @@ pub enum TriggerKind {
         /// Leading-edge debounce window in seconds: coalesce fires that arrive
         /// within this many seconds of the last accepted fire. Default 0 (off).
         #[serde(default)]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
         debounce_secs: u64,
         /// Request `Content-Type`s the endpoint accepts (media type, without
         /// parameters). Default `[application/json, application/*+json]`;
@@ -105,15 +122,23 @@ pub enum TriggerKind {
         #[serde(default = "default_webhook_content_types")]
         content_types: Vec<String>,
     },
+    /// Fires once each time a queue's depth rises to the threshold, and not
+    /// again until the depth has dropped below it.
     QueueDepth {
+        /// The queue whose depth is read.
         queue: QueueSpec,
+        /// Depth (messages waiting, or consumer-group lag) at which the
+        /// trigger fires. Default 1.
         #[serde(default = "default_threshold")]
         threshold: u64,
+        /// Seconds between depth readings. Default 30.
         #[serde(default = "default_poll_secs")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
         poll_interval_secs: u64,
         /// Longest one poll (reading the depth and firing) may take before it
         /// counts as failed. Default: `max(poll_interval_secs, 60)`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-faucet-unit" = "seconds"))]
         poll_timeout_secs: Option<u64>,
     },
 }
@@ -156,15 +181,19 @@ pub struct TemplateTrigger {
     /// Values for the template's `params:`. String values may use
     /// `${trigger.*}` tokens.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-faucet-opaque" = "template parameter value of any JSON type"))]
     pub params: BTreeMap<String, serde_json::Value>,
     /// For a source template: the sink template to compose in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sink: Option<String>,
+    /// Version of the sink template: a number or a channel. Default `stable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sink_version: Option<String>,
     /// A registered deployment overlay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay: Option<String>,
+    /// Version of the deployment overlay: a number or a channel. Default
+    /// `stable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_version: Option<String>,
     /// Run the template even when the resolved version's tests are not
@@ -194,17 +223,30 @@ pub enum StartAt {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StoreSpec {
+    /// An S3 bucket, or one on an S3-compatible store.
     S3 {
+        /// Bucket name.
         bucket: String,
+        /// Only objects whose key starts with this prefix are watched.
+        /// Default: the whole bucket.
         #[serde(default)]
         prefix: Option<String>,
+        /// AWS region of the bucket. Default: the region the environment
+        /// configures.
         #[serde(default)]
         region: Option<String>,
+        /// Endpoint URL of an S3-compatible store, used in place of the AWS
+        /// endpoint; plain HTTP is allowed for it.
         #[serde(default)]
+        #[schemars(extend("x-faucet-format" = "uri"))]
         endpoint: Option<String>,
     },
+    /// A Google Cloud Storage bucket.
     Gcs {
+        /// Bucket name.
         bucket: String,
+        /// Only objects whose name starts with this prefix are watched.
+        /// Default: the whole bucket.
         #[serde(default)]
         prefix: Option<String>,
     },
@@ -215,15 +257,26 @@ pub enum StoreSpec {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum QueueSpec {
+    /// A Redis list or stream; the depth is its length.
     Redis {
+        /// Redis connection URL (`redis://` or `rediss://`).
+        #[schemars(extend("x-faucet-format" = "uri"))]
         url: String,
+        /// Key of the list or stream.
         key: String,
+        /// Whether the key holds a `list` (the default) or a `stream`.
         #[serde(default)]
         kind: RedisQueueKind,
     },
+    /// A Kafka topic; the depth is a consumer group's lag summed over the
+    /// topic's partitions.
     Kafka {
+        /// Bootstrap servers, comma-separated `host:port`.
+        #[schemars(extend("x-faucet-format" = "host"))]
         brokers: String,
+        /// Topic whose lag is measured.
         topic: String,
+        /// Consumer group whose committed offsets the lag is measured from.
         group: String,
     },
 }
@@ -249,6 +302,7 @@ pub struct RunTemplate {
     pub labels: BTreeMap<String, String>,
     /// Per-run timeout in seconds.
     #[serde(default)]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout_secs: Option<u64>,
     /// Run only some of the pipeline's (or template's) matrix rows (#741) —
     /// e.g. the cheap streams hourly and the heavy one nightly from two

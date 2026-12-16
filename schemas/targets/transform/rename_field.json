@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RenameFieldConfig",
+  "type": "object",
+  "properties": {
+    "fields": {
+      "description": "Map of old field name → new field name.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "fields"
+  ]
+}

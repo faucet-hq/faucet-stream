@@ -112,10 +112,11 @@ fn retarget_property(
     target_ref: &str,
     map_valued: bool,
 ) {
-    if !props.contains_key(key) {
+    let Some(old) = props.get(key) else {
         return;
-    }
-    let new = if map_valued {
+    };
+    let description = old.get("description").cloned();
+    let mut new = if map_valued {
         json!({
             "type": ["object", "null"],
             "additionalProperties": { "$ref": target_ref },
@@ -123,6 +124,9 @@ fn retarget_property(
     } else {
         json!({ "anyOf": [ { "$ref": target_ref }, { "type": "null" } ] })
     };
+    if let (Some(d), Some(node)) = (description, new.as_object_mut()) {
+        node.insert("description".into(), d);
+    }
     props.insert(key.to_string(), new);
 }
 
@@ -308,6 +312,30 @@ fn allow_string(t: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retargeted_property_keeps_its_description() {
+        let mut props = Map::new();
+        props.insert(
+            "source".into(),
+            json!({"description": "what is read", "$ref": "#/x"}),
+        );
+        props.insert(
+            "sinks".into(),
+            json!({"description": "named sinks", "type": "object"}),
+        );
+        props.insert("sink".into(), json!({"$ref": "#/x"}));
+        retarget_property(&mut props, "source", "#/s", false);
+        retarget_property(&mut props, "sinks", "#/k", true);
+        retarget_property(&mut props, "sink", "#/k", false);
+        retarget_property(&mut props, "absent", "#/k", false);
+        assert_eq!(props["source"]["description"], "what is read");
+        assert_eq!(props["source"]["anyOf"][0]["$ref"], "#/s");
+        assert_eq!(props["sinks"]["description"], "named sinks");
+        assert_eq!(props["sinks"]["additionalProperties"]["$ref"], "#/k");
+        assert!(props["sink"].get("description").is_none());
+        assert!(!props.contains_key("absent"));
+    }
 
     #[test]
     fn composed_schema_has_top_level_grammar() {

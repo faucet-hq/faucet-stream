@@ -122,6 +122,7 @@ pub struct HttpSinkConfig {
         default = "default_request_timeout"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout: Option<std::time::Duration>,
     /// Timeout for establishing a connection, in seconds. `null` disables it.
     /// Defaults to `10`.
@@ -130,6 +131,7 @@ pub struct HttpSinkConfig {
         default = "default_connect_timeout"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub connect_timeout: Option<std::time::Duration>,
 }
 

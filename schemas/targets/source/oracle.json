@@ -1,0 +1,233 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OracleSourceConfig",
+  "description": "Configuration for [`OracleSource`](crate::OracleSource).",
+  "type": "object",
+  "properties": {
+    "connect_string": {
+      "description": "Easy Connect (`host:1521/FREEPDB1`), TNS alias, or connect descriptor.\nMutually exclusive with `host`.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url",
+      "x-faucet-url-syntax": "oracle"
+    },
+    "host": {
+      "description": "Database host. Mutually exclusive with `connect_string`.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "port": {
+      "description": "Listener port. Defaults to 1521 (2484 when `tls.enabled`).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "service_name": {
+      "description": "Service name (e.g. a PDB such as `FREEPDB1`). Mutually exclusive with `sid`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sid": {
+      "description": "Legacy SID. Mutually exclusive with `service_name`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "username": {
+      "description": "Database user. Required unless `external_auth` is set.",
+      "type": "string",
+      "default": ""
+    },
+    "password": {
+      "description": "Password for `username`.",
+      "type": "string",
+      "default": ""
+    },
+    "external_auth": {
+      "description": "Authenticate with external credentials (OS authentication or a wallet\nholding the credentials) instead of `username` / `password`.",
+      "type": "boolean",
+      "default": false,
+      "x-faucet-host-credentials": true
+    },
+    "tls": {
+      "description": "Transport encryption (TCPS) for the `host` form.",
+      "$ref": "#/$defs/OracleTls",
+      "default": {
+        "enabled": false,
+        "server_dn_match": true
+      }
+    },
+    "query": {
+      "description": "SQL query. Bind [`params`](Self::params) with `:1`, `:2`, …, and the\nincremental cursor with `:bookmark`.",
+      "type": "string",
+      "x-faucet-sql": true
+    },
+    "params": {
+      "description": "Positional bind values for `:1`…`:n`.",
+      "type": "array",
+      "items": true,
+      "default": [],
+      "x-faucet-opaque": "bind value of any JSON type"
+    },
+    "max_connections": {
+      "description": "Maximum pooled sessions. Defaults to 10.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 10
+    },
+    "batch_size": {
+      "description": "Records per emitted page, also used as the fetch array size. `0` emits\nthe whole result set as one page. Defaults to [`DEFAULT_BATCH_SIZE`].",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "statement_timeout_secs": {
+      "description": "Per-round-trip call timeout in seconds (`0` disables). Defaults to 300.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
+    "replication": {
+      "description": "Replication mode. Defaults to [`OracleReplication::Full`].",
+      "$ref": "#/$defs/OracleReplication",
+      "default": {
+        "type": "full"
+      }
+    },
+    "state_key": {
+      "description": "Explicit state-store key for the bookmark. Derived from the database and\na query fingerprint when unset.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "shard": {
+      "description": "Optional PK-range sharding for clustered execution. Inert outside the\ncluster coordinator.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ShardConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "json_columns": {
+      "description": "Output columns whose text holds JSON (a `JSON_SERIALIZE(...)` or an\n`IS JSON` `VARCHAR2`/`CLOB`); their values are emitted as parsed JSON.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "x-faucet-follows-servers": true,
+  "$defs": {
+    "OracleTls": {
+      "description": "TCPS settings applied to a `host`-form connection.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Connect over TCPS. Defaults to `false`.",
+          "type": "boolean",
+          "default": false
+        },
+        "wallet_location": {
+          "description": "Directory holding the Oracle wallet (`cwallet.sso` / `ewallet.p12`) with\nthe trusted CA and, for mutual TLS, the client certificate.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "server_dn_match": {
+          "description": "Verify that the server certificate's DN matches the host. Defaults to `true`.",
+          "type": "boolean",
+          "default": true,
+          "x-faucet-unverified": [
+            false
+          ]
+        },
+        "server_cert_dn": {
+          "description": "Expected server certificate DN, when it differs from the host name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "OracleReplication": {
+      "description": "How the source replicates rows across runs.\n\nSerializes as `{ type: full }` or\n`{ type: incremental, column: \"UPDATED_AT\", initial_value: ... }`.",
+      "oneOf": [
+        {
+          "description": "Every run fetches the full result set (default).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "full"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Only rows not yet read, in `column` order, resuming from the stored\nbookmark (or `initial_value` on the first run).\n\nThe source wraps the query as\n`SELECT * FROM (<query>) q WHERE q.\"COLUMN\" >= :bookmark ORDER BY q.\"COLUMN\"`\nand drops the rows it already emitted at the bookmark value, so rows\nthat share a cursor value (ties, late commits, `DATE`'s one-second\nresolution) are never skipped. Every page carries a bookmark, so a\ncrash replays at most one page. Write `:bookmark` in the query (with\n`>=`) to apply the cursor further inside it; a strict `>` is refused.\n`column` names the key exactly as it appears in the output — Oracle\nupper-cases unquoted names. Rows whose `column` is NULL are never read.",
+          "type": "object",
+          "properties": {
+            "column": {
+              "description": "Output column holding the replication cursor (e.g. `UPDATED_AT`).",
+              "type": "string"
+            },
+            "initial_value": {
+              "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
+              "x-faucet-opaque": "cursor lower bound of any JSON type"
+            },
+            "type": {
+              "type": "string",
+              "const": "incremental"
+            }
+          },
+          "required": [
+            "type",
+            "column",
+            "initial_value"
+          ]
+        }
+      ]
+    },
+    "ShardConfig": {
+      "description": "Primary-key range sharding for clustered (Mode B) execution: each shard runs\n`SELECT * FROM (<query>) WHERE \"<key>\" >= lo AND \"<key>\" < hi`. The key must\nbe an integer-valued output column, named exactly as Oracle reports it.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "Integer output column to range-partition on (quoted as an identifier).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key"
+      ]
+    }
+  }
+}

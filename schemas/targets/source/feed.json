@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FeedSourceConfig",
+  "description": "Configuration of the `feed` source.\n\nEvery field is optional. Under `faucet serve` the feed, the delivery and\nthe store come from the delivery run itself, and setting any of `feed`,\n`delivery` or `store` is refused. Under `faucet run` all three are\nrequired.",
+  "type": "object",
+  "properties": {
+    "feed": {
+      "description": "The feed's uid in the store (`faucet run` only).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "delivery": {
+      "description": "The delivery's id within the feed (`faucet run` only).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "store": {
+      "description": "The store that holds the feed (`faucet run` only).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FeedStoreSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "page_events": {
+      "description": "Split a run's events into pages of this many. Each page is written and\ncommitted on its own. Unset: one page per run.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "include_metadata": {
+      "description": "Add `_feed: {seq, id, received_at, headers}` to every record.",
+      "type": "boolean",
+      "default": true
+    },
+    "claim_ttl_secs": {
+      "description": "How long the range claim lasts without a renewal, in seconds. The\nsource renews it every tenth of this while it runs. Default: 60 under\n`faucet run`, 300 for a delivery run under `faucet serve`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "max_events": {
+      "description": "Most events one `faucet run` drain reads.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "max_bytes": {
+      "description": "Most payload bytes one `faucet run` drain reads; a single larger event\nis still read.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "FeedStoreSpec": {
+      "description": "The store a `faucet run` drain opens.",
+      "oneOf": [
+        {
+          "description": "A SQLite feed store file.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sqlite"
+            },
+            "config": {
+              "$ref": "#/$defs/SqliteStoreConfig"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A PostgreSQL feed store.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "postgres"
+            },
+            "config": {
+              "$ref": "#/$defs/PostgresStoreConfig"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "SqliteStoreConfig": {
+      "description": "A SQLite feed store.",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "Path of the store's database file. It must exist.",
+          "type": "string",
+          "x-faucet-resource": "path"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
+    },
+    "PostgresStoreConfig": {
+      "description": "A PostgreSQL feed store.",
+      "type": "object",
+      "properties": {
+        "url": {
+          "description": "Connection URL of the database that holds the store.",
+          "type": "string",
+          "x-faucet-resource": "url"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ]
+    }
+  }
+}

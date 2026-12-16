@@ -18,9 +18,15 @@ pub enum GraphqlAuth {
     /// No authentication.
     None,
     /// Bearer token in the Authorization header.
-    Bearer { token: String },
+    Bearer {
+        /// The token, sent as `Authorization: Bearer <token>`.
+        token: String,
+    },
     /// Custom headers (e.g. API keys, cookies).
-    Custom { headers: HashMap<String, String> },
+    Custom {
+        /// Header name to value; each is sent on every request.
+        headers: HashMap<String, String>,
+    },
 }
 
 impl std::fmt::Debug for GraphqlAuth {
@@ -36,8 +42,10 @@ impl std::fmt::Debug for GraphqlAuth {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GraphqlPagination {
     /// JSONPath to the `hasNextPage` boolean in the response.
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub has_next_page_path: String,
     /// JSONPath to the `endCursor` string in the response.
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub cursor_path: String,
     /// Name of the cursor variable in the GraphQL query (default: `"after"`).
     pub cursor_variable: String,
@@ -125,6 +133,7 @@ pub struct GraphqlOffsetPagination {
 /// requires `type` / `offset_variable` / `page_size`), so serde routes each
 /// config to exactly one variant. The cursor variant is tried first.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("x-faucet-union" = "untagged:the cursor block has no type field; the offset block requires type"))]
 #[serde(untagged)]
 pub enum GraphqlPaginationSpec {
     /// Relay-style cursor pagination (the original, `type`-less shape).
@@ -187,6 +196,7 @@ pub struct GraphqlStreamConfig {
     pub query: String,
     /// Variables to pass with the query. Defaults to an empty object.
     #[serde(default = "empty_object")]
+    #[schemars(extend("x-faucet-opaque" = "GraphQL variables of any JSON type"))]
     pub variables: Value,
     /// Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`
     /// pointer to a shared provider in the CLI's top-level `auth:` catalog.
@@ -195,6 +205,7 @@ pub struct GraphqlStreamConfig {
     #[serde(skip, default)]
     pub headers: HeaderMap,
     /// JSONPath expression to extract records from the response.
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub records_path: Option<String>,
     /// Pagination configuration. `None` for single-page queries. Accepts either
     /// the Relay cursor block (no `type:`) or an offset block (`type: Offset`) —
@@ -238,6 +249,7 @@ pub struct GraphqlStreamConfig {
     /// `replication_key` is not greater than it are filtered out, and a
     /// `replication_bind` renders it into the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "bookmark value of any JSON type"))]
     pub start_replication_value: Option<Value>,
     /// Identifier the pipeline persists this stream's bookmark under. Derived
     /// from the endpoint when unset and replicating incrementally.
@@ -272,6 +284,7 @@ pub struct GraphqlStreamConfig {
         default = "default_request_timeout"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout: Option<std::time::Duration>,
     /// Timeout for establishing a connection, in seconds. `null` disables it.
     /// Defaults to `10`.
@@ -280,6 +293,7 @@ pub struct GraphqlStreamConfig {
         default = "default_connect_timeout"
     )]
     #[schemars(with = "Option<u64>")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub connect_timeout: Option<std::time::Duration>,
 }
 

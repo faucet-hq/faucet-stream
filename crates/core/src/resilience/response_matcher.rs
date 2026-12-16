@@ -30,11 +30,13 @@ pub struct RetryMatcher {
     /// JSONPath into the (JSON) response body; any match equal to one of
     /// `values` satisfies the rule. A non-JSON body never matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub body_path: Option<String>,
     /// Values that match (numbers and strings compare by their text, so `17`
     /// matches `"17"`). Required with `body_path`; with only `header`, they
     /// are compared against the header value.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "match values of any JSON scalar type"))]
     pub values: Vec<Value>,
     /// A response header that must be present (and, without `body_path`,
     /// equal one of `values` when any are listed).
@@ -48,11 +50,13 @@ pub struct RetryMatcher {
     /// Fixed wait before retrying. Without it the server's `Retry-After` is
     /// honoured, else exponential backoff applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub backoff_secs: Option<u64>,
     /// Longest wait a matched response may ask for — from `backoff_from`,
     /// `backoff_secs` or `Retry-After` (default 3600). A longer one fails the
     /// run with an error naming the reset instead of parking it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub max_wait_secs: Option<u64>,
 }
 
@@ -74,6 +78,7 @@ pub enum BackoffFrom {
         name: String,
         /// JSONPath into the parsed header value; the first number or string
         /// found is used.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         path: String,
         /// How to read the value.
         unit: WaitUnit,
@@ -81,6 +86,7 @@ pub enum BackoffFrom {
     /// A value in the JSON response body.
     Body {
         /// JSONPath into the body; the first number or string found is used.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         path: String,
         /// How to read the value.
         unit: WaitUnit,

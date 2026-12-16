@@ -47,12 +47,14 @@ pub struct WebhookSourceConfig {
     #[schemars(extend("x-faucet-resource" = "listen"))]
     pub listen_addr: String,
     /// Endpoint path for receiving webhooks (default: `"/webhook"`).
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub path: String,
     /// Stop after receiving this many payloads.
     #[schemars(extend("x-faucet-caller-max" = 1_000_000))]
     pub max_payloads: Option<usize>,
     /// How long to listen before returning, in seconds (default: 30).
     #[schemars(extend("x-faucet-caller-max" = 3_600))]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout_secs: u64,
     /// Maximum accepted request body size in bytes (default: 1 MiB). Larger
     /// POSTs are rejected with `413 Payload Too Large` so a single huge
@@ -100,6 +102,7 @@ pub struct WebhookSourceConfig {
     /// up to this plus the sink's write time, twice over when a write is
     /// already in progress, so keep it well under the senders' timeout.
     #[schemars(extend("x-faucet-caller-max" = 300))]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub max_hold_secs: u64,
     /// `ack: on_commit`: the most requests open at once, waiting for a page or
     /// in the page being written (default 2000); a page takes at most half. Above it a POST is refused
@@ -135,6 +138,7 @@ pub struct WebhookSignature {
     pub timestamp_header: Option<String>,
     /// Accepted clock difference for `timestamp_header`, in seconds (default 300).
     #[serde(default = "default_tolerance_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub tolerance_secs: u64,
 }
 

@@ -43,7 +43,10 @@ pub enum SnowflakeAuth {
     },
     /// OAuth2 bearer token (e.g. from an external identity provider).
     #[serde(rename = "oauth")]
-    OAuth { token: String },
+    OAuth {
+        /// The OAuth access token, sent as a bearer token.
+        token: String,
+    },
 }
 
 impl std::fmt::Debug for SnowflakeAuth {

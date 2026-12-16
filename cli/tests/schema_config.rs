@@ -7,7 +7,11 @@
 //! example whose top-level uses a block not compiled into this build, so a
 //! slim build never fails on a feature-gated block it doesn't know.
 
+#[path = "support/schema_subset.rs"]
+mod schema_subset;
+
 use faucet_cli::schema_compose::config_schema;
+use schema_subset::divergences;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -185,40 +189,6 @@ fn node_at<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
             Value::Array(a) => seg.parse::<usize>().ok().and_then(|i| a.get(i)),
             _ => None,
         })
-}
-
-/// Every node in `sub` must be present (deep-equal) in `sup`. Collects the
-/// JSON pointer of every divergence.
-fn divergences(sub: &Value, sup: &Value, path: String, out: &mut Vec<String>) {
-    match (sub, sup) {
-        (Value::Object(a), Value::Object(b)) => {
-            for (k, va) in a {
-                match b.get(k) {
-                    Some(vb) => divergences(va, vb, format!("{path}/{k}"), out),
-                    None => out.push(format!("{path}/{k}")),
-                }
-            }
-        }
-        (Value::Array(a), Value::Array(b)) => {
-            // Order-insensitive containment: every element of `sub` must be a
-            // *subset* of some element of `sup` (handles connector `oneOf`),
-            // so a smaller feature set than the one the file was generated
-            // under (fewer feature-gated fields) still passes.
-            for (i, va) in a.iter().enumerate() {
-                if !b.iter().any(|vb| is_subset(va, vb)) {
-                    out.push(format!("{path}/{i}"));
-                }
-            }
-        }
-        _ if sub == sup => {}
-        _ => out.push(path),
-    }
-}
-
-fn is_subset(sub: &Value, sup: &Value) -> bool {
-    let mut out = Vec::new();
-    divergences(sub, sup, String::new(), &mut out);
-    out.is_empty()
 }
 
 /// Regenerate `schemas/faucet.schema.json` from **this test binary's** view of

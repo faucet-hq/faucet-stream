@@ -381,6 +381,7 @@ pub struct AuthReference {
 /// `ref` is mutually exclusive with inline fields — supplying both is a
 /// deserialization error.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
+#[schemars(extend("x-faucet-union" = "key:ref"))]
 #[serde(untagged)]
 pub enum AuthSpec<A> {
     /// Inline auth, spelled out on the connector.

@@ -18,7 +18,9 @@ pub enum ScramMechanism {
 /// Basic username/password credentials reused across auth modes.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BasicAuth {
+    /// User name sent with every request.
     pub username: String,
+    /// Password for `username`. Redacted in logs and debug output.
     pub password: String,
 }
 
@@ -36,12 +38,19 @@ pub enum KafkaAuth {
     #[default]
     None,
     /// SASL/PLAIN username + password.
-    SaslPlain { username: String, password: String },
+    SaslPlain {
+        /// SASL user name.
+        username: String,
+        /// SASL password.
+        password: String,
+    },
     /// SASL/SCRAM-SHA-256 or SCRAM-SHA-512.
     SaslScram {
         /// Hash algorithm variant.
         mechanism: ScramMechanism,
+        /// SASL user name.
         username: String,
+        /// SASL password.
         password: String,
     },
     /// SSL/TLS client-certificate authentication (path-based).

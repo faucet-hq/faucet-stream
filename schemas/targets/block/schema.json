@@ -1,0 +1,76 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "on_drift": {
+      "$ref": "#/$defs/OnDrift",
+      "description": "Policy applied when drift is detected.",
+      "default": "warn"
+    },
+    "allow_type_widening": {
+      "type": "boolean",
+      "description": "Whether a lossless widening counts as evolvable (vs incompatible).\nOnly consulted by `evolve`. Default: true.",
+      "default": true
+    },
+    "on_incompatible": {
+      "$ref": "#/$defs/OnIncompatible",
+      "description": "`evolve` only: action for an incompatible residue. Default: fail.",
+      "default": "fail"
+    },
+    "relax_nullability_on_missing": {
+      "type": "boolean",
+      "description": "`evolve` only: whether the **absence** of a destination `NOT NULL`\ncolumn from a page may drop that column's `NOT NULL` constraint.\n\nDefault `false`: a column merely omitted from one batch is *not*\nevidence the column is genuinely optional (a transient/partial page\nomits it just as readily as a real schema change), so auto-relaxing\nwould silently and irreversibly weaken the destination's integrity\n(issue #194 / F28). When `false`, an omitted required column is left\nuntouched — a page that genuinely lacks a required value then fails\nloudly at write time rather than degrading the schema. Set `true` only\nwhen you deliberately want missing-column omission to relax the\nconstraint. Nullability relaxation driven by an *observed* null value\nin a present column (a widening that adds `null`) is unaffected by this\nflag — that is evidence-based, not omission-based.",
+      "default": false
+    }
+  },
+  "description": "User-facing `schema:` config block (pipeline level).",
+  "title": "SchemaDriftSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "OnDrift": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "warn",
+          "description": "Detect + emit a metric and a one-shot log; write the page unchanged."
+        },
+        {
+          "type": "string",
+          "const": "evolve",
+          "description": "Apply additive/widening DDL to the destination, then write."
+        },
+        {
+          "type": "string",
+          "const": "ignore",
+          "description": "Drop unknown (non-destination) fields from every record; write the rest."
+        },
+        {
+          "type": "string",
+          "const": "quarantine",
+          "description": "Route the records that exhibit the drift to the DLQ; write the rest."
+        },
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "Raise `FaucetError::SchemaDrift` and abort."
+        }
+      ],
+      "description": "What to do when drift is detected."
+    },
+    "OnIncompatible": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "Abort the run (default)."
+        },
+        {
+          "type": "string",
+          "const": "quarantine",
+          "description": "Route the offending records to the DLQ."
+        }
+      ],
+      "description": "`evolve`-only: what to do with a narrowing/incompatible change that can't be\nauto-applied."
+    }
+  }
+}

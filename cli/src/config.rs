@@ -579,6 +579,7 @@ pub struct ConnectorSpec {
     /// Connector-specific config object. Passed through verbatim to the
     /// connector's `serde::Deserialize` impl.
     #[serde(default = "empty_object")]
+    #[schemars(extend("x-faucet-opaque" = "connector config; its fields depend on the connector type"))]
     pub config: Value,
 
     /// Transforms bound to this source template. Applied after `T_pipeline`
@@ -635,6 +636,7 @@ pub struct CompletenessClaim {
     /// transform chain may rename fields between source and sink. Values may
     /// carry `${parent.path}` / `${now.*}` tokens, resolved per invocation like
     /// any other config value.
+    #[schemars(extend("x-faucet-opaque" = "destination column value of any JSON type"))]
     pub scope: std::collections::BTreeMap<String, Value>,
 
     /// What to do about destination rows inside `scope` that this run did not
@@ -699,6 +701,7 @@ pub struct TransformSpec {
 
     /// Transform-specific config object (e.g. `{ separator: "__" }` for flatten).
     #[serde(default = "empty_object")]
+    #[schemars(extend("x-faucet-opaque" = "transform config; its fields depend on the transform type"))]
     pub config: Value,
 }
 
@@ -1307,9 +1310,11 @@ pub struct RetrySpec {
     pub backoff: BackoffSpec,
     /// Base delay in milliseconds.
     #[serde(default = "default_base_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub base_ms: u64,
     /// Per-sleep cap in milliseconds (pre-jitter).
     #[serde(default = "default_max_ms")]
+    #[schemars(extend("x-faucet-unit" = "milliseconds"))]
     pub max_ms: u64,
     /// Whether to apply `[0.5, 1.5)` jitter.
     #[serde(default = "default_true")]
@@ -1348,6 +1353,7 @@ pub struct CircuitBreakerSpec {
     /// Consecutive exhausted-retry page failures before the circuit opens.
     pub consecutive_failures: u32,
     /// Re-entry cooldown in seconds (honored by the orchestration layer).
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub cooldown_secs: u64,
 }
 

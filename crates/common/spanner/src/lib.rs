@@ -102,6 +102,7 @@ pub struct SpannerConnection {
     /// Spanner instance ID.
     pub instance: String,
     /// Database name within the instance.
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub database: String,
     /// Credentials. Defaults to Application Default Credentials.
     #[serde(default)]

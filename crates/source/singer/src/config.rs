@@ -45,11 +45,13 @@ pub struct SingerSourceConfig {
     /// `${secret:…}` references before this reaches the source; it is
     /// materialized to a private temp file and passed as `--config`.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "the tap's own configuration object"))]
     pub tap_config: Value,
 
     /// Optional Singer catalog object, passed as `--catalog` when present.
     /// Selects streams/fields; required by most SDK-based taps.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "Singer catalog document"))]
     pub catalog: Option<Value>,
 
     /// The single stream to emit records for. RECORD messages for any other
@@ -70,6 +72,7 @@ pub struct SingerSourceConfig {
     /// (default 3600). `null` waits indefinitely — a stalled tap then hangs
     /// the run.
     #[serde(default = "default_idle_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout_secs: Option<u64>,
 
     /// Longest tap output line accepted, in bytes (default 64 MiB). A longer

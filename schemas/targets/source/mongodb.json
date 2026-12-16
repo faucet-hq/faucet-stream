@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MongoSourceConfig",
+  "description": "Configuration for the MongoDB source connector.\n\n# Example\n\n```\nuse faucet_source_mongodb::MongoSourceConfig;\nuse serde_json::json;\n\nlet config = MongoSourceConfig::new(\n    \"mongodb://localhost:27017\",\n    \"my_database\",\n    \"my_collection\",\n)\n.filter(json!({\"status\": \"active\"}))\n.projection(json!({\"_id\": 0, \"name\": 1, \"email\": 1}))\n.sort(json!({\"created_at\": -1}))\n.limit(1000)\n.cursor_batch_size(200)\n.with_batch_size(500);\n```",
+  "type": "object",
+  "properties": {
+    "connection_uri": {
+      "description": "MongoDB connection URI (e.g. `mongodb://localhost:27017`).",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "database": {
+      "description": "Database name.",
+      "type": "string",
+      "x-faucet-format": "name"
+    },
+    "collection": {
+      "description": "Collection name.",
+      "type": "string"
+    },
+    "filter": {
+      "description": "Optional query filter as JSON, converted to a BSON `Document` at query time.",
+      "x-faucet-opaque": "query filter document"
+    },
+    "projection": {
+      "description": "Optional field projection as JSON.",
+      "x-faucet-opaque": "projection document"
+    },
+    "sort": {
+      "description": "Optional sort specification as JSON.",
+      "x-faucet-opaque": "sort specification document"
+    },
+    "limit": {
+      "description": "Maximum number of documents to return.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64"
+    },
+    "cursor_batch_size": {
+      "description": "Cursor batch size: documents per server round-trip on the MongoDB\ndriver cursor. This is a wire-level tuning knob — distinct from\n[`Self::batch_size`], which controls the size of each emitted\n[`StreamPage`](faucet_core::StreamPage).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). Documents\nare pulled from the cursor and yielded whenever the buffer reaches\nthis size. Defaults to [`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"no batching\" sentinel: the cursor is fully\ndrained and the entire result set is emitted in a single page. Useful\nfor small lookup tables or for sinks (e.g. SQL `COPY`, BigQuery load\njobs) that prefer one large request to many small ones.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "connection_uri",
+    "database",
+    "collection"
+  ]
+}

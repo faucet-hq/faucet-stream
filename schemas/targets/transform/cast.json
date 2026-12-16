@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CastConfig",
+  "type": "object",
+  "properties": {
+    "fields": {
+      "description": "Map of field name → target type.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/CastType"
+      }
+    },
+    "on_error": {
+      "description": "What to do when a value cannot be cast. Default: `error`.",
+      "$ref": "#/$defs/CastOnError",
+      "default": "error"
+    }
+  },
+  "required": [
+    "fields"
+  ],
+  "$defs": {
+    "CastType": {
+      "description": "Target type for [`RecordTransform::Cast`].\n\nCoerces a JSON value to the requested concrete type.  `Timestamp` parses\nRFC 3339 / ISO 8601 strings and normalises them back to RFC 3339 (so\n`\"2026-05-28T00:00:00Z\"` round-trips unchanged but `\"2026-05-28T00:00:00+00:00\"`\nbecomes the canonical form).",
+      "oneOf": [
+        {
+          "description": "64-bit signed integer (`i64`).",
+          "type": "string",
+          "const": "int"
+        },
+        {
+          "description": "64-bit float (`f64`).",
+          "type": "string",
+          "const": "float"
+        },
+        {
+          "description": "Boolean.  Accepts `true`/`false`/`1`/`0` (case-insensitive) when the\nsource value is a string.",
+          "type": "string",
+          "const": "bool"
+        },
+        {
+          "description": "String.  Numbers and booleans are stringified via `to_string()`.",
+          "type": "string",
+          "const": "string"
+        },
+        {
+          "description": "RFC 3339 timestamp, returned as a normalised RFC 3339 string.",
+          "type": "string",
+          "const": "timestamp"
+        }
+      ]
+    },
+    "CastOnError": {
+      "description": "Failure policy for [`RecordTransform::Cast`].  Default: `Error`.",
+      "oneOf": [
+        {
+          "description": "Return [`FaucetError::Transform`] when a value cannot be cast.",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "Replace the un-castable value with [`Value::Null`].",
+          "type": "string",
+          "const": "null"
+        },
+        {
+          "description": "Leave the un-castable value unchanged in the record.",
+          "type": "string",
+          "const": "skip"
+        }
+      ]
+    }
+  }
+}

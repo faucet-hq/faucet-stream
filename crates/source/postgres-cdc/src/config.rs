@@ -113,6 +113,7 @@ pub struct PostgresCdcSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout: Duration,
 
     /// Optional cap on the number of change events drained per fetch call.
@@ -141,6 +142,7 @@ pub struct PostgresCdcSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub max_cycle_duration: Duration,
 
     /// Maximum number of change records buffered in memory for a *single*
@@ -189,6 +191,7 @@ pub struct PostgresCdcSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub status_update_interval: Duration,
 
     /// Accepted for compatibility and ignored: the replication client sets no

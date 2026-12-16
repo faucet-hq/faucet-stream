@@ -1,0 +1,380 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KinesisSourceConfig",
+  "description": "Configuration for [`KinesisSource`](crate::KinesisSource).",
+  "type": "object",
+  "properties": {
+    "stream_name": {
+      "description": "Kinesis Data Stream name.",
+      "type": "string"
+    },
+    "region": {
+      "description": "AWS region. `None` uses the SDK default chain (env, profile, IMDS).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "endpoint_url": {
+      "description": "Custom endpoint URL for LocalStack / VPC endpoints.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "credentials": {
+      "description": "AWS credentials. Defaults to the SDK default provider chain.",
+      "$ref": "#/$defs/KinesisCredentials",
+      "default": {
+        "type": "default"
+      }
+    },
+    "start_position": {
+      "description": "Start position for shards with no persisted bookmark.",
+      "$ref": "#/$defs/StartPosition",
+      "default": {
+        "type": "trim_horizon"
+      }
+    },
+    "shard_ids": {
+      "description": "Explicit shard-id allowlist; empty = every shard.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "include_closed": {
+      "description": "Also consume closed (post-resharding) shards still inside the\nretention window that have no bookmark. A bookmarked closed shard is\nalways drained, before its children. Default `false`.",
+      "type": "boolean",
+      "default": false
+    },
+    "poll_interval_ms": {
+      "description": "Base wait between `GetRecords` calls per shard, in milliseconds.\nFloored at 200 ms (the per-shard 5 reads/sec API limit). Default 1000.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 1000,
+      "x-faucet-unit": "milliseconds"
+    },
+    "records_per_request": {
+      "description": "`GetRecords` `Limit` per request (1–10000). Default 500.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 500
+    },
+    "shard_concurrency": {
+      "description": "Max concurrent `GetRecords` calls; every shard is still read, in turn.\nDefault 4.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 4
+    },
+    "idle_termination_secs": {
+      "description": "Stop after this many seconds without a new record across all shards.\nAt least one of `idle_termination_secs` and `max_messages` must be\nset (mirrors the Kafka source) — a batch run must terminate.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "max_messages": {
+      "description": "Stop after this many records in total.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "value_format": {
+      "description": "Payload decoding for the record `data` field.",
+      "$ref": "#/$defs/ValueFormat",
+      "default": "json"
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). `0` is\nthe \"no batching\" sentinel: one page per drain cycle. Default 1000.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "on_decode_error": {
+      "description": "What a record whose payload `value_format` cannot decode does: `fail`\n(default) fails the run naming the record; `skip` drops it (with a\nwarning) and moves the shard's bookmark past it; `raw` emits it with\n`data: { raw_base64, error }`. Without `skip`/`raw` one bad record\nblocks its shard on every run.",
+      "$ref": "#/$defs/OnDecodeError",
+      "default": "fail"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "stream_name"
+  ],
+  "$defs": {
+    "KinesisCredentials": {
+      "description": "How to authenticate with AWS Kinesis.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector.",
+      "oneOf": [
+        {
+          "description": "The AWS SDK default provider chain: environment variables, shared\nconfig/credentials files, ECS/EKS container credentials, web-identity\ntokens (`AWS_WEB_IDENTITY_TOKEN_FILE` / EKS IRSA), and EC2 instance\nprofiles — with automatic refresh/rotation.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A named profile from the shared AWS config/credentials files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "profile"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Profile name (as in `~/.aws/credentials`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Static access keys. Prefer `${env:…}` / secrets-manager interpolation\nover literals in config files.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "AWS access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "AWS secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (for temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Assume an IAM role via STS on top of the default provider chain.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "assume_role"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "role_arn": {
+                  "description": "ARN of the role to assume.",
+                  "type": "string"
+                },
+                "session_name": {
+                  "description": "Session name recorded in CloudTrail. Defaults to `faucet-stream`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "external_id": {
+                  "description": "Optional external id for cross-account trust policies.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "role_arn"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Web-identity federation (e.g. EKS IRSA). Equivalent to the `default`\nchain, which honors `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` —\nkept as an explicit variant so intent is visible in configs.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "web_identity"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "StartPosition": {
+      "description": "Where a shard starts reading when no persisted bookmark exists for it.\n\nSerializes as `{ type: <position>, … }` (snake_case discriminators).",
+      "oneOf": [
+        {
+          "description": "Oldest record still in the stream's retention window.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "trim_horizon"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Only records written after the consumer starts.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "latest"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "First record at or after the timestamp (Kinesis matches at **second**\ngranularity).",
+          "type": "object",
+          "properties": {
+            "timestamp_secs": {
+              "description": "Unix epoch seconds.",
+              "type": "integer",
+              "format": "int64",
+              "x-faucet-unit": "unix-seconds"
+            },
+            "type": {
+              "type": "string",
+              "const": "at_timestamp"
+            }
+          },
+          "required": [
+            "type",
+            "timestamp_secs"
+          ]
+        },
+        {
+          "description": "The record with exactly this sequence number.",
+          "type": "object",
+          "properties": {
+            "sequence": {
+              "description": "Kinesis sequence number.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "at_sequence_number"
+            }
+          },
+          "required": [
+            "type",
+            "sequence"
+          ]
+        },
+        {
+          "description": "The record immediately after this sequence number.",
+          "type": "object",
+          "properties": {
+            "sequence": {
+              "description": "Kinesis sequence number.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "after_sequence_number"
+            }
+          },
+          "required": [
+            "type",
+            "sequence"
+          ]
+        }
+      ]
+    },
+    "ValueFormat": {
+      "description": "How each record's `Data` blob is decoded into the emitted `data` field.",
+      "oneOf": [
+        {
+          "description": "Parse the payload as JSON. A record that is not valid JSON fails the\nstream with a typed error naming the shard + sequence number.",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "Decode the payload as UTF-8 (invalid UTF-8 fails the record).",
+          "type": "string",
+          "const": "string"
+        },
+        {
+          "description": "Base64-encode the raw payload bytes into a JSON string.",
+          "type": "string",
+          "const": "bytes"
+        }
+      ]
+    },
+    "OnDecodeError": {
+      "description": "[`KinesisSourceConfig::on_decode_error`].",
+      "oneOf": [
+        {
+          "description": "Fail the run.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Drop the record and advance past it.",
+          "type": "string",
+          "const": "skip"
+        },
+        {
+          "description": "Emit the raw bytes (base64) with the decode error.",
+          "type": "string",
+          "const": "raw"
+        }
+      ]
+    }
+  }
+}

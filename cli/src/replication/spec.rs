@@ -83,6 +83,7 @@ pub struct TablesSpec {
     /// tables. A change record for an unknown matching table also triggers
     /// it. `0` disables the periodic check.
     #[serde(default = "default_discover_interval_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub discover_interval_secs: u64,
     /// A table with no primary key: `refuse` it (reported in status, never
     /// mirrored) or mirror it `append`-only.
@@ -95,6 +96,7 @@ pub struct TablesSpec {
     /// (`table_name: "{table_name}"` for SQL sinks, `table_id` for BigQuery,
     /// `collection` for MongoDB, `index` for Elasticsearch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "partial sink config; its keys depend on the sink connector"))]
     pub destination: Option<Value>,
     /// A table whose pipeline keeps failing: `pause` it (explicit status, the
     /// rest of the stream continues, re-snapshotted after
@@ -107,11 +109,13 @@ pub struct TablesSpec {
     /// Seconds before a paused table is re-snapshotted and rejoins. `0` keeps
     /// it paused until the mirror restarts.
     #[serde(default = "default_retry_paused_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub retry_paused_secs: u64,
     /// A table whose last applied change is older than this (seconds) while
     /// others advance is reported as lagging and logged as a warning — it is
     /// holding the shared stream's resume position back.
     #[serde(default = "default_lag_warning_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub lag_warning_secs: u64,
 }
 
@@ -162,10 +166,12 @@ pub struct TableOverride {
     pub write_mode: Option<String>,
     /// Extra sink-config patch for this table (merged after `destination`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "partial sink config; its keys depend on the sink connector"))]
     pub sink: Option<Value>,
     /// Snapshot-source config patch for this table (merged after the
     /// discovered selection, e.g. a narrower `query`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "partial source config; its keys depend on the snapshot source connector"))]
     pub snapshot: Option<Value>,
     /// Schema-drift policy for this table, replacing the top-level `schema:`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

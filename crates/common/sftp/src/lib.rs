@@ -164,10 +164,12 @@ pub struct SftpConnectionConfig {
     /// take, and then each SFTP channel's start (default 30). A server that
     /// accepts and then stalls fails the run instead of hanging it.
     #[serde(default = "default_connect_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub connect_timeout_secs: u64,
     /// Seconds between SSH keepalives on a quiet connection (default 15); the
     /// connection is dropped after three go unanswered. `0` disables them.
     #[serde(default = "default_keepalive_interval_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub keepalive_interval_secs: u64,
 }
 

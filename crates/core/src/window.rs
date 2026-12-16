@@ -77,6 +77,7 @@ pub struct WindowBind {
     /// `into: body` only: an RFC 6901 JSON Pointer into the configured `body`
     /// (`/dateRanges/0/startDate`) instead of a top-level `name` (#748).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "json-pointer"))]
     pub path: Option<String>,
     /// JSON type written by a body bind: `string` (default) or `number`.
     #[serde(default)]

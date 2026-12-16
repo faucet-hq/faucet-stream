@@ -1,0 +1,268 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MongoCdcSourceConfig",
+  "description": "Configuration for [`MongoCdcSource`](crate::MongoCdcSource).",
+  "type": "object",
+  "properties": {
+    "connection_uri": {
+      "description": "MongoDB connection URI. Must point at a replica set or sharded cluster.",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "scope": {
+      "description": "Which change stream to open.",
+      "$ref": "#/$defs/Scope",
+      "default": {
+        "type": "cluster"
+      }
+    },
+    "operation_types": {
+      "description": "Allowlist of operation types (`insert`/`update`/`replace`/`delete`/...).\nEmpty = all. Prepended server-side as a `$match` on `operationType`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "full_document": {
+      "description": "Post-image inclusion mode.",
+      "$ref": "#/$defs/FullDocument",
+      "default": "off"
+    },
+    "full_document_before_change": {
+      "description": "Pre-image inclusion mode (MongoDB 6.0+).",
+      "$ref": "#/$defs/FullDocumentBeforeChange",
+      "default": "off"
+    },
+    "start_from": {
+      "description": "Start position on a fresh run; ignored once a bookmark exists.",
+      "$ref": "#/$defs/StartFrom",
+      "default": {
+        "type": "now"
+      }
+    },
+    "aggregation_pipeline": {
+      "description": "Optional extra aggregation-pipeline stages, each a JSON object, appended\nafter the operation-type `$match`.",
+      "type": "array",
+      "items": true,
+      "default": [],
+      "x-faucet-opaque": "aggregation pipeline stage documents"
+    },
+    "idle_timeout": {
+      "description": "Terminator: flush the buffer and end the fetch cycle after this much\nquiet. Default 30s.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "max_await_time_ms": {
+      "description": "Server-side blocking `getMore` wait. Must be `< idle_timeout`. Default 1000.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 1000,
+      "x-faucet-unit": "milliseconds"
+    },
+    "batch_size": {
+      "description": "Records per emitted `StreamPage`. `0` = drain until idle into one page.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "max_staged_records": {
+      "description": "Max change records buffered in memory before a page is emitted, after\nwhich the run aborts with a typed [`FaucetError::Source`]. Defaults to\n1,000,000; `null` = unbounded. The OOM safety valve: with `batch_size: 0` (or a library\ncaller using `fetch_all`) the change-event buffer would otherwise grow\nwithout bound for the whole fetch cycle and risk an OOM-kill on a\nhigh-throughput stream. Mirrors the same field on the sibling\n`postgres-cdc` / `mysql-cdc` sources.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000000,
+      "x-faucet-caller-max": 1000000
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "connection_uri"
+  ],
+  "$defs": {
+    "Scope": {
+      "description": "Which change stream to open.",
+      "oneOf": [
+        {
+          "description": "Watch one collection.",
+          "type": "object",
+          "properties": {
+            "database": {
+              "description": "Database that holds the collection.",
+              "type": "string",
+              "x-faucet-format": "name"
+            },
+            "collection": {
+              "description": "Collection to watch.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "collection"
+            }
+          },
+          "required": [
+            "type",
+            "database",
+            "collection"
+          ]
+        },
+        {
+          "description": "Watch every collection in one database.",
+          "type": "object",
+          "properties": {
+            "database": {
+              "description": "Database to watch.",
+              "type": "string",
+              "x-faucet-format": "name"
+            },
+            "type": {
+              "type": "string",
+              "const": "database"
+            }
+          },
+          "required": [
+            "type",
+            "database"
+          ]
+        },
+        {
+          "description": "Watch the whole deployment.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "cluster"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "FullDocument": {
+      "description": "Post-image inclusion mode (maps to the driver `FullDocumentType`).",
+      "oneOf": [
+        {
+          "description": "Do not request the post-image (default). `after` is null on update/replace.",
+          "type": "string",
+          "const": "off"
+        },
+        {
+          "description": "Include the post-image when the server can supply it.",
+          "type": "string",
+          "const": "when_available"
+        },
+        {
+          "description": "Require the post-image (errors if unavailable).",
+          "type": "string",
+          "const": "required"
+        },
+        {
+          "description": "Look up the current full document at emit time (read-skew caveat).",
+          "type": "string",
+          "const": "update_lookup"
+        }
+      ]
+    },
+    "FullDocumentBeforeChange": {
+      "description": "Pre-image inclusion mode (maps to the driver `FullDocumentBeforeChangeType`).",
+      "oneOf": [
+        {
+          "description": "Do not request the pre-image (default).",
+          "type": "string",
+          "const": "off"
+        },
+        {
+          "description": "Include the pre-image when available (MongoDB 6.0+, pre-images enabled).",
+          "type": "string",
+          "const": "when_available"
+        },
+        {
+          "description": "Require the pre-image (errors if unavailable).",
+          "type": "string",
+          "const": "required"
+        }
+      ]
+    },
+    "StartFrom": {
+      "description": "Where to start the change stream on a fresh run (no persisted bookmark).",
+      "oneOf": [
+        {
+          "description": "Start at the current cluster time (default — do not replay history).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "now"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Start at the oldest entry still in the oplog.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "earliest"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Resume after a specific opaque token.",
+          "type": "object",
+          "properties": {
+            "token": {
+              "description": "A change-stream resume token, as the server issued it.",
+              "x-faucet-opaque": "resume token document issued by the server"
+            },
+            "type": {
+              "type": "string",
+              "const": "resume_token"
+            }
+          },
+          "required": [
+            "type",
+            "token"
+          ]
+        },
+        {
+          "description": "Start at a wall-clock second.",
+          "type": "object",
+          "properties": {
+            "timestamp_secs": {
+              "description": "Seconds since the Unix epoch.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0,
+              "x-faucet-unit": "unix-seconds"
+            },
+            "type": {
+              "type": "string",
+              "const": "timestamp"
+            }
+          },
+          "required": [
+            "type",
+            "timestamp_secs"
+          ]
+        }
+      ]
+    }
+  }
+}

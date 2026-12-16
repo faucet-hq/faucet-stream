@@ -1,0 +1,380 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RabbitMqSourceConfig",
+  "description": "Configuration for [`RabbitMqSource`](crate::RabbitMqSource).\n\nThe [`RabbitMqConnectionConfig`] surface (`url` / `host` / `port` / `vhost`\n/ `auth` / `tls` / …) is flattened in:\n\n```yaml\nurl: \"amqp://guest:guest@127.0.0.1:5672/%2f\"\nqueue: orders\nidle_timeout_secs: 5\nbatch_size: 500\n```",
+  "type": "object",
+  "properties": {
+    "url": {
+      "description": "Full AMQP URI, e.g. `amqp://user:pass@rabbit:5672/%2f` (the vhost is\nURL-encoded; `%2f` is `/`). `amqps://` selects TLS. Mutually exclusive\nwith `host`/`port`/`vhost`.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "host": {
+      "description": "Broker host. Defaults to `127.0.0.1` when `url` is not set.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "port": {
+      "description": "Broker port. Defaults to `5672` (`5671` with TLS).",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "vhost": {
+      "description": "Virtual host. Defaults to `/`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "auth": {
+      "description": "Authentication. Defaults to [`RabbitMqAuth::None`].",
+      "$ref": "#/$defs/RabbitMqAuth",
+      "default": {
+        "type": "none"
+      }
+    },
+    "tls": {
+      "description": "TLS settings. Disabled by default.",
+      "$ref": "#/$defs/RabbitMqTls",
+      "default": {
+        "enabled": false
+      }
+    },
+    "connection_name": {
+      "description": "Client connection name shown in the RabbitMQ management UI.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "heartbeat_secs": {
+      "description": "Requested heartbeat interval in seconds (`0` disables heartbeats).\nUnset uses the broker's proposal.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "minimum": 0,
+      "maximum": 65535,
+      "x-faucet-unit": "seconds"
+    },
+    "connect_timeout_secs": {
+      "description": "Upper bound, in seconds, on establishing the connection (TCP + AMQP\nhandshake, including any retries). Defaults to 30.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "connect_retries": {
+      "description": "Extra TCP connect attempts (exponential backoff) before giving up.\nDefaults to 0 — an unreachable broker fails immediately.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 0
+    },
+    "queue": {
+      "description": "Queue to consume from.",
+      "type": "string"
+    },
+    "declare_queue": {
+      "description": "Declare the queue before consuming (idempotent when it already exists\nwith the same properties). Defaults to `true`. Set `false` to consume\na queue managed elsewhere (it must exist).",
+      "type": "boolean",
+      "default": true
+    },
+    "queue_durable": {
+      "description": "Whether a declared queue is durable (survives a broker restart).\nDefaults to `true`. Must match an existing queue's durability.",
+      "type": "boolean",
+      "default": true
+    },
+    "bindings": {
+      "description": "Exchange → queue bindings to declare before consuming.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RabbitMqBinding"
+      }
+    },
+    "prefetch": {
+      "description": "Consumer QoS window: the most unacknowledged deliveries the broker\nsends ahead. `0` is unlimited. Defaults to `batch_size` (capped at\n65535; unlimited when `batch_size` is 0 or larger than 65535). Under\n`ack_mode: on_sink_confirm` it must be `0` or ≥ `batch_size`, or the\nbroker would stop delivering before a page could fill.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint16",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "ack_mode": {
+      "description": "When deliveries are acknowledged. Defaults to `on_sink_confirm`.",
+      "$ref": "#/$defs/AckMode",
+      "default": "on_sink_confirm"
+    },
+    "value_format": {
+      "description": "How message bodies decode into records. Defaults to `json`.",
+      "$ref": "#/$defs/RabbitMqValueFormat",
+      "default": "json"
+    },
+    "on_decode_error": {
+      "description": "What to do with a body that fails to decode. Defaults to `fail`.",
+      "$ref": "#/$defs/OnDecodeError",
+      "default": "fail"
+    },
+    "include_metadata": {
+      "description": "Wrap each record as `{ \"data\": <body>, \"exchange\", \"routing_key\",\n\"delivery_tag\", \"redelivered\", \"headers\", … }` instead of emitting the\ndecoded body alone. Defaults to `false`.",
+      "type": "boolean",
+      "default": false
+    },
+    "consumer_tag": {
+      "description": "Consumer tag. Defaults to a broker-generated one.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "max_messages": {
+      "description": "Stop after this many messages. At least one of `max_messages` /\n`idle_timeout_secs` must be set so a run terminates.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "idle_timeout_secs": {
+      "description": "Stop after this many seconds with no new message. At least one of\n`max_messages` / `idle_timeout_secs` must be set so a run terminates.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "batch_size": {
+      "description": "Messages per emitted page (and per acknowledgement under\n`on_sink_confirm`). Defaults to [`DEFAULT_BATCH_SIZE`]. `0` drains the\nwhole run window into one page.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    }
+  },
+  "required": [
+    "queue"
+  ],
+  "$defs": {
+    "RabbitMqAuth": {
+      "description": "RabbitMQ authentication.\n\nSerializes with an adjacent `{ \"type\": <method>, \"config\": { … } }` tag in\nsnake_case, matching every other faucet connector's auth shape. The\nhand-written [`std::fmt::Debug`] never prints the password.",
+      "oneOf": [
+        {
+          "description": "No explicit credentials: the userinfo embedded in `url` is used, or the\nAMQP default (`guest`/`guest`, which RabbitMQ only accepts from\nloopback).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "SASL `PLAIN` username + password. Overrides any userinfo in `url`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "plain"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "description": "The username.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "The password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "SASL `EXTERNAL` — the broker authenticates the TLS client certificate\n(requires `tls.enabled` plus `tls.client_cert_path`/`client_key_path`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "external"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "RabbitMqTls": {
+      "description": "TLS (`amqps://`) settings. Server certificates are always verified — there\nis no insecure mode.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Connect over TLS. Also implied by an `amqps://` `url`. Requires the\nconnector's `tls` Cargo feature.",
+          "type": "boolean",
+          "default": false
+        },
+        "ca_cert_path": {
+          "description": "PEM file of extra CA certificates to trust (in addition to the\nplatform's native root store) — for brokers with a private CA.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "client_cert_path": {
+          "description": "PEM client certificate for mutual TLS. Must be set together with\n`client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "client_key_path": {
+          "description": "PEM PKCS#8 private key for `client_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RabbitMqBinding": {
+      "description": "A binding from an exchange to the consumed queue, declared before consuming.",
+      "type": "object",
+      "properties": {
+        "exchange": {
+          "description": "Exchange to bind the queue to. Must not be the default exchange (`\"\"`).",
+          "type": "string"
+        },
+        "routing_key": {
+          "description": "Binding key (a pattern for `topic` exchanges). Defaults to `\"\"`.",
+          "type": "string",
+          "default": ""
+        },
+        "exchange_kind": {
+          "description": "When set, the exchange is declared (durable) with this type before\nbinding; otherwise it must already exist.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RabbitMqExchangeKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "exchange"
+      ]
+    },
+    "RabbitMqExchangeKind": {
+      "description": "An AMQP exchange type, used when a connector declares an exchange.",
+      "oneOf": [
+        {
+          "description": "Route on an exact routing-key match.",
+          "type": "string",
+          "const": "direct"
+        },
+        {
+          "description": "Broadcast to every bound queue, ignoring the routing key.",
+          "type": "string",
+          "const": "fanout"
+        },
+        {
+          "description": "Route on a dotted routing-key pattern (`*` one word, `#` zero or more).",
+          "type": "string",
+          "const": "topic"
+        },
+        {
+          "description": "Route on message header values.",
+          "type": "string",
+          "const": "headers"
+        }
+      ]
+    },
+    "AckMode": {
+      "description": "When deliveries are acknowledged to the broker.",
+      "oneOf": [
+        {
+          "description": "At-least-once: a page's deliveries are acknowledged only after the\npipeline has written **and flushed** that page to the sink. A crash or\nfailed write before that leaves them unacknowledged, and the broker\nredelivers them — duplicates are possible, loss is not.",
+          "type": "string",
+          "const": "on_sink_confirm"
+        },
+        {
+          "description": "At-most-once: the broker considers a message delivered as soon as it is\nsent (`no_ack`). Fastest, but a crash loses in-flight messages. Cannot\nbe combined with `max_messages`: the broker pushes the backlog into the\nclient buffer ahead of consumption, so stopping at a count would lose\neverything already pushed.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "RabbitMqValueFormat": {
+      "description": "How a message body maps to and from a JSON record.",
+      "oneOf": [
+        {
+          "description": "The body is a JSON document. The source fails (or skips, per\n`on_decode_error`) a body that is not valid JSON; the sink serializes\neach record as JSON.",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "The body is UTF-8 text, emitted as a JSON string. The sink requires\nstring records.",
+          "type": "string",
+          "const": "string"
+        },
+        {
+          "description": "The body is opaque bytes, emitted as a standard base64 JSON string. The\nsink requires base64 string records.",
+          "type": "string",
+          "const": "bytes"
+        }
+      ]
+    },
+    "OnDecodeError": {
+      "description": "What to do with a message whose body does not decode under `value_format`.",
+      "oneOf": [
+        {
+          "description": "Fail the run. The message stays unacknowledged and is redelivered.",
+          "type": "string",
+          "const": "fail"
+        },
+        {
+          "description": "Reject the message without requeue — it is dropped, or routed to the\nqueue's dead-letter exchange when one is configured — and continue.",
+          "type": "string",
+          "const": "skip"
+        }
+      ]
+    }
+  }
+}

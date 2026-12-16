@@ -1,0 +1,414 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SnowflakeSinkConfig",
+  "description": "Configuration for the Snowflake sink.",
+  "type": "object",
+  "properties": {
+    "account": {
+      "description": "Snowflake account identifier (e.g. `\"xy12345.us-east-1\"`).",
+      "type": "string"
+    },
+    "warehouse": {
+      "description": "Warehouse to use for the session.",
+      "type": "string",
+      "x-faucet-format": "name"
+    },
+    "database": {
+      "description": "Database name.",
+      "type": "string",
+      "x-faucet-format": "name"
+    },
+    "schema": {
+      "description": "Schema name.",
+      "type": "string"
+    },
+    "table": {
+      "description": "Target table name.",
+      "type": "string"
+    },
+    "role": {
+      "description": "Optional role to assume for the session; without it Snowflake uses the\nuser's default role.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "statement_timeout": {
+      "description": "Server-side statement timeout, sent as the `timeout` field of every\nstatement. Snowflake **cancels** a statement that runs longer. Defaults\nto `0`: Snowflake's maximum.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 0,
+      "x-faucet-unit": "seconds"
+    },
+    "create_table": {
+      "description": "Create the target table if it does not exist, inferring the column\n**names** from the first written page (#580), and add a nullable\n`STRING` column for any field a later page brings that the table lacks.\nEnabled by default: a first-ever sync cannot assume the destination\nalready exists.\n\nColumns are created as nullable `STRING`, not as inferred types,\nbecause the insert path projects every value with `::string` — a\n`NUMBER` column would reject its own writer's cast. Define the table\nyourself and set `create_table: false` when you want typed columns;\na record field the table lacks then fails the write naming the field.\n(`schema:` drift policies do not apply: this sink reports no schema.)",
+      "type": "boolean",
+      "default": true
+    },
+    "commit_rows": {
+      "description": "Commit-group size for the cross-page accumulator (#617).\n\nWarehouse loads are dominated by per-operation overhead, and\n`batch_size` can only ever *split* a page — it can never merge\nundersized ones, so a small source page meant one expensive warehouse\noperation per small page. Records now accumulate across `write_batch`\ncalls and commit once per threshold, plus once at `flush`.\n\nWhen neither `commit_rows` nor `commit_bytes` is set, a group commits\nat 100,000 rows or ~256 MiB, whichever comes first, so a large load\nnever buffers the whole run in memory. `0` means no row limit. A\nfailed group commit keeps its uncommitted rows for the retry.\n\nOnly the append path accumulates: `delivery: exactly_once` and the DLQ\npath commit per page, because a watermark must land with its own page\nand a DLQ must report which rows of *this* page failed.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "commit_bytes": {
+      "description": "Estimated-bytes counterpart of [`commit_rows`](Self::commit_rows)\n(#617). Rows are a poor proxy for how much work a warehouse commit is;\nthis bounds the buffered size. `0` means no byte limit; see\n[`commit_rows`](Self::commit_rows) for the default when both are unset.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "auth": {
+      "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.\nA shared provider must yield a `Bearer` or `Token` credential, which\nmaps onto [`SnowflakeAuth::OAuth`]; key-pair JWT is always inline.",
+      "$ref": "#/$defs/AuthSpec"
+    },
+    "batch_size": {
+      "description": "Maximum number of records sent per Snowflake SQL REST API request.\nDefaults to [`DEFAULT_BATCH_SIZE`] (1000), which matches the\ndocumented sweet spot for the SQL REST API.\n\nWhen `write_batch` is handed a slice larger than `batch_size`, the\nsink re-chunks it into `batch_size` slices and issues one INSERT per\nchunk. `batch_size = 0` is the **\"no batching\" sentinel** — the\nrecords slice is forwarded as a single INSERT, no matter how large,\nso upstream `StreamPage` framing flows through untouched.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "poll_timeout": {
+      "description": "Maximum wall-clock time to wait for an asynchronously-executed\nINSERT to finish. Snowflake's SQL REST API answers an accepted but\nnot-yet-finished statement with HTTP 202 and a `statementHandle`;\nthe sink polls `GET /api/v2/statements/{handle}` until the statement\nreports success before counting the rows as written. Without this\nthe sink would report success the moment Snowflake *accepted* the\nstatement, losing durability. The statement is cancelled server-side\nwhen the cap is reached. Defaults to 172800 seconds (48 hours,\nSnowflake's own maximum statement time), so a large commit group on a\nsmall warehouse is never cut short by the client. Set to `0` to poll\nindefinitely.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 172800,
+      "x-faucet-unit": "seconds"
+    },
+    "bulk_load": {
+      "description": "Arrow columnar **bulk-load** mode (#381): buffer Arrow `RecordBatch`es\nto Parquet, upload to an external cloud stage's backing storage, then\n`COPY INTO <table> FROM @stage FILE_FORMAT=(TYPE=PARQUET)` over the SQL\nREST API. Requires a binary built with this crate's `arrow` feature; a\nconfig that sets it on an `arrow`-off build is rejected at construction.\n\nThis only drives the Arrow fast path the pipeline negotiates when the\nsource *and* sink are both columnar and no `Value`-shaped stage\n(transforms, DLQ, exactly-once, masking, …) is configured. The regular\nrow path (`INSERT … PARSE_JSON`) and the exactly-once watermark MERGE\nare unaffected — bulk-load is append-only.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SnowflakeStageConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "account",
+    "warehouse",
+    "database",
+    "schema",
+    "table",
+    "auth"
+  ],
+  "$defs": {
+    "AuthSpec": {
+      "description": "A connector's `auth:` field: **either** an inline auth definition `A`\n(the `{ type, config }` shape), **or** a `{ ref: <name> }` reference to a\nshared provider defined in the top-level `auth:` catalog.\n\n`ref` is mutually exclusive with inline fields — supplying both is a\ndeserialization error.",
+      "anyOf": [
+        {
+          "description": "Inline auth, spelled out on the connector.",
+          "$ref": "#/$defs/SnowflakeAuth"
+        },
+        {
+          "description": "A reference to a shared provider in the top-level `auth:` catalog.",
+          "$ref": "#/$defs/AuthReference"
+        }
+      ],
+      "x-faucet-union": "key:ref"
+    },
+    "SnowflakeAuth": {
+      "description": "Authentication method for Snowflake.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector. `key_pair` is stateless (JWT minted locally);\n`oauth` carries a bearer token (and can be supplied via a shared\n`auth: { ref }` provider).",
+      "oneOf": [
+        {
+          "description": "JWT key-pair authentication.\n\nUses an RSA private key (PEM-encoded) to generate JWT tokens for the\nSnowflake SQL REST API.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "key_pair"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "user": {
+                  "description": "The Snowflake user account name.",
+                  "type": "string"
+                },
+                "private_key_pem": {
+                  "description": "PEM-encoded RSA private key.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "user",
+                "private_key_pem"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "OAuth2 bearer token (e.g. from an external identity provider).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "oauth"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The OAuth access token, sent as a bearer token.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "AuthReference": {
+      "description": "A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`\ncatalog. The only permitted key is `ref`.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Name of the provider in the top-level `auth:` catalog.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    },
+    "SnowflakeStageConfig": {
+      "description": "External-stage Parquet bulk-load configuration for the Arrow columnar path.\n\nThe named `stage` must already exist in Snowflake and point at the same\ncloud location as `url`; the sink uploads Parquet files to `url` (via\n`object_store`) and then references them as `@stage/<file>` in `COPY INTO`.",
+      "type": "object",
+      "properties": {
+        "stage": {
+          "description": "Named **external** stage in Snowflake — `MY_DB.MY_SCHEMA.MY_STAGE` or a\nschema-relative `MY_STAGE`. Must already exist and reference `url`.\n(Internal named stages use the `PUT` driver command, which the SQL REST\nAPI does not support, so only external stages work here.)",
+          "type": "string"
+        },
+        "url": {
+          "description": "Object-store URL of the stage's backing location, e.g.\n`s3://bucket/prefix/`, `gs://bucket/prefix/`, or\n`azure://container/prefix/`. Uploaded Parquet files land here and are\nthen loaded via `@stage/<file>`.",
+          "type": "string",
+          "x-faucet-resource": "url"
+        },
+        "storage_options": {
+          "description": "Extra `object_store` config keys for the upload client (credentials,\nregion, endpoint, …), applied verbatim — e.g. `aws_access_key_id`,\n`aws_secret_access_key`, `aws_region`, `google_service_account_key`.\nPrefer `${secret:…}` / `${env:…}` interpolation for secret values.\n\nKeys that name an endpoint (`*endpoint*`, `*_url`, `*_uri`, a proxy)\nor a local file (`*_file`, `*_path`, a service-account or\napplication-credentials file) are checked like the typed fields by a\nhost that confines configs (`faucet serve`).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "x-faucet-resource-keys": {
+            "*endpoint*": "url",
+            "*_url": "url",
+            "*_uri": "url",
+            "*_host": "url",
+            "*proxy": "url",
+            "*authority_host": "url",
+            "*_file": "path",
+            "*_path": "path",
+            "*application_credentials": "path",
+            "google_service_account": "path",
+            "service_account": "path"
+          }
+        },
+        "credentials": {
+          "description": "How the upload client authenticates (default: the store's default\nchain, i.e. the identity of the host faucet runs on, unless\n`storage_options` names credentials). Keys in `storage_options` win.",
+          "$ref": "#/$defs/StagingCredentials"
+        },
+        "match_by_column_name": {
+          "description": "`MATCH_BY_COLUMN_NAME` COPY option — defaults to `CASE_INSENSITIVE` so\nParquet columns map to table columns by name. Set to `NONE` for\npositional loading (rarely wanted for Parquet).",
+          "type": "string",
+          "default": "CASE_INSENSITIVE"
+        },
+        "purge": {
+          "description": "Append `PURGE = TRUE` so Snowflake removes staged files after a\nsuccessful load. Default `false` (leave files for audit / debugging).",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stage",
+        "url"
+      ]
+    },
+    "StagingCredentials": {
+      "description": "How faucet authenticates to a staging location. Serializes as\n`{ type: <method>, config: { … } }`, the variant shapes of the S3, GCS and\nAzure connectors' credentials.",
+      "oneOf": [
+        {
+          "description": "The store's default chain (environment, instance or workload role,\nlocal credential files): the identity of the host faucet runs on.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Static S3 access keys (`s3://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "Access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "Secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A GCS service-account JSON key file (`gs://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_file"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Path to the key file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A GCS service-account JSON key, inline (`gs://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_inline"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "json": {
+                  "description": "The key JSON.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "json"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "An Azure storage-account access key (`az://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "account_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "account_key": {
+                  "description": "Base64 account key.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "account_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "An Azure shared-access-signature token (`az://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sas_token"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "sas_token": {
+                  "description": "SAS token string.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sas_token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    }
+  }
+}

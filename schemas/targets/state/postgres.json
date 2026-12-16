@@ -1,0 +1,36 @@
+{
+  "type": "object",
+  "properties": {
+    "url": {
+      "type": "string",
+      "description": "PostgreSQL connection URL.",
+      "x-faucet-resource": "url"
+    },
+    "table": {
+      "type": "string",
+      "description": "Bookmark table.",
+      "default": "faucet_state"
+    },
+    "ensure_table": {
+      "type": "boolean",
+      "description": "Create the table if it does not exist.",
+      "default": false
+    },
+    "max_connections": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0,
+      "description": "Size of the connection pool backing the state store. Defaults to\n[`DEFAULT_PG_POOL_SIZE`] when omitted. Must be greater than zero.",
+      "default": null
+    }
+  },
+  "required": [
+    "url"
+  ],
+  "title": "postgres state store",
+  "description": "Bookmarks as rows of one table, upserted per commit.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

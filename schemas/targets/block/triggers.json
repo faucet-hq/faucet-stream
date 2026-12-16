@@ -1,0 +1,662 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "description": "Schema version; must be `1`."
+    },
+    "triggers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/TriggerSpec"
+      },
+      "description": "The triggers to run. Each is supervised independently: one watcher\nerroring backs off and marks itself unhealthy without stopping the rest."
+    }
+  },
+  "required": [
+    "version",
+    "triggers"
+  ],
+  "description": "Top-level `--triggers` document.",
+  "title": "TriggersFile",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "TriggerSpec": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Unique name; used in metrics, idempotency keys, and the webhook path."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Spawn this trigger? Default `true`.",
+          "default": true
+        },
+        "config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PipelineRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The pipeline to enqueue when the trigger fires (path string or inline\ndoc). Exactly one of `config` and `template`.",
+          "x-faucet-opaque": "pipeline config file path or inline pipeline config document"
+        },
+        "template": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TemplateTrigger"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A registered template to trigger instead of a config (needs the\n`templates` feature)."
+        },
+        "tenants": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TenantSelector"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Fan the fire out across tenants (#709): `all`, or a list of tenant ids.\nEach tenant gets its own run, as that tenant (needs the `tenants`\nfeature)."
+        },
+        "run": {
+          "$ref": "#/$defs/RunTemplate",
+          "description": "Optional run-shaping.",
+          "default": {
+            "name": null,
+            "labels": {},
+            "timeout_secs": null
+          }
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "store": {
+              "$ref": "#/$defs/StoreSpec",
+              "description": "The bucket and prefix to watch."
+            },
+            "poll_interval_secs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Seconds between listings of the prefix. Default 30.",
+              "default": 30,
+              "x-faucet-unit": "seconds"
+            },
+            "mode": {
+              "$ref": "#/$defs/ArrivalMode",
+              "description": "Whether each new object starts its own run (`per_object`, the\ndefault) or all objects found by one poll start one run (`batch`).",
+              "default": "per_object"
+            },
+            "start_at": {
+              "$ref": "#/$defs/StartAt",
+              "description": "Whether objects already under the prefix when the trigger first\nstarts are fired (`beginning`) or only later ones (`now`, the\ndefault).",
+              "default": "now"
+            },
+            "lookback_secs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "description": "How far behind the newest fired object a newly listed object is\nstill fired. Object stores list an object only once it is\ncomplete, with the time it started (a multipart upload) or an\nearlier write time, so it can appear after newer objects already\nfired; every object within this window is remembered and fired\nonce. Default: 86400 (24 hours).",
+              "default": 86400,
+              "x-faucet-unit": "seconds"
+            },
+            "poll_timeout_secs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Longest one poll (listing the prefix and firing what is new) may\ntake before it counts as failed. Default: no limit on the whole\npoll; instead each listing page must arrive within\n`max(poll_interval_secs, 60)` seconds, so a stalled request fails\nwhile a long listing of a large prefix keeps going.",
+              "x-faucet-unit": "seconds"
+            },
+            "type": {
+              "type": "string",
+              "const": "object_arrival"
+            }
+          },
+          "required": [
+            "type",
+            "store"
+          ],
+          "description": "Fires when new objects appear under an object-store prefix, found by\nlisting the prefix on an interval."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "methods": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "HTTP methods the endpoint accepts. Default `[POST]`; must not be\nempty.",
+              "default": [
+                "POST"
+              ]
+            },
+            "dedupe_header": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Header whose value is used as the idempotency key (else per-request UUID).",
+              "default": null
+            },
+            "debounce_secs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Leading-edge debounce window in seconds: coalesce fires that arrive\nwithin this many seconds of the last accepted fire. Default 0 (off).",
+              "default": 0,
+              "x-faucet-unit": "seconds"
+            },
+            "content_types": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Request `Content-Type`s the endpoint accepts (media type, without\nparameters). Default `[application/json, application/*+json]`;\n`type/*` accepts any subtype, `type/*+suffix` any subtype ending in\n`+suffix`, and `*` anything. A form-encoded request, or one\nwithout a `Content-Type` that has a body, is refused unless listed.",
+              "default": [
+                "application/json",
+                "application/*+json"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "webhook"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "description": "Fires on an HTTP request to `/v1/triggers/{name}` on the server."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "queue": {
+              "$ref": "#/$defs/QueueSpec",
+              "description": "The queue whose depth is read."
+            },
+            "threshold": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Depth (messages waiting, or consumer-group lag) at which the\ntrigger fires. Default 1.",
+              "default": 1
+            },
+            "poll_interval_secs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Seconds between depth readings. Default 30.",
+              "default": 30,
+              "x-faucet-unit": "seconds"
+            },
+            "poll_timeout_secs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Longest one poll (reading the depth and firing) may take before it\ncounts as failed. Default: `max(poll_interval_secs, 60)`.",
+              "x-faucet-unit": "seconds"
+            },
+            "type": {
+              "type": "string",
+              "const": "queue_depth"
+            }
+          },
+          "required": [
+            "type",
+            "queue"
+          ],
+          "description": "Fires once each time a queue's depth rises to the threshold, and not\nagain until the depth has dropped below it."
+        }
+      ],
+      "description": "One configured trigger."
+    },
+    "PipelineRef": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        true
+      ],
+      "description": "A pipeline reference: a path to a config file, OR an inline config document.\nUntagged so YAML `config: ./x.yaml` and `config: { pipeline: … }` both parse."
+    },
+    "TemplateTrigger": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Template id."
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Version: a number or a channel. Default `stable`."
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Values for the template's `params:`. String values may use\n`${trigger.*}` tokens.",
+          "x-faucet-opaque": "template parameter value of any JSON type"
+        },
+        "sink": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "For a source template: the sink template to compose in."
+        },
+        "sink_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Version of the sink template: a number or a channel. Default `stable`."
+        },
+        "overlay": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "A registered deployment overlay."
+        },
+        "overlay_version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Version of the deployment overlay: a number or a channel. Default\n`stable`."
+        },
+        "allow_untested": {
+          "type": "boolean",
+          "description": "Run the template even when the resolved version's tests are not\n`passing` (#856). Each such run is labelled and audited."
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "description": "A registered template a trigger runs (`template:` on a trigger)."
+    },
+    "TenantSelector": {
+      "anyOf": [
+        {
+          "type": "string",
+          "description": "`\"all\"` — every tenant that is not suspended."
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Named tenants."
+        }
+      ],
+      "description": "Which tenants a fan-out or a scheduled trigger targets."
+    },
+    "RunTemplate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Run name template; `{field}` tokens resolve from trigger fields\n(`name`, `type`, `object_key`, `bucket`, `queue`, `depth`).",
+          "default": null
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Static labels merged with the auto-derived trigger labels.",
+          "default": {}
+        },
+        "timeout_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Per-run timeout in seconds.",
+          "default": null,
+          "x-faucet-unit": "seconds"
+        },
+        "selection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SelectionRequest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Run only some of the pipeline's (or template's) matrix rows (#741) —\ne.g. the cheap streams hourly and the heavy one nightly from two\ntriggers over one template."
+        },
+        "depends_on": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunDependencies"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Completion dependencies between the fired run's rows / streams\n(#960), added to the pipeline's or template's own `depends_on:`."
+        },
+        "pool": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The execution pool the fired runs go to (#957); wins over the\npipeline's or template's `pool:`."
+        }
+      },
+      "description": "Optional run-shaping applied to the enqueued run."
+    },
+    "SelectionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "select": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Row ids to run, exactly (bypasses the status gate).",
+          "default": []
+        },
+        "only": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Row-id globs to run (`act*`; bypasses the status gate).",
+          "default": []
+        },
+        "skip": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Row ids / globs removed last. A `mandatory` row needs an exact id.",
+          "default": []
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Narrow the eligible rows to those carrying any of these tags.",
+          "default": []
+        },
+        "status": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SourceStatus"
+          },
+          "description": "Status tiers added to the default eligible set (`mandatory`, `active`).",
+          "default": []
+        },
+        "include_parents": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IncludeParents"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether a selected row's missing `parent:` / `depends_on:` ancestors\nare pulled in: `off` (default — refuse), `eligible`, or `all`.",
+          "default": null
+        }
+      },
+      "description": "The wire form of a row selection (#741) — the `selection` object every\nrun-starting surface accepts (HTTP bodies, MCP arguments, trigger files,\nsuites). Mirrors the CLI flags one for one; every field is optional, and an\nempty object applies only the status gate."
+    },
+    "SourceStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "mandatory",
+          "description": "Always runs; cannot be narrowed out except by an explicit `--skip <id>`."
+        },
+        {
+          "type": "string",
+          "const": "active",
+          "description": "Runs by default (bare `faucet run`). The absent-default."
+        },
+        {
+          "type": "string",
+          "const": "available",
+          "description": "Ready, but opt-in: runs only when requested via `--status available`."
+        },
+        {
+          "type": "string",
+          "const": "draft",
+          "description": "Work-in-progress: runs only under `--status draft`."
+        },
+        {
+          "type": "string",
+          "const": "archived",
+          "description": "Retired, kept for history: runs only under `--status archived`."
+        }
+      ],
+      "description": "Readiness ladder for a matrix row's source (#371). A single ordered axis\nanswering \"when does this row run?\". Default (when absent) is [`Active`].\n\n[`Active`]: SourceStatus::Active"
+    },
+    "IncludeParents": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "off",
+          "description": "Include nothing automatically; a required ancestor missing from the run\nset is a hard, fail-fast error."
+        },
+        {
+          "type": "string",
+          "const": "eligible",
+          "description": "Include required ancestors whose resolved status is eligible; error if a\nrequired ancestor is parked (`available`/`draft`/`archived`)."
+        },
+        {
+          "type": "string",
+          "const": "all",
+          "description": "Include every required ancestor regardless of status (parked ancestors\npulled in too, with a warning); never errors on ancestors."
+        }
+      ],
+      "description": "Policy for pulling a selected row's `parent:` / `depends_on:` ancestors into\nthe run set when they are not independently selected (#377). The **only**\nmechanism that decides ancestor inclusion. Default [`Off`] (strict).\n\n[`Off`]: IncludeParents::Off"
+    },
+    "RunDependencies": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "description": "The wire form: row / stream id → the ids it waits for."
+    },
+    "StoreSpec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "bucket": {
+              "type": "string",
+              "description": "Bucket name."
+            },
+            "prefix": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Only objects whose key starts with this prefix are watched.\nDefault: the whole bucket.",
+              "default": null
+            },
+            "region": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "AWS region of the bucket. Default: the region the environment\nconfigures.",
+              "default": null
+            },
+            "endpoint": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Endpoint URL of an S3-compatible store, used in place of the AWS\nendpoint; plain HTTP is allowed for it.",
+              "default": null,
+              "x-faucet-format": "uri"
+            },
+            "type": {
+              "type": "string",
+              "const": "s3"
+            }
+          },
+          "required": [
+            "type",
+            "bucket"
+          ],
+          "description": "An S3 bucket, or one on an S3-compatible store."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bucket": {
+              "type": "string",
+              "description": "Bucket name."
+            },
+            "prefix": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Only objects whose name starts with this prefix are watched.\nDefault: the whole bucket.",
+              "default": null
+            },
+            "type": {
+              "type": "string",
+              "const": "gcs"
+            }
+          },
+          "required": [
+            "type",
+            "bucket"
+          ],
+          "description": "A Google Cloud Storage bucket."
+        }
+      ],
+      "description": "Object-store connection for `object_arrival`. Internally-tagged on `type`;\nvariant fields sit flat alongside `type`."
+    },
+    "ArrivalMode": {
+      "type": "string",
+      "enum": [
+        "per_object",
+        "batch"
+      ]
+    },
+    "StartAt": {
+      "type": "string",
+      "enum": [
+        "now",
+        "beginning"
+      ]
+    },
+    "QueueSpec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "description": "Redis connection URL (`redis://` or `rediss://`).",
+              "x-faucet-format": "uri"
+            },
+            "key": {
+              "type": "string",
+              "description": "Key of the list or stream."
+            },
+            "kind": {
+              "$ref": "#/$defs/RedisQueueKind",
+              "description": "Whether the key holds a `list` (the default) or a `stream`.",
+              "default": "list"
+            },
+            "type": {
+              "type": "string",
+              "const": "redis"
+            }
+          },
+          "required": [
+            "type",
+            "url",
+            "key"
+          ],
+          "description": "A Redis list or stream; the depth is its length."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "brokers": {
+              "type": "string",
+              "description": "Bootstrap servers, comma-separated `host:port`.",
+              "x-faucet-format": "host"
+            },
+            "topic": {
+              "type": "string",
+              "description": "Topic whose lag is measured."
+            },
+            "group": {
+              "type": "string",
+              "description": "Consumer group whose committed offsets the lag is measured from."
+            },
+            "type": {
+              "type": "string",
+              "const": "kafka"
+            }
+          },
+          "required": [
+            "type",
+            "brokers",
+            "topic",
+            "group"
+          ],
+          "description": "A Kafka topic; the depth is a consumer group's lag summed over the\ntopic's partitions."
+        }
+      ],
+      "description": "Queue connection for `queue_depth`. Internally-tagged on `type`;\nvariant fields sit flat alongside `type`."
+    },
+    "RedisQueueKind": {
+      "type": "string",
+      "enum": [
+        "list",
+        "stream"
+      ]
+    }
+  }
+}

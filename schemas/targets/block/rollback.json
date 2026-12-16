@@ -1,0 +1,31 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "enabled": {
+      "type": "boolean",
+      "description": "Master switch (default `true` when the block is present).",
+      "default": true
+    },
+    "journal": {
+      "type": "boolean",
+      "description": "Journal the before-image of every key an upsert / delete run touches,\nin the same transaction as the write (default `true`). Required to\nundo an upsert; an append run needs only the run-id column.",
+      "default": true
+    },
+    "keep_previous": {
+      "type": "boolean",
+      "description": "Keep the table an overwrite replaces as `<table>__faucet_prev` so the\noverwrite can be swapped back (default `true`).",
+      "default": true
+    },
+    "retain": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "description": "Undoable runs kept per row (default 10). The oldest run's journal rows\nand marker are dropped when a new run completes.",
+      "default": 10
+    }
+  },
+  "description": "Top-level `rollback:` block.",
+  "title": "RollbackSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema"
+}

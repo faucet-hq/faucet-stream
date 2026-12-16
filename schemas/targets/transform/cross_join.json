@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CrossJoinSpec",
+  "description": "User-facing `cross_join` config.",
+  "type": "object",
+  "properties": {
+    "arrays": {
+      "description": "Sibling array fields to cross (≥2). Each element is expected to be an\nobject; a scalar element is wrapped under the array's name.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "prefix": {
+      "description": "Prefix each produced column with its array name (`jobs` → `jobs_title`).\nAvoids collisions between arrays that share field names. Default `false`.",
+      "type": "boolean",
+      "default": false
+    },
+    "keep_parent": {
+      "description": "Keep the record's non-array scalar fields on every output row.\nDefault `true`.",
+      "type": "boolean",
+      "default": true
+    },
+    "on_empty": {
+      "description": "Behavior when a crossed array is empty. Default `skip`.",
+      "$ref": "#/$defs/OnEmpty",
+      "default": "skip"
+    },
+    "drop_arrays": {
+      "description": "Remove the source array fields from the output rows after expansion.\nDefault `true`.",
+      "type": "boolean",
+      "default": true
+    },
+    "max_product": {
+      "description": "Fail (rather than OOM) if a single record's cartesian product would\nexceed this many rows. Default [`DEFAULT_MAX_PRODUCT`].",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 10000
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "arrays"
+  ],
+  "$defs": {
+    "OnEmpty": {
+      "description": "What to do when one of the crossed arrays is empty for a given record.",
+      "oneOf": [
+        {
+          "description": "SQL `CROSS JOIN` semantics: an empty crossed array ⇒ the record produces\n**zero** rows.",
+          "type": "string",
+          "const": "skip"
+        },
+        {
+          "description": "`LEFT JOIN … ON true` semantics: an empty crossed array contributes a\nsingle `null` element, so the record still produces a (null-filled) row.",
+          "type": "string",
+          "const": "one_row"
+        }
+      ]
+    }
+  }
+}

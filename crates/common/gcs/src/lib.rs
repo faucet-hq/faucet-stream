@@ -28,13 +28,17 @@ use serde::{Deserialize, Serialize};
 pub enum GcsCredentials {
     /// Path to a service-account JSON key file on disk.
     ServiceAccountJsonFile {
+        /// Local path of the service-account JSON key file.
         #[schemars(extend("x-faucet-resource" = "path"))]
         path: String,
     },
     /// Service-account JSON key as an inline string. Useful for
     /// environment-variable injection via `${env:GCP_SA_JSON}` in CLI
     /// configs.
-    ServiceAccountJsonInline { json: String },
+    ServiceAccountJsonInline {
+        /// The full text of the service-account JSON key.
+        json: String,
+    },
     /// Application Default Credentials — honours
     /// `GOOGLE_APPLICATION_CREDENTIALS`, gcloud user creds, and the
     /// GCE/GKE metadata server, in that order.

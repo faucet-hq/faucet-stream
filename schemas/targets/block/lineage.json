@@ -1,0 +1,295 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "type": {
+      "$ref": "#/$defs/LineageKind",
+      "description": "Lineage format. Only `openlineage` in v1.",
+      "default": "openlineage"
+    },
+    "namespace": {
+      "type": "string",
+      "description": "OpenLineage namespace for the emitted job/datasets."
+    },
+    "transport": {
+      "$ref": "#/$defs/Transport",
+      "description": "Where events are sent."
+    },
+    "job_name": {
+      "type": "string",
+      "description": "Job-name template. `${name}` / `${row_id}` / `${now.*}` are resolved\nper matrix row at run time.",
+      "default": "${name}::${row_id}"
+    },
+    "parent_job": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ParentJob"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional parent job (orchestrator linkage).",
+      "default": null
+    },
+    "include_column_lineage": {
+      "type": "boolean",
+      "description": "Emit column-level lineage facets where the transform chain is mappable.",
+      "default": false
+    },
+    "include_schema_facet": {
+      "type": "boolean",
+      "description": "Emit dataset schema facets (inferred from a record sample).",
+      "default": false
+    },
+    "include_source_code_facet": {
+      "type": "boolean",
+      "description": "Emit the resolved config body as a SourceCode facet. Off by default —\nthe resolved config may contain secrets; enabling warns.",
+      "default": false
+    },
+    "emit_on": {
+      "$ref": "#/$defs/EmitOn",
+      "description": "Which lifecycle events to emit.",
+      "default": {
+        "start": true,
+        "running": false,
+        "complete": true,
+        "fail": true,
+        "abort": true
+      }
+    },
+    "sample_records": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "description": "Max records sampled for schema/column facets. Default 100.",
+      "default": 100
+    },
+    "heartbeat_interval": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "description": "RUNNING heartbeat interval. Default 30s; only used when `emit_on.running`.",
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    }
+  },
+  "required": [
+    "namespace",
+    "transport"
+  ],
+  "description": "Top-level `lineage:` block.",
+  "title": "LineageConfig",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "LineageKind": {
+      "type": "string",
+      "enum": [
+        "openlineage"
+      ]
+    },
+    "Transport": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "http"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "url": {
+                  "description": "URL events are POSTed to (the OpenLineage endpoint, typically\nending in `/api/v1/lineage`).",
+                  "type": "string",
+                  "x-faucet-resource": "url"
+                },
+                "timeout_secs": {
+                  "description": "Timeout of one POST, in seconds. Default 10.",
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "default": 10,
+                  "x-faucet-unit": "seconds"
+                },
+                "auth": {
+                  "description": "Credentials sent with each POST. Omit for an endpoint that needs none.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/HttpAuth"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "required": [
+                "url"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ],
+          "description": "POST each event to an OpenLineage HTTP endpoint (e.g. Marquez)."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "file"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Local file the events are appended to. Missing parent directories\nare created.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ],
+          "description": "Append each event as one JSON line to a local file."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "kafka"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "brokers": {
+                  "description": "Comma-separated `host:port` list of bootstrap brokers.",
+                  "type": "string",
+                  "x-faucet-resource": "url",
+                  "x-faucet-url-syntax": "url-list"
+                },
+                "topic": {
+                  "description": "Topic each event is produced to.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "brokers",
+                "topic"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ],
+          "description": "Produce each event as a JSON message to a Kafka topic.",
+          "x-faucet-follows-servers": true
+        }
+      ],
+      "description": "Lineage event transport.\n\nUses the project-wide `{ type, config: { … } }` shape (adjacently tagged),\nmatching connectors and the shared auth catalog. `deny_unknown_fields` is\nintentionally omitted — serde does not honor it on tagged enums (same as\n`faucet-core` auth, websocket, grpc)."
+    },
+    "HttpAuth": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bearer"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The bearer token.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ],
+          "description": "Send `Authorization: Bearer <token>`."
+        }
+      ],
+      "description": "HTTP transport auth. Same `{ type, config: { … } }` shape as connector auth\n(e.g. `{ type: bearer, config: { token: … } }`)."
+    },
+    "ParentJob": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "namespace": {
+          "type": "string",
+          "description": "Namespace of the parent job."
+        },
+        "name": {
+          "type": "string",
+          "description": "Name of the parent job."
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The parent's run id. Without it no parent facet is emitted.",
+          "default": null
+        }
+      },
+      "required": [
+        "namespace",
+        "name"
+      ],
+      "description": "Parent-job linkage (Airflow, Dagster, …)."
+    },
+    "EmitOn": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "type": "boolean",
+          "description": "Emit a `START` event when a run begins. Default `true`.",
+          "default": true
+        },
+        "running": {
+          "type": "boolean",
+          "description": "Emit `RUNNING` heartbeat events while a run is in progress, every\n`heartbeat_interval`. Default `false`.",
+          "default": false
+        },
+        "complete": {
+          "type": "boolean",
+          "description": "Emit a `COMPLETE` event when a run succeeds. Default `true`.",
+          "default": true
+        },
+        "fail": {
+          "type": "boolean",
+          "description": "Emit a `FAIL` event when a run fails. Default `true`.",
+          "default": true
+        },
+        "abort": {
+          "type": "boolean",
+          "description": "Emit an `ABORT` event when a run is cancelled. Default `true`.",
+          "default": true
+        }
+      },
+      "description": "Per-event emit toggles."
+    }
+  }
+}

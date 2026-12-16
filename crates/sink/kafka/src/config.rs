@@ -61,6 +61,7 @@ pub struct KafkaSinkConfig {
     /// partitions round-robin and log compaction cannot key on them. A path
     /// that resolves to nothing is handled per [`Self::on_key_error`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub key_path: Option<String>,
     /// JSONPath to an explicit destination partition for each message. The
     /// match must be an integer in `0..=i32::MAX`; anything else fails the
@@ -68,6 +69,7 @@ pub struct KafkaSinkConfig {
     /// librdkafka pick the partition from the key (or round-robin when there
     /// is no key), which is almost always what you want.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub partition_path: Option<String>,
     /// JSONPath to a flat JSON object whose entries become Kafka message
     /// headers (values are stringified). Unset by default.
@@ -83,6 +85,7 @@ pub struct KafkaSinkConfig {
     /// strictness: a header map the operator asked for and did not get is not
     /// something to paper over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub headers_path: Option<String>,
     /// What to do when [`Self::key_path`] resolves to nothing for a record:
     /// `fail` (default) aborts the batch with [`FaucetError::Sink`], `skip`
@@ -155,6 +158,7 @@ pub struct KafkaSinkConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub message_timeout: Duration,
     /// Hard ceiling on records enqueued but not yet confirmed delivered
     /// inside one [`Sink::write_batch`](faucet_core::Sink::write_batch) call.
@@ -177,6 +181,7 @@ pub struct KafkaSinkConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub queue_full_backoff: Duration,
     /// How many times to retry a `QueueFull` send before failing the batch.
     /// Defaults to 3; `0` fails on the first `QueueFull`. `QueueFull` means
@@ -279,6 +284,7 @@ pub enum KafkaSinkTopic {
     FromPath {
         /// JSONPath to the topic name (first match wins). A record whose path
         /// does not resolve fails the batch. Must not be blank.
+        #[schemars(extend("x-faucet-format" = "jsonpath"))]
         path: String,
         /// Let records name internal topics (names starting with `__`, such
         /// as `__consumer_offsets`). Off by default: such a record fails its

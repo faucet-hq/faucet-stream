@@ -83,7 +83,9 @@ warning. `strict: true` fails the run on such a file instead. An explicit
 A directory mixing formats reads in one run. Avro files are resolved against
 the first Avro file's schema, or against `avro.schema` when you set it. A later
 file whose schema cannot be resolved against it fails with an error naming both
-files. Parquet and ORC files must share one schema, and a mismatch likewise
+files. When the reader schema is inferred, the source refuses a later Avro file
+before emitting its rows if schema resolution could discard a field at any
+depth. Parquet and ORC files must share one schema, and a mismatch likewise
 names both files. For local Parquet files the schemas are compared from the
 footers before any row is read, so a mismatch in a late file never leaves
 earlier files half-delivered.

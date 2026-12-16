@@ -6,11 +6,15 @@ use serde::{Deserialize, Serialize};
 
 /// How to map JSON records to table columns.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("x-faucet-union" = "external"))]
 #[serde(rename_all = "snake_case")]
 pub enum PostgresColumnMapping {
     /// Insert each record as a single `jsonb` column. The column name
     /// defaults to `"data"` but can be overridden.
-    Jsonb { column: String },
+    Jsonb {
+        /// Name of the `jsonb` column each record is written to.
+        column: String,
+    },
     /// Map top-level JSON keys directly to table columns.
     /// Only keys that match existing columns are inserted; extra keys are ignored.
     AutoMap,
@@ -141,6 +145,7 @@ pub struct PostgresSinkConfig {
     /// idle-eviction by a NAT or load balancer) otherwise leaves the write
     /// waiting forever, and a scheduled or served run stuck in "running".
     #[serde(default = "default_write_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub write_timeout_secs: u64,
     /// How a string written to a binary column (`BLOB`/`VARBINARY`/`bytea`)
     /// becomes bytes: `base64` (default) decodes every value — the form every

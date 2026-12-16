@@ -42,12 +42,14 @@ pub struct ScheduleSpec {
     /// Optional per-run time limit (seconds). A run exceeding this is
     /// cancelled at its next page boundary and counts as a failed run.
     #[serde(default)]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub run_timeout_secs: Option<u64>,
 
     /// Seconds a cancelled run (SIGTERM/SIGINT or `run_timeout_secs`) gets to
     /// stop at a page boundary and flush before it is aborted. Default 30
     /// (matches Kubernetes' default termination grace).
     #[serde(default = "default_shutdown_grace_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub shutdown_grace_secs: u64,
 }
 

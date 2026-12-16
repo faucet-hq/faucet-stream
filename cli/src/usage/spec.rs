@@ -18,6 +18,7 @@ pub struct UsageSpec {
     /// `pricing:` (inline wins). Relative to the config file's directory (the
     /// working directory for a config with no file, such as a submitted one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "path"))]
     pub pricing_file: Option<String>,
     /// Inline pricing overrides. Any field left unset keeps the shipped
     /// default.
@@ -91,14 +92,23 @@ impl Default for PricingSpec {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PricingOverrides {
+    /// ISO 4217 code the rates are in. Informational: no conversion is done.
+    /// Default `USD`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub currency: Option<String>,
+    /// Price per GB of data leaving the source's cloud, applied to the
+    /// estimated bytes read unless source and sink are both local files.
+    /// Default 0 (not charged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_per_gb: Option<f64>,
+    /// Object storage request prices, per 1,000 requests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_storage: Option<ObjectStorageOverrides>,
+    /// Warehouse compute prices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warehouse: Option<WarehouseOverrides>,
+    /// What a hosted ELT service priced per row would charge for the same
+    /// records written, per million rows. Default 15.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted_elt_per_million_rows: Option<f64>,
 }
@@ -106,8 +116,10 @@ pub struct PricingOverrides {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectStorageOverrides {
+    /// Price per 1,000 read requests (get, head). Default 0.0004.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_per_1k_requests: Option<f64>,
+    /// Price per 1,000 write requests (put, post, copy, list). Default 0.005.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_per_1k_requests: Option<f64>,
 }
@@ -115,10 +127,14 @@ pub struct ObjectStorageOverrides {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WarehouseOverrides {
+    /// BigQuery on-demand analysis, per TiB of bytes billed or processed.
+    /// Default 6.25.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bigquery_per_tib_scanned: Option<f64>,
+    /// BigQuery streaming inserts, per GiB streamed. Default 0.05.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bigquery_streaming_per_gib: Option<f64>,
+    /// Snowflake, per credit (when a connector reports `credits`). Default 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snowflake_per_credit: Option<f64>,
 }

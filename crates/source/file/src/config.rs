@@ -97,6 +97,7 @@ pub struct FileSourceConfig {
     /// Skip files modified less than this many seconds ago — files still
     /// being written. They are read by a later run once they settle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub stable_for_secs: Option<u64>,
     /// Refuse (instead of skipping with a warning) a file whose extension
     /// names no format under `format: auto`.
@@ -127,11 +128,13 @@ pub struct FileSourceConfig {
     pub http_retries: u32,
     /// Seconds to wait for an HTTP connection to open. A timeout is retried.
     #[serde(default = "default_http_connect_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub http_connect_timeout_secs: u64,
     /// Seconds an HTTP response may go without sending a byte — waiting for
     /// the headers or mid-body. A timeout before the body starts is retried;
     /// one mid-body fails the file.
     #[serde(default = "default_http_read_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub http_read_timeout_secs: u64,
     /// CSV dialect, used for CSV files.
     #[serde(default)]

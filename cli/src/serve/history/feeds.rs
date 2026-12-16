@@ -330,6 +330,7 @@ pub struct DedupeSpec {
     pub header: Option<String>,
     /// A path into a JSON event that holds its key (`id`, `event.id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub body_path: Option<String>,
     /// How long a key is remembered. Default 24h.
     #[serde(default = "default_dedupe_window")]
@@ -462,6 +463,7 @@ pub struct DeliverySpec {
     pub pool: Option<String>,
     /// Per-run timeout in seconds. Default 3600.
     #[serde(default = "default_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub timeout_secs: u64,
     /// Static labels added to every run.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -495,6 +497,7 @@ pub struct DeliveryTemplate {
     pub version: Option<String>,
     /// Values for the template's `params:`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-faucet-opaque" = "template parameter value of any JSON type"))]
     pub params: BTreeMap<String, serde_json::Value>,
     /// For a source template: the sink template to compose in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -575,6 +578,7 @@ pub struct FlushSpec {
     pub max_age: Span,
     /// Shortest gap between two runs. Default 10s.
     #[serde(default = "default_min_interval")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub min_interval: Span,
 }
 

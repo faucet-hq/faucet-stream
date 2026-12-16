@@ -1,0 +1,191 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "string",
+      "description": "Contract version, e.g. `\"1.0.0\"`. Required and non-empty. Carried\ninto breach errors, DLQ envelopes, and every export format so\nproducers and consumers can pin the promise they agreed on.\nRecommendation: bump the major version on breaking changes (removing\na field, narrowing a type) and the minor version on additive ones."
+    },
+    "description": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Human-readable description of the dataset this contract covers."
+    },
+    "owner": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Owning team or person (documentation metadata; carried into exports)."
+    },
+    "on_breach": {
+      "$ref": "#/$defs/OnBreach",
+      "description": "Breach policy: `fail` (default) aborts the run, `quarantine` routes\nbreaching records to the DLQ (a `dlq:` block is required), `warn`\nlogs + counts but writes everything.",
+      "default": "fail"
+    },
+    "allow_extra_fields": {
+      "type": "boolean",
+      "description": "When `false`, a top-level key not declared in `fields` is a breach\n(`extra_field`). Default `true` — additive fields are allowed.",
+      "default": true
+    },
+    "fields": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FieldContract"
+      },
+      "description": "The promised top-level fields. Must be non-empty; names must be unique."
+    }
+  },
+  "required": [
+    "version",
+    "fields"
+  ],
+  "description": "The `contract:` config block: a declarative, versioned schema + semantic\ncontract for a pipeline's output, enforced per page after transforms and\nquality checks and before the sink write.",
+  "title": "ContractSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "OnBreach": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "Surface [`FaucetError::ContractViolation`](crate::FaucetError::ContractViolation)\non the first breach and fail the run (default — a contract is a\npromise, so silent divergence is the worst outcome)."
+        },
+        {
+          "type": "string",
+          "const": "quarantine",
+          "description": "Route breaching records to the DLQ; write the rest. Requires a DLQ."
+        },
+        {
+          "type": "string",
+          "const": "warn",
+          "description": "Log + count breaches, but write every record unchanged."
+        }
+      ],
+      "description": "What to do when a record breaches the contract. Contract-level (not\nper-field): a contract is a single versioned promise, so one policy\ngoverns every rule in it."
+    },
+    "FieldContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Top-level field name (contracts describe the output's top-level shape;\nnested objects are typed as `object`)."
+        },
+        "type": {
+          "$ref": "#/$defs/ContractFieldType",
+          "description": "Declared type. `integer` means a JSON number with no fractional part;\n`number` accepts any JSON number."
+        },
+        "required": {
+          "type": "boolean",
+          "description": "When `true` (default) the field must be present in every record.\nA non-required field that is absent skips all other checks.",
+          "default": true
+        },
+        "nullable": {
+          "type": "boolean",
+          "description": "When `true`, an explicit JSON `null` is allowed (and skips the\ntype/constraint checks). Default `false`.",
+          "default": false
+        },
+        "enum": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": true,
+          "description": "Allowed values (exact JSON equality). Must be non-empty when present,\nand every value must match the declared `type`. Use `nullable` for\nnull — `null` is not allowed inside `enum`.",
+          "x-faucet-opaque": "allowed values of the field's declared type"
+        },
+        "pattern": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Regex the value must match. `string` fields only."
+        },
+        "min": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "Minimum numeric value (inclusive). `integer`/`number` fields only."
+        },
+        "max": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "description": "Maximum numeric value (inclusive). `integer`/`number` fields only."
+        },
+        "min_length": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Minimum string length in characters (inclusive). `string` fields only."
+        },
+        "max_length": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0,
+          "description": "Maximum string length in characters (inclusive). `string` fields only."
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Column description (documentation metadata; carried into exports)."
+        }
+      },
+      "required": [
+        "name",
+        "type"
+      ],
+      "description": "One promised top-level field: its type plus optional semantic constraints."
+    },
+    "ContractFieldType": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "string",
+          "description": "JSON string."
+        },
+        {
+          "type": "string",
+          "const": "integer",
+          "description": "JSON number with no fractional part (fits `i64`/`u64` as parsed)."
+        },
+        {
+          "type": "string",
+          "const": "number",
+          "description": "Any JSON number (integer or float)."
+        },
+        {
+          "type": "string",
+          "const": "boolean",
+          "description": "JSON boolean."
+        },
+        {
+          "type": "string",
+          "const": "object",
+          "description": "JSON object. Nested shapes are treated as one opaque column — a\ncontract describes the top-level output shape, matching the\nschema-drift convention."
+        },
+        {
+          "type": "string",
+          "const": "array",
+          "description": "JSON array."
+        }
+      ],
+      "description": "Declared type of a contract field."
+    }
+  }
+}

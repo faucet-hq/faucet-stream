@@ -3407,6 +3407,10 @@ pub struct SchemaArgs {
     /// List every valid schema target and exit, instead of printing a schema.
     #[arg(long)]
     pub list: bool,
+    /// With `--list`: print every concrete target (each connector, transform,
+    /// state store and block by name) as a JSON array.
+    #[arg(long, requires = "list")]
+    pub json: bool,
 }
 
 /// Schema subcommand target — which connector or system component to describe.
@@ -3435,8 +3439,19 @@ pub enum SchemaTarget {
         #[arg(add = ArgValueCandidates::new(completions::transform_candidates))]
         name: String,
     },
+    /// JSON Schema for a state store's `config` (`file`, `memory`, `redis`,
+    /// `postgres`).
+    State {
+        /// State store kind. Run `faucet list` to see what is compiled in.
+        name: String,
+    },
     /// JSON Schema for the DLQ (Dead Letter Queue) specification.
     Dlq,
+    /// JSON Schema for the top-level `delivery:` setting.
+    Delivery,
+    /// JSON Schema for the `schema:` (schema-drift policy) block.
+    #[command(name = "schema")]
+    SchemaDrift,
     /// JSON Schema for the top-level `verify:` (content verification) block.
     Verify,
     /// JSON Schema for the top-level `rollback:` (undoable runs) block.
@@ -3764,6 +3779,12 @@ pub struct ConformanceArgs {
     /// this binary (its schema would be missing from the export).
     #[arg(long, requires = "export")]
     pub require_all: bool,
+    /// Check every compiled-in connector's config schema (plugins included)
+    /// against the schema quality rules instead of scoring: typed fields,
+    /// descriptions, discriminated unions, unit and format hints. NAME,
+    /// `--kind` and `--json` apply; the exit code is the finding count.
+    #[arg(long, conflicts_with_all = ["matrix", "export", "min_tier"])]
+    pub schema: bool,
 }
 
 /// `faucet search` arguments.

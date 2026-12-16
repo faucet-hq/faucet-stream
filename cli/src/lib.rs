@@ -225,6 +225,9 @@ pub fn run_main(registry: PluginRegistry) -> std::process::ExitCode {
             Err(CliError::DoctorFailed { failed }) => ExitCode::from(failed.min(255) as u8),
             Err(CliError::TestsFailed { failed }) => ExitCode::from(failed.min(255) as u8),
             Err(CliError::BackfillFailed { failed }) => ExitCode::from(failed.min(255) as u8),
+            Err(CliError::SchemaQualityFailed { findings }) => {
+                ExitCode::from(findings.clamp(1, 255) as u8)
+            }
             // `verify` printed its report; the exit code is the differing-key
             // count. A blocked `rollback` exits with the conflict count.
             Err(CliError::PolicyViolations { violations }) => {

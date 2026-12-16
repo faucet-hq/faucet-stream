@@ -117,6 +117,7 @@ pub struct IcebergSourceConfig {
     /// time (for tests and diagnosis). Ignored for credentials the catalog did
     /// not vend.
     #[serde(default = "default_credential_refresh_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub credential_refresh_secs: u64,
 }
 

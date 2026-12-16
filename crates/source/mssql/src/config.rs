@@ -45,6 +45,7 @@ pub enum MssqlReplication {
         column: String,
         /// Lower bound (inclusive) used on the first run, before any bookmark
         /// is stored.
+        #[schemars(extend("x-faucet-opaque" = "cursor lower bound of any JSON type"))]
         initial_value: Value,
     },
 }
@@ -61,6 +62,7 @@ pub struct MssqlSourceConfig {
     pub query: String,
     /// Positional bind parameters for the query (`@P1`…`@Pn`). Defaults to empty.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "bind value of any JSON type"))]
     pub params: Vec<Value>,
     /// Maximum pooled connections. Defaults to 10.
     #[serde(default = "default_max_connections")]
@@ -71,6 +73,7 @@ pub struct MssqlSourceConfig {
     pub batch_size: usize,
     /// Per-query timeout in seconds (`0` disables). Defaults to 300.
     #[serde(default = "default_statement_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub statement_timeout_secs: u64,
     /// Replication mode. Defaults to [`MssqlReplication::Full`].
     #[serde(default)]

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RedactConfig",
+  "type": "object",
+  "properties": {
+    "fields": {
+      "description": "Top-level field names to overwrite with `mask`.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "mask": {
+      "description": "Replacement value. Default: the string `\"***\"`.",
+      "default": "***",
+      "x-faucet-opaque": "replacement value of any JSON type"
+    }
+  },
+  "required": [
+    "fields"
+  ]
+}

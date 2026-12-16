@@ -1,0 +1,238 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MysqlCdcSourceConfig",
+  "description": "Configuration for the MySQL CDC (binlog) source.",
+  "type": "object",
+  "properties": {
+    "connection_url": {
+      "description": "Connection URL, e.g. `mysql://repl:pass@host:3306/db`.",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "server_id": {
+      "description": "Replica server id. **Required** and must be unique across all replicas.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "include_tables": {
+      "description": "Optional client-side allowlist of `db.table` names. Empty = all tables.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "exclude_tables": {
+      "description": "Optional client-side blocklist of `db.table` names (allowlist wins).",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "start_position": {
+      "description": "Start position on a fresh run (ignored once a bookmark exists).",
+      "$ref": "#/$defs/StartPosition",
+      "default": {
+        "type": "current"
+      }
+    },
+    "include_columns": {
+      "description": "Emit the pre-image (`before`) on updates/deletes. Default true.",
+      "type": "boolean",
+      "default": true
+    },
+    "emit_schema_changes": {
+      "description": "Emit DDL statements as `{op:\"ddl\"}` records. Default false.",
+      "type": "boolean",
+      "default": false
+    },
+    "tls": {
+      "description": "TLS settings for the replication connection. Default `disable`.",
+      "$ref": "#/$defs/CdcTls",
+      "default": {
+        "mode": "disable"
+      }
+    },
+    "idle_timeout": {
+      "description": "Terminator: end the fetch cycle after this much quiet. Default 30s.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "max_staged_records": {
+      "description": "Max records buffered for a single in-progress transaction before abort.\nDefaults to 1,000,000; `null` = unbounded. Also caps the rows held\nbehind an undecided XA transaction, which default to 1,000,000 when this\nis `null`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000000,
+      "x-faucet-caller-max": 1000000
+    },
+    "batch_size": {
+      "description": "Advisory per-page record count. `0` = accumulate all txns into one page.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "connection_url",
+    "server_id"
+  ],
+  "$defs": {
+    "StartPosition": {
+      "description": "Where to start reading the binlog on a fresh run (no persisted bookmark).",
+      "oneOf": [
+        {
+          "description": "Start at the server's current binlog position (skip history). Default.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "current"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Start at the earliest available binlog (errors if purged at open).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "earliest"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Start after a specific executed GTID set.",
+          "type": "object",
+          "properties": {
+            "value": {
+              "description": "The executed GTID set, e.g. `<server-uuid>:1-100`.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "gtid_set"
+            }
+          },
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "Start at an explicit binlog file + position.",
+          "type": "object",
+          "properties": {
+            "file": {
+              "description": "Binlog file name on the server, e.g. `mysql-bin.000003`.",
+              "type": "string",
+              "x-faucet-format": "name"
+            },
+            "pos": {
+              "description": "Byte offset in that file.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "file_pos"
+            }
+          },
+          "required": [
+            "type",
+            "file",
+            "pos"
+          ]
+        }
+      ]
+    },
+    "CdcTls": {
+      "description": "TLS configuration for the binlog replication connection.",
+      "oneOf": [
+        {
+          "description": "No TLS (default, back-compatible). Credentials + row data travel cleartext.",
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "disable"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "description": "Require TLS but do not verify the server certificate.",
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "const": "require"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "description": "Require TLS and verify the chain against `ca_path` (or system roots).",
+          "type": "object",
+          "properties": {
+            "ca_path": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-faucet-resource": "path"
+            },
+            "mode": {
+              "type": "string",
+              "const": "verify_ca"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        },
+        {
+          "description": "Require TLS and verify both the chain and the hostname.",
+          "type": "object",
+          "properties": {
+            "ca_path": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-faucet-resource": "path"
+            },
+            "mode": {
+              "type": "string",
+              "const": "verify_full"
+            }
+          },
+          "required": [
+            "mode"
+          ]
+        }
+      ]
+    }
+  }
+}

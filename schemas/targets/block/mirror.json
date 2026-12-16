@@ -1,0 +1,475 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "mode": {
+      "$ref": "#/$defs/ReplicationMode",
+      "description": "Replication strategy. Only `snapshot_then_cdc` is available in v1."
+    },
+    "snapshot": {
+      "$ref": "#/$defs/SnapshotSpec",
+      "description": "One-time bulk-read source used to back-fill the destination before CDC."
+    },
+    "continuous": {
+      "type": "boolean",
+      "description": "After the snapshot completes, keep streaming CDC until SIGTERM/SIGINT.\nWhen `false`, drain CDC once and exit (useful for tests / batch runs).",
+      "default": true
+    },
+    "tables": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TablesSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Mirror a **set of tables** over one change stream (#731) instead of the\nsingle table `pipeline.source` / `snapshot.source` describe. The table\nset comes from the snapshot source's `discover()`, filtered by these\nglobs; each table gets its own snapshot → CDC handoff, state key and\ndestination."
+    },
+    "per_table": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/TableOverride"
+      },
+      "description": "Per-table overrides keyed by the discovered table name (e.g.\n`public.orders`). Requires `tables`."
+    }
+  },
+  "required": [
+    "mode",
+    "snapshot"
+  ],
+  "description": "Top-level `mirror:` block (alias `replication:`).",
+  "title": "ReplicationSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "ReplicationMode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "snapshot_then_cdc",
+          "description": "Capture the CDC position, bulk-snapshot the table, then stream CDC from\nthat position. Pair with `write_mode: upsert` for a true mirror."
+        }
+      ],
+      "description": "Replication strategy discriminator."
+    },
+    "SnapshotSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/ConnectorSpec",
+          "description": "Bulk-read source connector (e.g. `postgres` running `SELECT * FROM t`).\nIn a multi-table mirror this is the connection template: discovery\nruns against it and each table's selection is merged over it."
+        },
+        "concurrency": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Tables snapshotted in parallel (multi-table mirror only).",
+          "default": 4
+        },
+        "shards": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "description": "Split each table's snapshot into this many primary-key ranges read in\nparallel (multi-table mirror only; needs a single-column integer key\nand a source that supports `shard:`). `0` / `1` reads the table whole.",
+          "default": 0
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "description": "The one-time snapshot source (a non-CDC bulk reader of the same upstream DB)."
+    },
+    "ConnectorSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Connector type — matches the suffix of the underlying crate\n(e.g. `rest` for `faucet-source-rest`)."
+        },
+        "config": {
+          "description": "Connector-specific config object. Passed through verbatim to the\nconnector's `serde::Deserialize` impl.",
+          "default": {},
+          "x-faucet-opaque": "connector config; its fields depend on the connector type"
+        },
+        "transforms": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/TransformSpec"
+          },
+          "description": "Transforms bound to this source template. Applied after `T_pipeline`\nand before `T_row` for every matrix row that resolves to this template.\nRejected at expand time when this `ConnectorSpec` is used as a sink.",
+          "default": null
+        },
+        "inherit_transforms": {
+          "type": "boolean",
+          "description": "When `false`, drops upstream `T_pipeline` transforms for every matrix\nrow that resolves to this source template. Default `true`. Rejected\nat expand time on sinks.",
+          "default": true
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Readiness ladder for the *source* side of a row (#371). Governs whether\na row runs by default. Deep-merges from template → row `source` override\nlike any scalar. `None` resolves to the built-in default (`active`).\nMeaningful only on source templates; ignored on sinks."
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Free-form classification tags for the *source* template (#376).\nUnion-merged (not replaced) with a matrix row's own `tags:` to form the\nrow's effective tag set. Meaningful only on source templates; ignored on\nsinks. Validated at expand time (charset `^[a-z0-9][a-z0-9_-]*$`)."
+        },
+        "complete_for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompletenessClaim"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "**Completeness claim** for scoped cleanup (#478). Meaningful only on\nsource templates; rejected at expand time on sinks — only a source knows\nwhether a fetch returned every record for a scope."
+        },
+        "attributes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Destination attributes a data-flow policy (#702) reasons about —\n`residency: eu`, `environment: prod`, `region: eu-west-1`, … Free-form\nstring pairs; a policy rule's `require` / `when.sink` names them.\nMeaningful on sinks (a sink template carries them for every row that\nresolves to it; a matrix row's `sink.attributes` adds or overrides)."
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "description": "A `{ type, config }` block, the universal shape for both sources and sinks.\n\nSource templates may additionally carry `transforms:` and\n`inherit_transforms:`. Both are rejected on sink templates at expand time."
+    },
+    "TransformSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "Transform identifier, e.g. `flatten`, `select`, `rename_field`, `cast`,\n`filter`, `explode`, `sql`. `faucet list` prints every transform this\nbuild supports and `faucet schema transform <name>` its config schema."
+        },
+        "config": {
+          "description": "Transform-specific config object (e.g. `{ separator: \"__\" }` for flatten).",
+          "default": {},
+          "x-faucet-opaque": "transform config; its fields depend on the transform type"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "description": "A single transform declaration."
+    },
+    "SourceStatus": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "mandatory",
+          "description": "Always runs; cannot be narrowed out except by an explicit `--skip <id>`."
+        },
+        {
+          "type": "string",
+          "const": "active",
+          "description": "Runs by default (bare `faucet run`). The absent-default."
+        },
+        {
+          "type": "string",
+          "const": "available",
+          "description": "Ready, but opt-in: runs only when requested via `--status available`."
+        },
+        {
+          "type": "string",
+          "const": "draft",
+          "description": "Work-in-progress: runs only under `--status draft`."
+        },
+        {
+          "type": "string",
+          "const": "archived",
+          "description": "Retired, kept for history: runs only under `--status archived`."
+        }
+      ],
+      "description": "Readiness ladder for a matrix row's source (#371). A single ordered axis\nanswering \"when does this row run?\". Default (when absent) is [`Active`].\n\n[`Active`]: SourceStatus::Active"
+    },
+    "CompletenessClaim": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scope": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "The scope this fetch is authoritative for, keyed by **destination**\ncolumn names — the `DELETE` runs against destination columns, and a\ntransform chain may rename fields between source and sink. Values may\ncarry `${parent.path}` / `${now.*}` tokens, resolved per invocation like\nany other config value.",
+          "x-faucet-opaque": "destination column value of any JSON type"
+        },
+        "on_missing": {
+          "$ref": "#/$defs/OnMissing",
+          "description": "What to do about destination rows inside `scope` that this run did not\nwrite. Defaults to `ignore`, so adding a claim can never start deleting\ndata on its own.",
+          "default": "ignore"
+        }
+      },
+      "required": [
+        "scope"
+      ],
+      "description": "\"For these column values, this fetch returns *all* the records\" (#478).\n\nDeclared on the source because a sink sees a page and cannot tell a complete\nset from page 1 of 3. The claim alone never deletes anything: `on_missing`\ndefaults to `ignore`, so acting on it is a separate, explicit opt-in."
+    },
+    "OnMissing": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "ignore",
+          "description": "Leave them alone. The claim is recorded but inert (default)."
+        },
+        {
+          "type": "string",
+          "const": "delete",
+          "description": "Delete them — the only way an incremental sync can remove records that\nwere deleted at the source."
+        }
+      ],
+      "description": "Action for destination rows inside a completeness scope that a run did not\nwrite (#478)."
+    },
+    "TablesSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "include": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Globs (`*` any run, `?` one character) over the discovered table names.\nDefault `[\"*\"]` — every table the snapshot source discovers.",
+          "default": [
+            "*"
+          ]
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Globs removing tables from `include`.",
+          "default": []
+        },
+        "new_tables": {
+          "$ref": "#/$defs/NewTables",
+          "description": "What to do with a matching table created after the mirror started.",
+          "default": "follow"
+        },
+        "discover_interval_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "How often (seconds) to re-run discovery to notice created and dropped\ntables. A change record for an unknown matching table also triggers\nit. `0` disables the periodic check.",
+          "default": 300,
+          "x-faucet-unit": "seconds"
+        },
+        "without_primary_key": {
+          "$ref": "#/$defs/WithoutPrimaryKey",
+          "description": "A table with no primary key: `refuse` it (reported in status, never\nmirrored) or mirror it `append`-only.",
+          "default": "refuse"
+        },
+        "destination": {
+          "description": "Sink-config patch that points the destination at one table, merged over\n`pipeline.sink.config`. String values may use `{table}` (the full\ndiscovered name), `{table_name}` (its last segment) and `{schema}`\n(everything before the last `.`). Defaults per sink kind\n(`table_name: \"{table_name}\"` for SQL sinks, `table_id` for BigQuery,\n`collection` for MongoDB, `index` for Elasticsearch).",
+          "x-faucet-opaque": "partial sink config; its keys depend on the sink connector"
+        },
+        "on_table_error": {
+          "$ref": "#/$defs/OnTableError",
+          "description": "A table whose pipeline keeps failing: `pause` it (explicit status, the\nrest of the stream continues, re-snapshotted after\n`retry_paused_secs`) or `fail` the whole mirror.",
+          "default": "pause"
+        },
+        "max_table_failures": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Consecutive failed stream cycles before a table is paused.",
+          "default": 3
+        },
+        "retry_paused_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Seconds before a paused table is re-snapshotted and rejoins. `0` keeps\nit paused until the mirror restarts.",
+          "default": 300,
+          "x-faucet-unit": "seconds"
+        },
+        "lag_warning_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "A table whose last applied change is older than this (seconds) while\nothers advance is reported as lagging and logged as a warning — it is\nholding the shared stream's resume position back.",
+          "default": 300,
+          "x-faucet-unit": "seconds"
+        }
+      },
+      "description": "The table set of a multi-table mirror (`mirror.tables`, #731)."
+    },
+    "NewTables": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "follow",
+          "description": "Snapshot a newly created matching table at the current position, then\nroute its changes (default)."
+        },
+        {
+          "type": "string",
+          "const": "ignore",
+          "description": "Mirror only the tables that matched when the mirror first started."
+        }
+      ],
+      "description": "`mirror.tables.new_tables`."
+    },
+    "WithoutPrimaryKey": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "refuse",
+          "description": "Do not mirror the table; report it as `refused` (default)."
+        },
+        {
+          "type": "string",
+          "const": "append",
+          "description": "Mirror it with `write_mode: append` (updates and deletes append rows)."
+        }
+      ],
+      "description": "`mirror.tables.without_primary_key`."
+    },
+    "OnTableError": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "pause",
+          "description": "Pause the failing table and keep mirroring the rest (default)."
+        },
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "Stop the whole mirror with the table's error."
+        }
+      ],
+      "description": "`mirror.tables.on_table_error`."
+    },
+    "TableOverride": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Upsert key; defaults to the discovered primary key."
+        },
+        "write_mode": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Destination write mode (`append` / `upsert` / `delete`); defaults to\nthe sink template's, else `upsert` on a keyed table."
+        },
+        "sink": {
+          "description": "Extra sink-config patch for this table (merged after `destination`).",
+          "x-faucet-opaque": "partial sink config; its keys depend on the sink connector"
+        },
+        "snapshot": {
+          "description": "Snapshot-source config patch for this table (merged after the\ndiscovered selection, e.g. a narrower `query`).",
+          "x-faucet-opaque": "partial source config; its keys depend on the snapshot source connector"
+        },
+        "schema_drift": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaDriftSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Schema-drift policy for this table, replacing the top-level `schema:`."
+        }
+      },
+      "description": "One entry of `mirror.per_table`."
+    },
+    "SchemaDriftSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "on_drift": {
+          "$ref": "#/$defs/OnDrift",
+          "description": "Policy applied when drift is detected.",
+          "default": "warn"
+        },
+        "allow_type_widening": {
+          "type": "boolean",
+          "description": "Whether a lossless widening counts as evolvable (vs incompatible).\nOnly consulted by `evolve`. Default: true.",
+          "default": true
+        },
+        "on_incompatible": {
+          "$ref": "#/$defs/OnIncompatible",
+          "description": "`evolve` only: action for an incompatible residue. Default: fail.",
+          "default": "fail"
+        },
+        "relax_nullability_on_missing": {
+          "type": "boolean",
+          "description": "`evolve` only: whether the **absence** of a destination `NOT NULL`\ncolumn from a page may drop that column's `NOT NULL` constraint.\n\nDefault `false`: a column merely omitted from one batch is *not*\nevidence the column is genuinely optional (a transient/partial page\nomits it just as readily as a real schema change), so auto-relaxing\nwould silently and irreversibly weaken the destination's integrity\n(issue #194 / F28). When `false`, an omitted required column is left\nuntouched — a page that genuinely lacks a required value then fails\nloudly at write time rather than degrading the schema. Set `true` only\nwhen you deliberately want missing-column omission to relax the\nconstraint. Nullability relaxation driven by an *observed* null value\nin a present column (a widening that adds `null`) is unaffected by this\nflag — that is evidence-based, not omission-based.",
+          "default": false
+        }
+      },
+      "description": "User-facing `schema:` config block (pipeline level)."
+    },
+    "OnDrift": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "warn",
+          "description": "Detect + emit a metric and a one-shot log; write the page unchanged."
+        },
+        {
+          "type": "string",
+          "const": "evolve",
+          "description": "Apply additive/widening DDL to the destination, then write."
+        },
+        {
+          "type": "string",
+          "const": "ignore",
+          "description": "Drop unknown (non-destination) fields from every record; write the rest."
+        },
+        {
+          "type": "string",
+          "const": "quarantine",
+          "description": "Route the records that exhibit the drift to the DLQ; write the rest."
+        },
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "Raise `FaucetError::SchemaDrift` and abort."
+        }
+      ],
+      "description": "What to do when drift is detected."
+    },
+    "OnIncompatible": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "Abort the run (default)."
+        },
+        {
+          "type": "string",
+          "const": "quarantine",
+          "description": "Route the offending records to the DLQ."
+        }
+      ],
+      "description": "`evolve`-only: what to do with a narrowing/incompatible change that can't be\nauto-applied."
+    }
+  }
+}

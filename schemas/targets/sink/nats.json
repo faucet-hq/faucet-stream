@@ -1,0 +1,273 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NatsSinkConfig",
+  "description": "Configuration for [`NatsSink`](crate::NatsSink).\n\nThe [`NatsConnectionConfig`] surface (`servers` / `auth` / `tls` / `name`)\nis flattened in.",
+  "type": "object",
+  "properties": {
+    "servers": {
+      "description": "One or more NATS server URLs, e.g. `[\"nats://127.0.0.1:4222\"]`. The\nclient connects to the first reachable server and uses the rest for\nfailover.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "nats://127.0.0.1:4222"
+      ],
+      "x-faucet-resource": "url",
+      "x-faucet-url-syntax": "url-list"
+    },
+    "auth": {
+      "description": "Authentication mode. Defaults to `none` (anonymous).",
+      "$ref": "#/$defs/NatsAuth",
+      "default": {
+        "type": "none"
+      }
+    },
+    "tls": {
+      "description": "TLS: `true` to require it with the platform roots, or a block with\n`ca_cert_path` / `ca_cert_pem`, `client_cert_path` + `client_key_path`\nand `insecure_skip_verify` (which also requires TLS). Defaults to\n`false`.",
+      "$ref": "#/$defs/TlsWire",
+      "default": false
+    },
+    "name": {
+      "description": "Optional client connection name (surfaced in NATS server monitoring).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ignore_discovered_servers": {
+      "description": "Connect only to `servers`, ignoring the cluster members a server\nadvertises. Defaults to `false`.",
+      "type": "boolean",
+      "x-faucet-pin-servers": true
+    },
+    "subject": {
+      "description": "Default subject every record is published to.",
+      "type": "string"
+    },
+    "subject_field": {
+      "description": "Optional top-level record field whose (string) value overrides\n[`subject`](Self::subject) on a per-record basis — the subject-per-record\npattern. When the field is missing or is not a string the sink errors.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "allowed_subjects": {
+      "description": "NATS subject patterns (`*` = one token, `>` = the remaining tokens)\nthat a subject taken from [`subject_field`](Self::subject_field) must\nmatch. Empty (the default) leaves ordinary subjects open. Subjects\nwhose first token starts with `$` (`$JS.API…`, `$KV…`, `$SYS…`) or that\nstart with `_INBOX.` belong to the server and are refused per row\nunless a pattern names that space literally (`$KV.cache.>`); `*` or\n`>` alone never opens it. A malformed record subject (whitespace, an\nempty token, a wildcard token) is always refused. The fixed\n[`subject`](Self::subject) is not checked.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "batch_size": {
+      "description": "Records per publish batch: the client is flushed (core NATS) or the\nacks awaited (JetStream) after every `batch_size` records. Defaults to\n[`DEFAULT_BATCH_SIZE`]. `0` publishes the whole page handed by the\npipeline before flushing / awaiting once.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "jetstream": {
+      "description": "Publish through JetStream and await each message's acknowledgement, so\na publish no stream stores (no stream bound to the subject, a stream\nlimit, a rejected message) fails its row instead of vanishing. Each row\ngets its own outcome, so failed rows can go to a DLQ. Default `false`:\ncore NATS publish, which only confirms the server received the bytes.",
+      "type": "boolean",
+      "default": false
+    },
+    "publish_timeout_secs": {
+      "description": "Seconds a publish batch (publishes plus the flush, or the JetStream\nacks) may take, so a server outage cannot wedge the run. On a timeout\nthe rows not yet confirmed fail with a `timeout`-class row error: a\n`resilience.poison` policy resubmits them, otherwise they go to the\nDLQ; earlier batches keep their outcomes. A timed-out flush is retried\nby `resilience.retry`. Default `30`.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    }
+  },
+  "required": [
+    "subject"
+  ],
+  "$defs": {
+    "NatsAuth": {
+      "description": "NATS client authentication configuration.\n\nSerializes with an adjacent `{ \"type\": <method>, \"config\": { … } }` tag in\nsnake_case, matching every other faucet connector's auth shape.\n\nThe [`std::fmt::Debug`] implementation is hand-written so secret material\n(`token`, `password`, `nkey` seed) is never printed — only the variant name\nand non-secret fields appear.",
+      "oneOf": [
+        {
+          "description": "No authentication (anonymous connection).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Bearer/token authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "token"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The authentication token.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Username + password authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "user_password"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "description": "The username.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "The password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "NKey (Ed25519 seed) authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "n_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "nkey": {
+                  "description": "The NKey seed (starts with `S`).",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "nkey"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Credentials-file (`.creds`) authentication — a decentralized JWT +\nNKey seed bundle as produced by `nsc`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "creds_file"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Path to the `.creds` file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "TlsWire": {
+      "description": "`tls:` on the wire: a flag or a settings block.",
+      "anyOf": [
+        {
+          "description": "`true` requires TLS and trusts the platform roots.",
+          "type": "boolean"
+        },
+        {
+          "description": "Require TLS with these settings.",
+          "$ref": "#/$defs/TlsOptions"
+        }
+      ],
+      "x-faucet-union": "by-type"
+    },
+    "TlsOptions": {
+      "description": "Server verification and client-certificate settings for a connector that\ndials a TLS server itself (Redis, NATS, Elasticsearch).\n\nPure data: [`TlsOptions::load`] reads the files and each connector hands the\nPEM bytes to its own client library. A configured CA is the **only** trust\nanchor (the platform and bundled roots are not consulted), so a server\nsigned by any other CA is refused.",
+      "type": "object",
+      "properties": {
+        "ca_cert_path": {
+          "description": "PEM file of the CA certificate(s) that signed the server certificate,\nfor a server with a private CA. Mutually exclusive with `ca_cert_pem`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "ca_cert_pem": {
+          "description": "The same CA certificate(s) inline as PEM (e.g. from `${secret:…}`).\nMutually exclusive with `ca_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_cert_path": {
+          "description": "PEM client certificate (chain) for mutual TLS. Set together with\n`client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "client_key_path": {
+          "description": "PEM private key (PKCS#8, PKCS#1 or SEC1) for `client_cert_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "insecure_skip_verify": {
+          "description": "Accept any server certificate without verification. Defaults to\n`false`; a run with it on logs a warning. Never use it in production.",
+          "type": "boolean",
+          "default": false,
+          "x-faucet-unverified": true
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

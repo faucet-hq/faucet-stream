@@ -44,6 +44,7 @@ pub struct SpannerSinkConfig {
     /// Upper bound (seconds) on waiting for a schema-change operation
     /// (`ALTER TABLE …` long-running operation) to complete. Defaults to 300.
     #[serde(default = "default_ddl_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub ddl_timeout_secs: u64,
     /// Write mode, key columns, and optional delete marker. `write_mode`
     /// defaults to `append`. Upsert/delete require `key` to equal the target

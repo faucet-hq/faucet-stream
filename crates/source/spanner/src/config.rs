@@ -43,6 +43,7 @@ pub enum SpannerReplication {
         column: String,
         /// Lower bound (inclusive) used on the first run, before any bookmark
         /// is stored.
+        #[schemars(extend("x-faucet-opaque" = "scalar cursor lower bound: string, number or boolean"))]
         initial_value: Value,
     },
 }
@@ -81,6 +82,7 @@ pub struct SpannerSourceConfig {
     /// integer, float, or boolean) — Spanner parameters are typed, and
     /// null/array/object values have no unambiguous parameter type.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "scalar bind value: string, number or boolean"))]
     pub params: HashMap<String, Value>,
     /// Records per emitted [`StreamPage`](faucet_core::StreamPage). `0` emits
     /// the whole result set as a single page. Defaults to
@@ -91,6 +93,7 @@ pub struct SpannerSourceConfig {
     /// read. Stale reads can be served by any replica, offloading the leader
     /// — at the cost of missing rows committed within the staleness window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub exact_staleness_secs: Option<u64>,
     /// Replication mode. Defaults to [`SpannerReplication::Full`].
     #[serde(default)]

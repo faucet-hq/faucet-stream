@@ -1,0 +1,599 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MssqlSinkConfig",
+  "description": "Configuration for [`MssqlSink`](crate::MssqlSink).",
+  "type": "object",
+  "properties": {
+    "connection_url": {
+      "description": "`mssql://user:pass@host:1433/database` URL form. Mutually exclusive with\n[`connection_string`](Self::connection_string).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url"
+    },
+    "connection_string": {
+      "description": "ADO.NET-style connection string handed straight to `tiberius`, e.g.\n`Server=tcp:host,1433;Database=db;User Id=sa;Password=...;`. Mutually\nexclusive with [`connection_url`](Self::connection_url).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-resource": "url",
+      "x-faucet-url-syntax": "ado"
+    },
+    "tls": {
+      "description": "TLS / encryption settings. Defaults to [`MssqlTlsMode::Prefer`].",
+      "$ref": "#/$defs/MssqlTls",
+      "default": {
+        "type": "prefer"
+      }
+    },
+    "table": {
+      "description": "Target table, optionally schema-qualified (e.g. `dbo.events`).",
+      "type": "string"
+    },
+    "column_mapping": {
+      "description": "How records map onto columns. Defaults to a single `data` JSON column.",
+      "$ref": "#/$defs/MssqlColumnMapping",
+      "default": {
+        "type": "json_column",
+        "column": "data"
+      }
+    },
+    "batch_size": {
+      "description": "Rows per multi-row `INSERT`. Auto-split further so `rows * columns` stays\nwithin MSSQL's 2100-parameter limit. `0` sends the whole page (still\nparam-split). Defaults to 500.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 500
+    },
+    "max_connections": {
+      "description": "Maximum pooled connections. Defaults to 5.",
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0,
+      "default": 5
+    },
+    "transaction_per_batch": {
+      "description": "Wrap each batch's INSERTs in `BEGIN TRAN` / `COMMIT TRAN`. Defaults to true.",
+      "type": "boolean",
+      "default": true
+    },
+    "isolate_row_failures": {
+      "description": "On a batch failure, retry row-by-row to isolate the offender so good rows\nstill land and only the bad row is DLQ-routed. When false, one bad row\nfails the whole batch (fewer round-trips). Defaults to true.",
+      "type": "boolean",
+      "default": true
+    },
+    "statement_timeout_secs": {
+      "description": "Per-statement timeout in seconds (`0` disables). Defaults to 300.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
+    "create_table": {
+      "description": "Create the target table if it does not exist (#580). Enabled by\ndefault: a first-ever sync cannot assume the destination already\nexists.\n\nIn `json_column` mode the shape is fixed —\n`(id BIGINT IDENTITY PRIMARY KEY, <column> NVARCHAR(MAX))`. In\n`auto_columns` mode the columns are inferred from the first written\npage, all nullable: a column present in page 1 is not required forever,\nand a `NOT NULL` inferred from one page fails page 2 the first time a\nrecord omits the field.\n\nSet `false` to require the table to pre-exist and fail fast when it is\nmissing.",
+      "type": "boolean",
+      "default": true
+    },
+    "write_mode": {
+      "description": "Append (default), upsert, or delete.",
+      "$ref": "#/$defs/WriteMode",
+      "default": "append"
+    },
+    "key": {
+      "description": "Key columns. Required and non-empty for upsert/delete; ignored for append.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "delete_marker": {
+      "description": "Optional. Upsert only: rows whose `field` matches one of `values` are\ndeletes; all others are upserts. The marker field is stripped from\nupsert rows before writing.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeleteMarker"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rollback": {
+      "description": "Runtime rollback settings (#706): the run id to journal under, the\nrun-id column, and whether to journal before-images / keep a replaced\ntable. Injected per invocation by the CLI when a config has a\ntop-level `rollback:` block — not meant to be written by hand.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RollbackWriteSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "staging": {
+      "description": "Staged bulk load (#528): stage each page to Azure Blob / ADLS and have\nSQL Server / Synapse pull it with `COPY INTO` instead of parameterized\n`INSERT`s. Absent ⇒ the ordinary insert path. Requires the crate's\n`staging` feature at build time to execute. A staged page loads whole,\nalso under a DLQ, and the sink then declares no exactly-once writes.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/MssqlStagingConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "table"
+  ],
+  "$defs": {
+    "MssqlTls": {
+      "description": "TLS configuration for an MSSQL connection.\n\nMatches the YAML shape `tls: { type: <mode>, ca_cert_path: <path> }`.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "description": "Encryption mode. Defaults to [`MssqlTlsMode::Prefer`].",
+          "$ref": "#/$defs/MssqlTlsMode",
+          "default": "prefer",
+          "x-faucet-unverified": [
+            "trust_server_certificate"
+          ]
+        },
+        "ca_cert_path": {
+          "description": "Optional path to a CA certificate (PEM/DER) to trust for server\nvalidation, in addition to the system trust store. Ignored when `mode`\nis [`MssqlTlsMode::Disable`].",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        }
+      }
+    },
+    "MssqlTlsMode": {
+      "description": "MSSQL encryption mode.",
+      "oneOf": [
+        {
+          "description": "The default; encrypts the connection and **fails** against a server\nthat offers no encryption (there is no plaintext fallback — tiberius\ncannot negotiate one without panicking). Same as `require`.",
+          "type": "string",
+          "const": "prefer"
+        },
+        {
+          "description": "Require encryption; fail if the server does not offer it. Maps to\n`EncryptionLevel::Required`.",
+          "type": "string",
+          "const": "require"
+        },
+        {
+          "description": "Encrypt and accept the server certificate without validating its chain\n(self-signed dev servers); `ca_cert_path` cannot be combined with it.\n**Insecure against MITM — never use in production.**",
+          "type": "string",
+          "const": "trust_server_certificate"
+        },
+        {
+          "description": "No transport encryption. Maps to `EncryptionLevel::NotSupported`.",
+          "type": "string",
+          "const": "disable"
+        }
+      ]
+    },
+    "MssqlColumnMapping": {
+      "description": "How records map onto table columns.\n\nSerializes as `{ type: json_column, column: \"data\" }` (default) or\n`{ type: auto_columns, on_unknown_field: warn }`.",
+      "oneOf": [
+        {
+          "description": "Map top-level JSON keys to same-named table columns. IDENTITY columns are\nskipped (the server generates them).",
+          "type": "object",
+          "properties": {
+            "on_unknown_field": {
+              "description": "What to do with a record key that matches no table column. Defaults to\n`warn`.",
+              "$ref": "#/$defs/OnUnknownField",
+              "default": "warn"
+            },
+            "type": {
+              "type": "string",
+              "const": "auto_columns"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Serialize each record to a JSON string inserted into a single\n`NVARCHAR(MAX)` (or native `JSON`) column.",
+          "type": "object",
+          "properties": {
+            "column": {
+              "description": "Name of the column each record is written to as a JSON string.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "json_column"
+            }
+          },
+          "required": [
+            "type",
+            "column"
+          ]
+        }
+      ]
+    },
+    "OnUnknownField": {
+      "description": "What to do with record keys that don't match a table column (`auto_columns`).",
+      "oneOf": [
+        {
+          "description": "Log a one-shot warning and drop the unknown keys (default).",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "Silently drop the unknown keys.",
+          "type": "string",
+          "const": "drop"
+        },
+        {
+          "description": "Fail the write with [`FaucetError::Sink`].",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    },
+    "WriteMode": {
+      "description": "Write semantics for a sink. Serialized snake_case. Default `Append`.",
+      "oneOf": [
+        {
+          "description": "Insert every record (today's behaviour).",
+          "type": "string",
+          "const": "append"
+        },
+        {
+          "description": "Insert-or-update by `key`; optionally route delete-marked rows to deletes.",
+          "type": "string",
+          "const": "upsert"
+        },
+        {
+          "description": "Delete by `key` for every record.",
+          "type": "string",
+          "const": "delete"
+        },
+        {
+          "description": "Replace the entire destination with this run's records (truncate-load /\nfull refresh). The old contents are swapped out atomically only after the\nrun completes successfully, so a mid-run failure leaves them intact. No\n`key` is required — it is a whole-dataset operation, not a keyed one.",
+          "type": "string",
+          "const": "overwrite"
+        }
+      ]
+    },
+    "DeleteMarker": {
+      "description": "Identifies a record as a delete (vs. an upsert) by a marker field's value.\ne.g. `{ field: \"__op\", values: [\"d\", \"delete\"] }`.",
+      "type": "object",
+      "properties": {
+        "field": {
+          "description": "Field name whose value flags a delete.",
+          "type": "string"
+        },
+        "values": {
+          "description": "Values of `field` that mean \"this row is a delete\".",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "field",
+        "values"
+      ]
+    },
+    "RollbackWriteSpec": {
+      "description": "Runtime rollback settings the executor hands a sink through its\n[`WriteSpec`](crate::write_mode::WriteSpec) (`rollback:` field). Not user\nconfig: the top-level `rollback:` block decides these, and the CLI injects\nthem per invocation.",
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "description": "The run id this invocation writes under.",
+          "type": "string"
+        },
+        "run_id_column": {
+          "description": "The destination column carrying the run id (stamped by the metadata\ndecorator).",
+          "type": "string"
+        },
+        "journal": {
+          "description": "Record before-images of every upserted / deleted key.",
+          "type": "boolean",
+          "default": false
+        },
+        "keep_previous": {
+          "description": "Keep the replaced table of an overwrite as `<table>__faucet_prev`.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "run_id",
+        "run_id_column"
+      ]
+    },
+    "MssqlStagingConfig": {
+      "description": "Staged-load configuration for the MSSQL sink (#528). `COPY INTO` reads Azure\nBlob / ADLS Gen2 only, so `location` must be `az://…` and `format: csv`.",
+      "type": "object",
+      "properties": {
+        "location": {
+          "description": "Object-store location to stage files under, e.g.\n`s3://my-bucket/faucet-stage/`. Scheme selects the backend\n(`s3://` / `gs://` / `az://`).",
+          "type": "string",
+          "x-faucet-resource": "url"
+        },
+        "format": {
+          "description": "File format written to the stage. Default `parquet`.",
+          "$ref": "#/$defs/StagingFormat",
+          "default": "parquet"
+        },
+        "compression": {
+          "description": "Outer compression for `csv`/`jsonl` (ignored for `parquet`). Default `none`.",
+          "$ref": "#/$defs/StagingCompression",
+          "default": "none"
+        },
+        "cleanup": {
+          "description": "When staged objects are deleted. Default `always`.",
+          "$ref": "#/$defs/StagingCleanup",
+          "default": "always"
+        },
+        "copy_options": {
+          "description": "Extra options appended verbatim to the warehouse's native load command\n(e.g. Redshift `\"TIMEFORMAT 'auto' STATUPDATE ON\"`). Passed through\nunquoted — the operator owns its correctness.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credentials": {
+          "description": "How faucet authenticates to the stage when it writes the files\n(default: the store's default chain, i.e. the identity of the host\nfaucet runs on). The warehouse reads them with its own grant.",
+          "$ref": "#/$defs/StagingCredentials"
+        },
+        "storage_account": {
+          "description": "Azure storage account (the `az://` URI does not carry it) used to build\nthe `COPY INTO` HTTPS URL.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint": {
+          "description": "Explicit blob endpoint base (`host[/account]`, path-style) — for Azurite\n/ sovereign clouds. Overrides `storage_account`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "url"
+        },
+        "sas_token": {
+          "description": "Shared Access Signature token SQL Server uses to **read** the staged\nobjects. Omit to rely on the server's managed identity / configured access.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "location"
+      ]
+    },
+    "StagingFormat": {
+      "description": "Physical file format written to the stage.",
+      "oneOf": [
+        {
+          "description": "One JSON object per line. The default — every warehouse can load it and\nit maps by column name (no positional column list needed).",
+          "type": "string",
+          "const": "jsonl"
+        },
+        {
+          "description": "Comma-separated values with a header row.",
+          "type": "string",
+          "const": "csv"
+        },
+        {
+          "description": "Apache Parquet. Columnar + compressed; the fastest to load where the\nwarehouse supports it. Written by the sink (needs Arrow), not by this\nmodule's byte serializers.",
+          "type": "string",
+          "const": "parquet"
+        }
+      ]
+    },
+    "StagingCompression": {
+      "description": "Outer compression for text staging formats.",
+      "oneOf": [
+        {
+          "description": "No compression (the default).",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "gzip (`.gz`).",
+          "type": "string",
+          "const": "gzip"
+        },
+        {
+          "description": "zstd (`.zst`).",
+          "type": "string",
+          "const": "zstd"
+        }
+      ]
+    },
+    "StagingCleanup": {
+      "description": "When staged objects are deleted after a load.",
+      "oneOf": [
+        {
+          "description": "Delete staged objects whether the load succeeded or failed (the default —\nkeeps the stage tidy).",
+          "type": "string",
+          "const": "always"
+        },
+        {
+          "description": "Delete only after a successful load; leave them on failure for inspection.",
+          "type": "string",
+          "const": "on_success"
+        },
+        {
+          "description": "Never delete — the caller/operator manages the stage lifecycle.",
+          "type": "string",
+          "const": "never"
+        }
+      ]
+    },
+    "StagingCredentials": {
+      "description": "How faucet authenticates to a staging location. Serializes as\n`{ type: <method>, config: { … } }`, the variant shapes of the S3, GCS and\nAzure connectors' credentials.",
+      "oneOf": [
+        {
+          "description": "The store's default chain (environment, instance or workload role,\nlocal credential files): the identity of the host faucet runs on.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Static S3 access keys (`s3://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "access_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "access_key_id": {
+                  "description": "Access key id.",
+                  "type": "string"
+                },
+                "secret_access_key": {
+                  "description": "Secret access key.",
+                  "type": "string"
+                },
+                "session_token": {
+                  "description": "Optional session token (temporary credentials).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "access_key_id",
+                "secret_access_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A GCS service-account JSON key file (`gs://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_file"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "description": "Path to the key file.",
+                  "type": "string",
+                  "x-faucet-resource": "path"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "A GCS service-account JSON key, inline (`gs://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "service_account_json_inline"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "json": {
+                  "description": "The key JSON.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "json"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "An Azure storage-account access key (`az://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "account_key"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "account_key": {
+                  "description": "Base64 account key.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "account_key"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "An Azure shared-access-signature token (`az://`).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "sas_token"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "sas_token": {
+                  "description": "SAS token string.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sas_token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    }
+  }
+}

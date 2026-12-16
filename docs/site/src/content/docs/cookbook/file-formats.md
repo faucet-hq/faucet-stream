@@ -246,12 +246,12 @@ source:
 
 **Many files, one shape.** Every file under the prefix is resolved against one
 reader schema: `avro.schema` when set, otherwise **the first file's writer
-schema**. Avro's schema resolution then applies. Without `avro.schema`, a
-later file that adds a top-level field fails the run naming the field, rather
-than having it silently dropped for the whole run — set `avro.schema` to a
-reader schema that includes it (with a default for the older files). With a
-configured reader schema, writer fields it does not declare are dropped, as
-you asked. A field the reader declares with a default is filled for files that
+schema**. Avro's schema resolution then applies. An inferred reader schema
+refuses a later file before reading its rows if resolution could drop a field
+at any depth. The error identifies the field path. To keep an added field,
+set `avro.schema` to a reader schema that includes it with a default for older
+files. An explicit reader schema projects the fields it declares. A field the
+reader declares with a default is filled for files that
 lack it. Numeric promotions such as `int → long` apply. A file that
 cannot be resolved fails the run with an error naming both files:
 

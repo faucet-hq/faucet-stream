@@ -175,6 +175,7 @@ pub enum MaskAction {
         /// explicit `null` to null the field (e.g. for a nullable DB column),
         /// or to any other JSON scalar you prefer.
         #[serde(default = "default_mask")]
+        #[schemars(extend("x-faucet-opaque" = "replacement value of any JSON scalar type"))]
         mask: Value,
     },
     /// Replace the value with its hex HMAC-SHA256 (keyed) / SHA-256 (unkeyed)

@@ -81,6 +81,7 @@ pub struct MssqlCdcSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub poll_interval: Duration,
     /// Terminator: end the fetch cycle after this much continuous quiet (no
     /// change rows across any capture instance). Default 30s. A long-running
@@ -91,6 +92,7 @@ pub struct MssqlCdcSourceConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout: Duration,
     /// Max records buffered for a single in-progress transaction before the run
     /// aborts with a typed error (rather than risking unbounded memory growth).
@@ -110,6 +112,7 @@ pub struct MssqlCdcSourceConfig {
     pub max_connections: u32,
     /// Per-query timeout in seconds (`0` disables). Defaults to 300.
     #[serde(default = "default_statement_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub statement_timeout_secs: u64,
     /// Explicit state-store key for the LSN bookmark. When unset, a key is
     /// derived from the database (or host) and the sorted capture-instance list.

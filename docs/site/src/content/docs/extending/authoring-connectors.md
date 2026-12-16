@@ -964,6 +964,164 @@ or a secrets-manager reference and the CLI resolves it before your constructor
 runs. Don't derive `Debug` on a struct holding a secret (print `<redacted>`),
 and never log a config, auth header or connection string.
 
+### Schema quality
+
+Tools read a connector's config schema: `faucet schema`, `faucet init`, editor
+completion and generated typed SDKs. A field with no type or no description
+becomes "any" with no documentation there. So every config schema must meet
+five rules. The checker is `faucet_core::schema_quality`; it changes no Rust
+type and no serde behaviour, only rustdoc and `#[schemars(extend(...))]`
+attributes.
+
+| Rule | What it asks | How to meet it |
+|---|---|---|
+| Described | Every property has its own non-empty description. | A `///` doc comment on the field. A doc comment on the type does not describe the field. |
+| Typed | No field is "any JSON": `{}` / `true`, an object with no declared fields, or an array or map of those. | Give it a type, or mark it `x-faucet-opaque` with the reason. |
+| Unions | A `oneOf` / `anyOf` with an object branch is told apart by a property with a distinct `const` in each object branch (serde's internal and adjacent tagging do this). | Tag it, or name its class with `x-faucet-union`. |
+| Units | A number named like a duration or an instant says its unit. | `x-faucet-unit`. |
+| Formats | A string named like a path, URL, host or command says what its text is. | `x-faucet-resource`, or `x-faucet-format`. |
+
+A sixth check is a review item and never fails a run on its own: a plain string
+whose description lists its values (``One of `a`, `b` ``) should be an `enum`.
+
+**Descriptions.** Three properties take their description from the enum
+variant they belong to, so document the variant: the `const` tag property, the
+content property of an adjacently tagged variant (`config` in
+`{ type: bearer, config: { … } }`), and the single key of an externally tagged
+variant. The fields inside `config` are ordinary fields and need their own doc
+comments.
+
+**`x-faucet-opaque: "<reason>"`** marks a field that takes any JSON by design.
+The reason is shown as the field's documentation in generated code. It may sit
+on the field, or on the `items` / map values of the field. It is refused on a
+field that is typed.
+
+```rust
+/// JSON body sent with every request.
+#[schemars(extend("x-faucet-opaque" = "arbitrary HTTP JSON body"))]
+pub body: Option<Value>,
+```
+
+**`x-faucet-union`** goes on the enum (the node that holds the `oneOf` /
+`anyOf`). The checker verifies every class except the last:
+
+| Value | Meaning | Verified as |
+|---|---|---|
+| `external` | serde's default tagging: each object variant is `{ <variant>: … }`, unit variants are strings | one distinct key per object branch, every other branch a string |
+| `key:<name>` | the presence of `<name>` selects one branch; the others carry a `const` tag | exactly one branch declares and requires `<name>`; the rest share a distinct `const`; every branch is an object |
+| `by-type` | the branches differ by JSON type (`true` or a settings block; a number or an object) | no two branches accept the same JSON type (integer and number count as one) |
+| `untagged:<reason>` | nothing tells the branches apart; a reader tries each | not verified; the reason is required |
+
+```rust
+/// How records map to columns.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(extend("x-faucet-union" = "external"))]
+pub enum ColumnMapping {
+    /// One JSON column holding the whole record.
+    Json { column: String },
+    /// One column per top-level field.
+    AutoMap,
+}
+```
+
+**`x-faucet-unit`** is required on an integer or number field whose name ends
+in `_secs`, `_seconds`, `_ms`, `_millis`, `_mins`, `_minutes`, `_hours` or
+`_days`, or whose last word is `timeout`, `backoff`, `interval`, `delay`,
+`cooldown`, `ttl`, `duration` or `lifetime`. Values: `seconds`, `milliseconds`,
+`minutes`, `hours`, `days`, `unix-seconds`, `unix-milliseconds`. The unit must
+agree with the suffix (`_ms` takes `milliseconds` or `unix-milliseconds`). A
+field whose name only looks like a duration takes `none:<reason>`.
+
+```rust
+/// Give up on a request after this long.
+#[serde(with = "faucet_core::config::duration_secs")]
+#[schemars(with = "u64")]
+#[schemars(extend("x-faucet-unit" = "seconds"))]
+pub timeout: Duration,
+```
+
+**`x-faucet-format`** is required on a string field (or list of strings) whose
+name looks like a resource (`path`, `url`, `host`, `endpoint`, `database`,
+`*_path`, `*_url`, `*_file`, `*_host`, …; the same name test the
+`x-faucet-resource` lint uses) and that carries no `x-faucet-resource`. Values:
+
+| Value | The text is |
+|---|---|
+| `uri` | a URI |
+| `host` | a host or `host:port`, or a comma-separated list of them |
+| `path` | a filesystem path |
+| `jsonpath` | a JSONPath expression |
+| `json-pointer` | an RFC 6901 JSON Pointer |
+| `duration` | a duration written as text |
+| `email` | an email address |
+| `object-key` | a key or name template inside a bucket or container |
+| `name` | a plain name (a database, a warehouse, a region) |
+| `pem` | inline PEM text |
+
+```rust
+/// JSONPath to the array of records in each response.
+#[schemars(extend("x-faucet-format" = "jsonpath"))]
+pub records_path: String,
+```
+
+`x-faucet-format` describes the text; it does not confine it. A field that
+names a local path, a URL the connector calls or a program it runs still needs
+`x-faucet-resource`, which is what `faucet serve` checks against its reference
+policy. For that lint, a format other than `path` or `uri` settles a field
+without an allow-list line.
+
+**Run the check.** `faucet new` scaffolds the assertion into
+`tests/conformance.rs`; add it to an existing connector:
+
+```rust
+use faucet_conformance::assert_config_schema_quality;
+
+#[test]
+fn conformance_config_schema_quality() {
+    assert_config_schema_quality("foo", &source().config_schema());
+}
+```
+
+It lists every broken rule with a JSON pointer into the schema. From a binary
+that compiles the connector in (a plugin registered with `run_main` counts):
+
+```bash
+faucet conformance --schema foo        # one connector
+faucet conformance --schema --kind sink --json
+```
+
+The exit code is the number of findings (review items excluded), capped at 255.
+
+**In this repository** the gate is `cli/tests/schema_quality.rs`. It runs the
+checker over every schema target (each source, sink, transform and state store,
+and each config block), and adds three things a third-party crate does not
+need:
+
+- **The ledger**, `scripts/schema-quality-allow.txt`. Every annotation that
+  states a reason instead of tightening the schema has a line
+  `<check> <owner> <path>  # reason`, with `check` one of `opaque`, `union`
+  (`untagged:`), `unit` (`none:`) or `enum` (a review item kept open). The
+  reason must equal the annotation text. `owner` is `<class>:<name>`
+  (`source:rest`, `block:sla`) or `def:<TypeName>` for a shared type, and
+  `path` is the field path the gate prints in brackets. A line no schema needs
+  any more fails the test.
+- **Snapshots**, `schemas/targets/<class>/<name>.json`: one file per target.
+  A missing or stale snapshot fails; under the full build the comparison is
+  exact, key order included. Regenerate them, and the composed
+  `schemas/faucet.schema.json`, after any config change:
+
+  ```bash
+  cargo test -p faucet-cli --all-features --test schema_quality -- --ignored regenerate
+  cargo test -p faucet-cli --all-features --test schema_config -- --ignored regenerate
+  ```
+
+- **The breaking-change classifier**, `scripts/schema-breaking.py`, which
+  compares the snapshots with the newest `faucet-cli-v*` release tag in CI. A
+  removed field, a new required field, a narrowed type or a removed enum value
+  fails until the break is accepted in `schemas/breaking-accepted.txt`. See
+  `schemas/targets/README.md`.
+
 ## Errors
 
 Map every failure to a `FaucetError` variant. Third-party error types wrap into

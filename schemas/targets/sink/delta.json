@@ -1,0 +1,252 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DeltaSinkConfig",
+  "description": "Configuration for the Delta Lake sink connector (append-only in v1).\n\nThe `table_uri` / `credentials` / `storage_options` keys are flattened in\nfrom the shared [`DeltaConnection`]. On first write the sink opens the\ntable (creating it from the inferred schema when `create_if_not_missing`),\nthen appends one Delta commit per `flush()`.",
+  "type": "object",
+  "properties": {
+    "table_uri": {
+      "description": "Delta table location URI: `file:///abs/path`, `s3://bucket/key`,\n`abfss://…`, `gs://bucket/key`. A bare local path is accepted and\ntreated as `file://`.",
+      "type": "string",
+      "x-faucet-resource": "path"
+    },
+    "credentials": {
+      "description": "Object-store credentials. Defaults to the ambient provider chain.",
+      "$ref": "#/$defs/DeltaCredentials",
+      "default": {
+        "type": "default"
+      }
+    },
+    "storage_options": {
+      "description": "Extra `storage_options` passed verbatim to delta-rs (e.g. a MinIO\nendpoint override, or any object-store key the [`DeltaCredentials`]\nenum does not model). Keys set here **win** over credential-derived\nkeys. Keys that name an endpoint (`*endpoint*`, `*_url`, `*_uri`,\n`*_host`, a proxy, an authority host) or a local file (`*_file`,\n`*_path`, a service-account or application-credentials file) are checked\nlike the typed fields by a host that confines configs (`faucet serve`).",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "x-faucet-resource-keys": {
+        "*endpoint*": "url",
+        "*_url": "url",
+        "*_uri": "url",
+        "*_host": "url",
+        "url": "url",
+        "*proxy": "url",
+        "*authority_host": "url",
+        "*_file": "path",
+        "*_path": "path",
+        "*application_credentials": "path",
+        "google_service_account": "path",
+        "service_account": "path"
+      }
+    },
+    "create_table": {
+      "description": "Create the table (and its schema, from the inferred record shape) on the\nfirst write when it does not already exist. When `false`, an absent\ntable fails the first write with a typed error.\n\nSpelled `create_table` on the wire since #580, matching every other\ntable sink; the historical `create_if_not_missing` stays accepted as an\nalias. Same default (`true`): a first-ever sync cannot assume the\ndestination exists.",
+      "type": "boolean",
+      "default": true
+    },
+    "partition_by": {
+      "description": "Partition columns, applied only when the table is created. Ignored when\nappending to an existing table (its stored partitioning is used).",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "schema_sample_size": {
+      "description": "Records sampled to infer the Arrow/Delta schema when creating the table.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 100
+    },
+    "batch_size": {
+      "description": "Re-chunk size for [`Sink::write_batch`](faucet_core::Sink::write_batch).\nIncoming pages larger than this are sliced into `batch_size`-row Arrow\nbatches before writing. `0` writes each page through as one batch.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "target_file_size": {
+      "description": "Optional target data-file size (bytes) hint for the writer's rollover.\nAdvisory — delta-rs rolls files at buffer boundaries near this size.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "table_uri"
+  ],
+  "x-faucet-aliases": [
+    "create_if_not_missing"
+  ],
+  "$defs": {
+    "DeltaCredentials": {
+      "description": "Object-store credentials for reading/writing a Delta table.\n\nUses the project-wide adjacently-tagged `{ type, config }` shape\n(snake_case discriminators): e.g. `credentials: { type: aws, config: { … } }`.\nThe default is [`DeltaCredentials::Default`], which resolves credentials from\nthe ambient environment / instance metadata via the object-store default\nprovider chain — nothing is injected into `storage_options`.",
+      "oneOf": [
+        {
+          "description": "Resolve credentials from the ambient environment / default provider\nchain (AWS instance profile, `AZURE_*` env, GCP ADC, …). Injects no\nkeys of its own.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Static AWS credentials (or an S3-compatible endpoint such as MinIO).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "aws"
+            },
+            "config": {
+              "$ref": "#/$defs/AwsCredentials"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Azure Blob / ADLS Gen2 credentials.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "azure"
+            },
+            "config": {
+              "$ref": "#/$defs/AzureCredentials"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Google Cloud Storage credentials.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "gcp"
+            },
+            "config": {
+              "$ref": "#/$defs/GcpCredentials"
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "AwsCredentials": {
+      "description": "Static AWS credentials and optional S3-compatible endpoint overrides.\n\nLeaving a field unset lets the object-store default chain resolve it (so\n`region` alone with an instance profile is valid). `endpoint_url` +\n`allow_http: true` targets MinIO / LocalStack.",
+      "type": "object",
+      "properties": {
+        "access_key_id": {
+          "description": "`AWS_ACCESS_KEY_ID`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret_access_key": {
+          "description": "`AWS_SECRET_ACCESS_KEY`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_token": {
+          "description": "`AWS_SESSION_TOKEN` (temporary credentials).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "region": {
+          "description": "`AWS_REGION`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "endpoint_url": {
+          "description": "`AWS_ENDPOINT_URL` — override for S3-compatible stores (MinIO, etc.).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "url"
+        },
+        "allow_http": {
+          "description": "`AWS_ALLOW_HTTP` — permit plaintext HTTP to the endpoint (MinIO in dev).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "AzureCredentials": {
+      "description": "Azure Blob / ADLS Gen2 credentials.",
+      "type": "object",
+      "properties": {
+        "account_name": {
+          "description": "`AZURE_STORAGE_ACCOUNT_NAME`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "access_key": {
+          "description": "`AZURE_STORAGE_ACCESS_KEY` (shared-key auth).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sas_token": {
+          "description": "`AZURE_STORAGE_SAS_KEY` (SAS-token auth).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "GcpCredentials": {
+      "description": "Google Cloud Storage credentials.",
+      "type": "object",
+      "properties": {
+        "service_account_path": {
+          "description": "`GOOGLE_SERVICE_ACCOUNT` — path to a service-account JSON key file.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "service_account_key": {
+          "description": "`GOOGLE_SERVICE_ACCOUNT_KEY` — inline service-account JSON key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

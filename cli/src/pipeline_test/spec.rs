@@ -48,6 +48,7 @@ pub struct TestCase {
     /// Fixture input: an inline array of JSON records, or a path (string) to
     /// a `.jsonl` / `.json` / `.yaml` fixture file (relative to the spec
     /// file's directory).
+    #[schemars(extend("x-faucet-opaque" = "fixture records of any JSON shape, or a fixture file path"))]
     pub input: InputSpec,
 
     /// Chunk the fixture input into pages of this many records before feeding
@@ -114,12 +115,14 @@ pub struct Expectation {
     /// The exact records the sink must receive, in order (set
     /// `unordered: true` to compare as a multiset). Compared per `match`.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "expected record of any JSON shape"))]
     pub records: Option<Vec<Value>>,
 
     /// The original record payloads that must land in the DLQ (quality /
     /// contract quarantines), in order. Envelope metadata (timestamps, error
     /// messages) is not compared — only the quarantined payload itself.
     #[serde(default)]
+    #[schemars(extend("x-faucet-opaque" = "expected record of any JSON shape"))]
     pub dlq: Option<Vec<Value>>,
 
     /// Total records the sink must receive (a count-only alternative to

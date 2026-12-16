@@ -53,6 +53,7 @@ pub struct BudgetSpec {
     /// cooperatively (stops at the next page boundary, flushes) and fails
     /// with `budget_exceeded`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub max_duration_secs: Option<u64>,
     /// Sink template names (`pipeline.sinks.*` keys) and/or connector kinds a
     /// row may write to. Empty = any. Checked before anything runs.

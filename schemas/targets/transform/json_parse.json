@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JsonParseConfig",
+  "type": "object",
+  "properties": {
+    "fields": {
+      "description": "Field names holding stringified JSON to parse.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "on_error": {
+      "description": "What to do when a value is a string but not valid JSON. Default: `keep`.",
+      "$ref": "#/$defs/JsonParseOnError",
+      "default": "keep"
+    },
+    "into": {
+      "description": "Optional target key for the parsed value. `null` = replace in place.\nOnly valid with a single field.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "fields"
+  ],
+  "$defs": {
+    "JsonParseOnError": {
+      "description": "Failure policy for [`RecordTransform::JsonParse`]. Default: `Keep`.\n\nA 1→1 record transform cannot drop a record, so there is no `skip_record`\npolicy — compose a downstream `filter` stage if you need to drop rows whose\nJSON failed to parse.",
+      "oneOf": [
+        {
+          "description": "Leave the original (unparsed) string value unchanged.",
+          "type": "string",
+          "const": "keep"
+        },
+        {
+          "description": "Replace the un-parseable value with [`Value::Null`].",
+          "type": "string",
+          "const": "null"
+        },
+        {
+          "description": "Return [`FaucetError::Transform`].",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    }
+  }
+}

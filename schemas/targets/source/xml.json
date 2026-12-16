@@ -1,0 +1,644 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "XmlStreamConfig",
+  "description": "Configuration for the XML source.",
+  "type": "object",
+  "properties": {
+    "base_url": {
+      "description": "Base URL of the API.",
+      "type": "string",
+      "x-faucet-resource": "url"
+    },
+    "path": {
+      "description": "Request path (appended to base_url).",
+      "type": "string",
+      "x-faucet-format": "name"
+    },
+    "method": {
+      "description": "HTTP method (GET or POST for SOAP).",
+      "type": "string"
+    },
+    "auth": {
+      "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
+      "$ref": "#/$defs/AuthSpec"
+    },
+    "body": {
+      "description": "Optional request body (e.g. a raw SOAP envelope). Mutually exclusive\nwith [`SoapConfig::body_inner`] when a [`soap`](Self::soap) block is set.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "soap": {
+      "description": "Optional first-class SOAP ergonomics block. When present, the source\nassembles the SOAP envelope, injects the version-appropriate headers,\nand (by default) resolves `records_element_path` relative to\n`Envelope.Body`. Sugar over the raw `body` path — see [`SoapConfig`].",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SoapConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "records_element_path": {
+      "description": "Dot-separated path to the repeating element in the XML response\n(e.g. `\"Envelope.Body.GetUsersResponse.Users.User\"`).",
+      "type": [
+        "string",
+        "null"
+      ],
+      "x-faucet-format": "name"
+    },
+    "pagination": {
+      "description": "Pagination configuration.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/XmlPagination"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "max_pages": {
+      "description": "Maximum number of pages to fetch.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "minimum": 0
+    },
+    "allow_repeated_pages": {
+      "description": "Keep paging when a page holds the same records as an earlier,\nnon-adjacent page of the read, instead of failing the run — for feeds\nwhose pages can legitimately repeat. Requires `max_pages`, which then\nbounds a server that cycles pages. A page identical to the one just\nbefore it still ends paging, and a body cursor that repeats an earlier\none always fails.",
+      "type": "boolean"
+    },
+    "allow_missing_records_path": {
+      "description": "Accept a response with no element on the path to the records (the\nparent of the last `records_element_path` segment) as an empty page.\nBy default such a response fails the run: it is usually an error\ndocument served with HTTP 200, or a renamed element. Set it for an API\nthat omits the container on an empty result.",
+      "type": "boolean"
+    },
+    "query_params": {
+      "description": "Query parameters to include in every request. Empty by default.\n\nThe `#[serde(default)]` is load-bearing: without it the field was\n**required**, so any config omitting it failed to deserialize — the same\noversight the REST source carried, and invisible until `faucet validate`\nstarted deserializing connector configs (#609).",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "decode": {
+      "description": "Response-decode pipeline (#540): a declarative chain applied to the raw\nresponse body before record extraction (`extract` an element's text →\n`base64`/`gunzip`/`unzip` → `parse` csv/xlsx/xml/json). When non-empty,\nrecords come from the decoded output instead of `records_element_path`.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/DecodeStep"
+      }
+    },
+    "batch_size": {
+      "description": "Records per emitted [`StreamPage`](faucet_core::StreamPage). The\nevent-driven XML parser accumulates matched subtrees into a buffer\nand yields whenever the buffer reaches this size. Defaults to\n[`DEFAULT_BATCH_SIZE`].\n\n`batch_size = 0` is the \"no batching\" sentinel: the document is\ndrained end-to-end and the entire result set is emitted in a single\npage. Useful for small lookup payloads or for sinks (e.g. SQL `COPY`,\nBigQuery load jobs) that prefer one large request to many small ones.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 1000
+    },
+    "tls": {
+      "description": "Optional client-certificate (mutual TLS) config. When set, the source\npresents a client certificate on every request (data + inline auth token\nrequest). Requires the crate's `mtls` feature.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TlsClientConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "timeout": {
+      "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it. Defaults to `30`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "default": 30,
+      "x-faucet-unit": "seconds"
+    },
+    "connect_timeout": {
+      "description": "Timeout for establishing a connection, in seconds. `null` disables it.\nDefaults to `10`.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0,
+      "default": 10,
+      "x-faucet-unit": "seconds"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "base_url",
+    "path",
+    "method",
+    "auth"
+  ],
+  "$defs": {
+    "AuthSpec": {
+      "description": "A connector's `auth:` field: **either** an inline auth definition `A`\n(the `{ type, config }` shape), **or** a `{ ref: <name> }` reference to a\nshared provider defined in the top-level `auth:` catalog.\n\n`ref` is mutually exclusive with inline fields — supplying both is a\ndeserialization error.",
+      "anyOf": [
+        {
+          "description": "Inline auth, spelled out on the connector.",
+          "$ref": "#/$defs/XmlAuth"
+        },
+        {
+          "description": "A reference to a shared provider in the top-level `auth:` catalog.",
+          "$ref": "#/$defs/AuthReference"
+        }
+      ],
+      "x-faucet-union": "key:ref"
+    },
+    "XmlAuth": {
+      "description": "Authentication for XML API endpoints.",
+      "oneOf": [
+        {
+          "description": "No authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "none"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Bearer token.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bearer"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "token": {
+                  "description": "The token, sent as `Authorization: Bearer <token>`.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Basic authentication.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "basic"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "username": {
+                  "description": "User name.",
+                  "type": "string"
+                },
+                "password": {
+                  "description": "Password.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "username",
+                "password"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        },
+        {
+          "description": "Custom headers (e.g. SOAP action headers, API keys).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "custom"
+            },
+            "config": {
+              "type": "object",
+              "properties": {
+                "headers": {
+                  "description": "Header name to value; each is sent on every request.",
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "headers"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "config"
+          ]
+        }
+      ]
+    },
+    "AuthReference": {
+      "description": "A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`\ncatalog. The only permitted key is `ref`.",
+      "type": "object",
+      "properties": {
+        "ref": {
+          "description": "Name of the provider in the top-level `auth:` catalog.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref"
+      ]
+    },
+    "SoapConfig": {
+      "description": "First-class SOAP ergonomics for the XML source.\n\nThis is **sugar** over the existing XML-over-HTTP request/response path —\nnot a WSDL client. When present, the source assembles a SOAP envelope for\nthe request body, injects the version-appropriate headers, and (by default)\nresolves [`XmlStreamConfig::records_element_path`] relative to\n`Envelope.Body` and surfaces SOAP `<Fault>` responses as errors.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "description": "SOAP protocol version (default `1.1`).",
+          "$ref": "#/$defs/SoapVersion",
+          "default": "1.1"
+        },
+        "action": {
+          "description": "The SOAP action. For 1.1 it becomes the `SOAPAction` header; for 1.2 it\nis carried as the `action` parameter of the `Content-Type` header.\nOptional — omit for actionless operations.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body_inner": {
+          "description": "The XML fragment placed inside `<soap:Body>` — typically the operation\nelement, e.g. `<GetUsers xmlns=\"urn:example\"/>`. Mutually exclusive with\nthe top-level [`XmlStreamConfig::body`].",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "namespaces": {
+          "description": "Extra namespace declarations (prefix → URI) added to the envelope\nelement. The `soap` prefix is reserved for the envelope namespace and\nany entry using it is ignored.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "path_relative_to_body": {
+          "description": "When `true` (default), [`XmlStreamConfig::records_element_path`] is\nresolved relative to `Envelope.Body` — i.e. `Envelope.Body.` is\nauto-prepended, so you write `GetUsersResponse.Users.User`. Set `false`\nto supply the fully-qualified path from the document root.",
+          "type": "boolean",
+          "default": true
+        },
+        "fault_as_error": {
+          "description": "When `true` (default), a SOAP `<Fault>` in the response raises\n[`FaucetError::Source`]. When `false`,\na fault yields zero records (logged once).",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "SoapVersion": {
+      "description": "SOAP protocol version. Controls the envelope namespace and the HTTP\nheader shape used to carry the SOAP action.\n\nDeserializes from the wire strings `\"1.1\"` / `\"1.2\"`.",
+      "oneOf": [
+        {
+          "description": "SOAP 1.1 — envelope namespace `http://schemas.xmlsoap.org/soap/envelope/`,\naction carried in a separate `SOAPAction` header.",
+          "type": "string",
+          "const": "1.1"
+        },
+        {
+          "description": "SOAP 1.2 — envelope namespace `http://www.w3.org/2003/05/soap-envelope`,\naction carried as a `Content-Type` parameter (no `SOAPAction` header).",
+          "type": "string",
+          "const": "1.2"
+        }
+      ]
+    },
+    "XmlPagination": {
+      "description": "Pagination configuration for XML APIs.",
+      "oneOf": [
+        {
+          "description": "Page-number pagination with a query parameter.",
+          "type": "object",
+          "properties": {
+            "param_name": {
+              "description": "Query parameter the page number is sent as.",
+              "type": "string"
+            },
+            "start_page": {
+              "description": "Number of the first page, usually `0` or `1`.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "page_size": {
+              "description": "Page size to request. Sent only when `page_size_param` is also set.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint",
+              "minimum": 0
+            },
+            "page_size_param": {
+              "description": "Query parameter the page size is sent as.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "stop_when_short": {
+              "description": "Stop on a page shorter than `page_size` (default `false`). Only for\nservers that never clamp the page size and reject a page past the\nend; a clamped page would end the run with rows unread.",
+              "type": "boolean",
+              "default": false
+            },
+            "type": {
+              "type": "string",
+              "const": "PageNumber"
+            }
+          },
+          "required": [
+            "type",
+            "param_name",
+            "start_page"
+          ]
+        },
+        {
+          "description": "Offset/limit pagination.",
+          "type": "object",
+          "properties": {
+            "offset_param": {
+              "description": "Query parameter the offset is sent as.",
+              "type": "string"
+            },
+            "limit_param": {
+              "description": "Query parameter the page limit is sent as.",
+              "type": "string"
+            },
+            "limit": {
+              "description": "Rows requested per page.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "stop_when_short": {
+              "description": "Stop on a page shorter than `limit` (default `false`). Only for\nservers that never clamp `limit` and reject an offset past the end;\na clamped page would end the run with rows unread.",
+              "type": "boolean",
+              "default": false
+            },
+            "type": {
+              "type": "string",
+              "const": "Offset"
+            }
+          },
+          "required": [
+            "type",
+            "offset_param",
+            "limit_param",
+            "limit"
+          ]
+        },
+        {
+          "description": "Body-cursor pagination (#544): read a continuation token from the\nresponse via a dot-path (namespace-insensitive, trailing-match), and on\neach subsequent request replace the request body with `next_body` (with\n`${next_token}` substituted). Stops when the token is absent/empty or\nrepeats (loop guard), honouring `max_pages`. For stateful XML/SOAP APIs\nthat page with a `readMore`/`resultId` handle (an XML gateway's continuation).",
+          "type": "object",
+          "properties": {
+            "next_token_path": {
+              "description": "Dot-path to the continuation-token element in the response.",
+              "type": "string",
+              "x-faucet-format": "name"
+            },
+            "next_body": {
+              "description": "Request-body template for pages after the first; `${next_token}` is\nsubstituted with the captured token.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "BodyCursor"
+            }
+          },
+          "required": [
+            "type",
+            "next_token_path",
+            "next_body"
+          ]
+        }
+      ]
+    },
+    "DecodeStep": {
+      "description": "One step of the decode chain.",
+      "anyOf": [
+        {
+          "description": "Parameterless byte step (`base64` / `gunzip`).",
+          "$ref": "#/$defs/SimpleStep"
+        },
+        {
+          "description": "Pull a (string) field out of a JSON body first.",
+          "type": "object",
+          "properties": {
+            "extract": {
+              "description": "JSONPath to a string field whose value becomes the buffer.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "extract"
+          ]
+        },
+        {
+          "description": "Select a member from a zip archive.",
+          "type": "object",
+          "properties": {
+            "unzip": {
+              "description": "Member selector.",
+              "$ref": "#/$defs/UnzipSpec"
+            }
+          },
+          "required": [
+            "unzip"
+          ]
+        },
+        {
+          "description": "Terminal parse into records.",
+          "type": "object",
+          "properties": {
+            "parse": {
+              "description": "Parse options.",
+              "$ref": "#/$defs/ParseSpec"
+            }
+          },
+          "required": [
+            "parse"
+          ]
+        }
+      ],
+      "x-faucet-union": "external"
+    },
+    "SimpleStep": {
+      "description": "A byte-chain step with no parameters (`- base64`, `- gunzip`).",
+      "oneOf": [
+        {
+          "description": "Base64-decode the (UTF-8 text) buffer into bytes.",
+          "type": "string",
+          "const": "base64"
+        },
+        {
+          "description": "Gzip-decompress the buffer.",
+          "type": "string",
+          "const": "gunzip"
+        }
+      ]
+    },
+    "UnzipSpec": {
+      "description": "Select a member of a zip archive.",
+      "type": "object",
+      "properties": {
+        "member": {
+          "description": "Glob (`*.csv`, `prefix*`, `*mid*`, or an exact name) selecting the member.\nWhen omitted, the first file entry is used.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ParseSpec": {
+      "description": "Parse the decoded bytes into records.",
+      "type": "object",
+      "properties": {
+        "format": {
+          "description": "Output format.",
+          "$ref": "#/$defs/ParseFormat"
+        },
+        "records_path": {
+          "description": "JSONPath selecting the record array (json/xml). When omitted, an array\nbody becomes the records and an object becomes a single record.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "jsonpath"
+        },
+        "delimiter": {
+          "description": "CSV delimiter byte (default `,`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "minimum": 0,
+          "maximum": 255
+        },
+        "has_headers": {
+          "description": "Whether the first CSV row is a header (default `true`).",
+          "type": "boolean",
+          "default": true
+        },
+        "sheet": {
+          "description": "Excel worksheet name / index-as-string (default: first).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header_row": {
+          "description": "0-based Excel header row (default `0`).",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "format"
+      ]
+    },
+    "ParseFormat": {
+      "description": "Final-parse format for a decode chain.",
+      "oneOf": [
+        {
+          "description": "JSON (default).",
+          "type": "string",
+          "const": "json"
+        },
+        {
+          "description": "Delimited text.",
+          "type": "string",
+          "const": "csv"
+        },
+        {
+          "description": "Excel workbook (requires the crate's `excel` feature).",
+          "type": "string",
+          "const": "xlsx"
+        },
+        {
+          "description": "XML → JSON.",
+          "type": "string",
+          "const": "xml"
+        }
+      ]
+    },
+    "TlsClientConfig": {
+      "description": "Client-certificate (mutual TLS) configuration for the HTTP sources.\n\nSupply **either** a PEM certificate + key pair (`client_cert` + `client_key`)\n**or** a PKCS#12 identity file (`client_identity_pkcs12` [+ `pkcs12_password`]).\nPEM values may be inline or pulled in with `${file:…}` / `${secret:…}` /\n`${vault:…}`; the PKCS#12 value is a path to a `.p12`/`.pfx` file (its binary\ncontent can't be embedded in a text config).",
+      "type": "object",
+      "properties": {
+        "client_cert": {
+          "description": "PEM-encoded client certificate chain. Pair with `client_key`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "pem"
+        },
+        "client_key": {
+          "description": "PEM-encoded PKCS#8 private key. Pair with `client_cert`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_identity_pkcs12": {
+          "description": "Path to a PKCS#12 (`.p12`/`.pfx`) identity file — an alternative to the\nPEM pair.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-resource": "path"
+        },
+        "pkcs12_password": {
+          "description": "Password for the PKCS#12 file (omit or empty if the file is unencrypted).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "min_version": {
+          "description": "Minimum negotiated TLS version: `\"1.2\"` or `\"1.3\"`. Defaults to the\nTLS backend's own minimum when unset.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

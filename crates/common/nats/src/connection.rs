@@ -41,6 +41,7 @@ pub struct NatsConnectionConfig {
 
 /// `tls:` on the wire: a flag or a settings block.
 #[derive(Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("x-faucet-union" = "by-type"))]
 #[serde(untagged)]
 enum TlsWire {
     /// `true` requires TLS and trusts the platform roots.

@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LookupConfig",
+  "description": "Inline-config schema for the `lookup` transform.",
+  "type": "object",
+  "properties": {
+    "values": {
+      "description": "Inline reference rows. Mutually exclusive with `jsonl`.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "default": null,
+      "x-faucet-opaque": "reference row; its columns are chosen by the config"
+    },
+    "jsonl": {
+      "description": "Path to a JSONL file of reference rows (one JSON object per line).\nMutually exclusive with `values`.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null,
+      "x-faucet-resource": "path"
+    },
+    "on": {
+      "description": "Match keys: `{ record: <record field>, ref: <reference field> }`.",
+      "$ref": "#/$defs/LookupOnConfig"
+    },
+    "add": {
+      "description": "Output columns to add, as `{ <output column>: <reference column> }`.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "on_missing": {
+      "description": "Behaviour on a miss: `null` (default), `keep`, or `error`.",
+      "$ref": "#/$defs/LookupOnMissing",
+      "default": "null"
+    }
+  },
+  "required": [
+    "on",
+    "add"
+  ],
+  "$defs": {
+    "LookupOnConfig": {
+      "description": "One row in the transform registry — the single source of truth for every\nbuilt-in transform's kind, one-line description, JSON Schema, and\n`TransformSpec → TransformStage` decoder. `compile_one`,\nMatch-key config for the `lookup` transform.",
+      "type": "object",
+      "properties": {
+        "record": {
+          "description": "Field on the incoming record to match on.",
+          "type": "string"
+        },
+        "ref": {
+          "description": "Field on the reference rows to match against.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "record",
+        "ref"
+      ]
+    },
+    "LookupOnMissing": {
+      "description": "Behaviour when a [`RecordTransform::Lookup`] finds no matching reference row.",
+      "oneOf": [
+        {
+          "description": "Write each `add` output column as JSON `null` (default).",
+          "type": "string",
+          "const": "null"
+        },
+        {
+          "description": "Leave the record unchanged (add no columns).",
+          "type": "string",
+          "const": "keep"
+        },
+        {
+          "description": "Fail the batch with a [`FaucetError::Transform`].",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    }
+  }
+}

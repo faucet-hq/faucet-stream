@@ -51,6 +51,7 @@ pub struct Origin {
     /// Re-pull every this many seconds. `None` (default) = pull on start and on
     /// demand only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub interval_secs: Option<u64>,
     /// Template namespaces (`<owner>`), ids (`<owner>/<name>`) or `"*"`
     /// whose templates may read this server's environment, files or secrets,
@@ -107,12 +108,14 @@ pub struct GithubSource {
     /// Directory of `*.yaml` / `*.json` templates. Default: the repo root.
     /// Mutually exclusive with `paths`.
     #[serde(default)]
+    #[schemars(extend("x-faucet-format" = "object-key"))]
     pub path: String,
     /// Several directories read as one origin — e.g. a Template Hub catalog's
     /// `[source-templates, sink-templates]`. Template stems must be unique
     /// across them (a hub's source and sink names share one id namespace).
     /// `publish` writes to the first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("x-faucet-format" = "object-key"))]
     pub paths: Vec<String>,
     /// Personal-access or app token. Use `${env:…}` / `${secret:…}`; the value
     /// is registered for log redaction.
@@ -134,14 +137,17 @@ fn default_github_api() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct S3Source {
+    /// Bucket holding the templates.
     pub bucket: String,
     /// Key prefix (directory) holding the templates.
     #[serde(default)]
     pub prefix: String,
+    /// Region of the bucket. Unset: taken from the environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
     /// Custom endpoint for S3-compatible stores (MinIO, …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "uri"))]
     pub endpoint: Option<String>,
 }
 
@@ -149,7 +155,10 @@ pub struct S3Source {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GcsSource {
+    /// Bucket holding the templates.
     pub bucket: String,
+    /// Object-name prefix (directory) holding the templates. Default: the
+    /// bucket root.
     #[serde(default)]
     pub prefix: String,
 }
@@ -158,9 +167,13 @@ pub struct GcsSource {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AzureBlobSource {
+    /// Blob container holding the templates.
     pub container: String,
+    /// Blob-name prefix (directory) holding the templates. Default: the
+    /// container root.
     #[serde(default)]
     pub prefix: String,
+    /// Storage account name. Unset: taken from the environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
 }

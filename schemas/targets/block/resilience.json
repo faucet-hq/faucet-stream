@@ -1,0 +1,207 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "retry": {
+      "$ref": "#/$defs/RetrySpec",
+      "description": "Retry/backoff applied to sink-write, flush, and state-store I/O (and\ninjected into rest/xml/graphql sources).",
+      "default": {
+        "max_attempts": 5,
+        "backoff": "exponential",
+        "base_ms": 200,
+        "max_ms": 30000,
+        "jitter": true
+      }
+    },
+    "retry_on": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/$defs/RetryClass"
+      },
+      "description": "Which error classes are retried. Omitted = all four transient classes.",
+      "default": null
+    },
+    "circuit_breaker": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CircuitBreakerSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional circuit breaker.",
+      "default": null
+    },
+    "poison": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PoisonSpec"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional poison-pill (per-row) handling (DLQ path only).",
+      "default": null
+    }
+  },
+  "description": "User-facing `resilience:` config. Maps to `faucet_core::ResiliencePolicy`.",
+  "title": "ResilienceSpec",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "RetrySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_attempts": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Total attempts including the first (1 = no retry).",
+          "default": 5
+        },
+        "backoff": {
+          "$ref": "#/$defs/BackoffSpec",
+          "description": "Backoff growth shape.",
+          "default": "exponential"
+        },
+        "base_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Base delay in milliseconds.",
+          "default": 200,
+          "x-faucet-unit": "milliseconds"
+        },
+        "max_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Per-sleep cap in milliseconds (pre-jitter).",
+          "default": 30000,
+          "x-faucet-unit": "milliseconds"
+        },
+        "jitter": {
+          "type": "boolean",
+          "description": "Whether to apply `[0.5, 1.5)` jitter.",
+          "default": true
+        }
+      },
+      "description": "Retry/backoff tuning."
+    },
+    "BackoffSpec": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "none",
+          "description": "No delay between attempts."
+        },
+        {
+          "type": "string",
+          "const": "fixed",
+          "description": "Constant `base_ms` delay."
+        },
+        {
+          "type": "string",
+          "const": "exponential",
+          "description": "`base_ms * 2^attempt`, capped at `max_ms`."
+        }
+      ],
+      "description": "Backoff growth shape (config spelling of `faucet_core::BackoffKind`)."
+    },
+    "RetryClass": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "http_5xx",
+          "description": "HTTP 5xx server error."
+        },
+        {
+          "type": "string",
+          "const": "rate_limited",
+          "description": "HTTP 429 / rate-limit signal."
+        },
+        {
+          "type": "string",
+          "const": "connection",
+          "description": "Connection-level failure (DNS, refused, reset) with no HTTP status."
+        },
+        {
+          "type": "string",
+          "const": "timeout",
+          "description": "Request timeout."
+        }
+      ],
+      "description": "The transient-failure class an error belongs to. Closed set so it can be a\nbounded metric label and a `retry_on` config value."
+    },
+    "CircuitBreakerSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "consecutive_failures": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Consecutive exhausted-retry page failures before the circuit opens."
+        },
+        "cooldown_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "Re-entry cooldown in seconds (honored by the orchestration layer).",
+          "x-faucet-unit": "seconds"
+        }
+      },
+      "required": [
+        "consecutive_failures",
+        "cooldown_secs"
+      ],
+      "description": "Circuit-breaker tuning."
+    },
+    "PoisonSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_row_attempts": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "description": "Per-row write attempts before applying `action`."
+        },
+        "action": {
+          "$ref": "#/$defs/PoisonActionSpec",
+          "description": "Terminal action for a persistently failing row.",
+          "default": "dlq"
+        }
+      },
+      "required": [
+        "max_row_attempts"
+      ],
+      "description": "Poison-pill (per-row) policy."
+    },
+    "PoisonActionSpec": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "dlq",
+          "description": "Route to the DLQ (requires a `dlq:` block)."
+        },
+        {
+          "type": "string",
+          "const": "drop",
+          "description": "Discard the row."
+        },
+        {
+          "type": "string",
+          "const": "fail",
+          "description": "Propagate the row error and abort the run."
+        }
+      ],
+      "description": "Terminal action for a poison row (config spelling of\n`faucet_core::PoisonAction`)."
+    }
+  }
+}

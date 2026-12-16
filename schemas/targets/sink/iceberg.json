@@ -1,0 +1,441 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "IcebergSinkConfig",
+  "description": "Configuration for the Apache Iceberg sink.\n\nRecords are buffered into Arrow batches, written as Parquet data files via\nthe iceberg-rust writer pipeline, and committed as a single snapshot per\n`flush()` call using `Transaction::fast_append`.\n\n## Append-only (v1)\n\nOnly `write_mode: append` is supported at runtime. The `write_mode` field\naccepts the shared [`faucet_core::WriteMode`] enum, so `upsert` and\n`delete` deserialise without error but are rejected by\n[`IcebergSink::new`](crate::sink::IcebergSink::new) with a `FaucetError::Config`. Configuring\n`write_mode: overwrite` still produces a deserialization error (it is not\na recognised variant). Equality-delete upsert is tracked in #179.\n\n## Catalog feature gates\n\nThe REST catalog is included in the default build (`catalog-rest`). Glue,\nSQL, and HMS each require their own Cargo feature (`catalog-glue`,\n`catalog-sql`, `catalog-hms`). Configuring a disabled catalog type returns\n`FaucetError::Config` at startup.",
+  "type": "object",
+  "properties": {
+    "catalog": {
+      "description": "Iceberg catalog connection settings.",
+      "$ref": "#/$defs/CatalogConfig"
+    },
+    "namespace": {
+      "description": "Multi-part namespace that contains the target table, e.g.\n`[\"analytics\", \"events\"]`. Must be non-empty; no segment may be empty.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "table": {
+      "description": "Name of the Iceberg table (without namespace), e.g. `\"page_views\"`.",
+      "type": "string"
+    },
+    "create_table": {
+      "description": "Create the table if it does not exist, inferring the schema from the\nfirst batch. When `false`, `load_table` is called at startup and an\nabsent table causes a `FaucetError::Sink` immediately.\n\nSpelled `create_table` on the wire since #580, matching every other\ntable sink; the historical `create_if_missing` stays accepted as an\nalias. Same default (`true`).",
+      "type": "boolean",
+      "default": true
+    },
+    "partition_spec": {
+      "description": "Partition fields applied when creating the table. Ignored on writes to\nan existing table (the table's existing spec is used).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PartitionField"
+      },
+      "default": []
+    },
+    "write_mode": {
+      "description": "Write semantics. Uses the shared [`faucet_core::WriteMode`] enum\n(`append` | `upsert` | `delete`). Only `append` is supported at\nruntime; non-append modes are rejected by [`IcebergSink::new`](crate::sink::IcebergSink::new) with a\n`FaucetError::Config`. Upsert via equality-delete is tracked in #179.",
+      "$ref": "#/$defs/WriteMode",
+      "default": "append"
+    },
+    "target_file_size_mb": {
+      "description": "Roll over to a new Parquet data file when the estimated file size\n(uncompressed Arrow bytes × 0.4) exceeds this threshold.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 256
+    },
+    "parquet": {
+      "description": "Parquet codec settings.",
+      "$ref": "#/$defs/ParquetOpts",
+      "default": {
+        "compression": "snappy"
+      }
+    },
+    "snapshot_properties": {
+      "description": "Key-value pairs written into the Iceberg snapshot summary.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "batch_size": {
+      "description": "Maximum records buffered in memory before flushing a write to the\niceberg writer pipeline. `0` = no limit (single batch). Default: 10 000.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 10000
+    },
+    "cleanup_orphans_on_failure": {
+      "description": "Delete the Parquet data files this flush already uploaded when the\nsnapshot commit *definitively* fails, so they do not accumulate as\norphans.\n\nIceberg commits use optimistic concurrency: the data files are written\nto object storage *before* the snapshot commit. iceberg-rust already\nretries retryable commit conflicts internally (reloading table metadata\nand re-applying the append against the latest snapshot — tunable via the\nstandard `commit.retry.*` table properties). If those retries are\nexhausted (a competing writer won) the just-written files are orphaned —\nvalid Parquet, but referenced by no snapshot.\n\nWith this flag set, such orphans are deleted automatically on a\n**definitive** loss (an exhausted commit conflict, or a catalog-rejected\ncommit). An **ambiguous** failure — e.g. a network error on the catalog\nupdate where the commit may have landed server-side — is *never* cleaned\nup regardless of this flag, because deleting then could remove files a\nsuccessful-but-unacknowledged commit references.\n\nDefault `false`: leave orphans in place (recoverable later via Iceberg's\nstandard `remove_orphan_files` maintenance) so cleanup is an explicit,\nopt-in choice.",
+      "type": "boolean",
+      "default": false
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "catalog",
+    "namespace",
+    "table"
+  ],
+  "x-faucet-aliases": [
+    "create_if_missing"
+  ],
+  "$defs": {
+    "CatalogConfig": {
+      "description": "Iceberg catalog type and its connection settings.\n\nUses serde's internally-tagged enum: the JSON/YAML `type` key selects the\nvariant. Each variant carries the same inner fields (`uri`, `warehouse`,\n`credential`, `properties`); the relevant set differs per catalog type and\nis documented in each variant.\n\n| Variant | Cargo feature required   |\n|---------|--------------------------|\n| `rest`  | `catalog-rest` (default) |\n| `glue`  | `catalog-glue`           |\n| `sql`   | `catalog-sql`            |\n| `hms`   | `catalog-hms`            |",
+      "oneOf": [
+        {
+          "description": "Apache Iceberg REST catalog. `uri` is the catalog endpoint; `credential`\nbecomes the REST bearer token.",
+          "type": "object",
+          "properties": {
+            "uri": {
+              "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "url"
+            },
+            "warehouse": {
+              "description": "Object-storage warehouse root, e.g. `s3://lake/warehouse`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "path"
+            },
+            "credential": {
+              "description": "REST bearer token or other catalog-specific credential.\n\nRedacted in `Debug` output — never logged.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "properties": {
+              "description": "Arbitrary catalog properties passed through to the catalog builder\nand the warehouse file IO (e.g. S3 region, endpoint, access key).\nKeys that name an endpoint (`*endpoint*`, `*uri`, `*url`, a proxy,\n`gcs.service.host`, `gcs.service.path`) or a local file (`*-file`, `*_file`, `*.file`,\n`warehouse`) are checked like the typed fields by a host that confines\nconfigs (`faucet serve`).",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "x-faucet-resource-keys": {
+                "*endpoint*": "url",
+                "*uri": "url",
+                "*url": "url",
+                "*proxy*": "url",
+                "gcs.service.host": "url",
+                "gcs.service.path": "url",
+                "*-file": "path",
+                "*_file": "path",
+                "*.file": "path",
+                "warehouse": "path"
+              }
+            },
+            "access_delegation": {
+              "description": "REST catalog only: how the catalog should give faucet access to table\nstorage. `vended_credentials` asks for short-lived storage credentials\nwith each table (it sends `X-Iceberg-Access-Delegation:\nvended-credentials`). A catalog that hands them out unasked needs no\nsetting. Refused on the `glue`, `sql` and `hms` catalogs.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AccessDelegation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "rest"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "AWS Glue catalog. `warehouse` is the S3 root; AWS credentials are\nsupplied via `properties` or the default AWS credential chain.",
+          "type": "object",
+          "properties": {
+            "uri": {
+              "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "url"
+            },
+            "warehouse": {
+              "description": "Object-storage warehouse root, e.g. `s3://lake/warehouse`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "path"
+            },
+            "credential": {
+              "description": "REST bearer token or other catalog-specific credential.\n\nRedacted in `Debug` output — never logged.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "properties": {
+              "description": "Arbitrary catalog properties passed through to the catalog builder\nand the warehouse file IO (e.g. S3 region, endpoint, access key).\nKeys that name an endpoint (`*endpoint*`, `*uri`, `*url`, a proxy,\n`gcs.service.host`, `gcs.service.path`) or a local file (`*-file`, `*_file`, `*.file`,\n`warehouse`) are checked like the typed fields by a host that confines\nconfigs (`faucet serve`).",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "x-faucet-resource-keys": {
+                "*endpoint*": "url",
+                "*uri": "url",
+                "*url": "url",
+                "*proxy*": "url",
+                "gcs.service.host": "url",
+                "gcs.service.path": "url",
+                "*-file": "path",
+                "*_file": "path",
+                "*.file": "path",
+                "warehouse": "path"
+              }
+            },
+            "access_delegation": {
+              "description": "REST catalog only: how the catalog should give faucet access to table\nstorage. `vended_credentials` asks for short-lived storage credentials\nwith each table (it sends `X-Iceberg-Access-Delegation:\nvended-credentials`). A catalog that hands them out unasked needs no\nsetting. Refused on the `glue`, `sql` and `hms` catalogs.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AccessDelegation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "glue"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "SQL-backed catalog (e.g. JDBC/postgres). `uri` is the connection string.",
+          "type": "object",
+          "properties": {
+            "uri": {
+              "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "url"
+            },
+            "warehouse": {
+              "description": "Object-storage warehouse root, e.g. `s3://lake/warehouse`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "path"
+            },
+            "credential": {
+              "description": "REST bearer token or other catalog-specific credential.\n\nRedacted in `Debug` output — never logged.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "properties": {
+              "description": "Arbitrary catalog properties passed through to the catalog builder\nand the warehouse file IO (e.g. S3 region, endpoint, access key).\nKeys that name an endpoint (`*endpoint*`, `*uri`, `*url`, a proxy,\n`gcs.service.host`, `gcs.service.path`) or a local file (`*-file`, `*_file`, `*.file`,\n`warehouse`) are checked like the typed fields by a host that confines\nconfigs (`faucet serve`).",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "x-faucet-resource-keys": {
+                "*endpoint*": "url",
+                "*uri": "url",
+                "*url": "url",
+                "*proxy*": "url",
+                "gcs.service.host": "url",
+                "gcs.service.path": "url",
+                "*-file": "path",
+                "*_file": "path",
+                "*.file": "path",
+                "warehouse": "path"
+              }
+            },
+            "access_delegation": {
+              "description": "REST catalog only: how the catalog should give faucet access to table\nstorage. `vended_credentials` asks for short-lived storage credentials\nwith each table (it sends `X-Iceberg-Access-Delegation:\nvended-credentials`). A catalog that hands them out unasked needs no\nsetting. Refused on the `glue`, `sql` and `hms` catalogs.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AccessDelegation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "sql"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Hive Metastore catalog. `uri` is the Thrift endpoint\n(`thrift://hms:9083`).",
+          "type": "object",
+          "properties": {
+            "uri": {
+              "description": "Catalog endpoint URI.\n\nFor REST: `https://catalog.example.com`.\nFor HMS: `thrift://hms:9083`.\nFor SQL: the JDBC/SQLx connection string, e.g. `postgres://…`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "url"
+            },
+            "warehouse": {
+              "description": "Object-storage warehouse root, e.g. `s3://lake/warehouse`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null,
+              "x-faucet-resource": "path"
+            },
+            "credential": {
+              "description": "REST bearer token or other catalog-specific credential.\n\nRedacted in `Debug` output — never logged.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "properties": {
+              "description": "Arbitrary catalog properties passed through to the catalog builder\nand the warehouse file IO (e.g. S3 region, endpoint, access key).\nKeys that name an endpoint (`*endpoint*`, `*uri`, `*url`, a proxy,\n`gcs.service.host`, `gcs.service.path`) or a local file (`*-file`, `*_file`, `*.file`,\n`warehouse`) are checked like the typed fields by a host that confines\nconfigs (`faucet serve`).",
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "x-faucet-resource-keys": {
+                "*endpoint*": "url",
+                "*uri": "url",
+                "*url": "url",
+                "*proxy*": "url",
+                "gcs.service.host": "url",
+                "gcs.service.path": "url",
+                "*-file": "path",
+                "*_file": "path",
+                "*.file": "path",
+                "warehouse": "path"
+              }
+            },
+            "access_delegation": {
+              "description": "REST catalog only: how the catalog should give faucet access to table\nstorage. `vended_credentials` asks for short-lived storage credentials\nwith each table (it sends `X-Iceberg-Access-Delegation:\nvended-credentials`). A catalog that hands them out unasked needs no\nsetting. Refused on the `glue`, `sql` and `hms` catalogs.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AccessDelegation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "hms"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "AccessDelegation": {
+      "description": "How a REST catalog gives the client access to table storage.",
+      "oneOf": [
+        {
+          "description": "Short-lived storage credentials returned with each table.",
+          "type": "string",
+          "const": "vended_credentials"
+        }
+      ]
+    },
+    "PartitionField": {
+      "description": "A single partition field: source column + transform.\n\nSupported transforms: `identity`, `year`, `month`, `day`, `hour`, `void`,\nand parameterized forms `bucket[N]` and `truncate[N]` (e.g. `bucket[16]`,\n`truncate[8]`). Used only when `create_if_missing: true` and the table\ndoes not yet exist.",
+      "type": "object",
+      "properties": {
+        "source": {
+          "description": "Source column name in the table schema.",
+          "type": "string"
+        },
+        "transform": {
+          "description": "Iceberg partition transform. One of: `identity`, `year`, `month`,\n`day`, `hour`, `void`, `bucket[N]`, `truncate[N]`.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "transform"
+      ]
+    },
+    "WriteMode": {
+      "description": "Write semantics for a sink. Serialized snake_case. Default `Append`.",
+      "oneOf": [
+        {
+          "description": "Insert every record (today's behaviour).",
+          "type": "string",
+          "const": "append"
+        },
+        {
+          "description": "Insert-or-update by `key`; optionally route delete-marked rows to deletes.",
+          "type": "string",
+          "const": "upsert"
+        },
+        {
+          "description": "Delete by `key` for every record.",
+          "type": "string",
+          "const": "delete"
+        },
+        {
+          "description": "Replace the entire destination with this run's records (truncate-load /\nfull refresh). The old contents are swapped out atomically only after the\nrun completes successfully, so a mid-run failure leaves them intact. No\n`key` is required — it is a whole-dataset operation, not a keyed one.",
+          "type": "string",
+          "const": "overwrite"
+        }
+      ]
+    },
+    "ParquetOpts": {
+      "description": "Parquet-level compression and encoding options.",
+      "type": "object",
+      "properties": {
+        "compression": {
+          "description": "Parquet compression codec. Supported: `snappy` (default), `zstd`,\n`gzip`, `lz4`, `none`.",
+          "type": "string",
+          "default": "snappy"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

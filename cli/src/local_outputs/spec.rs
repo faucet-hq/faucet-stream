@@ -43,6 +43,7 @@ pub struct LocalOutputsSpec {
     /// Measured from the last time faucet wrote the file, so an output a local
     /// run keeps refreshing does not expire underneath it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-unit" = "days"))]
     pub retention_days: Option<u32>,
 }
 

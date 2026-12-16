@@ -58,6 +58,7 @@ pub struct BigQuerySinkConfig {
         with = "faucet_core::config::duration_secs"
     )]
     #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub job_timeout: std::time::Duration,
     /// Write mode (append / upsert / delete) plus the `key` columns and optional
     /// `delete_marker`. Flattened, so `write_mode` / `key` / `delete_marker`
@@ -93,11 +94,13 @@ pub struct BigQuerySinkConfig {
     /// behaviour (autodetect on `media_load`, first-page inference on
     /// `create_table`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-opaque" = "JSON Schema document"))]
     pub schema: Option<Value>,
     /// Location (region or multi-region, e.g. `US`, `EU`, `us-central1`) used only
     /// when `create_table` has to create the dataset. `None` uses the BigQuery
     /// job's default location. Ignored once the dataset exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-format" = "name"))]
     pub location: Option<String>,
     /// Bucket-free bulk load for the **append** and **overwrite** write paths
     /// (default **`true`**, #612).

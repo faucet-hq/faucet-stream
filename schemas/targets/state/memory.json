@@ -1,0 +1,6 @@
+{
+  "title": "memory state store",
+  "description": "Kept in memory only; lost when the process exits.",
+  "type": "object",
+  "properties": {}
+}
