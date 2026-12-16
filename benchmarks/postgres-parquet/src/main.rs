@@ -8,8 +8,8 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
-use sqlx::postgres::{PgConnection, PgRow};
-use sqlx::{Connection, Row, ValueRef};
+use sqlx_core::{connection::Connection, query::query, row::Row, value::ValueRef};
+use sqlx_postgres::{PgConnection, PgRow, Postgres};
 use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::sync::Arc;
@@ -98,9 +98,9 @@ impl Page {
 }
 
 async fn copy(query_file: &str, output: &str) -> Result<()> {
-    let query = std::fs::read_to_string(query_file)?;
+    let statement = std::fs::read_to_string(query_file)?;
     let mut connection = PgConnection::connect(&std::env::var("FAUCET_BENCH_PG_URL")?).await?;
-    let mut rows = sqlx::query(&query).fetch(&mut connection);
+    let mut rows = query::<Postgres>(&statement).fetch(&mut connection);
     let schema = schema();
     let mut file = OpenOptions::new()
         .create_new(true)

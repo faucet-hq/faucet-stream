@@ -14,5 +14,6 @@ faucet-core = { path = "../../crates/core" }
 futures = "=0.3.32"
 mimalloc = "=0.1.52"
 parquet = "=58.4.2"
-sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "bigdecimal"] }
+sqlx-core = { version = "=0.8.6", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki"] }
+sqlx-postgres = { version = "=0.8.6", default-features = false, features = ["chrono"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread"] }
