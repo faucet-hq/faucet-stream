@@ -9,8 +9,7 @@ baseline git ref (the highest `faucet-cli-v*` release tag: breaking means
                narrowed, an enum value or union variant removed, a tighter
                bound or pattern, `additionalProperties` closed
   additive     a new target, property, enum value or variant; anything widened
-  renamed      a property removed whose name the same object lists under
-               `x-faucet-aliases` (the old spelling still loads)
+  renamed      a property whose old name is an alias of a new property
   behavioural  a changed `default`
 
 Descriptions, titles, examples and every `x-*` keyword are not differences.
@@ -34,6 +33,7 @@ Usage: scripts/schema-breaking.py --baseline-ref <tag> [--fallback-ref <sha>]
 """
 
 import argparse
+import collections
 import json
 import os
 import subprocess
@@ -337,19 +337,37 @@ class Differ:
         aliases = new.get("x-faucet-aliases") if isinstance(new.get("x-faucet-aliases"), list) else []
         was_required = set(old.get("required") or [])
         now_required = set(new.get("required") or [])
+        replacements = {}
+        removed = was.keys() - now.keys()
+        for name in now.keys() - was.keys():
+            property_schema = now[name]
+            if not isinstance(property_schema, dict):
+                continue
+            previous_names = property_schema.get("x-faucet-aliases")
+            if not isinstance(previous_names, list):
+                continue
+            for previous in {alias for alias in previous_names if isinstance(alias, str)}:
+                if previous in removed and previous in aliases:
+                    replacements.setdefault(previous, []).append(name)
+        claimed = collections.Counter(candidate for candidates in replacements.values() for candidate in candidates)
+        renamed_required = set()
         for name in was:
             at = f"{pointer}/properties/{escape(name)}"
             if name in now:
                 self.compare(was[name], now[name], at, stack)
-            elif name in aliases:
-                self.add(at, "property-renamed", "renamed", f"`{name}` is now an alias (renamed (alias))")
+            elif len(replacements.get(name, ())) == 1 and claimed[replacements[name][0]] == 1:
+                replacement, = replacements[name]
+                self.add(at, "property-renamed", "renamed", f"`{name}` is now an alias for `{replacement}`")
+                self.compare(was[name], now[replacement], at, stack)
+                if name in was_required:
+                    renamed_required.add(replacement)
             else:
                 self.add(at, "property-removed", "breaking", f"`{name}` was removed")
         for name in now:
             if name in was:
                 continue
             at = f"{pointer}/properties/{escape(name)}"
-            if name in now_required:
+            if name in now_required and name not in renamed_required:
                 self.add(at, "required-added", "breaking", f"new property `{name}` is required")
             else:
                 self.add(at, "property-added", "additive", f"`{name}` was added")

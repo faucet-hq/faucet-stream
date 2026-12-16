@@ -33,6 +33,7 @@ def timed(command):
     started = time.monotonic()
     result = subprocess.run(
         ["/usr/bin/time", flag, *map(str, command)],
+        env={**os.environ, "LC_ALL": "C"},
         capture_output=True,
         text=True,
         check=True,

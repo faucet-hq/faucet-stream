@@ -56,7 +56,7 @@ directory, a pull request is compared with its base commit instead.
 |---|---|
 | breaking | a target or property removed; a property made required; a type narrowed (a type dropped, "any" made typed, an enum or constant added); an enum value or union variant removed; a tag constant changed; a tighter bound or pattern; `additionalProperties` closed |
 | additive | a new target, property, enum value or variant; a type widened; a bound or `required` relaxed |
-| renamed | a property removed whose name the same object lists under `x-faucet-aliases`: the old spelling still loads |
+| renamed | a one-to-one rename with the old spelling listed under `x-faucet-aliases` on both the object and its new property. The comparison also checks the new property’s constraints against the earlier ones |
 | behavioural | a changed `default` |
 
 Descriptions, titles, examples and every `x-*` keyword are not differences.

@@ -125,9 +125,12 @@ impl<'a> AvroComparison<'a> {
                     if matches!(
                         writer.schema,
                         Schema::Record(_) | Schema::Map(_) | Schema::Array(_)
-                    ) && writer.schema == branch.schema
-                        && exact_value_shape(branch.schema, next)
-                    {
+                    ) && always_resolves(
+                        writer.schema,
+                        branch.schema,
+                        next,
+                        &mut self.comparisons,
+                    ) {
                         break;
                     }
                 }
@@ -135,7 +138,10 @@ impl<'a> AvroComparison<'a> {
             (Schema::Record(w), Schema::Record(r)) => {
                 if reader_union_branch
                     && r.fields.iter().any(|field| {
-                        field.default.is_none() && field_named(w, &field.name).is_none()
+                        field_named(w, &field.name).map_or_else(
+                            || field.default.is_none(),
+                            |writer| cannot_resolve(&writer.schema, &field.schema),
+                        )
                     })
                 {
                     return Ok(());
@@ -188,25 +194,57 @@ impl<'a> AvroComparison<'a> {
     }
 }
 
-fn exact_value_shape(schema: &Schema, depth: usize) -> bool {
-    if depth > MAX_DEPTH {
+fn cannot_resolve(writer: &Schema, reader: &Schema) -> bool {
+    matches!(
+        (writer, reader),
+        (
+            Schema::Null
+                | Schema::Boolean
+                | Schema::Int
+                | Schema::Long
+                | Schema::Float
+                | Schema::Double,
+            Schema::String
+        )
+    )
+}
+
+fn always_resolves(
+    writer: &Schema,
+    reader: &Schema,
+    depth: usize,
+    comparisons: &mut usize,
+) -> bool {
+    *comparisons += 1;
+    if *comparisons > MAX_COMPARISONS || depth > MAX_DEPTH {
         return false;
     }
-    match schema {
-        Schema::Null
-        | Schema::Boolean
-        | Schema::Int
-        | Schema::Long
-        | Schema::Float
-        | Schema::Double
-        | Schema::String
-        | Schema::Bytes => true,
-        Schema::Array(array) => exact_value_shape(&array.items, depth + 1),
-        Schema::Map(map) => exact_value_shape(&map.types, depth + 1),
-        Schema::Record(record) => record
-            .fields
-            .iter()
-            .all(|field| exact_value_shape(&field.schema, depth + 1)),
+    let next = depth + 1;
+    match (writer, reader) {
+        (Schema::Null, Schema::Null)
+        | (Schema::Boolean, Schema::Boolean)
+        | (Schema::Int, Schema::Int | Schema::Long | Schema::Float | Schema::Double)
+        | (Schema::Long, Schema::Long | Schema::Float | Schema::Double)
+        | (Schema::Float, Schema::Float | Schema::Double)
+        | (Schema::Double, Schema::Double)
+        | (Schema::String, Schema::String | Schema::Bytes)
+        | (Schema::Bytes, Schema::Bytes) => true,
+        (Schema::Array(w), Schema::Array(r)) => {
+            always_resolves(&w.items, &r.items, next, comparisons)
+        }
+        (Schema::Map(w), Schema::Map(r)) => always_resolves(&w.types, &r.types, next, comparisons),
+        (Schema::Record(w), Schema::Record(r)) => r.fields.iter().all(|f| {
+            field_named(w, &f.name)
+                .is_some_and(|w| always_resolves(&w.schema, &f.schema, next, comparisons))
+        }),
+        (Schema::Union(w), Schema::Union(r)) => {
+            let w = w.variants();
+            let r = r.variants();
+            w.len() <= r.len()
+                && w.iter()
+                    .zip(r)
+                    .all(|(w, r)| always_resolves(w, r, next, comparisons))
+        }
         _ => false,
     }
 }
@@ -238,7 +276,7 @@ mod tests {
         let reader = nested(Schema::Long);
         let error = check(&writer, &reader).unwrap_err().to_string();
         assert!(error.contains("exceeded its limit"), "{error}");
-        assert!(!exact_value_shape(&reader, 0));
+        assert!(!always_resolves(&reader, &reader, 0, &mut 0));
     }
 
     #[test]
@@ -304,6 +342,35 @@ mod tests {
     }
 
     #[test]
+    fn a_union_record_with_an_unreadable_field_cannot_drop_other_fields() {
+        let writer = schema(
+            r#"{"type":"record","name":"Full","fields":[
+                {"name":"id","type":"long"},{"name":"value","type":"string"}
+            ]}"#,
+        );
+        let reader = schema(
+            r#"[
+                {"type":"record","name":"Short","fields":[{"name":"id","type":"string"}]},
+                {"type":"record","name":"Full","fields":[
+                    {"name":"id","type":"long"},{"name":"value","type":"string"}
+                ]}
+            ]"#,
+        );
+        let raw = apache_avro::types::Value::Record(vec![
+            ("id".into(), apache_avro::types::Value::Long(1)),
+            (
+                "value".into(),
+                apache_avro::types::Value::String("keep".into()),
+            ),
+        ]);
+        assert_eq!(
+            raw.clone().resolve(&reader).unwrap(),
+            apache_avro::types::Value::Union(1, Box::new(raw)),
+        );
+        check(&writer, &reader).unwrap();
+    }
+
+    #[test]
     fn a_defaulted_alias_does_not_preserve_the_original_field() {
         let writer =
             schema(r#"{"type":"record","name":"R","fields":[{"name":"id","type":"int"}]}"#);
@@ -318,7 +385,7 @@ mod tests {
 
     #[test]
     fn a_guaranteed_union_branch_excludes_later_projections() {
-        let writer = schema(r#"{"type":"map","values":"long"}"#);
+        let writer = schema(r#"{"type":"map","values":"int"}"#);
         let reader = schema(
             r#"[
             {"type":"map","values":"long"},
@@ -328,19 +395,18 @@ mod tests {
         check(&writer, &reader).unwrap();
         let writer = schema(
             r#"{"type":"record","name":"Kept","fields":[
-            {"name":"values","type":{"type":"array","items":"long"}}
+            {"name":"values","type":{"type":"array","items":["null","long"]}}
         ]}"#,
         );
         let reader = schema(
             r#"[
             {"type":"record","name":"Kept","fields":[
-                {"name":"values","type":{"type":"array","items":"long"}}
+                {"name":"values","type":{"type":"array","items":["null","long"]}}
             ]},
             {"type":"record","name":"Empty","fields":[]}
         ]"#,
         );
         check(&writer, &reader).unwrap();
-        assert!(!exact_value_shape(&reader, 0));
     }
 
     #[test]

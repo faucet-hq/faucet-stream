@@ -43,7 +43,11 @@ class ClassifyTest(unittest.TestCase):
 
     def test_properties_removed_added_and_renamed(self):
         old = obj({"keep": {"type": "string"}, "gone": {"type": "string"}, "old_name": {"type": "string"}})
-        new = obj({"keep": {"type": "string"}, "new_name": {"type": "string"}, "extra": {"type": "integer"}})
+        new = obj({
+            "keep": {"type": "string"},
+            "new_name": {"type": "string", "x-faucet-aliases": ["old_name"]},
+            "extra": {"type": "integer"},
+        })
         new["x-faucet-aliases"] = ["old_name"]
         self.assertEqual(
             diff(old, new),
@@ -55,7 +59,50 @@ class ClassifyTest(unittest.TestCase):
             ],
         )
         detail = sb.classify({"t": old}, {"t": new})[1]["detail"]
-        self.assertIn("renamed (alias)", detail)
+        self.assertIn("alias for `new_name`", detail)
+
+    def test_an_alias_does_not_hide_a_change_to_the_replacement_type(self):
+        old = obj({"old_name": {"type": "string"}})
+        new = obj(
+            {"new_name": {"type": "integer", "x-faucet-aliases": ["old_name"]}},
+            **{"x-faucet-aliases": ["old_name"]},
+        )
+        self.assertIn(("/properties/old_name", "type-narrowed", "breaking"), diff(old, new))
+
+    def test_an_alias_with_no_unique_replacement_is_breaking(self):
+        old = obj({"old_name": {"type": "string"}, "existing": {"type": "string"}})
+        claimed = {"type": "string", "x-faucet-aliases": ["old_name"]}
+        for additions in ({}, {"a": {"type": "string"}}, {"a": claimed, "b": claimed}):
+            with self.subTest(additions=additions):
+                new = obj(
+                    {"existing": {"type": "string"}, **additions},
+                    **{"x-faucet-aliases": ["old_name"]},
+                )
+                self.assertIn(("/properties/old_name", "property-removed", "breaking"), diff(old, new))
+
+    def test_renamed_required_properties_maintain_the_old_requirement(self):
+        field = {"type": "string"}
+        old = obj({"old_name": field}, required=["old_name"])
+        new = obj(
+            {"new_name": {**field, "x-faucet-aliases": ["old_name"]}},
+            required=["new_name"],
+            **{"x-faucet-aliases": ["old_name"]},
+        )
+        self.assertFalse(any(kind == "required-added" for _, kind, _ in diff(old, new)))
+        old.pop("required")
+        self.assertIn(("/properties/new_name", "required-added", "breaking"), diff(old, new))
+
+    def test_merging_two_old_properties_into_one_alias_is_breaking(self):
+        field = {"type": "string"}
+        old = obj({"a": field, "b": field})
+        new = obj(
+            {"replacement": {**field, "x-faucet-aliases": ["a", "b"]}},
+            **{"x-faucet-aliases": ["a", "b"]},
+        )
+        self.assertEqual(
+            [pointer for pointer, kind, _ in diff(old, new) if kind == "property-removed"],
+            ["/properties/a", "/properties/b"],
+        )
 
     def test_an_alias_on_another_object_does_not_excuse_a_removal(self):
         old = obj({"inner": obj({"gone": {"type": "string"}})})
