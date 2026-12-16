@@ -14,6 +14,7 @@ Cargo.toml                    — workspace manifest
 crates/
   core/                       — faucet-core: shared types, traits, pipeline, transforms, config
     src/schema_quality.rs     — the config schema quality checker (rules for typed, documented config schemas)
+    src/file_format/container/avro_schema.rs — inferred Avro schema checks across files
     tests/fixtures/orc/       — ORC timestamp, writer-zone and decoder regression fixtures
   auth/                       — faucet-auth: shared OAuth2 / token-endpoint providers
   registry/                   — faucet-registry: build any connector from its `type:` name + JSON config, and the shared auth catalog (for embedders; the CLI re-exports it)
@@ -50,6 +51,7 @@ fuzz/                         — cargo-fuzz targets (own workspace, nightly, ne
 fuzz/seeds/<target>/          — committed regression inputs, zipped as each target's seed corpus
 .clusterfuzzlite/             — ClusterFuzzLite build for fuzz/ (run on PRs by cflite_pr.yml)
 benchmarks/                   — benchmark harness and configs
+  postgres-parquet/           — PostgreSQL to Parquet parity and timing probe
 observability/                — Prometheus alert rules and Grafana dashboards
 Dockerfile                    — multi-stage image build (name-based connector selection)
 deploy/                       — container + Kubernetes assets
