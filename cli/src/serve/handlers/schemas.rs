@@ -86,8 +86,11 @@ mod tests {
     #[tokio::test]
     async fn one_schema_per_kind_and_name() {
         for (kind, name) in [
+            #[cfg(feature = "source-postgres")]
             ("source", "postgres"),
+            #[cfg(feature = "sink-stdout")]
             ("sink", "stdout"),
+            #[cfg(feature = "transforms")]
             ("transform", "flatten"),
             ("state", "file"),
             ("state", "memory"),
