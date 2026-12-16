@@ -1128,7 +1128,8 @@
           "additionalProperties": false,
           "properties": {
             "schema": {
-              "description": "The JSON Schema document, inline. Compiled once at config load —\nan invalid schema fails there, not on the first page. The first\nvalidation error becomes the DLQ/abort message."
+              "description": "The JSON Schema document, inline. Compiled once at config load —\nan invalid schema fails there, not on the first page. The first\nvalidation error becomes the DLQ/abort message.",
+              "x-faucet-opaque": "JSON Schema document"
             },
             "on_failure": {
               "$ref": "#/$defs/OnFailure",

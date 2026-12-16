@@ -88,14 +88,16 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0,
-      "default": 1
+      "default": 1,
+      "x-faucet-unit": "seconds"
     },
     "idle_timeout": {
       "description": "End the fetch cycle after this long without a captured change, counted\nonly once mining has reached the current SCN. Default 30s. A\nlong-running runtime re-invokes the source to keep tailing.",
       "type": "integer",
       "format": "uint64",
       "minimum": 0,
-      "default": 30
+      "default": 30,
+      "x-faucet-unit": "seconds"
     },
     "max_scn_window": {
       "description": "Largest SCN range mined per LogMiner session. Default 500000.",
@@ -146,7 +148,8 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0,
-      "default": 600
+      "default": 600,
+      "x-faucet-unit": "seconds"
     },
     "flush_table": {
       "description": "Table the source commits to before each mining window, forcing the log\nwriter to flush redo up to the window's end SCN. Created in the\nconnecting user's schema when missing. Default `FAUCET_LOGMNR_FLUSH`.",

@@ -1198,7 +1198,8 @@
           "type": "object",
           "properties": {
             "schema": {
-              "description": "The JSON Schema document, inline. Compiled once at config load —\nan invalid schema fails there, not on the first page. The first\nvalidation error becomes the DLQ/abort message."
+              "description": "The JSON Schema document, inline. Compiled once at config load —\nan invalid schema fails there, not on the first page. The first\nvalidation error becomes the DLQ/abort message.",
+              "x-faucet-opaque": "JSON Schema document"
             },
             "on_failure": {
               "description": "What a failure does: `quarantine` (row to the DLQ) or `abort`.",
@@ -12945,6 +12946,7 @@
           "type": "object",
           "properties": {
             "schema_registry": {
+              "description": "Schema registry that holds the Avro schemas the envelope's schema id names.",
               "$ref": "#/$defs/source_kafka__SchemaRegistryConfig"
             },
             "bytes_encoding": {
@@ -12963,6 +12965,7 @@
           "type": "object",
           "properties": {
             "schema_registry": {
+              "description": "Schema registry that holds the protobuf schemas the envelope's schema id names.",
               "$ref": "#/$defs/source_kafka__SchemaRegistryConfig"
             },
             "type": {
@@ -12976,9 +12979,11 @@
           "type": "object",
           "properties": {
             "schema_registry": {
+              "description": "Schema registry that holds the JSON Schemas the envelope's schema id names.",
               "$ref": "#/$defs/source_kafka__SchemaRegistryConfig"
             },
             "validate": {
+              "description": "Source only: check each decoded value against its registered schema and\nfail the message when it does not match. Default `false`.",
               "type": [
                 "boolean",
                 "string"
@@ -12998,10 +13003,12 @@
       "type": "object",
       "properties": {
         "url": {
+          "description": "Base URL of the schema registry (`http://` or `https://`).",
           "type": "string",
           "x-faucet-resource": "url"
         },
         "auth": {
+          "description": "HTTP basic credentials for the registry. Omit for a registry without\nauthentication.",
           "anyOf": [
             {
               "$ref": "#/$defs/source_kafka__BasicAuth"
@@ -13012,6 +13019,7 @@
           ]
         },
         "cache_capacity": {
+          "description": "Most schemas kept in the in-memory cache; the least recently used is\ndropped first. At least 1. Default 1024.",
           "type": [
             "integer",
             "string"
@@ -13021,13 +13029,15 @@
           "default": 1024
         },
         "request_timeout": {
+          "description": "Timeout of one registry request, in seconds. Default 10.",
           "type": [
             "integer",
             "string"
           ],
           "format": "uint64",
           "minimum": 0,
-          "default": 10
+          "default": 10,
+          "x-faucet-unit": "seconds"
         }
       }
     },
@@ -13036,9 +13046,11 @@
       "type": "object",
       "properties": {
         "username": {
+          "description": "User name sent with every request.",
           "type": "string"
         },
         "password": {
+          "description": "Password for `username`. Redacted in logs and debug output.",
           "type": "string"
         }
       }
@@ -14506,7 +14518,8 @@
               "type": "string"
             },
             "initial_value": {
-              "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored."
+              "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
+              "x-faucet-opaque": "cursor lower bound of any JSON type"
             },
             "type": {
               "type": "string",
@@ -19123,6 +19136,7 @@
           "type": "object",
           "properties": {
             "schema_registry": {
+              "description": "Schema registry that holds the Avro schemas the envelope's schema id names.",
               "$ref": "#/$defs/sink_kafka__SchemaRegistryConfig"
             },
             "bytes_encoding": {
@@ -19141,6 +19155,7 @@
           "type": "object",
           "properties": {
             "schema_registry": {
+              "description": "Schema registry that holds the protobuf schemas the envelope's schema id names.",
               "$ref": "#/$defs/sink_kafka__SchemaRegistryConfig"
             },
             "type": {
@@ -19154,9 +19169,11 @@
           "type": "object",
           "properties": {
             "schema_registry": {
+              "description": "Schema registry that holds the JSON Schemas the envelope's schema id names.",
               "$ref": "#/$defs/sink_kafka__SchemaRegistryConfig"
             },
             "validate": {
+              "description": "Source only: check each decoded value against its registered schema and\nfail the message when it does not match. Default `false`.",
               "type": [
                 "boolean",
                 "string"
@@ -19176,10 +19193,12 @@
       "type": "object",
       "properties": {
         "url": {
+          "description": "Base URL of the schema registry (`http://` or `https://`).",
           "type": "string",
           "x-faucet-resource": "url"
         },
         "auth": {
+          "description": "HTTP basic credentials for the registry. Omit for a registry without\nauthentication.",
           "anyOf": [
             {
               "$ref": "#/$defs/sink_kafka__BasicAuth"
@@ -19190,6 +19209,7 @@
           ]
         },
         "cache_capacity": {
+          "description": "Most schemas kept in the in-memory cache; the least recently used is\ndropped first. At least 1. Default 1024.",
           "type": [
             "integer",
             "string"
@@ -19199,13 +19219,15 @@
           "default": 1024
         },
         "request_timeout": {
+          "description": "Timeout of one registry request, in seconds. Default 10.",
           "type": [
             "integer",
             "string"
           ],
           "format": "uint64",
           "minimum": 0,
-          "default": 10
+          "default": 10,
+          "x-faucet-unit": "seconds"
         }
       }
     },
@@ -19214,9 +19236,11 @@
       "type": "object",
       "properties": {
         "username": {
+          "description": "User name sent with every request.",
           "type": "string"
         },
         "password": {
+          "description": "Password for `username`. Redacted in logs and debug output.",
           "type": "string"
         }
       }
@@ -31476,7 +31500,8 @@
                       "description": "Positional bind values for `:1`…`:n`.",
                       "type": "array",
                       "items": true,
-                      "default": []
+                      "default": [],
+                      "x-faucet-opaque": "bind value of any JSON type"
                     },
                     "max_connections": {
                       "description": "Maximum pooled sessions. Defaults to 10.",
@@ -31506,7 +31531,8 @@
                       ],
                       "format": "uint64",
                       "minimum": 0,
-                      "default": 300
+                      "default": 300,
+                      "x-faucet-unit": "seconds"
                     },
                     "replication": {
                       "description": "Replication mode. Defaults to [`OracleReplication::Full`].",
@@ -31709,7 +31735,8 @@
                       ],
                       "format": "uint64",
                       "minimum": 0,
-                      "default": 1
+                      "default": 1,
+                      "x-faucet-unit": "seconds"
                     },
                     "idle_timeout": {
                       "description": "End the fetch cycle after this long without a captured change, counted\nonly once mining has reached the current SCN. Default 30s. A\nlong-running runtime re-invokes the source to keep tailing.",
@@ -31719,7 +31746,8 @@
                       ],
                       "format": "uint64",
                       "minimum": 0,
-                      "default": 30
+                      "default": 30,
+                      "x-faucet-unit": "seconds"
                     },
                     "max_scn_window": {
                       "description": "Largest SCN range mined per LogMiner session. Default 500000.",
@@ -31784,7 +31812,8 @@
                       ],
                       "format": "uint64",
                       "minimum": 0,
-                      "default": 600
+                      "default": 600,
+                      "x-faucet-unit": "seconds"
                     },
                     "flush_table": {
                       "description": "Table the source commits to before each mining window, forcing the log\nwriter to flush redo up to the window's end SCN. Created in the\nconnecting user's schema when missing. Default `FAUCET_LOGMNR_FLUSH`.",
@@ -38635,7 +38664,8 @@
                       ],
                       "format": "uint64",
                       "minimum": 0,
-                      "default": 300
+                      "default": 300,
+                      "x-faucet-unit": "seconds"
                     },
                     "create_table": {
                       "description": "Create the target table when it does not exist. Defaults to `true`.\n\n`json_column` mode creates `(\"ID\" NUMBER GENERATED BY DEFAULT AS IDENTITY\nPRIMARY KEY, <column> CLOB)` up front; `auto_columns` mode infers nullable\ncolumns from the first page (with a `PRIMARY KEY` over `key` for keyed\nwrites).",

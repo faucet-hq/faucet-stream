@@ -248,7 +248,8 @@
           "format": "uint64",
           "minimum": 0,
           "description": "Accepted clock difference for `timestamp_header`, in seconds (default 300).",
-          "default": 300
+          "default": 300,
+          "x-faucet-unit": "seconds"
         }
       },
       "required": [
@@ -311,7 +312,8 @@
             "string",
             "null"
           ],
-          "description": "A path into a JSON event that holds its key (`id`, `event.id`)."
+          "description": "A path into a JSON event that holds its key (`id`, `event.id`).",
+          "x-faucet-format": "name"
         },
         "window": {
           "$ref": "#/$defs/Span",
@@ -492,7 +494,8 @@
           "format": "uint64",
           "minimum": 0,
           "description": "Per-run timeout in seconds. Default 3600.",
-          "default": 3600
+          "default": 3600,
+          "x-faucet-unit": "seconds"
         },
         "labels": {
           "type": "object",
@@ -531,7 +534,8 @@
         "params": {
           "type": "object",
           "additionalProperties": true,
-          "description": "Values for the template's `params:`."
+          "description": "Values for the template's `params:`.",
+          "x-faucet-opaque": "template parameter value of any JSON type"
         },
         "sink": {
           "type": [
@@ -595,7 +599,8 @@
         "min_interval": {
           "$ref": "#/$defs/Span",
           "description": "Shortest gap between two runs. Default 10s.",
-          "default": "10s"
+          "default": "10s",
+          "x-faucet-unit": "seconds"
         }
       },
       "description": "When a delivery run starts: as soon as any of the three limits is\nreached, but no more often than `min_interval`."

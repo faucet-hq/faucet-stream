@@ -520,6 +520,7 @@
           "type": "object",
           "properties": {
             "schema_registry": {
+              "description": "Schema registry that holds the Avro schemas the envelope's schema id names.",
               "$ref": "#/$defs/SchemaRegistryConfig"
             },
             "bytes_encoding": {
@@ -542,6 +543,7 @@
           "type": "object",
           "properties": {
             "schema_registry": {
+              "description": "Schema registry that holds the protobuf schemas the envelope's schema id names.",
               "$ref": "#/$defs/SchemaRegistryConfig"
             },
             "type": {
@@ -559,9 +561,11 @@
           "type": "object",
           "properties": {
             "schema_registry": {
+              "description": "Schema registry that holds the JSON Schemas the envelope's schema id names.",
               "$ref": "#/$defs/SchemaRegistryConfig"
             },
             "validate": {
+              "description": "Source only: check each decoded value against its registered schema and\nfail the message when it does not match. Default `false`.",
               "type": "boolean",
               "default": false
             },
@@ -582,10 +586,12 @@
       "type": "object",
       "properties": {
         "url": {
+          "description": "Base URL of the schema registry (`http://` or `https://`).",
           "type": "string",
           "x-faucet-resource": "url"
         },
         "auth": {
+          "description": "HTTP basic credentials for the registry. Omit for a registry without\nauthentication.",
           "anyOf": [
             {
               "$ref": "#/$defs/BasicAuth"
@@ -596,16 +602,19 @@
           ]
         },
         "cache_capacity": {
+          "description": "Most schemas kept in the in-memory cache; the least recently used is\ndropped first. At least 1. Default 1024.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 1024
         },
         "request_timeout": {
+          "description": "Timeout of one registry request, in seconds. Default 10.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "default": 10
+          "default": 10,
+          "x-faucet-unit": "seconds"
         }
       },
       "required": [
@@ -617,9 +626,11 @@
       "type": "object",
       "properties": {
         "username": {
+          "description": "User name sent with every request.",
           "type": "string"
         },
         "password": {
+          "description": "Password for `username`. Redacted in logs and debug output.",
           "type": "string"
         }
       },

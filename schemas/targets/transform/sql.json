@@ -124,7 +124,8 @@
               "items": {
                 "type": "array",
                 "items": true
-              }
+              },
+              "x-faucet-opaque": "cell value of any JSON type"
             },
             "type": {
               "type": "string",
@@ -163,7 +164,8 @@
               "type": [
                 "string",
                 "null"
-              ]
+              ],
+              "x-faucet-format": "jsonpath"
             },
             "type": {
               "type": "string",

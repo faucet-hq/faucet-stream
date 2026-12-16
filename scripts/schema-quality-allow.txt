@@ -58,6 +58,7 @@ opaque def:CompletenessClaim scope  # destination column value of any JSON type
 opaque def:ConnectorSpec config  # connector config; its fields depend on the connector type
 opaque def:DatabricksParam value  # bind value of any JSON type
 opaque def:DatabricksReplication <incremental>.initial_value  # cursor lower bound of any JSON type
+opaque def:DeliveryTemplate params  # template parameter value of any JSON type
 opaque def:DiscoveryPredicate equals  # comparison value of any JSON type
 opaque def:EmitSpec config  # partial source config merged into each dataset
 opaque def:Expectation dlq  # expected record of any JSON shape
@@ -70,6 +71,7 @@ opaque def:LockedSuite suite  # copy of a `kind: test-suite` document, checked w
 opaque def:MaskAction <redact>.mask  # replacement value of any JSON scalar type
 opaque def:MssqlReplication <incremental>.initial_value  # cursor lower bound of any JSON type
 opaque def:MysqlReplication <incremental>.initial_value  # cursor lower bound of any JSON type
+opaque def:OracleReplication <incremental>.initial_value  # cursor lower bound of any JSON type
 opaque def:OverwriteScope window.from  # window bound of any JSON scalar type
 opaque def:OverwriteScope window.to  # window bound of any JSON scalar type
 opaque def:ParamSpec default  # parameter value; its JSON type follows the declared `type`
@@ -77,9 +79,11 @@ opaque def:ParamSpec values  # parameter value; its JSON type follows the declar
 opaque def:PollSpec json  # arbitrary HTTP JSON body
 opaque def:PostgresReplication <incremental>.initial_value  # cursor lower bound of any JSON type
 opaque def:RecordCheck <compare>.value  # comparison operand of any JSON type
+opaque def:RecordCheck <json_schema>.schema  # JSON Schema document
 opaque def:RecordCheck <not_in_set>.values  # set members of any JSON type
 opaque def:RecordCheck <value_in_set>.values  # set members of any JSON type
 opaque def:RedshiftReplication <incremental>.initial_value  # cursor lower bound of any JSON type
+opaque def:RelationSource <values>.rows  # cell value of any JSON type
 opaque def:RetryMatcher values  # match values of any JSON scalar type
 opaque def:RowCountProbe json  # arbitrary HTTP JSON body
 opaque def:ScheduleTemplate params  # template parameter value of any JSON type
@@ -112,6 +116,7 @@ opaque source:mongodb projection  # projection document
 opaque source:mongodb sort  # sort specification document
 opaque source:mongodb-cdc aggregation_pipeline  # aggregation pipeline stage documents
 opaque source:mssql params  # bind value of any JSON type
+opaque source:oracle params  # bind value of any JSON type
 opaque source:postgres params  # bind value of any JSON type
 opaque source:redshift params  # bind value of any JSON type
 opaque source:rest body  # arbitrary HTTP JSON body

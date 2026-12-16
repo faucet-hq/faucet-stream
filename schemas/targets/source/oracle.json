@@ -78,7 +78,8 @@
       "description": "Positional bind values for `:1`…`:n`.",
       "type": "array",
       "items": true,
-      "default": []
+      "default": [],
+      "x-faucet-opaque": "bind value of any JSON type"
     },
     "max_connections": {
       "description": "Maximum pooled sessions. Defaults to 10.",
@@ -99,7 +100,8 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0,
-      "default": 300
+      "default": 300,
+      "x-faucet-unit": "seconds"
     },
     "replication": {
       "description": "Replication mode. Defaults to [`OracleReplication::Full`].",
@@ -198,7 +200,8 @@
               "type": "string"
             },
             "initial_value": {
-              "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored."
+              "description": "Lower bound (inclusive) used on the first run, before any bookmark\nis stored.",
+              "x-faucet-opaque": "cursor lower bound of any JSON type"
             },
             "type": {
               "type": "string",

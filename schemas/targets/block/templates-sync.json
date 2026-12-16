@@ -58,7 +58,8 @@
           ],
           "format": "uint64",
           "minimum": 0,
-          "description": "Re-pull every this many seconds. `None` (default) = pull on start and on\ndemand only."
+          "description": "Re-pull every this many seconds. `None` (default) = pull on start and on\ndemand only.",
+          "x-faucet-unit": "seconds"
         },
         "trust": {
           "type": "array",
@@ -163,14 +164,16 @@
         "path": {
           "type": "string",
           "description": "Directory of `*.yaml` / `*.json` templates. Default: the repo root.\nMutually exclusive with `paths`.",
-          "default": ""
+          "default": "",
+          "x-faucet-format": "object-key"
         },
         "paths": {
           "type": "array",
           "items": {
             "type": "string"
           },
-          "description": "Several directories read as one origin — e.g. a Template Hub catalog's\n`[source-templates, sink-templates]`. Template stems must be unique\nacross them (a hub's source and sink names share one id namespace).\n`publish` writes to the first."
+          "description": "Several directories read as one origin — e.g. a Template Hub catalog's\n`[source-templates, sink-templates]`. Template stems must be unique\nacross them (a hub's source and sink names share one id namespace).\n`publish` writes to the first.",
+          "x-faucet-format": "object-key"
         },
         "token": {
           "type": [
@@ -195,7 +198,8 @@
       "additionalProperties": false,
       "properties": {
         "bucket": {
-          "type": "string"
+          "type": "string",
+          "description": "Bucket holding the templates."
         },
         "prefix": {
           "type": "string",
@@ -206,14 +210,16 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "description": "Region of the bucket. Unset: taken from the environment."
         },
         "endpoint": {
           "type": [
             "string",
             "null"
           ],
-          "description": "Custom endpoint for S3-compatible stores (MinIO, …)."
+          "description": "Custom endpoint for S3-compatible stores (MinIO, …).",
+          "x-faucet-format": "uri"
         }
       },
       "required": [
@@ -226,10 +232,12 @@
       "additionalProperties": false,
       "properties": {
         "bucket": {
-          "type": "string"
+          "type": "string",
+          "description": "Bucket holding the templates."
         },
         "prefix": {
           "type": "string",
+          "description": "Object-name prefix (directory) holding the templates. Default: the\nbucket root.",
           "default": ""
         }
       },
@@ -243,17 +251,20 @@
       "additionalProperties": false,
       "properties": {
         "container": {
-          "type": "string"
+          "type": "string",
+          "description": "Blob container holding the templates."
         },
         "prefix": {
           "type": "string",
+          "description": "Blob-name prefix (directory) holding the templates. Default: the\ncontainer root.",
           "default": ""
         },
         "account": {
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "description": "Storage account name. Unset: taken from the environment."
         }
       },
       "required": [
