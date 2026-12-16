@@ -11,11 +11,7 @@ pub(super) fn check(writer: &Schema, reader: &Schema) -> Result<(), FaucetError>
         return Ok(());
     }
     let reader_refs = ResolvedSchema::new(reader).map_err(resolve_error)?;
-    let writer_refs = ResolvedSchema::new(writer)
-        .or_else(|_| {
-            ResolvedSchema::new_with_known_schemata(vec![writer], None, reader_refs.get_names())
-        })
-        .map_err(resolve_error)?;
+    let writer_refs = ResolvedSchema::new(writer).map_err(resolve_error)?;
     AvroComparison {
         reader_refs: reader_refs.get_names(),
         writer_refs: writer_refs.get_names(),
@@ -72,13 +68,12 @@ impl<'a> SchemaNode<'a> {
         }
     }
 
-    fn resolve(self, refs: &NamesRef<'a>, fallback: &NamesRef<'a>) -> Result<Self, FaucetError> {
+    fn resolve(self, refs: &NamesRef<'a>) -> Result<Self, FaucetError> {
         let Schema::Ref { name } = self.schema else {
             return Ok(self);
         };
         let name = name.fully_qualified_name(self.namespace);
         refs.get(name.as_ref())
-            .or_else(|| fallback.get(name.as_ref()))
             .map(|schema| self.child(schema))
             .ok_or_else(|| FaucetError::Source(format!("unresolved Avro schema reference {name}")))
     }
@@ -107,8 +102,8 @@ impl<'a> AvroComparison<'a> {
                     .into(),
             ));
         }
-        let writer = writer.resolve(self.writer_refs, self.reader_refs)?;
-        let reader = reader.resolve(self.reader_refs, self.reader_refs)?;
+        let writer = writer.resolve(self.writer_refs)?;
+        let reader = reader.resolve(self.reader_refs)?;
         let next = depth + 1;
 
         match (writer.schema, reader.schema) {
@@ -125,9 +120,7 @@ impl<'a> AvroComparison<'a> {
             }
             (_, Schema::Union(union)) => {
                 for schema in union.variants() {
-                    let branch = reader
-                        .child(schema)
-                        .resolve(self.reader_refs, self.reader_refs)?;
+                    let branch = reader.child(schema).resolve(self.reader_refs)?;
                     self.visit(writer, branch, path, true, next)?;
                     if matches!(
                         writer.schema,
@@ -227,6 +220,28 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_writer_names_are_rejected() {
+        let writer = Schema::Ref {
+            name: apache_avro::schema::Name::new("Missing").unwrap(),
+        };
+        let error = check(&writer, &Schema::Null).unwrap_err().to_string();
+        assert!(error.contains("cannot compare the Avro schemas"), "{error}");
+        let names = NamesRef::new();
+        let error = SchemaNode::root(&writer).resolve(&names).err().unwrap();
+        assert!(error.to_string().contains("Missing"));
+    }
+
+    #[test]
+    fn comparison_and_union_proofs_stop_at_the_nesting_limit() {
+        let nested = |item| (0..=MAX_DEPTH).fold(item, |s, _| Schema::array(s).build());
+        let writer = nested(Schema::Int);
+        let reader = nested(Schema::Long);
+        let error = check(&writer, &reader).unwrap_err().to_string();
+        assert!(error.contains("exceeded its limit"), "{error}");
+        assert!(!exact_value_shape(&reader, 0));
+    }
+
+    #[test]
     fn recursive_records_are_compared_in_their_own_namespaces() {
         let writer = schema(
             r#"{"type":"record","name":"example.Root","fields":[
@@ -311,6 +326,21 @@ mod tests {
         ]"#,
         );
         check(&writer, &reader).unwrap();
+        let writer = schema(
+            r#"{"type":"record","name":"Kept","fields":[
+            {"name":"values","type":{"type":"array","items":"long"}}
+        ]}"#,
+        );
+        let reader = schema(
+            r#"[
+            {"type":"record","name":"Kept","fields":[
+                {"name":"values","type":{"type":"array","items":"long"}}
+            ]},
+            {"type":"record","name":"Empty","fields":[]}
+        ]"#,
+        );
+        check(&writer, &reader).unwrap();
+        assert!(!exact_value_shape(&reader, 0));
     }
 
     #[test]
