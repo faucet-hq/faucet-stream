@@ -24,13 +24,14 @@
 //! the Parquet primitives quantifies the saving an Arrow-native Parquet-on-S3
 //! path would capture for bulk analytical objects.
 //!
-//! The Arrow↔Value conversions below are byte-identical to `src/shovel.rs`
-//! (same `arrow_json` builders, `with_explicit_nulls(true)` on the writer) so
-//! the measurement reflects the real code path, not an approximation.
+//! The `tax/*` cases preserve RFC 0002's original Arrow JSON adapter.
+//! The `production/*` cases measure the current faucet-core conversions
+//! on the same fixture.
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use faucet_core::columnar::{record_batch_to_values, values_to_record_batch};
 use faucet_core::stage::{apply_stages_to_page, compile_stage};
 use faucet_transform_sql::{SqlTransform, SqlTransformConfig};
 use parquet::arrow::ArrowWriter;
@@ -38,7 +39,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-// ── Arrow ↔ Value (identical to src/shovel.rs) ──────────────────────────────
+// ── RFC 0002 Arrow JSON adapter ───────────────────────────────────────────────
 
 fn infer_schema(records: &[Value]) -> SchemaRef {
     let iter = records
@@ -174,6 +175,19 @@ fn bench(c: &mut Criterion) {
             b.iter(|| {
                 let v = record_batch_to_json(std::hint::black_box(&batch));
                 json_to_record_batch(&v, schema.clone())
+            })
+        });
+
+        c.bench_function(&format!("production/arrow_to_value/{n}"), |b| {
+            b.iter(|| record_batch_to_values(std::hint::black_box(&batch)).unwrap())
+        });
+        c.bench_function(&format!("production/value_to_arrow/{n}"), |b| {
+            b.iter(|| values_to_record_batch(std::hint::black_box(&recs), schema.clone()).unwrap())
+        });
+        c.bench_function(&format!("production/round_trip/{n}"), |b| {
+            b.iter(|| {
+                let values = record_batch_to_values(std::hint::black_box(&batch)).unwrap();
+                values_to_record_batch(&values, schema.clone()).unwrap()
             })
         });
 
