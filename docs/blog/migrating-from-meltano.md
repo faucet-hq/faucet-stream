@@ -20,11 +20,10 @@ gotcha below — so "no native connector" isn't necessarily a dealbreaker.)
 
 **Move to faucet if** you feel the cost of the Python plugin runtime and want:
 
-- **Throughput.** On a reproducible 1M-row CSV→JSONL move, faucet does 701k
-  rows/s in 20 MiB vs Meltano's 8.7k rows/s in 819 MiB (~80×), with the same
-  row count. Sink-bound moves narrow the gap (the benchmarks show that too,
-  honestly), but the structural win — no per-row Python overhead, bounded
-  streaming memory — is real.
+- **Throughput.** On the one-million-row CSV → JSONL benchmark, faucet
+  processed 413,787 rows/s with 24.2 MiB peak RSS. Meltano processed
+  7,230 rows/s with 291.2 MiB peak RSS. Both tools wrote one million rows.
+  [Workloads and results](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#faucet-stream-vs-meltano-singer)
 - **Operational simplicity.** faucet is one static binary. No virtualenv, no
   plugin resolution, no Python-version matrix to keep green in CI and prod.
 - **Governance in the movement path.** Data quality, versioned data contracts,

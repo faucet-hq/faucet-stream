@@ -1,17 +1,16 @@
 # faucet-stream benchmarks
 
-Reproducible, honest performance comparison of `faucet-stream` against
-[Meltano](https://meltano.com/) (the most common [Singer](https://www.singer.io/)
-runtime) on an identical workload. The results and full caveats live in
-[`../BENCHMARKS.md`](../BENCHMARKS.md).
+The harness compares `faucet-stream` with [Meltano](https://meltano.com/)
+on three local batch workloads using identical input.
+[Results and methodology](../BENCHMARKS.md)
 
 The [PostgreSQL → Parquet benchmark](postgres-parquet/README.md) also measures
 the production CLI's default row path and opt-in columnar path on 10 million
 rows, with exact Parquet output checks.
 
-> **These numbers measure single-machine batch throughput of a CSV→JSONL (and
-> optionally Postgres→JSONL) move.** They do not measure distributed throughput,
-> connector breadth, or correctness. See the caveats in `BENCHMARKS.md`.
+For Rust benchmark targets and their latest measurements, see the
+[engine microbenchmarks](../BENCHMARKS.md#engine-microbenchmarks) and the
+[Arrow conversion microbenchmark](../BENCHMARKS.md#arrow-conversion-microbenchmark).
 
 ## Layout
 
@@ -32,7 +31,7 @@ benchmarks/
 
 - A release `faucet` binary with the CSV/JSONL and Postgres source+sink features:
   ```bash
-  cargo build -p faucet-cli --release \
+  cargo build -p faucet-cli --profile release-lto \
     --no-default-features --features "source-file,sink-file,file-format-csv,source-postgres,sink-postgres"
   ```
 - [`hyperfine`](https://github.com/sharkdp/hyperfine) for wall-clock timing.
@@ -63,17 +62,16 @@ scripts/run-bench.sh --rows 500000 --runs 7 --seed 42
 scripts/run-bench.sh --postgres
 ```
 
-Scenario C spins Postgres 16 in Docker, `COPY`-loads the seeded `bench` table,
-then times faucet `postgres_to_postgres.yaml` against Meltano
-`tap-postgres → target-postgres`. It's the sink-bound "move a table between two
-databases" shape, where the destination write — not per-row parsing — dominates,
-so it is the fairest single number for a DB→DB move.
+Scenarios B and C start PostgreSQL 16 in Docker and load the seeded
+`bench` table. Scenario B writes JSONL. Scenario C writes to PostgreSQL
+in 5,000-row batches with faucet COPY and Meltano's default INSERT loader.
 
 Or via make:
 
 ```bash
 make bench          # 1M rows
 make bench-smoke    # 100k rows
+make bench-postgres # 1M rows in all three scenarios
 ```
 
 Outputs land in `benchmarks/results/`:
@@ -85,10 +83,17 @@ The harness **degrades gracefully**: if Meltano fails to install (e.g. no
 compatible Python), the faucet numbers are still produced and Meltano's row is
 marked `TODO: run locally` rather than faked.
 
+## Recording results in CI
+
+Run each tool pair together on one runner. Save the result table, environment
+capture, and raw timings as soon as each scenario finishes. Independent jobs
+make each scenario's results available even if a later runner disconnects.
+When retrying, use the verified artifacts for the completed scenarios and
+re-run the pair with missing results.
+
 ## Scenario B — Postgres → JSONL (manual, needs Docker)
 
-Not wired into `run-bench.sh`'s automated path (this dev box has no Docker). To
-run it by hand:
+Use these steps to run Scenario B by itself against a local PostgreSQL instance.
 
 ```bash
 # 1. Start Postgres
@@ -106,7 +111,7 @@ psql "$BENCH_PG_URL" -c "\copy bench FROM 'benchmarks/data/bench.csv' WITH (FORM
 
 # 3. faucet
 hyperfine --warmup 1 --runs 5 \
-  "target/release/faucet run benchmarks/faucet/postgres_to_jsonl.yaml"
+  "target/release-lto/faucet run benchmarks/faucet/postgres_to_jsonl.yaml"
 
 # 4. Meltano
 export TAP_POSTGRES_SQLALCHEMY_URL="postgresql://postgres:bench@localhost:55432/postgres"

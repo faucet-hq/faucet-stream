@@ -12,11 +12,10 @@ Different layer, honest trade-offs:
   faucet doesn't ship and can't quickly write, use them — faucet even
   [bridges to Singer taps](https://faucet-hq.github.io/faucet-stream/) (v0,
   experimental) so you can run an existing tap through faucet.
-- **Throughput & footprint:** on single-machine batch throughput faucet is
-  roughly **10–80×** faster than a Python Singer runtime with a
-  fraction of the memory (see [BENCHMARKS.md](../../BENCHMARKS.md) — CSV→JSONL is
-  a best case; sink-bound DB→DB narrows the gap). It's a compiled Rust binary, not
-  a Python + subprocess pipeline.
+- **Throughput and footprint.** See the measured rates and peak memory for
+  CSV → JSONL, PostgreSQL → JSONL, and PostgreSQL → PostgreSQL. Each result
+  uses one million rows and records the loader configuration.
+  [Benchmark results](../../BENCHMARKS.md#faucet-stream-vs-meltano-singer)
 - **Shape:** faucet is a CLI *and* an embeddable Rust library — no mandatory
   server, database, or UI. Airbyte is a platform; Meltano is a Python project
   runner. Reach for faucet when you want a fast, self-contained mover you can

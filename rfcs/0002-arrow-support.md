@@ -46,6 +46,10 @@ likely to move large volumes.
 
 ## Benchmark evidence (#324)
 
+These measurements are the original evidence for this RFC. For the current
+production conversion and a rerun of the legacy adapter on the same machine,
+see the [Arrow conversion microbenchmark](../BENCHMARKS.md#arrow-conversion-microbenchmark).
+
 Issue #324 (D) asked for this to be **measured before committed**, not assumed.
 The benchmark `crates/transform-sql/benches/columnar_roundtrip.rs` times the
 Arrow↔`Value` conversions a `parquet → transform-sql → parquet` chain performs
