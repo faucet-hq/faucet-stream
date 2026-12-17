@@ -1,0 +1,69 @@
+name: Controlled PostgreSQL version comparison
+
+on:
+  push:
+    branches: [benchmarks/postgres-version-comparison]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "4"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  FEATURES: source-file,sink-file,file-format-csv,source-postgres,sink-postgres
+  BENCH_PG_URL: postgresql://postgres:benchmark@127.0.0.1:55432/postgres
+
+jobs:
+  version-comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    services:
+      postgres:
+        image: postgres:16.16
+        env:
+          POSTGRES_PASSWORD: benchmark
+        ports:
+          - 55432:5432
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 15
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.99.1"
+      - name: Record environment and ensure PostgreSQL client is available
+        run: |
+          lscpu
+          df -h .
+          rustc -Vv
+          if ! psql --version; then
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
+            sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- install -y postgresql-client-16
+          fi
+      - name: Build both binary revisions
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/faucet-previous-source" ce5676a47d486d2143872a0651539b87a353c237
+          git worktree add --detach "$RUNNER_TEMP/faucet-current-source" c5f29d8dea9ba061477c3a7307fdd5afb802b20b
+          for revision in previous current; do
+            (
+              cd "$RUNNER_TEMP/faucet-$revision-source"
+              git rev-parse HEAD
+              CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+                cargo +1.99.1 build --locked -p faucet-cli --release --no-default-features --features "$FEATURES"
+              cp target/release/faucet "$RUNNER_TEMP/faucet-$revision"
+            )
+          done
+      - name: Measure both PostgreSQL pipelines with five alternating samples per build
+        run: python3 .github/workflows/benchmark-postgres-controlled.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: postgres-version-comparison
+          path: .github/workflows/controlled-postgres-*.json
