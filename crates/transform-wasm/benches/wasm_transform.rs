@@ -11,7 +11,7 @@ use std::io::Write;
 
 /// A minimal identity module: echoes the input record back verbatim.
 const IDENTITY_WAT: &str = r#"(module
-    (memory (export "memory") 1)
+    (memory (export "memory") 2)
     (global $bump (mut i32) (i32.const 1024))
     (func (export "alloc") (param $len i32) (result i32)
         (local $p i32)
@@ -50,6 +50,8 @@ fn bench_identity(c: &mut Criterion) {
     let page: Vec<Value> = (0..1000)
         .map(|i| json!({"id": i, "name": "record", "active": true}))
         .collect();
+
+    assert_eq!(apply_stages_to_page(page.clone(), &stages).unwrap(), page);
 
     c.bench_function("wasm_identity_1000_records", |b| {
         b.iter(|| {

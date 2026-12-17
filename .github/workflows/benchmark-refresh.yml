@@ -15,7 +15,7 @@ env:
 
 jobs:
   throughput:
-    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') && !contains(github.event.head_commit.message, 'benchmark CSV smoke') }}
+    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') && !contains(github.event.head_commit.message, 'benchmark CSV smoke') && !contains(github.event.head_commit.message, 'benchmark WASM fixture') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
@@ -50,7 +50,7 @@ jobs:
           path: benchmarks/results
 
   postgres-parquet:
-    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') && !contains(github.event.head_commit.message, 'benchmark CSV smoke') }}
+    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') && !contains(github.event.head_commit.message, 'benchmark CSV smoke') && !contains(github.event.head_commit.message, 'benchmark WASM fixture') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -83,7 +83,7 @@ jobs:
         run: make bench-postgres-parquet | tee -a "$GITHUB_STEP_SUMMARY"
 
   crate-benchmarks:
-    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') && !contains(github.event.head_commit.message, 'benchmark CSV smoke') }}
+    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') && !contains(github.event.head_commit.message, 'benchmark CSV smoke') && !contains(github.event.head_commit.message, 'benchmark WASM fixture') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:
@@ -194,3 +194,30 @@ jobs:
         with:
           name: csv-smoke-results
           path: benchmarks/results
+
+  wasm-verified:
+    if: ${{ contains(github.event.head_commit.message, 'benchmark WASM fixture') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.99.1"
+      - name: Measure the WASM identity transform
+        shell: bash
+        run: |
+          lscpu | grep -E 'Model name:|^CPU.s.:'
+          cargo bench --locked -p faucet-transform-wasm --bench wasm_transform | tee benchmark.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: benchmark-wasm-verified
+          path: |
+            benchmark.log
+            target/criterion/**/new/estimates.json
