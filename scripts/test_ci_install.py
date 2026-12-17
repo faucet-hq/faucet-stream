@@ -26,6 +26,22 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(commands[1][-4:], ["install", "-y", "cmake", "sqlite3"])
         self.assertIn("DEBIAN_FRONTEND=noninteractive", commands[1])
 
+    def test_apt_uses_ubuntu_sources_on_hosted_runners_when_available(self):
+        for runner, source_exists in (("github-hosted", True), ("github-hosted", False), ("self-hosted", True)):
+            with self.subTest(runner=runner, source_exists=source_exists):
+                with mock.patch.dict(os.environ, {"RUNNER_ENVIRONMENT": runner}), \
+                        mock.patch.object(Path, "is_file", return_value=source_exists):
+                    commands = ci_install.plan(["apt", "cmake"], have_timeout=True)
+                for command in commands:
+                    options = [arg for arg in command if arg.startswith("Dir::Etc::")]
+                    if runner == "github-hosted" and source_exists:
+                        self.assertEqual(options, [
+                            f"Dir::Etc::sourcelist={ci_install.UBUNTU_SOURCES}",
+                            "Dir::Etc::sourceparts=-",
+                        ])
+                    else:
+                        self.assertEqual(options, [])
+
     def test_apt_no_update_only_installs(self):
         commands = ci_install.plan(["apt", "--no-update", "libaio1"], have_timeout=True)
         self.assertEqual(len(commands), 1)

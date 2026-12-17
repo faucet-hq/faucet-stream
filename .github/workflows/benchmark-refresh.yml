@@ -16,6 +16,7 @@ env:
 
 jobs:
   throughput:
+    if: ${{ !contains(github.event.head_commit.message, 'verify Ubuntu apt sources') }}
     name: Throughput ${{ matrix.scenario }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -86,3 +87,23 @@ jobs:
         with:
           name: throughput-${{ matrix.scenario }}
           path: benchmarks/results
+
+  verify-apt:
+    if: ${{ contains(github.event.head_commit.message, 'verify Ubuntu apt sources') }}
+    name: Verify apt sources (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04]
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Ubuntu prerequisites
+        run: |
+          test -f /etc/apt/sources.list.d/ubuntu.sources
+          python3 scripts/ci_install.py apt libsasl2-dev libssl-dev libcurl4-openssl-dev cmake build-essential sqlite3
