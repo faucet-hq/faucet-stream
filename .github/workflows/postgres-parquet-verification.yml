@@ -35,7 +35,10 @@ jobs:
             python3 scripts/ci_install.py apt postgresql-16
           fi
           /usr/lib/postgresql/16/bin/initdb -D "$RUNNER_TEMP/bench-pg" --auth-local=trust --auth-host=trust -U postgres
-          /usr/lib/postgresql/16/bin/pg_ctl -D "$RUNNER_TEMP/bench-pg" -l "$RUNNER_TEMP/bench-pg.log" -o "-h 127.0.0.1 -p 55432" -w start
+          /usr/lib/postgresql/16/bin/pg_ctl -D "$RUNNER_TEMP/bench-pg" -l "$RUNNER_TEMP/bench-pg.log" -o "-h 127.0.0.1 -p 55432 -k $RUNNER_TEMP/bench-pg" -w start || {
+            cat "$RUNNER_TEMP/bench-pg.log"
+            exit 1
+          }
           psql "$FAUCET_BENCH_PG_URL" -X -v ON_ERROR_STOP=1 -c 'SHOW server_version' -f benchmarks/postgres-parquet/load.sql
       - name: Build release binaries
         shell: bash
