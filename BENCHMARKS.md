@@ -1,44 +1,12 @@
 # Benchmarks
 
-## Changes from the previous published results
+The current Faucet CLI processed **1,024,314 rows/s** and used **18.28 MiB**
+median peak RSS on a one-million-row CSV → JSONL run on an Apple M4 Pro.
+Faucet v1.14.0 processed **877,439 rows/s** on the same Mac.
 
-The published one-million-row CSV throughput fell **40.9%**, from
-**700,574 to 413,787 rows/s**. Median wall time rose **69.0%** and peak RSS
-rose **20.4%**. The October run used an Apple M3 Pro and Rust 1.96.0.
-The December run used a four-vCPU AMD EPYC 9V45 runner on Ubuntu and Rust
-1.99.1. In a controlled version comparison on a single M4 Pro, faucet
-throughput rose **16.7%**, from **877,439 to 1,024,314 rows/s**, and peak RSS
-fell **0.8%**.
-[Same-machine CSV comparison](#csv-to-jsonl-across-faucet-versions)
-
-Peak RSS in the published PostgreSQL COPY comparison rose **66.3%**,
-from **33.8 to 56.2 MiB**, across the October Mac and December Linux runs.
-Testing both versions on one Linux runner showed **56.5% higher throughput**
-and **5.1% lower peak RSS** for the current COPY pipeline.
-[Same-runner PostgreSQL comparison](#postgresql-pipelines-across-faucet-versions)
-
-The latest 10-million-row Parquet columnar result took **12.8% longer**
-and used **17.8% more peak RSS** than the previous one. The two Parquet
-runs built the same CLI sources and dependencies on different CPU models.
-[Parquet runs](benchmarks/postgres-parquet/README.md#production-cli-results)
-
-## PostgreSQL to Parquet in the production CLI
-
-On a 10-million-row fixture, `source.config.columnar: true` copied a full
-PostgreSQL query to local Snappy Parquet with an inferred schema. The production
-CLI was **1.99× as fast** as its default row path and used **43.0% less peak RSS**.
-
-| Production CLI path | Median wall time | Median peak RSS |
-|---|---:|---:|
-| Default rows, inferred Parquet schema | 67.94 s | 371.6 MiB |
-| Opt-in columnar, inferred Parquet schema | 34.14 s | 211.9 MiB |
-
-The medians cover three measured runs after a warmup on Ubuntu 24.04, a four-vCPU
-AMD EPYC 9V74 runner with PostgreSQL 16.16 on loopback. The harness checked
-all 10 million values per column, field types, nullability and column order for
-every output. Explicit Parquet schemas used the row path. See the
-[full results and reproduction steps](benchmarks/postgres-parquet/README.md)
-and the [recorded GitHub Actions run](https://github.com/faucet-hq/faucet-stream/actions/runs/50009658252/job/154155769883).
+The [Meltano comparison](#faucet-stream-vs-meltano-singer) reports both tools
+from the October 2026 Apple M3 Pro session. GitHub-hosted experiments are
+documented with their runner details.
 
 ## CSV to JSONL across faucet versions
 
@@ -66,29 +34,6 @@ and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`.
 The first independent 1-million-row session measured 876,511 → 998,723 rows/s
 (+13.9%). Peak RSS in that session was sampled once per build. The table above
 uses the repeat session's five peak RSS samples per build.
-
-## PostgreSQL pipelines across faucet versions
-
-Faucet v1.14.0 (`ce5676a`) and the current build (`c5f29d8`) each moved
-one million rows from the same PostgreSQL 16.16 instance on a four-vCPU
-Intel Xeon 6975P-C Ubuntu 24.04 runner. Both binaries used Rust 1.99.1, fat
-LTO, one codegen unit, and the feature list in [Exact reproduction](#exact-reproduction).
-Each pipeline ran one warmup and five measured runs per build in alternating
-order. The COPY destinations were truncated before each sample. Peak RSS is
-the faucet process's median high-water mark across the timed runs.
-
-| Workload | Metric | v1.14.0 | Current CLI | Change |
-|---|---|---:|---:|---:|
-| PostgreSQL → JSONL | Throughput (rows/s) | 170,483 | 327,043 | +91.8% |
-| PostgreSQL → JSONL | Wall time (s) | 5.866 | 3.058 | −47.9% |
-| PostgreSQL → JSONL | Peak RSS (MiB) | 25.30 | 25.03 | −1.1% |
-| PostgreSQL → PostgreSQL (COPY) | Throughput (rows/s) | 117,001 | 183,110 | +56.5% |
-| PostgreSQL → PostgreSQL (COPY) | Wall time (s) | 8.547 | 5.461 | −36.1% |
-| PostgreSQL → PostgreSQL (COPY) | Peak RSS (MiB) | 59.01 | 56.02 | −5.1% |
-
-All one million JSONL records matched across builds after normalizing timestamp
-spelling. Both COPY destinations matched the source table on every field.
-[Runner logs](https://github.com/faucet-hq/faucet-stream/actions/runs/50079845149/job/154397295266) · [Raw samples](https://github.com/faucet-hq/faucet-stream/actions/runs/50079845149/artifacts/17130550849)
 
 ## CSV governance overhead
 
@@ -198,79 +143,46 @@ scripts/run-bench.sh --postgres # also Scenarios B & C (needs Docker)
 # Results land in benchmarks/results/{versions.txt,results.md,raw/*.json}
 ```
 
-Tool versions and hardware are captured per run in
-`benchmarks/results/versions.txt`, including the full package list of Meltano and
-of every plugin environment. Meltano itself is pinned in the harness
-(`BENCH_MELTANO_VERSION`, default `4.4.1`). Each scenario ran both tools on its own
-Ubuntu 24.04 runner with four vCPUs on December 17, 2026.
-
-| Component | Version or configuration |
-|---|---|
-| CSV → JSONL runner | AMD EPYC 9V45 96-Core Processor, 16 GiB RAM |
-| PostgreSQL → JSONL runner | AMD EPYC 7763 64-Core Processor, 16 GiB RAM |
-| PostgreSQL → PostgreSQL runner | AMD EPYC 7763 64-Core Processor, 16 GiB RAM |
-| Rust | 1.99.1 |
-| faucet | 1.18.2 from `c5f29d8`, built with `release-lto` |
-| hyperfine | 1.18.0 |
-| Meltano | 4.4.1, Python 3.12.3 |
-| Plugins | `tap-csv` 1.3.2, `tap-postgres` 0.9.0, `target-jsonl` 0.1.4, `target-postgres` 0.8.0 |
-| PostgreSQL | 16 in Docker on the same host |
-
-[CSV and PostgreSQL-to-JSONL run](https://github.com/faucet-hq/faucet-stream/actions/runs/50039297786), [PostgreSQL-to-PostgreSQL run](https://github.com/faucet-hq/faucet-stream/actions/runs/50024643299/job/154206600537)
+Tool versions and hardware are captured in `benchmarks/results/versions.txt`.
+Both tools in the October 16, 2026 comparison ran on the same Apple M3 Pro
+with 12 cores, 18 GiB RAM, and macOS 26.7.1 (arm64). Faucet v1.14.0 used Rust
+1.96.0 and the feature list above. Meltano 4.4.1 used Python 3.12.14 with
+`tap-csv` 1.3.2, `tap-postgres` 0.9.0, `target-jsonl` 0.1.4, and
+`target-postgres` 0.8.0. PostgreSQL 16 ran in Colima on the same Mac.
+[Original October report](https://github.com/faucet-hq/faucet-stream/blob/c5f29d8dea9ba061477c3a7307fdd5afb802b20b/BENCHMARKS.md).
 
 ## Results
 
 ### Scenario A — CSV → JSONL
 
-**Primary run** with a 1,000,000-row CSV, seed 42, one warmup and two timed runs.
+Both tools used one warmup and five timed runs for each seed-42 CSV.
 
-| Tool | Median wall time (s) | Stddev (s) | Rows/s | Peak RSS (MiB) | Rows out |
-|---|---:|---:|---:|---:|---:|
-| faucet-stream | 2.4167 | 0.1359 | 413,787 | 24.2 | 1,000,000 |
-| Meltano (Singer) | 138.3044 | 0.6502 | 7,230 | 291.2 | 1,000,000 |
-
-Faucet-stream processed 57.2× as many rows per second. Both tools
-wrote exactly one million rows. [Run log](https://github.com/faucet-hq/faucet-stream/actions/runs/50039297786/job/154256982705)
-
-**Smoke run — 100,000 rows** (11.5 MiB CSV, seed 42, one warmup and five
-timed runs). This run used a four-vCPU AMD EPYC 9V74 runner on Ubuntu 24.04.
-[Smoke run](https://github.com/faucet-hq/faucet-stream/actions/runs/50010048766)
-
-| Tool | Median wall time | Stddev | Rows/s | Peak RSS | Rows out |
-|---|---:|---:|---:|---:|---:|
-| faucet-stream | 0.2432 s | 0.0121 s | 411,184 | 23.9 MiB | 100,000 |
-| Meltano | 21.1598 s | 0.0775 s | 4,726 | 134.0 MiB | 100,000 |
+| Input rows | Tool | Median wall time (s) | Stddev (s) | Rows/s | Peak RSS (MiB) | Rows out |
+|---:|---|---:|---:|---:|---:|---:|
+| 1,000,000 | faucet-stream | 1.43 | 0.052 | 700,574 | 20.1 | 1,000,000 |
+| 1,000,000 | Meltano (Singer) | 114.97 | 4.51 | 8,698 | 818.8 | 1,000,000 |
+| 100,000 | faucet-stream | 0.18 | 0.010 | 552,792 | 19.5 | 100,000 |
+| 100,000 | Meltano (Singer) | 13.20 | 0.19 | 7,578 | 360.3 | 100,000 |
 
 ### Scenario B — Postgres → JSONL
 
-Both tools queried the same one-million-row PostgreSQL table from the seed-42
-fixture and wrote local JSONL. Each tool ran one warmup and two timed runs.
+Each tool read the same one-million-row table and wrote JSONL. Both used one
+warmup and five timed runs.
 
 | Tool | Median wall time (s) | Stddev (s) | Rows/s | Peak RSS (MiB) | Rows out |
 |---|---:|---:|---:|---:|---:|
-| faucet-stream | 4.4302 | 0.0370 | 225,723 | 23.4 | 1,000,000 |
-| Meltano (Singer) | 330.1158 | 0.6551 | 3,029 | 289.7 | 1,000,000 |
-
-Faucet-stream processed 74.5× as many rows per second. Both tools
-wrote exactly one million rows. [Run log](https://github.com/faucet-hq/faucet-stream/actions/runs/50039297786/job/154256983158)
+| faucet-stream | 5.23 | 0.053 | 191,124 | 21.7 | 1,000,000 |
+| Meltano (Singer) | 126.08 | 3.45 | 7,931 | 621.0 | 1,000,000 |
 
 ### Scenario C — Postgres → Postgres
 
-Both tools copied the same one-million-row table to `bench_dest` in local
-PostgreSQL. Each used 5,000-row write batches. Faucet-stream used
-`write_method: copy` and Meltano used its default multi-row INSERT loader
-with `use_copy` disabled. Each tool ran one warmup and five timed runs.
-[Faucet config](benchmarks/faucet/postgres_to_postgres.yaml),
-[Meltano config](benchmarks/meltano/meltano.yml)
+Both tools used 5,000-row write batches, one warmup, and five timed runs.
+Faucet used COPY and Meltano used its default multi-row INSERT loader.
 
 | Tool | Median wall time (s) | Stddev (s) | Rows/s | Peak RSS (MiB) | Rows out |
 |---|---:|---:|---:|---:|---:|
-| faucet-stream (COPY) | 7.7545 | 0.0390 | 128,957 | 56.2 | 1,000,000 |
-| Meltano (INSERT) | 270.3237 | 2.1086 | 3,699 | 287.7 | 1,000,000 |
-
-The COPY configuration processed 34.9× as many rows per second as the
-INSERT configuration. Both loaded exactly one million rows.
-[Run log](https://github.com/faucet-hq/faucet-stream/actions/runs/50024643299/job/154206600537)
+| faucet-stream (COPY) | 8.54 | 0.246 | 117,147 | 33.8 | 1,000,000 |
+| Meltano (INSERT) | 82.06 | 1.18 | 12,186 | 690.3 | 1,000,000 |
 
 ## Measurement scope
 
@@ -285,6 +197,70 @@ INSERT configuration. Both loaded exactly one million rows.
   comparison, the same CLI and batch settings used median peak RSS of
   **15.25 MiB for one row** and **18.05 MiB for one million rows**, with five
   samples per size. The process footprint includes startup and connector buffers.
+
+## Changes from the previous published results
+
+The December hosted run measured **413,787 rows/s** for the one-million-row CSV,
+**40.9% lower** than the October Mac result of **700,574 rows/s**. Median wall time rose **69.0%** and peak RSS
+rose **20.4%**. The October run used an Apple M3 Pro and Rust 1.96.0.
+The December run used a four-vCPU AMD EPYC 9V45 runner on Ubuntu and Rust
+1.99.1. In a controlled version comparison on a single M4 Pro, faucet
+throughput rose **16.7%**, from **877,439 to 1,024,314 rows/s**, and peak RSS
+fell **0.8%**.
+[Same-machine CSV comparison](#csv-to-jsonl-across-faucet-versions)
+
+Peak RSS in the published PostgreSQL COPY comparison rose **66.3%**,
+from **33.8 to 56.2 MiB**, across the October Mac and December Linux runs.
+Testing both versions on one Linux runner showed **56.5% higher throughput**
+and **5.1% lower peak RSS** for the current COPY pipeline.
+[Same-runner PostgreSQL comparison](#postgresql-pipelines-across-faucet-versions)
+
+The latest 10-million-row Parquet columnar result took **12.8% longer**
+and used **17.8% more peak RSS** than the previous one. The two Parquet
+runs built the same CLI sources and dependencies on different CPU models.
+[Parquet runs](benchmarks/postgres-parquet/README.md#production-cli-results) · [December hosted report](https://github.com/faucet-hq/faucet-stream/blob/013ea2e448db071eb4ee1c42464acf208a2be933/BENCHMARKS.md)
+
+## PostgreSQL to Parquet in the production CLI
+
+On a GitHub-hosted Ubuntu runner, `source.config.columnar: true` copied the
+result of a 10-million-row PostgreSQL query to local Snappy Parquet with an
+inferred schema. The production
+CLI was **1.99× as fast** as its default row path and used **43.0% less peak RSS**.
+
+| Production CLI path | Median wall time | Median peak RSS |
+|---|---:|---:|
+| Default rows, inferred Parquet schema | 67.94 s | 371.6 MiB |
+| Opt-in columnar, inferred Parquet schema | 34.14 s | 211.9 MiB |
+
+The medians cover three measured runs after a warmup on Ubuntu 24.04, a four-vCPU
+AMD EPYC 9V74 runner with PostgreSQL 16.16 on loopback. The harness checked
+all 10 million values per column, field types, nullability and column order for
+every output. Explicit Parquet schemas used the row path. See the
+[full results and reproduction steps](benchmarks/postgres-parquet/README.md)
+and the [recorded GitHub Actions run](https://github.com/faucet-hq/faucet-stream/actions/runs/50009658252/job/154155769883).
+
+## PostgreSQL pipelines across faucet versions
+
+Faucet v1.14.0 (`ce5676a`) and the current build (`c5f29d8`) each moved
+one million rows from the same PostgreSQL 16.16 instance on a four-vCPU
+Intel Xeon 6975P-C Ubuntu 24.04 runner. Both binaries used Rust 1.99.1, fat
+LTO, one codegen unit, and the feature list in [Exact reproduction](#exact-reproduction).
+Each pipeline ran one warmup and five measured runs per build in alternating
+order. The COPY destinations were truncated before each sample. Peak RSS is
+the faucet process's median high-water mark across the timed runs.
+
+| Workload | Metric | v1.14.0 | Current CLI | Change |
+|---|---|---:|---:|---:|
+| PostgreSQL → JSONL | Throughput (rows/s) | 170,483 | 327,043 | +91.8% |
+| PostgreSQL → JSONL | Wall time (s) | 5.866 | 3.058 | −47.9% |
+| PostgreSQL → JSONL | Peak RSS (MiB) | 25.30 | 25.03 | −1.1% |
+| PostgreSQL → PostgreSQL (COPY) | Throughput (rows/s) | 117,001 | 183,110 | +56.5% |
+| PostgreSQL → PostgreSQL (COPY) | Wall time (s) | 8.547 | 5.461 | −36.1% |
+| PostgreSQL → PostgreSQL (COPY) | Peak RSS (MiB) | 59.01 | 56.02 | −5.1% |
+
+All one million JSONL records matched across builds after normalizing timestamp
+spelling. Both COPY destinations matched the source table on every field.
+[Runner logs](https://github.com/faucet-hq/faucet-stream/actions/runs/50079845149/job/154397295266) · [Raw samples](https://github.com/faucet-hq/faucet-stream/actions/runs/50079845149/artifacts/17130550849)
 
 ## Engine microbenchmarks
 

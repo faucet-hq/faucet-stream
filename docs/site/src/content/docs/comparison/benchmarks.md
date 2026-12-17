@@ -3,14 +3,12 @@ title: "Benchmarks"
 description: "Reproducible PostgreSQL-to-Parquet measurements and batch throughput comparisons with Meltano."
 ---
 
-## Changes from the previous results
+## Current Faucet CLI on macOS
 
-The published CSV rate dropped **40.9%**, from **700,574 rows/s** on an
-Apple M3 Pro to **413,787 rows/s** on a four-vCPU AMD EPYC 9V45 Ubuntu runner.
-Wall time rose **69.0%** and peak RSS rose **20.4%**. On a single M4 Pro,
-the CLI version comparison measured **16.7% higher throughput** and
-**0.8% lower peak RSS** with byte-identical output.
-[Full benchmark comparison](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#changes-from-the-previous-published-results)
+On an Apple M4 Pro, the current CLI processed **1,024,314 rows/s** and used
+**18.28 MiB** peak RSS on a one-million-row CSV → JSONL run. Throughput rose
+**16.7%** from Faucet v1.14.0 on the same Mac.
+[Version comparison](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#csv-to-jsonl-across-faucet-versions)
 
 ## PostgreSQL to Parquet
 
@@ -31,15 +29,11 @@ Set `source.config.columnar: true` for eligible full reads.
 
 ## Comparison with Meltano
 
-The December 17, 2026 run compared faucet-stream and Meltano 4.4.1
-on four-vCPU GitHub runners on Ubuntu 24.04. Both tools used the same runner within each
-scenario. Each scenario moved one million rows from the seed-42
-dataset. Throughput uses the median wall time after a warmup. There were
-2 timed runs per tool for CSV → JSONL, 2 for Postgres →
-JSONL, and 5 for Postgres → Postgres.
-PostgreSQL → PostgreSQL uses faucet COPY and Meltano's default INSERT
-loader with 5,000-row batches on both.
-[Full methodology and results](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md)
+The October 16, 2026 comparison ran Faucet v1.14.0 and Meltano 4.4.1 on the same Apple M3 Pro.
+Each workload used one million seeded rows and five timed runs after one warmup
+per tool. PostgreSQL → PostgreSQL used Faucet COPY and Meltano INSERT with
+5,000-row batches.
+[Full methodology and results](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#faucet-stream-vs-meltano-singer)
 
 <style>
 .viz-root {
@@ -107,9 +101,9 @@ loader with 5,000-row batches on both.
 <div class="viz-root">
 
 <div class="viz-hero">
-  <div class="viz-tile"><div class="num">57.2×</div><div class="cap">CSV → JSONL throughput ratio</div></div>
-  <div class="viz-tile"><div class="num">34.9×</div><div class="cap">Postgres → Postgres (COPY vs INSERT)</div></div>
-  <div class="viz-tile"><div class="num">12.0×</div><div class="cap">Meltano peak RSS compared with faucet (291.2 vs 24.2 MiB)</div></div>
+  <div class="viz-tile"><div class="num">80.5×</div><div class="cap">CSV → JSONL throughput ratio</div></div>
+  <div class="viz-tile"><div class="num">9.6×</div><div class="cap">Postgres → Postgres (COPY vs INSERT)</div></div>
+  <div class="viz-tile"><div class="num">40.7×</div><div class="cap">Meltano peak RSS compared with faucet (818.8 vs 20.1 MiB)</div></div>
   <div class="viz-tile"><div class="num">1:1</div><div class="cap">exact row-count parity, every scenario</div></div>
 </div>
 
@@ -123,50 +117,50 @@ loader with 5,000-row batches on both.
 
 <div class="viz-group">
   <div class="g-label">A — CSV → JSONL · parsing and serialization</div>
-  <div class="bar-row"><div class="bar-name">faucet</div><div class="bar-track"><div class="bar-fill faucet" style="width:100.00%"></div></div><div class="bar-val">413,787</div></div>
-  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:1.75%"></div></div><div class="bar-val">7,230</div></div>
+  <div class="bar-row"><div class="bar-name">faucet</div><div class="bar-track"><div class="bar-fill faucet" style="width:100.00%"></div></div><div class="bar-val">700,574</div></div>
+  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:1.24%"></div></div><div class="bar-val">8,698</div></div>
 </div>
 
 <div class="viz-group">
   <div class="g-label">B — Postgres → JSONL · typed row decode</div>
-  <div class="bar-row"><div class="bar-name">faucet</div><div class="bar-track"><div class="bar-fill faucet" style="width:54.55%"></div></div><div class="bar-val">225,723</div></div>
-  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:0.73%"></div></div><div class="bar-val">3,029</div></div>
+  <div class="bar-row"><div class="bar-name">faucet</div><div class="bar-track"><div class="bar-fill faucet" style="width:27.28%"></div></div><div class="bar-val">191,124</div></div>
+  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:1.13%"></div></div><div class="bar-val">7,931</div></div>
 </div>
 
 <div class="viz-group">
   <div class="g-label">C — Postgres → Postgres · destination writes</div>
-  <div class="bar-row"><div class="bar-name">faucet (COPY)</div><div class="bar-track"><div class="bar-fill faucet" style="width:31.17%"></div></div><div class="bar-val">128,957</div></div>
-  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:0.89%"></div></div><div class="bar-val">3,699</div></div>
+  <div class="bar-row"><div class="bar-name">faucet (COPY)</div><div class="bar-track"><div class="bar-fill faucet" style="width:16.72%"></div></div><div class="bar-val">117,147</div></div>
+  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:1.74%"></div></div><div class="bar-val">12,186</div></div>
 </div>
 
 <div class="viz-title">Peak memory — MiB (lower is better)</div>
-<div class="viz-sub">Peak RSS reported by GNU time, sampled in a separate run.</div>
+<div class="viz-sub">Peak RSS reported by macOS time, sampled in a separate run.</div>
 
 <div class="viz-group">
   <div class="g-label">A — CSV → JSONL</div>
-  <div class="bar-row"><div class="bar-name">faucet</div><div class="bar-track"><div class="bar-fill faucet" style="width:8.31%"></div></div><div class="bar-val">24.2</div></div>
-  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:100.00%"></div></div><div class="bar-val">291.2</div></div>
+  <div class="bar-row"><div class="bar-name">faucet</div><div class="bar-track"><div class="bar-fill faucet" style="width:2.45%"></div></div><div class="bar-val">20.1</div></div>
+  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:100.00%"></div></div><div class="bar-val">818.8</div></div>
 </div>
 
 <div class="viz-group">
   <div class="g-label">B — Postgres → JSONL</div>
-  <div class="bar-row"><div class="bar-name">faucet</div><div class="bar-track"><div class="bar-fill faucet" style="width:8.03%"></div></div><div class="bar-val">23.4</div></div>
-  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:99.51%"></div></div><div class="bar-val">289.7</div></div>
+  <div class="bar-row"><div class="bar-name">faucet</div><div class="bar-track"><div class="bar-fill faucet" style="width:2.65%"></div></div><div class="bar-val">21.7</div></div>
+  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:75.84%"></div></div><div class="bar-val">621.0</div></div>
 </div>
 
 <div class="viz-group">
   <div class="g-label">C — Postgres → Postgres</div>
-  <div class="bar-row"><div class="bar-name">faucet</div><div class="bar-track"><div class="bar-fill faucet" style="width:19.31%"></div></div><div class="bar-val">56.2</div></div>
-  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:98.81%"></div></div><div class="bar-val">287.7</div></div>
+  <div class="bar-row"><div class="bar-name">faucet</div><div class="bar-track"><div class="bar-fill faucet" style="width:4.13%"></div></div><div class="bar-val">33.8</div></div>
+  <div class="bar-row"><div class="bar-name">Meltano</div><div class="bar-track"><div class="bar-fill meltano" style="width:84.31%"></div></div><div class="bar-val">690.3</div></div>
 </div>
 
 <div class="viz-title">Throughput ratios by workload</div>
 <div class="viz-sub">Faucet throughput divided by Meltano throughput.</div>
 
 <div class="viz-group">
-  <div class="bar-row"><div class="bar-name">A · parse-bound</div><div class="bar-track"><div class="bar-fill gap" style="width:76.80%"></div></div><div class="bar-val">57.2×</div></div>
-  <div class="bar-row"><div class="bar-name">B · row decode</div><div class="bar-track"><div class="bar-fill gap" style="width:100.00%"></div></div><div class="bar-val">74.5×</div></div>
-  <div class="bar-row"><div class="bar-name">C · sink-bound</div><div class="bar-track"><div class="bar-fill gap" style="width:46.78%"></div></div><div class="bar-val">34.9×</div></div>
+  <div class="bar-row"><div class="bar-name">A · parse-bound</div><div class="bar-track"><div class="bar-fill gap" style="width:100.00%"></div></div><div class="bar-val">80.5×</div></div>
+  <div class="bar-row"><div class="bar-name">B · row decode</div><div class="bar-track"><div class="bar-fill gap" style="width:29.92%"></div></div><div class="bar-val">24.1×</div></div>
+  <div class="bar-row"><div class="bar-name">C · sink-bound</div><div class="bar-track"><div class="bar-fill gap" style="width:11.94%"></div></div><div class="bar-val">9.6×</div></div>
 </div>
 
 <details>
@@ -174,12 +168,12 @@ loader with 5,000-row batches on both.
 
 | Scenario | Main work | faucet (rows/s) | Meltano (rows/s) | Gap | faucet RSS (MiB) | Meltano RSS (MiB) |
 |---|---|--:|--:|--:|--:|--:|
-| A — CSV → JSONL | parsing and serialization | 413,787 | 7,230 | 57.2× | 24.2 | 291.2 |
-| B — Postgres → JSONL | typed row decoding | 225,723 | 3,029 | 74.5× | 23.4 | 289.7 |
-| C — Postgres → Postgres | destination writes | 128,957 (COPY) | 3,699 (INSERT) | 34.9× | 56.2 | 287.7 |
+| A — CSV → JSONL | parsing and serialization | 700,574 | 8,698 | 80.5× | 20.1 | 818.8 |
+| B — Postgres → JSONL | typed row decoding | 191,124 | 7,931 | 24.1× | 21.7 | 621.0 |
+| C — Postgres → Postgres | destination writes | 117,147 (COPY) | 12,186 (INSERT) | 9.6× | 33.8 | 690.3 |
 
 Both tools wrote exactly one million rows per scenario.
-[CSV and PostgreSQL-to-JSONL run](https://github.com/faucet-hq/faucet-stream/actions/runs/50039297786), [PostgreSQL-to-PostgreSQL run](https://github.com/faucet-hq/faucet-stream/actions/runs/50024643299/job/154206600537)
+[Original October report](https://github.com/faucet-hq/faucet-stream/blob/c5f29d8dea9ba061477c3a7307fdd5afb802b20b/BENCHMARKS.md)
 
 </details>
 

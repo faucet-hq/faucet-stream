@@ -302,27 +302,24 @@ Any source works with any sink through `faucet-core`. The [Connector Hub](https:
 
 ## Performance
 
-The published 1M-row CSV rate fell from **700,574 to 413,787 rows/s** (−40.9%)
-when the benchmark moved from an M3 Pro to a four-vCPU Ubuntu runner.
-Wall time rose 69.0% and peak RSS rose 20.4%. Testing both versions on
-the same M4 Pro measured **877,439 → 1,024,314 rows/s** (+16.7%) and
-0.8% lower peak RSS.
-[Published changes and same-machine results](BENCHMARKS.md#changes-from-the-previous-published-results)
+On an Apple M4 Pro, the current CLI processed **1,024,314 CSV rows/s** with
+**18.28 MiB peak RSS** on a one-million-row CSV → JSONL run. Throughput rose
+**16.7%** from Faucet v1.14.0 on the same Mac, with byte-identical output.
+[Version comparison](BENCHMARKS.md#csv-to-jsonl-across-faucet-versions)
 
-**PostgreSQL → Parquet.** On 10 million rows, the opt-in columnar CLI ran **1.99× as fast** as the default inferred-schema row path (34.14 s vs 67.94 s). Median peak RSS fell from 371.6 MiB to 211.9 MiB. The Parquet output matched across all runs. [Methodology and reproduction](BENCHMARKS.md#postgresql-to-parquet-in-the-production-cli).
+The October 16, 2026 comparison ran Faucet v1.14.0 and Meltano 4.4.1 on the same Apple M3 Pro. Each tool wrote one million rows.
 
-**Faucet-stream vs Meltano 4.4.1.** Each comparison used one of the
-four-vCPU GitHub runners on Ubuntu 24.04 on December 17, 2026. Both tools wrote exactly one million rows.
-
-| Workload | Main work | faucet | Meltano | Throughput ratio |
-|---|---|---:|---:|---:|
-| CSV → JSONL | parsing and serialization | 413,787 rows/s, 24.2 MiB | 7,230 rows/s, 291.2 MiB | 57.2× |
-| Postgres → JSONL | typed row decoding | 225,723 rows/s | 3,029 rows/s | 74.5× |
-| Postgres → Postgres | destination writes | 128,957 rows/s (COPY) | 3,699 rows/s (INSERT) | 34.9× |
+| Workload | Faucet v1.14.0 | Meltano 4.4.1 | Throughput ratio |
+|---|---:|---:|---:|
+| CSV → JSONL | 700,574 rows/s, 20.1 MiB | 8,698 rows/s, 818.8 MiB | 80.5× |
+| Postgres → JSONL | 191,124 rows/s | 7,931 rows/s | 24.1× |
+| Postgres → Postgres | 117,147 rows/s (COPY) | 12,186 rows/s (INSERT) | 9.6× |
 
 Run `make bench` for CSV → JSONL and `make bench-postgres` for all three
-comparisons.
-[Benchmark results and methods](BENCHMARKS.md)
+scenarios. [Benchmark results and methods](BENCHMARKS.md#faucet-stream-vs-meltano-singer)
+
+See the production CLI's 10-million-row PostgreSQL → Parquet results in the
+[hosted Parquet benchmark](BENCHMARKS.md#postgresql-to-parquet-in-the-production-cli).
 
 ## Run it the way you already run things
 

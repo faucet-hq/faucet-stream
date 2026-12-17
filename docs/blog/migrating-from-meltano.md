@@ -20,9 +20,9 @@ gotcha below — so "no native connector" isn't necessarily a dealbreaker.)
 
 **Move to faucet if** you feel the cost of the Python plugin runtime and want:
 
-- **Throughput.** On the one-million-row CSV → JSONL benchmark, faucet
-  processed 413,787 rows/s with 24.2 MiB peak RSS. Meltano processed
-  7,230 rows/s with 291.2 MiB peak RSS. Both tools wrote one million rows.
+- **Throughput.** On an Apple M3 Pro in October 2026, Faucet v1.14.0 processed
+  700,574 rows/s with 20.1 MiB peak RSS. Meltano 4.4.1 processed 8,698 rows/s
+  with 818.8 MiB peak RSS. Both tools wrote one million CSV rows to JSONL.
   [Workloads and results](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#faucet-stream-vs-meltano-singer)
 - **Operational simplicity.** faucet is one static binary. No virtualenv, no
   plugin resolution, no Python-version matrix to keep green in CI and prod.

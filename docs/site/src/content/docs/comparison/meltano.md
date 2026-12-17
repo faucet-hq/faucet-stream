@@ -13,13 +13,13 @@ Reflects each tool as of **2026-07**. Meltano is actively developed; check [melt
 
 **Meltano** is the most popular open-source runtime for the **Singer** spec — a mature, Python-based EL(T) platform with a **600+ tap** ecosystem and a large community. If tap breadth is your first requirement, Meltano is hard to beat.
 
-**faucet-stream** makes a different bet: **one native Rust binary** (or an embeddable library), roughly an order of magnitude faster, with **data governance built into the movement path** — no Python environment to manage, no plugins to assemble for quality, contracts, masking, or lineage.
+**faucet-stream** makes a different bet: **one native Rust binary** (or an embeddable library), with **data governance built into the movement path** — no Python environment to manage, no plugins to assemble for quality, contracts, masking, or lineage.
 
 Move to faucet-stream when **throughput, operational simplicity, or in-flight governance** matter more than raw connector count.
 
 ## Where faucet-stream is different
 
-- **Batch throughput.** On a one-million-row CSV → JSONL run, faucet processed **413,787 rows/s** with 24.2 MiB peak RSS. Meltano processed 7,230 rows/s with 291.2 MiB peak RSS. Both wrote one million rows. [Compare all three workloads](/faucet-stream/comparison/benchmarks/)
+- **Batch throughput.** On the same Apple M3 Pro in October 2026, Faucet v1.14.0 processed **700,574 rows/s** with 20.1 MiB peak RSS. Meltano 4.4.1 processed 8,698 rows/s with 818.8 MiB peak RSS. Both wrote one million CSV records to JSONL. [Compare all three workloads](/faucet-stream/comparison/benchmarks/)
 - **No Python runtime.** faucet is a single static binary — `brew install`, drop it on a box, done. No virtualenv, no plugin resolution, no Python-version matrix to keep green in CI and prod.
 - **Governance in the movement path, not bolted on.** Data-quality checks, versioned **data contracts**, **PII masking** (applied *before* any sink sees a row), schema-drift policy, column-level **lineage** (OpenLineage) + a data-movement catalog, and freshness/volume **SLAs** are native and zero-config. In the Singer world these are separate concerns you assemble (mappers, dbt tests, external tooling).
 - **Effectively-once delivery.** Per-page commit tokens commit atomically with the data, so a resumed run drops duplicates — across **13 sinks** (SQL, Oracle, Kafka, Iceberg, BigQuery, Snowflake, Spanner, Databricks, MongoDB, Redis), plus a keyed-upsert path on any source into an upsert-capable sink.
@@ -29,7 +29,7 @@ Move to faucet-stream when **throughput, operational simplicity, or in-flight go
 
 Straight with you, because it's what makes the rest credible:
 
-- **Connector breadth.** 600+ Singer taps vs faucet's **58** built-in connectors. Need a long-tail SaaS source today? Meltano (or a Singer tap) probably already has it.
+- **Connector breadth.** 600+ Singer taps vs faucet's built-in connectors. Need a long-tail SaaS source today? Meltano (or a Singer tap) probably already has it.
 - **A mature ecosystem & community.** Years of taps, docs, Meltano Hub, and an active community. faucet is younger.
 - **You're already invested in Singer/dbt.** If your stack is Singer taps + dbt and it's working, switching only pays off where the wins above are things you actually feel.
 
@@ -40,7 +40,7 @@ Straight with you, because it's what makes the rest credible:
 | Runtime | Rust, single native binary | Python |
 | Install | one binary / `brew` / `cargo` | Python env + plugins |
 | Connectors | <!--COUNT:connectors-->79<!--/COUNT--> (<!--COUNT:sources-->44<!--/COUNT--> sources, <!--COUNT:sinks-->35<!--/COUNT--> sinks), growing | 600+ taps |
-| Throughput (1M-row CSV→JSONL) | **413,787 rows/s, 24.2 MiB** | 7,230 rows/s, 291.2 MiB |
+| Throughput (1M-row CSV→JSONL, October 2026 on M3 Pro) | **700,574 rows/s, 20.1 MiB** | 8,698 rows/s, 818.8 MiB |
 | In-flight transforms | ✓ 11 record transforms + filter/explode/CDC-unwrap + embedded-DuckDB `sql` | mappers; dbt post-load |
 | Data quality / contracts / masking | ✓ native, in-path | assemble (mappers, dbt tests) |
 | Lineage + catalog | ✓ OpenLineage, native | external |
