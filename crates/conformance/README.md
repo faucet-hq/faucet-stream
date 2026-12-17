@@ -10,6 +10,8 @@ There is no separate tiering scheme — a connector is "supported" exactly when 
 invokes and passes these checks in CI; connectors that don't are Tier-2
 (experimental).
 
+The forwarding harness exercises negotiated scalar reads and destination acceptance when the Arrow hooks are available.
+
 ## Checks
 
 Every check ships with both a passing and a `#[should_panic]` failing test in

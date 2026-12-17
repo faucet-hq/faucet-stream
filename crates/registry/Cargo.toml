@@ -329,6 +329,7 @@ rabbitmq-tls = ["faucet-source-rabbitmq?/tls", "faucet-sink-rabbitmq?/tls"]
 oauth1 = ["faucet-auth/oauth1"]
 google-sa = ["faucet-auth/google-sa"]
 arrow = [
+    "faucet-source-postgres?/arrow",
     "faucet-core/arrow",
     "faucet-source-parquet?/arrow",
     "faucet-sink-parquet?/arrow",

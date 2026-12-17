@@ -1018,23 +1018,52 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
             // resilience — see `compat::RULES`) falls through to the `Value`
             // path below. Bookmark resume above already ran, so a columnar
             // source resumes correctly.
+            let ctx = std::collections::HashMap::new();
             #[cfg(feature = "arrow")]
-            {
-                let columnar_ok = wrapped_source.supports_columnar()
-                    && wrapped_sink.supports_columnar()
-                    && crate::compat::path_allowed(
-                        crate::compat::WritePath::Columnar,
-                        &self.compat_features(
-                            wrapped_sink.is_overwrite(),
-                            wrapped_sink.dedups_by_key(),
-                            wrapped_sink.batch_atomicity() == crate::dlq::BatchAtomicity::PerRow,
+            let scalar_rows = {
+                use crate::columnar::ScalarRoute;
+
+                let features = self.compat_features(
+                    wrapped_sink.is_overwrite(),
+                    wrapped_sink.dedups_by_key(),
+                    wrapped_sink.batch_atomicity() == crate::dlq::BatchAtomicity::PerRow,
+                );
+                let scalar = if crate::compat::scalar_batches_allowed(&features)
+                    && !source_drains_on_cancel
+                    && !wrapped_source.consumes_destructively()
+                    && wrapped_sink.accepts_scalar_batches()
+                {
+                    match wrapped_source.stream_scalar_pages(&ctx, DEFAULT_BATCH_SIZE) {
+                        Some(pages) => Some(
+                            crate::columnar::route_scalar_pages(pages, self.cancel.as_ref()).await,
                         ),
-                    );
-                // Governance no longer disqualifies the fast path (#636) — it
-                // runs *inside* the columnar loop via the same
-                // `apply_governance` the `Value` loop uses, including
-                // quarantine: envelopes go to the DLQ under the same budgets.
-                if columnar_ok {
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let (batches, rows) = match scalar {
+                    Some(ScalarRoute::Batches(batches)) => {
+                        tracing::debug!("using scalar columnar read");
+                        (Some(batches), None)
+                    }
+
+                    Some(ScalarRoute::Rows(rows)) => (None, Some(rows)),
+                    None if wrapped_source.supports_columnar()
+                        && wrapped_sink.supports_columnar()
+                        && crate::compat::path_allowed(
+                            crate::compat::WritePath::Columnar,
+                            &features,
+                        ) =>
+                    {
+                        (
+                            Some(wrapped_source.stream_batches(&ctx, DEFAULT_BATCH_SIZE)),
+                            None,
+                        )
+                    }
+                    None => (None, None),
+                };
+                if let Some(batches) = batches {
                     let state = match (wrapped_state_store.clone(), state_key.clone()) {
                         (Some(store), Some(key)) => Some((store, key)),
                         _ => None,
@@ -1043,7 +1072,8 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                     let row_accounts = self.row_accounts.clone();
                     let specs = self.governance_specs(&name, &plain_name, &row, &run_id, sink_name);
                     return Box::pin(run_stream_columnar(
-                        &wrapped_source,
+                        wrapped_source.connector_name(),
+                        batches,
                         &wrapped_sink,
                         state,
                         self.cancel.clone(),
@@ -1062,9 +1092,12 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                     ))
                     .await;
                 }
-            }
-
-            let ctx = std::collections::HashMap::new();
+                rows
+            };
+            #[cfg(feature = "arrow")]
+            let raw_pages = scalar_rows
+                .unwrap_or_else(|| wrapped_source.stream_pages(&ctx, DEFAULT_BATCH_SIZE));
+            #[cfg(not(feature = "arrow"))]
             let raw_pages = wrapped_source.stream_pages(&ctx, DEFAULT_BATCH_SIZE);
             let lag_poller_ref = &lag_poller;
             let pages = Box::pin(futures::StreamExt::then(
@@ -1401,8 +1434,9 @@ fn settle_non_finite(
 /// `Value` path are not layered on this loop yet.
 #[cfg(feature = "arrow")]
 #[allow(clippy::too_many_arguments)]
-async fn run_stream_columnar<S, Si>(
-    source: &S,
+async fn run_stream_columnar<Si>(
+    source_name: &str,
+    mut batches: crate::forward::__forward::Pages<'_, crate::columnar::ColumnarPage>,
     sink: &Si,
     state: Option<(Arc<dyn StateStore>, String)>,
     cancel: Option<tokio_util::sync::CancellationToken>,
@@ -1415,7 +1449,6 @@ async fn run_stream_columnar<S, Si>(
     outcomes: crate::dlq::BatchOutcomeSink,
 ) -> Result<PipelineResult, FaucetError>
 where
-    S: crate::Source + ?Sized,
     Si: Sink + ?Sized,
 {
     use futures::StreamExt;
@@ -1428,7 +1461,7 @@ where
             Label::new("connector", SharedString::from(connector.to_string())),
         ]
     };
-    let src_labels = labels(source.connector_name());
+    let src_labels = labels(source_name);
     let sink_labels = labels(sink.connector_name());
     let ck = crate::checkpoint::Checkpointer::new(
         sink,
@@ -1441,8 +1474,6 @@ where
     )
     .with_row_accounts(row_accounts.as_deref());
 
-    let ctx = std::collections::HashMap::new();
-    let mut batches = source.stream_batches(&ctx, DEFAULT_BATCH_SIZE);
     let mut records_written = 0usize;
     let mut last_bookmark: Option<Value> = None;
     let mut gov_state = GovernanceState::default();

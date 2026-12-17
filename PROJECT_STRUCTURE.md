@@ -19,6 +19,7 @@ crates/
   auth/                       — faucet-auth: shared OAuth2 / token-endpoint providers
   registry/                   — faucet-registry: build any connector from its `type:` name + JSON config, and the shared auth catalog (for embedders; the CLI re-exports it)
   source/                     — source connectors (rest, graphql, xml, grpc, *-cdc, kafka, s3, azure-blob, redshift, clickhouse, pubsub, delta, databricks, iceberg, dynamodb, oracle, oracle-cdc, singer, duckdb, sqs, nats, rabbitmq, sftp, file, feed, …)
+    postgres/src/columnar.rs  — scalar Arrow batches from the PostgreSQL query cursor
   sink/                       — sink connectors (bigquery, iceberg, delta, databricks, dynamodb, oracle, postgres, parquet, kafka, redshift, clickhouse, pubsub, azure-blob, duckdb, sqs, nats, rabbitmq, sftp, singer, …)
   common/                     — shared connector libraries (bigquery, elasticsearch, gcs, kafka, snowflake, mssql, kinesis, spanner, delta, redshift, pubsub, clickhouse, azure, s3, sqs, nats, rabbitmq, sftp, iceberg, dynamodb, databricks, oracle, singer, redis, file, sql — the shared SQL dialects and sink engine, feed — the durable feed store: `FeedStore`, SQLite and PostgreSQL backends, conformance suite)
   state/                      — Redis- and Postgres-backed StateStore backends
@@ -32,8 +33,10 @@ cli/                          — faucet-cli: `faucet` binary, YAML/JSON pipelin
   src/serve/feeds/            — feeds for `faucet serve`: ingest, the delivery scheduler, the stores and the management rules (`src/commands/feed.rs` is the `faucet feed` command)
   examples/                   — ready-to-run pipeline YAMLs
   tests/schema_quality.rs     — the schema quality gate over every `faucet schema` target, and the snapshot checks
+  examples/postgres_to_parquet.yaml — opt-in PostgreSQL scalar batches to Parquet
   examples/feeds/             — a feeds file for `faucet serve --feeds` and its delivery pipeline
   tests/                      — assert_cmd + wiremock + testcontainers integration tests
+    postgres_columnar.rs     — PostgreSQL row and Parquet parity through the CLI
     serve_history_damaged_values.rs — SQLite run-history corruption and repair tests
 hub/                          — Template Hub: sink templates + example source templates
 skills/                       — agent skills (Claude Code / Codex plugin), versioned with faucet-cli

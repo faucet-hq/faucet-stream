@@ -1,14 +1,31 @@
 ---
-title: "Benchmarks (vs Meltano)"
-description: "Honest, reproducible evidence for the \"built for throughput\" claim. Every number below comes from BENCHMARKS.md — identical workloads, one machine (Apple M3 Pro, 12 cores, 18…"
+title: "Benchmarks"
+description: "Reproducible PostgreSQL-to-Parquet measurements and batch throughput comparisons with Meltano."
 ---
 
-Honest, reproducible evidence for the "built for throughput" claim. Every number
-below comes from [`BENCHMARKS.md`](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md)
-— identical workloads, one machine (Apple M3 Pro, 12 cores, 18 GiB RAM), 1M rows,
-seed 42, median of 5 timed runs. faucet-stream is compared against
-[Meltano](https://meltano.com/) (the most common [Singer](https://www.singer.io/)
-runtime).
+## PostgreSQL to Parquet
+
+On 10 million rows, the production faucet CLI's opt-in columnar path was
+**2.08× as fast** as the default row path and used **50.5% less peak memory**.
+Both wrote local Snappy Parquet with an inferred schema.
+
+| CLI path | Median wall time | Median peak RSS |
+|---|---:|---:|
+| Default rows | 62.83 s | 363.6 MiB |
+| Opt-in columnar | 30.26 s | 179.9 MiB |
+
+Each median covers three measured runs after one warmup on a four-vCPU Ubuntu
+24.04 runner with PostgreSQL 16.16 on loopback. Every output matched all
+10 million rows, including values, field types, nullability, and column order.
+Set `source.config.columnar: true` for eligible full reads.
+[Reproduction and full results](https://github.com/faucet-hq/faucet-stream/tree/main/benchmarks/postgres-parquet)
+
+## Comparison with Meltano
+
+These three scenarios move 1 million rows on an Apple M3 Pro (12 cores,
+18 GiB RAM) using seed 42 and the median of five timed runs. See
+[`BENCHMARKS.md`](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md) for
+the comparison with [Meltano](https://meltano.com/), a [Singer](https://www.singer.io/) runtime.
 
 :::caution[Read the caveats first]
 This measures single-machine *batch* throughput of
@@ -166,7 +183,7 @@ All runs: 1,000,000 rows, seed 42, exact row-count parity (1,000,000 = 1,000,000
 ## How to reproduce
 
 The harness never fabricates a number — a tool that won't install/run is recorded
-as such, not faked. Regenerate everything on your own hardware:
+as such, not faked. Run the Meltano comparison on your own hardware:
 
 ```bash
 make bench            # Scenario A (CSV → JSONL, 1M rows) — no infra

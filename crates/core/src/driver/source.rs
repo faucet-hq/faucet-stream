@@ -178,6 +178,17 @@ pub trait SourceDriver: Send + Sync {
         Box::pin(futures::stream::once(async move { err }))
     }
 
+    /// Select scalar batches or rows during a single read when supported.
+    #[cfg(feature = "arrow")]
+    fn read_scalar_pages<'a>(
+        &'a self,
+        _calls: &'a CallSlot,
+        _context: &'a std::collections::HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Option<crate::columnar::ScalarRead<'a>> {
+        None
+    }
+
     /// Whether [`read_columnar`](Self::read_columnar) is implemented.
     #[cfg(feature = "arrow")]
     fn supports_columnar(&self) -> bool {
@@ -420,6 +431,16 @@ impl<D: SourceDriver> Source for DriverSource<D> {
     ) -> NativeStream<'a> {
         self.driver
             .read_native(&self.calls, context, format, batch_size)
+    }
+
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        context: &'a std::collections::HashMap<String, Value>,
+        batch_size: usize,
+    ) -> Option<crate::columnar::ScalarRead<'a>> {
+        self.driver
+            .read_scalar_pages(&self.calls, context, batch_size)
     }
 
     #[cfg(feature = "arrow")]

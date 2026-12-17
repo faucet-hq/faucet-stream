@@ -1001,6 +1001,14 @@ impl FileWriter {
         Ok(rows.len())
     }
 
+    #[cfg(feature = "arrow")]
+    pub(crate) fn accepts_scalar_batches(&self) -> bool {
+        self.settings.format == FileFormat::Parquet
+            && self.settings.parquet.schema.is_none()
+            && self.settings.max_bytes_per_file.is_none()
+            && self.settings.max_records_per_file.is_none()
+    }
+
     /// Write an Arrow batch on the columnar path (Parquet). The byte cap
     /// counts the batch's in-memory Arrow size, shared evenly by its rows.
     #[cfg(feature = "file-format-parquet")]

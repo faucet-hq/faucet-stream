@@ -12,6 +12,8 @@ orchestrator, a bridge to another data tool, a language binding. It carries no
 CLI, server, scheduler or UI dependencies, and it follows semver (it is checked
 by the workspace's `cargo-semver-checks` gate).
 
+The `arrow` aggregate forwards opt-in scalar reads to the PostgreSQL source when that connector is enabled.
+
 ## Install
 
 Every connector is behind its own feature; none is on by default.

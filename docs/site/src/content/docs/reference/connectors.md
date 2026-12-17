@@ -1,21 +1,21 @@
 ---
 title: "Connector catalog"
-description: "faucet-stream ships 43 sources and 35 sinks. Each is a Cargo feature (source- / sink-) and an independently published crate. Full API docs are on docs.rs."
+description: "Browse the built-in source and sink connectors, their features, and their capabilities."
 ---
 
-faucet-stream ships **<!--COUNT:sources-->44<!--/COUNT--> sources** and **<!--COUNT:sinks-->35<!--/COUNT--> sinks**. Each is a Cargo feature
-(`source-<name>` / `sink-<name>`) and an independently published crate. Full API
-docs are on [docs.rs](https://docs.rs/faucet-stream).
+The source tree includes **<!--COUNT:sources-->44<!--/COUNT--> sources** and **<!--COUNT:sinks-->35<!--/COUNT--> sinks**. Each connector has a Cargo feature
+(`source-<name>` / `sink-<name>`) and its own crate. API docs for published
+crates are on [docs.rs](https://docs.rs/faucet-stream).
 
 Run `faucet list` to see what's compiled into your binary, and
 `faucet schema source <name>` / `faucet schema sink <name>` for a connector's
 exact config fields. Not sure which to pick? See
 [Choosing a connector](/faucet-stream/reference/choosing/).
 
-Browse them on the [Connector Hub](https://faucet-hq.github.io/connectors) — a
-page per connector with its capabilities, tier, install line, config fields and
-a `faucet init` snippet, plus community `faucet-source-*` / `faucet-sink-*`
-crates found on crates.io. It is generated from `faucet conformance --export`.
+The [Connector Hub](https://faucet-hq.github.io/connectors/) shows the connectors
+in the released CLI, with capabilities, conformance tier, install commands,
+config fields, and a `faucet init` snippet. It uses the release’s
+`faucet conformance --export` output and also lists community connectors from crates.io.
 
 Legend: ✓ supported · ✗ not applicable. Tier: T1 = passes the faucet-conformance battery in CI; T2 = not yet wired into the battery.
 
@@ -39,7 +39,7 @@ connector's config schema and advertised capabilities; that tier shows in
 | GraphQL | T1 ✅ᵐ | `source-graphql` | ✓ | ✓ | ✗ | ✗ | ✗ | cursor / offset pagination, variable injection; `replication_method: incremental` + `replication_bind` binds the bookmark into a GraphQL variable |
 | XML / SOAP | T1 ✅ᵐ | `source-xml` | ✓ | ✗ | ✗ | ✗ | ✗ | streaming XML→JSON, dot-path extraction, first-class `soap:` block (envelope + headers + fault handling) |
 | gRPC | T1 ✅ | `source-grpc` | ✓⁴ | ✗ | ✗ | ✗ | ✗ | dynamic protobuf; unary + server-streaming |
-| PostgreSQL | T1 ✅ | `source-postgres` | ✓ | ✓⁸ | ✗ | ✗ | ✓ | SQL query, rows as JSON; incremental `${bookmark}` replication in cursor order |
+| PostgreSQL | T1 ✅ | `source-postgres` | ✓ | ✓⁸ | ✗ | ✗ | ✓ | SQL query, incremental `${bookmark}` replication, or opt-in scalar Arrow batches for inferred-schema Parquet |
 | PostgreSQL CDC | T1 ✅ | `source-postgres-cdc` | ✓ | ✓ | **✓** | ✗ | ✗ | logical replication (pgoutput), LSN bookmarks; PostgreSQL 14+ |
 | MySQL | T1 ✅ | `source-mysql` | ✓ | ✓⁸ | ✗ | ✗ | ✓ | SQL query, rows as JSON; incremental `@bookmark` replication in cursor order |
 | MySQL CDC | T1 ✅ | `source-mysql-cdc` | ✓ | ✓ | **✓** | ✗ | ✗ | binlog row events, file/pos or GTID bookmarks |

@@ -10,7 +10,7 @@ use faucet_core::shard::{
 };
 use faucet_core::util::quote_ident;
 use faucet_core::{FaucetError, Stream, StreamPage, TimePrecision};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Column, PgPool, Row, TypeInfo, ValueRef};
@@ -41,6 +41,12 @@ pub struct PostgresSource {
     /// Backend-call context (#880): the run's deadline, cancel token and
     /// recorder. `read_timeout_secs` stays the per-read bound.
     calls: CallSlot,
+}
+
+enum ReadPage {
+    Rows(StreamPage),
+    #[cfg(feature = "arrow")]
+    Batch(faucet_core::columnar::ColumnarPage),
 }
 
 impl PostgresSource {
@@ -169,6 +175,96 @@ impl PostgresSource {
                 Ok((query, binds, Some(CursorTracker::new(column, start))))
             }
         }
+    }
+
+    fn read_pages<'a>(
+        &'a self,
+        context: &'a std::collections::HashMap<String, Value>,
+        scalar_batches: bool,
+    ) -> faucet_core::forward::__forward::Pages<'a, ReadPage> {
+        let batch_size = self.config.batch_size;
+
+        Box::pin(async_stream::try_stream! {
+            let (query_str, bind_values, mut tracker) = self.plan_fetch(context).await?;
+            let query = bind_params(
+                sqlx::query(&query_str),
+                &self.config.params,
+                &bind_values,
+            )?;
+
+            let calls = self.calls.get();
+            calls.record("query");
+            let steps = calls.with_roundtrip_metering(false);
+            let mut rows = query.fetch(&self.pool);
+            let chunk = if batch_size == 0 { usize::MAX } else { batch_size };
+            let initial_capacity = if batch_size == 0 { 1024 } else { batch_size };
+            let mut buffer: Vec<Value> = Vec::with_capacity(if scalar_batches { 0 } else { initial_capacity });
+            let mut total = 0usize;
+            let json = self.json_context();
+            let mut plan = None;
+            #[cfg(feature = "arrow")]
+            let mut scalar_page = None;
+            #[cfg(feature = "arrow")]
+            let mut decide_format = scalar_batches && tracker.is_none();
+            #[cfg(not(feature = "arrow"))]
+            let _ = scalar_batches;
+
+            while let Some(row) = steps
+                .call_once("query", bounded_read(self.config.read_timeout_secs, rows.try_next()))
+                .await?
+            {
+                #[cfg(feature = "arrow")]
+                {
+                    if decide_format {
+                        decide_format = false;
+                        let candidate = crate::plan::DecodePlan::for_row(&row, &json)?;
+                        scalar_page = crate::columnar::ScalarPage::new(candidate, initial_capacity);
+                    }
+                    if let Some(page) = &mut scalar_page {
+                        page.push(&row, &json)?;
+                        if page.len() == chunk {
+                            total += page.len();
+                            yield ReadPage::Batch(page.finish()?);
+                        }
+                        continue;
+                    }
+                }
+                let record = decode_row(&mut plan, &row, &json)?;
+                if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
+                    buffer.push(record);
+                }
+                if buffer.len() >= chunk {
+                    let page = std::mem::replace(&mut buffer, Vec::with_capacity(initial_capacity));
+                    total += page.len();
+                    let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                    yield ReadPage::Rows(StreamPage { records: page, bookmark });
+                }
+            }
+            #[cfg(feature = "arrow")]
+            if let Some(page) = scalar_page.as_mut().filter(|page| page.len() != 0) {
+                total += page.len();
+                yield ReadPage::Batch(page.finish()?);
+            }
+            if !buffer.is_empty() || tracker.is_some() {
+                total += buffer.len();
+                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
+                yield ReadPage::Rows(StreamPage { records: buffer, bookmark });
+            }
+            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
+                tracing::warn!(
+                    missing,
+                    "PostgreSQL incremental read: rows without a cursor value were emitted \
+                     without moving the bookmark"
+                );
+            }
+
+            tracing::info!(
+                rows = total,
+                batch_size,
+                query = %self.config.query,
+                "PostgreSQL source stream complete",
+            );
+        })
     }
 
     /// Every page of an incremental read, and its last bookmark.
@@ -1155,61 +1251,31 @@ impl faucet_core::Source for PostgresSource {
         context: &'a std::collections::HashMap<String, Value>,
         _batch_size: usize,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
-        let batch_size = self.config.batch_size;
+        Box::pin(self.read_pages(context, false).map(|page| match page? {
+            ReadPage::Rows(page) => Ok(page),
+            #[cfg(feature = "arrow")]
+            ReadPage::Batch(_) => unreachable!("row read cannot emit scalar batches"),
+        }))
+    }
 
-        Box::pin(async_stream::try_stream! {
-            let (query_str, bind_values, mut tracker) = self.plan_fetch(context).await?;
-            let query = bind_params(
-                sqlx::query(&query_str),
-                &self.config.params,
-                &bind_values,
-            )?;
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        context: &'a std::collections::HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
 
-            let calls = self.calls.get();
-            calls.record("query");
-            let steps = calls.with_roundtrip_metering(false);
-            let mut rows = query.fetch(&self.pool);
-            let chunk = if batch_size == 0 { usize::MAX } else { batch_size };
-            let initial_capacity = if batch_size == 0 { 1024 } else { batch_size };
-            let mut buffer: Vec<Value> = Vec::with_capacity(initial_capacity);
-            let mut total = 0usize;
-            let json = self.json_context();
-            let mut plan = None;
-
-            while let Some(row) = steps
-                .call_once("query", bounded_read(self.config.read_timeout_secs, rows.try_next()))
-                .await?
-            {
-                let record = decode_row(&mut plan, &row, &json)?;
-                if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
-                    buffer.push(record);
-                }
-                if buffer.len() >= chunk {
-                    let page = std::mem::replace(&mut buffer, Vec::with_capacity(initial_capacity));
-                    total += page.len();
-                    let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                    yield StreamPage { records: page, bookmark };
-                }
-            }
-            if !buffer.is_empty() || tracker.is_some() {
-                total += buffer.len();
-                let bookmark = tracker.as_ref().map(|t| t.bookmark().to_value());
-                yield StreamPage { records: buffer, bookmark };
-            }
-            if let Some(missing) = tracker.as_ref().map(CursorTracker::missing).filter(|n| *n > 0) {
-                tracing::warn!(
-                    missing,
-                    "PostgreSQL incremental read: rows without a cursor value were emitted \
-                     without moving the bookmark"
-                );
-            }
-
-            tracing::info!(
-                rows = total,
-                batch_size,
-                query = %self.config.query,
-                "PostgreSQL source stream complete",
-            );
+        (self.config.columnar
+            && self.config.batch_size != 0
+            && matches!(self.config.replication, PostgresReplication::Full))
+        .then(|| {
+            Box::pin(self.read_pages(context, true).map(|page| {
+                page.map(|page| match page {
+                    ReadPage::Rows(page) => ScalarReadPage::Rows(page),
+                    ReadPage::Batch(page) => ScalarReadPage::Batch(page),
+                })
+            })) as faucet_core::columnar::ScalarRead<'a>
         })
     }
 

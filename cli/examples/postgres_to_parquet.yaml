@@ -1,0 +1,13 @@
+version: 1
+name: postgres_to_parquet
+pipeline:
+  source:
+    type: postgres
+    config:
+      connection_url: "${env:PG_URL}"
+      query: "SELECT id::bigint AS id, 'record-' || id AS label FROM generate_series(1, 1000) id ORDER BY id"
+      columnar: true
+  sink:
+    type: file
+    config:
+      path: ./data/postgres.parquet

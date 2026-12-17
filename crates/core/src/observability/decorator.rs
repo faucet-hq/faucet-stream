@@ -63,12 +63,7 @@ fn panic_isolated<'b, T: Send + 'b>(
     labels: Vec<Label>,
 ) -> BoxedStream<'b, T> {
     use futures::StreamExt;
-    let fail = move |panic: Box<dyn std::any::Any + Send>| {
-        let mut l = labels.clone();
-        l.push(Label::new("kind", SharedString::const_str("Panic")));
-        counter!("faucet_source_errors_total", l).increment(1);
-        FaucetError::Custom(format!("panic in source: {}", panic_message(&*panic)).into())
-    };
+    let fail = move |panic: Box<dyn std::any::Any + Send>| source_panic(&*panic, labels.clone());
     let inner = match std::panic::catch_unwind(AssertUnwindSafe(open)) {
         Ok(stream) => stream,
         Err(panic) => {
@@ -87,6 +82,12 @@ fn panic_isolated<'b, T: Send + 'b>(
             }
         }
     }))
+}
+
+fn source_panic(panic: &(dyn std::any::Any + Send), mut labels: Vec<Label>) -> FaucetError {
+    labels.push(Label::new("kind", SharedString::const_str("Panic")));
+    counter!("faucet_source_errors_total", labels).increment(1);
+    FaucetError::Custom(format!("panic in source: {}", panic_message(panic)).into())
 }
 
 /// Guard an inner connector's `connector_name()` so an empty string maps to
@@ -294,12 +295,55 @@ impl<'a, S: Source + ?Sized> Source for InstrumentedSource<'a, S> {
         }))
     }
 
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'b>(
+        &'b self,
+        context: &'b HashMap<String, Value>,
+        batch_size: usize,
+    ) -> Option<crate::columnar::ScalarRead<'b>> {
+        use crate::columnar::ScalarReadPage;
+        let pages = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.inner.stream_scalar_pages(context, batch_size)
+        })) {
+            Ok(pages) => pages?,
+            Err(panic) => {
+                let err = source_panic(&*panic, self.metric_labels());
+                return Some(Box::pin(futures::stream::once(async { Err(err) })));
+            }
+        };
+        Some(self.observe_pages(
+            pages,
+            |page| match page {
+                ScalarReadPage::Rows(page) => (page.records.len() as u64, true),
+                ScalarReadPage::Batch(page) => (page.num_rows() as u64, false),
+            },
+            |page| match page {
+                ScalarReadPage::Rows(page) => estimate_page_bytes(&page.records),
+                ScalarReadPage::Batch(page) => crate::columnar::batch_slice_bytes(&page.batch),
+            },
+        ))
+    }
+
     fn stream_pages<'b>(
         &'b self,
         context: &'b HashMap<String, Value>,
         batch_size: usize,
-    ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'b>> {
-        let inner_stream = self.inner.stream_pages(context, batch_size);
+    ) -> crate::forward::__forward::Pages<'b, StreamPage> {
+        self.observe_pages(
+            self.inner.stream_pages(context, batch_size),
+            |page| (page.records.len() as u64, true),
+            |page| estimate_page_bytes(&page.records),
+        )
+    }
+}
+
+impl<S: Source + ?Sized> InstrumentedSource<'_, S> {
+    fn observe_pages<'b, T: Send + 'b>(
+        &'b self,
+        inner_stream: crate::forward::__forward::Pages<'b, T>,
+        size: impl Fn(&T) -> (u64, bool) + Send + 'b,
+        estimate: impl Fn(&T) -> u64 + Send + 'b,
+    ) -> crate::forward::__forward::Pages<'b, T> {
         let labels = self.labels.clone();
         let connector = self.connector.clone();
         let page_index = Arc::clone(&self.page_index);
@@ -348,12 +392,15 @@ impl<'a, S: Source + ?Sized> Source for InstrumentedSource<'a, S> {
 
                 match next {
                     Ok(Some(Ok(page))) => {
-                        handles.pages.with(|c| c.increment(1));
-                        handles.records.with(|c| c.increment(page.records.len() as u64));
+                        let (rows, is_row_page) = size(&page);
+                        if is_row_page {
+                            handles.pages.with(|c| c.increment(1));
+                            handles.records.with(|c| c.increment(rows));
+                        }
                         if let Some(m) = &meter {
-                            let bytes = estimate_page_bytes(&page.records);
+                            let bytes = estimate(&page);
                             handles.bytes.with(|c| c.increment(bytes));
-                            m.add_read(page.records.len() as u64, bytes);
+                            m.add_read(rows, bytes);
                         }
                         // Close the timing window BEFORE yielding: in an
                         // `async_stream` the timer local persists across the
@@ -576,6 +623,11 @@ impl<'a, S: Sink + ?Sized> Sink for InstrumentedSink<'a, S> {
         // the "unknown" fallback — keeping this passthrough consistent with the
         // `connector` metric label rather than leaking an empty string.
         guarded_connector_name(self.inner.connector_name())
+    }
+
+    #[cfg(feature = "arrow")]
+    fn accepts_scalar_batches(&self) -> bool {
+        self.inner.accepts_scalar_batches()
     }
 
     #[cfg(feature = "arrow")]

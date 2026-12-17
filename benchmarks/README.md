@@ -3,7 +3,11 @@
 Reproducible, honest performance comparison of `faucet-stream` against
 [Meltano](https://meltano.com/) (the most common [Singer](https://www.singer.io/)
 runtime) on an identical workload. The results and full caveats live in
-[`../BENCHMARKS.md`](../BENCHMARKS.md); this directory is the harness.
+[`../BENCHMARKS.md`](../BENCHMARKS.md).
+
+The [PostgreSQL → Parquet benchmark](postgres-parquet/README.md) also measures
+the production CLI's default row path and opt-in columnar path on 10 million
+rows, with exact Parquet output checks.
 
 > **These numbers measure single-machine batch throughput of a CSV→JSONL (and
 > optionally Postgres→JSONL) move.** They do not measure distributed throughput,
@@ -15,6 +19,7 @@ runtime) on an identical workload. The results and full caveats live in
 benchmarks/
   faucet/        faucet pipeline YAMLs (csv_to_jsonl, postgres_to_jsonl, postgres_to_postgres)
   meltano/       pinned Meltano project (meltano.yml: tap-csv/tap-postgres -> target-jsonl/target-postgres)
+  postgres-parquet/  PostgreSQL fixture, production CLI timing, and Parquet parity checks
   data/          generated dataset (gitignored)
   out/           faucet output (gitignored)
   results/       generated results: versions.txt, results.md, raw/*.json (gitignored)

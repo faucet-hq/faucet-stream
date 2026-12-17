@@ -33,6 +33,11 @@ pub struct PostgresSourceConfig {
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
 
+    /// Allow scalar Arrow batches for full reads to compatible Parquet sinks.
+    /// Other queries and destinations continue to use the row path.
+    #[serde(default)]
+    pub columnar: bool,
+
     /// Optional primary-key range sharding for clustered (Mode B) execution.
     ///
     /// When set, the source advertises itself as shardable: the cluster
@@ -144,6 +149,7 @@ impl std::fmt::Debug for PostgresSourceConfig {
             .field("params", &self.params)
             .field("max_connections", &self.max_connections)
             .field("batch_size", &self.batch_size)
+            .field("columnar", &self.columnar)
             .field("replication", &self.replication)
             .field("state_key", &self.state_key)
             .finish()
@@ -159,6 +165,7 @@ impl PostgresSourceConfig {
             params: Vec::new(),
             max_connections: 10,
             batch_size: DEFAULT_BATCH_SIZE,
+            columnar: false,
             shard: None,
             read_timeout_secs: default_read_timeout_secs(),
             json_big_numbers: faucet_core::JsonBigNumbers::Fail,

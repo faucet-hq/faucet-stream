@@ -304,6 +304,10 @@ impl<B: ObjectStoreDriver + ?Sized + 'static> StagingDriver for FileDriver<B> {
 impl<B: ObjectStoreDriver + ?Sized + 'static> faucet_core::driver::ColumnarDriver
     for FileDriver<B>
 {
+    fn accepts_scalar_batches(&self) -> bool {
+        self.writer.accepts_scalar_batches()
+    }
+
     async fn write_columnar(
         &self,
         _calls: &CallSlot,
@@ -365,7 +369,7 @@ macro_rules! delegate_sink {
         #[$crate::__private::async_trait]
         impl $crate::__private::Sink for $ty {
             $crate::__private::forward_sink!($field;
-                except capabilities, supports_columnar, write_batch_columnar);
+                except capabilities, supports_columnar, accepts_scalar_batches, write_batch_columnar);
             fn capabilities(&self) -> $crate::__private::Capabilities {
                 let caps = $crate::__private::Sink::capabilities(&self.$field);
                 if cfg!(feature = "arrow") {
@@ -374,6 +378,11 @@ macro_rules! delegate_sink {
                     caps.to_builder().columnar(false).build()
                 }
             }
+            #[cfg(feature = "arrow")]
+            fn accepts_scalar_batches(&self) -> bool {
+                $crate::__private::Sink::accepts_scalar_batches(&self.$field)
+            }
+
             #[cfg(feature = "arrow")]
             fn supports_columnar(&self) -> bool {
                 $crate::__private::Sink::supports_columnar(&self.$field)

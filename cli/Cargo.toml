@@ -396,6 +396,7 @@ google-sa = ["faucet-auth/google-sa"]
 # `cargo install faucet-cli --features "source-parquet,sink-parquet,arrow"`
 # runs a parquet -> parquet pipeline Arrow end-to-end.
 arrow = [
+    "faucet-source-postgres?/arrow",
     "faucet-core/arrow",
     "faucet-source-parquet?/arrow",
     "faucet-sink-parquet?/arrow",

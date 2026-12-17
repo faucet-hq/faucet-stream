@@ -375,8 +375,13 @@ pub fn verdict(feature: Feature, target: Target) -> Verdict {
         .map_or(Verdict::Supported, |r| r.verdict)
 }
 
-/// Whether a run with `features` may take `path`: no feature disables or
-/// refuses it.
+/// Scalar batches are eligible for plain copies with no pipeline passes.
+#[cfg(feature = "arrow")]
+pub(crate) fn scalar_batches_allowed(features: &[Feature]) -> bool {
+    features.is_empty()
+}
+
+/// Whether a run with `features` may take `path`: no feature disables or refuses it.
 pub fn path_allowed(path: WritePath, features: &[Feature]) -> bool {
     features
         .iter()

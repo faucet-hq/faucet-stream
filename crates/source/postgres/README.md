@@ -31,6 +31,21 @@ cargo install faucet-cli --features source-postgres
 
 `source-postgres` is an opt-in feature — it is not in the CLI default build. Enable it (or the umbrella `source` aggregate) when you need this connector.
 
+## PostgreSQL to Parquet
+
+Set `source.config.columnar: true` to opt into Arrow scalar batches for full
+queries targeting a file-family Parquet sink with an inferred schema. The
+CLI build needs `source-postgres,sink-file,file-format-parquet,arrow`; the
+`full` build includes them. PostgreSQL types use the existing row decoder's
+rendering, so exact decimals and timestamps still reach inferred columns as
+text. Usage estimates on the Arrow path measure batch bytes.
+
+Incremental queries, `batch_size: 0`, JSON or other unsupported query
+results, explicit Parquet schemas, file rollover, and pipelines with
+transforms or governance use the row path. When a query's result shape
+requires rows, the same SQL cursor continues reading.
+See [the runnable example](../../../cli/examples/postgres_to_parquet.yaml).
+
 ## Quick start
 
 ```yaml

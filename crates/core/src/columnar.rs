@@ -51,6 +51,60 @@ impl ColumnarPage {
     }
 }
 
+/// A source may select scalar batches or rows once for a single read.
+pub enum ScalarReadPage {
+    /// Values from the ordinary row decoder.
+    Rows(crate::StreamPage),
+    /// Scalar Arrow columns with the same values and inferred types as rows.
+    Batch(ColumnarPage),
+}
+
+/// The selected representation must stay consistent throughout this stream.
+pub type ScalarRead<'a> = std::pin::Pin<
+    Box<dyn futures_core::Stream<Item = Result<ScalarReadPage, FaucetError>> + Send + 'a>,
+>;
+
+pub(crate) enum ScalarRoute<'a> {
+    Rows(crate::forward::__forward::Pages<'a, crate::StreamPage>),
+    Batches(crate::forward::__forward::Pages<'a, ColumnarPage>),
+}
+
+pub(crate) async fn route_scalar_pages<'a>(
+    mut pages: ScalarRead<'a>,
+    cancel: Option<&crate::CancellationToken>,
+) -> ScalarRoute<'a> {
+    use futures::StreamExt as _;
+
+    let first = match cancel {
+        Some(cancel) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            page = pages.next() => page,
+        },
+        None => pages.next().await,
+    };
+    if first.is_none() {
+        return ScalarRoute::Rows(Box::pin(futures::stream::empty()));
+    }
+    let batches = matches!(first, Some(Ok(ScalarReadPage::Batch(_))));
+    let pages = futures::stream::iter(first).chain(pages);
+    if batches {
+        ScalarRoute::Batches(Box::pin(pages.map(|page| match page? {
+            ScalarReadPage::Batch(page) => Ok(page),
+            ScalarReadPage::Rows(_) => Err(FaucetError::Source(
+                "source switched to rows after starting a scalar batch read".into(),
+            )),
+        })))
+    } else {
+        ScalarRoute::Rows(Box::pin(pages.map(|page| match page? {
+            ScalarReadPage::Rows(page) => Ok(page),
+            ScalarReadPage::Batch(_) => Err(FaucetError::Source(
+                "source switched to scalar batches after starting a row read".into(),
+            )),
+        })))
+    }
+}
+
 /// Map any display-able error into a [`FaucetError::Transform`] with context.
 fn te<E: std::fmt::Display>(ctx: &str, e: E) -> FaucetError {
     FaucetError::Transform(format!("columnar shim: {ctx}: {e}"))
@@ -1534,5 +1588,76 @@ mod perf_1100_tests {
         let records = vec![json!({"a": 1, "b": "x"}), json!({"a": null, "b": "y"})];
         let batch = values_to_record_batch_inferred(&records).unwrap();
         assert_eq!(record_batch_to_values(&batch).unwrap(), records);
+    }
+}
+
+#[cfg(test)]
+mod scalar_route_tests {
+    use super::{ScalarReadPage, ScalarRoute, route_scalar_pages};
+    use crate::{CancellationToken, FaucetError, StreamPage};
+    use futures::{StreamExt, stream};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn cancelling_selection_never_polls_the_source() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let input = stream::poll_fn(|_| panic!("cancelled source was polled"));
+        let ScalarRoute::Rows(mut rows) = route_scalar_pages(Box::pin(input), Some(&cancel)).await
+        else {
+            panic!("expected an empty row stream");
+        };
+        assert!(rows.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn startup_errors_are_left_for_the_row_runner() {
+        let input = stream::iter([Err(FaucetError::Source("initial read failed".into()))]);
+        let ScalarRoute::Rows(mut rows) = route_scalar_pages(Box::pin(input), None).await else {
+            panic!("expected the row runner");
+        };
+        assert!(
+            matches!(rows.next().await, Some(Err(FaucetError::Source(message))) if message == "initial read failed")
+        );
+        assert!(rows.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn negotiated_stream_refuses_changes_to_its_representation() {
+        use super::{ColumnarPage, values_to_record_batch_inferred};
+
+        let rows = || {
+            ScalarReadPage::Rows(StreamPage {
+                records: vec![json!({"id": 7})],
+                bookmark: None,
+            })
+        };
+        let batch = || {
+            ScalarReadPage::Batch(ColumnarPage::new(
+                values_to_record_batch_inferred(&[json!({"id": 7})]).unwrap(),
+                None,
+            ))
+        };
+
+        let input = stream::iter([Ok(rows()), Ok(batch())]);
+        let ScalarRoute::Rows(mut pages) = route_scalar_pages(Box::pin(input), None).await else {
+            panic!("expected rows");
+        };
+        assert!(pages.next().await.unwrap().is_ok());
+        assert!(matches!(
+            pages.next().await,
+            Some(Err(FaucetError::Source(_)))
+        ));
+
+        let input = stream::iter([Ok(batch()), Ok(rows())]);
+        let ScalarRoute::Batches(mut pages) = route_scalar_pages(Box::pin(input), None).await
+        else {
+            panic!("expected batches");
+        };
+        assert!(pages.next().await.unwrap().is_ok());
+        assert!(matches!(
+            pages.next().await,
+            Some(Err(FaucetError::Source(_)))
+        ));
     }
 }

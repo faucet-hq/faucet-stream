@@ -9,6 +9,8 @@ The umbrella crate for the [faucet-stream](https://github.com/faucet-hq/faucet-s
 
 This crate is for **Rust library users** who want to build pipelines in code. If you'd rather drive pipelines declaratively from YAML/JSON with zero Rust, install the [`faucet-cli`](https://crates.io/crates/faucet-cli) binary instead — it wraps these same connectors behind a `faucet run pipeline.yaml` command.
 
+The `arrow` feature forwards support for opt-in PostgreSQL scalar batches when `source-postgres` is enabled.
+
 ## Why the umbrella vs. individual crates?
 
 - **One dependency, one version line.** `faucet-stream` pins every connector to a compatible version so you never hand-align `faucet-source-rest`, `faucet-sink-postgres`, etc. Add the features you want and the right crates come along.

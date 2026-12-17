@@ -69,6 +69,7 @@ pub const SOURCE_HOOKS: &[&str] = &[
     "fetch_all_incremental",
     "stream_pages",
     "supports_columnar",
+    "stream_scalar_pages",
     "stream_batches",
     "native_output_formats",
     "stream_native",
@@ -115,6 +116,7 @@ pub const SINK_HOOKS: &[&str] = &[
     "batch_atomicity",
     "admit_page",
     "supports_columnar",
+    "accepts_scalar_batches",
     "write_batch_columnar",
     "native_load_capabilities",
     "load_native",
@@ -158,6 +160,8 @@ pub const SINK_HOOKS: &[&str] = &[
 /// Hooks that exist only when `faucet-core` is built with `arrow`.
 pub const ARROW_HOOKS: &[&str] = &[
     "supports_columnar",
+    "stream_scalar_pages",
+    "accepts_scalar_batches",
     "stream_batches",
     "write_batch_columnar",
 ];
@@ -181,6 +185,13 @@ fn check_reached(kind: &str, hooks: &'static [&'static str], reached: &[&str], s
     );
     let missing: Vec<&str> = expected(hooks)
         .filter(|h| !skip.contains(h) && !reached.contains(h))
+        .filter(|h| match *h {
+            "stream_scalar_pages" => !skip.contains(&"stream_pages"),
+            "accepts_scalar_batches" => {
+                !skip.contains(&"write_batch_columnar") && !skip.contains(&"supports_columnar")
+            }
+            _ => true,
+        })
         .collect();
     assert!(
         missing.is_empty(),
@@ -269,6 +280,10 @@ impl Sink for HookSink {
     faucet_core::__faucet_if_arrow! {
         fn supports_columnar(&self) -> bool {
             self.hit("supports_columnar");
+            true
+        }
+        fn accepts_scalar_batches(&self) -> bool {
+            self.hit("accepts_scalar_batches");
             true
         }
         fn write_batch_columnar<'life0, 'life1, 'async_trait>(
@@ -486,6 +501,7 @@ pub async fn assert_sink_forwards_every_hook(sink: &dyn Sink, probe: &HookSink, 
     let _ = sink.admit_page(&page).await;
     faucet_core::__faucet_if_arrow! {
         let _ = sink.supports_columnar();
+        let _ = sink.accepts_scalar_batches();
         let _ = sink.write_batch_columnar(&one_row_batch()).await;
     }
     let _ = sink.native_load_capabilities();
@@ -690,6 +706,14 @@ impl Source for HookSource {
             self.hit("supports_columnar");
             true
         }
+        fn stream_scalar_pages<'a>(
+            &'a self,
+            _context: &'a HashMap<String, Value>,
+            _batch_size: usize,
+        ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+            self.hit("stream_scalar_pages");
+            Some(empty())
+        }
         fn stream_batches<'a>(
             &'a self,
             _context: &'a HashMap<String, Value>,
@@ -882,6 +906,9 @@ pub async fn assert_source_forwards_every_hook(
     faucet_core::__faucet_if_arrow! {
         let _ = source.supports_columnar();
         drain(source.stream_batches(&ctx, 10)).await;
+        if let Some(pages) = source.stream_scalar_pages(&ctx, 10) {
+            drain(pages).await;
+        }
     }
     let _ = source.native_output_formats();
     drain(source.stream_native(&ctx, NativeFormat::NdJson, 10)).await;

@@ -18,6 +18,10 @@ sink:
     path: ./out/contacts.jsonl      # or .csv, .json, .xml, .xlsx, .avro, .parquet, .txt
 ```
 
+An inferred-schema Parquet writer without file rollover can receive
+row-equivalent scalar Arrow batches from opt-in PostgreSQL sources. Explicit
+schemas and rollover use the existing row writer for those sources.
+
 ## Configuration
 
 | Field | Default | Meaning |

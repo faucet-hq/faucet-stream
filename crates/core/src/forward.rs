@@ -194,6 +194,19 @@ macro_rules! forward_source {
             });
         }
         $crate::__faucet_if_arrow! {
+            $crate::__faucet_forward_filter!(stream_scalar_pages [$($skip)*] {
+                fn stream_scalar_pages<'a>(
+                    &'a self,
+                    context: &'a $crate::forward::__forward::Ctx,
+                    batch_size: usize,
+                ) -> ::core::option::Option<$crate::columnar::ScalarRead<'a>> {
+                    #[allow(unused_imports)]
+                    use $crate::Source as _;
+                    self.$inner.stream_scalar_pages(context, batch_size)
+                }
+            });
+        }
+        $crate::__faucet_if_arrow! {
             $crate::__faucet_forward_filter!(stream_batches [$($skip)*] {
                 fn stream_batches<'a>(
                     &'a self,
@@ -726,6 +739,15 @@ macro_rules! forward_sink {
             });
         }
         $crate::__faucet_if_arrow! {
+            $crate::__faucet_forward_filter!(accepts_scalar_batches [$($skip)*] {
+                fn accepts_scalar_batches(&self) -> bool {
+                    #[allow(unused_imports)]
+                    use $crate::Sink as _;
+                    self.$inner.accepts_scalar_batches()
+                }
+            });
+        }
+        $crate::__faucet_if_arrow! {
             $crate::__faucet_forward_filter!(write_batch_columnar [$($skip)*] {
                 fn write_batch_columnar<'life0, 'life1, 'async_trait>(
                     &'life0 self,
@@ -1188,6 +1210,11 @@ macro_rules! __faucet_forward_filter {
     (fetch_with_context_incremental [fetch_with_context_incremental $($rest:ident)*] $item:tt) => {};
     (fetch_all_incremental [fetch_all_incremental $($rest:ident)*] $item:tt) => {};
     (stream_pages [stream_pages $($rest:ident)*] $item:tt) => {};
+    (stream_scalar_pages [stream_pages $($rest:ident)*] $item:tt) => {};
+    (accepts_scalar_batches [supports_columnar $($rest:ident)*] $item:tt) => {};
+    (accepts_scalar_batches [write_batch_columnar $($rest:ident)*] $item:tt) => {};
+    (stream_scalar_pages [stream_scalar_pages $($rest:ident)*] $item:tt) => {};
+    (accepts_scalar_batches [accepts_scalar_batches $($rest:ident)*] $item:tt) => {};
     (supports_columnar [supports_columnar $($rest:ident)*] $item:tt) => {};
     (stream_batches [stream_batches $($rest:ident)*] $item:tt) => {};
     (native_output_formats [native_output_formats $($rest:ident)*] $item:tt) => {};
@@ -1288,6 +1315,7 @@ macro_rules! __faucet_forward_known {
     (@source [fetch_all_incremental $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
     (@source [stream_pages $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
     (@source [supports_columnar $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
+    (@source [stream_scalar_pages $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
     (@source [stream_batches $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
     (@source [native_output_formats $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
     (@source [stream_native $($rest:ident)*]) => { $crate::__faucet_forward_known!(@source [$($rest)*]); };
@@ -1329,6 +1357,7 @@ macro_rules! __faucet_forward_known {
     (@sink [write_batch_partial $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
     (@sink [batch_atomicity $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
     (@sink [admit_page $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
+    (@sink [accepts_scalar_batches $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
     (@sink [supports_columnar $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
     (@sink [write_batch_columnar $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
     (@sink [native_load_capabilities $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };

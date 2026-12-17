@@ -1440,7 +1440,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn budget_sink_forwards_every_hook_but_native() {
+    async fn budget_sink_forwards_every_hook_but_native_and_scalar() {
         let probe = crate::forwarding::HookSink::default();
         let (sink, _s, _t) = BudgetSink::wrap(
             Box::new(probe.clone()),
@@ -1450,9 +1450,15 @@ mod tests {
         crate::forwarding::assert_sink_forwards_every_hook(
             &sink,
             &probe,
-            &["native_load_capabilities", "load_native"],
+            &[
+                "native_load_capabilities",
+                "load_native",
+                "accepts_scalar_batches",
+            ],
         )
         .await;
+        #[cfg(feature = "arrow")]
+        assert!(!sink.accepts_scalar_batches());
     }
 
     struct HalfRejecting;
