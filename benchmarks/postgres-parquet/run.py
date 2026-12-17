@@ -27,18 +27,25 @@ COLUMNS = {
 }
 
 
-def timed(command):
+def timed(command, expected_columnar=None):
     darwin = platform.system() == "Darwin"
     flag = "-l" if darwin else "-v"
+    if expected_columnar is not None:
+        command = [command[0], "--log-level", "debug", *command[1:]]
     started = time.monotonic()
     result = subprocess.run(
         ["/usr/bin/time", flag, *map(str, command)],
         env={**os.environ, "LC_ALL": "C"},
         capture_output=True,
         text=True,
-        check=True,
     )
     elapsed = time.monotonic() - started
+    if result.returncode:
+        raise RuntimeError(f"benchmark exited with {result.returncode}: {result.stderr}")
+    if expected_columnar is not None:
+        actual_columnar = "using scalar columnar read" in result.stderr
+        if actual_columnar != expected_columnar:
+            raise RuntimeError(f"unexpected columnar route in warmup: {result.stderr}")
     match = re.search(
         r"([0-9]+)\s+maximum resident set size"
         if darwin
@@ -114,7 +121,10 @@ def main():
         for round_index in range(args.runs + 1):
             order = paths[round_index % len(paths):] + paths[:round_index % len(paths)]
             for label in order:
-                elapsed, rss = timed(commands[label])
+                expected_columnar = (
+                    label == "columnar" if round_index == 0 and label != "probe" else None
+                )
+                elapsed, rss = timed(commands[label], expected_columnar)
                 print(
                     f"{'warmup' if round_index == 0 else round_index} "
                     f"{label} {elapsed:.2f} s {rss / 2**20:.1f} MiB",

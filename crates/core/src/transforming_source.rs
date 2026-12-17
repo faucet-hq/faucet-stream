@@ -456,10 +456,17 @@ mod tests {
                 "native_output_formats",
                 "stream_native",
                 "range_digest",
+                "stream_scalar_pages",
             ],
         )
         .await;
         assert!(wrapped.native_output_formats().is_empty());
+        #[cfg(feature = "arrow")]
+        assert!(
+            wrapped
+                .stream_scalar_pages(&Default::default(), 1)
+                .is_none()
+        );
     }
 
     #[derive(Default)]

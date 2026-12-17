@@ -25,6 +25,7 @@ python3 benchmarks/postgres-parquet/run.py \
 ```
 
 The harness runs one warmup and three measured copies per path by default.
+The warmup checks which CLI runs use scalar columnar reads.
 It rotates their order, measures peak RSS in separate processes, and verifies
 the Parquet files after every round. Verification compares every field, null
 and value in row order, and reports whether column order also agrees. Use

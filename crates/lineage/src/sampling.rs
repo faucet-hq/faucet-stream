@@ -615,7 +615,12 @@ mod tests {
             Box::new(probe.clone()),
             std::sync::Arc::new(SampleState::new(5)),
         );
-        assert_sink_forwards_every_hook(&sink, &probe, &skips(SINK_HOOKS)).await;
+        let mut skip = skips(SINK_HOOKS);
+        skip.push("accepts_scalar_batches");
+        assert_sink_forwards_every_hook(&sink, &probe, &skip).await;
+        faucet_core::__faucet_if_arrow! {
+            assert!(!sink.accepts_scalar_batches());
+        }
     }
 
     #[tokio::test]
@@ -628,7 +633,13 @@ mod tests {
             Box::new(probe.clone()),
             std::sync::Arc::new(SampleState::new(5)),
         );
-        assert_source_forwards_every_hook(&source, &probe, &skips(SOURCE_HOOKS)).await;
+        let mut skip = skips(SOURCE_HOOKS);
+        skip.push("stream_scalar_pages");
+        assert_source_forwards_every_hook(&source, &probe, &skip).await;
+        faucet_core::__faucet_if_arrow! {
+            use faucet_core::Source;
+            assert!(source.stream_scalar_pages(&Default::default(), 1).is_none());
+        }
     }
 
     fn assert_forwards_multi_table_hooks(s: &dyn faucet_core::Source) {

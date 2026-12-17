@@ -1146,7 +1146,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn policy_sink_forwards_every_hook_but_native() {
+    async fn policy_sink_forwards_every_hook_but_native_and_scalar() {
         let probe = crate::forwarding::HookSink::default();
         let s = PolicySink::new(
             Box::new(probe.clone()),
@@ -1160,8 +1160,14 @@ mod tests {
         crate::forwarding::assert_sink_forwards_every_hook(
             &s,
             &probe,
-            &["native_load_capabilities", "load_native"],
+            &[
+                "native_load_capabilities",
+                "load_native",
+                "accepts_scalar_batches",
+            ],
         )
         .await;
+        #[cfg(feature = "arrow")]
+        assert!(!s.accepts_scalar_batches());
     }
 }

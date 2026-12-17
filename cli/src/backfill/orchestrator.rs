@@ -867,9 +867,14 @@ mod tests {
                 "native_output_formats",
                 "stream_native",
                 "range_digest",
+                "stream_scalar_pages",
             ],
         )
         .await;
+        #[cfg(feature = "arrow")]
+        assert!(
+            faucet_core::Source::stream_scalar_pages(&wrapped, &Default::default(), 1).is_none()
+        );
     }
     use super::*;
     use serde_json::json;
