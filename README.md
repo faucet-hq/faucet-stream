@@ -281,8 +281,8 @@ warehouse is dbt's job, and the two work well together
 
 ## Connectors
 
-<!--COUNT:sources-->44<!--/COUNT--> sources and <!--COUNT:sinks-->35<!--/COUNT--> sinks. Every
-connector depends only on `faucet-core`, so any source works with any sink.
+The source tree includes <!--COUNT:sources-->44<!--/COUNT--> sources and <!--COUNT:sinks-->35<!--/COUNT--> sinks.
+Any source works with any sink through `faucet-core`. The [Connector Hub](https://faucet-hq.github.io/connectors/) lists the connectors in the released CLI.
 
 | Category | Sources | Sinks |
 |---|---|---|
@@ -302,8 +302,9 @@ connector depends only on `faucet-core`, so any source works with any sink.
 
 ## Performance
 
-These numbers are reproducible, and the [methodology](BENCHMARKS.md) includes the caveats.
-Each workload moves 1M rows on one machine, compared with Meltano 4.4.1 running the
+**PostgreSQL → Parquet.** On 10 million rows, the opt-in columnar CLI ran **2.08× as fast** as the default inferred-schema row path (30.26 s vs 62.83 s). Median peak RSS fell from 363.6 MiB to 179.9 MiB. The Parquet output matched across all runs. [Methodology and reproduction](BENCHMARKS.md#postgresql-to-parquet-in-the-production-cli).
+
+The following workloads each move 1M rows on one machine, compared with Meltano 4.4.1 running the
 equivalent Singer pipeline (measured 2026-10-16):
 
 | Workload | Bottleneck | faucet | Meltano | Speed-up |

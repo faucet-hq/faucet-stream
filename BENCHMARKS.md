@@ -1,6 +1,26 @@
-# Benchmarks — faucet-stream vs Meltano (Singer)
+# Benchmarks
 
-Honest, reproducible evidence for the "built for throughput" claim. This compares
+## PostgreSQL to Parquet in the production CLI
+
+On a 10-million-row fixture, `source.config.columnar: true` copied a full
+PostgreSQL query to local Snappy Parquet with an inferred schema. The production
+CLI was **2.08× as fast** as its default row path and used **50.5% less peak RSS**.
+
+| Production CLI path | Median wall time | Median peak RSS |
+|---|---:|---:|
+| Default rows, inferred Parquet schema | 62.83 s | 363.6 MiB |
+| Opt-in columnar, inferred Parquet schema | 30.26 s | 179.9 MiB |
+
+The medians cover three measured runs after a warmup on Ubuntu 24.04, a four-vCPU
+Intel Xeon 6975P-C runner and PostgreSQL 16.16 on loopback. The harness checked
+all 10 million values per column, field types, nullability and column order for
+every output. Explicit Parquet schemas used the row path. See the
+[full results and reproduction steps](benchmarks/postgres-parquet/README.md)
+and the [recorded GitHub Actions run](https://github.com/faucet-hq/faucet-stream/actions/runs/49988802000).
+
+## Faucet-stream vs Meltano (Singer)
+
+This compares
 `faucet-stream` against [Meltano](https://meltano.com/) (the most common
 [Singer](https://www.singer.io/) runtime) on **identical** workloads, on one
 machine.
@@ -17,7 +37,7 @@ heavily on how much of the run is per-row work vs I/O:
   write path, so the ratio shrinks toward the low end of that range. Network- or
   API-bound moves narrow it further.
 
-**Regenerate everything** with `make bench` (CSV, 1M rows), `make bench-smoke`
+**Reproduce the Meltano comparison** with `make bench` (CSV, 1M rows), `make bench-smoke`
 (100k), or `make bench-postgres` (adds the Docker Postgres scenarios B & C). The
 harness lives in [`benchmarks/`](benchmarks/README.md) and never fabricates a
 number — a tool that won't install/run is recorded as such, not faked.

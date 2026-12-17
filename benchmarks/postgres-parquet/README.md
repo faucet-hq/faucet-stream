@@ -15,21 +15,22 @@ connection URL, then run from the repository root.
 ```sh
 psql "$FAUCET_BENCH_PG_URL" -X -v ON_ERROR_STOP=1 -f benchmarks/postgres-parquet/load.sql
 
-cargo build --release --locked -p faucet-cli --no-default-features \
-  --features source-postgres,sink-file,file-format-parquet,arrow,mimalloc,observability
-cargo build --release --locked --manifest-path benchmarks/postgres-parquet/Cargo.toml
-
-python3 benchmarks/postgres-parquet/run.py \
-  --faucet target/release/faucet \
-  --probe benchmarks/postgres-parquet/target/release/faucet-postgres-parquet-probe
+make bench-postgres-parquet
 ```
 
 The harness runs one warmup and three measured copies per path by default.
 The warmup checks which CLI runs use scalar columnar reads.
 It rotates their order, measures peak RSS in separate processes, and verifies
 the Parquet files after every round. Verification compares every field, null
-and value in row order, and reports whether column order also agrees. Use
-`--rows 1000000 --runs 1` for a shorter run.
+and value in row order, and reports whether column order also agrees. Once
+the release binaries have been built, run a shorter check with:
+
+```sh
+python3 benchmarks/postgres-parquet/run.py \
+  --faucet target/release/faucet \
+  --probe benchmarks/postgres-parquet/target/release/faucet-postgres-parquet-probe \
+  --rows 1000000 --runs 1
+```
 
 ## Production CLI results
 

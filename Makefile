@@ -9,7 +9,7 @@ FAUCET_DEMO := cargo run -q -p faucet-cli --no-default-features --features "$(DE
 
 .DEFAULT_GOAL := help
 
-.PHONY: help demo infra-up infra-down infra-logs infra-ps bench bench-smoke bench-postgres bench-build \
+.PHONY: help demo infra-up infra-down infra-logs infra-ps bench bench-smoke bench-postgres bench-postgres-parquet bench-build \
         image image-lean helm-lint helm-template
 
 # --- container image (name-based connector selection; see Dockerfile header) ---
@@ -39,6 +39,12 @@ bench-smoke: bench-build ## Fast benchmark validation (100k rows)
 
 bench-postgres: bench-build ## Run all scenarios incl. Postgres->Postgres (sink-bound); needs Docker
 	scripts/run-bench.sh --postgres
+
+bench-postgres-parquet: ## Measure CLI columnar reads against rows; needs a seeded PostgreSQL fixture
+	@: "$${FAUCET_BENCH_PG_URL:?set FAUCET_BENCH_PG_URL to the seeded benchmark database}"
+	cargo build --release --locked -p faucet-cli --no-default-features --features source-postgres,sink-file,file-format-parquet,arrow,mimalloc,observability
+	cargo build --release --locked --manifest-path benchmarks/postgres-parquet/Cargo.toml
+	python3 benchmarks/postgres-parquet/run.py --faucet target/release/faucet --probe benchmarks/postgres-parquet/target/release/faucet-postgres-parquet-probe
 
 image: ## Build the full container image (all connectors). Override IMAGE_TAG=...
 	scripts/build-image.sh -t "$(IMAGE_TAG)"
