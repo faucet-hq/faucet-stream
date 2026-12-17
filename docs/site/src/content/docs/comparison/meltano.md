@@ -19,7 +19,7 @@ Move to faucet-stream when **throughput, operational simplicity, or in-flight go
 
 ## Where faucet-stream is different
 
-- **Speed you can measure.** On a reproducible 1M-row CSV→JSONL move, faucet does **701k rows/s in 20 MiB** vs Meltano's **8.7k rows/s in 819 MiB** — **~80× faster, ~40× less memory**, with the same row count. Sink-bound moves (e.g. Postgres→Postgres) narrow the gap — the [benchmarks](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md) show that scenario too, honestly. The difference is structural: no per-row Python overhead, native streaming with bounded memory.
+- **Batch throughput.** On a one-million-row CSV → JSONL run, faucet processed **413,787 rows/s** with 24.2 MiB peak RSS. Meltano processed 7,230 rows/s with 291.2 MiB peak RSS. Both wrote one million rows. [Compare all three workloads](/faucet-stream/comparison/benchmarks/)
 - **No Python runtime.** faucet is a single static binary — `brew install`, drop it on a box, done. No virtualenv, no plugin resolution, no Python-version matrix to keep green in CI and prod.
 - **Governance in the movement path, not bolted on.** Data-quality checks, versioned **data contracts**, **PII masking** (applied *before* any sink sees a row), schema-drift policy, column-level **lineage** (OpenLineage) + a data-movement catalog, and freshness/volume **SLAs** are native and zero-config. In the Singer world these are separate concerns you assemble (mappers, dbt tests, external tooling).
 - **Effectively-once delivery.** Per-page commit tokens commit atomically with the data, so a resumed run drops duplicates — across **13 sinks** (SQL, Oracle, Kafka, Iceberg, BigQuery, Snowflake, Spanner, Databricks, MongoDB, Redis), plus a keyed-upsert path on any source into an upsert-capable sink.
@@ -40,7 +40,7 @@ Straight with you, because it's what makes the rest credible:
 | Runtime | Rust, single native binary | Python |
 | Install | one binary / `brew` / `cargo` | Python env + plugins |
 | Connectors | <!--COUNT:connectors-->79<!--/COUNT--> (<!--COUNT:sources-->44<!--/COUNT--> sources, <!--COUNT:sinks-->35<!--/COUNT--> sinks), growing | 600+ taps |
-| Throughput (1M-row CSV→JSONL) | **701k rows/s, 20 MiB** | 8.7k rows/s, 819 MiB |
+| Throughput (1M-row CSV→JSONL) | **413,787 rows/s, 24.2 MiB** | 7,230 rows/s, 291.2 MiB |
 | In-flight transforms | ✓ 11 record transforms + filter/explode/CDC-unwrap + embedded-DuckDB `sql` | mappers; dbt post-load |
 | Data quality / contracts / masking | ✓ native, in-path | assemble (mappers, dbt tests) |
 | Lineage + catalog | ✓ OpenLineage, native | external |

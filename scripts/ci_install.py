@@ -17,10 +17,12 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 LIMIT_SECS = 300
 ATTEMPTS = 2
 PAUSE_SECS = 10
+UBUNTU_SOURCES = Path("/etc/apt/sources.list.d/ubuntu.sources")
 APT_OPTIONS = [
     "-o", "Acquire::Retries=3",
     "-o", "Acquire::http::Timeout=30",
@@ -51,6 +53,9 @@ def plan(argv, limit=LIMIT_SECS, have_timeout=None):
         if not rest:
             raise ValueError("apt: no packages named")
         apt = ["apt-get"] + APT_OPTIONS
+        if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and UBUNTU_SOURCES.is_file():
+            apt += ["-o", f"Dir::Etc::sourcelist={UBUNTU_SOURCES}",
+                    "-o", "Dir::Etc::sourceparts=-"]
         commands = []
         if update:
             commands.append(root_command(apt + ["update"], limit, have_timeout))

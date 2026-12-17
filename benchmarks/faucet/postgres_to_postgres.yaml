@@ -1,12 +1,5 @@
 # Benchmark pipeline — Scenario C: PostgreSQL -> PostgreSQL (sink-bound).
 #
-# Unlike Scenarios A/B (whose destination is a fast local file), here the
-# destination is a real database write — multi-row INSERTs into `bench_dest` —
-# so the *write* is the bottleneck. This is the realistic "move data between two
-# databases on one machine" shape, and it narrows the gap vs a Python runtime
-# because both tools are now bounded by the same Postgres write path rather than
-# by per-row interpreter overhead.
-#
 # Requires a running Postgres with the `bench` source table loaded and an empty
 # typed `bench_dest` table (see benchmarks/README.md / run-bench.sh --postgres).
 # The connection URL is read from $BENCH_PG_URL at load time so no credentials

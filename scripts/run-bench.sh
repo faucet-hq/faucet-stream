@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Reproducible faucet-stream vs Meltano (Singer) benchmark harness.
 #
-# Scenario A (always): CSV -> JSONL   (faucet source-csv/sink-jsonl vs tap-csv/target-jsonl)
-# Scenario B (--postgres, needs Docker): Postgres -> JSONL
+# Scenario A (always): CSV -> JSONL
+# Scenarios B and C (--postgres, needs Docker): Postgres -> JSONL and Postgres -> Postgres
 #
 # Measures wall-clock (hyperfine, median + stddev over N runs, 1 warmup discarded),
 # peak RSS (/usr/bin/time), throughput (rows/median), and output parity (row counts).
@@ -200,10 +200,7 @@ cat "$RES_DIR/results.md"
 # ---- Scenarios B & C (optional, Docker) -----------------------------------
 # B: Postgres -> JSONL      (read/decode-bound: destination is a fast local file)
 # C: Postgres -> Postgres   (sink-bound: destination is a real DB write)
-#
-# Scenario C is the honest "move data between two databases on one machine"
-# shape — both tools become bounded by the same Postgres write path rather than
-# by per-row interpreter overhead, so the gap narrows vs the CSV->JSONL best case.
+# Scenario C uses faucet COPY and Meltano INSERT with 5,000-row batches.
 PG_CONTAINER="faucet-bench-pg"
 PG_IMAGE="postgres:16"
 PG_DSN_PSQL="postgresql://postgres:postgres@127.0.0.1:55432/postgres"

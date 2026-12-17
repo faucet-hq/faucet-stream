@@ -44,12 +44,9 @@ pipeline from Rust with typed `Source`/`Sink` traits.
   incremental + resumable replication, change-data-capture, effectively-once
   delivery, dead-letter queues, automatic retries, and built-in Prometheus
   metrics + `tracing` spans — with zero per-connector code.
-- **Fast, and honest about it.** On a reproducible 1M-row CSV→JSONL move faucet
-  sustains 701k rows/s in 20 MiB of RAM (~80× faster, ~40× less memory than
-  Meltano, exact row parity); sink-bound moves like Postgres→Postgres narrow the
-  gap toward ~10×. The harness is `make bench` — see
-  [`BENCHMARKS.md`](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md)
-  for the methodology and the caveats.
+- **Reproducible throughput benchmarks.** Run `make bench` for the CSV → JSONL
+  comparison with Meltano and `make bench-postgres` for the PostgreSQL workloads.
+  [Current throughput, peak memory, and methodology](../../BENCHMARKS.md#faucet-stream-vs-meltano-singer)
 - **A connector marketplace you can trust.** Every connector is graded against the
   [Faucet Connector Protocol](https://faucet-hq.github.io/faucet-stream/spec/faucet-connector-spec-v0/)
   by a conformance battery — valid config schema, bounded-memory streaming,

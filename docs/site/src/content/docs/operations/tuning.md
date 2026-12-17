@@ -61,8 +61,8 @@ and `faucet_source_page_duration_seconds` tell you where time goes.
 
 ## Benchmarks
 
-`faucet-core` ships two benchmarks of the pipeline's own overhead: the work it
-does around a source and a sink, measured with a source and sink that do no I/O.
+`faucet-core` ships benchmarks for pipeline overhead and record checks. The
+pipeline benchmarks use a source and sink that do no I/O.
 
 - **`pipeline_instructions`** counts CPU instructions with Valgrind's callgrind
   (through [gungraun](https://github.com/gungraun/gungraun)). Instruction counts do not move between runs, so
@@ -86,8 +86,21 @@ does around a source and a sink, measured with a source and sink that do no I/O.
   cargo bench -p faucet-core --bench observability
   ```
 
-Wall-clock numbers are hardware-dependent, so run that benchmark on your target
-machine rather than relying on published figures.
+- **`quality`** measures record and page checks on generated inputs. Run
+  `cargo bench -p faucet-core --features quality,quality-jsonschema --bench quality`.
+
+The SQL transform crate benchmarks the transform itself (`sql_transform`)
+and the cost of crossing Arrow and row representations (`columnar_roundtrip`).
+The WASM transform crate runs `wasm_transform`. You can target these with
+`cargo bench -p faucet-transform-sql --bench columnar_roundtrip` or
+`cargo bench -p faucet-transform-wasm --bench wasm_transform`.
+
+Run wall-clock benchmarks on your target machine when you need a capacity
+estimate. The December 17, 2026 results include CPU instruction counts,
+quality and observability costs, transform timings, Arrow conversion, and
+a one-million-row governance run.
+[Engine results](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#engine-microbenchmarks),
+[Governance results](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#csv-governance-overhead)
 
 For the end-to-end throughput comparison against Meltano (Singer) — charted per
 scenario, with the full methodology and caveats — see

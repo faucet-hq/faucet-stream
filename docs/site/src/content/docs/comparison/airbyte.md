@@ -18,7 +18,7 @@ Reflects each tool as of **2026-07**. Airbyte evolves quickly (OSS + Cloud); che
 ## Where faucet-stream is different
 
 - **Nothing to operate.** `brew install`, run a YAML file, done. No control-plane deployment, no container registry per connector, no orchestrator to keep alive. A pipeline is a process that starts, moves data, and exits.
-- **Footprint & throughput.** A native Rust binary streams with bounded memory (a 1M-row move in **20 MiB**, flat as the row count grows); there's no container-per-connector overhead or JSON hand-off between processes. See the [benchmarks](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md).
+- **Footprint and throughput.** In a CSV → JSONL run on an M4 Pro, the median peak memory was 15.25 MiB for one row and 18.05 MiB for one million rows. [Benchmark details](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#measurement-scope)
 - **Governance in-path.** Quality checks, versioned contracts, **PII masking before any sink sees a row**, schema-drift policy, OpenLineage lineage + catalog, and SLAs are native — not a separate enterprise tier.
 - **Embeddable.** Compile the engine into your own Rust service via typed traits; Airbyte is a platform you call, not a library you link.
 
