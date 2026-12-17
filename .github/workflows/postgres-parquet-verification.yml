@@ -12,7 +12,7 @@ permissions:
 jobs:
   benchmark:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "0"
       FAUCET_BENCH_PG_URL: postgres://postgres@127.0.0.1:55432/postgres
@@ -43,7 +43,7 @@ jobs:
       - name: Build release binaries
         shell: bash
         run: |
-          cargo build --release --locked -p faucet-cli --no-default-features --features source-postgres,sink-file,file-format-parquet,arrow,mimalloc
+          cargo build --release --locked -p faucet-cli --no-default-features --features source-postgres,sink-file,file-format-parquet,arrow,mimalloc,observability
           cargo build --release --locked --manifest-path benchmarks/postgres-parquet/Cargo.toml
       - name: Benchmark 10 million rows
         shell: bash

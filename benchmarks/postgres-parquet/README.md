@@ -16,7 +16,7 @@ connection URL, then run from the repository root.
 psql "$FAUCET_BENCH_PG_URL" -X -v ON_ERROR_STOP=1 -f benchmarks/postgres-parquet/load.sql
 
 cargo build --release --locked -p faucet-cli --no-default-features \
-  --features source-postgres,sink-file,file-format-parquet,arrow,mimalloc
+  --features source-postgres,sink-file,file-format-parquet,arrow,mimalloc,observability
 cargo build --release --locked --manifest-path benchmarks/postgres-parquet/Cargo.toml
 
 python3 benchmarks/postgres-parquet/run.py \
