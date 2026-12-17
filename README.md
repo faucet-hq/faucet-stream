@@ -302,6 +302,13 @@ Any source works with any sink through `faucet-core`. The [Connector Hub](https:
 
 ## Performance
 
+The published 1M-row CSV rate fell from **700,574 to 413,787 rows/s** (−40.9%)
+when the benchmark moved from an M3 Pro to a four-vCPU Ubuntu runner.
+Wall time rose 69.0% and peak RSS rose 20.4%. Testing both versions on
+the same M4 Pro measured **877,439 → 1,024,314 rows/s** (+16.7%) and
+0.8% lower peak RSS.
+[Published changes and same-machine results](BENCHMARKS.md#changes-from-the-previous-published-results)
+
 **PostgreSQL → Parquet.** On 10 million rows, the opt-in columnar CLI ran **1.99× as fast** as the default inferred-schema row path (34.14 s vs 67.94 s). Median peak RSS fell from 371.6 MiB to 211.9 MiB. The Parquet output matched across all runs. [Methodology and reproduction](BENCHMARKS.md#postgresql-to-parquet-in-the-production-cli).
 
 **Faucet-stream vs Meltano 4.4.1.** Each comparison used one of the
@@ -314,8 +321,7 @@ four-vCPU GitHub runners on Ubuntu 24.04 on December 17, 2026. Both tools wrote 
 | Postgres → Postgres | destination writes | 128,957 rows/s (COPY) | 3,699 rows/s (INSERT) | 34.9× |
 
 Run `make bench` for CSV → JSONL and `make bench-postgres` for all three
-comparisons. The same-machine CSV version benchmark measured a **13.9%**
-throughput improvement since faucet v1.14.0 with identical output.
+comparisons.
 [Benchmark results and methods](BENCHMARKS.md)
 
 ## Run it the way you already run things

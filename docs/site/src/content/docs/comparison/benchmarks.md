@@ -3,6 +3,15 @@ title: "Benchmarks"
 description: "Reproducible PostgreSQL-to-Parquet measurements and batch throughput comparisons with Meltano."
 ---
 
+## Changes from the previous results
+
+The published CSV rate dropped **40.9%**, from **700,574 rows/s** on an
+Apple M3 Pro to **413,787 rows/s** on a four-vCPU AMD EPYC 9V45 Ubuntu runner.
+Wall time rose **69.0%** and peak RSS rose **20.4%**. On a single M4 Pro,
+the CLI version comparison measured **16.7% higher throughput** and
+**0.8% lower peak RSS** with byte-identical output.
+[Full benchmark comparison](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#changes-from-the-previous-published-results)
+
 ## PostgreSQL to Parquet
 
 On 10 million rows, the production faucet CLI's opt-in columnar path was
@@ -178,10 +187,21 @@ Both tools wrote exactly one million rows per scenario.
 
 ## CSV throughput across faucet versions
 
-The same one-million-row CSV ran at **998,723 rows/s** on the current CLI and
-**876,511 rows/s** on v1.14.0, an increase of **13.9%**. Both release builds
-ran on the same Apple M4 Pro and wrote byte-identical JSONL.
+The same one-million-row CSV ran at **1,024,314 rows/s** on the current CLI
+and **877,439 rows/s** on v1.14.0, an increase of **16.7%**. Both release
+builds ran on the same Apple M4 Pro and wrote byte-identical JSONL. At
+100,000 rows, the current CLI had **10.4% higher throughput** and used
+**2.2% more peak RSS** (18.11 MiB, up from 17.72 MiB).
 [Version comparison and build settings](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#csv-to-jsonl-across-faucet-versions)
+
+## PostgreSQL throughput across faucet versions
+
+Both builds used the same four-vCPU Intel runner, PostgreSQL instance, and
+one-million-row fixture. From v1.14.0 to the current CLI, PostgreSQL to JSONL
+throughput rose **91.8%** and peak RSS fell **1.1%**. PostgreSQL to PostgreSQL
+COPY throughput rose **56.5%** and peak RSS fell **5.1%**. Both pipelines
+verified the full output.
+[Version comparison and build settings](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#postgresql-pipelines-across-faucet-versions)
 
 ## How to reproduce
 

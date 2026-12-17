@@ -91,6 +91,19 @@ make each scenario's results available even if a later runner disconnects.
 When retrying, use the verified artifacts for the completed scenarios and
 re-run the pair with missing results.
 
+To measure a change between Faucet versions, build both revisions with the
+same Rust toolchain, features, and release settings. Run them on the same
+machine against the same seeded data and database settings. Warm up both
+builds, alternate the order of timed runs, and record elapsed time and peak
+RSS for each sample. Check output equivalence before reporting the medians.
+Use the same RSS measurement method for both builds. The Faucet process's
+peak RSS excludes a separate PostgreSQL process.
+
+When comparing published runs across hosts, report differences in the CPU,
+OS, and build settings alongside the measured changes. CPU scheduling,
+filesystem caches, and PostgreSQL I/O can all change timings between hosted
+runners of the same size.
+
 ## Scenario B — Postgres → JSONL (manual, needs Docker)
 
 Use these steps to run Scenario B by itself against a local PostgreSQL instance.

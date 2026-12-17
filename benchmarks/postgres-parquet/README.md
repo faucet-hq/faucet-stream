@@ -55,6 +55,9 @@ order. [GitHub Actions run](https://github.com/faucet-hq/faucet-stream/actions/r
 
 An earlier run on a four-vCPU Intel Xeon 6975P-C runner measured medians of
 62.83 s and 363.6 MiB for rows, and 30.26 s and 179.9 MiB for columnar.
+Both runs built the same Rust source, lockfile, and feature set. From Intel
+to AMD, the measured columnar wall time rose 12.8% and its peak RSS rose
+17.8%.
 [Earlier production CLI run](https://github.com/faucet-hq/faucet-stream/actions/runs/49988802000)
 
 ## Recorded prototype baseline

@@ -1,5 +1,27 @@
 # Benchmarks
 
+## Changes from the previous published results
+
+The published one-million-row CSV throughput fell **40.9%**, from
+**700,574 to 413,787 rows/s**. Median wall time rose **69.0%** and peak RSS
+rose **20.4%**. The October run used an Apple M3 Pro and Rust 1.96.0.
+The December run used a four-vCPU AMD EPYC 9V45 runner on Ubuntu and Rust
+1.99.1. In a controlled version comparison on a single M4 Pro, faucet
+throughput rose **16.7%**, from **877,439 to 1,024,314 rows/s**, and peak RSS
+fell **0.8%**.
+[Same-machine CSV comparison](#csv-to-jsonl-across-faucet-versions)
+
+Peak RSS in the published PostgreSQL COPY comparison rose **66.3%**,
+from **33.8 to 56.2 MiB**, across the October Mac and December Linux runs.
+Testing both versions on one Linux runner showed **56.5% higher throughput**
+and **5.1% lower peak RSS** for the current COPY pipeline.
+[Same-runner PostgreSQL comparison](#postgresql-pipelines-across-faucet-versions)
+
+The latest 10-million-row Parquet columnar result took **12.8% longer**
+and used **17.8% more peak RSS** than the previous one. The two Parquet
+runs built the same CLI sources and dependencies on different CPU models.
+[Parquet runs](benchmarks/postgres-parquet/README.md#production-cli-results)
+
 ## PostgreSQL to Parquet in the production CLI
 
 On a 10-million-row fixture, `source.config.columnar: true` copied a full
@@ -20,20 +42,53 @@ and the [recorded GitHub Actions run](https://github.com/faucet-hq/faucet-stream
 
 ## CSV to JSONL across faucet versions
 
-Both faucet builds processed the same 1-million-row CSV (seed 42) on an Apple
-M4 Pro with 14 cores and 48 GB RAM, running macOS 26.7.3. Both used Rust 1.99.1,
-fat LTO, one codegen unit, and the same connector features. The medians are
-from five alternating timed runs per build after one warmup. Peak RSS is
-from one separate macOS `wait4` sample per build.
+Faucet v1.14.0 (`ce5676a`) and the current build (`c5f29d8`) processed the
+same 100,000-row and 1-million-row CSV fixtures (seed 42) on an Apple M4 Pro
+with 14 cores and 48 GB RAM, running macOS 26.7.3. Both used Rust 1.99.1, fat
+LTO, one codegen unit, and the same connector features. Each build ran once
+to warm up, then five times in alternating order at each size. Peak RSS was
+recorded with macOS `wait4` on every timed run. JSONL outputs matched byte
+for byte at both sizes.
 
-| faucet-stream build | Median wall time | Rows/s | Peak RSS |
-|---|---:|---:|---:|
-| 1.14.0 (`ce5676a`) | 1.141 s | 876,511 | 18.4 MiB |
-| `c5f29d8` | 1.001 s | 998,723 | 18.2 MiB |
+Build each revision with the feature list in [Exact reproduction](#exact-reproduction).
+For v1.14.0, use the `release` profile with `CARGO_PROFILE_RELEASE_LTO=fat`
+and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`.
 
-Throughput rose **13.9%** and the 1-million-row JSONL outputs were byte-for-byte
-identical. This version comparison is specific to the M4 Pro. The Meltano
-comparisons below use their own recorded environment.
+| Input rows | Metric | v1.14.0 | Current CLI | Change |
+|---:|---|---:|---:|---:|
+| 100,000 | Throughput | 717,662 rows/s | 792,490 rows/s | +10.4% |
+| 100,000 | Wall time | 0.139 s | 0.126 s | −9.4% |
+| 100,000 | Peak RSS | 17.72 MiB | 18.11 MiB | +2.2% |
+| 1,000,000 | Throughput | 877,439 rows/s | 1,024,314 rows/s | +16.7% |
+| 1,000,000 | Wall time | 1.140 s | 0.976 s | −14.3% |
+| 1,000,000 | Peak RSS | 18.44 MiB | 18.28 MiB | −0.8% |
+
+The first independent 1-million-row session measured 876,511 → 998,723 rows/s
+(+13.9%). Peak RSS in that session was sampled once per build. The table above
+uses the repeat session's five peak RSS samples per build.
+
+## PostgreSQL pipelines across faucet versions
+
+Faucet v1.14.0 (`ce5676a`) and the current build (`c5f29d8`) each moved
+one million rows from the same PostgreSQL 16.16 instance on a four-vCPU
+Intel Xeon 6975P-C Ubuntu 24.04 runner. Both binaries used Rust 1.99.1, fat
+LTO, one codegen unit, and the feature list in [Exact reproduction](#exact-reproduction).
+Each pipeline ran one warmup and five measured runs per build in alternating
+order. The COPY destinations were truncated before each sample. Peak RSS is
+the faucet process's median high-water mark across the timed runs.
+
+| Workload | Metric | v1.14.0 | Current CLI | Change |
+|---|---|---:|---:|---:|
+| PostgreSQL → JSONL | Throughput (rows/s) | 170,483 | 327,043 | +91.8% |
+| PostgreSQL → JSONL | Wall time (s) | 5.866 | 3.058 | −47.9% |
+| PostgreSQL → JSONL | Peak RSS (MiB) | 25.30 | 25.03 | −1.1% |
+| PostgreSQL → PostgreSQL (COPY) | Throughput (rows/s) | 117,001 | 183,110 | +56.5% |
+| PostgreSQL → PostgreSQL (COPY) | Wall time (s) | 8.547 | 5.461 | −36.1% |
+| PostgreSQL → PostgreSQL (COPY) | Peak RSS (MiB) | 59.01 | 56.02 | −5.1% |
+
+All one million JSONL records matched across builds after normalizing timestamp
+spelling. Both COPY destinations matched the source table on every field.
+[Runner logs](https://github.com/faucet-hq/faucet-stream/actions/runs/50079845149/job/154397295266) · [Raw samples](https://github.com/faucet-hq/faucet-stream/actions/runs/50079845149/artifacts/17130550849)
 
 ## CSV governance overhead
 
