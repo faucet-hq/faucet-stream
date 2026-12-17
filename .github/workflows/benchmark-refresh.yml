@@ -15,7 +15,7 @@ env:
 
 jobs:
   throughput:
-    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') }}
+    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') && !contains(github.event.head_commit.message, 'benchmark CSV smoke') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
@@ -50,7 +50,7 @@ jobs:
           path: benchmarks/results
 
   postgres-parquet:
-    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') }}
+    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') && !contains(github.event.head_commit.message, 'benchmark CSV smoke') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -83,7 +83,7 @@ jobs:
         run: make bench-postgres-parquet | tee -a "$GITHUB_STEP_SUMMARY"
 
   crate-benchmarks:
-    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') }}
+    if: ${{ !contains(github.event.head_commit.message, 'benchmark production conversions') && !contains(github.event.head_commit.message, 'benchmark CSV smoke') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:
@@ -159,3 +159,38 @@ jobs:
           path: |
             benchmark.log
             target/criterion/**/new/estimates.json
+
+  csv-smoke:
+    if: ${{ contains(github.event.head_commit.message, 'benchmark CSV smoke') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.99.1"
+      - name: Install benchmark tools
+        run: python3 scripts/ci_install.py apt hyperfine python3.12-venv
+      - name: Build the CLI
+        run: make bench-build
+      - name: Run the 100,000-row comparison
+        env:
+          BENCH_PYTHON: python3.12
+        run: |
+          bash scripts/run-bench.sh --smoke
+          cat benchmarks/results/results.md | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          from pathlib import Path
+          rows = [s for s in Path('benchmarks/results/results.md').read_text().splitlines() if s.startswith(('| faucet-stream |', '| Meltano (Singer) |'))]
+          assert len(rows) == 2 and all(row.strip().endswith('| 100000 |') and '| NA ' not in row for row in rows), rows
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: csv-smoke-results
+          path: benchmarks/results
