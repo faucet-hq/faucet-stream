@@ -1,0 +1,131 @@
+name: Benchmark refresh
+
+on:
+  push:
+    branches: [benchmarks/refresh-2026-12]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_BUILD_JOBS: "4"
+
+jobs:
+  throughput:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.99.1"
+      - name: Install benchmark tools
+        run: python3 scripts/ci_install.py apt hyperfine python3.12-venv
+      - name: Build the CLI
+        run: make bench-build
+      - name: Run CSV and PostgreSQL comparisons
+        env:
+          BENCH_PYTHON: python3.12
+        run: |
+          bash scripts/run-bench.sh --postgres
+          cat benchmarks/results/results.md | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          from pathlib import Path
+          rows = [s for s in Path('benchmarks/results/results.md').read_text().splitlines() if s.startswith(('| faucet-stream |', '| Meltano (Singer) |'))]
+          assert len(rows) == 6 and all(row.strip().endswith('| 1000000 |') and '| NA ' not in row for row in rows), rows
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: throughput-results
+          path: benchmarks/results
+
+  postgres-parquet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      FAUCET_BENCH_PG_URL: postgres://postgres@127.0.0.1:55432/postgres
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.99.1"
+      - name: Start PostgreSQL and load 10 million rows
+        shell: bash
+        run: |
+          lscpu | grep -E 'Model name:|^CPU.s.:' | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ ! -x /usr/lib/postgresql/16/bin/initdb ]]; then
+            python3 scripts/ci_install.py apt postgresql-16
+          fi
+          /usr/lib/postgresql/16/bin/initdb -D "$RUNNER_TEMP/bench-pg" --auth-local=trust --auth-host=trust -U postgres
+          /usr/lib/postgresql/16/bin/pg_ctl -D "$RUNNER_TEMP/bench-pg" -l "$RUNNER_TEMP/bench-pg.log" -o "-h 127.0.0.1 -p 55432 -k $RUNNER_TEMP/bench-pg" -w start || {
+            cat "$RUNNER_TEMP/bench-pg.log"
+            exit 1
+          }
+          psql "$FAUCET_BENCH_PG_URL" -X -v ON_ERROR_STOP=1 -c 'SHOW server_version' -f benchmarks/postgres-parquet/load.sql
+      - name: Run the production PostgreSQL to Parquet benchmark
+        shell: bash
+        run: make bench-postgres-parquet | tee -a "$GITHUB_STEP_SUMMARY"
+
+  crate-benchmarks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: columnar-roundtrip
+            args: -p faucet-transform-sql --bench columnar_roundtrip
+          - name: sql-transform
+            args: -p faucet-transform-sql --bench sql_transform
+          - name: wasm-transform
+            args: -p faucet-transform-wasm --bench wasm_transform
+          - name: observability
+            args: -p faucet-core --bench observability
+          - name: quality
+            args: -p faucet-core --features quality,quality-jsonschema --bench quality
+          - name: pipeline-instructions
+            args: -p faucet-core --bench pipeline_instructions
+    name: Benchmark ${{ matrix.name }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.99.1"
+      - if: matrix.name == 'pipeline-instructions'
+        run: |
+          python3 scripts/ci_install.py apt valgrind
+          cargo install --version 0.20.0 --locked gungraun-runner
+      - name: Measure
+        shell: bash
+        env:
+          BENCH_ARGS: ${{ matrix.args }}
+        run: |
+          lscpu | grep -E 'Model name:|^CPU.s.:'
+          read -r -a args <<< "$BENCH_ARGS"
+          cargo bench --locked "${args[@]}" | tee benchmark.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: benchmark-${{ matrix.name }}
+          path: |
+            benchmark.log
+            target/criterion/**/new/estimates.json
