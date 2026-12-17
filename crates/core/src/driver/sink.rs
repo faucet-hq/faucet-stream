@@ -226,6 +226,11 @@ pub trait RollbackDriver: Send + Sync {
 #[cfg(feature = "arrow")]
 #[async_trait]
 pub trait ColumnarDriver: Send + Sync {
+    /// Whether the current configuration writes batches with row semantics.
+    fn accepts_scalar_batches(&self) -> bool {
+        false
+    }
+
     /// Write a record batch, returning the rows written.
     async fn write_columnar(
         &self,
@@ -589,6 +594,13 @@ impl<D: SinkDriver> Sink for DriverSink<D> {
 
     fn batch_atomicity(&self) -> BatchAtomicity {
         self.driver.batch_atomicity()
+    }
+
+    #[cfg(feature = "arrow")]
+    fn accepts_scalar_batches(&self) -> bool {
+        self.driver
+            .columnar()
+            .is_some_and(ColumnarDriver::accepts_scalar_batches)
     }
 
     #[cfg(feature = "arrow")]

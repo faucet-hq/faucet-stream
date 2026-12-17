@@ -1346,3 +1346,91 @@ async fn a_failed_columnar_run_confirms_the_rows_of_completed_checkpoints() {
     let rows = accounts.snapshot();
     assert_eq!((rows.accepted, rows.confirmed), (3, 2));
 }
+
+struct ScalarSource {
+    batches: bool,
+    reads: AtomicUsize,
+}
+
+#[async_trait]
+impl Source for ScalarSource {
+    async fn fetch_with_context(
+        &self,
+        _: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        Err(FaucetError::Source(
+            "the scalar read must use one stream".into(),
+        ))
+    }
+
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        _: &'a HashMap<String, Value>,
+        _: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        use faucet_core::columnar::ScalarReadPage;
+
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Some(Box::pin(futures::stream::iter((1..=2).map(|id| {
+            let records = vec![json!({"id": id})];
+            Ok(if self.batches {
+                let batch = values_to_record_batch_inferred(&records).unwrap();
+                ScalarReadPage::Batch(ColumnarPage::new(batch, None))
+            } else {
+                ScalarReadPage::Rows(StreamPage {
+                    records,
+                    bookmark: None,
+                })
+            })
+        }))))
+    }
+}
+
+#[derive(Default)]
+struct ScalarSink {
+    rows: std::sync::Mutex<Vec<Value>>,
+    batches: AtomicUsize,
+}
+
+#[async_trait]
+impl Sink for ScalarSink {
+    fn accepts_scalar_batches(&self) -> bool {
+        true
+    }
+
+    async fn write_batch(&self, rows: &[Value]) -> Result<usize, FaucetError> {
+        self.rows.lock().unwrap().extend_from_slice(rows);
+        Ok(rows.len())
+    }
+
+    async fn write_batch_columnar(
+        &self,
+        batch: &arrow::array::RecordBatch,
+    ) -> Result<usize, FaucetError> {
+        self.batches.fetch_add(1, Ordering::SeqCst);
+        self.write_batch(&faucet_core::columnar::record_batch_to_values(batch)?)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn scalar_read_keeps_its_first_page_and_reuses_the_same_stream_for_rows() {
+    for batches in [false, true] {
+        let source = ScalarSource {
+            batches,
+            reads: AtomicUsize::new(0),
+        };
+        let sink = ScalarSink::default();
+        let result = Pipeline::new(&source, &sink).run().await.unwrap();
+        assert_eq!(result.records_written, 2);
+        assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sink.batches.load(Ordering::SeqCst),
+            if batches { 2 } else { 0 }
+        );
+        assert_eq!(
+            *sink.rows.lock().unwrap(),
+            [json!({"id": 1}), json!({"id": 2})]
+        );
+    }
+}

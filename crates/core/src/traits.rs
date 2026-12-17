@@ -115,6 +115,16 @@ pub trait Source: Send + Sync {
         })
     }
 
+    /// Optionally select scalar Arrow batches or rows during a single read.
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        _context: &'a std::collections::HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Option<crate::columnar::ScalarRead<'a>> {
+        None
+    }
+
     /// Whether this source can emit **columnar** ([`ColumnarPage`](crate::columnar::ColumnarPage))
     /// pages via [`stream_batches`](Self::stream_batches). Default: `false`.
     ///
@@ -709,6 +719,12 @@ pub trait Sink: Send + Sync {
     async fn admit_page(&self, records: &[Value]) -> Result<(), FaucetError> {
         let _ = records;
         Ok(())
+    }
+
+    /// Whether the current destination handles scalar batches as ordinary rows.
+    #[cfg(feature = "arrow")]
+    fn accepts_scalar_batches(&self) -> bool {
+        false
     }
 
     /// Whether this sink can consume **columnar** (`arrow::RecordBatch`) writes

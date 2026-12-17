@@ -136,12 +136,24 @@ fn typed<'r, T: Decode<'r, Postgres>>(raw: PgValueRef<'r>) -> Option<T> {
 }
 
 #[derive(Debug)]
-struct PlannedColumn {
-    name: String,
-    kind: DecodeKind,
+pub(crate) struct PlannedColumn {
+    pub(crate) name: String,
+    pub(crate) kind: DecodeKind,
 }
 
 impl PlannedColumn {
+    pub(crate) fn decode(
+        &self,
+        row: &PgRow,
+        idx: usize,
+        json: &JsonContext<'_>,
+    ) -> Result<Value, FaucetError> {
+        match self.planned(row, idx, json)? {
+            Some(value) => Ok(value),
+            None => pg_value_to_json(row, idx, &self.name, json),
+        }
+    }
+
     /// The cell through the planned decoder; `None` when the cascade must
     /// read it.
     fn planned(
@@ -251,6 +263,15 @@ impl DecodePlan {
         })
     }
 
+    #[cfg(feature = "arrow")]
+    pub(crate) fn columns(&self) -> &[PlannedColumn] {
+        &self.columns
+    }
+
+    pub(crate) fn matches(&self, row: &PgRow) -> bool {
+        self.shape == shape_of(row)
+    }
+
     /// The kind planned for each column, in order.
     #[cfg(test)]
     pub(crate) fn kinds(&self) -> Vec<DecodeKind> {
@@ -265,10 +286,7 @@ impl DecodePlan {
     ) -> Result<Value, FaucetError> {
         let mut map = serde_json::Map::with_capacity(self.columns.len());
         for (idx, col) in self.columns.iter().enumerate() {
-            let value = match col.planned(row, idx, json)? {
-                Some(v) => v,
-                None => pg_value_to_json(row, idx, &col.name, json)?,
-            };
+            let value = col.decode(row, idx, json)?;
             map.insert(col.name.clone(), value);
         }
         Ok(Value::Object(map))
@@ -283,7 +301,7 @@ pub(crate) fn decode_row(
     json: &JsonContext<'_>,
 ) -> Result<Value, FaucetError> {
     let planned = match plan {
-        Some(p) if p.shape == shape_of(row) => p,
+        Some(p) if p.matches(row) => p,
         _ => plan.insert(DecodePlan::for_row(row, json)?),
     };
     planned.row_to_json(row, json)

@@ -218,6 +218,7 @@ google-sa = ["auth", "faucet-auth?/google-sa"]
 ## forwards the core capability. A `parquet -> parquet` chain then runs Arrow
 ## end-to-end with no `Value` materialization; other connectors are untouched.
 arrow = [
+    "faucet-source-postgres?/arrow",
     "faucet-core/arrow",
     "faucet-source-parquet?/arrow",
     "faucet-sink-parquet?/arrow",

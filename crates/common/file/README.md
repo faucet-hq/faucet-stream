@@ -21,6 +21,10 @@ spell the format choice, the path kinds and the extension rules the same way.
 - `config_context(connector, error)` — prefix a config error with the
   connector's name; other errors pass through.
 
+An inferred-schema Parquet writer without file rollover can receive
+row-equivalent scalar Arrow batches from opt-in PostgreSQL sources. Explicit
+schemas and rollover use the existing row writer for those sources.
+
 ## `write`: the shared file-writing layer
 
 **Experimental** (PRINCIPLES.md §3): this block's shape may change in a minor

@@ -9,6 +9,12 @@
 
 Write a YAML or JSON file describing a source, optional transforms, a sink, and (optionally) a state store. Run it with the `faucet` binary. No Rust code required.
 
+A PostgreSQL full copy to inferred-schema Parquet can opt into scalar Arrow
+batches with `source.config.columnar: true`.
+See [the pipeline example](examples/postgres_to_parquet.yaml).
+This path is available in the `full` build or with the `arrow` feature and the
+PostgreSQL source and Parquet file sink compiled in.
+
 ## Install
 
 ```bash

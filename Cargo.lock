@@ -7010,6 +7010,7 @@ dependencies = [
 name = "faucet-source-postgres"
 version = "1.10.2"
 dependencies = [
+ "arrow 58.4.1",
  "async-stream",
  "async-trait",
  "base64 0.22.1",

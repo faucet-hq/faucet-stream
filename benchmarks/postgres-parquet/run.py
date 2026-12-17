@@ -53,7 +53,7 @@ def timed(command):
 def row_args(args, work, label, query):
     output = work / f"{label}.parquet"
     parquet = {"compression": "snappy", "row_group_size": PAGE}
-    if label == "explicit":
+    if label in ("explicit", "columnar-explicit"):
         parquet["schema"] = [
             {"name": name, "type": kind, "nullable": True}
             for name, kind in COLUMNS.items()
@@ -67,6 +67,7 @@ def row_args(args, work, label, query):
                     "connection_url": "${env:FAUCET_BENCH_PG_URL}",
                     "query": query,
                     "batch_size": PAGE,
+                    "columnar": label in ("columnar", "columnar-explicit"),
                 },
             },
             "sink": {
@@ -100,13 +101,13 @@ def main():
         f"SELECT {fields} FROM faucet_copy_bench "
         f"WHERE id <= {args.rows} ORDER BY id"
     )
-    paths = ("inferred", "explicit", "probe")
+    paths = ("inferred", "explicit", "columnar", "columnar-explicit", "probe")
     measured = {label: [] for label in paths}
     with tempfile.TemporaryDirectory(prefix="faucet-parquet-bench-") as temp:
         work = Path(temp)
         query_file = work / "query.sql"
         query_file.write_text(query)
-        commands = {label: row_args(args, work, label, query) for label in paths[:2]}
+        commands = {label: row_args(args, work, label, query) for label in paths[:-1]}
         commands["probe"] = [
             args.probe, "copy", query_file, work / "probe.parquet"
         ]
@@ -121,7 +122,7 @@ def main():
                 )
                 if round_index:
                     measured[label].append((elapsed, rss))
-            for label in paths[:2]:
+            for label in paths[:-1]:
                 comparison = subprocess.check_output(
                     [args.probe, "compare", work / f"{label}.parquet", work / "probe.parquet"],
                     text=True,

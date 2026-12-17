@@ -39,7 +39,7 @@ connector's config schema and advertised capabilities; that tier shows in
 | GraphQL | T1 ✅ᵐ | `source-graphql` | ✓ | ✓ | ✗ | ✗ | ✗ | cursor / offset pagination, variable injection; `replication_method: incremental` + `replication_bind` binds the bookmark into a GraphQL variable |
 | XML / SOAP | T1 ✅ᵐ | `source-xml` | ✓ | ✗ | ✗ | ✗ | ✗ | streaming XML→JSON, dot-path extraction, first-class `soap:` block (envelope + headers + fault handling) |
 | gRPC | T1 ✅ | `source-grpc` | ✓⁴ | ✗ | ✗ | ✗ | ✗ | dynamic protobuf; unary + server-streaming |
-| PostgreSQL | T1 ✅ | `source-postgres` | ✓ | ✓⁸ | ✗ | ✗ | ✓ | SQL query, rows as JSON; incremental `${bookmark}` replication in cursor order |
+| PostgreSQL | T1 ✅ | `source-postgres` | ✓ | ✓⁸ | ✗ | ✗ | ✓ | SQL query, incremental `${bookmark}` replication, or opt-in scalar Arrow batches for inferred-schema Parquet |
 | PostgreSQL CDC | T1 ✅ | `source-postgres-cdc` | ✓ | ✓ | **✓** | ✗ | ✗ | logical replication (pgoutput), LSN bookmarks; PostgreSQL 14+ |
 | MySQL | T1 ✅ | `source-mysql` | ✓ | ✓⁸ | ✗ | ✗ | ✓ | SQL query, rows as JSON; incremental `@bookmark` replication in cursor order |
 | MySQL CDC | T1 ✅ | `source-mysql-cdc` | ✓ | ✓ | **✓** | ✗ | ✗ | binlog row events, file/pos or GTID bookmarks |

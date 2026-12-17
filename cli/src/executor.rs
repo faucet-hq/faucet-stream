@@ -4674,8 +4674,17 @@ impl Source for BindContextSource {
     // bind context, and the convenience fetches take the trait default so they
     // do too. The columnar pair is gated together on this crate's `arrow`.
     faucet_core::forward_source!(inner; except
-        fetch_with_context, fetch_with_context_incremental, stream_pages, stream_batches,
+        fetch_with_context, fetch_with_context_incremental, stream_pages, stream_batches, stream_scalar_pages,
         stream_native, fetch_all, fetch_all_incremental, supports_columnar, declared_columns);
+
+    #[cfg(feature = "arrow")]
+    fn stream_scalar_pages<'a>(
+        &'a self,
+        _ctx: &'a HashMap<String, Value>,
+        batch_size: usize,
+    ) -> Option<faucet_core::columnar::ScalarRead<'a>> {
+        self.inner.stream_scalar_pages(&self.ctx, batch_size)
+    }
 
     #[cfg(feature = "arrow")]
     fn supports_columnar(&self) -> bool {
@@ -5218,10 +5227,10 @@ mod tests {
             inner: Box::new(probe.clone()),
             ctx: HashMap::from([("faucet_bind_0".to_string(), Value::from(1))]),
         };
-        let arrow_hooks = if cfg!(feature = "arrow") { 0 } else { 2 };
+        let arrow_hooks = if cfg!(feature = "arrow") { 0 } else { 3 };
         let skip = [
             &["fetch_all", "fetch_all_incremental"][..],
-            &["supports_columnar", "stream_batches"][..arrow_hooks],
+            &["supports_columnar", "stream_batches", "stream_scalar_pages"][..arrow_hooks],
         ]
         .concat();
         assert_source_forwards_every_hook(&wrapped, &probe, &skip).await;

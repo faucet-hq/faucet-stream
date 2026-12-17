@@ -21,6 +21,12 @@ The foundation crate for the [faucet-stream](https://github.com/faucet-hq/faucet
 - **Typed errors** — one `FaucetError` enum covers every failure path, with a `Custom` variant for third-party connector errors.
 - **Built-in observability** — pipelines emit `tracing` spans and `metrics` counters/histograms automatically; connectors only override `connector_name()` for a friendly label.
 
+With `arrow`, sources can negotiate scalar batches or row pages within one
+read through `Source::stream_scalar_pages`. The pipeline offers that route
+for plain copies whose destination opts in through
+`Sink::accepts_scalar_batches`. The existing row and columnar runners handle
+the selected stream and its checkpoints.
+
 ## Installation
 
 ```bash

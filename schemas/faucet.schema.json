@@ -24920,6 +24920,14 @@
                       "minimum": 0,
                       "default": 1000
                     },
+                    "columnar": {
+                      "description": "Allow scalar Arrow batches for full reads to compatible Parquet sinks.\nOther queries and destinations continue to use the row path.",
+                      "type": [
+                        "boolean",
+                        "string"
+                      ],
+                      "default": false
+                    },
                     "shard": {
                       "description": "Optional primary-key range sharding for clustered (Mode B) execution.\n\nWhen set, the source advertises itself as shardable: the cluster\ncoordinator splits the query's `key` range into contiguous slices that\ndifferent workers process concurrently. Has **no effect** outside the\ncluster coordinator (a plain `faucet run` streams the whole query), so\nit is fully backward compatible. See [`ShardConfig`].",
                       "anyOf": [

@@ -10,7 +10,11 @@ readme = "README.md"
 keywords = ["postgres", "postgresql", "sql", "etl", "pipeline"]
 categories.workspace = true
 
+[features]
+arrow = ["faucet-core/arrow", "dep:arrow"]
+
 [dependencies]
+arrow = { workspace = true, optional = true }
 faucet-core = { workspace = true, features = ["libpq-sqlx"] }
 schemars.workspace = true
 serde = { workspace = true, features = ["derive"] }
