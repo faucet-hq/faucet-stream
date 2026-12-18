@@ -34,46 +34,26 @@ python3 benchmarks/postgres-parquet/run.py \
 
 ## Production CLI results
 
-Ten million rows on December 17, 2026, with a four-vCPU AMD EPYC 9V74
-runner on Ubuntu 24.04, PostgreSQL 16.16 on loopback, and Rust 1.99.1
-release builds from `c5f29d8`. Each median uses three measured runs
-after a warmup.
+On December 18, 2026, Faucet CLI 1.18.2 from `c5f29d8` copied ten million
+rows using both the default and opt-in columnar paths. The CLI and
+PostgreSQL 16.16 ran in OrbStack's ARM64 Linux guest on an Apple M4 Pro with
+14 guest CPUs and 15.7 GiB guest memory. The CLI used Rust 1.99.1 and the
+release features from `make bench-postgres-parquet`. Both paths used a
+65,536-row batch size and wrote local Snappy Parquet with an inferred schema.
 
-| Path | Measured wall times (s) | Median wall (s) | Median peak RSS (MiB) |
-| --- | --- | ---: | ---: |
-| CLI rows, inferred Parquet schema | 67.21, 67.94, 68.06 | 67.94 | 371.6 |
-| CLI rows, explicit Parquet schema | 57.21, 56.16, 57.40 | 57.21 | 368.8 |
-| CLI columnar, inferred Parquet schema | 34.83, 34.14, 34.08 | 34.14 | 211.9 |
-| CLI columnar opt-in, explicit schema (row fallback) | 56.69, 56.83, 56.52 | 56.69 | 383.3 |
-| sqlx → Arrow probe | 35.49, 35.42, 35.68 | 35.49 | 139.5 |
+| Metric | Default rows | Opt-in columnar | Change |
+|---|---:|---:|---:|
+| Throughput | 255,881 rows/s | 616,627 rows/s | +141.0% |
+| Median wall time | 39.08 s | 16.22 s | −58.5% |
+| Median peak RSS | 372.60 MiB | 180.32 MiB | −51.6% |
 
-The production columnar path ran **1.99× as fast** as the default
-inferred-schema row path with **43.0% lower median peak RSS**. The warmup
-confirmed the columnar route and the explicit-schema fallback. Every Parquet
-comparison matched all ten million rows, field types, nullability and column
-order. [GitHub Actions run](https://github.com/faucet-hq/faucet-stream/actions/runs/50009658252/job/154155769883)
+Each path ran once to warm up and three times in alternating order. Peak
+RSS is the CLI process high-water mark from Linux `wait4`. Setup and
+output verification ran outside the timing window. All four output pairs
+matched on every value, field type, nullability, and column order.
 
-An earlier run on a four-vCPU Intel Xeon 6975P-C runner measured medians of
-62.83 s and 363.6 MiB for rows, and 30.26 s and 179.9 MiB for columnar.
-Both runs built the same Rust source, lockfile, and feature set. From Intel
-to AMD, the measured columnar wall time rose 12.8% and its peak RSS rose
-17.8%.
-[Earlier production CLI run](https://github.com/faucet-hq/faucet-stream/actions/runs/49988802000)
-
-## Recorded prototype baseline
-
-Ten million rows on macOS arm64 with PostgreSQL 17.12 on loopback, Rust
-1.99.1, release builds, and the CLI from `b944a1e2`. Peak RSS is the
-median of the per-process high-water marks.
-
-| Path | Measured wall times (s) | Median wall (s) | Median peak RSS (MiB) |
-| --- | --- | ---: | ---: |
-| CLI rows, inferred Parquet schema | 35.95, 35.57, 35.64 | 35.64 | 368.3 |
-| CLI rows, explicit Parquet schema | 25.20, 25.37, 25.23 | 25.23 | 377.0 |
-| sqlx → Arrow probe | 14.27, 14.25, 14.28 | 14.27 | 133.4 |
-
-Every output matched the probe's ten million rows, values, field types and
-nullability. The comparison reports column order separately. The probe was 2.50× as fast as the inferred
-row path and 1.77× as fast as the explicit row path on this workload.
-
-This earlier run evaluated the fixed-query prototype for [#1113](https://github.com/faucet-hq/faucet-stream/issues/1113).
+| Timed round | Default wall time (s) | Columnar wall time (s) | Default peak RSS (MiB) | Columnar peak RSS (MiB) |
+|---:|---:|---:|---:|---:|
+| 1 | 39.081 | 16.651 | 400.36 | 194.97 |
+| 2 | 42.829 | 16.023 | 366.75 | 180.32 |
+| 3 | 38.827 | 16.217 | 372.60 | 178.64 |
