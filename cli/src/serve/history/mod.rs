@@ -1343,6 +1343,36 @@ pub trait RunHistory: Send + Sync {
     /// pending and is now `Cancelled`; `false` if it had already been claimed (the
     /// caller should fall back to [`request_cancel`](Self::request_cancel)).
     /// Default: `false`.
+    fn durable_completion_callbacks(&self) -> bool {
+        false
+    }
+
+    async fn claim_completion_callback(
+        &self,
+    ) -> Result<Option<super::callback::ClaimedCompletion>, HistoryError> {
+        Ok(None)
+    }
+
+    async fn settle_completion_callback(
+        &self,
+        _run_id: &str,
+        _claim: &str,
+        _outcome: &super::callback::CompletionOutcome,
+    ) -> Result<bool, HistoryError> {
+        Ok(false)
+    }
+
+    async fn completion_callback_status(
+        &self,
+        _run_id: &str,
+    ) -> Result<Option<super::callback::CompletionStatus>, HistoryError> {
+        Ok(None)
+    }
+
+    async fn withdraw_pending(&self, run_id: &str) -> Result<bool, HistoryError> {
+        self.cancel_pending(run_id).await
+    }
+
     async fn cancel_pending(&self, run_id: &str) -> Result<bool, HistoryError> {
         let _ = run_id;
         Ok(false)

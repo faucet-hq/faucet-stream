@@ -534,6 +534,38 @@ impl RunHistory for FallbackHistory {
             f => f.finalize_sharded_parent(run_id, status, finished_at, error.clone())
         )
     }
+    fn durable_completion_callbacks(&self) -> bool {
+        self.primary
+            .get()
+            .is_none_or(|history| history.durable_completion_callbacks())
+    }
+
+    async fn claim_completion_callback(
+        &self,
+    ) -> Result<Option<crate::serve::callback::ClaimedCompletion>, HistoryError> {
+        strict!(self, p => p.claim_completion_callback(), f => f.claim_completion_callback())
+    }
+
+    async fn settle_completion_callback(
+        &self,
+        id: &str,
+        claim: &str,
+        outcome: &crate::serve::callback::CompletionOutcome,
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.settle_completion_callback(id, claim, outcome), f => f.settle_completion_callback(id, claim, outcome))
+    }
+
+    async fn completion_callback_status(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::serve::callback::CompletionStatus>, HistoryError> {
+        strict!(self, p => p.completion_callback_status(id), f => f.completion_callback_status(id))
+    }
+
+    async fn withdraw_pending(&self, run_id: &str) -> Result<bool, HistoryError> {
+        strict!(self, p => p.withdraw_pending(run_id), f => f.withdraw_pending(run_id))
+    }
+
     async fn cancel_pending(&self, run_id: &str) -> Result<bool, HistoryError> {
         strict!(self, p => p.cancel_pending(run_id), f => f.cancel_pending(run_id))
     }

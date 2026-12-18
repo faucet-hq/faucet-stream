@@ -4495,12 +4495,11 @@ components:
       type: object
       required: [url]
       description: >-
-        Completion callback for this run (#481). Fired once when the run reaches a
-        terminal state. Delivery is **at-most-once** and best-effort: it is not
-        fired when a run is failed by lease-expiry recovery inside the history
-        backend, so treat a missing callback as "unknown" and reconcile against
-        GET /v1/runs/{id}, which is always authoritative. Refused with 422 on
-        /v1/backfill (one POST fans out into N unit runs).
+        Completion callback for this run (#481). SQLite and Postgres record the
+        delivery with the terminal status and retry transient failures with a
+        stable Idempotency-Key. Memory history delivers best-effort. Read
+        callback_delivery on GET /v1/runs/{id} for persistent delivery status.
+        Refused with 422 on /v1/backfill.
       properties:
         url:
           type: string
@@ -4669,6 +4668,13 @@ components:
           required: [log_export]
           properties:
             log_export: { $ref: "#/components/schemas/LogExport" }
+            callback_delivery:
+              type: object
+              required: [state, attempts]
+              properties:
+                state: { type: string, enum: [pending, delivered, failed] }
+                attempts: { type: integer, minimum: 0 }
+                error: { type: string, nullable: true }
     RunRecord:
       type: object
       required: [run_id, status, submitted_at, records_written, invocations, labels]
