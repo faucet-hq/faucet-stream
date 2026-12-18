@@ -17,3 +17,5 @@ faucet_serve_schedule_compute_errors_total: a rare event (the cron library could
 faucet_serve_tzdata_mixed: 1 only while a rolling upgrade spans two tzdata releases; alerted on by FaucetServeTzdataMixed
 faucet_serve_history_unparseable_timestamps_total: a stored run-history timestamp that did not parse was read; a damaged row, repaired by hand, nothing to trend
 faucet_serve_history_unparseable_values_total: a stored run-history number that did not parse was read; a damaged row named once in the server log, repaired by hand or by the server, nothing to trend
+faucet_serve_claim_unreadable_total: unreadable candidates skipped by the run and shard claim scans
+faucet_serve_callback_attempts_total: callback attempts by settled delivery outcome

@@ -1388,3 +1388,96 @@ async fn postgres_statements_survive_damaged_stored_numbers() {
         "startup is refused instead of running on in-memory history"
     );
 }
+
+#[tokio::test]
+async fn postgres_claim_scans_and_completion_delivery() {
+    use faucet_cli::serve::callback::CompletionOutcome;
+    use faucet_cli::serve::history::{ShardInsert, sql::claim_window};
+
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&url).await;
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        "scan".into(),
+    )
+    .await
+    .unwrap();
+    let pools = faucet_cli::serve::pools::default_only();
+    let mut shards = Vec::new();
+    for i in 0..claim_window(1) {
+        let id = format!("damaged-{i:02}");
+        h.upsert(&rec(&id, RunStatus::Pending)).await.unwrap();
+        shards.push(ShardInsert {
+            shard_id: id,
+            descriptor: serde_json::json!({}),
+            size_estimate: Some(2),
+        });
+    }
+    exec(
+        &url,
+        "UPDATE faucet_serve_runs SET body = '{\"status\":\"future\"}'",
+    )
+    .await;
+    let mut run = rec("ready", RunStatus::Pending);
+    run.callback = Some(
+        serde_json::from_value(serde_json::json!({
+            "url": "https://receiver.example/completion"
+        }))
+        .unwrap(),
+    );
+    h.upsert(&run).await.unwrap();
+    assert!(h.claim_pending(1, &pools).await.unwrap().is_empty());
+    let mut claimed = h.claim_pending(1, &pools).await.unwrap().remove(0);
+    assert_eq!(claimed.run_id, "ready");
+
+    let parent = rec("parent", RunStatus::Sharded);
+    h.upsert(&parent).await.unwrap();
+    shards.push(ShardInsert {
+        shard_id: "ready".into(),
+        descriptor: serde_json::json!({}),
+        size_estimate: Some(1),
+    });
+    h.insert_shards("parent", &shards).await.unwrap();
+    exec(
+        &url,
+        "UPDATE faucet_serve_shards SET descriptor = 'unreadable' WHERE shard_id <> 'ready'",
+    )
+    .await;
+    assert!(h.claim_shards(1, &pools).await.unwrap().is_empty());
+    assert_eq!(
+        h.claim_shards(1, &pools).await.unwrap()[0].shard_id,
+        "ready"
+    );
+
+    claimed.status = RunStatus::Failed;
+    assert!(h.finalize_owned(&claimed).await.unwrap());
+    let delivery = h.claim_completion_callback().await.unwrap().unwrap();
+    assert!(delivery.delivery.is_ok());
+    assert_eq!(delivery.run_id, "ready");
+    assert!(
+        h.settle_completion_callback(
+            "ready",
+            &delivery.claim,
+            &CompletionOutcome::Failed("receiver rejected the event")
+        )
+        .await
+        .unwrap()
+    );
+    let status = h
+        .completion_callback_status("ready")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            status.state.as_str(),
+            status.attempts,
+            status.error.as_deref()
+        ),
+        ("failed", 1, Some("receiver rejected the event"))
+    );
+}

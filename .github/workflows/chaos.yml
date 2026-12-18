@@ -49,6 +49,7 @@ jobs:
           build-args: |
             SOURCES=postgres
             SINKS=postgres
+            EXTRAS=observability,state,transforms,compression,quality,contract,masking,cli-progress,mimalloc,serve,serve-ui,schedule,catalog,serve-history-postgres,serve-history-sqlite,notify,lineage,templates,mcp,triggers,tenants,feeds,encryption
             ORACLE_CLIENT=false
           tags: faucet-chaos:ci
           cache-from: type=gha,scope=faucet-chaos

@@ -27,6 +27,7 @@ What the database holds:
 | Table family | What it holds | Lost without a backup |
 |---|---|---|
 | `faucet_serve_runs`, `_shards`, `_idem`, `_run_logs` | Run records, shard leases, idempotency claims, persisted logs | Run history; a retried keyed submission may run again |
+| `faucet_serve_completion_callbacks` | Pending completion callbacks and delivery results | Undelivered completion events and delivery status |
 | `faucet_serve_audit` (+ `_audit_tenants`) | The audit log | Who did what |
 | `faucet_templates`, `_template_tags`, `_template_launches`, `_template_deprecations`, `_template_version_deprecations` | The template registry and its launch history | Every registered template version |
 | `faucet_catalog_*` | The Data Movement Catalog (datasets, schema timelines, lineage, profiles) | Cross-run history; rebuilt only by new runs |
@@ -82,6 +83,26 @@ delivery whose bookmark names an event the restored store does not have is
 **held**: nothing is delivered or skipped until an admin runs
 [recover](/faucet-stream/cookbook/feeds/#skip-and-recover) on it. Events the
 server accepted after the backup was taken are not in it.
+
+### Rehearse a restore
+
+Run `scripts/chaos/run.sh --only restore --image <image>` with an image that
+includes Postgres source, sink, state and history support, feeds, templates,
+and encryption. The Chaos workflow builds that image and saves the rehearsal
+report. The drill uses disposable databases and a dedicated kind cluster. It
+backs up PostgreSQL history with a paused schedule and a sealed tenant
+connection, a named feed store with sealed events, and bookmarks. It restores
+each to a fresh database, then starts the restored history with the newer bookmark
+to exercise the held-delivery path. The report records the number of accepted
+events replayed, the exact destination rows, the final cursor, and elapsed
+recovery time.
+
+Before restarting a real deployment, pause senders and deliveries, restore
+the vault key, and verify store identities and cursor positions against the
+destination. A consistent older backup may still trail the destination.
+Reconcile post-backup events with the original sender and confirm the sink's
+replay behavior before resuming. Pending completion callbacks in a restored
+backup may be delivered again with their original idempotency keys.
 
 ## Schema version
 

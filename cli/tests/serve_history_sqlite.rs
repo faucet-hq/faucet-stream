@@ -3133,3 +3133,283 @@ async fn pruning_keeps_a_schedule_pinned_version() {
     assert!(kept.contains(&2), "{kept:?}");
     assert!(!kept.contains(&1) && !kept.contains(&3), "{kept:?}");
 }
+
+#[tokio::test]
+async fn claim_scans_progress_past_unreadable_run_and_shard_windows() {
+    use faucet_cli::serve::history::{ShardInsert, sql::claim_window};
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "claim-scan.db").await;
+    let now = Utc::now();
+    let pools = ["default".to_owned(), "spare".to_owned()];
+    let mut shards = Vec::new();
+    for i in 0..claim_window(1) {
+        let id = format!("unreadable-{i:02}");
+        h.upsert(&rec(&id, RunStatus::Pending, now)).await.unwrap();
+        shards.push(ShardInsert {
+            shard_id: id,
+            descriptor: serde_json::json!({"range": i}),
+            size_estimate: Some(100),
+        });
+    }
+    sqlx::query("UPDATE faucet_serve_runs SET body = 'unreadable'")
+        .execute(h.pool())
+        .await
+        .unwrap();
+    let ready = rec(
+        "ready",
+        RunStatus::Pending,
+        now + ChronoDuration::seconds(1),
+    );
+    h.upsert(&ready).await.unwrap();
+    assert!(h.claim_pending(1, &pools).await.unwrap().is_empty());
+    assert!(
+        h.claim_pending(1, &["other".into()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let reordered = [pools[1].clone(), pools[0].clone()];
+    assert_eq!(
+        h.claim_pending(1, &reordered).await.unwrap()[0].run_id,
+        "ready"
+    );
+    h.upsert(&rec("unreadable-00", RunStatus::Pending, now))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.claim_pending(1, &pools).await.unwrap()[0].run_id,
+        "unreadable-00"
+    );
+
+    let parent = rec("parent", RunStatus::Sharded, now);
+    h.upsert(&parent).await.unwrap();
+    shards.push(ShardInsert {
+        shard_id: "ready".into(),
+        descriptor: serde_json::json!({"range": "ready"}),
+        size_estimate: Some(1),
+    });
+    h.insert_shards("parent", &shards).await.unwrap();
+    sqlx::query(
+        "UPDATE faucet_serve_shards SET descriptor = 'unreadable' WHERE shard_id <> 'ready'",
+    )
+    .execute(h.pool())
+    .await
+    .unwrap();
+    assert!(h.claim_shards(1, &pools).await.unwrap().is_empty());
+    assert_eq!(
+        h.claim_shards(1, &reordered).await.unwrap()[0].shard_id,
+        "ready"
+    );
+    sqlx::query(
+        "UPDATE faucet_serve_shards SET descriptor = '{}' WHERE shard_id = 'unreadable-00'",
+    )
+    .execute(h.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        h.claim_shards(1, &pools).await.unwrap()[0].shard_id,
+        "unreadable-00"
+    );
+}
+
+#[tokio::test]
+async fn completion_delivery_survives_restart_and_fences_stale_workers() {
+    use faucet_cli::serve::callback::CompletionOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "outbox.db").await;
+    let mut run = rec("callback", RunStatus::Running, Utc::now());
+    run.callback = Some(
+        serde_json::from_value(serde_json::json!({
+            "url": "https://receiver.example/completion"
+        }))
+        .unwrap(),
+    );
+    h.upsert(&run).await.unwrap();
+    run.status = RunStatus::Completed;
+    run.records_written = 12;
+    assert!(h.finalize_owned(&run).await.unwrap());
+    assert!(!h.finalize_owned(&run).await.unwrap());
+    drop(h);
+
+    let h = store_with(&dir, "outbox.db", Duration::from_secs(3600), "successor").await;
+    let peer = store_with(&dir, "outbox.db", Duration::from_secs(3600), "peer").await;
+    let (a, b) = tokio::join!(
+        h.claim_completion_callback(),
+        peer.claim_completion_callback()
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let claim = match (a, b) {
+        (Some(claim), None) | (None, Some(claim)) => claim,
+        _ => panic!("exactly one replica must acquire the delivery"),
+    };
+    assert_eq!(claim.run_id, run.run_id);
+    assert_eq!(claim.attempts, 1);
+    assert!(claim.delivery.is_ok());
+    sqlx::query("UPDATE faucet_serve_completion_callbacks SET lease_until = 0")
+        .execute(h.pool())
+        .await
+        .unwrap();
+    let replacement = peer.claim_completion_callback().await.unwrap().unwrap();
+    assert_eq!(replacement.attempts, 2);
+    assert!(
+        !h.settle_completion_callback("callback", &claim.claim, &CompletionOutcome::Delivered)
+            .await
+            .unwrap()
+    );
+    assert!(
+        peer.settle_completion_callback(
+            "callback",
+            &replacement.claim,
+            &CompletionOutcome::Retry {
+                delay: Duration::from_secs(60),
+                reason: "receiver unavailable"
+            }
+        )
+        .await
+        .unwrap()
+    );
+    let status = h
+        .completion_callback_status("callback")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            status.state.as_str(),
+            status.attempts,
+            status.error.as_deref()
+        ),
+        ("pending", 2, Some("receiver unavailable"))
+    );
+    assert!(h.claim_completion_callback().await.unwrap().is_none());
+    sqlx::query("UPDATE faucet_serve_completion_callbacks SET due_at = 0")
+        .execute(h.pool())
+        .await
+        .unwrap();
+    let retry = h.claim_completion_callback().await.unwrap().unwrap();
+    assert!(
+        h.settle_completion_callback("callback", &retry.claim, &CompletionOutcome::Delivered)
+            .await
+            .unwrap()
+    );
+    let status = h
+        .completion_callback_status("callback")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (status.state.as_str(), status.attempts, status.error),
+        ("delivered", 3, None)
+    );
+    assert!(h.claim_completion_callback().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn completion_delivery_and_terminal_status_commit_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "outbox.db").await;
+    let cb =
+        serde_json::from_value(serde_json::json!({"url": "https://receiver.example"})).unwrap();
+    let mut run = rec("pending", RunStatus::Pending, Utc::now());
+    run.callback = Some(cb);
+    h.upsert(&run).await.unwrap();
+    let mut withdrawn = run.clone();
+    withdrawn.run_id = "withdrawn".into();
+    h.upsert(&withdrawn).await.unwrap();
+    assert!(h.withdraw_pending("withdrawn").await.unwrap());
+    assert!(
+        h.completion_callback_status("withdrawn")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    sqlx::query(
+        "CREATE TRIGGER refuse_callback BEFORE INSERT ON faucet_serve_completion_callbacks
+        BEGIN SELECT RAISE(FAIL, 'outbox write refused'); END",
+    )
+    .execute(h.pool())
+    .await
+    .unwrap();
+    assert!(h.cancel_pending("pending").await.is_err());
+    assert_eq!(
+        h.get("pending").await.unwrap().unwrap().status,
+        RunStatus::Pending
+    );
+    sqlx::query("DROP TRIGGER refuse_callback")
+        .execute(h.pool())
+        .await
+        .unwrap();
+    assert!(h.cancel_pending("pending").await.unwrap());
+    assert!(!h.cancel_pending("pending").await.unwrap());
+    assert_eq!(
+        h.get("pending").await.unwrap().unwrap().status,
+        RunStatus::Cancelled
+    );
+    assert_eq!(
+        h.completion_callback_status("pending")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "pending"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_tenant_removes_queued_completion_deliveries() {
+    use faucet_cli::serve::history::tenants::TenantRecord;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "tenant-outbox.db").await;
+    let now = Utc::now();
+    let tenant = TenantRecord {
+        id: "acme".into(),
+        name: None,
+        labels: BTreeMap::new(),
+        limits: Default::default(),
+        notifications: Vec::new(),
+        notifications_sealed: None,
+        suspended: false,
+        created_at: now,
+        updated_at: now,
+        created_by: "admin".into(),
+    };
+    h.tenant_upsert(&tenant).await.unwrap();
+    let mut run = rec("tenant-run", RunStatus::Pending, now);
+    run.tenant = Some(tenant.id.clone());
+    run.callback = Some(
+        serde_json::from_value(serde_json::json!({
+            "url": "https://receiver.example/completion"
+        }))
+        .unwrap(),
+    );
+    h.tenant_run_link(&run.run_id, &tenant.id).await.unwrap();
+    h.upsert(&run).await.unwrap();
+    assert!(h.cancel_pending(&run.run_id).await.unwrap());
+    assert!(
+        h.completion_callback_status(&run.run_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let mut unlinked = run.clone();
+    unlinked.run_id = "unlinked".into();
+    h.upsert(&unlinked).await.unwrap();
+    assert!(h.tenant_delete(&tenant.id).await.unwrap());
+    h.tenant_upsert(&tenant).await.unwrap();
+    assert!(h.cancel_pending(&unlinked.run_id).await.unwrap());
+    assert!(
+        h.completion_callback_status(&unlinked.run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.completion_callback_status(&run.run_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(h.claim_completion_callback().await.unwrap().is_none());
+}
