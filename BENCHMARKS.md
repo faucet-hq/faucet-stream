@@ -112,7 +112,7 @@ the 1M CSV is ~10× that).
 - **Parity**: both tools must emit the same row count; record shapes are
   spot-checked. See [measurement scope](#measurement-scope) for Singer metadata.
 
-### Exact reproduction
+### Reproduce the workloads
 
 ```bash
 # 1. Build the binary the harness uses (`release-lto`: fat LTO, one codegen
@@ -134,41 +134,34 @@ The harness pins Meltano 4.4.1 and the Singer plugins listed in
 
 ## Results
 
-This head-to-head was measured on October 16, 2026, on an Apple M3 Pro
-with macOS 26.7.1. It used Faucet v1.14.0 and Meltano 4.4.1 with the same
-seeded fixtures. PostgreSQL 16 ran locally in Colima.
-[Original run and tool versions](https://github.com/faucet-hq/faucet-stream/blob/c5f29d8dea9ba061477c3a7307fdd5afb802b20b/BENCHMARKS.md).
+On December 18, 2026, Faucet CLI 1.18.2 from `c5f29d8` and Meltano
+4.4.1 with Python 3.12.16 ran on the same Apple M4 Pro running OrbStack ARM64 Linux.
+Both used the same seed-42 fixtures. PostgreSQL 16.16 ran in the same guest.
+The release CLI used Rust 1.99.1, fat LTO, and one codegen unit.
 
-### Scenario A — CSV → JSONL
+The run used one warmup and three timed samples per tool and workload.
+The order alternated between rounds. Peak RSS is the largest sum of
+resident memory across the pipeline's process group, sampled every 20 ms.
+PostgreSQL server memory is outside both process groups.
+The table reports median time and median peak RSS. Throughput divides
+the verified row count by median time. Every sample passed the row-count check.
+The final PostgreSQL destinations also matched every fixture value after
+normalizing types and excluding Singer metadata.
 
-Both tools used one warmup and five timed runs for each seed-42 CSV.
+The Singer plugins came from the harness pins. The tap-csv v1.3.2 source
+tag declares package version 1.2.0. The PostgreSQL destination workload
+used Faucet COPY and Meltano multi-row INSERT with 5,000-row batches.
 
-| Input rows | Tool | Median wall time (s) | Stddev (s) | Rows/s | Peak RSS (MiB) | Rows out |
-|---:|---|---:|---:|---:|---:|---:|
-| 1,000,000 | faucet-stream | 1.43 | 0.052 | 700,574 | 20.1 | 1,000,000 |
-| 1,000,000 | Meltano (Singer) | 114.97 | 4.51 | 8,698 | 818.8 | 1,000,000 |
-| 100,000 | faucet-stream | 0.18 | 0.010 | 552,792 | 19.5 | 100,000 |
-| 100,000 | Meltano (Singer) | 13.20 | 0.19 | 7,578 | 360.3 | 100,000 |
-
-### Scenario B — Postgres → JSONL
-
-Each tool read the same one-million-row table and wrote JSONL. Both used one
-warmup and five timed runs.
-
-| Tool | Median wall time (s) | Stddev (s) | Rows/s | Peak RSS (MiB) | Rows out |
-|---|---:|---:|---:|---:|---:|
-| faucet-stream | 5.23 | 0.053 | 191,124 | 21.7 | 1,000,000 |
-| Meltano (Singer) | 126.08 | 3.45 | 7,931 | 621.0 | 1,000,000 |
-
-### Scenario C — Postgres → Postgres
-
-Both tools used 5,000-row write batches, one warmup, and five timed runs.
-Faucet used COPY and Meltano used its default multi-row INSERT loader.
-
-| Tool | Median wall time (s) | Stddev (s) | Rows/s | Peak RSS (MiB) | Rows out |
-|---|---:|---:|---:|---:|---:|
-| faucet-stream (COPY) | 8.54 | 0.246 | 117,147 | 33.8 | 1,000,000 |
-| Meltano (INSERT) | 82.06 | 1.18 | 12,186 | 690.3 | 1,000,000 |
+| Workload | Rows | Tool | Median wall time (s) | Stddev (s) | Rows/s | Median peak RSS (MiB) |
+|---|---:|---|---:|---:|---:|---:|
+| CSV → JSONL | 100,000 | Faucet | 0.115 | 0.007 | 870,918 | 20.98 |
+| CSV → JSONL | 100,000 | Meltano | 5.369 | 0.010 | 18,625 | 177.53 |
+| CSV → JSONL | 1,000,000 | Faucet | 1.142 | 0.034 | 875,296 | 23.29 |
+| CSV → JSONL | 1,000,000 | Meltano | 49.680 | 1.143 | 20,129 | 339.64 |
+| Postgres → JSONL | 1,000,000 | Faucet | 1.716 | 0.018 | 582,887 | 19.93 |
+| Postgres → JSONL | 1,000,000 | Meltano | 61.113 | 1.994 | 16,363 | 351.16 |
+| Postgres → Postgres | 1,000,000 | Faucet (COPY) | 3.447 | 0.076 | 290,091 | 40.41 |
+| Postgres → Postgres | 1,000,000 | Meltano (INSERT) | 74.622 | 0.370 | 13,401 | 489.44 |
 
 ## Measurement scope
 
@@ -179,8 +172,7 @@ Faucet used COPY and Meltano used its default multi-row INSERT loader.
 - The CSV comparison preserves string-valued cells. The PostgreSQL comparison
   uses typed decoding. Singer targets can add metadata that changes output size.
   The comparison harness checks row counts.
-- In a separate CSV run on the same M4 Pro used for the faucet version
-  comparison, the same CLI and batch settings used median peak RSS of
+- In a separate CSV run on the Apple M4 Pro, the same CLI and batch settings used median peak RSS of
   **15.25 MiB for one row** and **18.05 MiB for one million rows**, with five
   samples per size. The process footprint includes startup and connector buffers.
 
