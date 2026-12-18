@@ -1,10 +1,8 @@
 //! Trust signals for choosing between hub templates (#685).
 //!
 //! When many publishers ship a template for one system, the catalog's CI
-//! records facts about each entry in `index.json` under `trust`: GitHub-backed
-//! stars (upvotes on the template's discussion; GitHub keeps one per
-//! account), when it last changed, how long `stable` has held, open
-//! issues, how many sinks it composes with, and the publisher's track record. This module reads them and orders variants by them.
+//! records discussion posts, version dates, open issues, compatible sinks,
+//! and publisher information in each entry's `index.json` trust block.
 
 use std::cmp::Ordering;
 
@@ -14,12 +12,18 @@ use serde::{Deserialize, Serialize};
 /// older catalog, or one whose trust job has not run yet, carries none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustSignals {
-    /// Upvotes on the template's discussion (GitHub keeps one per account).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legacy field retained for Rust callers.
+    #[serde(skip)]
     pub stars: Option<u64>,
-    /// Where to star it: the template's discussion.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legacy field retained for Rust callers. Use `discussion_url`.
+    #[serde(skip)]
     pub star_url: Option<String>,
+    /// Number of comments and replies on the discussion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posts: Option<u64>,
+    /// The template's discussion.
+    #[serde(default, alias = "star_url", skip_serializing_if = "Option::is_none")]
+    pub discussion_url: Option<String>,
     /// Date (`YYYY-MM-DD`) of the newest version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated: Option<String>,
@@ -48,12 +52,14 @@ pub struct Publisher {
 }
 
 impl TrustSignals {
-    /// One line for terminal output: `★ 12 · updated 2026-09-01 · 2 open issues`.
+    /// One line for terminal output: `12 posts · updated 2026-09-01 · 2 open issues`.
     /// Empty when the catalog records nothing.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
-        if let Some(n) = self.stars {
-            parts.push(format!("★ {n}"));
+        match self.posts {
+            Some(1) => parts.push("1 post".into()),
+            Some(n) => parts.push(format!("{n} posts")),
+            None => {}
         }
         if let Some(d) = &self.updated {
             parts.push(format!("updated {d}"));
@@ -75,15 +81,15 @@ pub struct Candidate<'a> {
     pub trust: Option<&'a TrustSignals>,
 }
 
-/// How variants of one system are ordered: official first, then most stars,
+/// How variants of one system are ordered: official first, then most posts,
 /// then most recently updated, then id — a total order, so output is stable.
 /// Ranking only orders what the user sees; nothing is ever picked for them.
 pub fn rank(a: &Candidate<'_>, b: &Candidate<'_>) -> Ordering {
-    let stars = |c: &Candidate<'_>| c.trust.and_then(|t| t.stars).unwrap_or(0);
+    let posts = |c: &Candidate<'_>| c.trust.and_then(|t| t.posts).unwrap_or(0);
     let updated = |c: &Candidate<'_>| c.trust.and_then(|t| t.updated.clone());
     b.official
         .cmp(&a.official)
-        .then_with(|| stars(b).cmp(&stars(a)))
+        .then_with(|| posts(b).cmp(&posts(a)))
         .then_with(|| updated(b).cmp(&updated(a)))
         .then_with(|| a.id.cmp(b.id))
 }
@@ -94,7 +100,9 @@ pub enum SortBy {
     /// Alphabetical by id.
     #[default]
     Name,
-    /// Most stars first (then [`rank`]).
+    /// Most posts first (then [`rank`]).
+    Posts,
+    /// Legacy alias for [`Self::Posts`].
     Stars,
     /// Most recently updated first (then id).
     Updated,
@@ -103,13 +111,13 @@ pub enum SortBy {
 /// Indices of `cands` in display order.
 pub fn order(cands: &[Candidate<'_>], by: SortBy) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..cands.len()).collect();
-    let stars = |c: &Candidate<'_>| c.trust.and_then(|t| t.stars).unwrap_or(0);
+    let posts = |c: &Candidate<'_>| c.trust.and_then(|t| t.posts).unwrap_or(0);
     let updated = |c: &Candidate<'_>| c.trust.and_then(|t| t.updated.clone());
     idx.sort_by(|&i, &j| {
         let (a, b) = (&cands[i], &cands[j]);
         match by {
             SortBy::Name => a.id.cmp(b.id),
-            SortBy::Stars => stars(b).cmp(&stars(a)).then_with(|| rank(a, b)),
+            SortBy::Posts | SortBy::Stars => posts(b).cmp(&posts(a)).then_with(|| rank(a, b)),
             SortBy::Updated => updated(b).cmp(&updated(a)).then_with(|| a.id.cmp(b.id)),
         }
     });
@@ -120,9 +128,9 @@ pub fn order(cands: &[Candidate<'_>], by: SortBy) -> Vec<usize> {
 mod tests {
     use super::*;
 
-    fn t(stars: Option<u64>, updated: Option<&str>) -> TrustSignals {
+    fn t(posts: Option<u64>, updated: Option<&str>) -> TrustSignals {
         TrustSignals {
-            stars,
+            posts,
             updated: updated.map(str::to_string),
             ..Default::default()
         }
@@ -132,17 +140,17 @@ mod tests {
     fn summary_names_what_the_catalog_recorded() {
         assert_eq!(TrustSignals::default().summary(), "");
         let mut s = t(Some(12), Some("2026-09-01"));
-        assert_eq!(s.summary(), "★ 12 · updated 2026-09-01");
+        assert_eq!(s.summary(), "12 posts · updated 2026-09-01");
         s.open_issues = Some(1);
         assert!(s.summary().ends_with("· 1 open issue"));
         s.open_issues = Some(3);
         assert!(s.summary().ends_with("· 3 open issues"));
         s.open_issues = Some(0);
-        assert_eq!(s.summary(), "★ 12 · updated 2026-09-01");
+        assert_eq!(s.summary(), "12 posts · updated 2026-09-01");
     }
 
     #[test]
-    fn rank_orders_official_then_stars_then_freshness_then_id() {
+    fn rank_orders_official_then_posts_then_freshness_then_id() {
         let (a, b, c, d) = (
             t(Some(3), Some("2026-01-01")),
             t(Some(40), Some("2025-01-01")),
@@ -197,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn order_sorts_by_name_stars_or_freshness() {
+    fn order_sorts_by_name_posts_or_freshness() {
         let (few, many, fresh) = (
             t(Some(1), Some("2026-01-01")),
             t(Some(9), Some("2025-01-01")),
@@ -232,15 +240,28 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(ids(SortBy::Name), ["a", "b", "c", "d"]);
-        assert_eq!(ids(SortBy::Stars), ["a", "b", "c", "d"]);
+        assert_eq!(ids(SortBy::Posts), ["a", "b", "c", "d"]);
+        assert_eq!(ids(SortBy::Stars), ids(SortBy::Posts));
         assert_eq!(ids(SortBy::Updated), ["c", "b", "a", "d"]);
         assert_eq!(SortBy::default(), SortBy::Name);
     }
 
     #[test]
+    fn old_metrics_do_not_render_or_rank_as_posts() {
+        let old: TrustSignals =
+            serde_json::from_str(r#"{"stars":35,"star_url":"https://g/d/1"}"#).unwrap();
+        assert_eq!(old.discussion_url.as_deref(), Some("https://g/d/1"));
+        assert_eq!(old.summary(), "");
+        let json = serde_json::to_value(&old).unwrap();
+        assert_eq!(json, serde_json::json!({"discussion_url": "https://g/d/1"}));
+        assert_eq!(t(Some(0), None).summary(), "0 posts");
+        assert_eq!(t(Some(1), None).summary(), "1 post");
+    }
+
+    #[test]
     fn trust_round_trips_and_tolerates_missing_fields() {
         let full: TrustSignals = serde_json::from_value(serde_json::json!({
-            "stars": 5, "star_url": "https://g/d/1", "updated": "2026-09-01",
+            "posts": 5, "discussion_url": "https://g/d/1", "updated": "2026-09-01",
             "stable_since": "2026-08-01", "open_issues": 0, "compatible_sinks": 4,
             "publisher": {"templates": 2, "account_age_days": 900},
             "future_field": true
@@ -248,7 +269,7 @@ mod tests {
         .unwrap();
         assert_eq!(full.publisher.as_ref().unwrap().templates, Some(2));
         let back = serde_json::to_value(&full).unwrap();
-        assert_eq!(back["stars"], 5);
+        assert_eq!(back["posts"], 5);
         assert!(back.get("future_field").is_none());
         let empty: TrustSignals = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, TrustSignals::default());
