@@ -7,6 +7,12 @@ and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
 
+## [1.2.5](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-nats-v1.2.4...faucet-common-nats-v1.2.5) - 2026-12-18
+
+### Bug Fixes
+
+- Protect Avro reads and gate configuration schema compatibility ([#1145](https://github.com/faucet-hq/faucet-stream/pull/1145))
+
 ## [1.2.4](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-nats-v1.2.3...faucet-common-nats-v1.2.4) - 2026-11-12
 
 ### Bug Fixes
