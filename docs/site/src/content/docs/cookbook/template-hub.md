@@ -704,36 +704,35 @@ The catalog's CI refuses a sidecar that deprecates the `stable` version, or a
 version that does not exist, so the default selector always lands on a live
 version. Un-deprecating is deleting the entry.
 
-### Choosing between variants: stars and trust
+### Choosing between variants
 
 When several namespaces publish a template for the same system, the catalog
 records facts that help you choose, in `index.json` under each entry's `trust`:
 
 | Signal | What it is |
 |---|---|
-| `stars` | upvotes (↑) on the template's discussion in the catalog (**Discussions → Templates**). GitHub keeps one upvote per account; emoji reactions are not counted. |
+| `posts` / `discussion_url` | how many comments and replies the template's discussion has, and a link to it (**Discussions → Templates**) |
 | `updated` / `stable_since` | when the newest version landed, and when the stable one did |
 | `open_issues` | open catalog issues labelled `template:<id>` |
 | `compatible_sinks` | how many sink templates the source composes with in full |
 | `publisher` | how many templates the namespace publishes, and its GitHub account age |
 
-Stars measure popularity, not correctness, so they are one signal among
-these. They are never used to pick a template for you. The CLI shows the
-signals and orders by them:
+Post counts show how much discussion each template has. The CLI can order
+the list by post count or by date.
 
 ```bash
-faucet hub list --sort stars       # most starred first; ★ and last-updated columns
+faucet hub list --sort posts       # most discussion posts first
 faucet hub list --sort updated     # most recently changed first
 faucet run --source erp --sink faucet-hq/bigquery
 # error: no hub template 'erp' at the top level or under faucet-hq/, but 2 published one:
-#   octo/erp (★ 37 · updated 2026-09-12), acme/erp (★ 9 · updated 2026-09-22)
+#   octo/erp (37 posts · updated 2026-09-12), acme/erp (9 posts · updated 2026-09-22)
 #   — pick one with `--source <owner>/erp`
 ```
 
-Variants are ranked official first, then by stars, then by recency. The
-[hub page](https://faucet-hq.github.io/hub) shows the same signals on every
-card and sorts by them. To star a template, upvote (↑) its discussion; to report a
-problem, open an issue with its `template:<id>` label.
+Variants are ranked official first, then by post count, then by recency.
+You can join the discussion from the template’s page in the
+[Hub](https://faucet-hq.github.io/hub). To report a problem, open an issue with
+its `template:<id>` label.
 
 ### Mirror the hub into your server
 

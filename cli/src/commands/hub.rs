@@ -408,10 +408,16 @@ fn render_list(
         return Ok(format!("{}\n", pretty(&v)?));
     }
 
-    let stars = |t: &Option<TrustSignals>| {
+    let posts = |t: &Option<TrustSignals>| {
         t.as_ref()
-            .and_then(|t| t.stars)
-            .map(|n| format!("★ {n}"))
+            .and_then(|t| t.posts)
+            .map(|n| {
+                if n == 1 {
+                    "1 post".into()
+                } else {
+                    format!("{n} posts")
+                }
+            })
             .unwrap_or_default()
     };
     let updated = |t: &Option<TrustSignals>| {
@@ -444,12 +450,12 @@ fn render_list(
     for &i in &src_order {
         let s = &cat.sources[i].1;
         out.push_str(&format!(
-            "  {:<w$} {:<10} {:>3} stream(s) {:<14} {:>7} {:<10}  {}\n",
+            "  {:<w$} {:<10} {:>3} stream(s) {:<14} {:>10} {:<10}  {}\n",
             src_ids[i],
             s.source.kind,
             s.streams.len(),
             tests(s.tests.as_ref(), status_of(SOURCE_DIR, &src_ids[i])),
-            stars(&src_trust[i]),
+            posts(&src_trust[i]),
             updated(&src_trust[i]),
             s.description.as_deref().unwrap_or("")
         ));
@@ -458,7 +464,7 @@ fn render_list(
     for &i in &snk_order {
         let k = &cat.sinks[i].1;
         out.push_str(&format!(
-            "  {:<w$} {:<10} {:<28} {:<14} {:>7} {:<10}  {}\n",
+            "  {:<w$} {:<10} {:<28} {:<14} {:>10} {:<10}  {}\n",
             snk_ids[i],
             k.sink.kind,
             crate::registry::sink_kind_capabilities(&k.sink.kind)
@@ -468,7 +474,7 @@ fn render_list(
                 .collect::<Vec<_>>()
                 .join("|"),
             tests(k.tests.as_ref(), status_of(SINK_DIR, &snk_ids[i])),
-            stars(&snk_trust[i]),
+            posts(&snk_trust[i]),
             updated(&snk_trust[i]),
             k.description.as_deref().unwrap_or("")
         ));
