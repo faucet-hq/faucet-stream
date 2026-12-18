@@ -49,7 +49,7 @@ jobs:
       code: ${{ steps.gate.outputs.code }}
       ui: ${{ steps.filter.outputs.ui }}
       deploy: ${{ steps.filter.outputs.deploy }}
-      docsync: ${{ steps.filter.outputs.docsync }}
+      docsync: ${{ steps.docsync.outputs.docsync }}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -89,10 +89,10 @@ jobs:
             # PR skips the heavy suite (like docs), and validated by `helm-lint`.
             deploy:
               - 'deploy/helm/**'
-            # Docs that Rust tests read (generated reference pages, the OpenAPI
-            # spec, YAML blocks in the docs pages). They are excluded from `code`,
-            # so a docs-only PR edit to them runs the `doc-sync` job below instead
-            # of the full suite.
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: docsync
+        with:
+          filters: |
             docsync:
               - 'docs/openapi.yaml'
               - 'docs/site/src/content/docs/**'
@@ -361,8 +361,8 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --all-features --no-deps
 
-  test:
-    name: Test
+  test-full:
+    name: Full test suite
     runs-on: ubuntu-latest
     timeout-minutes: 90
     needs: changes
@@ -492,13 +492,7 @@ jobs:
         # the OpenAPI two-way sync test runs against the console-enabled router.
         run: cargo test -p faucet-cli --features serve-ui --test serve_ui --test serve_openapi
 
-  # #651 Category A/G — the reliability gate. Deliberately separate from `test`:
-  # `test` runs the whole workspace including every testcontainer suite, takes
-  # ~25 min, and is NOT a required check. The guarantees this job covers (no
-  # loss, no duplication, atomic refresh, cleanup never deletes on a partial
-  # run, state written by a release stays readable) are the ones a regression in
-  # would corrupt data silently, so they get a fast, Docker-free, REQUIRED job
-  # that cannot be skipped or flake on an image pull.
+  # #651 Category A/G — the required, Docker-free reliability guarantees.
   reliability:
     name: Reliability guarantees
     runs-on: ubuntu-latest
@@ -571,9 +565,7 @@ jobs:
       - name: Serve-ui + serve-openapi isolation tests
         run: cargo test -p faucet-cli --features serve-ui --test serve_ui --test serve_openapi
 
-  # Safety net for docs-only PRs that touch a file a Rust test reads. The full
-  # `test` job skips on those PRs (code == false), so without this a hand edit to
-  # a generated page or docs/openapi.yaml would merge green and turn main red.
+  # Docs-only PRs that edit files read by Rust tests use this targeted suite.
   doc-sync:
     name: Docs in sync with code
     runs-on: ubuntu-latest
@@ -610,6 +602,53 @@ jobs:
           cargo test --no-fail-fast -p faucet-cli --all-features
           --test serve_openapi --test compat_doc --test capability_matrix
           --test hub_catalog --test docs_config_blocks --test shipped_features
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [changes, test-full, doc-sync]
+    if: ${{ !cancelled() }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Check applicable test results
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          DOCS_CHANGED: ${{ needs.changes.outputs.docsync }}
+          FULL_RESULT: ${{ needs.test-full.result }}
+          DOCS_RESULT: ${{ needs.doc-sync.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != success ]; then
+            echo "::error::Change detection finished with $CHANGES_RESULT."
+            exit 1
+          fi
+
+          case "$CODE_CHANGED:$DOCS_CHANGED" in
+            true:true|true:false|false:true|false:false) ;;
+            *) echo "::error::Change detection did not report both classifications."; exit 1 ;;
+          esac
+
+          if [ "$IS_PR" != true ] || [ "$CODE_CHANGED" = true ]; then
+            suite='Full test suite'
+            result="$FULL_RESULT"
+          elif [ "$DOCS_CHANGED" = true ]; then
+            suite='Docs in sync with code'
+            result="$DOCS_RESULT"
+          else
+            echo "No applicable Rust test suite for this change."
+            exit 0
+          fi
+
+          if [ "$result" != success ]; then
+            echo "::error::$suite finished with $result."
+            exit 1
+          fi
+          echo "$suite passed."
 
   # Lint + render the Helm chart on chart-only PRs (which skip the Rust suite).
   # Pushes to main always run it so the chart stays verified.
@@ -1024,7 +1063,7 @@ jobs:
     name: Pipeline instruction budget (+5% vs base)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [test, changes]
+    needs: [test-full, changes]
     if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.code == 'true' }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
