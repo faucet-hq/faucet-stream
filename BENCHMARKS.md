@@ -132,6 +132,44 @@ Tool versions and hardware are captured in `benchmarks/results/versions.txt`.
 The harness pins Meltano 4.4.1 and the Singer plugins listed in
 [`benchmarks/meltano/meltano.yml`](benchmarks/meltano/meltano.yml).
 
+## Results
+
+This head-to-head was measured on October 16, 2026, on an Apple M3 Pro
+with macOS 26.7.1. It used Faucet v1.14.0 and Meltano 4.4.1 with the same
+seeded fixtures. PostgreSQL 16 ran locally in Colima.
+[Original run and tool versions](https://github.com/faucet-hq/faucet-stream/blob/c5f29d8dea9ba061477c3a7307fdd5afb802b20b/BENCHMARKS.md).
+
+### Scenario A — CSV → JSONL
+
+Both tools used one warmup and five timed runs for each seed-42 CSV.
+
+| Input rows | Tool | Median wall time (s) | Stddev (s) | Rows/s | Peak RSS (MiB) | Rows out |
+|---:|---|---:|---:|---:|---:|---:|
+| 1,000,000 | faucet-stream | 1.43 | 0.052 | 700,574 | 20.1 | 1,000,000 |
+| 1,000,000 | Meltano (Singer) | 114.97 | 4.51 | 8,698 | 818.8 | 1,000,000 |
+| 100,000 | faucet-stream | 0.18 | 0.010 | 552,792 | 19.5 | 100,000 |
+| 100,000 | Meltano (Singer) | 13.20 | 0.19 | 7,578 | 360.3 | 100,000 |
+
+### Scenario B — Postgres → JSONL
+
+Each tool read the same one-million-row table and wrote JSONL. Both used one
+warmup and five timed runs.
+
+| Tool | Median wall time (s) | Stddev (s) | Rows/s | Peak RSS (MiB) | Rows out |
+|---|---:|---:|---:|---:|---:|
+| faucet-stream | 5.23 | 0.053 | 191,124 | 21.7 | 1,000,000 |
+| Meltano (Singer) | 126.08 | 3.45 | 7,931 | 621.0 | 1,000,000 |
+
+### Scenario C — Postgres → Postgres
+
+Both tools used 5,000-row write batches, one warmup, and five timed runs.
+Faucet used COPY and Meltano used its default multi-row INSERT loader.
+
+| Tool | Median wall time (s) | Stddev (s) | Rows/s | Peak RSS (MiB) | Rows out |
+|---|---:|---:|---:|---:|---:|
+| faucet-stream (COPY) | 8.54 | 0.246 | 117,147 | 33.8 | 1,000,000 |
+| Meltano (INSERT) | 82.06 | 1.18 | 12,186 | 690.3 | 1,000,000 |
+
 ## Measurement scope
 
 - All three comparisons measure local batch runs with the connector

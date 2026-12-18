@@ -306,6 +306,14 @@ On an Apple M4 Pro, the current CLI processed **1,024,314 CSV rows/s** with
 **18.28 MiB peak RSS** on a one-million-row CSV → JSONL run.
 [Measurement details](BENCHMARKS.md#csv-to-jsonl-on-macos)
 
+The October 16, 2026 comparison ran Faucet v1.14.0 and Meltano 4.4.1 on the same Apple M3 Pro. Each tool wrote one million rows.
+
+| Workload | Faucet v1.14.0 | Meltano 4.4.1 | Throughput ratio |
+|---|---:|---:|---:|
+| CSV → JSONL | 700,574 rows/s, 20.1 MiB | 8,698 rows/s, 818.8 MiB | 80.5× |
+| Postgres → JSONL | 191,124 rows/s | 7,931 rows/s | 24.1× |
+| Postgres → Postgres | 117,147 rows/s (COPY) | 12,186 rows/s (INSERT) | 9.6× |
+
 Run `make bench` to compare Faucet and Meltano on CSV → JSONL on your machine.
 `make bench-postgres` adds PostgreSQL → JSONL and PostgreSQL → PostgreSQL.
 [Benchmark methodology](BENCHMARKS.md#faucet-stream-vs-meltano-singer)
