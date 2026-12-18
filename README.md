@@ -302,27 +302,26 @@ Any source works with any sink through `faucet-core`. The [Connector Hub](https:
 
 ## Performance
 
-The published 1M-row CSV rate fell from **700,574 to 413,787 rows/s** (−40.9%)
-when the benchmark moved from an M3 Pro to a four-vCPU Ubuntu runner.
-Wall time rose 69.0% and peak RSS rose 20.4%. Testing both versions on
-the same M4 Pro measured **877,439 → 1,024,314 rows/s** (+16.7%) and
-0.8% lower peak RSS.
-[Published changes and same-machine results](BENCHMARKS.md#changes-from-the-previous-published-results)
+On an Apple M4 Pro, the current CLI processed **1,024,314 CSV rows/s** with
+**18.28 MiB peak RSS** on a one-million-row CSV → JSONL run.
+[Measurement details](BENCHMARKS.md#csv-to-jsonl-on-macos)
 
-**PostgreSQL → Parquet.** On 10 million rows, the opt-in columnar CLI ran **1.99× as fast** as the default inferred-schema row path (34.14 s vs 67.94 s). Median peak RSS fell from 371.6 MiB to 211.9 MiB. The Parquet output matched across all runs. [Methodology and reproduction](BENCHMARKS.md#postgresql-to-parquet-in-the-production-cli).
+Faucet 1.18.2 from `c5f29d8` and Meltano 4.4.1 ran on the same Apple M4 Pro running OrbStack ARM64 Linux on December 18, 2026. Each workload moved one million rows.
 
-**Faucet-stream vs Meltano 4.4.1.** Each comparison used one of the
-four-vCPU GitHub runners on Ubuntu 24.04 on December 17, 2026. Both tools wrote exactly one million rows.
+| Workload | Faucet 1.18.2 | Meltano 4.4.1 | Throughput ratio |
+|---|---:|---:|---:|
+| CSV → JSONL | 875,296 rows/s, 23.3 MiB | 20,129 rows/s, 339.6 MiB | 43.5× |
+| Postgres → JSONL | 582,887 rows/s, 19.9 MiB | 16,363 rows/s, 351.2 MiB | 35.6× |
+| Postgres → Postgres | 290,091 rows/s (COPY), 40.4 MiB | 13,401 rows/s (INSERT), 489.4 MiB | 21.6× |
 
-| Workload | Main work | faucet | Meltano | Throughput ratio |
-|---|---|---:|---:|---:|
-| CSV → JSONL | parsing and serialization | 413,787 rows/s, 24.2 MiB | 7,230 rows/s, 291.2 MiB | 57.2× |
-| Postgres → JSONL | typed row decoding | 225,723 rows/s | 3,029 rows/s | 74.5× |
-| Postgres → Postgres | destination writes | 128,957 rows/s (COPY) | 3,699 rows/s (INSERT) | 34.9× |
+Run `make bench` to compare Faucet and Meltano on CSV → JSONL on your machine.
+`make bench-postgres` adds PostgreSQL → JSONL and PostgreSQL → PostgreSQL.
+[Benchmark methodology](BENCHMARKS.md#faucet-stream-vs-meltano-singer)
 
-Run `make bench` for CSV → JSONL and `make bench-postgres` for all three
-comparisons.
-[Benchmark results and methods](BENCHMARKS.md)
+On 10 million PostgreSQL rows, the current CLI's opt-in columnar path
+wrote Parquet **2.41× as fast** and used **51.6% less peak RSS** than the
+default row path in OrbStack on an Apple M4 Pro.
+[Production CLI benchmark](BENCHMARKS.md#postgresql-to-parquet-in-the-production-cli)
 
 ## Run it the way you already run things
 
