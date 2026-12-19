@@ -409,25 +409,21 @@ pub(crate) const DELIVERY_ATTEMPTS: i32 = 8;
 pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
     let shutdown = state.shutdown_token();
     let history = state.history();
-    loop {
-        let worked = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return,
-            worked = deliver_next(&state, history.as_ref()) => worked,
-        };
-        if !worked
-            && faucet_core::CallContext::new()
-                .with_cancel(shutdown.clone())
-                .wait(DELIVERY_POLL)
-                .await
-                .is_err()
-        {
-            return;
+    let worker = async {
+        loop {
+            if !deliver_next(&state, history.as_ref()).await {
+                let _ = faucet_core::CallContext::new().wait(DELIVERY_POLL).await;
+            }
         }
-    }
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {}
+        () = worker => {}
+    };
 }
 
-async fn deliver_next(
+pub(crate) async fn deliver_next(
     state: &crate::serve::state::ServerState,
     history: &dyn crate::serve::history::RunHistory,
 ) -> bool {
@@ -706,6 +702,251 @@ mod tests {
             extra_fields: BTreeMap::new(),
             on: Vec::new(),
         }
+    }
+
+    async fn sqlite_worker(
+        dir: &std::path::Path,
+        allow_hosts: Vec<String>,
+    ) -> (
+        crate::serve::state::ServerState,
+        std::sync::Arc<crate::serve::history::sqlite::SqliteHistory>,
+    ) {
+        use crate::serve::{history::sqlite::SqliteHistory, logs::LogHub, state::ServerState};
+
+        let mut config = crate::serve::test_support::test_config();
+        config.callback_allow_hosts = allow_hosts;
+        let history = std::sync::Arc::new(
+            SqliteHistory::connect(
+                &format!("sqlite:{}", dir.join("history.db").display()),
+                Duration::from_secs(300),
+                Duration::from_secs(30),
+                "callback-worker".into(),
+            )
+            .await
+            .unwrap(),
+        );
+        let state = ServerState::new(
+            &config,
+            None,
+            faucet_core::CancellationToken::new(),
+            history.clone(),
+            LogHub::new(),
+            None,
+            #[cfg(feature = "triggers")]
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        (state, history)
+    }
+
+    #[tokio::test]
+    async fn the_worker_records_permanent_delivery_failures() {
+        use crate::serve::history::RunHistory as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, history) = sqlite_worker(dir.path(), Vec::new()).await;
+        let receiver = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&receiver)
+            .await;
+        let body = |url: &str, tenant: Option<String>| {
+            serde_json::to_string(&CompletionDelivery {
+                spec: spec(url),
+                body: Value::Null,
+                tenant,
+            })
+            .unwrap()
+        };
+        let cases = [
+            (
+                "receiver",
+                body(&receiver.uri(), None),
+                0,
+                "callback receiver rejected the event",
+            ),
+            ("damaged", "{".into(), 0, "stored delivery is unreadable"),
+            (
+                "exhausted",
+                body(&receiver.uri(), None),
+                DELIVERY_ATTEMPTS,
+                "delivery attempts exhausted",
+            ),
+            (
+                "policy",
+                body(&receiver.uri(), Some("tenant".into())),
+                0,
+                "callback refused by current policy",
+            ),
+            (
+                "removed",
+                body("https://receiver.example", Some("removed".into())),
+                0,
+                "callback tenant was removed",
+            ),
+        ];
+        for (id, value, attempts, reason) in cases {
+            sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts) VALUES (?, 'pending', 0, ?, ?)")
+                .bind(id)
+                .bind(value)
+                .bind(attempts)
+                .execute(history.pool())
+                .await
+                .unwrap();
+            assert!(deliver_next(&state, history.as_ref()).await);
+            let status = history
+                .completion_callback_status(id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.state, "failed");
+            assert_eq!(status.attempts, attempts + 1);
+            assert_eq!(status.error.as_deref(), Some(reason));
+        }
+        assert!(!deliver_next(&state, history.as_ref()).await);
+        receiver.verify().await;
+    }
+
+    #[tokio::test]
+    async fn the_worker_recovers_from_history_failures_and_exhausted_retries() {
+        use crate::serve::history::RunHistory as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, history) = sqlite_worker(dir.path(), Vec::new()).await;
+        let receiver = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(429))
+            .expect(2)
+            .mount(&receiver)
+            .await;
+
+        let delivery = CompletionDelivery {
+            spec: spec(&receiver.uri()),
+            body: Value::Null,
+            tenant: None,
+        };
+        let body = serde_json::to_string(&delivery).unwrap();
+        sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts) VALUES ('r', 'pending', 0, ?, ?)")
+            .bind(&body)
+            .bind(DELIVERY_ATTEMPTS - 2)
+            .execute(history.pool())
+            .await
+            .unwrap();
+
+        sqlx::query("CREATE TRIGGER fail_claim BEFORE UPDATE ON faucet_serve_completion_callbacks BEGIN SELECT RAISE(FAIL, 'claim failed'); END")
+            .execute(history.pool()).await.unwrap();
+        assert!(!deliver_next(&state, history.as_ref()).await);
+        assert!(receiver.received_requests().await.unwrap().is_empty());
+        sqlx::query("DROP TRIGGER fail_claim")
+            .execute(history.pool())
+            .await
+            .unwrap();
+
+        sqlx::query("CREATE TRIGGER fail_settle BEFORE UPDATE ON faucet_serve_completion_callbacks WHEN NEW.claim IS NULL BEGIN SELECT RAISE(FAIL, 'settlement failed'); END")
+            .execute(history.pool()).await.unwrap();
+        assert!(!deliver_next(&state, history.as_ref()).await);
+        assert!(history.claim_completion_callback().await.unwrap().is_none());
+        sqlx::query("DROP TRIGGER fail_settle")
+            .execute(history.pool())
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE faucet_serve_completion_callbacks SET lease_until = 0")
+            .execute(history.pool())
+            .await
+            .unwrap();
+        assert!(deliver_next(&state, history.as_ref()).await);
+        let status = history
+            .completion_callback_status("r")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, "failed");
+        assert_eq!(status.attempts, DELIVERY_ATTEMPTS);
+        assert_eq!(
+            status.error.as_deref(),
+            Some("callback receiver temporarily unavailable")
+        );
+        receiver.verify().await;
+    }
+
+    #[tokio::test]
+    async fn the_worker_checks_the_tenant_before_delivery() {
+        use crate::serve::history::{RunHistory as _, tenants::TenantRecord};
+
+        let dir = tempfile::tempdir().unwrap();
+        let receiver = wiremock::MockServer::start().await;
+        let (state, history) = sqlite_worker(dir.path(), vec!["127.0.0.1".into()]).await;
+        let now = chrono::Utc::now();
+        history
+            .tenant_upsert(&TenantRecord {
+                id: "tenant".into(),
+                name: None,
+                labels: BTreeMap::new(),
+                limits: Default::default(),
+                notifications: Vec::new(),
+                notifications_sealed: None,
+                suspended: false,
+                created_at: now,
+                updated_at: now,
+                created_by: "admin".into(),
+            })
+            .await
+            .unwrap();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&receiver)
+            .await;
+        let delivery = CompletionDelivery {
+            spec: spec(&receiver.uri()),
+            body: Value::Null,
+            tenant: Some("tenant".into()),
+        };
+        assert!(deliver_persisted(&state, &delivery, "r").await.is_ok());
+        sqlx::query("DROP TABLE faucet_tenants")
+            .execute(history.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            deliver_persisted(&state, &delivery, "r").await,
+            Err(AttemptFailure::Retry("callback history unavailable"))
+        ));
+        receiver.verify().await;
+    }
+
+    #[tokio::test]
+    async fn memory_history_uses_in_process_callbacks() {
+        let state = crate::serve::test_support::test_state();
+        let history = state.history();
+        assert!(!history.durable_completion_callbacks());
+        assert!(history.claim_completion_callback().await.unwrap().is_none());
+        assert!(
+            !history
+                .settle_completion_callback("r", "claim", &CompletionOutcome::Delivered)
+                .await
+                .unwrap()
+        );
+        assert!(
+            history
+                .completion_callback_status("r")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!history.withdraw_pending("r").await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn callback_history_calls_time_out_and_the_worker_can_stop() {
+        let blocked = std::future::pending::<Result<(), crate::serve::history::HistoryError>>();
+        let error = callback_history(blocked).await.unwrap_err();
+        assert!(error.is_pool_timeout());
+
+        let state = crate::serve::test_support::test_state();
+        let worker = tokio::spawn(run_outbox(state.clone()));
+        state.shutdown_token().cancel();
+        worker.await.unwrap();
     }
 
     #[test]

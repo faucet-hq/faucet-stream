@@ -606,4 +606,27 @@ async fn persistent_callback_retries_with_the_same_key_and_reports_delivery() {
         );
     }
     assert_eq!(requests[0].body, requests[1].body);
+
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("history.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("DROP TABLE faucet_serve_completion_callbacks")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after: Value = client
+        .get(format!("{base}/{run_id}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after["status"], "completed", "{after}");
+    assert!(after.get("callback_delivery").is_none(), "{after}");
 }

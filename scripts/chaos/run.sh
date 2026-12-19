@@ -747,7 +747,8 @@ s_restore() {
   restore_stop || return 1
   restore_bind_databases rehearsal_history rehearsal_feeds || return 1
   REPLICAS=1 RESTORE_VAULT=', vaultKey: { existingSecret: faucet-restore-vault }' RESTORE_ARGS=', "--max-concurrent-runs=1"' values_cluster > "${WORK}/values-restore.yaml"
-  helm upgrade faucet "$CHART" -n "$NS" --kube-context "kind-${CLUSTER}" \
+  helm uninstall faucet -n "$NS" --kube-context "kind-${CLUSTER}" --wait >/dev/null || return 1
+  helm install faucet "$CHART" -n "$NS" --kube-context "kind-${CLUSTER}" \
     -f "${WORK}/values-restore.yaml" --wait --timeout 5m >/dev/null || return 1
   TOKEN="$(k get secret faucet-faucet-stream-serve-auth -o jsonpath='{.data.FAUCET_SERVE_AUTH_TOKEN}' | base64 -d)" || return 1
   port="$(any_port)" || return 1

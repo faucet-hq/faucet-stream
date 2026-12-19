@@ -520,19 +520,19 @@ pub const DDL: &[&str] = &[
         lease_expires_at TEXT,\
         cancel_requested TEXT,\
         body TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS faucet_serve_completion_callbacks (
-        run_id TEXT PRIMARY KEY,
-        tenant TEXT,
-        state TEXT NOT NULL,
-        due_at BIGINT NOT NULL,
-        claim TEXT,
-        lease_until BIGINT,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        error TEXT,
+    "CREATE TABLE IF NOT EXISTS faucet_serve_completion_callbacks ( \
+        run_id TEXT PRIMARY KEY, \
+        tenant TEXT, \
+        state TEXT NOT NULL, \
+        due_at BIGINT NOT NULL, \
+        claim TEXT, \
+        lease_until BIGINT, \
+        attempts INTEGER NOT NULL DEFAULT 0, \
+        error TEXT, \
         body TEXT NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS faucet_serve_completion_callbacks_due_idx
+    "CREATE INDEX IF NOT EXISTS faucet_serve_completion_callbacks_due_idx \
         ON faucet_serve_completion_callbacks (state, due_at, run_id)",
-    "CREATE INDEX IF NOT EXISTS faucet_serve_completion_callbacks_tenant_idx
+    "CREATE INDEX IF NOT EXISTS faucet_serve_completion_callbacks_tenant_idx \
         ON faucet_serve_completion_callbacks (tenant)",
     "CREATE INDEX IF NOT EXISTS faucet_serve_runs_submitted_idx \
         ON faucet_serve_runs (submitted_at)",
@@ -957,38 +957,38 @@ impl CallbackStmts {
         };
         Self {
             insert: query(&format!(
-                "INSERT INTO faucet_serve_completion_callbacks (run_id, tenant, state, due_at, body)
+                "INSERT INTO faucet_serve_completion_callbacks (run_id, tenant, state, due_at, body) \
                  VALUES ($1, $2, 'pending', {now}, $3) ON CONFLICT (run_id) DO NOTHING",
             )),
             claim: query(&format!(
-                "UPDATE faucet_serve_completion_callbacks
-                 SET claim = $1, lease_until = {now} + $2,
-                     attempts = CASE WHEN attempts < 0 OR attempts >= $3 THEN $3 + 1 ELSE attempts + 1 END
-                 WHERE run_id = (SELECT run_id FROM faucet_serve_completion_callbacks
-                     WHERE state = 'pending' AND due_at <= {now}
-                       AND (lease_until IS NULL OR lease_until <= {now})
-                     ORDER BY due_at, run_id LIMIT 1)
-                   AND state = 'pending' AND due_at <= {now}
-                   AND (lease_until IS NULL OR lease_until <= {now})
+                "UPDATE faucet_serve_completion_callbacks \
+                 SET claim = $1, lease_until = {now} + $2, \
+                     attempts = CASE WHEN attempts < 0 OR attempts >= $3 THEN $3 + 1 ELSE attempts + 1 END \
+                 WHERE run_id = (SELECT run_id FROM faucet_serve_completion_callbacks \
+                     WHERE state = 'pending' AND due_at <= {now} \
+                       AND (lease_until IS NULL OR lease_until <= {now}) \
+                     ORDER BY due_at, run_id LIMIT 1) \
+                   AND state = 'pending' AND due_at <= {now} \
+                   AND (lease_until IS NULL OR lease_until <= {now}) \
                  RETURNING run_id, body, attempts",
             )),
             settle: query(
-                "UPDATE faucet_serve_completion_callbacks
-                 SET state = $3, due_at = $4, error = $5, claim = NULL, lease_until = NULL,
-                     body = CASE WHEN $3 = 'pending' THEN body ELSE '' END
+                "UPDATE faucet_serve_completion_callbacks \
+                 SET state = $3, due_at = $4, error = $5, claim = NULL, lease_until = NULL, \
+                     body = CASE WHEN $3 = 'pending' THEN body ELSE '' END \
                  WHERE run_id = $1 AND claim = $2",
             ),
             status: query(
-                "SELECT state, attempts, error FROM faucet_serve_completion_callbacks
+                "SELECT state, attempts, error FROM faucet_serve_completion_callbacks \
                  WHERE run_id = $1",
             ),
             purge: query(
-                "DELETE FROM faucet_serve_completion_callbacks
+                "DELETE FROM faucet_serve_completion_callbacks \
                  WHERE state <> 'pending' AND due_at < $1",
             ),
             delete_tenant: query("DELETE FROM faucet_serve_completion_callbacks WHERE tenant = $1"),
             lock_tenant: query(&format!(
-                "SELECT id FROM faucet_tenants WHERE id = $1
+                "SELECT id FROM faucet_tenants WHERE id = $1 \
                  AND EXISTS (SELECT 1 FROM faucet_tenant_runs WHERE tenant = $1 AND run_id = $2){lock}"
             )),
         }

@@ -5578,10 +5578,8 @@ mod tests {
             );
         }
 
-        /// The sweep fires the parent's completion callback when it is the
-        /// one that finalizes it (no shard task finalized it inline).
         #[tokio::test]
-        async fn the_sweep_fires_the_parents_completion_callback() {
+        async fn the_sweep_queues_the_parents_completion_callback() {
             use wiremock::matchers::method;
             use wiremock::{Mock, MockServer, ResponseTemplate};
             let server = MockServer::start().await;
@@ -5614,6 +5612,16 @@ mod tests {
             }
             assert_eq!(sweep_sharded_parents(&state).await.unwrap(), 1);
             assert_eq!(sweep_sharded_parents(&state).await.unwrap(), 0);
+            let history = state.history();
+            let queued = history
+                .completion_callback_status("r")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(queued.state, "pending");
+            assert!(server.received_requests().await.unwrap().is_empty());
+            assert!(crate::serve::callback::deliver_next(&state, history.as_ref()).await);
+            assert!(!crate::serve::callback::deliver_next(&state, history.as_ref()).await);
             server.verify().await;
         }
 

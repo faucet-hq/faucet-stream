@@ -1339,10 +1339,6 @@ pub trait RunHistory: Send + Sync {
         }
     }
 
-    /// Cancel a still-`Pending` (unclaimed) run directly. Returns `true` if it was
-    /// pending and is now `Cancelled`; `false` if it had already been claimed (the
-    /// caller should fall back to [`request_cancel`](Self::request_cancel)).
-    /// Default: `false`.
     fn durable_completion_callbacks(&self) -> bool {
         false
     }
@@ -1373,6 +1369,10 @@ pub trait RunHistory: Send + Sync {
         self.cancel_pending(run_id).await
     }
 
+    /// Cancel a still-`Pending` (unclaimed) run directly. Returns `true` if it was
+    /// pending and is now `Cancelled`; `false` if it had already been claimed (the
+    /// caller should fall back to [`request_cancel`](Self::request_cancel)).
+    /// Default: `false`.
     async fn cancel_pending(&self, run_id: &str) -> Result<bool, HistoryError> {
         let _ = run_id;
         Ok(false)
