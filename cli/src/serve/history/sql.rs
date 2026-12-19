@@ -9858,6 +9858,18 @@ pub(crate) use impl_sql_history;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claim_scan_keeps_the_latest_sixteen_pool_filters() {
+        let mut scan = super::ClaimScan::default();
+        for index in 0..17 {
+            scan.advance(format!(",pool-{index},"), index);
+        }
+        assert_eq!(scan.start(",pool-0,"), None);
+        assert_eq!(scan.start(",pool-1,"), Some(1));
+        assert_eq!(scan.start(",pool-16,"), Some(16));
+        assert_eq!(scan.start(",pool-16,"), None);
+    }
+
     /// #1112: a damaged log-shipping timestamp reads as absent, except
     /// `failing_since`, which reads as the epoch so the failure notification
     /// is still raised; each damaged field is counted.

@@ -3313,6 +3313,7 @@ async fn completion_delivery_and_terminal_status_commit_together() {
     let mut run = rec("pending", RunStatus::Pending, Utc::now());
     run.callback = Some(cb);
     h.upsert(&run).await.unwrap();
+    assert!(!h.cancel_pending("missing").await.unwrap());
     let mut withdrawn = run.clone();
     withdrawn.run_id = "withdrawn".into();
     h.upsert(&withdrawn).await.unwrap();

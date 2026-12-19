@@ -937,6 +937,31 @@ mod tests {
         assert!(!history.withdraw_pending("r").await.unwrap());
     }
 
+    #[tokio::test]
+    async fn unreachable_callback_destinations_are_retryable() {
+        let state = crate::serve::test_support::test_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reset = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        });
+        let delivery = |url: &str| CompletionDelivery {
+            spec: spec(url),
+            body: Value::Null,
+            tenant: None,
+        };
+        assert!(matches!(
+            deliver_persisted(&state, &delivery(&format!("http://{addr}")), "r").await,
+            Err(AttemptFailure::Retry("callback request failed"))
+        ));
+        reset.await.unwrap();
+        assert!(matches!(
+            deliver_persisted(&state, &delivery("http://no-such-host.invalid"), "r").await,
+            Err(AttemptFailure::Retry("callback DNS lookup failed"))
+        ));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn callback_history_calls_time_out_and_the_worker_can_stop() {
         let blocked = std::future::pending::<Result<(), crate::serve::history::HistoryError>>();
@@ -945,6 +970,9 @@ mod tests {
 
         let state = crate::serve::test_support::test_state();
         let worker = tokio::spawn(run_outbox(state.clone()));
+        tokio::task::yield_now().await;
+        tokio::time::advance(DELIVERY_POLL).await;
+        assert!(!worker.is_finished());
         state.shutdown_token().cancel();
         worker.await.unwrap();
     }
