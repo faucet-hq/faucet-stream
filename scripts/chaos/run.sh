@@ -840,37 +840,43 @@ EOF
   psql postgres 'CREATE DATABASE restored_bookmarks' >/dev/null || return 1
   k exec -i deploy/pg -- pg_restore -U postgres --exit-on-error -d restored_bookmarks < "${WORK}/restore-bookmarks.dump" || return 1
   local bookmark_sql="SELECT COALESCE(value->'data'->>'next', value->>'next') FROM faucet_state WHERE COALESCE(value->'data'->>'feed', value->>'feed') IS NOT NULL"
-  [ "$(psql restored_bookmarks "$bookmark_sql")" = 3 ] || return 1
-  [ "$(psql restore_bookmarks "$bookmark_sql")" = 6 ] || return 1
-  [ "$(psql restored_history "SELECT status FROM faucet_serve_runs WHERE run_id = '$pending'")" = pending ] || return 1
-  [ "$(psql restored_history "$connection_sql")" = "$sealed" ] || return 1
+  [ "$(psql restored_bookmarks "$bookmark_sql")" = 3 ] || fail "restored bookmark did not retain position 3" || return 1
+  [ "$(psql restore_bookmarks "$bookmark_sql")" = 6 ] || fail "live bookmark did not advance to position 6" || return 1
+  [ "$(psql restored_history "SELECT status FROM faucet_serve_runs WHERE run_id = '$pending'")" = pending ] \
+    || fail "saved run was not pending in restored history" || return 1
+  [ "$(psql restored_history "$connection_sql")" = "$sealed" ] || fail "sealed connection changed in the restore" || return 1
   restore_bind_databases restored_history restored_feeds || return 1
   k scale deploy/faucet-faucet-stream --replicas="$REPLICAS" >/dev/null || return 1
   k rollout status deploy/faucet-faucet-stream --timeout=300s >/dev/null || return 1
-  port="$(any_port)"
+  port="$(any_port)" || return 1
   restore_wait "$port" 3 paused || return 1
   epoch="$(restore_feed "$port" | jq -er '.epoch')" || return 1
-  [ "$(psql restored_feeds 'SELECT count(*) FROM faucet_feed_events WHERE sealed')" = 3 ] || return 1
-  api "$port" /v1/tenants/restore-tenant/connections/fixture \
-    | jq -e '.name == "fixture" and .status == "active"' >/dev/null || return 1
-  api "$port" /v1/schedules/restore-daily \
-    | jq -e '.name == "restore-daily" and .paused == true' >/dev/null || return 1
-  [ "$(field "$port" "$completed" status)" = completed ] || return 1
+  [ "$(psql restored_feeds 'SELECT count(*) FROM faucet_feed_events WHERE sealed')" = 3 ] \
+    || fail "expected three sealed events in the restored feed store" || return 1
+  api "$port" /v1/tenants/restore-tenant/connections/fixture --fail-with-body \
+    | jq -e '.name == "fixture" and .status == "active"' >/dev/null || fail "restored connection was not active" || return 1
+  api "$port" /v1/schedules/restore-daily --fail-with-body \
+    | jq -e '.schedule | .name == "restore-daily" and .paused == true and .tenants == ["restore-tenant"]' >/dev/null \
+    || fail "restored schedule lost its paused state or tenant" || return 1
+  [ "$(field "$port" "$completed" status)" = completed ] || fail "restored run lost its completed status" || return 1
   api "$port" "/v1/runs/$blocker/cancel" --fail-with-body -X POST >/dev/null || return 1
-  [ "$(wait_terminal "$port" "$pending" 150)" = completed ] || return 1
+  [ "$(wait_terminal "$port" "$pending" 150)" = completed ] || fail "restored pending run did not complete" || return 1
 
   api "$port" "$delivery/resume" -X POST | jq -e '.name == "restore-orders"' >/dev/null || return 1
   restore_wait "$port" 3 held || return 1
-  [ "$(sql "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM restore_out")" = "1:first,2:second,3:third,4:fourth,5:fifth" ] || return 1
-  now_epoch="$(api "$port" "$delivery/recover" -X POST | jq -er 'select(.from == 3 and .to == 3) | .epoch')" || return 1
-  [ "$now_epoch" -gt "$epoch" ] || return 1
+  [ "$(sql "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM restore_out")" = "1:first,2:second,3:third,4:fourth,5:fifth" ] \
+    || fail "destination changed before an operator recovered the held delivery" || return 1
+  now_epoch="$(api "$port" "$delivery/recover" --fail-with-body -X POST | jq -er 'select(.from == 3 and .to == 3) | .epoch')" \
+    || fail "recovery did not keep the restored cursor at position 3" || return 1
+  [ "$now_epoch" -gt "$epoch" ] || fail "recovery did not advance the delivery epoch" || return 1
   restore_wait "$port" 4 ok || return 1
   restore_ingest "$port" "$token" 4 4 fourth || return 1
   restore_ingest "$port" "$token" 5 5 fifth || return 1
   restore_ingest "$port" "$token" 6 6 sixth || return 1
   restore_wait "$port" 7 ok || return 1
-  [ "$(sql "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM restore_out")" = "1:first,2:second,3:third,4:fourth,5:fifth,6:sixth" ] || return 1
-  [ "$(psql restore_bookmarks "$bookmark_sql")" = 7 ] || return 1
+  [ "$(sql "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM restore_out")" = "1:first,2:second,3:third,4:fourth,5:fifth,6:sixth" ] \
+    || fail "destination did not contain the six expected rows" || return 1
+  [ "$(psql restore_bookmarks "$bookmark_sql")" = 7 ] || fail "live bookmark did not reach position 7" || return 1
   recovered_at="$(date +%s)"
   echo "2 post-backup events replayed, 0 unrecoverable acknowledged events, 1 sealed backup event redelivered, 6 exact destination rows, cursor 7, $(( recovered_at - paused_at ))s recovery and $(( recovered_at - started ))s end to end"
 }
