@@ -1976,7 +1976,6 @@ their own endpoint.
 "callback": {
   "url": "https://caller.example/jobs/abc/complete",
   "method": "POST",
-  "headers": { "X-Caller": "orchestrator" },
   "extra_fields": { "job_id": "abc" },
   "on": ["completed", "failed", "cancelled"]
 }
@@ -2010,16 +2009,22 @@ are merged at the top level; a key colliding with any field above is refused wit
 subscribed only to `completed` never fires for a failed or cancelled run, and a
 caller waiting on it will hang.
 
-:::note[Delivery is at-most-once, and best-effort]
-The callback fires from the
-in-process terminal transitions. It is **not** fired when a run is failed by
-lease-expiry orphan recovery, by cluster reclaim-poison, or by the
-sharded-parent completion sweep — those happen inside the history backend.
-So treat a missing callback as **unknown**, never as "still running", and
-reconcile against `GET /v1/runs/{id}`, which is always authoritative. A
-non-2xx response is retried a few times with backoff, then dropped with a
-warning; the run's recorded outcome is never affected.
-:::
+With SQLite or PostgreSQL run history, Faucet saves the delivery in the same
+transaction that records the terminal status. This includes lease-expiry
+recovery and sharded-parent completion. A replica can retry a pending delivery
+after the owner restarts. During a rolling upgrade, replicas on the older
+release still use their in-process delivery behavior.
+
+The receiver gets the same `Idempotency-Key: faucet-run-completion:<run_id>`
+on every attempt. Deduplicate by this key because Faucet may resend a delivery
+if it loses the response or restarts before recording it. HTTP 408, 429,
+5xx and transient connection failures are retried with backoff, up to eight
+attempts. A 2xx response marks delivery complete. Other responses end delivery.
+
+`GET /v1/runs/{id}` can include `callback_delivery` with `state` (`pending`,
+`delivered` or `failed`), `attempts` and an optional `error`. The run status
+remains authoritative. With memory history, delivery runs in-process and
+completes on a best-effort basis.
 
 Refusals (all `422` at submit time, so a bad destination never becomes a silent
 no-op an hour later):

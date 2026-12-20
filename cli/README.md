@@ -597,6 +597,15 @@ cargo install faucet-cli --features serve
 cargo install faucet-cli --features "serve,serve-history-postgres,serve-history-sqlite"
 ```
 
+#### Run completion callbacks
+
+A run or template submission can include a `callback` URL. SQLite and Postgres
+store a pending delivery with the terminal run status and retry temporary
+failures across server restarts. Deduplicate attempts by the
+`Idempotency-Key` header. Inspect `callback_delivery` on `GET /v1/runs/{id}`
+for the latest result. Memory history delivers callbacks on a best-effort
+basis.
+
 #### Optional embedded web console (`serve-ui`)
 
 Build with `serve-ui` to serve a browser-based web console at `/` alongside the

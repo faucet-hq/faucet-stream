@@ -303,7 +303,7 @@ pub async fn upkeep(
                     crate::serve::history::RunStatus::Failed,
                     POOL_UNAVAILABLE,
                 );
-                crate::serve::runner::finalized_elsewhere(&rec).await;
+                crate::serve::runner::finalized_elsewhere(state, &rec).await;
             }
             Ok(false) => {}
             Err(e) => {

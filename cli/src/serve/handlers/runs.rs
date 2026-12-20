@@ -138,9 +138,25 @@ pub async fn get_run_detail(
         .log_export()
         .view(state.history().as_ref(), &rec)
         .await;
+    let callback_delivery = if rec.callback.is_some() && !state.history().degraded() {
+        match state
+            .history()
+            .completion_callback_status(&rec.run_id)
+            .await
+        {
+            Ok(status) => status,
+            Err(error) => {
+                tracing::warn!(run_id = %rec.run_id, %error, "could not read completion callback status");
+                None
+            }
+        }
+    } else {
+        None
+    };
     Ok(Json(RunDetail {
         record: rec,
         log_export,
+        callback_delivery,
     }))
 }
 
@@ -151,6 +167,8 @@ pub struct RunDetail {
     #[serde(flatten)]
     pub record: RunRecord,
     pub log_export: crate::logship::LogExportView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_delivery: Option<crate::serve::callback::CompletionStatus>,
 }
 
 /// `POST /v1/runs/{id}/cancel` → 202 (cancel requested) / 200 (terminal no-op) / 404.

@@ -7,21 +7,10 @@
 //! (`POST /v1/runs`, `POST /v1/templates/{id}/runs`) and is stored on the run
 //! record.
 //!
-//! ## Delivery guarantee: at-most-once
-//!
-//! The callback fires from the in-process terminal transitions — [`fire`] is
-//! called by `runner::finalize`, by `runner::maybe_finalize_parent` (the sharded
-//! parent), and by the pending-cancel handler. It is **not** fired by the
-//! recovery sweeps that live inside the history backend (lease-expiry orphan
-//! recovery, reclaim-poison, the sharded-parent completion sweep), because those
-//! run inside the SQL layer and never see this dispatcher.
-//!
-//! So: if the instance owning a run dies and the run is later failed by lease
-//! recovery, **no callback is delivered**. A caller must therefore treat a
-//! missing callback as "unknown", not as "still running", and reconcile against
-//! `GET /v1/runs/{id}`, which is always authoritative. This is stated in the
-//! HTTP API reference too — it is the one thing that will hang an integration
-//! that assumes otherwise.
+//! Persistent run history records a delivery in the same transaction as the
+//! terminal run state. The background worker claims it under a database lease
+//! and retries transient failures using a stable receiver idempotency key.
+//! Memory history delivers from the process that finalized the run.
 //!
 //! ## Egress
 //!
@@ -223,12 +212,6 @@ pub fn set_allow_hosts(hosts: Vec<String>) {
     let _ = ALLOW_HOSTS.set(hosts);
 }
 
-fn allowlisted(host: &str) -> bool {
-    ALLOW_HOSTS
-        .get()
-        .is_some_and(|hosts| hosts.iter().any(|h| h == host))
-}
-
 /// Cloud instance-metadata addresses outside the link-local ranges: AWS's
 /// IPv6 IMDS endpoint and Alibaba Cloud's.
 const METADATA_IPS: &[std::net::IpAddr] = &[
@@ -356,13 +339,217 @@ pub async fn fire(rec: &RunRecord) {
         Ok(()) => tracing::debug!(run_id = %rec.run_id, "callback delivered"),
         Err(e) => tracing::warn!(
             run_id = %rec.run_id,
-            // The URL can itself embed a token, so redact before logging.
-            url = %crate::secrets::registry::redact(&spec.url),
             error = %e,
             "callback delivery failed; the run outcome is unaffected \
              (reconcile via GET /v1/runs/<id>)"
         ),
     }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CompletionDelivery {
+    pub(crate) spec: CallbackSpec,
+    pub(crate) body: Value,
+    pub(crate) tenant: Option<String>,
+}
+
+impl CompletionDelivery {
+    pub(crate) fn from_run(run: &RunRecord) -> Option<Self> {
+        let spec = run.callback.as_ref()?.clone();
+        if !spec.fires_on(run.status) || !spec.headers.is_empty() {
+            return None;
+        }
+        Some(Self {
+            body: payload(run, &spec),
+            spec,
+            tenant: run.tenant.clone(),
+        })
+    }
+}
+
+pub struct ClaimedCompletion {
+    pub run_id: String,
+    pub claim: String,
+    pub attempts: i32,
+    pub delivery: Result<CompletionDelivery, serde_json::Error>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompletionStatus {
+    pub state: String,
+    pub attempts: i32,
+    pub error: Option<String>,
+}
+
+pub enum CompletionOutcome {
+    Delivered,
+    Retry {
+        delay: Duration,
+        reason: &'static str,
+    },
+    Failed(&'static str),
+}
+
+impl CompletionOutcome {
+    pub(crate) fn fields(&self) -> (&'static str, Duration, Option<&'static str>) {
+        match self {
+            Self::Delivered => ("delivered", Duration::ZERO, None),
+            Self::Retry { delay, reason } => ("pending", *delay, Some(reason)),
+            Self::Failed(reason) => ("failed", Duration::ZERO, Some(reason)),
+        }
+    }
+}
+
+pub(crate) const CLAIM_LEASE_MICROS: i64 = 60_000_000;
+const DELIVERY_DB_TIMEOUT: Duration = Duration::from_secs(5);
+const DELIVERY_DEADLINE: Duration = Duration::from_secs(20);
+const DELIVERY_POLL: Duration = Duration::from_secs(2);
+pub(crate) const DELIVERY_ATTEMPTS: i32 = 8;
+
+pub(crate) async fn run_outbox(state: crate::serve::state::ServerState) {
+    let shutdown = state.shutdown_token();
+    let history = state.history();
+    let worker = async {
+        loop {
+            if !deliver_next(&state, history.as_ref()).await {
+                let _ = faucet_core::CallContext::new().wait(DELIVERY_POLL).await;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {}
+        () = worker => {}
+    };
+}
+
+pub(crate) async fn deliver_next(
+    state: &crate::serve::state::ServerState,
+    history: &dyn crate::serve::history::RunHistory,
+) -> bool {
+    let claim = match callback_history(history.claim_completion_callback()).await {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return false,
+        Err(error) => {
+            tracing::warn!(%error, "could not claim a completion callback");
+            return false;
+        }
+    };
+    let outcome = match claim.delivery {
+        Err(_) => CompletionOutcome::Failed("stored delivery is unreadable"),
+        Ok(ref delivery) if (1..=DELIVERY_ATTEMPTS).contains(&claim.attempts) => {
+            let result = tokio::time::timeout(
+                DELIVERY_DEADLINE,
+                deliver_persisted(state, delivery, &claim.run_id),
+            )
+            .await
+            .unwrap_or(Err(AttemptFailure::Retry("delivery timed out")));
+            match result {
+                Ok(()) => CompletionOutcome::Delivered,
+                Err(AttemptFailure::Permanent(reason)) => CompletionOutcome::Failed(reason),
+                Err(AttemptFailure::Retry(reason)) if claim.attempts == DELIVERY_ATTEMPTS => {
+                    CompletionOutcome::Failed(reason)
+                }
+                Err(AttemptFailure::Retry(reason)) => CompletionOutcome::Retry {
+                    delay: Duration::from_secs(
+                        5 * 2_u64.pow(claim.attempts.saturating_sub(1) as u32),
+                    ),
+                    reason,
+                },
+            }
+        }
+        Ok(_) => CompletionOutcome::Failed("delivery attempts exhausted"),
+    };
+    match callback_history(history.settle_completion_callback(
+        &claim.run_id,
+        &claim.claim,
+        &outcome,
+    ))
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => return true,
+        Err(error) => {
+            tracing::warn!(run_id = %claim.run_id, %error, "could not settle a completion callback");
+            return false;
+        }
+    }
+    let label = match &outcome {
+        CompletionOutcome::Delivered => "delivered",
+        CompletionOutcome::Retry { .. } => "retry",
+        CompletionOutcome::Failed(reason) => {
+            tracing::warn!(run_id = %claim.run_id, %reason, "completion callback delivery failed");
+            "failed"
+        }
+    };
+    metrics::counter!("faucet_serve_callback_attempts_total", "outcome" => label).increment(1);
+    true
+}
+
+async fn callback_history<T>(
+    call: impl Future<Output = Result<T, crate::serve::history::HistoryError>>,
+) -> Result<T, crate::serve::history::HistoryError> {
+    tokio::time::timeout(DELIVERY_DB_TIMEOUT, call)
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::serve::history::HistoryError::PoolTimedOut(
+                "completion callback history operation timed out".into(),
+            ))
+        })
+}
+
+#[derive(Debug)]
+enum AttemptFailure {
+    Retry(&'static str),
+    Permanent(&'static str),
+}
+
+async fn deliver_persisted(
+    state: &crate::serve::state::ServerState,
+    delivery: &CompletionDelivery,
+    event: &str,
+) -> Result<(), AttemptFailure> {
+    let restricted = delivery.tenant.is_some();
+    delivery
+        .spec
+        .validate_for(state.callback_allow_hosts(), restricted)
+        .map_err(|_| AttemptFailure::Permanent("callback refused by current policy"))?;
+    if let Some(tenant) = &delivery.tenant {
+        match state.history().tenant_get(tenant).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(AttemptFailure::Permanent("callback tenant was removed")),
+            Err(_) => return Err(AttemptFailure::Retry("callback history unavailable")),
+        }
+    }
+    let (client, method) =
+        delivery_client(&delivery.spec, restricted, state.callback_allow_hosts())
+            .await
+            .map_err(|e| match e {
+                ClientFailure::Dns => AttemptFailure::Retry("callback DNS lookup failed"),
+                ClientFailure::Setup(_) => {
+                    AttemptFailure::Permanent("callback destination refused")
+                }
+            })?;
+    let response = request(&client, method, &delivery.spec, &delivery.body)
+        .header("Idempotency-Key", format!("faucet-run-completion:{event}"))
+        .send()
+        .await
+        .map_err(|_| AttemptFailure::Retry("callback request failed"))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    if status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err(AttemptFailure::Retry(
+            "callback receiver temporarily unavailable",
+        ));
+    }
+    Err(AttemptFailure::Permanent(
+        "callback receiver rejected the event",
+    ))
 }
 
 /// Resolve the callback host and refuse it when any address is link-local
@@ -375,19 +562,24 @@ pub async fn fire(rec: &RunRecord) {
 async fn checked_addrs(
     url: &reqwest::Url,
     restricted: bool,
-) -> Result<Vec<std::net::SocketAddr>, String> {
-    let host = url.host_str().ok_or("callback.url has no host")?;
+    allow_hosts: &[String],
+) -> Result<Vec<std::net::SocketAddr>, ClientFailure> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| ClientFailure::Setup("callback.url has no host".into()))?;
     let port = url.port_or_known_default().unwrap_or(443);
-    if allowlisted(host) {
+    if allow_hosts.iter().any(|allowed| allowed == host) {
         return Ok(Vec::new());
     }
     if is_link_local(host) {
-        return Err(format!("callback host `{host}` is link-local; refused"));
+        return Err(ClientFailure::Setup(format!(
+            "callback host `{host}` is link-local; refused"
+        )));
     }
     if restricted && is_internal(host) {
-        return Err(format!(
+        return Err(ClientFailure::Setup(format!(
             "callback host `{host}` is a loopback / private address; refused"
-        ));
+        )));
     }
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if bare.parse::<std::net::IpAddr>().is_ok() {
@@ -395,28 +587,39 @@ async fn checked_addrs(
     }
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare, port))
         .await
-        .map_err(|e| format!("resolving callback host `{host}`: {e}"))?
+        .map_err(|_| ClientFailure::Dns)?
         .collect();
     if let Some(bad) = addrs.iter().find(|a| is_link_local_ip(a.ip())) {
-        return Err(format!(
+        return Err(ClientFailure::Setup(format!(
             "callback host `{host}` resolves to the link-local address {}; refused",
             bad.ip()
-        ));
+        )));
     }
     if restricted && let Some(bad) = addrs.iter().find(|a| is_internal_ip(a.ip())) {
-        return Err(format!(
+        return Err(ClientFailure::Setup(format!(
             "callback host `{host}` resolves to the loopback / private address {}; refused",
             bad.ip()
-        ));
+        )));
     }
     Ok(addrs)
 }
 
-/// One bounded, retried delivery attempt sequence.
-async fn deliver(spec: &CallbackSpec, body: &Value, restricted: bool) -> Result<(), String> {
-    let url =
-        reqwest::Url::parse(&spec.url).map_err(|e| format!("callback.url is not valid: {e}"))?;
-    let pinned = checked_addrs(&url, restricted).await?;
+#[derive(Debug, thiserror::Error)]
+enum ClientFailure {
+    #[error("resolving callback host failed")]
+    Dns,
+    #[error("{0}")]
+    Setup(String),
+}
+
+async fn delivery_client(
+    spec: &CallbackSpec,
+    restricted: bool,
+    allow_hosts: &[String],
+) -> Result<(reqwest::Client, reqwest::Method), ClientFailure> {
+    let url = reqwest::Url::parse(&spec.url)
+        .map_err(|e| ClientFailure::Setup(format!("callback.url is not valid: {e}")))?;
+    let pinned = checked_addrs(&url, restricted, allow_hosts).await?;
     let mut builder = faucet_core::http::Client::builder()
         .timeout(ATTEMPT_TIMEOUT)
         // A redirect would leave the checked host.
@@ -429,20 +632,40 @@ async fn deliver(spec: &CallbackSpec, body: &Value, restricted: bool) -> Result<
     }
     let client = builder
         .build_reqwest()
-        .map_err(|e| format!("building callback client: {e}"))?;
+        .map_err(|e| ClientFailure::Setup(format!("building callback client: {e}")))?;
     let method = reqwest::Method::from_bytes(spec.method.as_bytes())
-        .map_err(|_| format!("invalid method `{}`", spec.method))?;
+        .map_err(|_| ClientFailure::Setup(format!("invalid method `{}`", spec.method)))?;
 
+    Ok((client, method))
+}
+
+fn request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    spec: &CallbackSpec,
+    body: &Value,
+) -> reqwest::RequestBuilder {
+    let mut req = client
+        .request(method, &spec.url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .json(body);
+    for (k, v) in &spec.headers {
+        req = req.header(k, v);
+    }
+    req
+}
+
+async fn deliver(spec: &CallbackSpec, body: &Value, restricted: bool) -> Result<(), String> {
+    let (client, method) = delivery_client(
+        spec,
+        restricted,
+        ALLOW_HOSTS.get().map_or(&[], Vec::as_slice),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     let mut last = String::new();
     for attempt in 1..=MAX_ATTEMPTS {
-        let mut req = client
-            .request(method.clone(), &spec.url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .json(body);
-        for (k, v) in &spec.headers {
-            req = req.header(k, v);
-        }
-        match req.send().await {
+        match request(&client, method.clone(), spec, body).send().await {
             Ok(resp) if resp.status().is_success() => return Ok(()),
             Ok(resp) => {
                 let status = resp.status();
@@ -481,6 +704,279 @@ mod tests {
         }
     }
 
+    async fn sqlite_worker(
+        dir: &std::path::Path,
+        allow_hosts: Vec<String>,
+    ) -> (
+        crate::serve::state::ServerState,
+        std::sync::Arc<crate::serve::history::sqlite::SqliteHistory>,
+    ) {
+        use crate::serve::{history::sqlite::SqliteHistory, logs::LogHub, state::ServerState};
+
+        let mut config = crate::serve::test_support::test_config();
+        config.callback_allow_hosts = allow_hosts;
+        let history = std::sync::Arc::new(
+            SqliteHistory::connect(
+                &format!("sqlite:{}", dir.join("history.db").display()),
+                Duration::from_secs(300),
+                Duration::from_secs(30),
+                "callback-worker".into(),
+            )
+            .await
+            .unwrap(),
+        );
+        let state = ServerState::new(
+            &config,
+            None,
+            faucet_core::CancellationToken::new(),
+            history.clone(),
+            LogHub::new(),
+            None,
+            #[cfg(feature = "triggers")]
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        (state, history)
+    }
+
+    #[tokio::test]
+    async fn the_worker_records_permanent_delivery_failures() {
+        use crate::serve::history::RunHistory as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, history) = sqlite_worker(dir.path(), Vec::new()).await;
+        let receiver = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(400))
+            .expect(1)
+            .mount(&receiver)
+            .await;
+        let body = |url: &str, tenant: Option<String>| {
+            serde_json::to_string(&CompletionDelivery {
+                spec: spec(url),
+                body: Value::Null,
+                tenant,
+            })
+            .unwrap()
+        };
+        let cases = [
+            (
+                "receiver",
+                body(&receiver.uri(), None),
+                0,
+                "callback receiver rejected the event",
+            ),
+            ("damaged", "{".into(), 0, "stored delivery is unreadable"),
+            (
+                "exhausted",
+                body(&receiver.uri(), None),
+                DELIVERY_ATTEMPTS,
+                "delivery attempts exhausted",
+            ),
+            (
+                "policy",
+                body(&receiver.uri(), Some("tenant".into())),
+                0,
+                "callback refused by current policy",
+            ),
+            (
+                "removed",
+                body("https://receiver.example", Some("removed".into())),
+                0,
+                "callback tenant was removed",
+            ),
+        ];
+        for (id, value, attempts, reason) in cases {
+            sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts) VALUES (?, 'pending', 0, ?, ?)")
+                .bind(id)
+                .bind(value)
+                .bind(attempts)
+                .execute(history.pool())
+                .await
+                .unwrap();
+            assert!(deliver_next(&state, history.as_ref()).await);
+            let status = history
+                .completion_callback_status(id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.state, "failed");
+            assert_eq!(status.attempts, attempts + 1);
+            assert_eq!(status.error.as_deref(), Some(reason));
+        }
+        assert!(!deliver_next(&state, history.as_ref()).await);
+        receiver.verify().await;
+    }
+
+    #[tokio::test]
+    async fn the_worker_recovers_from_history_failures_and_exhausted_retries() {
+        use crate::serve::history::RunHistory as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, history) = sqlite_worker(dir.path(), Vec::new()).await;
+        let receiver = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(429))
+            .expect(2)
+            .mount(&receiver)
+            .await;
+
+        let delivery = CompletionDelivery {
+            spec: spec(&receiver.uri()),
+            body: Value::Null,
+            tenant: None,
+        };
+        let body = serde_json::to_string(&delivery).unwrap();
+        sqlx::query("INSERT INTO faucet_serve_completion_callbacks (run_id, state, due_at, body, attempts) VALUES ('r', 'pending', 0, ?, ?)")
+            .bind(&body)
+            .bind(DELIVERY_ATTEMPTS - 2)
+            .execute(history.pool())
+            .await
+            .unwrap();
+
+        sqlx::query("CREATE TRIGGER fail_claim BEFORE UPDATE ON faucet_serve_completion_callbacks BEGIN SELECT RAISE(FAIL, 'claim failed'); END")
+            .execute(history.pool()).await.unwrap();
+        assert!(!deliver_next(&state, history.as_ref()).await);
+        assert!(receiver.received_requests().await.unwrap().is_empty());
+        sqlx::query("DROP TRIGGER fail_claim")
+            .execute(history.pool())
+            .await
+            .unwrap();
+
+        sqlx::query("CREATE TRIGGER fail_settle BEFORE UPDATE ON faucet_serve_completion_callbacks WHEN NEW.claim IS NULL BEGIN SELECT RAISE(FAIL, 'settlement failed'); END")
+            .execute(history.pool()).await.unwrap();
+        assert!(!deliver_next(&state, history.as_ref()).await);
+        assert!(history.claim_completion_callback().await.unwrap().is_none());
+        sqlx::query("DROP TRIGGER fail_settle")
+            .execute(history.pool())
+            .await
+            .unwrap();
+
+        sqlx::query("UPDATE faucet_serve_completion_callbacks SET lease_until = 0")
+            .execute(history.pool())
+            .await
+            .unwrap();
+        assert!(deliver_next(&state, history.as_ref()).await);
+        let status = history
+            .completion_callback_status("r")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, "failed");
+        assert_eq!(status.attempts, DELIVERY_ATTEMPTS);
+        assert_eq!(
+            status.error.as_deref(),
+            Some("callback receiver temporarily unavailable")
+        );
+        receiver.verify().await;
+    }
+
+    #[tokio::test]
+    async fn the_worker_checks_the_tenant_before_delivery() {
+        use crate::serve::history::{RunHistory as _, tenants::TenantRecord};
+
+        let dir = tempfile::tempdir().unwrap();
+        let receiver = wiremock::MockServer::start().await;
+        let (state, history) = sqlite_worker(dir.path(), vec!["127.0.0.1".into()]).await;
+        let now = chrono::Utc::now();
+        history
+            .tenant_upsert(&TenantRecord {
+                id: "tenant".into(),
+                name: None,
+                labels: BTreeMap::new(),
+                limits: Default::default(),
+                notifications: Vec::new(),
+                notifications_sealed: None,
+                suspended: false,
+                created_at: now,
+                updated_at: now,
+                created_by: "admin".into(),
+            })
+            .await
+            .unwrap();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&receiver)
+            .await;
+        let delivery = CompletionDelivery {
+            spec: spec(&receiver.uri()),
+            body: Value::Null,
+            tenant: Some("tenant".into()),
+        };
+        assert!(deliver_persisted(&state, &delivery, "r").await.is_ok());
+        sqlx::query("DROP TABLE faucet_tenants")
+            .execute(history.pool())
+            .await
+            .unwrap();
+        assert!(matches!(
+            deliver_persisted(&state, &delivery, "r").await,
+            Err(AttemptFailure::Retry("callback history unavailable"))
+        ));
+        receiver.verify().await;
+    }
+
+    #[tokio::test]
+    async fn memory_history_uses_in_process_callbacks() {
+        let state = crate::serve::test_support::test_state();
+        let history = state.history();
+        assert!(!history.durable_completion_callbacks());
+        assert!(history.claim_completion_callback().await.unwrap().is_none());
+        assert!(
+            !history
+                .settle_completion_callback("r", "claim", &CompletionOutcome::Delivered)
+                .await
+                .unwrap()
+        );
+        assert!(
+            history
+                .completion_callback_status("r")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!history.withdraw_pending("r").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn unreachable_callback_destinations_are_retryable() {
+        let state = crate::serve::test_support::test_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reset = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        });
+        let delivery = |url: &str| CompletionDelivery {
+            spec: spec(url),
+            body: Value::Null,
+            tenant: None,
+        };
+        assert!(matches!(
+            deliver_persisted(&state, &delivery(&format!("http://{addr}")), "r").await,
+            Err(AttemptFailure::Retry("callback request failed"))
+        ));
+        reset.await.unwrap();
+        assert!(matches!(
+            deliver_persisted(&state, &delivery("http://no-such-host.invalid"), "r").await,
+            Err(AttemptFailure::Retry("callback DNS lookup failed"))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn callback_history_calls_time_out_and_the_worker_can_stop() {
+        let blocked = std::future::pending::<Result<(), crate::serve::history::HistoryError>>();
+        let error = callback_history(blocked).await.unwrap_err();
+        assert!(error.is_pool_timeout());
+
+        let state = crate::serve::test_support::test_state();
+        let worker = tokio::spawn(run_outbox(state.clone()));
+        tokio::task::yield_now().await;
+        tokio::time::advance(DELIVERY_POLL).await;
+        assert!(!worker.is_finished());
+        state.shutdown_token().cancel();
+        worker.await.unwrap();
+    }
+
     #[test]
     fn mapped_ipv6_metadata_addresses_are_refused() {
         for u in [
@@ -496,28 +992,40 @@ mod tests {
 
     #[tokio::test]
     async fn delivery_resolves_and_checks_every_address() {
-        let ok = checked_addrs(&reqwest::Url::parse("http://localhost:9/x").unwrap(), false)
-            .await
-            .unwrap();
+        let ok = checked_addrs(
+            &reqwest::Url::parse("http://localhost:9/x").unwrap(),
+            false,
+            &[],
+        )
+        .await
+        .unwrap();
         assert!(!ok.is_empty());
         assert!(ok.iter().all(|a| a.port() == 9));
-        let literal = checked_addrs(&reqwest::Url::parse("http://127.0.0.1:9/").unwrap(), false)
-            .await
-            .unwrap();
+        let literal = checked_addrs(
+            &reqwest::Url::parse("http://127.0.0.1:9/").unwrap(),
+            false,
+            &[],
+        )
+        .await
+        .unwrap();
         assert!(literal.is_empty(), "an IP literal needs no pinning");
         let err = checked_addrs(
             &reqwest::Url::parse("http://169.254.169.254/").unwrap(),
             false,
+            &[],
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("link-local"), "{err}");
         let err = checked_addrs(
             &reqwest::Url::parse("http://no-such-host.invalid/").unwrap(),
             false,
+            &[],
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("resolving"), "{err}");
     }
 
@@ -570,12 +1078,15 @@ mod tests {
     #[tokio::test]
     async fn a_tenant_delivery_refuses_names_resolving_to_the_servers_network() {
         let url = reqwest::Url::parse("http://localhost:9/x").unwrap();
-        let err = checked_addrs(&url, true).await.unwrap_err();
+        let err = checked_addrs(&url, true, &[])
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("loopback / private"), "{err}");
         let url = reqwest::Url::parse("http://127.0.0.1:9/x").unwrap();
-        assert!(checked_addrs(&url, true).await.is_err());
+        assert!(checked_addrs(&url, true, &[]).await.is_err());
         let rec_url = reqwest::Url::parse("http://[fd00:ec2::254]/x").unwrap();
-        assert!(checked_addrs(&rec_url, false).await.is_err());
+        assert!(checked_addrs(&rec_url, false, &[]).await.is_err());
     }
 
     #[test]
