@@ -60,7 +60,7 @@ pub fn dataset_like(id: &str) -> String {
 /// in `faucet_serve_schema`. A database stamped with a newer version is
 /// refused at startup instead of being written by code that does not know
 /// its columns.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// The oldest binary schema version that can still read a database this
 /// binary writes, kept as the `min_readable` row of `faucet_serve_schema`.
@@ -86,7 +86,81 @@ pub const ADDED_COLUMNS: &[(u32, &str, &str)] = &[
     (8, "faucet_serve_runs", "submitted_by"),
     (9, "faucet_serve_instance_caps", "capabilities"),
     (10, "faucet_serve_instance_caps", "clock_offset_ms"),
+    (11, "faucet_serve_runs", "tenant_admitted"),
 ];
+
+pub(crate) const PG_ADMISSION_FENCE: &[&str] = &[
+    "CREATE OR REPLACE FUNCTION faucet_require_tenant_admission() RETURNS trigger \
+     LANGUAGE plpgsql AS $$ BEGIN \
+       IF NEW.tenant_admitted IS DISTINCT FROM '1' \
+          AND NEW.status IN ('queued','pending','running','sharded') \
+          AND NEW.body::jsonb->>'tenant' IS NOT NULL THEN \
+         RAISE EXCEPTION 'tenant run requires atomic admission, upgrade the submitting server'; \
+       END IF; RETURN NEW; END; $$",
+    "CREATE TRIGGER faucet_require_tenant_admission AFTER INSERT ON faucet_serve_runs \
+     FOR EACH ROW EXECUTE FUNCTION faucet_require_tenant_admission()",
+];
+
+pub(crate) const SQLITE_ADMISSION_FENCE: &[&str] = &[
+    "CREATE TRIGGER faucet_require_tenant_admission AFTER INSERT ON faucet_serve_runs \
+     WHEN NEW.tenant_admitted IS NOT '1' AND NEW.status IN ('queued','pending','running','sharded') \
+          AND json_extract(NEW.body, '$.tenant') IS NOT NULL \
+     BEGIN SELECT RAISE(ABORT, 'tenant run requires atomic admission, upgrade the submitting server'); END",
+];
+
+macro_rules! install_admission_fence {
+    ($pool:expr) => {{
+        use $crate::serve::history::sql;
+        use sqlx::Row as _;
+        let dialect = sql::dialect_of(&*$pool);
+        let (begin, installed, ddl, link) = match dialect {
+            sql::Dialect::Postgres => (
+                "BEGIN ISOLATION LEVEL READ COMMITTED",
+                "SELECT 1 FROM pg_trigger WHERE tgrelid = 'faucet_serve_runs'::regclass AND tgname = 'faucet_require_tenant_admission'",
+                sql::PG_ADMISSION_FENCE,
+                "INSERT INTO faucet_tenant_runs (run_id, tenant) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+            ),
+            sql::Dialect::Sqlite => (
+                "BEGIN IMMEDIATE",
+                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'faucet_require_tenant_admission'",
+                sql::SQLITE_ADMISSION_FENCE,
+                "INSERT INTO faucet_tenant_runs (run_id, tenant) VALUES (?,?) ON CONFLICT DO NOTHING",
+            ),
+        };
+        let context = |e| sql::classify_backend_error_with_context("installing tenant admission fence", e);
+        if sqlx::query(installed).fetch_optional($pool).await.map_err(context)?.is_none() {
+            let mut tx = $pool.begin_with(begin).await.map_err(context)?;
+            if sqlx::query(installed).fetch_optional(&mut *tx).await.map_err(context)?.is_none() {
+                for statement in ddl {
+                    sqlx::query(statement).execute(&mut *tx).await.map_err(context)?;
+                }
+                let mark = sql::bind_mark(&*$pool, 1);
+                let unlinked = format!(
+                    "SELECT r.run_id, r.body FROM faucet_serve_runs r \
+                     WHERE r.run_id > {mark} AND r.status IN ('queued','pending','running','sharded') \
+                       AND NOT EXISTS (SELECT 1 FROM faucet_tenant_runs t WHERE t.run_id = r.run_id) \
+                     ORDER BY r.run_id LIMIT 500"
+                );
+                let mut after = String::new();
+                loop {
+                    let rows = sqlx::query(&unlinked).bind(&after).fetch_all(&mut *tx).await.map_err(context)?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    for row in rows {
+                        after = row.try_get("run_id").map_err(context)?;
+                        let body: String = row.try_get("body").map_err(context)?;
+                        if let Some(tenant) = sql::body_tenant(&body) {
+                            sqlx::query(link).bind(&after).bind(tenant).execute(&mut *tx).await.map_err(context)?;
+                        }
+                    }
+                }
+            }
+            tx.commit().await.map_err(context)?;
+        }
+    }};
+}
+pub(crate) use install_admission_fence;
 
 /// The columns of a `faucet_serve_log_ship` row, in [`decode_log_ship`] order.
 pub const LOG_SHIP_SELECT: &str = "SELECT run_id, total_seq, delivered_seq, delivered_at, \
@@ -294,6 +368,7 @@ macro_rules! migrate {
                     return Err(ctx(&format!("adding {table}.{column}"), e));
                 }
             }
+            $crate::serve::history::sql::install_admission_fence!($pool);
             if found < 2 {
                 let rows = sqlx::query(
                     "SELECT run_id, row_id, body FROM faucet_usage WHERE tenant IS NULL",
@@ -1229,11 +1304,15 @@ pub struct Stmts {
     pub change_delete: String,
     pub usage_delete_run: String,
     pub usage_delete_tenant: String,
+    pub tenant_insert_new: String,
     pub tenant_upsert: String,
     /// Replace a tenant's body only while it still equals the expected one.
     /// Params: updated_at, new body, id, expected body.
     pub tenant_replace: String,
     pub tenant_select: String,
+    pub tenant_admission_lock: String,
+    pub tenant_mark_deleting: String,
+    pub tenant_admission_count: String,
     pub tenant_list: String,
     pub tenant_delete: String,
     pub tenant_delete_connections: String,
@@ -1916,8 +1995,8 @@ impl Stmts {
                 .into(),
             insert_new: "INSERT INTO faucet_serve_runs \
                 (run_id,name,status,submitted_at,finished_at,idempotency_key,owner,lease_expires_at,body,pool,\
-                submitted_by) \
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (run_id) DO NOTHING"
+                submitted_by,tenant_admitted) \
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (run_id) DO NOTHING"
                 .into(),
             update_run: "UPDATE faucet_serve_runs SET name=$2,status=$3,submitted_at=$4,\
                 finished_at=$5,idempotency_key=$6,owner=$7,lease_expires_at=$8,body=$9,pool=$10,\
@@ -2344,6 +2423,8 @@ impl Stmts {
             change_delete: "DELETE FROM faucet_serve_changes WHERE id=$1".into(),
             usage_delete_run: "DELETE FROM faucet_usage WHERE run_id=$1".into(),
             usage_delete_tenant: "DELETE FROM faucet_usage WHERE tenant=$1".into(),
+            tenant_insert_new: "INSERT INTO faucet_tenants (id, updated_at, body) \
+                VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING".into(),
             tenant_upsert: "INSERT INTO faucet_tenants (id, updated_at, body) \
                 VALUES ($1,$2,$3) \
                 ON CONFLICT (id) DO UPDATE SET updated_at=excluded.updated_at, body=excluded.body"
@@ -2352,6 +2433,9 @@ impl Stmts {
                 WHERE id=$3 AND body=$4"
                 .into(),
             tenant_select: "SELECT body FROM faucet_tenants WHERE id=$1".into(),
+            tenant_admission_lock: "SELECT body FROM faucet_tenants WHERE id=$1 FOR UPDATE".into(),
+            tenant_mark_deleting: "UPDATE faucet_tenants SET body=$1 WHERE id=$2".into(),
+            tenant_admission_count: tenant_admission_count("$1", "$2"),
             tenant_list: "SELECT body FROM faucet_tenants ORDER BY id".into(),
             tenant_delete: "DELETE FROM faucet_tenants WHERE id=$1".into(),
             tenant_delete_connections: "DELETE FROM faucet_tenant_connections WHERE tenant=$1"
@@ -2714,8 +2798,8 @@ impl Stmts {
                 .into(),
             insert_new: "INSERT INTO faucet_serve_runs \
                 (run_id,name,status,submitted_at,finished_at,idempotency_key,owner,lease_expires_at,body,pool,\
-                submitted_by) \
-                VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (run_id) DO NOTHING"
+                submitted_by,tenant_admitted) \
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (run_id) DO NOTHING"
                 .into(),
             update_run: "UPDATE faucet_serve_runs SET name=?2,status=?3,submitted_at=?4,\
                 finished_at=?5,idempotency_key=?6,owner=?7,lease_expires_at=?8,body=?9,pool=?10,\
@@ -3134,6 +3218,8 @@ impl Stmts {
             change_delete: "DELETE FROM faucet_serve_changes WHERE id=?".into(),
             usage_delete_run: "DELETE FROM faucet_usage WHERE run_id=?".into(),
             usage_delete_tenant: "DELETE FROM faucet_usage WHERE tenant=?".into(),
+            tenant_insert_new: "INSERT INTO faucet_tenants (id, updated_at, body) \
+                VALUES (?,?,?) ON CONFLICT (id) DO NOTHING".into(),
             tenant_upsert: "INSERT INTO faucet_tenants (id, updated_at, body) \
                 VALUES (?,?,?) \
                 ON CONFLICT (id) DO UPDATE SET updated_at=excluded.updated_at, body=excluded.body"
@@ -3142,6 +3228,9 @@ impl Stmts {
                 WHERE id=? AND body=?"
                 .into(),
             tenant_select: "SELECT body FROM faucet_tenants WHERE id=?".into(),
+            tenant_admission_lock: "SELECT body FROM faucet_tenants WHERE id=?".into(),
+            tenant_mark_deleting: "UPDATE faucet_tenants SET body=? WHERE id=?".into(),
+            tenant_admission_count: tenant_admission_count("?", "?"),
             tenant_list: "SELECT body FROM faucet_tenants ORDER BY id".into(),
             tenant_delete: "DELETE FROM faucet_tenants WHERE id=?".into(),
             tenant_delete_connections: "DELETE FROM faucet_tenant_connections WHERE tenant=?"
@@ -4162,6 +4251,15 @@ pub fn transience_of_code(code: Option<&str>) -> Transience {
     Transience::Unknown
 }
 
+fn tenant_admission_count(tenant: &str, limit: &str) -> String {
+    format!(
+        "SELECT COUNT(*) AS active FROM (SELECT 1 FROM faucet_tenant_runs t \
+         JOIN faucet_serve_runs r ON r.run_id = t.run_id \
+         WHERE t.tenant = {tenant} AND r.status IN ('queued','pending','running','sharded') \
+         LIMIT {limit}) AS active_runs"
+    )
+}
+
 pub fn encode_body(rec: &RunRecord) -> Result<String, HistoryError> {
     serde_json::to_string(rec).map_err(|e| HistoryError::Backend(format!("encode run record: {e}")))
 }
@@ -4276,6 +4374,132 @@ macro_rules! impl_sql_history {
                     .map_err(backend)?;
                 let us: i64 = row.try_get("now_us").map_err(backend)?;
                 $crate::serve::history::sql::from_epoch_micros(us)
+            }
+
+            async fn admission_now(
+                &self,
+                tx: &mut sqlx::Transaction<'_, <$pool as $crate::serve::history::sql::PoolDb>::Db>,
+            ) -> Result<chrono::DateTime<chrono::Utc>, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                use sqlx::Row as _;
+                let backend = sql::classify_backend_error;
+                let row = sqlx::query(&self.stmts.db_now)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_err(backend)?;
+                sql::from_epoch_micros(row.try_get("now_us").map_err(backend)?)
+            }
+
+            async fn claim_run_key(
+                &self,
+                tx: &mut sqlx::Transaction<'_, <$pool as $crate::serve::history::sql::PoolDb>::Db>,
+                key: &$crate::serve::history::RunAdmissionKey<'_>,
+                run_id: &str,
+                now: chrono::DateTime<chrono::Utc>,
+                replay_only: bool,
+            ) -> Result<Option<$crate::serve::history::Claim>, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::{Claim, sql};
+                use sqlx::Row as _;
+                let backend = sql::classify_backend_error;
+                let now_s = sql::fmt_ts(now);
+                for _ in 0..sql::CLAIM_ATTEMPTS {
+                    if !replay_only {
+                        let inserted = sqlx::query(&self.stmts.insert_idem)
+                            .bind(key.key)
+                            .bind(run_id)
+                            .bind(key.fingerprint)
+                            .bind(&now_s)
+                            .execute(&mut **tx)
+                            .await
+                            .map_err(backend)?
+                            .rows_affected();
+                        if inserted == 1 {
+                            return Ok(Some(Claim::Fresh));
+                        }
+                    }
+                    let Some(row) = sqlx::query(&self.stmts.select_idem)
+                        .bind(key.key)
+                        .fetch_optional(&mut **tx)
+                        .await
+                        .map_err(backend)?
+                    else {
+                        if replay_only {
+                            return Ok(None);
+                        }
+                        continue;
+                    };
+                    let claimed_at: String = row.try_get("claimed_at").map_err(backend)?;
+                    if sql::is_expired(&claimed_at, now, key.window) {
+                        if replay_only {
+                            return Ok(None);
+                        }
+                        let took = sqlx::query(&self.stmts.takeover_idem)
+                            .bind(run_id)
+                            .bind(key.fingerprint)
+                            .bind(&now_s)
+                            .bind(key.key)
+                            .bind(&claimed_at)
+                            .execute(&mut **tx)
+                            .await
+                            .map_err(backend)?
+                            .rows_affected();
+                        if took == 1 {
+                            return Ok(Some(Claim::Fresh));
+                        }
+                        continue;
+                    }
+                    let stored: String = row.try_get("fingerprint").map_err(backend)?;
+                    return Ok(Some(if key.matches(&stored) {
+                        Claim::Replay(row.try_get("run_id").map_err(backend)?)
+                    } else {
+                        Claim::Conflict
+                    }));
+                }
+                Ok(Some(Claim::Conflict))
+            }
+
+            async fn insert_run_in(
+                &self,
+                tx: &mut sqlx::Transaction<'_, <$pool as $crate::serve::history::sql::PoolDb>::Db>,
+                rec: &$crate::serve::history::RunRecord,
+                now: chrono::DateTime<chrono::Utc>,
+                admitted: bool,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                let body = sql::encode_body(rec)?;
+                let submitted = sql::fmt_ts(rec.submitted_at);
+                let finished = rec.finished_at.map(sql::fmt_ts);
+                let lease = sql::fmt_ts(now + self.lease_ttl);
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let done = sqlx::query(&self.stmts.insert_new)
+                    .bind(&rec.run_id)
+                    .bind(rec.name.as_deref())
+                    .bind(rec.status.as_str())
+                    .bind(&submitted)
+                    .bind(finished.as_deref())
+                    .bind(rec.idempotency_key.as_deref())
+                    .bind(&self.instance_id)
+                    .bind(&lease)
+                    .bind(&body)
+                    .bind(&rec.pool)
+                    .bind(rec.submitted_by.as_deref())
+                    .bind(admitted.then_some("1"))
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(backend)?;
+                let inserted = done.rows_affected() == 1;
+                if inserted {
+                    for (k, v) in &rec.labels {
+                        sqlx::query(&self.stmts.run_label_insert)
+                            .bind(&rec.run_id)
+                            .bind(k)
+                            .bind(v)
+                            .execute(&mut **tx)
+                            .await
+                            .map_err(backend)?;
+                    }
+                }
+                Ok(inserted)
             }
 
             async fn begin_terminal(
@@ -4574,6 +4798,85 @@ macro_rules! impl_sql_history {
                 }))
             }
 
+            fn admission_begin(&self) -> &'static str {
+                use $crate::serve::history::sql::{Dialect, dialect_of};
+                match dialect_of(&self.pool) {
+                    Dialect::Postgres => "BEGIN ISOLATION LEVEL READ COMMITTED",
+                    Dialect::Sqlite => $begin_write,
+                }
+            }
+
+            async fn lock_admission_tenant(
+                &self,
+                tx: &mut sqlx::Transaction<'_, <$pool as $crate::serve::history::sql::PoolDb>::Db>,
+                id: &str,
+            ) -> Result<Option<$crate::serve::history::tenants::TenantRecord>, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                use sqlx::Row as _;
+                let backend = sql::classify_backend_error;
+                let Some(row) = sqlx::query(&self.stmts.tenant_admission_lock)
+                    .bind(id).fetch_optional(&mut **tx).await.map_err(backend)? else {
+                    return Ok(None);
+                };
+                let body: String = row.try_get("body").map_err(backend)?;
+                Ok(Some(sql::decode_json(&body, "tenant")?))
+            }
+
+            async fn active_tenant_runs(
+                &self,
+                tx: &mut sqlx::Transaction<'_, <$pool as $crate::serve::history::sql::PoolDb>::Db>,
+                id: &str,
+                limit: u32,
+            ) -> Result<i64, $crate::serve::history::HistoryError> {
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                sqlx::query_scalar(&self.stmts.tenant_admission_count)
+                    .bind(id).bind(i64::from(limit)).fetch_one(&mut **tx).await.map_err(backend)
+            }
+
+            async fn remove_tenant(
+                &self,
+                id: &str,
+                expected: Option<&$crate::serve::history::tenants::TenantRecord>,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                let backend = sql::classify_backend_error;
+                let mut tx = self.pool.begin_with(self.admission_begin()).await.map_err(backend)?;
+                if let Some(expected) = expected
+                    && (!expected.deleting || self.lock_admission_tenant(&mut tx, id).await?.as_ref() != Some(expected))
+                {
+                    return Ok(false);
+                }
+                // The tenant row goes first: its lock makes a racing tenant-scoped
+                // connection write wait, and the deletes below see what it wrote.
+                let n = sqlx::query(&self.stmts.tenant_delete)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?
+                    .rows_affected();
+                if n == 0 && expected.is_some() {
+                    return Ok(false);
+                }
+                for stmt in [
+                    &self.stmts.callbacks.delete_tenant,
+                    &self.stmts.tenant_delete_connections,
+                    &self.stmts.tenant_delete_sessions,
+                    &self.stmts.tenant_delete_runs,
+                    &self.stmts.tenant_delete_state_refs,
+                    &self.stmts.tenant_delete_schedules,
+                    &self.stmts.tenant_delete_feed_tokens,
+                    &self.stmts.tenant_delete_feeds,
+                ] {
+                    sqlx::query(stmt)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                }
+                tx.commit().await.map_err(backend)?;
+                Ok(n > 0)
+            }
+
             /// Run a statement returning at most one `body` row and decode it.
             async fn select_one_body<T: serde::de::DeserializeOwned>(
                 &self,
@@ -4669,73 +4972,105 @@ macro_rules! impl_sql_history {
                 run_id: &str,
                 window: std::time::Duration,
             ) -> Result<$crate::serve::history::Claim, $crate::serve::history::HistoryError> {
-                use sqlx::Row as _;
-                use $crate::serve::history::Claim;
-                use $crate::serve::history::sql;
-
-                let now = self.read_db_now().await?;
-                let now_s = sql::fmt_ts(now);
+                use $crate::serve::history::{Claim, RunAdmissionKey};
                 let backend = $crate::serve::history::sql::classify_backend_error;
+                let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
+                let now = self.admission_now(&mut tx).await?;
+                let key = RunAdmissionKey { key, fingerprint, legacy_fingerprint: None, window };
+                let result = self.claim_run_key(&mut tx, &key, run_id, now, false).await?;
+                tx.commit().await.map_err(backend)?;
+                Ok(result.unwrap_or(Claim::Conflict))
+            }
 
-                for _ in 0..sql::CLAIM_ATTEMPTS {
-                    // 1) Atomic first-claim: the winner inserts exactly one row.
-                    let inserted = sqlx::query(&self.stmts.insert_idem)
-                        .bind(key)
-                        .bind(run_id)
-                        .bind(fingerprint)
-                        .bind(&now_s)
-                        .execute(&self.pool)
-                        .await
-                        .map_err(backend)?
-                        .rows_affected();
-                    if inserted == 1 {
-                        return Ok(Claim::Fresh);
-                    }
-                    // 2) Conflict: inspect the existing claim.
-                    let Some(row) = sqlx::query(&self.stmts.select_idem)
-                        .bind(key)
-                        .fetch_optional(&self.pool)
-                        .await
-                        .map_err(backend)?
-                    else {
-                        // Vanished between the insert and the read — retry.
-                        continue;
+            async fn lock_tenant_deletion(
+                &self,
+            ) -> Result<Option<$crate::serve::history::TenantDeletionGuard>, $crate::serve::history::HistoryError> {
+                self.tenant_deletion_guard().await
+            }
+
+            async fn admit_run(
+                &self,
+                admission: $crate::serve::history::RunAdmission<'_>,
+            ) -> Result<$crate::serve::history::AdmissionOutcome, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::{AdmissionOutcome as Out, Claim, sql};
+                use sqlx::Row as _;
+                let backend = sql::classify_backend_error;
+                let run = admission.run;
+                let mut tx = self.pool.begin_with(self.admission_begin()).await.map_err(backend)?;
+                let tenant = if let Some(id) = &run.tenant {
+                    let Some(tenant) = self.lock_admission_tenant(&mut tx, id).await? else {
+                        return Ok(Out::TenantMissing);
                     };
-                    let existing_run: String = row.try_get("run_id").map_err(backend)?;
-                    let existing_fp: String = row.try_get("fingerprint").map_err(backend)?;
-                    let claimed_at: String = row.try_get("claimed_at").map_err(backend)?;
-
-                    if sql::is_expired(&claimed_at, now, window) {
-                        // 3) Optimistic, expiry-guarded takeover: only the request
-                        // that still sees `claimed_at` succeeds.
-                        let took = sqlx::query(&self.stmts.takeover_idem)
-                            .bind(run_id)
-                            .bind(fingerprint)
-                            .bind(&now_s)
-                            .bind(key)
-                            .bind(&claimed_at)
-                            .execute(&self.pool)
-                            .await
-                            .map_err(backend)?
-                            .rows_affected();
-                        if took == 1 {
-                            return Ok(Claim::Fresh);
-                        }
-                        continue; // lost the race; re-evaluate
+                    let Some(expected) = admission.tenant else {
+                        return Ok(Out::TenantChanged);
+                    };
+                    if let Some(refusal) = expected.refusal(&tenant) {
+                        return Ok(refusal);
                     }
-                    return Ok(if existing_fp == fingerprint {
-                        Claim::Replay(existing_run)
-                    } else {
-                        Claim::Conflict
-                    });
+                    Some(tenant)
+                } else {
+                    None
+                };
+                let now = self.admission_now(&mut tx).await?;
+                if let Some(key) = admission.key {
+                    match self.claim_run_key(&mut tx, &key, &run.run_id, now, admission.replay_only).await? {
+                        Some(Claim::Conflict) => return Ok(Out::KeyConflict),
+                        Some(Claim::Replay(existing)) => {
+                            let row = sqlx::query(&self.stmts.select_body)
+                                .bind(existing)
+                                .fetch_optional(&mut *tx)
+                                .await
+                                .map_err(backend)?;
+                            let Some(row) = row else {
+                                return Ok(Out::MissingReplay);
+                            };
+                            let body: String = row.try_get("body").map_err(backend)?;
+                            let existing = sql::decode_body(&body)?;
+                            return Ok(if existing.tenant == run.tenant {
+                                Out::Replay(Box::new(existing))
+                            } else {
+                                Out::KeyConflict
+                            });
+                        }
+                        Some(Claim::Fresh) | None => {}
+                    }
                 }
-                // Pathological contention only. Conservative: a 409 is safer than
-                // risking a duplicate run.
-                tracing::warn!(
-                    key,
-                    "idempotency claim exhausted retries; reporting conflict"
-                );
-                Ok(Claim::Conflict)
+                if admission.replay_only {
+                    return Ok(Out::NoReplay);
+                }
+                if let Some(tenant) = &tenant
+                    && let Some(limit) = tenant.limits.max_concurrent_runs
+                {
+                    let active = self.active_tenant_runs(&mut tx, &tenant.id, limit).await?;
+                    if active >= i64::from(limit) {
+                        return Ok(Out::TenantFull { active: limit, limit });
+                    }
+                }
+                if !self.insert_run_in(&mut tx, run, now, true).await? {
+                    return Ok(Out::RunIdConflict);
+                }
+                if let Some(tenant) = &tenant {
+                    sqlx::query(&self.stmts.tenant_run_link)
+                        .bind(&run.run_id)
+                        .bind(&tenant.id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                }
+                if let Some(sealed) = admission.sealed_params {
+                    sqlx::query(&self.stmts.run_secrets_put)
+                        .bind(&run.run_id)
+                        .bind(sql::fmt_ts(now))
+                        .bind(sealed)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                }
+                tx.commit().await.map_err(|error| {
+                    tracing::warn!(run_id = run.run_id, error = %backend(error), "run admission commit was not confirmed");
+                    $crate::serve::history::HistoryError::AdmissionCommitUnknown
+                })?;
+                Ok(Out::Inserted)
             }
 
             async fn upsert(
@@ -4762,7 +5097,7 @@ macro_rules! impl_sql_history {
                     &self.stmts.upsert,
                 ];
                 for (i, stmt) in attempts.into_iter().enumerate() {
-                    let written = sqlx::query(stmt)
+                    let query = sqlx::query(stmt)
                         .bind(&rec.run_id)
                         .bind(rec.name.as_deref())
                         .bind(rec.status.as_str())
@@ -4773,7 +5108,9 @@ macro_rules! impl_sql_history {
                         .bind(&lease)
                         .bind(&body)
                         .bind(&rec.pool)
-                        .bind(rec.submitted_by.as_deref())
+                        .bind(rec.submitted_by.as_deref());
+                    let query = if i == 1 { query.bind(None::<&str>) } else { query };
+                    let written = query
                         .execute(&mut *tx)
                         .await
                         .map_err(backend)?
@@ -4821,40 +5158,10 @@ macro_rules! impl_sql_history {
                 &self,
                 rec: &$crate::serve::history::RunRecord,
             ) -> Result<bool, $crate::serve::history::HistoryError> {
-                use $crate::serve::history::sql;
-                let body = sql::encode_body(rec)?;
-                let submitted = sql::fmt_ts(rec.submitted_at);
-                let finished = rec.finished_at.map(sql::fmt_ts);
-                let lease = sql::fmt_ts(self.read_db_now().await? + self.lease_ttl);
                 let backend = $crate::serve::history::sql::classify_backend_error;
+                let now = self.read_db_now().await?;
                 let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
-                let done = sqlx::query(&self.stmts.insert_new)
-                    .bind(&rec.run_id)
-                    .bind(rec.name.as_deref())
-                    .bind(rec.status.as_str())
-                    .bind(&submitted)
-                    .bind(finished.as_deref())
-                    .bind(rec.idempotency_key.as_deref())
-                    .bind(&self.instance_id)
-                    .bind(&lease)
-                    .bind(&body)
-                    .bind(&rec.pool)
-                    .bind(rec.submitted_by.as_deref())
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(backend)?;
-                let inserted = done.rows_affected() == 1;
-                if inserted {
-                    for (k, v) in &rec.labels {
-                        sqlx::query(&self.stmts.run_label_insert)
-                            .bind(&rec.run_id)
-                            .bind(k)
-                            .bind(v)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(backend)?;
-                    }
-                }
+                let inserted = self.insert_run_in(&mut tx, rec, now, false).await?;
                 tx.commit().await.map_err(backend)?;
                 Ok(inserted)
             }
@@ -5077,10 +5384,9 @@ macro_rules! impl_sql_history {
                             .execute(&mut *tx)
                             .await
                             .map_err(backend)?;
-                        tx.commit().await.map_err(backend)?;
                         sqlx::query(&self.stmts.tenant_run_delete)
                             .bind(id)
-                            .execute(&self.pool)
+                            .execute(&mut *tx)
                             .await
                             .map_err(backend)?;
                         // Drop the run's idempotency claim too, so a replay of
@@ -5090,9 +5396,10 @@ macro_rules! impl_sql_history {
                         // keeps its claim.
                         sqlx::query(&self.stmts.delete_idem_by_run)
                             .bind(id)
-                            .execute(&self.pool)
+                            .execute(&mut *tx)
                             .await
                             .map_err(backend)?;
+                        tx.commit().await.map_err(backend)?;
                         // Drop the run's shard rows too (Mode B, #230), so a
                         // deleted run leaves no orphaned shard rows that would
                         // otherwise leak unboundedly (F25).
@@ -7852,6 +8159,45 @@ macro_rules! impl_sql_history {
 
             // ── Tenants (#709) ───────────────────────────────────────────────
 
+            async fn tenant_insert_new(
+                &self,
+                tenant: &$crate::serve::history::tenants::TenantRecord,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                let backend = sql::classify_backend_error;
+                let count = sqlx::query(&self.stmts.tenant_insert_new)
+                    .bind(&tenant.id)
+                    .bind(sql::fmt_ts(tenant.updated_at))
+                    .bind(sql::encode_json(tenant, "tenant")?)
+                    .execute(&self.pool).await.map_err(backend)?.rows_affected();
+                Ok(count == 1)
+            }
+
+            async fn begin_tenant_removal(&self, id: &str) -> Result<$crate::serve::history::TenantRemoval, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::{TenantRemoval, sql};
+                let backend = sql::classify_backend_error;
+                let mut tx = self.pool.begin_with(self.admission_begin()).await.map_err(backend)?;
+                let Some(mut tenant) = self.lock_admission_tenant(&mut tx, id).await? else {
+                    return Ok(TenantRemoval::Missing);
+                };
+                if self.active_tenant_runs(&mut tx, id, 1).await? != 0 {
+                    return Ok(TenantRemoval::Active);
+                }
+                if !tenant.deleting {
+                    tenant.suspended = true;
+                    tenant.deleting = true;
+                    let count = sqlx::query(&self.stmts.tenant_mark_deleting)
+                        .bind(sql::encode_json(&tenant, "tenant")?)
+                        .bind(id)
+                        .execute(&mut *tx).await.map_err(backend)?.rows_affected();
+                    if count != 1 {
+                        return Err($crate::serve::history::HistoryError::Backend("could not mark tenant for removal".into()));
+                    }
+                }
+                tx.commit().await.map_err(backend)?;
+                Ok(TenantRemoval::Ready(Box::new(tenant)))
+            }
+
             async fn tenant_upsert(
                 &self,
                 tenant: &$crate::serve::history::tenants::TenantRecord,
@@ -8121,34 +8467,14 @@ macro_rules! impl_sql_history {
             }
 
             async fn tenant_delete(&self, id: &str) -> Result<bool, $crate::serve::history::HistoryError> {
-                let backend = $crate::serve::history::sql::classify_backend_error;
-                let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
-                // The tenant row goes first: its lock makes a racing tenant-scoped
-                // connection write wait, and the deletes below see what it wrote.
-                let n = sqlx::query(&self.stmts.tenant_delete)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(backend)?
-                    .rows_affected();
-                for stmt in [
-                    &self.stmts.callbacks.delete_tenant,
-                    &self.stmts.tenant_delete_connections,
-                    &self.stmts.tenant_delete_sessions,
-                    &self.stmts.tenant_delete_runs,
-                    &self.stmts.tenant_delete_state_refs,
-                    &self.stmts.tenant_delete_schedules,
-                    &self.stmts.tenant_delete_feed_tokens,
-                    &self.stmts.tenant_delete_feeds,
-                ] {
-                    sqlx::query(stmt)
-                        .bind(id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(backend)?;
-                }
-                tx.commit().await.map_err(backend)?;
-                Ok(n > 0)
+                self.remove_tenant(id, None).await
+            }
+
+            async fn tenant_delete_expecting(
+                &self,
+                expected: &$crate::serve::history::tenants::TenantRecord,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                self.remove_tenant(&expected.id, Some(expected)).await
             }
 
             async fn connection_replace(

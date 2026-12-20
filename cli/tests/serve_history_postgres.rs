@@ -536,6 +536,7 @@ fn tenant_rec(id: &str) -> faucet_cli::serve::history::tenants::TenantRecord {
         notifications: Vec::new(),
         notifications_sealed: None,
         suspended: false,
+        deleting: false,
         created_at: now,
         updated_at: now,
         created_by: "t".into(),
@@ -1480,4 +1481,41 @@ async fn postgres_claim_scans_and_completion_delivery() {
         ),
         ("failed", 1, Some("receiver rejected the event"))
     );
+}
+
+#[path = "support/atomic_admission.rs"]
+mod atomic_admission;
+
+#[tokio::test]
+async fn atomic_admission_serializes_work_across_postgres_replicas() {
+    use sqlx::Connection as _;
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let url = isolated_database(&url).await;
+    let database = url.rsplit_once('/').unwrap().1;
+    let mut admin = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::query(&format!(
+        "ALTER DATABASE {database} SET default_transaction_isolation = 'repeatable read'"
+    ))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let first = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        uuid::Uuid::new_v4().to_string(),
+    )
+    .await
+    .unwrap();
+    let second = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        uuid::Uuid::new_v4().to_string(),
+    )
+    .await
+    .unwrap();
+    atomic_admission::exercise(&first, &second).await;
 }

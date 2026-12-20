@@ -1145,7 +1145,7 @@ async fn cluster_reclaim(state: &ServerState, cluster: &crate::serve::cluster::C
 /// gone, so the set stays bounded (#1050).
 async fn clear_settled_forgotten(state: &ServerState) {
     for id in state.forgotten_runs() {
-        match state.history().get(&id).await {
+        match state.history().get_coordinated(&id).await {
             Ok(Some(rec)) if !rec.status.is_terminal() => {}
             Ok(_) => state.clear_forgotten_run(&id),
             Err(_) => {}

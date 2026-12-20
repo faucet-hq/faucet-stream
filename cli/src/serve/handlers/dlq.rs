@@ -208,7 +208,27 @@ mod tests {
         tenant: Option<&str>,
         admission: Option<crate::runtime::server::Admission>,
     ) -> Result<crate::runtime::server::replay::Record, ServeError> {
-        crate::runtime::server::replay::start(state, id, from, tenant, "alice", admission).await
+        let tenant_version = if let Some(tenant) = tenant {
+            state.history().tenant_get(tenant).await?.map(|rec| {
+                crate::serve::history::AdmissionTenant {
+                    created_at: rec.created_at,
+                    updated_at: rec.updated_at,
+                }
+            })
+        } else {
+            None
+        };
+        let result = crate::runtime::server::replay::start(
+            state,
+            id,
+            from,
+            tenant,
+            &actor(tenant),
+            tenant_version,
+        )
+        .await;
+        drop(admission);
+        result
     }
 
     fn actor(tenant: Option<&str>) -> AuthContext {
@@ -342,6 +362,7 @@ mod tests {
             notifications: Vec::new(),
             notifications_sealed: None,
             suspended: false,
+            deleting: false,
             created_at: now,
             updated_at: now,
             created_by: "t".into(),
@@ -398,6 +419,7 @@ mod tests {
             notifications: Vec::new(),
             notifications_sealed: None,
             suspended: false,
+            deleting: false,
             created_at: now,
             updated_at: now,
             created_by: "t".into(),

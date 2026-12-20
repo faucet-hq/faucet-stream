@@ -66,12 +66,15 @@ curl -X POST localhost:8080/v1/tenants -H "Authorization: Bearer $ADMIN" \
 |---|---|
 | `id` | A slug: `^[a-z0-9][a-z0-9_-]{0,62}$`. The first segment of the tenant's state keys. |
 | `name`, `labels` | What `${tenant.name}` and `${tenant.labels.<key>}` read. |
-| `limits.max_concurrent_runs` | Runs queued or running at once — a tenant's DLQ replay counts while it runs; the next submission (or replay) is a `429`. In a cluster the count is re-checked against the shared history once the run is recorded, so two instances admitting the last slot at once both back out (`429`, retry) rather than exceed it. |
+| `limits.max_concurrent_runs` | Runs queued or running at once, including sharded runs and writing DLQ replays. The history store checks the limit before it publishes a new run. If two replicas compete for the last slot, one can take it and the other receives `429`. A retry with the original idempotency key can still retrieve the accepted run at the limit. |
 | `limits.max_schedules` | [Schedules](/faucet-stream/cookbook/schedules/) the tenant's own principal may own, paused ones included; the next create is a `422`. Unset = no limit. |
 | `limits.max_feeds` | [Feeds](/faucet-stream/cookbook/feeds/#tenants) the tenant may have; the next create is a `422`. Unset = no limit. |
 | `limits.max_feed_events_per_sec` | Events a second the tenant's feeds accept together, per server; past it senders get `429` with `Retry-After`. |
 | `limits.max_feed_bytes` | Bytes the tenant's feeds may hold together in one feed store, **including delivered events kept for replay** (`retention.max_age`); past it they refuse new events (`503 full`, feed status `over_quota`) until retention removes old events. Lower `retention.max_age` to free room sooner. |
 | `limits.max_records_per_run`, `max_bytes_per_run`, `max_duration_secs` | Joined into every run's [budget](/faucet-stream/cookbook/usage/#run-budgets), which covers all the run's rows, streams and shards: a noisy tenant stops at the page boundary. |
+
+A tenant stays suspended while deletion cleans up its records and state. If
+cleanup is interrupted, retry the tenant deletion to finish it.
 | `notifications` | The config `notifications:` shape, for tenant-level events (`connection_needs_reauth`). Webhook URLs, routing keys and HMAC secrets are credentials: the list is sealed under the vault key (a non-empty list needs `--vault-key`), and responses show every value under a rule's `channel.config` as `***`. A list stored in clear by an earlier release is sealed when the server starts with a vault key; on a server that cannot open a sealed list the response carries `notifications_error` and the list reads as empty. |
 
 `PATCH /v1/tenants/{tenant}` updates any field; `{"suspended": true}` refuses

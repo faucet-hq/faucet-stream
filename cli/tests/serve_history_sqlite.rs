@@ -2424,6 +2424,7 @@ async fn connection_insert_new_scenario(s: &dyn RunHistory) {
         notifications: Vec::new(),
         notifications_sealed: None,
         suspended: false,
+        deleting: false,
         created_at: t0,
         updated_at: t0,
         created_by: "t".into(),
@@ -2673,6 +2674,7 @@ async fn assert_tenant_cas(h: &dyn RunHistory) {
         notifications: Vec::new(),
         notifications_sealed: None,
         suspended: true,
+        deleting: false,
         created_at: now,
         updated_at: now,
         created_by: "t".into(),
@@ -2968,7 +2970,10 @@ async fn a_v9_database_gains_the_v10_table_and_column() {
             .fetch_one(&mut conn)
             .await
             .unwrap();
-    assert_eq!(version, "10");
+    assert_eq!(
+        version,
+        faucet_cli::serve::history::sql::SCHEMA_VERSION.to_string()
+    );
     let (readable,): (String,) =
         sqlx::query_as("SELECT version FROM faucet_serve_schema WHERE id='min_readable'")
             .fetch_one(&mut conn)
@@ -3359,7 +3364,8 @@ async fn completion_delivery_and_terminal_status_commit_together() {
 
 #[tokio::test]
 async fn deleting_a_tenant_removes_queued_completion_deliveries() {
-    use faucet_cli::serve::history::tenants::TenantRecord;
+    use faucet_cli::serve::history::{AdmissionOutcome, tenants::TenantRecord};
+    use sqlx::Connection as _;
     let dir = tempfile::tempdir().unwrap();
     let h = store(&dir, "tenant-outbox.db").await;
     let now = Utc::now();
@@ -3371,6 +3377,7 @@ async fn deleting_a_tenant_removes_queued_completion_deliveries() {
         notifications: Vec::new(),
         notifications_sealed: None,
         suspended: false,
+        deleting: false,
         created_at: now,
         updated_at: now,
         created_by: "admin".into(),
@@ -3384,8 +3391,12 @@ async fn deleting_a_tenant_removes_queued_completion_deliveries() {
         }))
         .unwrap(),
     );
-    h.tenant_run_link(&run.run_id, &tenant.id).await.unwrap();
-    h.upsert(&run).await.unwrap();
+    assert!(matches!(
+        h.admit_run(atomic_admission::request(&tenant, &run, "callback-run"))
+            .await
+            .unwrap(),
+        AdmissionOutcome::Inserted
+    ));
     assert!(h.cancel_pending(&run.run_id).await.unwrap());
     assert!(
         h.completion_callback_status(&run.run_id)
@@ -3396,7 +3407,17 @@ async fn deleting_a_tenant_removes_queued_completion_deliveries() {
 
     let mut unlinked = run.clone();
     unlinked.run_id = "unlinked".into();
-    h.upsert(&unlinked).await.unwrap();
+    let mut old = unlinked.clone();
+    old.tenant = None;
+    h.upsert(&old).await.unwrap();
+    let url = format!("sqlite:{}", dir.path().join("tenant-outbox.db").display());
+    let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    sqlx::query("UPDATE faucet_serve_runs SET body = ? WHERE run_id = ?")
+        .bind(serde_json::to_string(&unlinked).unwrap())
+        .bind(&unlinked.run_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
     assert!(h.tenant_delete(&tenant.id).await.unwrap());
     h.tenant_upsert(&tenant).await.unwrap();
     assert!(h.cancel_pending(&unlinked.run_id).await.unwrap());
@@ -3413,4 +3434,65 @@ async fn deleting_a_tenant_removes_queued_completion_deliveries() {
             .is_none()
     );
     assert!(h.claim_completion_callback().await.unwrap().is_none());
+}
+
+#[path = "support/atomic_admission.rs"]
+mod atomic_admission;
+
+#[tokio::test]
+async fn atomic_admission_serializes_work_across_sqlite_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = store_with(&dir, "admission.db", Duration::from_secs(60), "first").await;
+    let second = store_with(&dir, "admission.db", Duration::from_secs(60), "second").await;
+    atomic_admission::exercise(&first, &second).await;
+}
+
+#[tokio::test]
+async fn an_admission_write_error_releases_the_run_and_its_key() {
+    use faucet_cli::serve::history::AdmissionOutcome;
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "admission-failure.db").await;
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("admission-failure.db").display()
+    );
+    let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let tenant = atomic_admission::tenant();
+    h.tenant_upsert(&tenant).await.unwrap();
+    let run = atomic_admission::pending(&tenant, "run");
+    let key = format!("tenant:{}:run", tenant.id);
+    let request = atomic_admission::request(&tenant, &run, &key);
+    sqlx::query(
+        "CREATE TRIGGER reject_sealed BEFORE INSERT ON faucet_serve_run_secrets \
+         BEGIN SELECT RAISE(ABORT, 'test storage write failed'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert!(h.admit_run(request).await.is_err());
+    assert!(h.get(&run.run_id).await.unwrap().is_none());
+    assert!(
+        h.claim_pending(1, &["default".into()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        h.admit_run(faucet_cli::serve::history::RunAdmission {
+            replay_only: true,
+            ..request
+        })
+        .await
+        .unwrap(),
+        AdmissionOutcome::NoReplay
+    ));
+    sqlx::query("DROP TRIGGER reject_sealed")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(matches!(
+        h.admit_run(request).await.unwrap(),
+        AdmissionOutcome::Inserted
+    ));
 }

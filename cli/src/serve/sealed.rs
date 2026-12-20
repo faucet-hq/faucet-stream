@@ -377,21 +377,29 @@ pub async fn store(
     run_id: &str,
     sealed: &SealedParams,
 ) -> Result<(), ServeError> {
+    let text = seal_for_run(state, run_id, sealed)?;
+    state
+        .history()
+        .run_secrets_put(run_id, &text)
+        .await
+        .map_err(history_error)
+}
+
+pub(crate) fn seal_for_run(
+    state: &ServerState,
+    run_id: &str,
+    sealed: &SealedParams,
+) -> Result<String, ServeError> {
     #[cfg(feature = "encryption")]
     {
         let vault = state.vault().ok_or_else(|| ServeError::Unprocessable {
             message: format!("this server has no vault key: {NO_VAULT_HINT}"),
             details: None,
         })?;
-        let text = vault.seal_for(
+        Ok(vault.seal_for(
             &serde_json::json!({ "values": sealed.values }),
             &context(run_id),
-        );
-        state
-            .history()
-            .run_secrets_put(run_id, &text)
-            .await
-            .map_err(history_error)
+        ))
     }
     #[cfg(not(feature = "encryption"))]
     {

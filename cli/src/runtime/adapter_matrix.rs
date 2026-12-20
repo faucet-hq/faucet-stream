@@ -96,6 +96,7 @@ async fn tenant(state: &ServerState, suspended: bool, max_records: Option<u64>) 
         notifications: Vec::new(),
         notifications_sealed: None,
         suspended,
+        deleting: false,
         created_at: now,
         updated_at: now,
         created_by: "t".into(),

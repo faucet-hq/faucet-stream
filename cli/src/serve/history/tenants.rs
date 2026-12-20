@@ -162,6 +162,9 @@ pub struct TenantRecord {
     /// A suspended tenant's runs are refused until it is resumed.
     #[serde(default)]
     pub suspended: bool,
+    /// A durable deletion is in progress.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleting: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub created_by: String,

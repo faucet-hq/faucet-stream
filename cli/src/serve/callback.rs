@@ -887,6 +887,7 @@ mod tests {
                 notifications: Vec::new(),
                 notifications_sealed: None,
                 suspended: false,
+                deleting: false,
                 created_at: now,
                 updated_at: now,
                 created_by: "admin".into(),

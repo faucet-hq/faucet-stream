@@ -4293,6 +4293,9 @@ components:
         limits: { $ref: "#/components/schemas/TenantLimits" }
         notifications: { type: array, items: { type: object } }
         suspended: { type: boolean }
+        deleting:
+          type: boolean
+          description: Tenant cleanup is in progress and admission is closed.
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
         created_by: { type: string }

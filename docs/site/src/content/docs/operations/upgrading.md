@@ -96,6 +96,15 @@ versions. The stamps only ever rise, so an older member of a rolling upgrade
 never lowers them. Take a backup before upgrading a server so a rollback
 has something to restore — see [Backing up the server database](/faucet-stream/operations/backup/).
 
+Run-history schema v11 installs a database check for new tenant runs. Upgrade
+tenant submission and administration endpoints together. Let tenant deletions
+finish and stop legacy tenant administration and background writers, including
+schedule and feed services and startup notification resealing, before the
+migration. Once the first upgraded server migrates the database, older workers
+can finish existing runs. Their tenant submissions and writing DLQ replays fail
+until those servers are upgraded. Rolling back the binary alone does not
+restore tenant submission on a v11 database.
+
 ### Registered pipeline templates without a `name:`
 
 A pipeline template registered without a `name:` now runs under its template

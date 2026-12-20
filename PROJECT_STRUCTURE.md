@@ -38,6 +38,7 @@ cli/                          — faucet-cli: `faucet` binary, YAML/JSON pipelin
   tests/                      — assert_cmd + wiremock + testcontainers integration tests
     postgres_columnar.rs     — PostgreSQL row and Parquet parity through the CLI
     serve_history_damaged_values.rs — SQLite run-history corruption and repair tests
+    support/atomic_admission.rs — shared PostgreSQL and SQLite admission tests
 hub/                          — Template Hub: sink templates + example source templates
 skills/                       — agent skills (Claude Code / Codex plugin), versioned with faucet-cli
   .claude-plugin/ .codex-plugin/ — plugin manifests (version = faucet-cli)

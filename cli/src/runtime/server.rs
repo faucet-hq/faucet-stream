@@ -304,6 +304,16 @@ pub async fn admit(
     sub: Submission<'_>,
     gates: Gates,
 ) -> Result<Admitted, ServeError> {
+    prepare_admission(state, principal, sub, gates, false).await
+}
+
+async fn prepare_admission(
+    state: &ServerState,
+    principal: &Principal,
+    sub: Submission<'_>,
+    gates: Gates,
+    durable_run: bool,
+) -> Result<Admitted, ServeError> {
     if gates.policy {
         refuse_while_unavailable(state)?;
     }
@@ -320,16 +330,27 @@ pub async fn admit(
     if let Some(b) = &budget {
         b.validate().map_err(ServeError::BadConfig)?;
     }
-    let admission = match principal.tenant().filter(|_| gates.admit) {
-        Some(t) => {
-            let (admission, ceilings) = admit_tenant(state, t).await?;
-            budget = match (budget, ceilings) {
-                (Some(own), Some(t)) => Some(own.merge(&t)),
-                (a, b) => a.or(b),
-            };
-            Some(admission)
+    let admission = if durable_run {
+        if let Some(ceilings) = loaded
+            .tenant
+            .as_ref()
+            .and_then(|tenant| tenant.budget.clone())
+        {
+            budget = Some(budget.map_or_else(|| ceilings.clone(), |own| own.merge(&ceilings)));
         }
-        None => None,
+        None
+    } else {
+        match principal.tenant().filter(|_| gates.admit) {
+            Some(t) => {
+                let (admission, ceilings) = admit_tenant(state, t).await?;
+                budget = match (budget, ceilings) {
+                    (Some(own), Some(t)) => Some(own.merge(&t)),
+                    (a, b) => a.or(b),
+                };
+                Some(admission)
+            }
+            None => None,
+        }
     };
     if let Some(extra) = &budget {
         merge_budget(&mut loaded.cfg, extra);
@@ -718,7 +739,7 @@ pub async fn submit(
             crate::serve::history::labels::clamp_value(&deps.canonical()),
         );
     }
-    let admitted = admit(
+    let admitted = prepare_admission(
         state,
         principal,
         Submission::new(&req.config, req.config_format.into())
@@ -730,6 +751,7 @@ pub async fn submit(
             budget: req.budget.take(),
             admit: true,
         },
+        true,
     )
     .await?;
     // Needs every member to check the server identity at client build.
@@ -811,9 +833,13 @@ pub async fn submit(
     // The stored body (what a cluster peer re-runs) carries the ceilings too.
     req.budget = admitted.budget.clone();
     let req = runner::apply_request_budget(req)?;
-    runner::enqueue(state, principal, admitted, req)
-        .await
-        .map(SubmitOutcome::Accepted)
+    let state = state.clone();
+    let principal = principal.clone();
+    detached(None, async move {
+        runner::enqueue(&state, &principal, admitted, req).await
+    })
+    .await?
+    .map(SubmitOutcome::Accepted)
 }
 
 /// The refusal while a cluster member does not hold a caller's listener to
@@ -1503,7 +1529,7 @@ pub async fn replay_dlq(
     }
     // A tenant's replay is admitted even when it is a dry run (#871): it
     // reads the tenant's connections either way.
-    let admitted = admit(
+    let admitted = prepare_admission(
         state,
         &principal,
         Submission::new(&req.config, req.config_format.into()).without_reading_source(),
@@ -1512,6 +1538,7 @@ pub async fn replay_dlq(
             budget: None,
             admit: true,
         },
+        !req.dry_run,
     )
     .await?;
     let Admitted {
@@ -1544,22 +1571,8 @@ pub async fn replay_dlq(
     let decryptor = DlqDecryptor::from_keys(&req.encryption_keys)
         .map_err(crate::error::CliError::from)
         .map_err(cli_to_serve)?;
-    let started = if req.dry_run {
-        drop(admission);
-        None
-    } else {
-        Some(
-            replay::start(
-                state,
-                &id,
-                &req.from,
-                tenant.as_deref(),
-                &principal.actor().principal,
-                admission,
-            )
-            .await?,
-        )
-    };
+    let tenant_version = loaded.tenant.as_ref().map(|scope| scope.admission);
+    drop(admission);
     // The replay runs on its own task: a client that goes away cancels it
     // cooperatively (it stops at a page boundary and flushes) instead of
     // dropping it mid-write, and its run record is still closed.
@@ -1567,8 +1580,25 @@ pub async fn replay_dlq(
     let (reason, failed_dlq, row) = (req.reason.clone(), req.failed_dlq.clone(), req.row.clone());
     let (all_rows, dry_run, task_cancel) = (req.all_rows, req.dry_run, cancel.clone());
     let (audit_state, actor) = (state.clone(), principal.actor());
+    let (record_id, record_tenant) = (id.clone(), tenant.clone());
     let outcome = detached(Some(cancel.clone()), async move {
         let (_permit, _token) = (permit, token);
+        let started = if dry_run {
+            None
+        } else {
+            Some(
+                replay::start(
+                    &audit_state,
+                    &record_id,
+                    &from,
+                    record_tenant.as_deref(),
+                    &actor,
+                    tenant_version,
+                )
+                .await?,
+            )
+        };
+
         let outcome = caught(
             "DLQ replay",
             super::local::replay_dlq(
@@ -1598,9 +1628,9 @@ pub async fn replay_dlq(
         let result_label = if outcome.is_ok() { "ok" } else { "error" };
         crate::serve::audit::write(&audit_state, &actor, "dlq.replay", None, None, result_label)
             .await;
-        outcome
+        Ok::<_, ServeError>(outcome)
     })
-    .await?;
+    .await??;
     let outcome = outcome.map_err(cli_to_serve)?;
     let mut body = serde_json::to_value(outcome).unwrap_or(Value::Null);
     if let Some(obj) = body.as_object_mut() {
@@ -1658,10 +1688,12 @@ async fn detached<T: Send + 'static>(
 
 /// The run record of a DLQ replay while it runs.
 pub(crate) mod replay {
-    use super::Admission;
     use crate::error::CliError;
     use crate::serve::error::ServeError;
-    use crate::serve::history::{RunRecord, RunStatus};
+    use crate::serve::history::{
+        AdmissionTenant, HistoryError, RunAdmission, RunRecord, RunStatus,
+    };
+    use crate::serve::rbac::AuthContext;
     use crate::serve::state::ServerState;
     use chrono::Utc;
 
@@ -1678,16 +1710,14 @@ pub(crate) mod replay {
         }
     }
 
-    /// Record a replay as a running run under its id, owned by `tenant`,
-    /// then release the admission. In a cluster the tenant's concurrency is
-    /// re-counted across instances and an over-limit replay is refused.
+    /// Reserve a slot and record a running replay before it can write.
     pub(crate) async fn start(
         state: &ServerState,
         id: &str,
         from: &str,
         tenant: Option<&str>,
-        submitted_by: &str,
-        admission: Option<Admission>,
+        actor: &AuthContext,
+        tenant_version: Option<AdmissionTenant>,
     ) -> Result<Record, ServeError> {
         super::refuse_while_unavailable(state)?;
         let history = state.history();
@@ -1702,31 +1732,31 @@ pub(crate) mod replay {
         rec.started_at = Some(now);
         rec.replay_of = Some(from.to_string());
         rec.tenant = tenant.map(str::to_string);
-        rec.submitted_by = Some(submitted_by.to_string());
-        if !history.insert_new(&rec).await.map_err(ServeError::from)? {
-            return Err(ServeError::Conflict(format!(
-                "a run with id '{id}' already exists"
-            )));
-        }
-        let guard = Record {
+        rec.submitted_by = Some(actor.principal.clone());
+        let settled = history
+            .admit_run(RunAdmission {
+                run: &rec,
+                tenant: tenant_version,
+                key: None,
+                sealed_params: None,
+                replay_only: false,
+            })
+            .await;
+        let outcome = match settled {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if matches!(error, HistoryError::AdmissionCommitUnknown) {
+                    state.forget_run_lease(id);
+                }
+                return Err(error.into());
+            }
+        };
+        super::runner::admission_response(&rec, actor, outcome, false)?;
+        state.clear_forgotten_run(id);
+        Ok(Record {
             state: state.clone(),
             rec: Some(rec),
-        };
-        if let Some(t) = tenant {
-            history
-                .tenant_run_link(id, t)
-                .await
-                .map_err(ServeError::from)?;
-        }
-        drop(admission);
-        #[cfg(feature = "tenants")]
-        if state.cluster().enabled()
-            && let Some(t) = tenant
-            && let Some(refusal) = crate::serve::tenants::over_limit(state, t).await?
-        {
-            return Err(refusal);
-        }
-        Ok(guard)
+        })
     }
 
     /// A replay's run record. Finished explicitly; dropped unfinished (a
@@ -1789,9 +1819,7 @@ pub(crate) mod replay {
         rec.elapsed_secs = rec
             .started_at
             .map(|s| (now - s).num_milliseconds().max(0) as f64 / 1000.0);
-        if let Err(e) = state.history().upsert(&rec).await {
-            tracing::warn!(run_id = %rec.run_id, error = %e, "could not record a replay's outcome");
-        }
+        super::runner::persist_replay_outcome(state, rec).await;
     }
 }
 
@@ -2348,7 +2376,7 @@ mod tests {
             matches!(&err, ServeError::Unavailable(m) if m.contains("history unavailable")),
             "{err:?}"
         );
-        let replay = replay::start(&state, "r", "dlq", None, "ops", None)
+        let replay = replay::start(&state, "r", "dlq", None, &principal.actor(), None)
             .await
             .err()
             .unwrap();

@@ -361,6 +361,23 @@ macro_rules! strict {
 
 #[async_trait]
 impl RunHistory for FallbackHistory {
+    async fn lock_tenant_deletion(
+        &self,
+    ) -> Result<Option<super::TenantDeletionGuard>, HistoryError> {
+        strict!(self, p => p.lock_tenant_deletion(), f => f.lock_tenant_deletion())
+    }
+
+    async fn get_coordinated(&self, id: &str) -> Result<Option<RunRecord>, HistoryError> {
+        strict!(self, p => p.get_coordinated(id), f => f.get_coordinated(id))
+    }
+
+    async fn admit_run(
+        &self,
+        admission: super::RunAdmission<'_>,
+    ) -> Result<super::AdmissionOutcome, HistoryError> {
+        strict!(self, p => p.admit_run(admission), f => f.admit_run(admission))
+    }
+
     async fn db_now(&self) -> Result<chrono::DateTime<chrono::Utc>, HistoryError> {
         via!(self, p => p.db_now(), f => f.db_now())
     }
@@ -441,6 +458,18 @@ impl RunHistory for FallbackHistory {
 
     async fn list(&self, filter: &ListFilter) -> Result<ListPage, HistoryError> {
         via!(self, p => p.list(filter), f => f.list(filter))
+    }
+
+    async fn list_coordinated(&self, filter: &ListFilter) -> Result<ListPage, HistoryError> {
+        strict!(self, p => p.list_coordinated(filter), f => f.list_coordinated(filter))
+    }
+
+    async fn delete_coordinated(&self, id: &str) -> Result<DeleteOutcome, HistoryError> {
+        strict!(self, p => p.delete_coordinated(id), f => f.delete_coordinated(id))
+    }
+
+    async fn purge_run_logs_coordinated(&self, id: &str) -> Result<(), HistoryError> {
+        strict!(self, p => p.purge_run_logs_coordinated(id), f => f.purge_run_logs_coordinated(id))
     }
 
     async fn count_by_status(
@@ -803,6 +832,24 @@ impl RunHistory for FallbackHistory {
     ) -> Result<Vec<crate::serve::history::catalog::CatalogLineageEdge>, HistoryError> {
         via!(self, p => p.catalog_lineage(root, depth), f => f.catalog_lineage(root, depth))
     }
+    async fn tenant_insert_new(
+        &self,
+        tenant: &super::tenants::TenantRecord,
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.tenant_insert_new(tenant), f => f.tenant_insert_new(tenant))
+    }
+
+    async fn begin_tenant_removal(&self, id: &str) -> Result<super::TenantRemoval, HistoryError> {
+        strict!(self, p => p.begin_tenant_removal(id), f => f.begin_tenant_removal(id))
+    }
+
+    async fn tenant_delete_expecting(
+        &self,
+        expected: &super::tenants::TenantRecord,
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.tenant_delete_expecting(expected), f => f.tenant_delete_expecting(expected))
+    }
+
     async fn tenant_upsert(
         &self,
         tenant: &super::tenants::TenantRecord,
@@ -1633,6 +1680,7 @@ mod tests {
                 notifications: Vec::new(),
                 notifications_sealed: None,
                 suspended: false,
+                deleting: false,
                 created_at: now,
                 updated_at: now,
                 created_by: "t".into(),

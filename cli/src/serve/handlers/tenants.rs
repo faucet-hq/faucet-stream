@@ -149,17 +149,6 @@ pub async fn create_tenant(
     validate_tenant_id(&body.id).map_err(ServeError::BadConfig)?;
     check_fields(&body.limits, &body.notifications)?;
     let history = state.history();
-    if history
-        .tenant_get(&body.id)
-        .await
-        .map_err(store_err)?
-        .is_some()
-    {
-        return Err(ServeError::Conflict(format!(
-            "tenant '{}' already exists",
-            body.id
-        )));
-    }
     let now = Utc::now();
     let mut rec = TenantRecord {
         id: body.id,
@@ -169,12 +158,18 @@ pub async fn create_tenant(
         notifications: Vec::new(),
         notifications_sealed: None,
         suspended: false,
+        deleting: false,
         created_at: now,
         updated_at: now,
         created_by: actor.principal.clone(),
     };
     tenants::seal_notifications(&state.tenants(), &mut rec, body.notifications)?;
-    history.tenant_upsert(&rec).await.map_err(store_err)?;
+    if !history.tenant_insert_new(&rec).await.map_err(store_err)? {
+        return Err(ServeError::Conflict(format!(
+            "tenant '{}' already exists",
+            rec.id
+        )));
+    }
     crate::serve::audit::write(
         &state,
         &for_tenant(&actor, &rec.id),
@@ -231,7 +226,13 @@ pub async fn patch_tenant(
     Path(tenant): Path<String>,
     Json(body): Json<PatchTenant>,
 ) -> Result<Json<TenantView>, ServeError> {
-    let mut rec = tenants::get_tenant(&state, &tenant).await?;
+    let previous = tenants::get_tenant(&state, &tenant).await?;
+    if previous.deleting {
+        return Err(ServeError::Conflict(format!(
+            "tenant '{tenant}' is being deleted"
+        )));
+    }
+    let mut rec = previous.clone();
     if let Some(n) = body.name {
         rec.name = Some(n).filter(|n| !n.trim().is_empty());
     }
@@ -257,11 +258,16 @@ pub async fn patch_tenant(
         tenants::seal_notifications(&state.tenants(), &mut rec, n)?;
     }
     rec.updated_at = Utc::now();
-    state
+    if !state
         .history()
-        .tenant_upsert(&rec)
+        .tenant_replace(&previous, &rec)
         .await
-        .map_err(store_err)?;
+        .map_err(store_err)?
+    {
+        return Err(ServeError::Conflict(format!(
+            "tenant '{tenant}' changed while updating it; retry the request"
+        )));
+    }
     crate::serve::audit::write(
         &state,
         &for_tenant(&actor, &tenant),
@@ -797,6 +803,41 @@ pub async fn fanout_template(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_tenant_cannot_be_resumed_during_deletion() {
+        let state = crate::serve::test_support::test_state();
+        let now = Utc::now();
+        let tenant = TenantRecord {
+            id: "acme".into(),
+            name: None,
+            labels: Default::default(),
+            limits: Default::default(),
+            notifications: Vec::new(),
+            notifications_sealed: None,
+            suspended: true,
+            deleting: true,
+            created_at: now,
+            updated_at: now,
+            created_by: "test".into(),
+        };
+        state.history().tenant_upsert(&tenant).await.unwrap();
+        let body = serde_json::from_value(serde_json::json!({"suspended": false})).unwrap();
+        let actor = AuthContext::system("test");
+        let error = patch_tenant(
+            State(state.clone()),
+            Extension(actor),
+            Path(tenant.id.clone()),
+            Json(body),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ServeError::Conflict(_)));
+        assert_eq!(
+            state.history().tenant_get(&tenant.id).await.unwrap(),
+            Some(tenant)
+        );
+    }
+
     #[test]
     fn fanout_concurrency_and_run_concurrency_are_separate_fields() {
         let body: super::FanoutBody = serde_json::from_value(serde_json::json!({

@@ -2833,3 +2833,77 @@ async fn a_schedule_change_belongs_to_the_tenant_that_owns_the_schedule() {
     assert_eq!(code, 200);
     assert!(server.get("tenant").is_none(), "{server}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replicas_admit_one_run_and_replay_it_at_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let source = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rows"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"id": 1}]))
+                .set_delay(Duration::from_secs(2)),
+        )
+        .mount(&source)
+        .await;
+    let history = format!("sqlite:{}", dir.path().join("shared.db").display());
+    let cluster = |config: &mut faucet_cli::serve::ServeConfig| config.cluster.enabled = true;
+    let left = spawn_tuned(
+        dir.path(),
+        Some(history.clone()),
+        &source.uri(),
+        None,
+        vec![],
+        cluster,
+    )
+    .await;
+    let right = spawn_tuned(
+        other.path(),
+        Some(history),
+        &source.uri(),
+        None,
+        vec![],
+        cluster,
+    )
+    .await;
+    let (code, body) = left
+        .post(
+            "admin-tok",
+            "/v1/tenants",
+            json!({"id": "acme", "limits": {"max_concurrent_runs": 1}}),
+        )
+        .await;
+    assert_eq!(code, 201, "{body}");
+    let path = "/v1/tenants/acme/runs";
+    let left_out = dir.path().join("left.jsonl");
+    let right_out = dir.path().join("right.jsonl");
+    let request = |out: &std::path::Path, key: &str| {
+        let config = format!(
+            "version: 1\nname: admission\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: \"{}\"\n      path: /rows\n  sink:\n    type: jsonl\n    config:\n      path: \"{}\"\n",
+            source.uri(),
+            out.display()
+        );
+        json!({"config": config, "idempotency_key": key})
+    };
+    let a = request(&left_out, "first");
+    let b = request(&right_out, "second");
+    let (aa, bb) = tokio::join!(
+        left.post("op-tok", path, a.clone()),
+        right.post("op-tok", path, b.clone()),
+    );
+    let (accepted, winner, loser, replay_api) = match (aa.0, bb.0) {
+        (202, 429) => (aa.1, (left_out, a), right_out, &right),
+        (429, 202) => (bb.1, (right_out, b), left_out, &left),
+        _ => panic!("expected one accepted run and one quota refusal: {aa:?} {bb:?}"),
+    };
+    let (code, replay) = replay_api.post("op-tok", path, winner.1).await;
+    assert_eq!(code, 202, "{replay}");
+    assert_eq!(replay["run_id"], accepted["run_id"]);
+    let run = left.wait_run(accepted["run_id"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(lines(&winner.0), 1);
+    assert!(!loser.exists());
+    assert_eq!(source.received_requests().await.unwrap().len(), 1);
+}

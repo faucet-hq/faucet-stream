@@ -426,6 +426,106 @@ pub enum Claim {
     Conflict,
 }
 
+/// A request identity and its replay window.
+#[derive(Clone, Copy)]
+pub struct RunAdmissionKey<'a> {
+    pub key: &'a str,
+    pub fingerprint: &'a str,
+    pub legacy_fingerprint: Option<&'a str>,
+    pub window: std::time::Duration,
+}
+
+/// The tenant revision used to prepare the execution.
+#[derive(Clone, Copy)]
+pub struct AdmissionTenant {
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One run and everything a worker needs when it becomes visible.
+#[derive(Clone, Copy)]
+pub struct RunAdmission<'a> {
+    pub run: &'a RunRecord,
+    pub tenant: Option<AdmissionTenant>,
+    pub key: Option<RunAdmissionKey<'a>>,
+    pub sealed_params: Option<&'a str>,
+    pub replay_only: bool,
+}
+
+#[derive(Debug)]
+pub enum AdmissionOutcome {
+    Inserted,
+    NoReplay,
+    Replay(Box<RunRecord>),
+    KeyConflict,
+    MissingReplay,
+    RunIdConflict,
+    TenantMissing,
+    TenantChanged,
+    TenantSuspended,
+    TenantFull { active: u32, limit: u32 },
+}
+
+#[derive(Debug)]
+pub enum TenantRemoval {
+    Missing,
+    Active,
+    Ready(Box<tenants::TenantRecord>),
+}
+
+pub struct TenantDeletionGuard {
+    _held: Option<Box<dyn Send>>,
+    #[cfg(feature = "serve-history-postgres")]
+    postgres: Option<sqlx::Transaction<'static, sqlx::Postgres>>,
+}
+
+impl TenantDeletionGuard {
+    pub(crate) fn hold(value: impl Send + 'static) -> Self {
+        Self {
+            _held: Some(Box::new(value)),
+            #[cfg(feature = "serve-history-postgres")]
+            postgres: None,
+        }
+    }
+
+    #[cfg(feature = "serve-history-postgres")]
+    pub(crate) fn hold_postgres(tx: sqlx::Transaction<'static, sqlx::Postgres>) -> Self {
+        Self {
+            _held: None,
+            postgres: Some(tx),
+        }
+    }
+
+    pub async fn verify(&mut self) -> Result<(), HistoryError> {
+        #[cfg(feature = "serve-history-postgres")]
+        if let Some(tx) = &mut self.postgres {
+            sqlx::query("SELECT 1")
+                .execute(&mut **tx)
+                .await
+                .map_err(sql::classify_backend_error)?;
+        }
+        Ok(())
+    }
+}
+
+impl RunAdmissionKey<'_> {
+    fn matches(&self, stored: &str) -> bool {
+        stored == self.fingerprint || self.legacy_fingerprint == Some(stored)
+    }
+}
+
+impl AdmissionTenant {
+    fn refusal(self, tenant: &tenants::TenantRecord) -> Option<AdmissionOutcome> {
+        if tenant.suspended || tenant.deleting {
+            Some(AdmissionOutcome::TenantSuspended)
+        } else if self.created_at != tenant.created_at || self.updated_at != tenant.updated_at {
+            Some(AdmissionOutcome::TenantChanged)
+        } else {
+            None
+        }
+    }
+}
+
 /// Result of a delete attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteOutcome {
@@ -688,6 +788,10 @@ pub enum Transience {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HistoryError {
+    #[error(
+        "run admission commit was not confirmed; retry with the same idempotency key when supplied"
+    )]
+    AdmissionCommitUnknown,
     /// A backend failure with no typed driver error behind it (a poisoned lock,
     /// a serde failure, an unsupported operation, or a connect shim that
     /// already rendered its `sqlx::Error`). Classifies as
@@ -761,9 +865,10 @@ impl HistoryError {
             Self::BackendClassified { transience, .. } => *transience,
             // A degraded backend recovers on its own, so a caller retrying is
             // exactly the right response.
-            Self::Degraded(_) | Self::Unreachable(_) | Self::PoolTimedOut(_) => {
-                Transience::Transient
-            }
+            Self::AdmissionCommitUnknown
+            | Self::Degraded(_)
+            | Self::Unreachable(_)
+            | Self::PoolTimedOut(_) => Transience::Transient,
             _ => Transience::Unknown,
         }
     }
@@ -1041,6 +1146,45 @@ pub const RUN_LOG_TRUNCATED_SEQ: u64 = u64::MAX;
 
 #[async_trait]
 pub trait RunHistory: Send + Sync {
+    /// Hold the history's deletion guard while removing a tenant.
+    async fn lock_tenant_deletion(&self) -> Result<Option<TenantDeletionGuard>, HistoryError> {
+        Err(HistoryError::Degraded(
+            "the run history backend does not support tenant deletion locking".into(),
+        ))
+    }
+
+    /// Read the authoritative run record for recovery.
+    async fn get_coordinated(&self, id: &str) -> Result<Option<RunRecord>, HistoryError> {
+        self.get(id).await
+    }
+
+    /// List persistent run records for coordinated cleanup.
+    async fn list_coordinated(&self, filter: &ListFilter) -> Result<ListPage, HistoryError> {
+        self.list(filter).await
+    }
+
+    /// Delete a persistent run record for coordinated cleanup.
+    async fn delete_coordinated(&self, id: &str) -> Result<DeleteOutcome, HistoryError> {
+        self.delete(id).await
+    }
+
+    /// Remove persistent logs and shipment state before deleting their run.
+    async fn purge_run_logs_coordinated(&self, id: &str) -> Result<(), HistoryError> {
+        self.delete_run_logs_through(id, u64::MAX - 1).await?;
+        self.log_ship_forget(id).await
+    }
+
+    /// Check the tenant, resolve retries and publish a complete run atomically.
+    async fn admit_run(
+        &self,
+        admission: RunAdmission<'_>,
+    ) -> Result<AdmissionOutcome, HistoryError> {
+        let _ = admission;
+        Err(HistoryError::Degraded(
+            "the run history backend does not support atomic admission".into(),
+        ))
+    }
+
     /// Atomically claim `key` for `run_id` (or report a replay/conflict). A prior
     /// claim older than `window` is treated as expired and re-claimable.
     /// The history database's clock. Every lease write and expiry decision
@@ -2147,6 +2291,33 @@ pub trait RunHistory: Send + Sync {
     // retention. Defaulted so a third-party `RunHistory` impl is unaffected —
     // a server on such a backend refuses to create tenants rather than
     // silently dropping them.
+
+    /// Atomically create a tenant if its id is free.
+    async fn tenant_insert_new(
+        &self,
+        _tenant: &tenants::TenantRecord,
+    ) -> Result<bool, HistoryError> {
+        Err(HistoryError::Backend(
+            "this run-history backend does not support tenant creation".into(),
+        ))
+    }
+
+    /// Close admission only if no run is active, returning the tenant to remove.
+    async fn begin_tenant_removal(&self, _id: &str) -> Result<TenantRemoval, HistoryError> {
+        Err(HistoryError::Backend(
+            "this run-history backend does not support atomic tenant removal".into(),
+        ))
+    }
+
+    /// Remove the tenant only if it still matches the record marked for deletion.
+    async fn tenant_delete_expecting(
+        &self,
+        _expected: &tenants::TenantRecord,
+    ) -> Result<bool, HistoryError> {
+        Err(HistoryError::Backend(
+            "this run-history backend does not support fenced tenant removal".into(),
+        ))
+    }
 
     /// Insert or replace a tenant (by id). Default: unsupported.
     async fn tenant_upsert(&self, tenant: &tenants::TenantRecord) -> Result<(), HistoryError> {
@@ -3695,6 +3866,7 @@ mod tests {
             notifications: Vec::new(),
             notifications_sealed: None,
             suspended: false,
+            deleting: false,
             created_at: now,
             updated_at: now,
             created_by: "x".into(),
@@ -3849,6 +4021,7 @@ mod tests {
             notifications: Vec::new(),
             notifications_sealed: None,
             suspended: false,
+            deleting: false,
             created_at: now,
             updated_at: now,
             created_by: "x".into(),

@@ -9,8 +9,8 @@ use super::catalog::{
 use super::templates;
 use super::tenants;
 use super::{
-    AuditEntry, AuditFilter, Claim, DeleteOutcome, HistoryError, ListFilter, ListPage,
-    RUN_LOG_TRUNCATED_SEQ, RunHistory, RunLogLine, RunLogPage, RunRecord,
+    AdmissionOutcome, AuditEntry, AuditFilter, Claim, DeleteOutcome, HistoryError, ListFilter,
+    ListPage, RUN_LOG_TRUNCATED_SEQ, RunAdmission, RunHistory, RunLogLine, RunLogPage, RunRecord,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -260,8 +260,126 @@ fn is_expired(claimed_at: DateTime<Utc>, now: DateTime<Utc>, window: Duration) -
         .unwrap_or(false)
 }
 
+impl MemoryHistory {
+    fn remove_tenant(
+        &self,
+        id: &str,
+        expected: Option<&tenants::TenantRecord>,
+    ) -> Result<bool, HistoryError> {
+        let mut st = self.tenant_state()?;
+        if expected.is_some_and(|rec| !rec.deleting || st.tenants.get(id) != Some(rec)) {
+            return Ok(false);
+        }
+        let existed = st.tenants.remove(id).is_some();
+        st.connections.retain(|(t, _), _| t != id);
+        st.sessions.retain(|_, s| s.tenant != id);
+        st.state_refs.retain(|(t, _), _| t != id);
+        self.schedule_map()?
+            .retain(|_, r| r.tenant.as_deref() != Some(id));
+        let mut gone = Vec::new();
+        self.feed_map()?.retain(|_, r| {
+            let keep = r.tenant() != Some(id);
+            if !keep {
+                gone.push(r.uid.clone());
+            }
+            keep
+        });
+        self.feed_token_map()?
+            .retain(|_, t| !gone.contains(&t.feed));
+        Ok(existed)
+    }
+}
+
 #[async_trait]
 impl RunHistory for MemoryHistory {
+    async fn lock_tenant_deletion(
+        &self,
+    ) -> Result<Option<super::TenantDeletionGuard>, HistoryError> {
+        Ok(Some(super::TenantDeletionGuard::hold(())))
+    }
+
+    async fn admit_run(
+        &self,
+        admission: RunAdmission<'_>,
+    ) -> Result<AdmissionOutcome, HistoryError> {
+        use dashmap::mapref::entry::Entry;
+        let run = admission.run;
+        let tenants = self.tenant_state()?;
+        let tenant = match run.tenant.as_deref() {
+            Some(id) => match tenants.tenants.get(id) {
+                Some(tenant) => Some(tenant),
+                None => return Ok(AdmissionOutcome::TenantMissing),
+            },
+            None => None,
+        };
+        if let Some(tenant) = tenant {
+            let Some(expected) = admission.tenant else {
+                return Ok(AdmissionOutcome::TenantChanged);
+            };
+            if let Some(refusal) = expected.refusal(tenant) {
+                return Ok(refusal);
+            }
+        }
+        let now = Utc::now();
+        let claim = admission
+            .key
+            .as_ref()
+            .map(|key| (key, self.idem.entry(key.key.to_string())));
+        if let Some((key, Entry::Occupied(entry))) = &claim {
+            let stored = entry.get();
+            if !is_expired(stored.claimed_at, now, key.window) {
+                if !key.matches(&stored.fingerprint) {
+                    return Ok(AdmissionOutcome::KeyConflict);
+                }
+                return Ok(match self.runs.get(&stored.run_id) {
+                    Some(run) if run.tenant == admission.run.tenant => {
+                        AdmissionOutcome::Replay(Box::new(run.clone()))
+                    }
+                    Some(_) => AdmissionOutcome::KeyConflict,
+                    None => AdmissionOutcome::MissingReplay,
+                });
+            }
+        }
+        if admission.replay_only {
+            return Ok(AdmissionOutcome::NoReplay);
+        }
+        if let Some(limit) = tenant.and_then(|tenant| tenant.limits.max_concurrent_runs) {
+            let active = self
+                .runs
+                .iter()
+                .filter(|rec| rec.tenant == run.tenant && !rec.status.is_terminal())
+                .take(limit as usize)
+                .count() as u32;
+            if active >= limit {
+                return Ok(AdmissionOutcome::TenantFull { active, limit });
+            }
+        }
+        let Entry::Vacant(slot) = self.runs.entry(run.run_id.clone()) else {
+            return Ok(AdmissionOutcome::RunIdConflict);
+        };
+        if let Some(sealed) = admission.sealed_params {
+            self.secrets()?
+                .insert(run.run_id.clone(), (sealed.to_owned(), now));
+        }
+        slot.insert(run.clone());
+        if let Some((key, entry)) = claim {
+            let value = IdemEntry {
+                run_id: run.run_id.clone(),
+                fingerprint: key.fingerprint.to_owned(),
+                claimed_at: now,
+            };
+            match entry {
+                Entry::Occupied(mut entry) => {
+                    entry.insert(value);
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(value);
+                }
+            }
+        }
+        Ok(AdmissionOutcome::Inserted)
+    }
+
     async fn claim_idempotency(
         &self,
         key: &str,
@@ -386,7 +504,8 @@ impl RunHistory for MemoryHistory {
         // self-expires (#146 M8). Only remove it if the claim still points at
         // THIS run — a newer run may have re-claimed the key after expiry.
         if let Some(key) = rec.idempotency_key.as_deref() {
-            self.idem.remove_if(key, |_, e| e.run_id == id);
+            let key = crate::serve::runner::idempotency_scope(rec.tenant.as_deref(), key);
+            self.idem.remove_if(&key, |_, e| e.run_id == id);
         }
         Ok(DeleteOutcome::Deleted)
     }
@@ -995,6 +1114,37 @@ impl RunHistory for MemoryHistory {
 
     // ── Change requests (#703) ───────────────────────────────────────────────
 
+    async fn tenant_insert_new(
+        &self,
+        tenant: &tenants::TenantRecord,
+    ) -> Result<bool, HistoryError> {
+        use std::collections::btree_map::Entry;
+        let mut state = self.tenant_state()?;
+        let Entry::Vacant(slot) = state.tenants.entry(tenant.id.clone()) else {
+            return Ok(false);
+        };
+        slot.insert(tenant.clone());
+        Ok(true)
+    }
+
+    async fn begin_tenant_removal(&self, id: &str) -> Result<super::TenantRemoval, HistoryError> {
+        use super::TenantRemoval;
+        let mut state = self.tenant_state()?;
+        let Some(tenant) = state.tenants.get_mut(id) else {
+            return Ok(TenantRemoval::Missing);
+        };
+        if self
+            .runs
+            .iter()
+            .any(|rec| rec.tenant.as_deref() == Some(id) && !rec.status.is_terminal())
+        {
+            return Ok(TenantRemoval::Active);
+        }
+        tenant.suspended = true;
+        tenant.deleting = true;
+        Ok(TenantRemoval::Ready(Box::new(tenant.clone())))
+    }
+
     async fn tenant_upsert(&self, tenant: &tenants::TenantRecord) -> Result<(), HistoryError> {
         self.tenant_state()?
             .tenants
@@ -1024,25 +1174,14 @@ impl RunHistory for MemoryHistory {
     }
 
     async fn tenant_delete(&self, id: &str) -> Result<bool, HistoryError> {
-        let mut st = self.tenant_state()?;
-        let existed = st.tenants.remove(id).is_some();
-        st.connections.retain(|(t, _), _| t != id);
-        st.sessions.retain(|_, s| s.tenant != id);
-        st.state_refs.retain(|(t, _), _| t != id);
-        drop(st);
-        self.schedule_map()?
-            .retain(|_, r| r.tenant.as_deref() != Some(id));
-        let mut gone = Vec::new();
-        self.feed_map()?.retain(|_, r| {
-            let keep = r.tenant() != Some(id);
-            if !keep {
-                gone.push(r.uid.clone());
-            }
-            keep
-        });
-        self.feed_token_map()?
-            .retain(|_, t| !gone.contains(&t.feed));
-        Ok(existed)
+        self.remove_tenant(id, None)
+    }
+
+    async fn tenant_delete_expecting(
+        &self,
+        expected: &tenants::TenantRecord,
+    ) -> Result<bool, HistoryError> {
+        self.remove_tenant(&expected.id, Some(expected))
     }
 
     async fn connection_upsert(

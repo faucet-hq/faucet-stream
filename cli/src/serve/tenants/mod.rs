@@ -18,7 +18,7 @@ use crate::serve::error::ServeError;
 use crate::serve::history::tenants::{
     ConnectionRecord, ConnectionStatus, TenantRecord, TenantStateRef,
 };
-use crate::serve::history::{ListFilter, RunStatus};
+use crate::serve::history::{ListFilter, RunStatus, TenantRemoval};
 use crate::serve::load::{CatalogBuilder, TenantScope};
 use crate::serve::rbac::AuthContext;
 use crate::serve::state::ServerState;
@@ -107,7 +107,7 @@ pub async fn get_tenant(state: &ServerState, id: &str) -> Result<TenantRecord, S
 pub async fn scope(state: &ServerState, tenant: &str) -> Result<TenantScope, ServeError> {
     let rt = state.tenants();
     let rec = get_tenant(state, tenant).await?;
-    if rec.suspended {
+    if rec.suspended || rec.deleting {
         return Err(ServeError::Conflict(format!(
             "tenant '{tenant}' is suspended"
         )));
@@ -141,6 +141,10 @@ pub async fn scope(state: &ServerState, tenant: &str) -> Result<TenantScope, Ser
     }
     let names: BTreeSet<String> = connections.keys().cloned().collect();
     Ok(TenantScope {
+        admission: crate::serve::history::AdmissionTenant {
+            created_at: rec.created_at,
+            updated_at: rec.updated_at,
+        },
         values: TenantValues {
             id: rec.id.clone(),
             name: rec.name.clone(),
@@ -399,7 +403,7 @@ pub async fn admit_inline(
     tenant: &str,
 ) -> Result<(Admission, Option<faucet_core::BudgetSpec>), ServeError> {
     let rec = get_tenant(state, tenant).await?;
-    if rec.suspended {
+    if rec.suspended || rec.deleting {
         metrics::record_limit_rejection(tenant, "suspended");
         return Err(ServeError::Conflict(format!(
             "tenant '{tenant}' is suspended"
@@ -415,7 +419,7 @@ pub async fn admit_inline(
     // Re-read under the lock: a delete (or suspend) that ran while this
     // admission waited must win over it.
     let rec = get_tenant(state, tenant).await?;
-    if rec.suspended {
+    if rec.suspended || rec.deleting {
         metrics::record_limit_rejection(tenant, "suspended");
         return Err(ServeError::Conflict(format!(
             "tenant '{tenant}' is suspended"
@@ -453,7 +457,7 @@ pub async fn over_limit(
         }
         Err(e) => return Err(e),
     };
-    if rec.suspended {
+    if rec.suspended || rec.deleting {
         metrics::record_limit_rejection(tenant, "suspended");
         return Ok(Some(ServeError::Conflict(format!(
             "tenant '{tenant}' is suspended"
@@ -933,16 +937,21 @@ pub async fn reseal_plain_notifications(state: &ServerState) -> usize {
         }
     };
     let mut sealed = 0;
-    for mut rec in tenants {
-        if rec.notifications.is_empty() || rec.notifications_sealed.is_some() {
+    for previous in tenants {
+        if previous.deleting
+            || previous.notifications.is_empty()
+            || previous.notifications_sealed.is_some()
+        {
             continue;
         }
+        let mut rec = previous.clone();
         let list = std::mem::take(&mut rec.notifications);
         if seal_notifications(&rt, &mut rec, list).is_err() {
             continue;
         }
-        match state.history().tenant_upsert(&rec).await {
-            Ok(()) => sealed += 1,
+        match state.history().tenant_replace(&previous, &rec).await {
+            Ok(true) => sealed += 1,
+            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(tenant = %rec.id, error = %e, "could not seal the tenant's notifications")
             }
@@ -1057,56 +1066,11 @@ pub struct DeleteReport {
     pub state_keys_not_deleted: Vec<String>,
 }
 
-/// Undo the suspension a refused delete set — only while the record is
-/// still exactly what the delete wrote. A record someone changed meanwhile
-/// (a limits edit, a deliberate suspension) is left as it is: the delete
-/// never writes an older snapshot over it.
-async fn reopen_admission(
-    state: &ServerState,
-    tenant: &str,
-    before: &TenantRecord,
-) -> Result<(), ServeError> {
-    let history = state.history();
-    let mut closed = before.clone();
-    closed.suspended = true;
-    if !history
-        .tenant_replace(&closed, before)
-        .await
-        .map_err(store_err)?
-        && history
-            .tenant_get(tenant)
-            .await
-            .map_err(store_err)?
-            .is_some()
-    {
-        tracing::warn!(
-            tenant,
-            "tenant changed while its delete was refused; leaving it suspended for review"
-        );
-    }
-    Ok(())
-}
-
 /// Delete a tenant and everything it owns in faucet: its runs, usage
 /// records, change requests, catalog rows, state keys, connections and
 /// connect sessions.
 /// Destination data is never touched. Refused while a run is active.
 pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteReport, ServeError> {
-    let rec = get_tenant(state, tenant).await?;
-    if active_runs(state, tenant, 1).await? > 0 {
-        return Err(ServeError::Conflict(format!(
-            "tenant '{tenant}' has runs queued or running; cancel them before deleting it"
-        )));
-    }
-    // Close admission before deleting: suspend the tenant (every instance's
-    // admission refuses it from here on), wait out an admission already
-    // holding the lock, then check again with any run it admitted recorded.
-    let history = state.history();
-    if !rec.suspended {
-        let mut closed = rec.clone();
-        closed.suspended = true;
-        history.tenant_upsert(&closed).await.map_err(store_err)?;
-    }
     let lock = state
         .tenants()
         .admission
@@ -1114,21 +1078,33 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
         .or_default()
         .clone();
     let _admission = lock.lock_owned().await;
-    if active_runs(state, tenant, 1).await? > 0 {
-        if !rec.suspended {
-            reopen_admission(state, tenant, &rec).await?;
+    let history = state.history();
+    let Some(mut deletion) = history.lock_tenant_deletion().await.map_err(store_err)? else {
+        return Err(ServeError::Conflict(
+            "another tenant deletion is in progress; retry the request".into(),
+        ));
+    };
+    let rec = match history
+        .begin_tenant_removal(tenant)
+        .await
+        .map_err(store_err)?
+    {
+        TenantRemoval::Missing => return Err(ServeError::NotFound),
+        TenantRemoval::Active => {
+            return Err(ServeError::Conflict(format!(
+                "tenant '{tenant}' has runs queued or running; cancel them before deleting it"
+            )));
         }
-        return Err(ServeError::Conflict(format!(
-            "tenant '{tenant}' has runs queued or running; cancel them before deleting it"
-        )));
-    }
+        TenantRemoval::Ready(rec) => rec,
+    };
+    deletion.verify().await.map_err(store_err)?;
     let mut report = DeleteReport::default();
 
     let mut run_ids = Vec::new();
     let mut cursor = None;
     loop {
         let page = history
-            .list(&ListFilter {
+            .list_coordinated(&ListFilter {
                 tenant: Some(tenant.to_string()),
                 limit: 500,
                 cursor: cursor.clone(),
@@ -1142,6 +1118,7 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
             None => break,
         }
     }
+    deletion.verify().await.map_err(store_err)?;
     report.usage_records = history
         .usage_delete_runs(&run_ids)
         .await
@@ -1150,20 +1127,7 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
             .usage_delete_tenant(tenant)
             .await
             .map_err(store_err)?;
-    for id in &run_ids {
-        if matches!(
-            history.delete(id).await.map_err(store_err)?,
-            crate::serve::history::DeleteOutcome::Deleted
-        ) {
-            report.runs += 1;
-        }
-        history
-            .delete_run_logs_through(id, u64::MAX - 1)
-            .await
-            .map_err(store_err)?;
-        history.log_ship_forget(id).await.map_err(store_err)?;
-    }
-
+    deletion.verify().await.map_err(store_err)?;
     let purged = history
         .catalog_purge(
             &faucet_core::StateKey::pipeline(tenant).children_prefix(),
@@ -1174,6 +1138,22 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
     report.catalog_datasets = purged.datasets;
     report.catalog_edges = purged.edges;
     report.catalog_config_snapshots = purged.config_snapshots;
+
+    for id in &run_ids {
+        history
+            .purge_run_logs_coordinated(id)
+            .await
+            .map_err(store_err)?;
+        match history.delete_coordinated(id).await.map_err(store_err)? {
+            crate::serve::history::DeleteOutcome::Deleted => report.runs += 1,
+            crate::serve::history::DeleteOutcome::NotFound => {}
+            crate::serve::history::DeleteOutcome::StillRunning => {
+                return Err(ServeError::Conflict(format!(
+                    "tenant '{tenant}' has an active run; cancel it before deleting the tenant"
+                )));
+            }
+        }
+    }
 
     let changes = history
         .change_list(&crate::serve::changes::ChangeListFilter {
@@ -1196,6 +1176,7 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
     // Feeds leave their stores before their definitions go (#1034).
     #[cfg(feature = "feeds")]
     {
+        deletion.verify().await.map_err(store_err)?;
         report.feeds = crate::serve::feeds::service::purge_tenant(state, tenant)
             .await
             .map_err(|e| ServeError::Unavailable(format!("purging the tenant's feeds: {e}")))?;
@@ -1203,6 +1184,7 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
 
     let rt = state.tenants();
     for r in history.tenant_state_refs(tenant).await.map_err(store_err)? {
+        deletion.verify().await.map_err(store_err)?;
         match delete_state_key(rt.vault.as_deref(), &r).await {
             Ok(()) => report.state_keys_deleted += 1,
             Err(why) => report
@@ -1211,7 +1193,16 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
         }
     }
 
-    history.tenant_delete(tenant).await.map_err(store_err)?;
+    deletion.verify().await.map_err(store_err)?;
+    if !history
+        .tenant_delete_expecting(&rec)
+        .await
+        .map_err(store_err)?
+    {
+        return Err(ServeError::Conflict(format!(
+            "tenant '{tenant}' changed during deletion"
+        )));
+    }
     metrics::refresh_connection_gauges(state).await;
     Ok(report)
 }
@@ -1301,6 +1292,7 @@ mod tests {
             notifications: Vec::new(),
             notifications_sealed: None,
             suspended: false,
+            deleting: false,
             created_at: now,
             updated_at: now,
             created_by: "t".into(),
@@ -1844,144 +1836,22 @@ mod tests {
         );
     }
 
-    /// A refused delete lifts only its own suspension, and never writes its
-    /// starting snapshot over a record someone changed meanwhile.
     #[tokio::test]
-    async fn a_refused_delete_does_not_revert_a_concurrent_edit() {
+    async fn a_stale_delete_cannot_remove_a_recreated_tenant() {
         let (state, _) = state_with_vault();
-        let t = tenant("acme");
-        state.history().tenant_upsert(&t).await.unwrap();
-        // Untouched since the delete suspended it: the suspension is lifted.
-        let mut closed = t.clone();
-        closed.suspended = true;
-        state.history().tenant_upsert(&closed).await.unwrap();
-        reopen_admission(&state, "acme", &t).await.unwrap();
-        let now = state.history().tenant_get("acme").await.unwrap().unwrap();
-        assert!(!now.suspended);
-        // Edited meanwhile: left as it is.
-        let mut edited = closed.clone();
-        edited.limits.max_concurrent_runs = Some(3);
-        state.history().tenant_upsert(&edited).await.unwrap();
-        reopen_admission(&state, "acme", &t).await.unwrap();
-        let now = state.history().tenant_get("acme").await.unwrap().unwrap();
-        assert_eq!(now, edited);
-        // Gone: nothing is written back.
-        state.history().tenant_delete("acme").await.unwrap();
-        reopen_admission(&state, "acme", &t).await.unwrap();
-        assert!(state.history().tenant_get("acme").await.unwrap().is_none());
-    }
-
-    /// Commits an edit to the tenant right after every read of it, the way
-    /// an admin's change on another instance lands between a read and the
-    /// write that follows it.
-    struct EditAfterRead(crate::serve::history::memory::MemoryHistory, AtomicBool);
-
-    #[async_trait::async_trait]
-    impl crate::serve::history::RunHistory for EditAfterRead {
-        async fn claim_idempotency(
-            &self,
-            k: &str,
-            f: &str,
-            r: &str,
-            w: std::time::Duration,
-        ) -> Result<crate::serve::history::Claim, crate::serve::history::HistoryError> {
-            self.0.claim_idempotency(k, f, r, w).await
-        }
-        async fn upsert(&self, rec: &RunRecord) -> Result<(), crate::serve::history::HistoryError> {
-            self.0.upsert(rec).await
-        }
-        async fn get(
-            &self,
-            id: &str,
-        ) -> Result<Option<RunRecord>, crate::serve::history::HistoryError> {
-            self.0.get(id).await
-        }
-        async fn list(
-            &self,
-            f: &crate::serve::history::ListFilter,
-        ) -> Result<crate::serve::history::ListPage, crate::serve::history::HistoryError> {
-            self.0.list(f).await
-        }
-        async fn delete(
-            &self,
-            id: &str,
-        ) -> Result<crate::serve::history::DeleteOutcome, crate::serve::history::HistoryError>
-        {
-            self.0.delete(id).await
-        }
-        async fn purge_expired(
-            &self,
-            d: std::time::Duration,
-        ) -> Result<usize, crate::serve::history::HistoryError> {
-            self.0.purge_expired(d).await
-        }
-        async fn recover_orphans(&self) -> Result<usize, crate::serve::history::HistoryError> {
-            Ok(0)
-        }
-        fn degraded(&self) -> bool {
-            false
-        }
-        async fn tenant_upsert(
-            &self,
-            t: &TenantRecord,
-        ) -> Result<(), crate::serve::history::HistoryError> {
-            self.0.tenant_upsert(t).await
-        }
-        async fn tenant_get(
-            &self,
-            id: &str,
-        ) -> Result<Option<TenantRecord>, crate::serve::history::HistoryError> {
-            let read = self.0.tenant_get(id).await?;
-            if let Some(mut edited) = read.clone() {
-                edited.limits.max_concurrent_runs = Some(7);
-                self.0.tenant_upsert(&edited).await?;
-                self.1.store(true, Ordering::SeqCst);
-            }
-            Ok(read)
-        }
-        async fn tenant_replace(
-            &self,
-            expected: &TenantRecord,
-            new: &TenantRecord,
-        ) -> Result<bool, crate::serve::history::HistoryError> {
-            self.0.tenant_replace(expected, new).await
-        }
-    }
-
-    /// Lifting a refused delete's suspension compares and writes in one
-    /// step: an edit committed after any read the delete made survives.
-    #[tokio::test]
-    async fn reopening_admission_never_writes_over_an_edit_made_after_a_read() {
-        use crate::serve::history::RunHistory as _;
-        let config = crate::serve::test_support::test_config();
-        let store = Arc::new(EditAfterRead(
-            crate::serve::history::memory::MemoryHistory::new(std::time::Duration::from_secs(60)),
-            AtomicBool::new(false),
-        ));
-        let state = ServerState::new(
-            &config,
-            None,
-            tokio_util::sync::CancellationToken::new(),
-            store.clone(),
-            crate::serve::logs::LogHub::new(),
-            None,
-            #[cfg(feature = "triggers")]
-            crate::serve::triggers::health::TriggersHandle::empty(),
-        );
-        let t = tenant("acme");
-        let mut closed = t.clone();
-        closed.suspended = true;
-        store.0.tenant_upsert(&closed).await.unwrap();
-        reopen_admission(&state, "acme", &t).await.unwrap();
-        let now = store.0.tenant_get("acme").await.unwrap().unwrap();
-        let edited = store.1.load(Ordering::SeqCst);
-        assert!(
-            !edited || now.limits.max_concurrent_runs == Some(7),
-            "the delete's snapshot was written over an edit made after its read: {now:?}"
-        );
-        if !edited {
-            assert_eq!(now, t, "the delete's own suspension is lifted");
-        }
+        let history = state.history();
+        let mut tenant = tenant("acme");
+        assert!(history.tenant_insert_new(&tenant).await.unwrap());
+        let TenantRemoval::Ready(closed) = history.begin_tenant_removal("acme").await.unwrap()
+        else {
+            panic!("tenant with no active runs should enter removal");
+        };
+        assert!(!history.tenant_insert_new(&tenant).await.unwrap());
+        assert!(history.tenant_delete_expecting(&closed).await.unwrap());
+        tenant.created_at += chrono::Duration::seconds(1);
+        assert!(history.tenant_insert_new(&tenant).await.unwrap());
+        assert!(!history.tenant_delete_expecting(&closed).await.unwrap());
+        assert_eq!(history.tenant_get("acme").await.unwrap(), Some(tenant));
     }
 
     #[tokio::test]
@@ -2436,7 +2306,7 @@ mod tests {
             let state = state.clone();
             tokio::spawn(async move { delete_tenant(&state, "acme").await })
         };
-        // The delete has suspended the tenant and waits for the admission.
+        // The delete waits for the local admission guard.
         for _ in 0..100 {
             if state
                 .history()

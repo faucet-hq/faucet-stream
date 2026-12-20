@@ -2793,6 +2793,8 @@ pub type CatalogBuilder = std::sync::Arc<
 /// Everything a run started for a tenant needs (#709), assembled by the
 /// `tenants` module and carried from submission to execution.
 pub struct TenantScope {
+    /// Tenant revision used to assemble this scope.
+    pub admission: crate::serve::history::AdmissionTenant,
     /// What `${tenant.*}` tokens read.
     pub values: crate::tenant_tokens::TenantValues,
     /// The tenant's usable connections as `{type, config}` provider specs,

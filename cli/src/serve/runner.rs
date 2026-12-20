@@ -7,7 +7,9 @@
 use crate::executor::RunSummary;
 use crate::registry::build_source;
 use crate::serve::error::ServeError;
-use crate::serve::history::{Claim, InvocationRecord, RunRecord, RunStatus};
+use crate::serve::history::{
+    AdmissionOutcome, InvocationRecord, RunAdmission, RunAdmissionKey, RunRecord, RunStatus,
+};
 use crate::serve::history::{ClaimedShard, ShardInsert, ShardOutcome};
 use crate::serve::load::{BodyOrigin, ConfigFormat, LoadedSubmission};
 use crate::serve::rbac::AuthContext;
@@ -1203,22 +1205,6 @@ fn warn_if_cluster_at_least_once(loaded: &LoadedSubmission, clustered: bool, sha
     }
 }
 
-/// Best-effort release of an idempotency claim whose paired run-record upsert
-/// failed (F21). No-op when the request carried no key; the release itself is
-/// scoped by `run_id` (a newer run that re-claimed the key keeps its claim).
-async fn release_orphaned_claim(state: &ServerState, req: &SubmitRequest, run_id: &str) {
-    if req.idempotency_key.is_some()
-        && let Err(e) = state.history().release_idempotency(run_id).await
-    {
-        tracing::warn!(
-            run_id,
-            error = %e,
-            "failed to release idempotency claim after a run-record write error; \
-             a replay of the key may 404 until the claim self-expires"
-        );
-    }
-}
-
 /// Submit a run without the approval gate: the runtime's `submit`
 /// (`crate::runtime::server::submit`) under a standing approval, for `actor`.
 pub async fn submit(
@@ -1289,32 +1275,6 @@ pub(crate) async fn enqueue(
     // once it is queued or claimed.
     resolve_clock(req.clock.as_deref(), Utc::now())?;
 
-    // Reserve a queue slot first, so a Fresh idempotency claim is always followed
-    // by a spawned run (no orphaned claims — spec §20.2).
-    if !state.registry().try_reserve() {
-        return Err(ServeError::QueueFull {
-            retry_after_secs: QUEUE_FULL_RETRY_AFTER_SECS,
-        });
-    }
-    // Releases the reservation on ANY early return below (doctor_first 422 /
-    // replay / conflict / claim or upsert error). Defused just before spawn.
-    let reservation = ReservationGuard::new(state.clone());
-    // Nothing is admitted that could not be recorded (#1050): checked again
-    // here, before the preflight and the idempotency claim, since the
-    // history may have become unreachable after the admission gates.
-    crate::runtime::server::refuse_while_unavailable(&state)?;
-
-    // doctor_first preflight — run BEHIND the reservation so concurrent preflight
-    // probing is bounded by `max_queued_runs` rather than running unthrottled
-    // before any limit applies (#146 R). On failure the guard releases the slot
-    // via the early `?`. The (redacted) report is stored on the run record below
-    // so `GET /v1/runs/{id}` exposes it (#146 R: doctor_report was never set).
-    let doctor_report = if req.doctor_first {
-        Some(crate::runtime::under(principal, run_doctor_first(&state, &loaded)).await?)
-    } else {
-        None
-    };
-
     let run_id = uuid::Uuid::now_v7().to_string();
 
     // Config fingerprint (sha256) — the idempotency identity AND the value
@@ -1324,12 +1284,11 @@ pub(crate) async fn enqueue(
         loaded.cfg.name.as_deref(),
     );
 
-    // Idempotency claim (if a key was supplied).
-    if let Some(key) = &req.idempotency_key {
-        // Fold the run-affecting request fields (clock / timeout_secs / labels)
-        // into the fingerprint, not just the config — so a key replayed with a
-        // different backfill `clock` is a 409, not a replay of the original
-        // run's window (#146 M7).
+    let scoped_key = req
+        .idempotency_key
+        .as_ref()
+        .map(|key| idempotency_scope(principal.tenant(), key));
+    let fingerprint = scoped_key.as_ref().map(|_| {
         let fp = idempotency::request_fingerprint(
             &fp_config,
             req.clock.as_deref(),
@@ -1337,43 +1296,21 @@ pub(crate) async fn enqueue(
             req.concurrency,
             &req.labels,
         );
-        let fp = crate::serve::pools::fold_fingerprint(fp, req.pool.as_deref());
-        let key = idempotency_scope(principal.tenant(), key);
-        let claim = |fp: String| {
-            let state = state.clone();
-            let key = key.clone();
-            let run_id = run_id.clone();
-            async move {
-                state
-                    .history()
-                    .claim_idempotency(&key, &fp, &run_id, state.idempotency_retention())
-                    .await
-                    .map_err(ServeError::from)
-            }
-        };
-        let mut outcome = claim(fp).await?;
-        if matches!(outcome, Claim::Conflict) && req.sealed_params.is_none() {
-            // A claim stored by an earlier release (or by an older peer during
-            // a rolling upgrade) holds the fingerprint of the resolved config.
-            // Accept it for one release so a retry spanning the upgrade
-            // replays instead of answering 409.
-            outcome = claim(legacy_request_fingerprint(&req, &loaded.cfg)).await?;
-        }
-        match outcome {
-            Claim::Fresh => {}
-            Claim::Replay(existing) => {
-                metrics::record_idempotency_hit();
-                return replay_response(&state, &actor, &existing).await;
-            }
-            Claim::Conflict => {
-                return Err(ServeError::Conflict(IDEMPOTENCY_CONFLICT.into()));
-            }
-        }
-        // A `Fresh` claim is recorded BEFORE the record upsert below. The memory
-        // backend's `upsert` is infallible, but a SQL backend's can fail — so if
-        // the upsert fails, `release_orphaned_claim` drops the claim (F21) rather
-        // than leaving a replay 404-ing until the claim self-expires.
-    }
+        crate::serve::pools::fold_fingerprint(fp, req.pool.as_deref())
+    });
+    let legacy_fingerprint = scoped_key
+        .as_ref()
+        .filter(|_| req.sealed_params.is_none())
+        .map(|_| legacy_request_fingerprint(&req, &loaded.cfg));
+    let key = scoped_key
+        .as_deref()
+        .zip(fingerprint.as_deref())
+        .map(|(key, fingerprint)| RunAdmissionKey {
+            key,
+            fingerprint,
+            legacy_fingerprint: legacy_fingerprint.as_deref(),
+            window: state.idempotency_retention(),
+        });
 
     let submitted_at = Utc::now();
     // The pipeline a run belongs to, whatever the run is named — what
@@ -1393,7 +1330,6 @@ pub(crate) async fn enqueue(
         req.idempotency_key.clone(),
         submitted_at,
     );
-    rec.doctor_report = doctor_report;
     rec.callback = req.callback.clone();
     rec.tenant = principal.tenant().map(str::to_string);
     rec.selection = req.selection.clone();
@@ -1441,44 +1377,72 @@ pub(crate) async fn enqueue(
         rec.timeout_secs = req.timeout_secs;
         rec.clock = req.clock.clone();
         rec.concurrency = req.concurrency;
-        // The tenant link goes first (#789 SERVE-29): once the record exists
-        // a peer may claim and run it, so nothing may fail after that.
-        if let Err(e) = link_tenant_run(&state, &rec).await {
-            release_orphaned_claim(&state, &req, &run_id).await;
-            return Err(e);
+    }
+    let tenant = loaded.tenant.as_ref().map(|scope| scope.admission);
+    let reservation = state
+        .registry()
+        .try_reserve()
+        .then(|| ReservationGuard::new(state.clone()));
+    crate::runtime::server::refuse_while_unavailable(&state)?;
+    if key.is_some() && (reservation.is_none() || req.doctor_first) {
+        let outcome = state
+            .history()
+            .admit_run(RunAdmission {
+                run: &rec,
+                tenant,
+                key,
+                sealed_params: None,
+                replay_only: true,
+            })
+            .await
+            .map_err(ServeError::from)?;
+        if let Some(response) = admission_response(&rec, &actor, outcome, true)? {
+            return Ok(response);
         }
-        // The sealed values go before the record a peer would claim (#956).
-        if let Some(sp) = &req.sealed_params
-            && let Err(e) = crate::serve::sealed::store(&state, &run_id, sp).await
-        {
-            release_orphaned_claim(&state, &req, &run_id).await;
-            return Err(e);
-        }
-        if let Err(e) = state.history().upsert_coordinated(&rec).await {
-            if req.sealed_params.is_some() {
-                crate::serve::sealed::forget(&state, &run_id).await;
+    }
+    let Some(reservation) = reservation else {
+        return Err(ServeError::QueueFull {
+            retry_after_secs: QUEUE_FULL_RETRY_AFTER_SECS,
+        });
+    };
+    if req.doctor_first {
+        rec.doctor_report =
+            Some(crate::runtime::under(principal, run_doctor_first(&state, &loaded)).await?);
+    }
+    let sealed = req
+        .sealed_params
+        .as_ref()
+        .filter(|_| state.cluster().enabled())
+        .map(|params| crate::serve::sealed::seal_for_run(&state, &run_id, params))
+        .transpose()?;
+    let settled = state
+        .history()
+        .admit_run(RunAdmission {
+            run: &rec,
+            tenant,
+            key,
+            sealed_params: sealed.as_deref(),
+            replay_only: false,
+        })
+        .await;
+    let outcome = match settled {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if !state.cluster().enabled()
+                && matches!(
+                    error,
+                    crate::serve::history::HistoryError::AdmissionCommitUnknown
+                )
+            {
+                state.forget_run_lease(&run_id);
             }
-            // The record write that should follow a `Fresh` claim failed — release
-            // the orphaned claim so a replay starts fresh instead of 404-ing for
-            // the whole retention window (F21). Best-effort.
-            release_orphaned_claim(&state, &req, &run_id).await;
-            return Err(ServeError::from(e));
+            return Err(error.into());
         }
-        // The admission lock is per instance, so two instances can both have
-        // admitted the last slot: re-count with the record in place and back
-        // out (#789 SERVE-43). Racing submitters may both back out — the safe
-        // direction; either retries.
-        #[cfg(feature = "tenants")]
-        if let Some(t) = rec.tenant.as_deref()
-            && let Some(refusal) =
-                recount_refusal(t, crate::serve::tenants::over_limit(&state, t).await)
-        {
-            back_out_pending(&state, &run_id).await;
-            release_orphaned_claim(&state, &req, &run_id).await;
-            return Err(refusal);
-        }
-        // Release the local queue reservation (cluster runs are bounded by the
-        // claim loop + semaphore, not the submit-side queue).
+    };
+    if let Some(response) = admission_response(&rec, &actor, outcome, false)? {
+        return Ok(response);
+    }
+    if state.cluster().enabled() {
         drop(reservation);
         state.cluster().kick();
         crate::serve::audit::write(
@@ -1495,27 +1459,6 @@ pub(crate) async fn enqueue(
             status: RunStatus::Pending,
             submitted_at,
         });
-    }
-
-    if let Err(e) = link_tenant_run(&state, &rec).await {
-        release_orphaned_claim(&state, &req, &run_id).await;
-        return Err(e);
-    }
-    // The admission write is never kept in memory only (#1050): a history
-    // that fails now refuses the run before anything has run.
-    match state.history().insert_new(&rec).await {
-        Ok(true) => {}
-        Ok(false) => {
-            release_orphaned_claim(&state, &req, &run_id).await;
-            return Err(ServeError::Internal(format!(
-                "run id {run_id} is already recorded"
-            )));
-        }
-        Err(e) => {
-            // See the cluster path above: release the orphaned claim (F21).
-            release_orphaned_claim(&state, &req, &run_id).await;
-            return Err(ServeError::from(e));
-        }
     }
 
     let run_token = CancellationToken::new();
@@ -1552,20 +1495,6 @@ pub(crate) async fn enqueue(
         status: RunStatus::Queued,
         submitted_at,
     })
-}
-
-/// Record a tenant run in the run → tenant mapping (#709) so a listing can
-/// filter by tenant. A failure fails the submission: an unmapped tenant run
-/// would be invisible to the tenant's own listing.
-async fn link_tenant_run(state: &ServerState, rec: &RunRecord) -> Result<(), ServeError> {
-    if let Some(t) = &rec.tenant {
-        state
-            .history()
-            .tenant_run_link(&rec.run_id, t)
-            .await
-            .map_err(ServeError::from)?;
-    }
-    Ok(())
 }
 
 /// Run the `doctor_first` probes; on any failure return 422 with the report.
@@ -1618,26 +1547,57 @@ pub(crate) async fn run_doctor_first(
     Ok(report)
 }
 
-/// Build the replay response for an idempotency hit (the existing run's status).
-async fn replay_response(
-    state: &ServerState,
+pub(crate) fn admission_response(
+    run: &RunRecord,
     actor: &AuthContext,
-    run_id: &str,
-) -> Result<SubmitResponse, ServeError> {
-    let rec = state
-        .history()
-        .get(run_id)
-        .await
-        .map_err(ServeError::from)?
-        .ok_or(ServeError::NotFound)?;
-    if !actor.sees_tenant(rec.tenant.as_deref()) {
-        return Err(ServeError::Conflict(IDEMPOTENCY_CONFLICT.into()));
+    outcome: AdmissionOutcome,
+    replay_only: bool,
+) -> Result<Option<SubmitResponse>, ServeError> {
+    let tenant = run.tenant.as_deref().unwrap_or_default();
+    match outcome {
+        AdmissionOutcome::Inserted if !replay_only => Ok(None),
+        AdmissionOutcome::NoReplay if replay_only => Ok(None),
+        AdmissionOutcome::Inserted | AdmissionOutcome::NoReplay => Err(ServeError::Internal(
+            "unexpected run admission outcome".into(),
+        )),
+        AdmissionOutcome::Replay(existing) => {
+            if !actor.sees_tenant(existing.tenant.as_deref()) {
+                return Err(ServeError::Conflict(IDEMPOTENCY_CONFLICT.into()));
+            }
+            metrics::record_idempotency_hit();
+            Ok(Some(SubmitResponse {
+                run_id: existing.run_id,
+                status: existing.status,
+                submitted_at: existing.submitted_at,
+            }))
+        }
+        AdmissionOutcome::KeyConflict => Err(ServeError::Conflict(IDEMPOTENCY_CONFLICT.into())),
+        AdmissionOutcome::MissingReplay => Err(ServeError::Conflict(
+            "the idempotency key refers to a missing run; retry after the key expires".into(),
+        )),
+        AdmissionOutcome::RunIdConflict => Err(ServeError::Conflict(format!(
+            "a run with id '{}' already exists",
+            run.run_id
+        ))),
+        AdmissionOutcome::TenantMissing => Err(ServeError::NotFound),
+        AdmissionOutcome::TenantChanged => Err(ServeError::Unavailable(format!(
+            "tenant '{tenant}' changed while preparing this run; retry the request"
+        ))),
+        AdmissionOutcome::TenantSuspended => {
+            #[cfg(feature = "tenants")]
+            crate::serve::tenants::metrics::record_limit_rejection(tenant, "suspended");
+            Err(ServeError::Conflict(format!(
+                "tenant '{tenant}' is suspended"
+            )))
+        }
+        AdmissionOutcome::TenantFull { active, limit } => {
+            #[cfg(feature = "tenants")]
+            crate::serve::tenants::metrics::record_limit_rejection(tenant, "max_concurrent_runs");
+            Err(ServeError::TooManyRequests(format!(
+                "tenant '{tenant}' already has {active} run(s) queued or running                  (limit max_concurrent_runs = {limit})"
+            )))
+        }
     }
-    Ok(SubmitResponse {
-        run_id: rec.run_id,
-        status: rec.status,
-        submitted_at: rec.submitted_at,
-    })
 }
 
 /// Prefixes of the idempotency keys the server derives itself (tenant
@@ -2611,6 +2571,18 @@ pub(crate) enum PendingFinalize {
     ReleaseShard { run_id: String, shard_id: String },
 }
 
+pub(crate) async fn persist_replay_outcome(state: &ServerState, rec: RunRecord) {
+    let pending = PendingFinalize::Run {
+        rec: Box::new(rec),
+        reason: "dlq_replay",
+        failures: 0,
+    };
+    if let Err(error) = write_pending(state, &pending).await {
+        tracing::warn!(run_id = pending.run_id(), %error, "holding DLQ replay finalization for retry");
+        state.queue_finalize(pending.failed_once(&error));
+    }
+}
+
 impl PendingFinalize {
     pub(crate) fn run_id(&self) -> &str {
         match self {
@@ -2935,55 +2907,11 @@ fn schedule_log_drop(state: ServerState, run_id: String) {
     });
 }
 
-/// Withdraw a clustered run recorded for a tenant that must not have it
-/// (#789 SERVE-43): a run still pending is removed with its tenant link, so
-/// nothing names a tenant a concurrent delete is removing; one a peer
-/// already claimed is asked to cancel.
-#[cfg(feature = "tenants")]
-async fn back_out_pending(state: &ServerState, run_id: &str) {
-    let history = state.history();
-    match history.withdraw_pending(run_id).await {
-        Ok(true) => {
-            if let Err(e) = history.delete(run_id).await {
-                tracing::warn!(run_id, error = %e, "could not remove a backed-out run record");
-            }
-        }
-        Ok(false) => {
-            if let Err(e) = history.request_cancel(run_id).await {
-                tracing::warn!(run_id, error = %e, "could not cancel a backed-out run a peer claimed");
-            }
-        }
-        Err(e) => tracing::warn!(run_id, error = %e, "could not back out a clustered run"),
-    }
-}
-
-/// The cluster re-count's verdict once the run is recorded: the refusal
-/// when the tenant is gone, suspended or over its limit. A failed re-count
-/// admits the run (logged) — the record already exists and a peer may have
-/// claimed it, so an error here must not report a failure for a run that
-/// will still execute.
-#[cfg(feature = "tenants")]
-fn recount_refusal(
-    tenant: &str,
-    recount: Result<Option<ServeError>, ServeError>,
-) -> Option<ServeError> {
-    match recount {
-        Ok(refusal) => refusal,
-        Err(e) => {
-            tracing::warn!(
-                tenant,
-                error = %e,
-                "could not re-count the tenant's runs after recording a clustered run; admitting it"
-            );
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
     use super::*;
+    use crate::serve::history::Claim;
 
     /// Records every event, so the fields of logged branches are evaluated.
     fn log_everything() -> tracing::subscriber::DefaultGuard {
@@ -3546,42 +3474,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tenants")]
-    #[test]
-    fn a_failed_cluster_recount_admits_the_recorded_run() {
-        assert!(recount_refusal("acme", Ok(None)).is_none());
-        assert!(matches!(
-            recount_refusal("acme", Ok(Some(ServeError::TooManyRequests("over".into())))),
-            Some(ServeError::TooManyRequests(m)) if m == "over"
-        ));
-        assert!(recount_refusal("acme", Err(ServeError::Internal("db".into()))).is_none());
-    }
-
-    /// A run backed out after the cluster re-count is removed while still
-    /// pending, so no record names a tenant a concurrent delete removed; one
-    /// a peer already claimed is left to its owner and asked to cancel.
-    #[cfg(feature = "tenants")]
-    #[tokio::test]
-    async fn a_backed_out_pending_run_leaves_no_record() {
-        let state = crate::serve::test_support::test_state_clustered();
-        let mut rec = RunRecord::queued("r1".into(), None, Default::default(), None, Utc::now());
-        rec.status = RunStatus::Pending;
-        rec.tenant = Some("acme".into());
-        state.history().upsert(&rec).await.unwrap();
-        back_out_pending(&state, "r1").await;
-        assert!(state.history().get("r1").await.unwrap().is_none());
-
-        rec.run_id = "r2".into();
-        rec.status = RunStatus::Running;
-        state.history().upsert(&rec).await.unwrap();
-        back_out_pending(&state, "r2").await;
-        assert_eq!(
-            state.history().get("r2").await.unwrap().unwrap().status,
-            RunStatus::Running,
-            "a claimed run stays with the instance running it"
-        );
-    }
-
     /// A stand-in admin actor for the submit() tests.
     fn admin_actor() -> AuthContext {
         AuthContext {
@@ -3592,27 +3484,35 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_replay_never_reveals_another_tenants_run() {
+    #[test]
+    fn a_replay_never_reveals_another_tenants_run() {
         assert_eq!(idempotency_scope(None, "k"), "k");
         assert_eq!(idempotency_scope(Some("acme"), "k"), "tenant:acme:k");
-        let state = crate::serve::test_support::test_state();
         let mut rec = RunRecord::queued("r1".into(), None, BTreeMap::new(), None, Utc::now());
         rec.tenant = Some("acme".into());
-        state.history().upsert(&rec).await.unwrap();
         let globex = AuthContext {
             tenant: Some("globex".into()),
             ..admin_actor()
         };
         assert!(matches!(
-            replay_response(&state, &globex, "r1").await,
+            admission_response(
+                &rec,
+                &globex,
+                AdmissionOutcome::Replay(Box::new(rec.clone())),
+                true,
+            ),
             Err(ServeError::Conflict(_))
         ));
         assert_eq!(
-            replay_response(&state, &admin_actor(), "r1")
-                .await
-                .unwrap()
-                .run_id,
+            admission_response(
+                &rec,
+                &admin_actor(),
+                AdmissionOutcome::Replay(Box::new(rec.clone())),
+                true,
+            )
+            .unwrap()
+            .unwrap()
+            .run_id,
             "r1"
         );
     }

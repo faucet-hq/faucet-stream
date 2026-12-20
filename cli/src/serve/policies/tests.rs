@@ -908,6 +908,7 @@ async fn a_server_draft_must_keep_each_tenant_merge_valid() {
             notifications: Vec::new(),
             notifications_sealed: None,
             suspended: false,
+            deleting: false,
             created_at: now,
             updated_at: now,
             created_by: "t".into(),

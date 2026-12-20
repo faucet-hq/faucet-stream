@@ -10,6 +10,22 @@ use std::time::Duration;
 impl_sql_history!(PostgresHistory, sqlx::PgPool, "BEGIN");
 
 impl PostgresHistory {
+    pub(crate) async fn tenant_deletion_guard(
+        &self,
+    ) -> Result<Option<super::TenantDeletionGuard>, HistoryError> {
+        let backend = super::sql::classify_backend_error;
+        let mut tx = self.pool.begin().await.map_err(backend)?;
+        sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
+            .execute(&mut *tx)
+            .await
+            .map_err(backend)?;
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(1717662563, 3)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(backend)?;
+        Ok(acquired.then(|| super::TenantDeletionGuard::hold_postgres(tx)))
+    }
+
     /// Connect, create the schema if absent, and return the backend. `lease_ttl`
     /// and `instance_id` drive instance-fenced orphan recovery (#146 H7).
     pub async fn connect(

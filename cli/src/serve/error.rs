@@ -167,6 +167,7 @@ impl From<crate::serve::history::HistoryError> for ServeError {
     fn from(e: crate::serve::history::HistoryError) -> Self {
         use crate::serve::history::{HistoryError, Transience};
         match e {
+            HistoryError::AdmissionCommitUnknown => ServeError::Unavailable(e.to_string()),
             HistoryError::Degraded(m) => {
                 ServeError::Unavailable(format!("history unavailable: {m}"))
             }

@@ -11,6 +11,30 @@ use std::time::Duration;
 impl_sql_history!(SqliteHistory, sqlx::SqlitePool, "BEGIN IMMEDIATE");
 
 impl SqliteHistory {
+    pub(crate) async fn tenant_deletion_guard(
+        &self,
+    ) -> Result<Option<super::TenantDeletionGuard>, HistoryError> {
+        let opts = self.pool.connect_options();
+        let path = opts.get_filename();
+        if path.as_os_str() == ":memory:" {
+            return Ok(Some(super::TenantDeletionGuard::hold(())));
+        }
+        let path = path.canonicalize().map_err(deletion_lock_error)?;
+        let mut name = path.into_os_string();
+        name.push(".tenant-delete.lock");
+        let path = std::path::PathBuf::from(name);
+        create_private(&path);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(deletion_lock_error)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(super::TenantDeletionGuard::hold(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(deletion_lock_error(error)),
+        }
+    }
+
     /// Connect (creating the database file if missing), create the schema if
     /// absent, and return the backend. WAL + a busy timeout let the connection
     /// pool tolerate concurrent run writes. `lease_ttl` and `instance_id` drive
@@ -46,6 +70,10 @@ impl SqliteHistory {
             Stmts::new(Dialect::Sqlite),
         ))
     }
+}
+
+fn deletion_lock_error(error: std::io::Error) -> HistoryError {
+    HistoryError::Backend(format!("tenant deletion lock: {error}"))
 }
 
 /// Create a missing database file readable by its owner only; SQLite gives its
