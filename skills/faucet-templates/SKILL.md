@@ -102,16 +102,15 @@ the container image (Step 0).
 1. **Find it.**
    ```bash
    faucet hub list
-   faucet hub list --sort stars
    faucet hub matrix
    faucet hub rows faucet-hq/example-rest-api
    ```
    When several namespaces publish the same system, prefer the official
    `faucet-hq/` one, then compare the trust signals `faucet hub list` shows
-   ([Choosing between variants](https://faucet-hq.github.io/faucet-stream/cookbook/template-hub/#choosing-between-variants-stars-and-trust)).
-   Stars measure popularity, not correctness. Read the README the catalog keeps
-   beside the template (required scopes, run times, changelog) before picking
-   credentials.
+   ([Choosing between variants](https://faucet-hq.github.io/faucet-stream/cookbook/template-hub/#choosing-between-variants)).
+   Use `faucet hub list --help` for the installed version's sort options.
+   Read the README beside the template for required scopes, run times and the
+   changelog before picking credentials.
 
 2. **Check the pairing** before running anything:
    ```bash

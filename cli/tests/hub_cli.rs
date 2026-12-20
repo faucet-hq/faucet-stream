@@ -118,6 +118,46 @@ per_stream:
 }
 
 #[tokio::test]
+async fn catalog_posts_sort_the_list_and_rank_ambiguous_variants() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = fixture(dir.path());
+    let root = Path::new(&hub);
+    let source = std::fs::read_to_string(root.join("source-templates/shop.yaml")).unwrap();
+    for owner in ["acme", "octo"] {
+        let namespace = root.join("source-templates").join(owner);
+        std::fs::create_dir(&namespace).unwrap();
+        std::fs::write(
+            namespace.join("merchant.yaml"),
+            source.replacen("name: shop", &format!("name: merchant\nowner: {owner}"), 1),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.join("index.json"),
+        serde_json::json!({
+            "sources": [
+                {"id": "acme/merchant", "trust": {"posts": 1, "stars": 80}},
+                {"id": "octo/merchant", "trust": {"posts": 3}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    run(&["hub", "list", "--hub", &hub, "--sort", "posts", "--json"])
+        .await
+        .unwrap();
+
+    let error = faucet_cli::hub::resolve_locator("merchant", root, "source-templates")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("octo/merchant (3 posts), acme/merchant (1 post)"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn compose_check_list_lint_validate_and_run_a_pairing() {
     let dir = tempfile::tempdir().unwrap();
     let (hub, out) = fixture(dir.path());
