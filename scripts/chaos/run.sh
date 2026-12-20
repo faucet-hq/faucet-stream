@@ -10,7 +10,7 @@
 #   scripts/chaos/run.sh --image ghcr.io/faucet-hq/faucet-stream:1.15.0-core
 #
 # Options:
-#   --image REF        image to test (default: the chart's appVersion, `-core`)
+#   --image REF        image to test (default: chart appVersion, or its `-core` tag without restore)
 #   --chart PATH|OCI   chart to install (default: deploy/helm/faucet-stream)
 #   --replicas N       clustered replicas (default 2)
 #   --only a,b         run only these scenarios (names in the report)
@@ -21,6 +21,7 @@
 # your current kubectl context is never changed. Exit status: the number of
 # failed scenarios.
 set -uo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 CHART="${ROOT}/deploy/helm/faucet-stream"
@@ -29,7 +30,6 @@ REPLICAS=2
 ONLY=""
 OUT="${PWD}/chaos-report"
 KEEP=0
-CLUSTER="faucet-chaos"
 NS="faucet"
 LEASE_TTL=30
 
@@ -46,23 +46,28 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-for tool in docker kind kubectl helm jq curl; do
+for tool in docker kind kubectl helm jq curl openssl; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 2; }
 done
 
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d)" || exit 2
+CLUSTER="faucet-chaos-$(basename "$WORK" | tr -cd "[:alnum:]" | tr "[:upper:]" "[:lower:]")"
+CLUSTER_STARTED=0
 export KUBECONFIG="${WORK}/kubeconfig"
 mkdir -p "$OUT"
-PF_PIDS=()
 RESULTS=()
 START_TS=$(date +%s)
 
 log() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
 
 cleanup() {
-  for p in "${PF_PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
+  if [ -f "${WORK}/port-forwards" ]; then
+    while read -r p; do kill "$p" 2>/dev/null || true; done < "${WORK}/port-forwards"
+  fi
+  [ "$CLUSTER_STARTED" -eq 1 ] || return 0
   if [ "$KEEP" -eq 0 ]; then
     kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" >/dev/null 2>&1
+    rm -rf -- "$WORK"
   else
     log "cluster kept: KUBECONFIG=${KUBECONFIG} kubectl -n ${NS} get pods"
   fi
@@ -121,7 +126,12 @@ chart_app_version() {
 }
 
 prepare_image() {
-  [ -n "$IMAGE" ] || IMAGE="ghcr.io/faucet-hq/faucet-stream:$(chart_app_version)-core"
+  if [ -z "$IMAGE" ]; then
+    local tag
+    tag="$(chart_app_version)"
+    wanted restore || tag="${tag}-core"
+    IMAGE="ghcr.io/faucet-hq/faucet-stream:${tag}"
+  fi
   log "image: ${IMAGE}"
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     docker pull -q "$IMAGE" >/dev/null 2>&1 || docker pull -q --platform linux/amd64 "$IMAGE" >/dev/null \
@@ -143,7 +153,6 @@ prepare_image() {
 # ---------------------------------------------------------------- cluster ---
 
 create_cluster() {
-  kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" >/dev/null 2>&1
   cat > "${WORK}/kind.yaml" <<'EOF'
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -152,8 +161,10 @@ nodes:
   - role: worker
   - role: worker
 EOF
-  kind create cluster --name "$CLUSTER" --config "${WORK}/kind.yaml" --kubeconfig "$KUBECONFIG" --wait 180s >/dev/null
-  kind load docker-image "$IMAGE" --name "$CLUSTER" >/dev/null
+  if kind get clusters | grep -Fx "$CLUSTER" >/dev/null; then return 1; fi
+  CLUSTER_STARTED=1
+  kind create cluster --name "$CLUSTER" --config "${WORK}/kind.yaml" --kubeconfig "$KUBECONFIG" --wait 180s >/dev/null || return 1
+  kind load docker-image "$IMAGE" --name "$CLUSTER" >/dev/null || return 1
   kubectl create namespace "$NS" >/dev/null
 }
 
@@ -193,7 +204,11 @@ EOF
     CREATE FUNCTION log_slow() RETURNS trigger LANGUAGE plpgsql AS \$\$
       BEGIN INSERT INTO slow_log VALUES (NEW.id, inet_client_addr(), clock_timestamp()); RETURN NEW; END \$\$;
     CREATE TRIGGER slow_log AFTER INSERT OR UPDATE ON slow_out FOR EACH ROW EXECUTE FUNCTION log_slow()"
-  k create secret generic faucet-creds --from-literal=PGPASSWORD=pw --from-literal=CHAOS_PGPASSWORD=pw >/dev/null
+  k create secret generic faucet-creds --from-literal=PGPASSWORD=pw --from-literal=CHAOS_PGPASSWORD=pw >/dev/null || return 1
+  k create secret generic faucet-restore-vault \
+    --from-literal=FAUCET_VAULT_KEY="$(openssl rand -hex 32)" >/dev/null || return 1
+  k create secret generic faucet-restore-store \
+    --from-literal=url='postgres://postgres:pw@pg:5432/rehearsal_feeds' >/dev/null
 }
 
 psql() { k exec deploy/pg -- psql -U postgres -d "$1" -v ON_ERROR_STOP=1 -tAq -c "$2"; }
@@ -258,10 +273,10 @@ connectors: { sources: [postgres], sinks: [postgres] }
 envFrom: [{ secretRef: { name: faucet-creds } }]
 serve:
   replicaCount: ${REPLICAS}
-  cluster: { enabled: true }
+  cluster: { enabled: true${RESTORE_VAULT:-} }
   history: { backend: postgres, existingSecret: faucet-history }
   auth: { mode: token }
-  extraArgs: [--allow-env=CHAOS_PGPASSWORD, "--lease-ttl-secs=${LEASE_TTL}"]
+  extraArgs: [--allow-env=CHAOS_PGPASSWORD, "--lease-ttl-secs=${LEASE_TTL}"${RESTORE_ARGS:-}]
   podDisruptionBudget: { enabled: true }
   # Soft: a hard spread rule leaves a rolling update's surge pod with no
   # allowed node, and it stays Pending.
@@ -272,6 +287,12 @@ serve:
       nodeTaintsPolicy: Honor
       labelSelector: { matchLabels: { app.kubernetes.io/component: serve } }
 EOF
+  if [ -n "${RESTORE_ARGS:-}" ]; then
+    cat <<'EOF'
+  feeds:
+    stores: [{ name: rehearsal, existingSecret: faucet-restore-store }]
+EOF
+  fi
 }
 
 values_single() {
@@ -326,14 +347,21 @@ wait_all_ready() {
   return 1
 }
 
-NEXT_PORT=19100
-port_for() { # pod -> local port with a live port-forward
-  local pod="$1" port
-  port=$NEXT_PORT; NEXT_PORT=$((NEXT_PORT + 1))
-  k port-forward "pod/${pod}" "${port}:8080" >/dev/null 2>&1 &
-  PF_PIDS+=("$!")
-  for _ in $(seq 1 30); do curl -s -o /dev/null "localhost:${port}/healthz" && break; sleep 0.3; done
-  echo "$port"
+port_for() {
+  local pod="$1" output port
+  output="$(mktemp "${WORK}/port.XXXXXX")" || return 1
+  k port-forward "pod/${pod}" :8080 >"$output" 2>&1 &
+  echo "$!" >> "${WORK}/port-forwards"
+  for _ in $(seq 1 30); do
+    port="$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) -> 8080$/\1/p' "$output")"
+    if [ -n "$port" ] && curl -s -o /dev/null "http://127.0.0.1:${port}/healthz"; then
+      echo "$port"
+      return 0
+    fi
+    sleep 0.3
+  done
+  cat "$output" >&2
+  return 1
 }
 
 api() { local port="$1" path="$2"; shift 2; curl -s -m 20 "localhost:${port}${path}" -H "Authorization: Bearer ${TOKEN}" "$@"; }
@@ -624,6 +652,235 @@ s_schedule() { # once per tick across every replica, through everything above
   echo "${actual} scheduled runs over ${expected} five-minute ticks across ${REPLICAS} replicas, none twice"
 }
 
+restore_feed() {
+  api "$1" /v1/feeds/restore-orders | jq -ce '.deliveries[] | select(.name == "warehouse")'
+}
+
+restore_wait() {
+  local port="$1" position="$2" status="$3" view
+  for _ in $(seq 1 90); do
+    view="$(restore_feed "$port" 2>/dev/null)"
+    if jq -e --argjson pos "$position" --arg status "$status" '
+      .position == $pos and .status == $status and (.claim == null)
+    ' <<<"$view" >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "delivery did not reach position $position with status $status: $view"
+  return 1
+}
+
+restore_ingest() {
+  local port="$1" token="$2" id="$3" seq="$4" value="$5"
+  jq -cn --argjson id "$id" --arg v "$value" '{id:$id, v:$v}' \
+    | curl --fail-with-body -sS -m 20 "http://localhost:${port}/v1/feeds/restore-orders/events" \
+        -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' --data-binary @- \
+    | jq -e --argjson seq "$seq" '.first_seq == $seq and .last_seq == $seq' >/dev/null
+}
+
+restore_stop() {
+  k scale deploy/faucet-faucet-stream --replicas=0 >/dev/null || return 1
+  if [ -n "$(k get pod -l app.kubernetes.io/component=serve -o name)" ]; then
+    k wait --for=delete pod -l app.kubernetes.io/component=serve --timeout=120s >/dev/null
+  fi
+}
+
+restore_bind_databases() {
+  k create secret generic faucet-history \
+    --from-literal="FAUCET_SERVE_HISTORY=postgres://postgres:pw@pg:5432/$1" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null || return 1
+  k create secret generic faucet-restore-store \
+    --from-literal="url=postgres://postgres:pw@pg:5432/$2" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+}
+
+restore_post() {
+  api "$1" "$2" --fail-with-body -X POST -H 'Content-Type: application/json' --data-binary "$3"
+}
+
+restore_template() {
+  local port="$1" id="$2" query="$3" doc
+  doc="$(cat <<EOF
+version: 1
+kind: pipeline
+name: $id
+pipeline:
+  source:
+    type: postgres
+    config:
+      connection_url: "${PG_CALLER}"
+      query: "$query"
+  sink:
+    type: postgres
+    config:
+      connection_url: "${PG_CALLER}"
+      table_name: restore_runs
+      column_mapping: auto_map
+      write_mode: upsert
+      key: [id]
+EOF
+)"
+  restore_post "$port" /v1/templates "$(jq -cn --arg id "$id" --arg config "$doc" '{id:$id, config:$config}')" \
+    | jq -e --arg id "$id" '.id == $id' >/dev/null
+}
+
+restore_tenant_fixtures() {
+  local port="$1" secret
+  secret="$(openssl rand -hex 24)" || return 1
+  restore_post "$port" /v1/tenants '{"id":"restore-tenant"}' \
+    | jq -e '.id == "restore-tenant"' >/dev/null || return 1
+  restore_post "$port" /v1/tenants/restore-tenant/connections "$(jq -cn --arg token "$secret"     '{name:"fixture",provider:{type:"static",config:{token:$token}}}')" \
+    | jq -e '.name == "fixture" and .status == "active"' >/dev/null || return 1
+  restore_post "$port" /v1/schedules     '{"name":"restore-daily","tenants":["restore-tenant"],"cron":"0 0 * * *","paused":true,"template":{"id":"restore-marker","version":"1"}}' \
+    | jq -e '.name == "restore-daily" and .paused == true' >/dev/null
+}
+
+s_restore() {
+  local port token body started epoch now_epoch paused_at recovered_at
+  local completed blocker pending sealed
+  started="$(date +%s)"
+  for database in rehearsal_history rehearsal_feeds restore_bookmarks; do
+    psql postgres "CREATE DATABASE ${database}" >/dev/null || return 1
+  done
+  sql 'CREATE TABLE restore_out(id int PRIMARY KEY, v text); CREATE TABLE restore_runs(id int PRIMARY KEY, v text); CREATE TABLE restore_gate(id int); INSERT INTO restore_gate VALUES (2)' >/dev/null || return 1
+  restore_stop || return 1
+  restore_bind_databases rehearsal_history rehearsal_feeds || return 1
+  REPLICAS=1 RESTORE_VAULT=', vaultKey: { existingSecret: faucet-restore-vault }' RESTORE_ARGS=', "--max-concurrent-runs=1"' values_cluster > "${WORK}/values-restore.yaml"
+  helm uninstall faucet -n "$NS" --kube-context "kind-${CLUSTER}" --wait >/dev/null || return 1
+  helm install faucet "$CHART" -n "$NS" --kube-context "kind-${CLUSTER}" \
+    -f "${WORK}/values-restore.yaml" --wait --timeout 5m >/dev/null || return 1
+  TOKEN="$(k get secret faucet-faucet-stream-serve-auth -o jsonpath='{.data.FAUCET_SERVE_AUTH_TOKEN}' | base64 -d)" || return 1
+  port="$(any_port)" || return 1
+  restore_template "$port" restore-marker "SELECT 1 AS id, 'marker'::text AS v" || return 1
+  restore_template "$port" restore-blocker "SELECT id, 'blocker'::text AS v FROM restore_gate" || return 1
+  restore_tenant_fixtures "$port" || return 1
+  local tenant_runs=/v1/tenants/restore-tenant/templates
+  completed="$(restore_post "$port" "$tenant_runs/restore-marker/runs" '{"version":"1"}' | run_id)" || return 1
+  [ -n "$completed" ] && [ "$(wait_terminal "$port" "$completed" 60)" = completed ] || return 1
+  local connection_sql="SELECT body::jsonb->>'sealed' FROM faucet_tenant_connections WHERE tenant = 'restore-tenant' AND name = 'fixture'"
+  sealed="$(psql rehearsal_history "$connection_sql")" || return 1
+  [ -n "$sealed" ] || return 1
+  body="$(jq -Rs '{id:"restore-delivery", config:., config_format:"yaml", launch:true}' <<'EOF'
+version: 1
+kind: pipeline
+name: restore-delivery
+pipeline:
+  source: { type: feed, config: { include_metadata: false } }
+  sink:
+    type: postgres
+    config:
+      connection_url: "postgres://postgres:${env:CHAOS_PGPASSWORD}@pg:5432/data"
+      table_name: restore_out
+      column_mapping: auto_map
+      write_mode: upsert
+      key: [id]
+  state:
+    type: postgres
+    config:
+      url: "postgres://postgres:${env:CHAOS_PGPASSWORD}@pg:5432/restore_bookmarks"
+      ensure_table: true
+tests:
+  suite:
+    auto: { defaults_baseline: true }
+EOF
+)"
+  api "$port" /v1/templates -X POST -H 'Content-Type: application/json' --data-binary "$body" \
+    | jq -e '.id == "restore-delivery"' >/dev/null || return 1
+  api "$port" /v1/feeds -X POST -H 'Content-Type: application/json' --data-binary \
+    '{"name":"restore-orders","store":"rehearsal","seal":true,"ingest":{"auth":{"tokens":"managed"}},"deliveries":[{"name":"warehouse","template":{"id":"restore-delivery","version":"1"},"flush":{"max_events":1,"min_interval":"0s"}}]}' \
+    | jq -e '.feed.name == "restore-orders" or .name == "restore-orders"' >/dev/null || return 1
+  token="$(api "$port" /v1/feeds/restore-orders/tokens -X POST -H 'Content-Type: application/json' \
+    --data-binary '{"name":"restore-sender"}' | jq -er '.token')" || return 1
+
+  restore_ingest "$port" "$token" 1 1 first || return 1
+  restore_ingest "$port" "$token" 2 2 second || return 1
+  restore_wait "$port" 3 ok || return 1
+  local delivery=/v1/feeds/restore-orders/deliveries/warehouse
+  api "$port" "$delivery/pause" -X POST -H 'Content-Type: application/json' --data-binary '{}' \
+    | jq -e '.deliveries[] | select(.name == "warehouse" and .status == "paused")' >/dev/null || return 1
+  restore_wait "$port" 3 paused || return 1
+  restore_ingest "$port" "$token" 3 3 third || return 1
+  local hold_app=faucet-restore-lock lock_ready
+  k exec deploy/pg -- env "PGAPPNAME=$hold_app" psql -U postgres -d data -v ON_ERROR_STOP=1 \
+    -c 'BEGIN; LOCK TABLE restore_gate IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(300); ROLLBACK;' \
+    > "${WORK}/restore-lock.log" 2>&1 &
+  local holder=$!
+  for _ in $(seq 1 30); do
+    lock_ready="$(sql "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE a.application_name = '$hold_app' AND l.relation = 'restore_gate'::regclass AND l.granted)")"
+    [ "$lock_ready" = t ] && break
+    sleep 1
+  done
+  [ "$lock_ready" = t ] || return 1
+  blocker="$(restore_post "$port" "$tenant_runs/restore-blocker/runs" '{"version":"1"}' | run_id)" || return 1
+  [ -n "$blocker" ] && wait_owner "$blocker" >/dev/null || return 1
+  pending="$(restore_post "$port" "$tenant_runs/restore-marker/runs" '{"version":"1"}' | run_id)" || return 1
+  [ -n "$pending" ] && [ "$(field "$port" "$pending" status)" = pending ] || return 1
+  k exec deploy/pg -- pg_dump -U postgres -Fc -t 'faucet_*' rehearsal_history > "${WORK}/restore-history.dump" || return 1
+  k exec deploy/pg -- pg_dump -U postgres -Fc -t 'faucet_*' rehearsal_feeds > "${WORK}/restore-feeds.dump" || return 1
+  k exec deploy/pg -- pg_dump -U postgres -Fc restore_bookmarks > "${WORK}/restore-bookmarks.dump" || return 1
+  api "$port" "/v1/runs/$blocker/cancel" --fail-with-body -X POST >/dev/null || return 1
+  [ "$(sql "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = '$hold_app'")" = t ] || return 1
+  wait "$holder" 2>/dev/null || true
+  [ "$(wait_terminal "$port" "$blocker" 45)" = cancelled ] || return 1
+  [ "$(wait_terminal "$port" "$pending" 60)" = completed ] || return 1
+
+  api "$port" "$delivery/resume" -X POST | jq -e '.name == "restore-orders"' >/dev/null || return 1
+  restore_ingest "$port" "$token" 4 4 fourth || return 1
+  restore_ingest "$port" "$token" 5 5 fifth || return 1
+  restore_wait "$port" 6 ok || return 1
+  [ "$(sql "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM restore_out")" = "1:first,2:second,3:third,4:fourth,5:fifth" ] || return 1
+
+  paused_at="$(date +%s)"
+  restore_stop || return 1
+  psql postgres 'CREATE DATABASE restored_history' >/dev/null || return 1
+  k exec -i deploy/pg -- pg_restore -U postgres --exit-on-error -d restored_history < "${WORK}/restore-history.dump" || return 1
+  psql postgres 'CREATE DATABASE restored_feeds' >/dev/null || return 1
+  k exec -i deploy/pg -- pg_restore -U postgres --exit-on-error -d restored_feeds < "${WORK}/restore-feeds.dump" || return 1
+  psql postgres 'CREATE DATABASE restored_bookmarks' >/dev/null || return 1
+  k exec -i deploy/pg -- pg_restore -U postgres --exit-on-error -d restored_bookmarks < "${WORK}/restore-bookmarks.dump" || return 1
+  local bookmark_sql="SELECT COALESCE(value->'data'->>'next', value->>'next') FROM faucet_state WHERE COALESCE(value->'data'->>'feed', value->>'feed') IS NOT NULL"
+  [ "$(psql restored_bookmarks "$bookmark_sql")" = 3 ] || fail "restored bookmark did not retain position 3" || return 1
+  [ "$(psql restore_bookmarks "$bookmark_sql")" = 6 ] || fail "live bookmark did not advance to position 6" || return 1
+  [ "$(psql restored_history "SELECT status FROM faucet_serve_runs WHERE run_id = '$pending'")" = pending ] \
+    || fail "saved run was not pending in restored history" || return 1
+  [ "$(psql restored_history "$connection_sql")" = "$sealed" ] || fail "sealed connection changed in the restore" || return 1
+  restore_bind_databases restored_history restored_feeds || return 1
+  k scale deploy/faucet-faucet-stream --replicas="$REPLICAS" >/dev/null || return 1
+  k rollout status deploy/faucet-faucet-stream --timeout=300s >/dev/null || return 1
+  port="$(any_port)" || return 1
+  restore_wait "$port" 3 paused || return 1
+  epoch="$(restore_feed "$port" | jq -er '.epoch')" || return 1
+  [ "$(psql restored_feeds 'SELECT count(*) FROM faucet_feed_events WHERE sealed')" = 3 ] \
+    || fail "expected three sealed events in the restored feed store" || return 1
+  api "$port" /v1/tenants/restore-tenant/connections/fixture --fail-with-body \
+    | jq -e '.name == "fixture" and .status == "active"' >/dev/null || fail "restored connection was not active" || return 1
+  api "$port" /v1/schedules/restore-daily --fail-with-body \
+    | jq -e '.schedule | .name == "restore-daily" and .paused == true and .tenants == ["restore-tenant"]' >/dev/null \
+    || fail "restored schedule lost its paused state or tenant" || return 1
+  [ "$(field "$port" "$completed" status)" = completed ] || fail "restored run lost its completed status" || return 1
+  api "$port" "/v1/runs/$blocker/cancel" --fail-with-body -X POST >/dev/null || return 1
+  [ "$(wait_terminal "$port" "$pending" 150)" = completed ] || fail "restored pending run did not complete" || return 1
+
+  api "$port" "$delivery/resume" -X POST | jq -e '.name == "restore-orders"' >/dev/null || return 1
+  restore_wait "$port" 3 held || return 1
+  [ "$(sql "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM restore_out")" = "1:first,2:second,3:third,4:fourth,5:fifth" ] \
+    || fail "destination changed before an operator recovered the held delivery" || return 1
+  now_epoch="$(api "$port" "$delivery/recover" --fail-with-body -X POST | jq -er 'select(.from == 3 and .to == 3) | .epoch')" \
+    || fail "recovery did not keep the restored cursor at position 3" || return 1
+  [ "$now_epoch" -gt "$epoch" ] || fail "recovery did not advance the delivery epoch" || return 1
+  restore_wait "$port" 4 ok || return 1
+  restore_ingest "$port" "$token" 4 4 fourth || return 1
+  restore_ingest "$port" "$token" 5 5 fifth || return 1
+  restore_ingest "$port" "$token" 6 6 sixth || return 1
+  restore_wait "$port" 7 ok || return 1
+  [ "$(sql "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM restore_out")" = "1:first,2:second,3:third,4:fourth,5:fifth,6:sixth" ] \
+    || fail "destination did not contain the six expected rows" || return 1
+  [ "$(psql restore_bookmarks "$bookmark_sql")" = 7 ] || fail "live bookmark did not reach position 7" || return 1
+  recovered_at="$(date +%s)"
+  echo "2 post-backup events replayed, 0 unrecoverable acknowledged events, 1 sealed backup event redelivered, 6 exact destination rows, cursor 7, $(( recovered_at - paused_at ))s recovery and $(( recovered_at - started ))s end to end"
+}
+
 s_single_kill() {
   reset_slow
   local port id st
@@ -693,8 +950,8 @@ write_report() {
 
 prepare_image
 log "creating kind cluster ${CLUSTER}"
-create_cluster
-deploy_postgres
+create_cluster || exit 2
+deploy_postgres || exit 2
 
 log "installing ${REPLICAS} clustered replicas"
 fresh_history_db
@@ -711,6 +968,7 @@ if install cluster; then
   run_scenario burst s_burst
   run_scenario poison s_poison
   run_scenario schedule s_schedule
+  run_scenario restore s_restore
 else
   record install-cluster FAIL 0 "helm install of the clustered deployment failed"
 fi

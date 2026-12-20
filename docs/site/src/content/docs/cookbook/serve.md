@@ -319,8 +319,8 @@ its leases cancels its local runs and hands them back before a peer may claim
 them. When a run finishes, its terminal record — built from the run's own
 record, so its name, labels and tenant are kept — is written owner-fenced; one
 the backend does not take is held and retried from every lease tick until it
-lands. The completion callback, the run metrics and the tenant counters follow
-only a landed write. A record the backend keeps refusing for good falls back,
+lands. Persistent history queues the completion callback in the same
+transaction. Run metrics and tenant counters follow a landed write. A record the backend keeps refusing for good falls back,
 after five refusals, to its status alone. On a single server a refused status
 is dropped (logged, counted in `faucet_serve_pending_finalize_dropped_total`)
 and orphan recovery marks the run `failed`. In a cluster it is never dropped:

@@ -1128,7 +1128,7 @@ pub(crate) async fn maybe_finalize_parent(state: &ServerState, run_id: &str) {
             // record: `finalize_sharded_parent` takes fields, not the record, so
             // this is the only way to get the persisted terminal state.
             match state.history().get(run_id).await {
-                Ok(Some(rec)) => finalized_elsewhere(&rec).await,
+                Ok(Some(rec)) => finalized_elsewhere(state, &rec).await,
                 Ok(None) => tracing::warn!(
                     run_id,
                     "sharded parent vanished before its callback could fire"
@@ -2733,9 +2733,9 @@ async fn completed(state: &ServerState, rec: &RunRecord, reason: &'static str) {
     crate::serve::sealed::forget(state, &rec.run_id).await;
     metrics::record_run_finished(rec.status, reason);
     record_tenant_run(rec);
-    // Only the instance that won the owner-fenced write fires the callback,
-    // so a reclaimed run cannot deliver twice (#481).
-    crate::serve::callback::fire(rec).await;
+    if !state.history().durable_completion_callbacks() {
+        crate::serve::callback::fire(rec).await;
+    }
 }
 
 /// The owner-fenced terminal write of a run and, when this instance won it,
@@ -2880,7 +2880,7 @@ pub(crate) async fn sweep_sharded_parents(
         .finalize_completed_sharded_parents_records()
         .await?;
     for rec in &done {
-        finalized_elsewhere(rec).await;
+        finalized_elsewhere(state, rec).await;
     }
     Ok(done.len())
 }
@@ -2889,9 +2889,11 @@ pub(crate) async fn sweep_sharded_parents(
 /// sharded parent, by the last shard or by the cluster sweep): tenant
 /// accounting and the completion callback. Called only by the writer that
 /// won the status-fenced finalize, so each fires once.
-pub(crate) async fn finalized_elsewhere(rec: &RunRecord) {
+pub(crate) async fn finalized_elsewhere(state: &ServerState, rec: &RunRecord) {
     record_tenant_run(rec);
-    crate::serve::callback::fire(rec).await;
+    if !state.history().durable_completion_callbacks() {
+        crate::serve::callback::fire(rec).await;
+    }
 }
 
 /// Count a finished tenant run (#709).
@@ -2940,7 +2942,7 @@ fn schedule_log_drop(state: ServerState, run_id: String) {
 #[cfg(feature = "tenants")]
 async fn back_out_pending(state: &ServerState, run_id: &str) {
     let history = state.history();
-    match history.cancel_pending(run_id).await {
+    match history.withdraw_pending(run_id).await {
         Ok(true) => {
             if let Err(e) = history.delete(run_id).await {
                 tracing::warn!(run_id, error = %e, "could not remove a backed-out run record");
@@ -5576,10 +5578,8 @@ mod tests {
             );
         }
 
-        /// The sweep fires the parent's completion callback when it is the
-        /// one that finalizes it (no shard task finalized it inline).
         #[tokio::test]
-        async fn the_sweep_fires_the_parents_completion_callback() {
+        async fn the_sweep_queues_the_parents_completion_callback() {
             use wiremock::matchers::method;
             use wiremock::{Mock, MockServer, ResponseTemplate};
             let server = MockServer::start().await;
@@ -5612,6 +5612,16 @@ mod tests {
             }
             assert_eq!(sweep_sharded_parents(&state).await.unwrap(), 1);
             assert_eq!(sweep_sharded_parents(&state).await.unwrap(), 0);
+            let history = state.history();
+            let queued = history
+                .completion_callback_status("r")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(queued.state, "pending");
+            assert!(server.received_requests().await.unwrap().is_empty());
+            assert!(crate::serve::callback::deliver_next(&state, history.as_ref()).await);
+            assert!(!crate::serve::callback::deliver_next(&state, history.as_ref()).await);
             server.verify().await;
         }
 

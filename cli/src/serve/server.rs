@@ -1729,6 +1729,10 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         purge_period,
         shutdown.clone(),
     ));
+    let callback_worker = state
+        .history()
+        .durable_completion_callbacks()
+        .then(|| tokio::spawn(crate::serve::callback::run_outbox(state.clone())));
     // Run-log retention + log shipping (#806): delivery-aware retention and
     // the OTLP shipper when `--otel-config` exports logs, time-based
     // retention otherwise.
@@ -1924,6 +1928,9 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     .await;
     maintenance.abort();
     log_shipper.abort();
+    if let Some(worker) = callback_worker {
+        worker.abort();
+    }
     leases.abort();
     change_expiry.abort();
     #[cfg(feature = "catalog")]

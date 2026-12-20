@@ -981,16 +981,16 @@ pub async fn cancel(
                 "ok",
             )
             .await;
-            // A terminal transition that bypasses `runner::finalize`, so it
-            // fires the completion callback itself (#481).
-            match state.history().get(id).await {
-                Ok(Some(rec)) => crate::serve::callback::fire(&rec).await,
-                Ok(None) => {}
-                Err(e) => tracing::warn!(
-                    run_id = %id,
-                    error = %e,
-                    "could not read cancelled run for its completion callback"
-                ),
+            if !state.history().durable_completion_callbacks() {
+                match state.history().get(id).await {
+                    Ok(Some(rec)) => crate::serve::callback::fire(&rec).await,
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(
+                        run_id = %id,
+                        error = %e,
+                        "could not read cancelled run for its completion callback"
+                    ),
+                }
             }
             return Ok(CancelOutcome::Requested);
         }

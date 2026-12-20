@@ -6,10 +6,8 @@
 //! the server disappears underneath an open cursor, and whether that surfaces
 //! as a typed error, a retry loop, or a hang.
 //!
-//! So this tier stops the Postgres container while a stream is open. That is a
-//! harder cut than a proxy's latency or bandwidth toxic — the socket dies with
-//! no FIN — and it needs no extra image, which keeps the suite runnable
-//! anywhere Docker is.
+//! This tier stops Postgres or closes the client-facing socket while a
+//! stream is open, with no additional container image.
 //!
 //! The obligations under test are the same three as the engine tier:
 //!
@@ -22,6 +20,7 @@
 use std::time::Duration;
 
 use faucet_conformance::doubles::TestSink;
+use faucet_conformance::hung::HangingProxy;
 use faucet_core::{Pipeline, Source};
 use faucet_source_postgres::{PostgresSource, PostgresSourceConfig};
 use testcontainers::{ContainerAsync, ImageExt};
@@ -255,14 +254,19 @@ async fn a_cut_connection_never_reports_a_bookmark_it_cannot_back() {
     // tier asserts this with a scripted source; here the failure is a real
     // socket death partway through a real cursor.
     let (container, url) = start_postgres().await;
-    // The sink is the bottleneck here: an incremental read sorts by its
-    // cursor, so a per-row server delay would hold every row back until the
-    // sort finishes.
     let total = 200_000;
     seed(&url, total).await;
 
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("postgres port");
+    let proxy = HangingProxy::start(&format!("127.0.0.1:{port}"))
+        .await
+        .expect("postgres proxy");
+    let proxy_url = format!("postgres://postgres:postgres@{}/postgres", proxy.addr());
     let src = PostgresSource::new(
-        PostgresSourceConfig::new(url.as_str(), "SELECT id, payload FROM big")
+        PostgresSourceConfig::new(&proxy_url, "SELECT id, payload FROM big")
             .incremental("id", serde_json::json!(0))
             .with_batch_size(1_000),
     )
@@ -272,28 +276,24 @@ async fn a_cut_connection_never_reports_a_bookmark_it_cannot_back() {
         .state_key()
         .expect("an incremental source has a state key");
     let store = std::sync::Arc::new(faucet_core::MemoryStateStore::new());
-    let sink = SlowSink(TestSink::new());
-
-    let killer = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        container.stop().await.expect("stop");
-        container
-    });
+    let sink = CutConnectionSink {
+        inner: TestSink::new(),
+        proxy: std::sync::Mutex::new(Some(proxy)),
+    };
 
     let pipeline = Pipeline::new(&src, &sink).with_state_store(store.clone());
     let outcome = within("cut connection bookmark", pipeline.run()).await;
-    let _ = killer.await;
 
     if let Ok(result) = &outcome {
         panic!(
             "the run returned Ok(bookmark = {:?}) after its connection died, with {} \
              rows written",
             result.bookmark,
-            sink.0.len()
+            sink.inner.len()
         );
     }
     // Rows arrive in id order from 1, so the sink holds exactly ids 1..=written.
-    let written = sink.0.len() as i64;
+    let written = sink.inner.len() as i64;
     assert!(
         written > 0 && written < total,
         "the cut must land mid-stream: {written} rows"
@@ -312,18 +312,20 @@ async fn a_cut_connection_never_reports_a_bookmark_it_cannot_back() {
     );
 }
 
-/// A recording sink that takes 40 ms per page, so a long read is still in
-/// flight when the connection is cut.
-struct SlowSink(TestSink);
+struct CutConnectionSink {
+    inner: TestSink,
+    proxy: std::sync::Mutex<Option<HangingProxy>>,
+}
 
 #[faucet_core::async_trait]
-impl faucet_core::Sink for SlowSink {
+impl faucet_core::Sink for CutConnectionSink {
     async fn write_batch(
         &self,
-        records: &[serde_json::Value],
+        records: &[faucet_core::serde_json::Value],
     ) -> Result<usize, faucet_core::FaucetError> {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        self.0.write_batch(records).await
+        let written = self.inner.write_batch(records).await?;
+        drop(self.proxy.lock().expect("proxy lock").take());
+        Ok(written)
     }
 }
 

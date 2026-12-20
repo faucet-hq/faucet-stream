@@ -520,6 +520,20 @@ pub const DDL: &[&str] = &[
         lease_expires_at TEXT,\
         cancel_requested TEXT,\
         body TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS faucet_serve_completion_callbacks ( \
+        run_id TEXT PRIMARY KEY, \
+        tenant TEXT, \
+        state TEXT NOT NULL, \
+        due_at BIGINT NOT NULL, \
+        claim TEXT, \
+        lease_until BIGINT, \
+        attempts INTEGER NOT NULL DEFAULT 0, \
+        error TEXT, \
+        body TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS faucet_serve_completion_callbacks_due_idx \
+        ON faucet_serve_completion_callbacks (state, due_at, run_id)",
+    "CREATE INDEX IF NOT EXISTS faucet_serve_completion_callbacks_tenant_idx \
+        ON faucet_serve_completion_callbacks (tenant)",
     "CREATE INDEX IF NOT EXISTS faucet_serve_runs_submitted_idx \
         ON faucet_serve_runs (submitted_at)",
     // Speeds the per-tick orphan scan / lease renewal, which filter on
@@ -918,8 +932,72 @@ pub enum Dialect {
     Sqlite,
 }
 
+pub struct CallbackStmts {
+    pub insert: String,
+    pub claim: String,
+    pub settle: String,
+    pub status: String,
+    pub purge: String,
+    pub delete_tenant: String,
+    pub lock_tenant: String,
+}
+
+impl CallbackStmts {
+    fn new(dialect: Dialect) -> Self {
+        let query = |sql: &str| match dialect {
+            Dialect::Postgres => sql.to_owned(),
+            Dialect::Sqlite => sql.replace('$', "?"),
+        };
+        let (lock, now) = match dialect {
+            Dialect::Postgres => (
+                " FOR KEY SHARE",
+                "CAST(extract(epoch FROM clock_timestamp()) * 1000000 AS BIGINT)",
+            ),
+            Dialect::Sqlite => ("", "CAST(unixepoch('subsec') * 1000000 AS INTEGER)"),
+        };
+        Self {
+            insert: query(&format!(
+                "INSERT INTO faucet_serve_completion_callbacks (run_id, tenant, state, due_at, body) \
+                 VALUES ($1, $2, 'pending', {now}, $3) ON CONFLICT (run_id) DO NOTHING",
+            )),
+            claim: query(&format!(
+                "UPDATE faucet_serve_completion_callbacks \
+                 SET claim = $1, lease_until = {now} + $2, \
+                     attempts = CASE WHEN attempts < 0 OR attempts >= $3 THEN $3 + 1 ELSE attempts + 1 END \
+                 WHERE run_id = (SELECT run_id FROM faucet_serve_completion_callbacks \
+                     WHERE state = 'pending' AND due_at <= {now} \
+                       AND (lease_until IS NULL OR lease_until <= {now}) \
+                     ORDER BY due_at, run_id LIMIT 1) \
+                   AND state = 'pending' AND due_at <= {now} \
+                   AND (lease_until IS NULL OR lease_until <= {now}) \
+                 RETURNING run_id, body, attempts",
+            )),
+            settle: query(
+                "UPDATE faucet_serve_completion_callbacks \
+                 SET state = $3, due_at = $4, error = $5, claim = NULL, lease_until = NULL, \
+                     body = CASE WHEN $3 = 'pending' THEN body ELSE '' END \
+                 WHERE run_id = $1 AND claim = $2",
+            ),
+            status: query(
+                "SELECT state, attempts, error FROM faucet_serve_completion_callbacks \
+                 WHERE run_id = $1",
+            ),
+            purge: query(
+                "DELETE FROM faucet_serve_completion_callbacks \
+                 WHERE state <> 'pending' AND due_at < $1",
+            ),
+            delete_tenant: query("DELETE FROM faucet_serve_completion_callbacks WHERE tenant = $1"),
+            lock_tenant: query(&format!(
+                "SELECT id FROM faucet_tenants WHERE id = $1 \
+                 AND EXISTS (SELECT 1 FROM faucet_tenant_runs WHERE tenant = $1 AND run_id = $2){lock}"
+            )),
+        }
+    }
+}
+
 /// Prepared-statement text for a backend, built once per dialect at connect time.
 pub struct Stmts {
+    pub callbacks: CallbackStmts,
     /// (`cancel_requested` is intentionally NOT written by `upsert` — it is set
     /// only via `request_cancel` and cleared by `reclaim_requeue`; it defaults to
     /// NULL on insert.)
@@ -1824,6 +1902,7 @@ impl Stmts {
 
     fn postgres() -> Self {
         Self {
+            callbacks: CallbackStmts::new(Dialect::Postgres),
             upsert: "INSERT INTO faucet_serve_runs \
                 (run_id,name,status,submitted_at,finished_at,idempotency_key,owner,lease_expires_at,body,pool,\
                 submitted_by) \
@@ -1892,10 +1971,11 @@ impl Stmts {
                 SET run_id=$1,fingerprint=$2,claimed_at=$3 WHERE key=$4 AND claimed_at=$5"
                 .into(),
             delete_idem_by_run: "DELETE FROM faucet_serve_idem WHERE run_id=$1".into(),
-            select_pending: "SELECT run_id, body FROM faucet_serve_runs \
+            select_pending: "SELECT run_id, body, submitted_at FROM faucet_serve_runs \
                 WHERE status = 'pending' \
                 AND strpos($1, ',' || COALESCE(pool, 'default') || ',') > 0 \
-                ORDER BY submitted_at ASC LIMIT $2"
+                AND (submitted_at, run_id) > ($2, $3) \
+                ORDER BY submitted_at, run_id LIMIT $4"
                 .into(),
             pending_by_pool: "SELECT COALESCE(pool, 'default') AS pool, COUNT(*) AS n \
                 FROM faucet_serve_runs WHERE status = 'pending' \
@@ -2028,13 +2108,14 @@ impl Stmts {
                 ON CONFLICT (run_id, shard_id) DO NOTHING"
                 .into(),
             claim_shards_select: format!(
-                "SELECT s.run_id, s.shard_id, s.descriptor, r.body \
+                "SELECT s.run_id, s.shard_id, s.descriptor, r.body, -({size}) AS size_key \
                  FROM faucet_serve_shards s JOIN faucet_serve_runs r ON r.run_id = s.run_id \
                  WHERE s.status = 'pending' AND r.cancel_requested IS NULL \
                  AND strpos($1, ',' || COALESCE(r.pool, 'default') || ',') > 0 \
-                 ORDER BY {} DESC, s.run_id, s.shard_id \
-                 LIMIT $2",
-                total_cast(Dialect::Postgres, "s.size_estimate")
+                 AND (-({size}), s.run_id, s.shard_id) > ($2, $3, $4) \
+                 ORDER BY size_key, s.run_id, s.shard_id \
+                 LIMIT $5",
+                size = total_cast(Dialect::Postgres, "s.size_estimate")
             ),
             claim_shard_one: "UPDATE faucet_serve_shards \
                 SET owner = $1, status = 'running', lease_expires_at = $2 \
@@ -2619,6 +2700,7 @@ impl Stmts {
 
     fn sqlite() -> Self {
         Self {
+            callbacks: CallbackStmts::new(Dialect::Sqlite),
             upsert: "INSERT INTO faucet_serve_runs \
                 (run_id,name,status,submitted_at,finished_at,idempotency_key,owner,lease_expires_at,body,pool,\
                 submitted_by) \
@@ -2685,10 +2767,11 @@ impl Stmts {
                 SET run_id=?,fingerprint=?,claimed_at=? WHERE key=? AND claimed_at=?"
                 .into(),
             delete_idem_by_run: "DELETE FROM faucet_serve_idem WHERE run_id=?".into(),
-            select_pending: "SELECT run_id, body FROM faucet_serve_runs \
+            select_pending: "SELECT run_id, body, submitted_at FROM faucet_serve_runs \
                 WHERE status = 'pending' \
                 AND instr(?, ',' || COALESCE(pool, 'default') || ',') > 0 \
-                ORDER BY submitted_at ASC LIMIT ?"
+                AND (submitted_at, run_id) > (?, ?) \
+                ORDER BY submitted_at, run_id LIMIT ?"
                 .into(),
             pending_by_pool: "SELECT COALESCE(pool, 'default') AS pool, COUNT(*) AS n \
                 FROM faucet_serve_runs WHERE status = 'pending' \
@@ -2815,13 +2898,14 @@ impl Stmts {
                 ON CONFLICT (run_id, shard_id) DO NOTHING"
                 .into(),
             claim_shards_select: format!(
-                "SELECT s.run_id, s.shard_id, s.descriptor, r.body \
+                "SELECT s.run_id, s.shard_id, s.descriptor, r.body, -({size}) AS size_key \
                  FROM faucet_serve_shards s JOIN faucet_serve_runs r ON r.run_id = s.run_id \
                  WHERE s.status = 'pending' AND r.cancel_requested IS NULL \
                  AND instr(?, ',' || COALESCE(r.pool, 'default') || ',') > 0 \
-                 ORDER BY {} DESC, s.run_id, s.shard_id \
+                 AND (-({size}), s.run_id, s.shard_id) > (?, ?, ?) \
+                 ORDER BY size_key, s.run_id, s.shard_id \
                  LIMIT ?",
-                total_cast(Dialect::Sqlite, "s.size_estimate")
+                size = total_cast(Dialect::Sqlite, "s.size_estimate")
             ),
             claim_shard_one: "UPDATE faucet_serve_shards \
                 SET owner = ?, status = 'running', lease_expires_at = ? \
@@ -4094,6 +4178,32 @@ pub fn claim_window(limit: usize) -> usize {
     limit.saturating_add(limit.max(16))
 }
 
+#[derive(Default)]
+pub(crate) struct ClaimScan<K> {
+    cursors: std::collections::VecDeque<(String, K)>,
+}
+
+impl<K> ClaimScan<K> {
+    pub(crate) fn start(&mut self, pools: &str) -> Option<K> {
+        let index = self.cursors.iter().position(|(scope, _)| scope == pools)?;
+        self.cursors.remove(index).map(|(_, key)| key)
+    }
+
+    pub(crate) fn advance(&mut self, pools: String, key: K) {
+        if self.cursors.len() == 16 {
+            self.cursors.pop_front();
+        }
+        self.cursors.push_back((pools, key));
+    }
+}
+
+pub(crate) fn claim_pools(pools: &[String]) -> String {
+    let mut pools = pools.to_vec();
+    pools.sort_unstable();
+    pools.dedup();
+    crate::serve::pools::bind_list(&pools)
+}
+
 pub fn decode_body(body: &str) -> Result<RunRecord, HistoryError> {
     serde_json::from_str(body).map_err(|e| HistoryError::Backend(format!("decode run record: {e}")))
 }
@@ -4146,6 +4256,8 @@ macro_rules! impl_sql_history {
             /// How far ahead each upsert / heartbeat pushes a run's lease.
             lease_ttl: std::time::Duration,
             stmts: $crate::serve::history::sql::Stmts,
+            run_scan: tokio::sync::Mutex<$crate::serve::history::sql::ClaimScan<(String, String)>>,
+            shard_scan: tokio::sync::Mutex<$crate::serve::history::sql::ClaimScan<(i64, String, String)>>,
             /// Template versions the server's own files pin.
             file_pins: std::sync::RwLock<Vec<$crate::serve::history::templates::Pin>>,
         }
@@ -4164,6 +4276,95 @@ macro_rules! impl_sql_history {
                     .map_err(backend)?;
                 let us: i64 = row.try_get("now_us").map_err(backend)?;
                 $crate::serve::history::sql::from_epoch_micros(us)
+            }
+
+            async fn begin_terminal(
+                &self,
+                rec: &$crate::serve::history::RunRecord,
+                notify: bool,
+            ) -> Result<(
+                sqlx::Transaction<'_, <$pool as $crate::serve::history::sql::PoolDb>::Db>,
+                Option<$crate::serve::callback::CompletionDelivery>,
+            ), $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                let backend = sql::classify_backend_error;
+                let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
+                let mut delivery = notify.then(|| $crate::serve::callback::CompletionDelivery::from_run(rec)).flatten();
+                if delivery.is_some()
+                    && let Some(tenant) = &rec.tenant
+                    && sqlx::query(&self.stmts.callbacks.lock_tenant)
+                        .bind(tenant)
+                        .bind(&rec.run_id)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(backend)?
+                        .is_none()
+                {
+                    delivery = None;
+                }
+                Ok((tx, delivery))
+            }
+
+            async fn commit_terminal(
+                &self,
+                mut tx: sqlx::Transaction<'_, <$pool as $crate::serve::history::sql::PoolDb>::Db>,
+                rec: &$crate::serve::history::RunRecord,
+                delivery: Option<$crate::serve::callback::CompletionDelivery>,
+                rows: u64,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                let backend = sql::classify_backend_error;
+                if rows == 1 && let Some(delivery) = delivery {
+                    sqlx::query(&self.stmts.callbacks.insert)
+                        .bind(&rec.run_id)
+                        .bind(&rec.tenant)
+                        .bind(sql::encode_json(&delivery, "completion callback")?)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                }
+                tx.commit().await.map_err(backend)?;
+                Ok(rows == 1)
+            }
+
+            async fn finish_pending_cancel(
+                &self,
+                run_id: &str,
+                notify: bool,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::history::RunStatus;
+                use $crate::serve::history::sql;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                // Read the pending run's body, flip it to Cancelled, and write back
+                // conditional on it still being pending (loses the race to a claim).
+                let Some(row) = sqlx::query(&self.stmts.select_body)
+                    .bind(run_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(backend)?
+                else {
+                    return Ok(false);
+                };
+                let body: String = row.try_get("body").map_err(backend)?;
+                let mut rec = sql::decode_body(&body)?;
+                if rec.status != RunStatus::Pending {
+                    return Ok(false);
+                }
+                let now = chrono::Utc::now();
+                rec.status = RunStatus::Cancelled;
+                rec.finished_at = Some(now);
+                let new_body = sql::encode_body(&rec)?;
+                let (mut tx, delivery) = self.begin_terminal(&rec, notify).await?;
+                let n: u64 = sqlx::query(&self.stmts.cancel_pending)
+                    .bind(sql::fmt_ts(now))
+                    .bind(&new_body)
+                    .bind(run_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?
+                    .rows_affected();
+                self.commit_terminal(tx, &rec, delivery, n).await
             }
 
             async fn lock_log_ship(
@@ -4274,7 +4475,8 @@ macro_rules! impl_sql_history {
                         rec.elapsed_secs = (now - started).to_std().ok().map(|d| d.as_secs_f64());
                     }
                     let lease = sql::fmt_ts(db_now + self.lease_ttl);
-                    let failed = sqlx::query(&self.stmts.fail_orphan)
+                    let (mut tx, delivery) = self.begin_terminal(&rec, true).await?;
+                    let failed: u64 = sqlx::query(&self.stmts.fail_orphan)
                         .bind(rec.status.as_str())
                         .bind(rec.finished_at.map(sql::fmt_ts))
                         .bind(&self.instance_id)
@@ -4282,11 +4484,11 @@ macro_rules! impl_sql_history {
                         .bind(sql::encode_body(&rec)?)
                         .bind(&rec.run_id)
                         .bind(&before)
-                        .execute(&self.pool)
+                        .execute(&mut *tx)
                         .await
                         .map_err(backend)?
                         .rows_affected();
-                    count += failed as usize;
+                    count += usize::from(self.commit_terminal(tx, &rec, delivery, failed).await?);
                 }
                 Ok(count)
             }
@@ -4334,6 +4536,8 @@ macro_rules! impl_sql_history {
                     instance_id,
                     lease_ttl,
                     stmts,
+                    run_scan: Default::default(),
+                    shard_scan: Default::default(),
                     file_pins: std::sync::RwLock::new(Vec::new()),
                 }
             }
@@ -4937,6 +5141,11 @@ macro_rules! impl_sql_history {
                     .execute(&mut *tx)
                     .await
                     .map_err(backend)?;
+                sqlx::query(&self.stmts.callbacks.purge)
+                    .bind((now - retain_for).timestamp_micros())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?;
                 tx.commit().await.map_err(backend)?;
                 // Drop expired idempotency claims too (best-effort), on the
                 // database's clock like the claims themselves.
@@ -5164,9 +5373,15 @@ macro_rules! impl_sql_history {
                 //    The window looks past `limit` so a few records this
                 //    binary cannot read (a newer instance's, mid-upgrade) do
                 //    not hold back every run behind them.
+                let window = sql::claim_window(limit);
+                let pools = sql::claim_pools(pools);
+                let mut scan = self.run_scan.lock().await;
+                let (submitted_at, last_id) = scan.start(&pools).unwrap_or_default();
                 let rows = sqlx::query(&self.stmts.select_pending)
-                    .bind($crate::serve::pools::bind_list(pools))
-                    .bind(sql::claim_window(limit) as i64)
+                    .bind(&pools)
+                    .bind(&submitted_at)
+                    .bind(&last_id)
+                    .bind(window as i64)
                     .fetch_all(&self.pool)
                     .await
                     .map_err(backend)?;
@@ -5178,14 +5393,17 @@ macro_rules! impl_sql_history {
                 // never discards the runs already won: those are owned by this
                 // instance now, and must be returned to be run.
                 let mut claimed = Vec::new();
+                let mut last_examined = None;
                 for row in &rows {
                     if claimed.len() >= limit {
                         break;
                     }
+                    last_examined = Some(row);
                     let (run_id, body): (String, String) =
                         match (row.try_get("run_id"), row.try_get("body")) {
                             (Ok(id), Ok(body)) => (id, body),
                             (Err(e), _) | (_, Err(e)) => {
+                                metrics::counter!("faucet_serve_claim_unreadable_total", "kind" => "run").increment(1);
                                 tracing::warn!(error = %e, "claim: unreadable pending row; skipped");
                                 continue;
                             }
@@ -5196,6 +5414,7 @@ macro_rules! impl_sql_history {
                     let mut r = match sql::decode_body(&body) {
                         Ok(r) => r,
                         Err(e) => {
+                            metrics::counter!("faucet_serve_claim_unreadable_total", "kind" => "run").increment(1);
                             tracing::warn!(
                                 run_id = %run_id,
                                 error = %e,
@@ -5226,6 +5445,12 @@ macro_rules! impl_sql_history {
                     if won == 1 {
                         claimed.push(r);
                     }
+                }
+                if claimed.len() < limit && rows.len() == window
+                    && let Some(row) = last_examined
+                    && let (Ok(at), Ok(id)) = (row.try_get("submitted_at"), row.try_get("run_id"))
+                {
+                    scan.advance(pools, (at, id));
                 }
                 Ok(claimed)
             }
@@ -5306,16 +5531,17 @@ macro_rules! impl_sql_history {
                                 (now - started).to_std().ok().map(|d| d.as_secs_f64());
                         }
                         let new_body = sql::encode_body(&rec)?;
-                        let n = sqlx::query(&self.stmts.reclaim_fail)
+                        let (mut tx, delivery) = self.begin_terminal(&rec, true).await?;
+                        let n: u64 = sqlx::query(&self.stmts.reclaim_fail)
                             .bind(&now_s)
                             .bind(&new_body)
                             .bind(&rec.run_id)
                             .bind(&before)
-                            .execute(&self.pool)
+                            .execute(&mut *tx)
                             .await
                             .map_err(backend)?
                             .rows_affected();
-                        if n == 1 {
+                        if self.commit_terminal(tx, &rec, delivery, n).await? {
                             report.failed += 1;
                         }
                     }
@@ -5358,18 +5584,19 @@ macro_rules! impl_sql_history {
                 let body = sql::encode_body(&rec)?;
                 let finished = rec.finished_at.map(sql::fmt_ts);
                 let lease = sql::fmt_ts(self.read_db_now().await? + self.lease_ttl);
-                let n = sqlx::query(&self.stmts.finalize_owned)
+                let (mut tx, delivery) = self.begin_terminal(&rec, true).await?;
+                let n: u64 = sqlx::query(&self.stmts.finalize_owned)
                     .bind(rec.status.as_str())
                     .bind(finished.as_deref())
                     .bind(&lease)
                     .bind(&body)
                     .bind(&rec.run_id)
                     .bind(&self.instance_id)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(backend)?
                     .rows_affected();
-                Ok(n == 1)
+                self.commit_terminal(tx, &rec, delivery, n).await
             }
 
             async fn finalize_sharded_parent(
@@ -5404,54 +5631,100 @@ macro_rules! impl_sql_history {
                 rec.finished_at = Some(finished_at);
                 rec.error = error;
                 let new_body = sql::encode_body(&rec)?;
-                let n = sqlx::query(&self.stmts.finalize_sharded_parent)
+                let (mut tx, delivery) = self.begin_terminal(&rec, true).await?;
+                let n: u64 = sqlx::query(&self.stmts.finalize_sharded_parent)
                     .bind(status.as_str())
                     .bind(sql::fmt_ts(finished_at))
                     .bind(&new_body)
                     .bind(run_id)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(backend)?
                     .rows_affected();
-                Ok(n == 1)
+                self.commit_terminal(tx, &rec, delivery, n).await
+            }
+
+            fn durable_completion_callbacks(&self) -> bool {
+                true
+            }
+
+            async fn claim_completion_callback(
+                &self,
+            ) -> Result<Option<$crate::serve::callback::ClaimedCompletion>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::{callback, history::sql};
+                let backend = sql::classify_backend_error;
+                let claim = uuid::Uuid::now_v7().to_string();
+                let row = sqlx::query(&self.stmts.callbacks.claim)
+                    .bind(&claim)
+                    .bind(callback::CLAIM_LEASE_MICROS)
+                    .bind(callback::DELIVERY_ATTEMPTS)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                row.map(|row| {
+                    let body: String = row.try_get("body").map_err(backend)?;
+                    Ok(callback::ClaimedCompletion {
+                        run_id: row.try_get("run_id").map_err(backend)?,
+                        claim,
+                        attempts: row.try_get("attempts").map_err(backend)?,
+                        delivery: serde_json::from_str(&body),
+                    })
+                }).transpose()
+            }
+
+            async fn settle_completion_callback(
+                &self,
+                run_id: &str,
+                claim: &str,
+                outcome: &$crate::serve::callback::CompletionOutcome,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                let (status, delay, error) = outcome.fields();
+                let now = self.read_db_now().await?;
+                let result = sqlx::query(&self.stmts.callbacks.settle)
+                    .bind(run_id)
+                    .bind(claim)
+                    .bind(status)
+                    .bind((now + delay).timestamp_micros())
+                    .bind(error)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(sql::classify_backend_error)?;
+                Ok(result.rows_affected() == 1)
+            }
+
+            async fn completion_callback_status(
+                &self,
+                run_id: &str,
+            ) -> Result<Option<$crate::serve::callback::CompletionStatus>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::{callback::CompletionStatus, history::sql};
+                let backend = sql::classify_backend_error;
+                let row = sqlx::query(&self.stmts.callbacks.status)
+                    .bind(run_id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                row.map(|row| Ok(CompletionStatus {
+                    state: row.try_get("state").map_err(backend)?,
+                    attempts: row.try_get("attempts").map_err(backend)?,
+                    error: row.try_get("error").map_err(backend)?,
+                })).transpose()
             }
 
             async fn cancel_pending(
                 &self,
                 run_id: &str,
             ) -> Result<bool, $crate::serve::history::HistoryError> {
-                use sqlx::Row as _;
-                use $crate::serve::history::RunStatus;
-                use $crate::serve::history::sql;
-                let backend = $crate::serve::history::sql::classify_backend_error;
-                // Read the pending run's body, flip it to Cancelled, and write back
-                // conditional on it still being pending (loses the race to a claim).
-                let Some(row) = sqlx::query(&self.stmts.select_body)
-                    .bind(run_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(backend)?
-                else {
-                    return Ok(false);
-                };
-                let body: String = row.try_get("body").map_err(backend)?;
-                let mut rec = sql::decode_body(&body)?;
-                if rec.status != RunStatus::Pending {
-                    return Ok(false);
-                }
-                let now = chrono::Utc::now();
-                rec.status = RunStatus::Cancelled;
-                rec.finished_at = Some(now);
-                let new_body = sql::encode_body(&rec)?;
-                let n = sqlx::query(&self.stmts.cancel_pending)
-                    .bind(sql::fmt_ts(now))
-                    .bind(&new_body)
-                    .bind(run_id)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(backend)?
-                    .rows_affected();
-                Ok(n == 1)
+                self.finish_pending_cancel(run_id, true).await
+            }
+
+            async fn withdraw_pending(
+                &self,
+                run_id: &str,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                self.finish_pending_cancel(run_id, false).await
             }
 
             async fn pending_by_pool(
@@ -5505,15 +5778,16 @@ macro_rules! impl_sql_history {
                 use $crate::serve::history::sql;
                 let backend = $crate::serve::history::sql::classify_backend_error;
                 let finished = sql::fmt_ts(rec.finished_at.unwrap_or_else(chrono::Utc::now));
-                let n = sqlx::query(&self.stmts.fail_pending)
+                let (mut tx, delivery) = self.begin_terminal(rec, true).await?;
+                let n: u64 = sqlx::query(&self.stmts.fail_pending)
                     .bind(&finished)
                     .bind(sql::encode_body(rec)?)
                     .bind(&rec.run_id)
-                    .execute(&self.pool)
+                    .execute(&mut *tx)
                     .await
                     .map_err(backend)?
                     .rows_affected();
-                Ok(n == 1)
+                self.commit_terminal(tx, rec, delivery, n).await
             }
 
             async fn request_cancel(
@@ -5811,9 +6085,18 @@ macro_rules! impl_sql_history {
 
                 // 1. Candidate pending shards (largest estimated size first),
                 //    joined to their parent run body.
+                let window = sql::claim_window(limit);
+                let pools = sql::claim_pools(pools);
+                let mut scan = self.shard_scan.lock().await;
+                let (size, last_run, last_shard) = scan.start(&pools).unwrap_or_else(|| {
+                    (i64::MIN, String::new(), String::new())
+                });
                 let rows = sqlx::query(&self.stmts.claim_shards_select)
-                    .bind($crate::serve::pools::bind_list(pools))
-                    .bind(sql::claim_window(limit) as i64)
+                    .bind(&pools)
+                    .bind(size)
+                    .bind(&last_run)
+                    .bind(&last_shard)
+                    .bind(window as i64)
                     .fetch_all(&self.pool)
                     .await
                     .map_err(backend)?;
@@ -5822,10 +6105,12 @@ macro_rules! impl_sql_history {
                 //    Each row is decoded before it is claimed, and a later
                 //    row's failure never discards a shard already won.
                 let mut claimed = Vec::new();
+                let mut last_examined = None;
                 for row in &rows {
                     if claimed.len() >= limit {
                         break;
                     }
+                    last_examined = Some(row);
                     let decoded = (|| -> Result<_, HistoryError> {
                         let run_id: String = row.try_get("run_id").map_err(backend)?;
                         let shard_id: String = row.try_get("shard_id").map_err(backend)?;
@@ -5841,6 +6126,7 @@ macro_rules! impl_sql_history {
                     let (run_id, shard_id, descriptor, run) = match decoded {
                         Ok(d) => d,
                         Err(e) => {
+                            metrics::counter!("faucet_serve_claim_unreadable_total", "kind" => "shard").increment(1);
                             tracing::warn!(error = %e, "claim: unreadable shard row; left for an instance that can read it");
                             continue;
                         }
@@ -5868,6 +6154,16 @@ macro_rules! impl_sql_history {
                             run,
                         });
                     }
+                }
+                if claimed.len() < limit && rows.len() == window
+                    && let Some(row) = last_examined
+                    && let (Ok(size), Ok(run), Ok(shard)) = (
+                        row.try_get("size_key"),
+                        row.try_get("run_id"),
+                        row.try_get("shard_id"),
+                    )
+                {
+                    scan.advance(pools, (size, run, shard));
                 }
                 Ok(claimed)
             }
@@ -6193,16 +6489,17 @@ macro_rules! impl_sql_history {
                         rec.error = error;
                     }
                     let new_body = sql::encode_body(&rec)?;
-                    let n = sqlx::query(&self.stmts.finalize_sharded_parent)
+                    let (mut tx, delivery) = self.begin_terminal(&rec, true).await?;
+                    let n: u64 = sqlx::query(&self.stmts.finalize_sharded_parent)
                         .bind(rec.status.as_str())
                         .bind(sql::fmt_ts(now))
                         .bind(&new_body)
                         .bind(&run_id)
-                        .execute(&self.pool)
+                        .execute(&mut *tx)
                         .await
                         .map_err(backend)?
                         .rows_affected();
-                    if n == 1 {
+                    if self.commit_terminal(tx, &rec, delivery, n).await? {
                         $crate::serve::metrics::record_run_finished(
                             rec.status,
                             rec.status.finished_reason(),
@@ -7835,6 +8132,7 @@ macro_rules! impl_sql_history {
                     .map_err(backend)?
                     .rows_affected();
                 for stmt in [
+                    &self.stmts.callbacks.delete_tenant,
                     &self.stmts.tenant_delete_connections,
                     &self.stmts.tenant_delete_sessions,
                     &self.stmts.tenant_delete_runs,
@@ -9560,6 +9858,18 @@ pub(crate) use impl_sql_history;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claim_scan_keeps_the_latest_sixteen_pool_filters() {
+        let mut scan = super::ClaimScan::default();
+        for index in 0..17 {
+            scan.advance(format!(",pool-{index},"), index);
+        }
+        assert_eq!(scan.start(",pool-0,"), None);
+        assert_eq!(scan.start(",pool-1,"), Some(1));
+        assert_eq!(scan.start(",pool-16,"), Some(16));
+        assert_eq!(scan.start(",pool-16,"), None);
+    }
+
     /// #1112: a damaged log-shipping timestamp reads as absent, except
     /// `failing_since`, which reads as the epoch so the failure notification
     /// is still raised; each damaged field is counted.

@@ -123,56 +123,38 @@ async fn conformance_call_deadline() {
     .await;
 }
 
-// ── Check 22: the first page arrives before the result set is exhausted ──────
-// `system.processes` reports how many rows a running query has read; once the
-// query has finished it is gone, which counts as the whole result served.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn conformance_first_page_before_exhaustion() {
-    let Some((_c, base)) = start_clickhouse().await else {
-        return;
-    };
-    let total = 1_000_000;
-    let batch = 1_000;
+    let total = 25_000;
+    let batch = 500;
+    let server = faucet_conformance::counting::CountingLinesServer::start(
+        "",
+        "application/x-ndjson",
+        total + 2,
+        |line| match line {
+            0 => r#"["id","pad"]"#.to_string(),
+            1 => r#"["UInt64","String"]"#.to_string(),
+            _ => format!(r#"["{}","{}"]"#, line - 2, "x".repeat(1024)),
+        },
+    )
+    .await
+    .expect("counting server");
     let source = ClickHouseSource::new(
-        ClickHouseSourceConfig::new(
-            &base,
-            format!(
-                "SELECT number AS id, repeat('x', 100) AS pad FROM numbers({total}) \
-                 /* faucet-check-22 */"
-            ),
-        )
-        .with_batch_size(batch),
+        ClickHouseSourceConfig::new(server.url(), "SELECT id, pad FROM events")
+            .with_batch_size(batch),
     )
     .expect("source");
-    let client = reqwest::Client::new();
-    let served = faucet_conformance::served_probe(|| {
-        let client = client.clone();
-        let base = base.clone();
-        async move {
-            let body = client
-                .post(&base)
-                .body(
-                    "SELECT toString(sum(read_rows)), toString(count()) FROM system.processes \
-                     WHERE query LIKE '%faucet-check-22%' AND query NOT LIKE '%system.processes%' \
-                     FORMAT TSV",
-                )
-                .send()
-                .await
-                .expect("probe send")
-                .text()
-                .await
-                .expect("probe body");
-            let mut cols = body.trim().split('\t');
-            let read: usize = cols.next().expect("read_rows").parse().expect("a count");
-            let running: usize = cols.next().expect("count").parse().expect("a count");
-            if running == 0 { total } else { read }
+
+    faucet_conformance::assert_first_page_before_exhaustion(&source, batch, total, || {
+        server.served().saturating_sub(2)
+    })
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while server.served() < total + 2 {
+            tokio::task::yield_now().await;
         }
-    });
-    faucet_conformance::assert_first_page_before_exhaustion(&source, batch, total, &served).await;
-    // The counter is live: once the stream is drained it has seen every row.
-    assert!(
-        served() >= total,
-        "the served-row counter missed rows: {}",
-        served()
-    );
+    })
+    .await
+    .expect("the counter saw every line");
+    assert_eq!(server.served(), total + 2);
 }

@@ -77,7 +77,18 @@ fn args_on(port: u16) -> ServeArgs {
 }
 
 async fn spawn_server(port: u16) {
-    let mut config = ServeConfig::from_args(args_on(port)).unwrap();
+    start_server(args_on(port)).await;
+}
+
+async fn start_server(args: ServeArgs) {
+    let port = args
+        .listen
+        .rsplit_once(':')
+        .unwrap()
+        .1
+        .parse::<u16>()
+        .unwrap();
+    let mut config = ServeConfig::from_args(args).unwrap();
     config.log_level = "warn".into();
     tokio::spawn(async move {
         let _ = faucet_cli::serve::run_server(config, Default::default()).await;
@@ -508,4 +519,114 @@ async fn persistent_history_refuses_callback_headers() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 422, "a change request is stored too");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_callback_retries_with_the_same_key_and_reports_delivery() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let receiver = MockServer::start().await;
+    let attempts = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/cb"))
+        .respond_with(move |_: &wiremock::Request| {
+            let status = if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                503
+            } else {
+                200
+            };
+            ResponseTemplate::new(status)
+        })
+        .expect(2)
+        .mount(&receiver)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.csv");
+    let output = dir.path().join("out.jsonl");
+    std::fs::write(&input, "id\n1\n").unwrap();
+    let port = free_port();
+    let mut args = args_on(port);
+    args.history = Some(format!(
+        "sqlite:{}",
+        dir.path().join("history.db").display()
+    ));
+    start_server(args).await;
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}/v1/runs");
+    let submitted: Value = client
+        .post(&base)
+        .json(&json!({
+            "config": ok_yaml(&input, &output),
+            "callback": {"url": format!("{}/cb", receiver.uri())},
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = submitted["run_id"].as_str().unwrap();
+    let mut detail = Value::Null;
+    for _ in 0..300 {
+        detail = client
+            .get(format!("{base}/{run_id}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if detail["callback_delivery"]["state"] == "delivered" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(detail["status"], "completed", "{detail}");
+    assert_eq!(
+        detail["callback_delivery"]["state"], "delivered",
+        "{detail}"
+    );
+    assert_eq!(detail["callback_delivery"]["attempts"], 2, "{detail}");
+    let requests = receiver.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(
+            request.headers["idempotency-key"],
+            format!("faucet-run-completion:{run_id}")
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request.body).unwrap()["run_id"],
+            run_id
+        );
+    }
+    assert_eq!(requests[0].body, requests[1].body);
+
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("history.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("DROP TABLE faucet_serve_completion_callbacks")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let after: Value = client
+        .get(format!("{base}/{run_id}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after["status"], "completed", "{after}");
+    assert!(after.get("callback_delivery").is_none(), "{after}");
 }
