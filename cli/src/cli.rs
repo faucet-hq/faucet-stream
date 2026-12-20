@@ -1606,8 +1606,9 @@ pub struct HubListArgs {
     pub hub: Option<String>,
     #[arg(long)]
     pub json: bool,
-    /// Order by `name`, `posts` (most first), or `updated` (most recent first).
-    /// Post counts and dates come from the catalog's `index.json`.
+    /// Order: `name`, `stars` (most starred first), or `updated` (most
+    /// recently changed first). Stars and dates come from the catalog's
+    /// `index.json`; a hub without them sorts those last.
     #[arg(long, value_enum, default_value_t = HubSort::Name)]
     pub sort: HubSort,
 }
@@ -1617,8 +1618,8 @@ pub struct HubListArgs {
 pub enum HubSort {
     #[default]
     Name,
-    Posts,
     #[value(hide = true)]
+    Posts,
     Stars,
     Updated,
 }
@@ -1627,7 +1628,7 @@ impl From<HubSort> for crate::hub::trust::SortBy {
     fn from(s: HubSort) -> Self {
         match s {
             HubSort::Name => Self::Name,
-            HubSort::Posts | HubSort::Stars => Self::Posts,
+            HubSort::Posts | HubSort::Stars => Self::Stars,
             HubSort::Updated => Self::Updated,
         }
     }
