@@ -118,7 +118,7 @@ per_stream:
 }
 
 #[tokio::test]
-async fn catalog_posts_sort_the_list_and_rank_ambiguous_variants() {
+async fn catalog_stars_sort_the_list_and_rank_ambiguous_variants() {
     let dir = tempfile::tempdir().unwrap();
     let (hub, _) = fixture(dir.path());
     let root = Path::new(&hub);
@@ -136,15 +136,15 @@ async fn catalog_posts_sort_the_list_and_rank_ambiguous_variants() {
         root.join("index.json"),
         serde_json::json!({
             "sources": [
-                {"id": "acme/merchant", "trust": {"posts": 1, "stars": 80}},
-                {"id": "octo/merchant", "trust": {"posts": 3}}
+                {"id": "acme/merchant", "trust": {"stars": 1, "posts": 80}},
+                {"id": "octo/merchant", "trust": {"stars": 3}}
             ]
         })
         .to_string(),
     )
     .unwrap();
 
-    run(&["hub", "list", "--hub", &hub, "--sort", "posts", "--json"])
+    run(&["hub", "list", "--hub", &hub, "--sort", "stars", "--json"])
         .await
         .unwrap();
 
@@ -152,7 +152,7 @@ async fn catalog_posts_sort_the_list_and_rank_ambiguous_variants() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("octo/merchant (3 posts), acme/merchant (1 post)"),
+        error.contains("octo/merchant (★ 3), acme/merchant (★ 1)"),
         "{error}"
     );
 }

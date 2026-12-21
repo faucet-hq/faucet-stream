@@ -408,16 +408,10 @@ fn render_list(
         return Ok(format!("{}\n", pretty(&v)?));
     }
 
-    let posts = |t: &Option<TrustSignals>| {
+    let stars = |t: &Option<TrustSignals>| {
         t.as_ref()
-            .and_then(|t| t.posts)
-            .map(|n| {
-                if n == 1 {
-                    "1 post".into()
-                } else {
-                    format!("{n} posts")
-                }
-            })
+            .and_then(|t| t.stars)
+            .map(|n| format!("★ {n}"))
             .unwrap_or_default()
     };
     let updated = |t: &Option<TrustSignals>| {
@@ -450,12 +444,12 @@ fn render_list(
     for &i in &src_order {
         let s = &cat.sources[i].1;
         out.push_str(&format!(
-            "  {:<w$} {:<10} {:>3} stream(s) {:<14} {:>10} {:<10}  {}\n",
+            "  {:<w$} {:<10} {:>3} stream(s) {:<14} {:>7} {:<10}  {}\n",
             src_ids[i],
             s.source.kind,
             s.streams.len(),
             tests(s.tests.as_ref(), status_of(SOURCE_DIR, &src_ids[i])),
-            posts(&src_trust[i]),
+            stars(&src_trust[i]),
             updated(&src_trust[i]),
             s.description.as_deref().unwrap_or("")
         ));
@@ -464,7 +458,7 @@ fn render_list(
     for &i in &snk_order {
         let k = &cat.sinks[i].1;
         out.push_str(&format!(
-            "  {:<w$} {:<10} {:<28} {:<14} {:>10} {:<10}  {}\n",
+            "  {:<w$} {:<10} {:<28} {:<14} {:>7} {:<10}  {}\n",
             snk_ids[i],
             k.sink.kind,
             crate::registry::sink_kind_capabilities(&k.sink.kind)
@@ -474,7 +468,7 @@ fn render_list(
                 .collect::<Vec<_>>()
                 .join("|"),
             tests(k.tests.as_ref(), status_of(SINK_DIR, &snk_ids[i])),
-            posts(&snk_trust[i]),
+            stars(&snk_trust[i]),
             updated(&snk_trust[i]),
             k.description.as_deref().unwrap_or("")
         ));
@@ -1030,26 +1024,24 @@ mod tests {
         let cat = Catalog::load(&dir).unwrap();
         let index: hub::IndexVersions = serde_json::from_value(serde_json::json!({
             "sources": [
-                {"id": "faucet-hq/example-rest-api", "trust": {"posts": 7, "updated": "2026-09-01"}},
-                {"id": "faucet-hq/example-csv", "trust": {"posts": 2, "stars": 50, "updated": "2026-09-20"}}
+                {"id": "faucet-hq/example-rest-api", "trust": {"stars": 7, "updated": "2026-09-01"}},
+                {"id": "faucet-hq/example-csv", "trust": {"stars": 2, "updated": "2026-09-20"}}
             ],
-            "sinks": [{"id": "faucet-hq/sqlite", "trust": {"posts": 1}}]
+            "sinks": [{"id": "faucet-hq/sqlite", "trust": {"stars": 1}}]
         }))
         .unwrap();
-        let by_posts = render_list(&cat, Some(&index), hub::trust::SortBy::Posts, false).unwrap();
-        let rest = by_posts.find("faucet-hq/example-rest-api").unwrap();
-        let csv = by_posts.find("faucet-hq/example-csv").unwrap();
-        assert!(rest < csv, "most posts first:\n{by_posts}");
+        let by_stars = render_list(&cat, Some(&index), hub::trust::SortBy::Stars, false).unwrap();
+        let rest = by_stars.find("faucet-hq/example-rest-api").unwrap();
+        let csv = by_stars.find("faucet-hq/example-csv").unwrap();
+        assert!(rest < csv, "most starred first:\n{by_stars}");
         assert!(
-            by_posts.contains("7 posts") && by_posts.contains("2026-09-20"),
-            "{by_posts}"
+            by_stars.contains("★ 7") && by_stars.contains("2026-09-20"),
+            "{by_stars}"
         );
-        assert!(by_posts.contains("1 post "));
-        assert!(!by_posts.contains("50 posts"));
-        let sqlite = by_posts.find("faucet-hq/sqlite").unwrap();
+        let sqlite = by_stars.find("faucet-hq/sqlite").unwrap();
         assert!(
-            sqlite < by_posts.find("faucet-hq/bigquery").unwrap(),
-            "{by_posts}"
+            sqlite < by_stars.find("faucet-hq/bigquery").unwrap(),
+            "{by_stars}"
         );
 
         let by_date = render_list(&cat, Some(&index), hub::trust::SortBy::Updated, false).unwrap();
@@ -1059,12 +1051,11 @@ mod tests {
         );
 
         let json: serde_json::Value = serde_json::from_str(
-            &render_list(&cat, Some(&index), hub::trust::SortBy::Posts, true).unwrap(),
+            &render_list(&cat, Some(&index), hub::trust::SortBy::Stars, true).unwrap(),
         )
         .unwrap();
         assert_eq!(json["sources"][0]["id"], "faucet-hq/example-rest-api");
-        assert_eq!(json["sources"][0]["trust"]["posts"], 7);
-        assert!(json["sources"][1]["trust"].get("stars").is_none());
+        assert_eq!(json["sources"][0]["trust"]["stars"], 7);
         assert!(
             json["sinks"]
                 .as_array()
@@ -1075,7 +1066,7 @@ mod tests {
 
         // No index: plain listing, alphabetical.
         let plain = render_list(&cat, None, hub::trust::SortBy::Name, false).unwrap();
-        assert!(!plain.contains(" posts"));
+        assert!(!plain.contains('★'));
         assert!(
             plain.find("faucet-hq/example-csv").unwrap()
                 < plain.find("faucet-hq/example-rest-api").unwrap()

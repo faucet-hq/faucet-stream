@@ -770,7 +770,7 @@ pub fn parse_sink_file(path: &Path) -> CliResult<SinkTemplate> {
 }
 
 /// Community variants of one name, best first by the catalog's trust
-/// signals (#685), each with its summary: `octo/hr (12 posts · updated …), acme/hr`.
+/// signals (#685), each with its summary: `octo/hr (★ 12 · updated …), acme/hr`.
 fn ranked_variants(variants: &[&String], index: Option<&IndexVersions>, subdir: &str) -> String {
     let entries: Vec<(&str, Option<&IndexEntry>)> = variants
         .iter()
@@ -1070,7 +1070,7 @@ pub struct IndexEntry {
     /// `failing`, `no_tests`), when the catalog records one (#856).
     #[serde(default)]
     pub stable_test_status: Option<String>,
-    /// Discussion posts, version dates and publisher information from the catalog.
+    /// Stars, freshness and track record, when the catalog records them (#685).
     #[serde(default)]
     pub trust: Option<trust::TrustSignals>,
 }
@@ -1765,8 +1765,8 @@ mod tests {
         }
         let index = serde_json::json!({
             "sources": [
-                {"id": "acme/hr", "name": "hr", "trust": {"posts": 3, "updated": "2026-09-01"}},
-                {"id": "octo/hr", "name": "hr", "trust": {"posts": 40, "updated": "2026-01-01", "open_issues": 2}},
+                {"id": "acme/hr", "name": "hr", "trust": {"stars": 3, "updated": "2026-09-01"}},
+                {"id": "octo/hr", "name": "hr", "trust": {"stars": 40, "updated": "2026-01-01", "open_issues": 2}},
                 {"id": "zed/hr", "name": "hr"}
             ],
             "sinks": []
@@ -1777,7 +1777,7 @@ mod tests {
             .to_string();
         assert!(
             err.contains(
-                "3 published one: octo/hr (40 posts · updated 2026-01-01 · 2 open issues), acme/hr (3 posts · updated 2026-09-01), zed/hr"
+                "3 published one: octo/hr (★ 40 · updated 2026-01-01 · 2 open issues), acme/hr (★ 3 · updated 2026-09-01), zed/hr"
             ),
             "{err}"
         );
