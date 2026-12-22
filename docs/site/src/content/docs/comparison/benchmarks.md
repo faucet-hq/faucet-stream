@@ -5,13 +5,13 @@ description: "Reproducible PostgreSQL-to-Parquet measurements and batch throughp
 
 ## Current Faucet CLI on macOS
 
-On an Apple M4 Pro, the current CLI processed **1,024,314 rows/s** and used
+On macOS, the current CLI processed **1,024,314 rows/s** and used
 **18.28 MiB** peak RSS on a one-million-row CSV → JSONL run.
 [Measurement details](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#csv-to-jsonl-on-macos)
 
 ## PostgreSQL to Parquet
 
-On an Apple M4 Pro running OrbStack's ARM64 Linux guest, the production
+In OrbStack's ARM64 Linux guest, the production
 CLI's opt-in columnar path processed 10 million rows **2.41× as fast** as
 the default row path and used **51.6% less peak RSS**. Both paths wrote
 local Snappy Parquet with an inferred schema.
@@ -29,8 +29,8 @@ all 10 million rows. Set `source.config.columnar: true` for eligible full reads.
 
 ## Comparison with Meltano
 
-On December 18, 2026, Faucet 1.18.2 and Meltano 4.4.1 ran on the same
-Apple M4 Pro running OrbStack ARM64 Linux. Each tool completed one warmup and three timed runs
+On December 18, 2026, Faucet 1.18.2 and Meltano 4.4.1 ran in the same
+OrbStack ARM64 Linux environment. Each tool completed one warmup and three timed runs
 per workload. The charts show the one-million-row runs.
 [Full methodology and results](https://github.com/faucet-hq/faucet-stream/blob/main/BENCHMARKS.md#results)
 
