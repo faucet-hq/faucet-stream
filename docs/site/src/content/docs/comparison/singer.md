@@ -19,7 +19,7 @@ Reflects the ecosystem as of **2026-07**. [Singer](https://www.singer.io/) is an
 
 ## Where faucet-stream is different
 
-- **In-process record transfer.** Singer pipes JSON from a tap process to a target process. Faucet moves typed records inside one binary and measured **1,024,314 rows/s** with 18.28 MiB peak RSS on an Apple M4 Pro in the one-million-row CSV → JSONL run. [Benchmark details](/faucet-stream/comparison/benchmarks/)
+- **In-process record transfer.** Singer pipes JSON from a tap process to a target process. Faucet moves typed records inside one binary and measured **1,024,314 rows/s** with 18.28 MiB peak RSS in the one-million-row CSV → JSONL run on macOS. [Benchmark details](/faucet-stream/comparison/benchmarks/)
 - **One artifact, not a pipeline of processes.** A single static binary vs. a tap + target (+ a runner + Python envs).
 - **Governance & delivery guarantees in-path.** Quality, contracts, masking, drift, lineage, SLAs, and effectively-once delivery are part of the engine — the Singer spec covers extract/load messaging, not these.
 - **A typed connector contract.** faucet's [FCP protocol](/faucet-stream/spec/faucet-connector-spec-v0/) + SDK give connector authors a documented, versioned surface.

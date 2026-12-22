@@ -19,7 +19,7 @@ Move to faucet-stream when **throughput, operational simplicity, or in-flight go
 
 ## Where faucet-stream is different
 
-- **Batch throughput.** On the same Apple M4 Pro running OrbStack ARM64 Linux, Faucet 1.18.2 processed **875,296 rows/s** at 23.3 MiB peak RSS. Meltano 4.4.1 processed 20,129 rows/s at 339.6 MiB. Both wrote one million CSV rows to JSONL. [Compare all three workloads](/faucet-stream/comparison/benchmarks/)
+- **Batch throughput.** In the same OrbStack ARM64 Linux environment, Faucet 1.18.2 processed **875,296 rows/s** at 23.3 MiB peak RSS. Meltano 4.4.1 processed 20,129 rows/s at 339.6 MiB. Both wrote one million CSV rows to JSONL. [Compare all three workloads](/faucet-stream/comparison/benchmarks/)
 - **No Python runtime.** faucet is a single static binary — `brew install`, drop it on a box, done. No virtualenv, no plugin resolution, no Python-version matrix to keep green in CI and prod.
 - **Governance in the movement path, not bolted on.** Data-quality checks, versioned **data contracts**, **PII masking** (applied *before* any sink sees a row), schema-drift policy, column-level **lineage** (OpenLineage) + a data-movement catalog, and freshness/volume **SLAs** are native and zero-config. In the Singer world these are separate concerns you assemble (mappers, dbt tests, external tooling).
 - **Effectively-once delivery.** Per-page commit tokens commit atomically with the data, so a resumed run drops duplicates — across **13 sinks** (SQL, Oracle, Kafka, Iceberg, BigQuery, Snowflake, Spanner, Databricks, MongoDB, Redis), plus a keyed-upsert path on any source into an upsert-capable sink.
@@ -40,7 +40,7 @@ Straight with you, because it's what makes the rest credible:
 | Runtime | Rust, single native binary | Python |
 | Install | one binary / `brew` / `cargo` | Python env + plugins |
 | Connectors | <!--COUNT:connectors-->79<!--/COUNT--> (<!--COUNT:sources-->44<!--/COUNT--> sources, <!--COUNT:sinks-->35<!--/COUNT--> sinks), growing | 600+ taps |
-| Throughput (1M-row CSV → JSONL on M4 Pro with OrbStack) | **875,296 rows/s, 23.3 MiB** | 20,129 rows/s, 339.6 MiB |
+| Throughput (1M-row CSV → JSONL on OrbStack ARM64 Linux) | **875,296 rows/s, 23.3 MiB** | 20,129 rows/s, 339.6 MiB |
 | In-flight transforms | ✓ 11 record transforms + filter/explode/CDC-unwrap + embedded-DuckDB `sql` | mappers; dbt post-load |
 | Data quality / contracts / masking | ✓ native, in-path | assemble (mappers, dbt tests) |
 | Lineage + catalog | ✓ OpenLineage, native | external |
