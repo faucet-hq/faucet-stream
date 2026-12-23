@@ -12,6 +12,10 @@ independently).
 
 - *(security)* Harden callbacks, MCP input and docs dependencies ([#1166](https://github.com/faucet-hq/faucet-stream/pull/1166))
 
+### Dependencies
+
+- Bumped with: faucet-common-redis 1.0.2 → 1.0.3
+
 ## [1.19.0](https://github.com/faucet-hq/faucet-stream/compare/faucet-cli-v1.18.2...faucet-cli-v1.19.0) - 2026-12-21
 
 ### Bug Fixes
