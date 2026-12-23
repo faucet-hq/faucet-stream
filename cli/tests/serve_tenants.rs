@@ -442,7 +442,7 @@ async fn scenario(history: impl Fn(&std::path::Path) -> Option<String>) {
     // A tenant's callback stays off the server's own host and network (#862 M-002).
     for url in [
         "http://127.0.0.1:9/x",
-        "http://10.0.0.5/x",
+        "https://10.0.0.5/x",
         "http://[::1]/x",
     ] {
         let (code, r) = api

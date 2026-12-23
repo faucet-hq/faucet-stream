@@ -2031,7 +2031,7 @@ no-op an hour later):
 
 | Condition | Why |
 |---|---|
-| Scheme is not `http`/`https` | |
+| URL uses HTTP with a host other than `localhost` or a numeric loopback address, or uses a scheme other than HTTP or HTTPS | Remote callbacks can carry run metadata and credentials. |
 | The URL carries credentials (`https://user:password@…`) | The URL is stored with the run and shown to its readers. Authenticate with a header (in-memory history) or a capability token in the path. |
 | Host is link-local / cloud-metadata (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `100.100.100.200`, `metadata.google.internal`, …) | Closes the instance-metadata SSRF hole. Override by naming the host in `--callback-allow-host`. |
 | A **tenant-scoped** principal names a loopback, private, shared (`100.64.0.0/10`), unique-local (`fc00::/7`) or unspecified address, or `localhost` | A tenant cannot submit a config, so its callback must not reach the server's own host or network. Override by naming the host in `--callback-allow-host`. |
@@ -2040,6 +2040,13 @@ no-op an hour later):
 | `extra_fields` key collides with a faucet-emitted field | Would let a submission spoof the `status`/`event` a receiver keys off. |
 | `on` contains a non-terminal status | |
 | Supplied on `POST /v1/backfill` | One backfill POST fans out into N unit runs, so a single callback has no single run to describe. Poll the unit runs by their `backfill` label instead. |
+
+For a receiver on the same host, use `http://localhost:8080/callback` or a numeric
+loopback address such as `http://127.0.0.1:8080/callback`. Faucet pins localhost
+HTTP to loopback addresses, and loopback HTTP connects directly without a proxy.
+Point other receivers at HTTPS before upgrading.
+Upgraded workers mark queued callbacks with disallowed URLs as failed. The policy
+applies to each worker once it upgrades.
 
 The link-local check (and, for a tenant's run, the loopback / private one)
 holds at delivery too: an IPv4-mapped IPv6 literal

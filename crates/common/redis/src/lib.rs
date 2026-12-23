@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn invalid_url_is_a_config_error() {
         match build_client("not a url", &RedisTls::default()) {
-            Err(FaucetError::Config(m)) => assert!(m.contains("invalid Redis URL"), "{m}"),
+            Err(FaucetError::Config(m)) => assert!(m.contains("invalid Redis URL")),
             other => panic!("{:?}", other.map(|_| ())),
         }
     }
@@ -128,7 +128,7 @@ mod tests {
             ..Default::default()
         };
         match build_client("redis://127.0.0.1:6379", &tls) {
-            Err(FaucetError::Config(m)) => assert!(m.contains("rediss://"), "{m}"),
+            Err(FaucetError::Config(m)) => assert!(m.contains("rediss://")),
             other => panic!("{:?}", other.map(|_| ())),
         }
     }
@@ -185,7 +185,7 @@ mod tests {
             ..Default::default()
         };
         match build_client("rediss://localhost:1", &tls) {
-            Err(FaucetError::Config(m)) => assert!(m.contains("invalid `tls`"), "{m}"),
+            Err(FaucetError::Config(m)) => assert!(m.contains("invalid `tls`")),
             other => panic!("{:?}", other.map(|_| ())),
         }
     }

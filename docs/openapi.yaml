@@ -4504,7 +4504,8 @@ components:
         url:
           type: string
           description: >-
-            Destination. http/https only. Link-local / cloud-metadata addresses
+            HTTPS destination. HTTP is allowed for localhost and numeric loopback addresses.
+            Link-local / cloud-metadata addresses
             are refused unless named in the server's --callback-allow-host
             allowlist; when that allowlist is non-empty, only its hosts are
             permitted.

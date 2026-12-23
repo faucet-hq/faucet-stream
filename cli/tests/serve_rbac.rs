@@ -506,6 +506,39 @@ async fn whoami_reports_each_principals_role_and_permissions() {
     assert_eq!(r.status(), 401);
 }
 
+#[cfg(feature = "mcp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_enforces_the_request_body_limit() {
+    let port = free_port();
+    let _dir = spawn_rbac_server_with(
+        port,
+        faucet_cli::serve::McpServeSettings {
+            enabled: true,
+            allow_mutations: false,
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    for (size, expected) in [(1_048_576, 200), (1_048_577, 413)] {
+        let body = format!("{ping}{}", " ".repeat(size - ping.len()));
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .bearer_auth("admin-tok")
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if response.status().is_success() {
+            let reply: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(reply["id"], 1);
+            assert_eq!(reply["result"], serde_json::json!({}));
+        }
+    }
+}
+
 /// #698 over `/mcp`: the template-lifecycle tools are listed for an admin
 /// only; an operator still gets `run_template`.
 #[cfg(all(feature = "templates", feature = "mcp"))]

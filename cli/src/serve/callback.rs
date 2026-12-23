@@ -14,7 +14,7 @@
 //!
 //! ## Egress
 //!
-//! [`CallbackSpec::validate`] restricts the scheme to http/https and refuses
+//! [`CallbackSpec::validate`] requires HTTPS except for loopback and refuses
 //! link-local / cloud-metadata targets, which is the concrete SSRF risk called
 //! out in the serve cookbook. `--callback-allow-host` narrows it further to an
 //! explicit allowlist. A caller who can submit a run can already point a `rest`
@@ -60,7 +60,7 @@ pub const RESERVED_BODY_KEYS: &[&str] = &[
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CallbackSpec {
-    /// Destination URL. `http`/`https` only.
+    /// HTTPS destination URL. HTTP is allowed for localhost and numeric loopback addresses.
     pub url: String,
     /// HTTP method — defaults to `POST`.
     #[serde(default = "default_method")]
@@ -130,16 +130,7 @@ impl CallbackSpec {
             }
         }
 
-        let url = reqwest::Url::parse(&self.url)
-            .map_err(|e| format!("callback.url is not a valid URL: {e}"))?;
-        match url.scheme() {
-            "http" | "https" => {}
-            other => {
-                return Err(format!(
-                    "callback.url scheme `{other}` is not allowed (http or https only)"
-                ));
-            }
-        }
+        let url = self.parse_url()?;
         if !url.username().is_empty() || url.password().is_some() {
             return Err(
                 "callback.url may not carry credentials (`user:password@`): the URL is stored \
@@ -181,6 +172,20 @@ impl CallbackSpec {
         Ok(())
     }
 
+    fn parse_url(&self) -> Result<reqwest::Url, String> {
+        let url = reqwest::Url::parse(&self.url)
+            .map_err(|e| format!("callback.url is not a valid URL: {e}"))?;
+        match url.scheme() {
+            "https" => Ok(url),
+            "http" if url.host_str() == Some("localhost") || is_loopback_literal(&url) => Ok(url),
+            "http" => Err(
+                "callback.url requires HTTPS except on localhost and numeric loopback addresses"
+                    .into(),
+            ),
+            scheme => Err(format!("callback.url scheme `{scheme}` is not allowed")),
+        }
+    }
+
     /// A server with a persistent run history (SQLite / PostgreSQL, clustered or
     /// not) stores the run record, so caller-supplied header values would land
     /// in the history database in clear text.
@@ -201,6 +206,14 @@ impl CallbackSpec {
     /// Whether this spec subscribes to `status`.
     pub fn fires_on(&self, status: RunStatus) -> bool {
         status.is_terminal() && (self.on.is_empty() || self.on.contains(&status))
+    }
+}
+
+fn is_loopback_literal(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
+        _ => false,
     }
 }
 
@@ -521,7 +534,7 @@ async fn deliver_persisted(
             Err(_) => return Err(AttemptFailure::Retry("callback history unavailable")),
         }
     }
-    let (client, method) =
+    let (client, method, url) =
         delivery_client(&delivery.spec, restricted, state.callback_allow_hosts())
             .await
             .map_err(|e| match e {
@@ -530,7 +543,7 @@ async fn deliver_persisted(
                     AttemptFailure::Permanent("callback destination refused")
                 }
             })?;
-    let response = request(&client, method, &delivery.spec, &delivery.body)
+    let response = request(&client, method, url, &delivery.spec, &delivery.body)
         .header("Idempotency-Key", format!("faucet-run-completion:{event}"))
         .send()
         .await
@@ -568,18 +581,28 @@ async fn checked_addrs(
         .host_str()
         .ok_or_else(|| ClientFailure::Setup("callback.url has no host".into()))?;
     let port = url.port_or_known_default().unwrap_or(443);
-    if allow_hosts.iter().any(|allowed| allowed == host) {
+    let allowlisted = allow_hosts.iter().any(|allowed| allowed == host);
+    if !allowlisted {
+        if is_link_local(host) {
+            return Err(ClientFailure::Setup(format!(
+                "callback host `{host}` is link-local; refused"
+            )));
+        }
+        if restricted && is_internal(host) {
+            return Err(ClientFailure::Setup(format!(
+                "callback host `{host}` is a loopback / private address; refused"
+            )));
+        }
+    }
+    if url.scheme() == "http" && host == "localhost" {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+        return Ok(vec![
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        ]);
+    }
+    if allowlisted {
         return Ok(Vec::new());
-    }
-    if is_link_local(host) {
-        return Err(ClientFailure::Setup(format!(
-            "callback host `{host}` is link-local; refused"
-        )));
-    }
-    if restricted && is_internal(host) {
-        return Err(ClientFailure::Setup(format!(
-            "callback host `{host}` is a loopback / private address; refused"
-        )));
     }
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if bare.parse::<std::net::IpAddr>().is_ok() {
@@ -616,9 +639,8 @@ async fn delivery_client(
     spec: &CallbackSpec,
     restricted: bool,
     allow_hosts: &[String],
-) -> Result<(reqwest::Client, reqwest::Method), ClientFailure> {
-    let url = reqwest::Url::parse(&spec.url)
-        .map_err(|e| ClientFailure::Setup(format!("callback.url is not valid: {e}")))?;
+) -> Result<(reqwest::Client, reqwest::Method, reqwest::Url), ClientFailure> {
+    let url = spec.parse_url().map_err(ClientFailure::Setup)?;
     let pinned = checked_addrs(&url, restricted, allow_hosts).await?;
     let mut builder = faucet_core::http::Client::builder()
         .timeout(ATTEMPT_TIMEOUT)
@@ -630,23 +652,29 @@ async fn delivery_client(
         let host = host.to_string();
         builder = builder.configure(|b| b.resolve_to_addrs(&host, &pinned));
     }
+    builder = if url.scheme() == "http" {
+        builder.no_proxy()
+    } else {
+        builder.configure(|b| b.https_only(true))
+    };
     let client = builder
         .build_reqwest()
         .map_err(|e| ClientFailure::Setup(format!("building callback client: {e}")))?;
     let method = reqwest::Method::from_bytes(spec.method.as_bytes())
         .map_err(|_| ClientFailure::Setup(format!("invalid method `{}`", spec.method)))?;
 
-    Ok((client, method))
+    Ok((client, method, url))
 }
 
 fn request(
     client: &reqwest::Client,
     method: reqwest::Method,
+    url: reqwest::Url,
     spec: &CallbackSpec,
     body: &Value,
 ) -> reqwest::RequestBuilder {
     let mut req = client
-        .request(method, &spec.url)
+        .request(method, url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(body);
     for (k, v) in &spec.headers {
@@ -656,7 +684,7 @@ fn request(
 }
 
 async fn deliver(spec: &CallbackSpec, body: &Value, restricted: bool) -> Result<(), String> {
-    let (client, method) = delivery_client(
+    let (client, method, url) = delivery_client(
         spec,
         restricted,
         ALLOW_HOSTS.get().map_or(&[], Vec::as_slice),
@@ -665,7 +693,10 @@ async fn deliver(spec: &CallbackSpec, body: &Value, restricted: bool) -> Result<
     .map_err(|e| e.to_string())?;
     let mut last = String::new();
     for attempt in 1..=MAX_ATTEMPTS {
-        match request(&client, method.clone(), spec, body).send().await {
+        match request(&client, method.clone(), url.clone(), spec, body)
+            .send()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => return Ok(()),
             Ok(resp) => {
                 let status = resp.status();
@@ -771,6 +802,12 @@ mod tests {
                 body(&receiver.uri(), None),
                 DELIVERY_ATTEMPTS,
                 "delivery attempts exhausted",
+            ),
+            (
+                "legacy-http",
+                body("http://receiver.example", None),
+                0,
+                "callback refused by current policy",
             ),
             (
                 "policy",
@@ -957,7 +994,7 @@ mod tests {
         ));
         reset.await.unwrap();
         assert!(matches!(
-            deliver_persisted(&state, &delivery("http://no-such-host.invalid"), "r").await,
+            deliver_persisted(&state, &delivery("https://no-such-host.invalid"), "r").await,
             Err(AttemptFailure::Retry("callback DNS lookup failed"))
         ));
     }
@@ -980,9 +1017,9 @@ mod tests {
     #[test]
     fn mapped_ipv6_metadata_addresses_are_refused() {
         for u in [
-            "http://[::ffff:169.254.169.254]/latest",
-            "http://[::ffff:a9fe:a9fe]/x",
-            "http://[fe80::1]/x",
+            "https://[::ffff:169.254.169.254]/latest",
+            "https://[::ffff:a9fe:a9fe]/x",
+            "https://[fe80::1]/x",
         ] {
             let err = spec(u).validate(&[]).expect_err(u);
             assert!(err.contains("link-local"), "{err}");
@@ -1000,7 +1037,15 @@ mod tests {
         .await
         .unwrap();
         assert!(!ok.is_empty());
-        assert!(ok.iter().all(|a| a.port() == 9));
+        assert!(ok.iter().all(|a| a.port() == 9 && a.ip().is_loopback()));
+        let allowlisted = checked_addrs(
+            &reqwest::Url::parse("http://localhost:9/x").unwrap(),
+            true,
+            &["localhost".to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok, allowlisted);
         let literal = checked_addrs(
             &reqwest::Url::parse("http://127.0.0.1:9/").unwrap(),
             false,
@@ -1032,31 +1077,31 @@ mod tests {
     #[test]
     fn non_link_local_metadata_addresses_are_refused() {
         for u in [
-            "http://[fd00:ec2::254]/latest/api/token",
-            "http://[::ffff:100.100.100.200]/x",
-            "http://100.100.100.200/latest/meta-data/",
+            "https://[fd00:ec2::254]/latest/api/token",
+            "https://[::ffff:100.100.100.200]/x",
+            "https://100.100.100.200/latest/meta-data/",
         ] {
             let err = spec(u).validate(&[]).expect_err(u);
             assert!(err.contains("link-local"), "{err}");
         }
-        assert!(spec("http://[fd00:ec2::253]/x").validate(&[]).is_ok());
+        assert!(spec("https://[fd00:ec2::253]/x").validate(&[]).is_ok());
     }
 
     #[test]
     fn a_tenant_callback_may_not_reach_the_servers_network() {
         for u in [
-            "http://127.0.0.1:8080/v1/templates/crm",
-            "http://localhost/x",
-            "http://api.localhost/x",
-            "http://0.0.0.0/x",
-            "http://10.1.2.3/x",
-            "http://172.16.0.1/x",
-            "http://192.168.1.1/x",
-            "http://100.64.0.1/x",
-            "http://[::1]/x",
-            "http://[::]/x",
-            "http://[fd12::1]/x",
-            "http://[::ffff:10.0.0.1]/x",
+            "https://127.0.0.1:8080/v1/templates/crm",
+            "https://localhost/x",
+            "https://api.localhost/x",
+            "https://0.0.0.0/x",
+            "https://10.1.2.3/x",
+            "https://172.16.0.1/x",
+            "https://192.168.1.1/x",
+            "https://100.64.0.1/x",
+            "https://[::1]/x",
+            "https://[::]/x",
+            "https://[fd12::1]/x",
+            "https://[::ffff:10.0.0.1]/x",
         ] {
             let err = spec(u).validate_for(&[], true).expect_err(u);
             assert!(err.contains("loopback / private"), "{u}: {err}");
@@ -1070,9 +1115,12 @@ mod tests {
                 .validate_for(&[], true)
                 .is_ok()
         );
-        assert!(spec("http://8.8.8.8/x").validate_for(&[], true).is_ok());
         let allow = vec!["10.1.2.3".to_string()];
-        assert!(spec("http://10.1.2.3/x").validate_for(&allow, true).is_ok());
+        assert!(
+            spec("https://10.1.2.3/x")
+                .validate_for(&allow, true)
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1106,9 +1154,9 @@ mod tests {
     fn rejects_link_local_and_metadata_targets() {
         // The concrete SSRF risk documented for serve: cloud instance metadata.
         for u in [
-            "http://169.254.169.254/latest/meta-data/",
-            "http://metadata.google.internal/computeMetadata/v1/",
-            "http://[fe80::1]/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://[fe80::1]/",
         ] {
             let err = spec(u).validate(&[]).expect_err("must be refused");
             assert!(err.contains("link-local"), "{err}");
@@ -1120,6 +1168,22 @@ mod tests {
         // Deliberate: the guard closes the metadata hole, it is not a general
         // egress control, and a local receiver is a legitimate deployment.
         assert!(spec("http://127.0.0.1:8080/cb").validate(&[]).is_ok());
+    }
+
+    #[test]
+    fn callback_transport_requires_https_outside_loopback() {
+        for host in ["localhost", "127.0.0.1", "[::1]", "[::ffff:127.0.0.1]"] {
+            assert!(
+                spec(&format!("http://{host}:8080/cb"))
+                    .validate(&[])
+                    .is_ok()
+            );
+        }
+        for host in ["receiver.example", "receiver.localhost", "192.0.2.1"] {
+            let callback = spec(&format!("http://{host}/cb"));
+            let error = callback.validate(&[host.to_string()]).unwrap_err();
+            assert!(error.contains("requires HTTPS"));
+        }
     }
 
     #[test]
@@ -1136,7 +1200,7 @@ mod tests {
     fn allowlist_overrides_the_link_local_refusal() {
         let allow = vec!["169.254.169.254".to_string()];
         assert!(
-            spec("http://169.254.169.254/x").validate(&allow).is_ok(),
+            spec("https://169.254.169.254/x").validate(&allow).is_ok(),
             "an explicitly allowlisted host is trusted"
         );
     }

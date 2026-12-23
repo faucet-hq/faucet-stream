@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(body.params["api_root"], "http://169.254.169.254/latest");
         assert!(values[0].leads);
         let err = screen_event_values(&state, None, &values).unwrap_err();
-        assert!(err.contains("trigger.header.x-host"), "{err}");
+        assert!(err.contains("trigger.header.x-host"));
         for (param, value, host) in [
             ("dir", header, "in/../../etc"),
             ("query", "${trigger.body}", "x"),
