@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 (see the versioning policy in CONTRIBUTING.md — connector crates version
 independently).
+## [1.0.3](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-redis-v1.0.2...faucet-common-redis-v1.0.3) - 2026-12-23
+
+### Bug Fixes
+
+- *(security)* Harden callbacks, MCP input and docs dependencies ([#1166](https://github.com/faucet-hq/faucet-stream/pull/1166))
+
 ## [1.0.2](https://github.com/faucet-hq/faucet-stream/compare/faucet-common-redis-v1.0.1...faucet-common-redis-v1.0.2) - 2026-11-12
 
 ### Bug Fixes
