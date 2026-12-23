@@ -191,21 +191,22 @@ fn server_info() -> Value {
 /// or `None` for a notification (which gets no response). A malformed message
 /// yields a JSON-RPC parse/invalid-request error envelope.
 pub async fn handle_message(ctx: &McpContext, raw: &str) -> Option<String> {
-    let req: JsonRpcRequest = match serde_json::from_str(raw) {
-        Ok(r) => r,
-        Err(e) => {
-            return Some(render(error_no_id(
-                PARSE_ERROR,
-                format!("parse error: {e}"),
-            )));
-        }
-    };
+    match parse_message(raw) {
+        Ok(req) => dispatch(ctx, req).await.map(render),
+        Err(error) => Some(render(error)),
+    }
+}
 
+pub(crate) fn parse_message(raw: &str) -> Result<JsonRpcRequest, Value> {
+    serde_json::from_str(raw).map_err(|e| error_no_id(PARSE_ERROR, format!("parse error: {e}")))
+}
+
+pub(crate) async fn dispatch(ctx: &McpContext, req: JsonRpcRequest) -> Option<Value> {
     // Notifications (no id) get no response, whatever the method.
     if req.is_notification() {
         return None;
     }
-    let id = req.id.clone().unwrap_or(Value::Null);
+    let id = req.id.unwrap_or(Value::Null);
 
     let resp = match req.method.as_str() {
         "initialize" => success(
@@ -238,22 +239,51 @@ pub async fn handle_message(ctx: &McpContext, raw: &str) -> Option<String> {
         ),
         other => error(id, METHOD_NOT_FOUND, format!("unknown method '{other}'")),
     };
-    Some(render(resp))
+    Some(resp)
 }
+
+const MAX_STDIO_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Drive an MCP session over any byte streams: read newline-delimited JSON-RPC
 /// from `reader`, write each response (one JSON object per line) to `writer`.
 /// Blank lines are skipped; notifications produce no output. Returns when the
 /// reader hits EOF. The `faucet mcp` stdio command wraps stdin/stdout with
-/// this; tests drive it with in-memory buffers.
-pub async fn serve_stdio<R, W>(ctx: &McpContext, reader: R, writer: &mut W) -> std::io::Result<()>
+/// this; tests drive it with in-memory buffers. A message over 1 MiB ends the
+/// session with an invalid-data error.
+pub async fn serve_stdio<R, W>(
+    ctx: &McpContext,
+    mut reader: R,
+    writer: &mut W,
+) -> std::io::Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let mut lines = reader.lines();
-    while let Some(line) = lines.next_line().await? {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let mut frame = Vec::new();
+    loop {
+        frame.clear();
+        let max_frame = (MAX_STDIO_MESSAGE_BYTES + 2) as u64;
+        if (&mut reader)
+            .take(max_frame)
+            .read_until(b'\n', &mut frame)
+            .await?
+            == 0
+        {
+            return Ok(());
+        }
+        let message = frame
+            .strip_suffix(b"\r\n")
+            .or_else(|| frame.strip_suffix(b"\n"))
+            .unwrap_or(&frame);
+        if message.len() > MAX_STDIO_MESSAGE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "MCP stdio message exceeds 1 MiB",
+            ));
+        }
+        let line = std::str::from_utf8(message)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -264,10 +294,9 @@ where
             writer.flush().await?;
         }
     }
-    Ok(())
 }
 
-fn render(v: Value) -> String {
+pub(crate) fn render(v: Value) -> String {
     serde_json::to_string(&v).unwrap_or_else(|_| {
         r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"failed to serialize response"}}"#.to_string()
     })
@@ -449,5 +478,41 @@ mod tests {
         assert_eq!(first["id"], 1);
         let second: Value = serde_json::from_str(lines[1]).unwrap();
         assert!(second["result"]["tools"].is_array());
+    }
+
+    #[tokio::test]
+    async fn stdio_accepts_exact_limit_with_lf_crlf_and_eof() {
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let padding = " ".repeat(MAX_STDIO_MESSAGE_BYTES - ping.len());
+        let input = format!("{ping}{padding}\n{ping}{padding}\r\n{ping}{padding}");
+        let mut output = Vec::new();
+
+        serve_stdio(&ctx(), input.as_bytes(), &mut output)
+            .await
+            .unwrap();
+
+        let lines: Vec<_> = std::str::from_utf8(&output).unwrap().lines().collect();
+        assert_eq!(lines.len(), 3);
+        for line in lines {
+            let result: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(result["id"], 1);
+            assert_eq!(result["result"], json!({}));
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_refuses_an_oversized_message_before_dispatch() {
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let padding = " ".repeat(MAX_STDIO_MESSAGE_BYTES + 1 - ping.len());
+        let input = format!("{ping}{padding}\r\n{ping}\n");
+        let mut output = Vec::new();
+
+        let error = serve_stdio(&ctx(), input.as_bytes(), &mut output)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "MCP stdio message exceeds 1 MiB");
+        assert!(output.is_empty());
     }
 }

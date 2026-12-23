@@ -83,23 +83,24 @@ pub async fn handle(
     } else {
         ctx
     };
-    let response = crate::mcp::handle_message(&ctx, &body).await;
+    let (tool, response) = match crate::mcp::parse_message(&body) {
+        Ok(request) => {
+            let tool = request
+                .params
+                .get("name")
+                .and_then(|name| name.as_str())
+                .filter(|_| request.method == "tools/call")
+                .map(str::to_string);
+            let response = crate::mcp::dispatch(&ctx, request).await;
+            (tool, response)
+        }
+        Err(error) => (None, Some(error)),
+    };
 
-    // Best-effort audit under the caller's principal/role: a tool call names
-    // the tool and whether it failed (#789 SERVE-32).
-    let tool = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .filter(|v| v.get("method").and_then(|m| m.as_str()) == Some("tools/call"))
-        .and_then(|v| {
-            v.pointer("/params/name")
-                .and_then(|n| n.as_str())
-                .map(str::to_string)
-        });
     match tool {
         Some(name) => {
             let failed = response
-                .as_deref()
-                .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+                .as_ref()
                 .and_then(|r| r.pointer("/result/isError").and_then(|e| e.as_bool()))
                 .unwrap_or(false);
             crate::serve::audit::write_target(
@@ -115,7 +116,11 @@ pub async fn handle(
     }
 
     match response {
-        Some(json) => ([(header::CONTENT_TYPE, "application/json")], json).into_response(),
+        Some(response) => (
+            [(header::CONTENT_TYPE, "application/json")],
+            crate::mcp::render(response),
+        )
+            .into_response(),
         // A notification (no id) gets no body.
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -232,7 +237,7 @@ mod tests {
     async fn viewer_calling_preview_is_refused() {
         let state = test_state();
         let resp = handle(
-            State(state),
+            State(state.clone()),
             Extension(actor(Role::Viewer)),
             Extension(McpRouteFlags {
                 allow_mutations: false,
@@ -245,6 +250,17 @@ mod tests {
         assert!(body.contains("\"isError\":true"), "{body}");
         assert!(body.contains("operator"), "{body}");
         assert!(!body.contains("root:"), "no file content may leak: {body}");
+        let entries = state
+            .history()
+            .list_audit(&AuditFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(entries.iter().any(|entry| entry.action == "mcp"
+            && entry.target.as_deref() == Some("mcp:preview")
+            && entry.result == "error"));
     }
 
     /// An operator holds `Doctor`, so the tools are available to them.

@@ -295,7 +295,7 @@ async fn refuses_link_local_callback_target_at_submit_time() {
         .json(&json!({
             "config": ok_yaml(&input, &output),
             // The concrete SSRF risk documented for serve: cloud instance metadata.
-            "callback": { "url": "http://169.254.169.254/latest/meta-data/" }
+            "callback": { "url": "https://169.254.169.254/latest/meta-data/" }
         }))
         .send()
         .await
@@ -313,8 +313,8 @@ async fn refuses_link_local_callback_target_at_submit_time() {
 
     // Metadata endpoints outside the link-local ranges (#862 M-001).
     for url in [
-        "http://[fd00:ec2::254]/latest/api/token",
-        "http://100.100.100.200/latest/meta-data/",
+        "https://[fd00:ec2::254]/latest/api/token",
+        "https://100.100.100.200/latest/meta-data/",
     ] {
         let resp = client
             .post(format!("http://127.0.0.1:{port}/v1/runs"))
@@ -327,7 +327,7 @@ async fn refuses_link_local_callback_target_at_submit_time() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refuses_non_http_scheme_and_reserved_extra_field() {
+async fn refuses_invalid_callback_transport_and_reserved_extra_field() {
     let port = free_port();
     spawn_server(port).await;
     let dir = tempfile::tempdir().unwrap();
@@ -339,6 +339,10 @@ async fn refuses_non_http_scheme_and_reserved_extra_field() {
 
     for (cb, needle) in [
         (json!({ "url": "file:///etc/passwd" }), "scheme"),
+        (
+            json!({ "url": "http://receiver.example/cb" }),
+            "requires HTTPS",
+        ),
         (
             json!({ "url": "https://x.example/h", "extra_fields": { "status": "ok" } }),
             "status",

@@ -22,6 +22,7 @@ use crate::serve::error::ServeError;
 use crate::serve::history::schedules::{
     ScheduleChange, ScheduleRecord, ScheduleRun, ScheduleSpec, ScheduleTemplate, spec_diff,
 };
+use crate::serve::history::templates::VersionSelector;
 use crate::serve::history::tenants::TenantSelector;
 use crate::serve::history::{ListFilter, RunStatus, labels::LabelFilter};
 use crate::serve::rbac::{AuthContext, Permission};
@@ -855,8 +856,8 @@ async fn check_spec(
     ] {
         let Some(id) = id else { continue };
         let selector = version
-            .as_ref()
-            .map(|v| serde_json::from_value(serde_json::Value::String(v.clone())))
+            .as_deref()
+            .map(VersionSelector::parse)
             .transpose()
             .map_err(|e| unprocessable(format!("{what} version: {e}")))?
             .unwrap_or_default();

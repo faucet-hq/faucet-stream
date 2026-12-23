@@ -27,6 +27,9 @@ cargo install faucet-cli --features mcp
 
 ### stdio — `faucet mcp`
 
+Each JSON-RPC message can be up to 1 MiB, excluding its line ending.
+An oversized message closes the stdio session before Faucet dispatches it.
+
 For a local agent. Reads newline-delimited JSON-RPC on stdin, writes responses
 on stdout (logs go to stderr):
 

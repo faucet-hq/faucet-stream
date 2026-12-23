@@ -188,11 +188,8 @@ pub fn body(
 ) -> Result<crate::serve::handlers::templates::TriggerBody, String> {
     use crate::serve::history::templates::VersionSelector;
     let selector = |field: &str, v: &Option<String>| -> Result<Option<VersionSelector>, String> {
-        v.as_ref()
-            .map(|s| {
-                serde_json::from_value(serde_json::Value::String(s.clone()))
-                    .map_err(|e| format!("template {field} '{s}': {e}"))
-            })
+        v.as_deref()
+            .map(|s| VersionSelector::parse(s).map_err(|e| format!("template {field} '{s}': {e}")))
             .transpose()
     };
     let name = spec.name.as_str();

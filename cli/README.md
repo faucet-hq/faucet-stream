@@ -599,9 +599,10 @@ cargo install faucet-cli --features "serve,serve-history-postgres,serve-history-
 
 #### Run completion callbacks
 
-A run or template submission can include a `callback` URL. SQLite and Postgres
-store a pending delivery with the terminal run status and retry temporary
-failures across server restarts. Deduplicate attempts by the
+A run or template submission can include a `callback` URL. Use HTTPS for remote
+receivers. HTTP is allowed for `localhost` and numeric loopback addresses such
+as `127.0.0.1`. SQLite and Postgres store a pending delivery with the terminal run
+status and retry temporary failures across server restarts. Deduplicate attempts by the
 `Idempotency-Key` header. Inspect `callback_delivery` on `GET /v1/runs/{id}`
 for the latest result. Memory history delivers callbacks on a best-effort
 basis.
