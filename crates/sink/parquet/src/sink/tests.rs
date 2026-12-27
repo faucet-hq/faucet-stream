@@ -901,30 +901,128 @@ async fn close_current_resets_per_file_state() {
     }
 }
 
-/// The unknown-field warning de-dupe set lives in `WriterState` and is
-/// cleared on rollover, so a field dropped within one file warns once, and
-/// a fresh file re-warns. We assert the de-dupe set behavior directly
-/// (tracing output is not asserted here) since the warn path itself is
-/// exercised by `unknown_fields_are_silently_dropped`.
-#[test]
-fn warn_on_unknown_fields_dedupes_per_file() {
-    let records = vec![json!({"id": 1, "ghost": "x"})];
-    let schema = infer_schema(&[json!({"id": 1})], 10).unwrap();
-    let mut warned = std::collections::HashSet::new();
-
-    warn_on_unknown_fields(&mut warned, &schema, &records);
-    assert!(warned.contains("ghost"), "dropped field must be recorded");
-
-    // Second call with the same set must not re-record (one warn per file).
-    let before = warned.clone();
-    warn_on_unknown_fields(&mut warned, &schema, &records);
-    assert_eq!(warned, before, "already-warned field must not re-record");
-
-    // Clearing (as close_current does) lets a new file re-warn.
-    warned.clear();
-    warn_on_unknown_fields(&mut warned, &schema, &records);
-    assert!(warned.contains("ghost"), "a fresh file must re-warn");
+fn read_json_rows(path: &FsPath) -> Vec<Value> {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut writer = arrow_json::ArrayWriter::new(Vec::new());
+    for batch in reader {
+        writer.write(&batch.unwrap()).unwrap();
+    }
+    writer.finish().unwrap();
+    serde_json::from_slice(&writer.into_inner()).unwrap()
 }
+
+#[test]
+fn fractional_detection_uses_decimal_digits_and_exponent() {
+    for (literal, fractional) in [
+        ("1.00000000000000000000001", true),
+        ("-5e-7", true),
+        ("100.00E-3", true),
+        ("1e-9999999999999999999999999999999999999999", true),
+        ("120.0e-1", false),
+        ("-1.250E+3", false),
+        ("100.00e-2", false),
+        ("-0.000e-9999999999999999999999999999999999999999", false),
+        ("1.1e+9999999999999999999999999999999999999999", false),
+    ] {
+        assert_eq!(fractional_literal(literal), fractional, "{literal}");
+    }
+}
+
+#[tokio::test]
+async fn fractional_values_refuse_the_chunk_before_writing_or_recording_warnings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("out.parquet");
+    let sink = ParquetSink::new(cfg(&path)).await.unwrap();
+    let first = json!({"id": 1, "items": [{"qty": 10}]});
+    sink.write_batch(std::slice::from_ref(&first))
+        .await
+        .unwrap();
+
+    for (bad, field) in [
+        (json!({"id": 7.625}), "id"),
+        (json!({"id": 7, "items": [{"qty": -8.125}]}), "items[].qty"),
+    ] {
+        let error = sink
+            .write_batch(&[json!({"id": 2, "extra": true}), bad])
+            .await
+            .unwrap_err();
+        let FaucetError::Sink(message) = error else {
+            panic!("expected sink error, got {error}");
+        };
+        assert_eq!(
+            message,
+            format!("parquet chunk row 2: fractional number for integer field {field}")
+        );
+        assert!(sink.d().state.lock().await.warned_fields.is_empty());
+    }
+
+    assert_eq!(
+        sink.write_batch(&[json!({"id": 3.0, "items": [{"qty": -2.0}]})])
+            .await
+            .unwrap(),
+        1
+    );
+    sink.flush().await.unwrap();
+    assert_eq!(
+        read_json_rows(&path),
+        vec![first, json!({"id": 3, "items": [{"qty": -2}]})]
+    );
+}
+
+#[tokio::test]
+async fn nested_unknown_fields_warn_by_distinct_paths_until_rollover() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sink = ParquetSink::new(cfg(tmp.path())).await.unwrap();
+    let sample = json!({"items": [{"qty": 1}], "context": null});
+    let widened = json!({
+        "items": [{"qty": 2, "extra": "a", "has.dot": true}, {"qty": 3, "extra": "b"}],
+        "items[].extra": false,
+        "context": {"unknown_inside_string": 42}
+    });
+    let paths: std::collections::HashSet<String> = [
+        "items[].extra",
+        r#"["items[].extra"]"#,
+        r#"items[]["has.dot"]"#,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+
+    sink.write_batch(std::slice::from_ref(&sample))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sink.write_batch(std::slice::from_ref(&widened))
+            .await
+            .unwrap();
+        assert_eq!(sink.d().state.lock().await.warned_fields, paths);
+    }
+    sink.flush().await.unwrap();
+    assert!(sink.d().state.lock().await.warned_fields.is_empty());
+    let path = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let rows = read_json_rows(&path);
+    assert_eq!(rows.len(), 3);
+    for row in &rows[1..] {
+        assert_eq!(
+            row,
+            &json!({"items": [{"qty": 2}, {"qty": 3}], "context": "{\"unknown_inside_string\":42}"})
+        );
+    }
+
+    sink.write_batch(&[sample]).await.unwrap();
+    sink.write_batch(&[widened]).await.unwrap();
+    assert_eq!(sink.d().state.lock().await.warned_fields, paths);
+    sink.flush().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_outputs_records_every_rolled_part_individually() {
     // Retention GC provenance (#587). Rollover names each part with a fresh

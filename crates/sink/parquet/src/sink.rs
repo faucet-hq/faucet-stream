@@ -1,10 +1,11 @@
 //! Parquet sink executor.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use crate::upload::AbortableUpload;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Fields, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use faucet_common_file::write::{FileSink, SinkIdentity, WriteConfig};
@@ -334,9 +335,9 @@ impl ParquetDriver {
         schema: SchemaRef,
         records: &[Value],
     ) -> Result<RecordBatch, FaucetError> {
-        warn_on_unknown_fields(warned_fields, &schema, records);
         let owned = crate::schema::stringify_null_inferred(&schema, records);
         let records = owned.as_deref().unwrap_or(records);
+        let unknown = inspect_json_records(&schema, records)?;
 
         let mut decoder = arrow_json::ReaderBuilder::new(schema.clone())
             .build_decoder()
@@ -352,6 +353,7 @@ impl ParquetDriver {
             .ok_or_else(|| {
                 FaucetError::Sink("json decoder produced no record batch".to_string())
             })?;
+        warn_on_unknown_fields(warned_fields, unknown);
         Ok(batch)
     }
 
@@ -836,37 +838,161 @@ fn should_rollover(cfg: &ParquetSinkConfig, state: &WriterState, bytes_written: 
     false
 }
 
-/// Warn (once per field per file) about fields present in `records` but absent
-/// from the current file's locked `schema` — these are silently dropped by the
-/// `arrow_json` decoder (`strict_mode = false`).
-///
-/// `already_warned` is the per-file dedupe set carried in `WriterState`; it is
-/// cleared on rollover so a new file re-warns. This makes the *unavoidable*
-/// within-a-single-file widening (a field that appears after this file's schema
-/// is locked, which cannot be added mid-file) visible rather than silent.
-fn warn_on_unknown_fields(
-    already_warned: &mut std::collections::HashSet<String>,
-    schema: &SchemaRef,
-    records: &[Value],
-) {
-    if records.is_empty() {
-        return;
+enum JsonCheck<'schema> {
+    Object(HashMap<&'schema str, JsonCheck<'schema>>),
+    List(Box<JsonCheck<'schema>>),
+    Integer,
+    Ignore,
+}
+
+enum FieldPathSegment<'value> {
+    Key(&'value str),
+    Element,
+}
+
+impl<'schema> JsonCheck<'schema> {
+    fn object(fields: &'schema Fields) -> Self {
+        Self::Object(
+            fields
+                .iter()
+                .map(|field| (field.name().as_str(), Self::for_type(field.data_type())))
+                .collect(),
+        )
     }
-    let known: std::collections::HashSet<&str> =
-        schema.fields().iter().map(|f| f.name().as_str()).collect();
-    for r in records {
-        if let Value::Object(map) = r {
-            for k in map.keys() {
-                if !known.contains(k.as_str()) && already_warned.insert(k.clone()) {
-                    tracing::warn!(
-                        field = %k,
-                        "parquet sink: dropping field absent from this file's schema; \
-                         it was added after the file's first batch and a Parquet file's \
-                         schema is immutable mid-file. It will be captured in the next \
-                         file on rollover, or in a fresh run."
-                    );
+
+    fn for_type(data_type: &'schema DataType) -> Self {
+        match data_type {
+            DataType::Struct(fields) => Self::object(fields),
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _)
+            | DataType::ListView(field)
+            | DataType::LargeListView(field) => match Self::for_type(field.data_type()) {
+                Self::Ignore => Self::Ignore,
+                check => Self::List(Box::new(check)),
+            },
+            ty if ty.is_integer() => Self::Integer,
+            _ => Self::Ignore,
+        }
+    }
+
+    fn inspect<'value>(
+        &self,
+        value: &'value Value,
+        path: &mut Vec<FieldPathSegment<'value>>,
+        unknown: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        match (self, value) {
+            (Self::Object(fields), Value::Object(values)) => {
+                for (key, value) in values {
+                    path.push(FieldPathSegment::Key(key));
+                    if let Some(field) = fields.get(key.as_str()) {
+                        field.inspect(value, path, unknown)?;
+                    } else {
+                        unknown.insert(render_field_path(path));
+                    }
+                    path.pop();
                 }
             }
+            (Self::List(check), Value::Array(values)) => {
+                path.push(FieldPathSegment::Element);
+                for value in values {
+                    check.inspect(value, path, unknown)?;
+                }
+                path.pop();
+            }
+            (Self::Integer, Value::Number(number))
+                if !number.is_i64()
+                    && !number.is_u64()
+                    && fractional_literal(&number.to_string()) =>
+            {
+                return Err(render_field_path(path));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn render_field_path(path: &[FieldPathSegment<'_>]) -> String {
+    let mut rendered = String::new();
+    for part in path {
+        match part {
+            FieldPathSegment::Key(key)
+                if key.as_bytes().split_first().is_some_and(|(first, rest)| {
+                    (first.is_ascii_alphabetic() || *first == b'_')
+                        && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                }) =>
+            {
+                if !rendered.is_empty() {
+                    rendered.push('.');
+                }
+                rendered.push_str(key);
+            }
+            FieldPathSegment::Key(key) => {
+                rendered.push('[');
+                rendered.push_str(&serde_json::to_string(key).expect("field names serialize"));
+                rendered.push(']');
+            }
+            FieldPathSegment::Element => rendered.push_str("[]"),
+        }
+    }
+    rendered
+}
+
+fn fractional_literal(literal: &str) -> bool {
+    let (mantissa, exponent) = literal.split_once(['e', 'E']).unwrap_or((literal, "0"));
+    let Some(last_nonzero) = mantissa.rfind(|c: char| matches!(c, '1'..='9')) else {
+        return false;
+    };
+    let trailing_zeroes = mantissa[last_nonzero + 1..]
+        .bytes()
+        .filter(|&b| b == b'0')
+        .count();
+    let fraction_digits = mantissa
+        .split_once('.')
+        .map_or(0, |(_, digits)| digits.len());
+    let exponent = exponent.parse::<i128>().unwrap_or_else(|_| {
+        if exponent.starts_with('-') {
+            i128::MIN
+        } else {
+            i128::MAX
+        }
+    });
+    fraction_digits as i128 - trailing_zeroes as i128 > exponent
+}
+
+fn inspect_json_records(
+    schema: &arrow::datatypes::Schema,
+    records: &[Value],
+) -> Result<BTreeSet<String>, FaucetError> {
+    let check = JsonCheck::object(schema.fields());
+    let mut path = Vec::new();
+    let mut unknown = BTreeSet::new();
+    for (row, record) in records.iter().enumerate() {
+        check
+            .inspect(record, &mut path, &mut unknown)
+            .map_err(|field| {
+                FaucetError::Sink(format!(
+                    "parquet chunk row {}: fractional number for integer field {field}",
+                    row + 1
+                ))
+            })?;
+    }
+    Ok(unknown)
+}
+
+fn warn_on_unknown_fields(
+    already_warned: &mut std::collections::HashSet<String>,
+    unknown: BTreeSet<String>,
+) {
+    for field in unknown {
+        if !already_warned.contains(&field) {
+            tracing::warn!(
+                field = %field,
+                "parquet sink: dropping field absent from this file's schema; it can be written in a later file"
+            );
+            already_warned.insert(field);
         }
     }
 }
