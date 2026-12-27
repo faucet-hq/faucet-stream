@@ -544,6 +544,14 @@ replace. The
 format × option matrix that pins the local sink runs against MinIO,
 fake-gcs-server, Azurite and an SFTP server too.
 
+When appending to a single uncompressed object, raw text and complete JSON
+records are preserved if the existing object has no final newline. Faucet adds
+the separator before writing new records. It drops a final JSON record only
+when it can establish that the record is incomplete. Malformed JSON encountered
+during the check makes the append fail with the existing object intact.
+Compact JSON Lines checks the unterminated last line. Pretty JSON Lines
+scans the file in order. Each checked record can be at most 8 MiB.
+
 With a `path` (`file_name` on SFTP) the names are fixed, so the same load-time
 rule as the local file sink applies: two rows may not write the same bucket /
 container / host + `prefix` + `path`, and a fan-out row needs a per-invocation

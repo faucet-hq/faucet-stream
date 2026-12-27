@@ -1419,7 +1419,91 @@ mod in_place {
             std::fs::read_to_string(dir.path().join("p.jsonl")).unwrap(),
             "{\n  \"i\": 7\n}\n{\n  \"i\": 0\n}\n"
         );
-        assert_eq!(crate::write::encode::pretty_record_end(b"[]\n{\n"), 3);
+    }
+
+    #[tokio::test]
+    async fn plain_append_tail_is_classified_before_publication() {
+        let compact = (FileFormat::JsonLines, false);
+        let pretty = (FileFormat::JsonLines, true);
+        let raw = (FileFormat::RawText, false);
+        let cases: &[(_, &[u8], Option<&[u8]>, &[u8])] = &[
+            (compact, b"", Some(b""), b"42\n"),
+            (compact, b"7\n42", Some(b"7\n42\n"), b"42\n"),
+            (
+                compact,
+                b"{\"n\":1}\r\n{\"n\":2}\t ",
+                Some(b"{\"n\":1}\r\n{\"n\":2}\t \n"),
+                b"42\n",
+            ),
+            (compact, b"7\n{\"n\":", Some(b"7\n"), b"42\n"),
+            (compact, b"7\n{\"n\":x", None, b"42\n"),
+            (compact, b"7\n\"\\uG", None, b"42\n"),
+            (compact, b"7\n\"\xff", None, b"42\n"),
+            (compact, b"7\n{} []", None, b"42\n"),
+            (
+                pretty,
+                b"7\r\n [\n  1,\n  2\n ]",
+                Some(b"7\r\n [\n  1,\n  2\n ]\n"),
+                b"42\n",
+            ),
+            (
+                pretty,
+                b"{\n  \"ok\": 1\n}\n  [\n",
+                Some(b"{\n  \"ok\": 1\n}\n"),
+                b"42\n",
+            ),
+            (pretty, b"{\n  \"ok\": 1\n}\n[\n  x\n", None, b"42\n"),
+            (pretty, b"{} [", None, b"42\n"),
+            (raw, b"first\r\nlast", Some(b"first\r\nlast\n"), b"42\n"),
+            (raw, b"", Some(b""), b"42\n"),
+        ];
+
+        for &((format, pretty), stored, prefix, new) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("tail.jsonl");
+            std::fs::write(&file, stored).unwrap();
+            let mem = Arc::new(Mem::default());
+            let key = "pre/tail.jsonl";
+            mem.objects
+                .lock()
+                .unwrap()
+                .insert(key.into(), stored.to_vec());
+            let mut settings = WriteSettings::new(format, Compression::None);
+            settings.if_exists = IfExists::Append;
+            settings.json_lines.pretty = pretty;
+            for writer in [
+                local(dir.path(), "tail.jsonl", settings.clone()),
+                remote(&mem, Some("tail.jsonl"), settings, 1),
+            ] {
+                writer.write_rows(&[json!(42)]).await.unwrap();
+                let result = writer.flush().await;
+                assert_eq!(result.is_ok(), prefix.is_some(), "{stored:?}: {result:?}");
+                if let Err(error) = result {
+                    assert!(error.to_string().contains("cannot append"), "{error}");
+                    assert!(writer.flush().await.is_err());
+                }
+            }
+            let expected = prefix.map_or_else(|| stored.to_vec(), |prefix| [prefix, new].concat());
+            assert_eq!(std::fs::read(&file).unwrap(), expected, "{stored:?}");
+            assert_eq!(mem.objects.lock().unwrap()[key], expected, "{stored:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_pretty_record_is_refused_without_cutting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("long.jsonl");
+        let stored = format!("7\n\"{}", "a".repeat(8 * 1024 * 1024));
+        std::fs::write(&file, &stored).unwrap();
+        let error = crate::write::encode::prepare_plain_append(
+            &file,
+            "long.jsonl",
+            FileFormat::JsonLines,
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("8 MiB"), "{error}");
+        assert_eq!(std::fs::read(&file).unwrap(), stored.as_bytes());
     }
 
     #[cfg(feature = "encryption")]

@@ -74,8 +74,12 @@ every flush. Uncompressed JSON Lines and raw text are renamed into place once
 and then extended in place: each later flush appends only its own lines (a
 per-line encrypted file a new trailer) and `fsync`s, so a flush costs its own
 size, not the file's. A run killed during that append can leave a torn last
-line; the next `append` run cuts it, and a `replace` run writes a new file
-anyway. A compressed (`.gz` / `.zst`) file is never appended to in place — a
+record. A subsequent append preserves an unterminated raw-text line or complete
+JSON record by adding a newline, and cuts a JSON tail only when it can establish
+that the last record is incomplete. It refuses malformed data encountered during
+the check and leaves the file intact. Compact JSON checks the unterminated last
+line. Pretty JSON scans the file in order. Each checked record can be at most
+8 MiB. A compressed (`.gz` / `.zst`) file is never appended to in place — a
 torn gzip/zstd member would hide every member after it — so, like the other
 formats, it is rewritten whole and renamed into place to continue it.
 Rewriting a file whole to continue it means a long run with frequent flushes into one file costs

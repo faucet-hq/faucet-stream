@@ -103,3 +103,64 @@ async fn a_rejected_first_csv_page_preserves_existing_output_on_unwind() {
     assert!(run(cfg, rows(0), None).await);
     assert!(!path.exists());
 }
+
+struct AppendPage;
+
+#[async_trait]
+impl Source for AppendPage {
+    async fn fetch_with_context(
+        &self,
+        _: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        Ok(vec![json!({"id": 2})])
+    }
+
+    async fn fetch_with_context_incremental(
+        &self,
+        context: &HashMap<String, Value>,
+    ) -> Result<(Vec<Value>, Option<Value>), FaucetError> {
+        Ok((self.fetch_with_context(context).await?, Some(json!(2))))
+    }
+
+    fn state_key(&self) -> Option<String> {
+        Some("append-page".into())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_append_tail_keeps_the_bookmark_until_output_is_repaired() {
+    use faucet_core::{MemoryStateStore, StateStore};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.jsonl");
+    let cfg = json!({ "path": path, "if_exists": "append" });
+    let store = Arc::new(MemoryStateStore::new());
+    store.put("append-page", &json!(1)).await.unwrap();
+    let malformed = b"{\"id\":1}\n{\"id\":x";
+    std::fs::write(&path, malformed).unwrap();
+
+    let sink = FileSink::new(serde_json::from_value(cfg.clone()).unwrap()).unwrap();
+    let result = Pipeline::new(&AppendPage, &sink)
+        .with_state_store(store.clone())
+        .run()
+        .await;
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("malformed JSON"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), malformed);
+    assert_eq!(store.get("append-page").await.unwrap(), Some(json!(1)));
+
+    std::fs::write(&path, b"{\"id\":1}").unwrap();
+    let sink = FileSink::new(serde_json::from_value(cfg).unwrap()).unwrap();
+    Pipeline::new(&AppendPage, &sink)
+        .with_state_store(store.clone())
+        .run()
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"{\"id\":1}\n{\"id\":2}\n");
+    let checkpoint = store.get("append-page").await.unwrap().unwrap();
+    assert_eq!(
+        faucet_core::state_version::StoredState::parse(&checkpoint).data,
+        json!(2)
+    );
+}

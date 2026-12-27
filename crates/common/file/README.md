@@ -41,6 +41,13 @@ CSV output is published after the writer accepts rows for that part. If a
 write is rejected before it accepts any rows, the cleanup flush leaves any
 existing file at that path intact.
 
+Appending to one uncompressed JSON Lines or raw-text file preserves complete
+records missing their final newline. Only a provably incomplete final JSON
+record is removed. Malformed data encountered during validation is left intact
+and the append fails. Compact JSON Lines checks the unterminated last line.
+Pretty output scans records in order. Both checks limit each parsed record to
+8 MiB. Raw text preserves the stored bytes and adds a newline if needed.
+
 Appending to a stored CSV file reads it back first; a stored file larger than
 2 GiB (compressed or once decompressed), or with a record longer than 256 MiB,
 is refused instead of read into memory — add `{part}` to start new files.

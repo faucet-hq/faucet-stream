@@ -736,8 +736,8 @@ impl FileWriter {
     }
 
     async fn add_to_stored(&self, f: Rebase) -> Result<(), FaucetError> {
-        let pretty =
-            self.settings.format == FileFormat::JsonLines && self.settings.json_lines.pretty;
+        let format = self.settings.format;
+        let pretty = self.settings.json_lines.pretty;
         let plain = self.settings.codec == Compression::None;
         let Rebase {
             area,
@@ -752,7 +752,7 @@ impl FileWriter {
             if dest.exists() {
                 return blocking(|| {
                     super::encode::refuse_encrypted(&dest, &label, plain)?;
-                    super::encode::cut_torn_line(&dest, pretty)?;
+                    super::encode::prepare_plain_append(&dest, &label, format, pretty)?;
                     super::encode::append_published(&tmp, &dest, &label)
                 });
             }
@@ -766,7 +766,7 @@ impl FileWriter {
         let joined = blocking(|| {
             super::encode::refuse_encrypted(&old, &label, plain)?;
             if plain {
-                super::encode::cut_torn_line(&old, pretty)?;
+                super::encode::prepare_plain_append(&old, &label, format, pretty)?;
             }
             let mut out = std::fs::OpenOptions::new()
                 .append(true)
