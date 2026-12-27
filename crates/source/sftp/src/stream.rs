@@ -8,7 +8,8 @@
 use crate::config::{SftpFormat, SftpSourceConfig, glob_match};
 use async_trait::async_trait;
 use faucet_common_sftp::{
-    ChunkedReader, SftpFile, SftpHandle, SftpLister, SftpSession, authenticate,
+    ChunkedReader, ListedEntry, SftpFile, SftpHandle, SftpLister, SftpMetadata, SftpSession,
+    authenticate,
 };
 #[cfg(feature = "arrow")]
 use faucet_core::CallExt as _;
@@ -203,24 +204,10 @@ impl SftpSource {
             })
             .await
             .map_err(source_err)?;
-        let mut files = Vec::with_capacity(entries.len());
-        for entry in entries {
-            // A symlink, or an entry whose READDIR omitted its permissions,
-            // is stat'ed (following links) to learn what it really is.
-            if !entry.metadata.file_type().is_file() {
-                let target = lister.metadata(&entry.path).await.map_err(source_err)?;
-                if !target.file_type().is_file() {
-                    tracing::debug!(
-                        path = %entry.path,
-                        "SFTP source: skipping an entry that is not a regular file"
-                    );
-                    continue;
-                }
-            }
-            files.push(entry.path);
-        }
-        files.sort();
-        Ok(files)
+        select_directory_files(entries, |path| async move {
+            lister.metadata(&path).await.map_err(source_err)
+        })
+        .await
     }
 
     /// Read a whole remote file into a UTF-8 `String` (used by `raw_text` and
@@ -813,6 +800,45 @@ fn listing_timeout(e: FaucetError, path: &str, limit: std::time::Duration) -> Fa
         )),
         other => other,
     }
+}
+
+fn has_file_type(metadata: &SftpMetadata) -> bool {
+    const FILE_TYPE_MASK: u32 = 0o170000;
+    metadata.permissions.unwrap_or_default() & FILE_TYPE_MASK != 0
+}
+
+async fn select_directory_files<
+    F: std::future::Future<Output = Result<SftpMetadata, FaucetError>> + Send,
+>(
+    entries: Vec<ListedEntry>,
+    mut stat: impl FnMut(String) -> F,
+) -> Result<Vec<String>, FaucetError> {
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let kind = entry.metadata.file_type();
+        let regular = if kind.is_symlink() || !has_file_type(&entry.metadata) {
+            let target = stat(entry.path.clone()).await?;
+            if !has_file_type(&target) {
+                return Err(FaucetError::Source(format!(
+                    "SFTP directory scan: file type unavailable after STAT for '{}'",
+                    entry.path
+                )));
+            }
+            target.file_type().is_file()
+        } else {
+            kind.is_file()
+        };
+        if regular {
+            files.push(entry.path);
+        } else {
+            tracing::debug!(
+                path = %entry.path,
+                "SFTP source: skipping an entry that is not a regular file"
+            );
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// A listing error as the source's error.

@@ -117,6 +117,109 @@ fn listing_errors_become_source_errors() {
     assert!(matches!(&err, FaucetError::Source(m) if m.contains("max_listed_entries")));
 }
 
+fn entry_metadata(permissions: Option<u32>) -> SftpMetadata {
+    SftpMetadata {
+        permissions,
+        ..Default::default()
+    }
+}
+
+fn listed_entry(name: &str, permissions: Option<u32>) -> ListedEntry {
+    ListedEntry {
+        name: name.into(),
+        path: format!("/data/{name}"),
+        metadata: entry_metadata(permissions),
+    }
+}
+
+#[test]
+fn sftp_type_bits_distinguish_untyped_from_known_special_files() {
+    for permissions in [None, Some(0), Some(0o644)] {
+        assert!(!has_file_type(&entry_metadata(permissions)));
+    }
+    for mode in [0o100644, 0o040755, 0o120777, 0o010640, 0o140660] {
+        assert!(has_file_type(&entry_metadata(Some(mode))));
+    }
+}
+
+#[tokio::test]
+async fn sftp_directory_selection_refuses_an_entry_still_untyped_after_stat() {
+    for permissions in [None, Some(0o644)] {
+        let entries = vec![
+            listed_entry("b.jsonl", Some(0o100644)),
+            listed_entry("a.jsonl", permissions),
+        ];
+        let mut attempts = Vec::new();
+        let result = select_directory_files(entries, |path: String| {
+            attempts.push(path.to_owned());
+            std::future::ready(Ok(entry_metadata(permissions)))
+        })
+        .await;
+
+        assert_eq!(attempts, ["/data/a.jsonl"]);
+        assert!(matches!(
+            result,
+            Err(FaucetError::Source(message))
+                if message.contains("/data/a.jsonl")
+                    && message.contains("file type unavailable after STAT")
+        ));
+    }
+}
+
+#[tokio::test]
+async fn sftp_directory_selection_respects_reported_target_types() {
+    let entries = vec![
+        listed_entry("link.jsonl", Some(0o120777)),
+        listed_entry("pipe.jsonl", Some(0o010640)),
+        listed_entry("b.jsonl", Some(0o100644)),
+        listed_entry("a.jsonl", None),
+        listed_entry("dir-link.jsonl", Some(0o120777)),
+        listed_entry("pipe-link.jsonl", Some(0o120777)),
+    ];
+    let mut attempts = Vec::new();
+    let files = select_directory_files(entries, |path: String| {
+        attempts.push(path.to_owned());
+        let mode = match path.as_str() {
+            "/data/a.jsonl" | "/data/link.jsonl" => 0o100644,
+            "/data/dir-link.jsonl" => 0o040755,
+            "/data/pipe-link.jsonl" => 0o010640,
+            _ => panic!("unexpected STAT for {path}"),
+        };
+        std::future::ready(Ok(entry_metadata(Some(mode))))
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        files,
+        ["/data/a.jsonl", "/data/b.jsonl", "/data/link.jsonl"]
+    );
+    assert_eq!(
+        attempts,
+        [
+            "/data/link.jsonl",
+            "/data/a.jsonl",
+            "/data/dir-link.jsonl",
+            "/data/pipe-link.jsonl",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn sftp_directory_selection_propagates_stat_errors() {
+    let entries = vec![listed_entry("a.jsonl", None)];
+    let result = select_directory_files(entries, |path: String| {
+        std::future::ready(Err(FaucetError::Source(format!(
+            "STAT failed for '{path}'"
+        ))))
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(FaucetError::Source(message)) if message == "STAT failed for '/data/a.jsonl'"
+    ));
+}
+
 #[cfg(feature = "arrow")]
 #[test]
 fn ranged_reads_grow_with_the_bytes_received() {

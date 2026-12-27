@@ -33,7 +33,10 @@ Connection, authentication, and host-key verification come from
 | `max_listed_entries` | integer | `1000000` | Entries one directory listing may scan. Every entry the server sends counts, whether or not it matches `glob`; a directory with more fails the run with an error naming this field. Must be at least 1. |
 | `list_timeout_secs` | integer | `300` | Seconds the directory listing may take, including the stat of each symbolic link in it; a slower listing fails the run with an error naming this field. `0` is treated as `1`. |
 
-Symlinks are followed: a link to a file is read, a link to a directory is skipped.
+Directory scans follow symlinks and read entries confirmed as regular files.
+Directories and special files are skipped. For a matching entry with missing
+file type information, the source asks the server for its metadata (STAT).
+If the server still supplies no file type, the scan fails and names the entry.
 
 The listing runs on its own SSH channel, which is closed (and the server's
 close awaited) before the read session opens, so a server that allows one
