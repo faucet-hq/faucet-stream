@@ -1128,10 +1128,25 @@ impl CsvState {
                 record_start.set(rdr.position().byte());
                 if first {
                     first = false;
-                    for h in &rec {
-                        state.add_column(h);
+                    for (index, name) in rec.iter().enumerate() {
+                        if !state.add_column(name) {
+                            return Err(state.refuse_existing(
+                                label,
+                                format_args!("duplicate CSV header at column {}", index + 1),
+                            ));
+                        }
                     }
                     continue;
+                }
+                if has_headers && rec.len() > state.header.len() {
+                    let header_len = state.header.len();
+                    return Err(state.refuse_existing(
+                        label,
+                        format_args!(
+                            "CSV record has {} fields but the stored header has {header_len}",
+                            rec.len(),
+                        ),
+                    ));
                 }
                 state
                     .body
@@ -1144,10 +1159,21 @@ impl CsvState {
         Ok((state, carried))
     }
 
-    fn add_column(&mut self, name: &str) {
-        if self.known.insert(name.to_string()) {
-            self.header.push(name.to_string());
+    fn refuse_existing(self, label: &str, reason: std::fmt::Arguments<'_>) -> FaucetError {
+        let Self {
+            body, body_path, ..
+        } = self;
+        drop(body);
+        let _ = std::fs::remove_file(body_path);
+        FaucetError::Sink(format!("file sink: reading existing '{label}': {reason}"))
+    }
+
+    fn add_column(&mut self, name: &str) -> bool {
+        if !self.known.insert(name.to_string()) {
+            return false;
         }
+        self.header.push(name.to_string());
+        true
     }
 
     fn write(

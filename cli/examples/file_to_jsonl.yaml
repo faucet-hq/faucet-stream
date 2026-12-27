@@ -29,6 +29,7 @@ pipeline:
     type: file
     config:
       path: ./out/inbox.jsonl
+      if_exists: append
 
   state:
     type: file

@@ -457,9 +457,9 @@ after a successful run; a failed run leaves the previous output as it was.
 Every option works with every writable format: `compression` (a Parquet or
 Avro file is compressed whole on top of its own codec), `encryption`, rollover
 by records or bytes, `{part}` templates and directories, and both write modes.
-The one refusal is `if_exists: append` to a single whole-document file (JSON array,
-XML, Excel, Avro, Parquet), which cannot be extended without a rewrite — a
-numbered output appends new parts instead. ORC is read-only and refused.
+Appending to one whole-document file (JSON array, XML, Excel, Avro, or Parquet)
+requires rewriting the file, so use a numbered output to append new parts.
+ORC is read-only.
 
 ```yaml
 sink:
@@ -480,7 +480,9 @@ sink:
 CSV headers are written when a file is finalised, so a field that appears
 later becomes a new column and earlier rows get an empty cell;
 `csv: { on_unknown_field: warn | error }` fixes the header from the first page
-instead (drop the field with a warning, or fail). `json_lines: { pretty: true }`
+instead (drop the field with a warning, or fail). Appending to one CSV file
+requires a header. Duplicate names or existing rows wider than that header cause
+the append to fail before replacing the file. `json_lines: { pretty: true }`
 pretty-prints each record. Two matrix rows writing the same path, or a fan-out
 row without a per-invocation token in its path, are refused at load time — for
 the `file` sink and for `jsonl` / `csv` / `parquet` writing one fixed file

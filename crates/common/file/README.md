@@ -121,6 +121,9 @@ readable by their owner only. A remote backend's private scratch directory
 backend removes every such directory whose lock it can take — the scratch of a
 run that crashed (SIGKILL, OOM) — so plaintext does not outlive the run.
 
+CSV append refuses duplicate names in the stored header or a stored row
+wider than its header. The existing file is preserved on refusal.
+
 Features mirror the formats: `file-format-csv`, `-xml`, `-excel`, `-avro`,
 `-parquet` (`file-formats` is all of them), `arrow`, `encryption`.
 

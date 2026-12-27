@@ -102,7 +102,8 @@ file is already in place).
   one cell per column. With `csv.on_unknown_field: warn` or `error` the header
   is fixed by the first page instead — the `csv` sink's behaviour. Every
   record must be an object; `null` is an empty cell and nested values are
-  written as JSON.
+  written as JSON. Append refuses an existing file with duplicate header names
+  or data rows wider than its header.
 - **JSON array, XML, Excel, Avro** are whole-document formats: a rollover
   finalises each file, and `if_exists: append` to a single file is refused because
   it cannot be extended without a rewrite (a numbered output appends new

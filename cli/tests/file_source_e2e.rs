@@ -57,6 +57,52 @@ async fn incremental_runs_read_only_new_files() {
     );
 }
 
+#[cfg(feature = "sink-file")]
+#[test]
+fn the_shipped_inbox_example_keeps_records_from_prior_runs() {
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = dir.path().join("inbox");
+    fs::create_dir(&inbox).unwrap();
+    fs::write(
+        dir.path().join("pipeline.yaml"),
+        include_str!("../examples/file_to_jsonl.yaml"),
+    )
+    .unwrap();
+
+    let now = SystemTime::now();
+    for (id, age_secs) in [(1, 120), (2, 60)] {
+        let path = inbox.join(format!("{id}.jsonl"));
+        fs::write(&path, format!("{{\"id\":{id}}}\n")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(age_secs))
+            .unwrap();
+
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_faucet"))
+            .current_dir(dir.path())
+            .args(["run", "pipeline.yaml", "--no-env-file", "--output", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(summary["totals"]["rows_out"], serde_json::json!(1));
+        assert_eq!(
+            lines(&dir.path().join("out/inbox.jsonl")),
+            (1..=id)
+                .map(|record| serde_json::json!({"id": record}))
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
 #[test]
 fn the_registry_knows_the_file_source() {
     use faucet_cli::registry;

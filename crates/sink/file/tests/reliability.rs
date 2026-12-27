@@ -271,3 +271,47 @@ async fn concurrent_appends_to_one_file_keep_every_line() {
     }
     assert_eq!(lines(&dir.path().join("log.jsonl")).len(), 15);
 }
+
+#[cfg(feature = "file-format-csv")]
+#[tokio::test]
+async fn csv_append_refuses_ambiguous_existing_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("append.csv");
+    let config = json!({"path": output, "if_exists": "append"});
+    let next = [json!({"id": "2", "new": "v"})];
+
+    for (stored, reason) in [
+        ("id,,\n1,a,b\n", "duplicate CSV header at column 3"),
+        ("id,id\n1,a\n", "duplicate CSV header at column 2"),
+        (
+            "id,\n1,a\n2,b,orphan\n",
+            "CSV record has 3 fields but the stored header has 2",
+        ),
+    ] {
+        std::fs::write(&output, stored).unwrap();
+        let writer = sink(config.clone());
+        let error = writer.write_batch(&next).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), stored);
+        let scratch = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".scratch-")
+            })
+            .unwrap();
+        assert!(!scratch.join("append.csv.faucet-tmp-body").exists());
+    }
+
+    std::fs::write(&output, "id,\n1,a\n").unwrap();
+    let writer = sink(config);
+    assert_eq!(writer.write_batch(&next).await.unwrap(), 1);
+    writer.flush().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        "id,,new\n1,a,\n2,,v\n",
+    );
+}
