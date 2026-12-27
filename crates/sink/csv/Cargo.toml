@@ -18,7 +18,7 @@ serde_json.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 csv = { workspace = true }
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "fs"] }
