@@ -28,9 +28,10 @@ sink is a `FileSink<SftpBackend>` (RFC 0013, #886). Build it with
 it opens no connection until the first operation.
 
 - Each file is built in a local scratch file, uploaded to a hidden temporary
-  name beside its destination and renamed into place (`posix-rename` when the
-  server has it, else remove-then-rename), so a reader never sees a partial
-  file. Missing directories are created.
+  name beside its destination and renamed into place. Replacing an existing
+  file requires the server's `posix-rename` extension. Standard SFTP rename
+  publishes new names and refuses an occupied destination. Missing directories
+  are created.
 - Only the server's typed "no such file" status means missing; every other
   refused stat or remove is an error naming the operation and the path.
 - Every operation runs through the run's call context and reports to the

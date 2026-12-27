@@ -12,9 +12,9 @@ Each object is uploaded to a hidden temporary name beside its destination
 (`<name>.faucet-tmp-upload-<id>`) and then **renamed** to its final name. A
 consumer watching the directory therefore never observes a partially-written
 file — a downstream reader either sees the complete object or does not see it
-at all. On a server with the `posix-rename@openssh.com` extension (OpenSSH
-has it) the rename also replaces an existing file atomically; on a plain
-SFTP v3 server an existing file of that name is removed first (#783).
+at all. The `posix-rename@openssh.com` extension makes replacement of an
+existing file atomic. On a plain SFTP v3 server, a rename to an occupied
+destination fails and preserves the existing file.
 An upload a crashed run left under that name is removed when the next run of
 the same output starts, and the file, s3, gcs, azure-blob and sftp sources
 skip such names.
@@ -204,7 +204,9 @@ with one upload to a hidden temporary name followed by a rename into place when 
 partial file, and a bookmark never advances past records that are not
 there.
 
-Files land under `path`. SFTP has no replacing rename, so replacing an existing file (`if_exists: replace` on a fixed name, or moving an overwrite run's file over an existing one) removes it first; new names are published atomically.
+Files land under `path`. Replacing an existing file with `if_exists: replace` or
+`write_mode: overwrite` requires the server's POSIX rename extension. Standard
+SFTP rename publishes new names.
 
 ```yaml
 sink:

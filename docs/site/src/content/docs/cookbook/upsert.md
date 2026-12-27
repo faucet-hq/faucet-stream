@@ -459,7 +459,7 @@ gone. Library callers that drive the lifecycle without a token keep the single
 | `databricks` | load a `CREATE TABLE … LIKE` staging Delta table, then one atomic `INSERT OVERWRITE target SELECT * FROM staging` + `DROP` (a first run renames staging into place) |
 | `file` | files written into a hidden `.faucet-overwrite-*.run-<token>` directory beside the destination, each renamed into place on commit; parts the run did not write are removed |
 | `s3` / `gcs` / `azure-blob` | objects written under a hidden `.faucet-overwrite-*/` key prefix (marked by a `.faucet-staging` object, so any sink instance can commit), copied into place on commit, then stale parts deleted. Each object is replaced atomically; the set is swapped object by object, so a reader listing mid-commit can see new and old parts together |
-| `sftp` | files written into a hidden `.faucet-overwrite-*` directory, renamed into place on commit; stale parts removed |
+| `sftp` | files written into a hidden `.faucet-overwrite-*` directory and renamed into place on commit, then stale parts removed. Replacing an existing destination file requires the server's POSIX rename extension |
 
 **Elasticsearch requires `index` to be an alias** (not a concrete index): the
 overwrite swaps the alias atomically, so a reader never sees a half-replaced

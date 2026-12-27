@@ -245,8 +245,7 @@ impl SftpObjects {
         Ok(())
     }
 
-    /// Move `from` over `to`: one atomic `posix-rename` when the server has
-    /// it, else remove `to` (a missing one is fine) and `RENAME`.
+    /// Move `from` to `to` with POSIX rename or standard create-only RENAME.
     async fn replace(
         &self,
         conn: &SftpConnection,
@@ -259,13 +258,10 @@ impl SftpObjects {
                 .await
                 .map_err(|e| err("replace", to, e));
         }
-        if let Err(e) = conn.session().remove_file(to).await {
-            missing("replace", to, e)?;
-        }
         conn.session()
             .rename(from, to)
             .await
-            .map_err(|e| err("rename into place", to, e))
+            .map_err(|e| err("rename into place without POSIX replacement", to, e))
     }
 }
 

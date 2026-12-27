@@ -180,32 +180,55 @@ async fn refused_stats_are_errors_not_missing_files() {
         .unwrap();
     assert!(o.exists("/data/moved/deep/f").await.unwrap());
     assert!(!o.exists("/data/locked/sub/f").await.unwrap());
+    std::fs::write(&src, b"y\n").unwrap();
     o.upload(&src, "/data/moved/deep/g").await.unwrap();
     o.rename("/data/moved/deep/g", "/data/moved/deep/f")
         .await
         .unwrap();
     let out = dir.path().join("out");
     o.download("/data/moved/deep/f", &out).await.unwrap();
-    assert_eq!(std::fs::read(&out).unwrap(), b"x\n");
-    assert!(conn.supports_posix_rename());
-
-    let mut plain = SftpObjects::new(o.connection.clone());
-    plain.posix_rename = false;
-    std::fs::write(&src, b"y\n").unwrap();
-    plain.upload(&src, "/data/moved/deep/f").await.unwrap();
-    plain.upload(&src, "/data/moved/deep/h").await.unwrap();
-    plain
-        .rename("/data/moved/deep/h", "/data/moved/deep/f")
-        .await
-        .unwrap();
-    plain.download("/data/moved/deep/f", &out).await.unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), b"y\n");
-    let e = plain
-        .rename("/data/moved/deep/none", "/data/moved/deep/f")
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("rename into place"), "{e}");
+    assert!(conn.supports_posix_rename());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_rename_publishes_new_names_and_preserves_existing_destinations() {
+    let Some((_c, mut plain)) = live_objects().await else {
+        return;
+    };
+    plain.posix_rename = false;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let out = dir.path().join("out");
+    let live = "/data/standard/live";
+    let staged = "/data/standard/staged";
+
+    std::fs::write(&src, b"old\n").unwrap();
+    plain.upload(&src, live).await.unwrap();
+    std::fs::write(&src, b"new\n").unwrap();
+    let error = plain.upload(&src, live).await.unwrap_err();
+    assert!(
+        error.to_string().contains("without POSIX replacement"),
+        "{error}"
+    );
+    assert_eq!(plain.list("/data/standard/").await.unwrap(), [live]);
+
+    plain.upload(&src, staged).await.unwrap();
+    let error = plain.rename(staged, live).await.unwrap_err();
+    assert!(
+        error.to_string().contains("without POSIX replacement"),
+        "{error}"
+    );
+    plain.download(live, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"old\n");
+    plain.download(staged, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"new\n");
+
+    let new_name = "/data/standard/new";
+    plain.rename(staged, new_name).await.unwrap();
+    assert!(!plain.exists(staged).await.unwrap());
+    plain.download(new_name, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"new\n");
 }
 
 const OVERSIZED: u32 = crate::MAX_INBOUND_PACKET + 1;
