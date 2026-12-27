@@ -37,20 +37,59 @@ pub(crate) struct JsonlDriver {
     /// `new()` stays infallible. `Err` results surface as typed sink errors.
     #[cfg(feature = "encryption")]
     encryption: tokio::sync::OnceCell<Option<faucet_core::CompiledEncryption>>,
-    /// Mutex-protected writer for thread-safe concurrent writes.
-    writer: Mutex<Option<std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>>>,
-    /// Tracks whether `ensure_open` has opened the file at least once.
-    /// On re-opens (after `flush()` clears the writer), we always use
-    /// append mode regardless of `config.append` so the new gzip / zstd
-    /// member appends instead of truncating the file. Without this, the
-    /// pipeline's per-bookmark flush would silently lose data when
-    /// `config.append = false` (the default).
-    opened_once: std::sync::atomic::AtomicBool,
+    state: Mutex<WriterState>,
     /// The file this sink opened, for the local-output retention GC (#587).
     /// Recorded at the first open — before the file is created — so a path that
     /// already held someone else's data is flagged `pre_existing` and never
     /// collected. See `faucet_core::local_outputs`.
     outputs: faucet_core::LocalOutputLog,
+}
+
+type Writer = std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>;
+
+#[derive(Default)]
+struct WriterState {
+    writer: Option<Writer>,
+    opened_once: bool,
+    finalization_failure: Option<String>,
+}
+
+impl WriterState {
+    fn check_finalization(&self) -> Result<(), FaucetError> {
+        if let Some(error) = &self.finalization_failure {
+            return Err(FaucetError::Sink(error.clone()));
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self, path: Option<&std::path::Path>) -> Result<(), FaucetError> {
+        self.check_finalization()?;
+        if self.writer.is_none() {
+            return Ok(());
+        }
+        self.finalization_failure = Some("JSONL finalization ended without a known outcome".into());
+        let mut writer = self.writer.take().expect("writer checked above");
+        let result = async {
+            writer
+                .shutdown()
+                .await
+                .map_err(|e| format!("flush failed: {e}"))?;
+            if let Some(path) = path {
+                OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .await
+                    .map_err(|e| format!("fsync open failed: {e}"))?
+                    .sync_all()
+                    .await
+                    .map_err(|e| format!("fsync failed: {e}"))?;
+            }
+            Ok(())
+        }
+        .await;
+        self.finalization_failure = result.as_ref().err().cloned();
+        result.map_err(FaucetError::Sink)
+    }
 }
 
 impl JsonlSink {
@@ -73,8 +112,7 @@ impl JsonlDriver {
             config,
             #[cfg(feature = "encryption")]
             encryption: tokio::sync::OnceCell::new(),
-            writer: Mutex::new(None),
-            opened_once: std::sync::atomic::AtomicBool::new(false),
+            state: Mutex::new(WriterState::default()),
             outputs: faucet_core::LocalOutputLog::new(),
         }
     }
@@ -122,90 +160,74 @@ impl JsonlDriver {
         true
     }
 
-    /// Ensure the file is open and return a mutable reference to the writer.
-    async fn ensure_open(
-        &self,
-    ) -> Result<
-        tokio::sync::MutexGuard<
-            '_,
-            Option<std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>>,
-        >,
-        FaucetError,
-    > {
-        let mut guard = self.writer.lock().await;
-        if guard.is_none() {
-            let opened_before = self.opened_once.load(std::sync::atomic::Ordering::Relaxed);
-            // First open obeys `config.append`. Re-opens (after flush()
-            // cleared the writer) always append, so flush-then-write
-            // sequences do not truncate previously-written data.
-            let (append, truncate) = if opened_before {
-                (true, false)
-            } else {
-                (self.config.append, !self.config.append)
-            };
-            if let Some(parent) = self.config.path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                    FaucetError::Sink(format!(
-                        "failed to create parent directory '{}': {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
-            if append && self.writes_plain_lines() {
-                let trimmed = if self.config.pretty {
-                    trim_partial_pretty_record(&self.config.path).await
-                } else {
-                    trim_partial_line(&self.config.path).await
-                };
-                trimmed.map_err(|e| {
-                    FaucetError::Sink(format!(
-                        "failed to repair a partial last line in {}: {e}",
-                        self.config.path.display()
-                    ))
-                })?;
-            }
-            // Provenance for the retention GC (#587): probe before the open, so
-            // `create(true)` cannot make a file faucet did not create look like
-            // one it did. Idempotent + first-open-wins, so the flush→reopen
-            // cycle above never reclassifies it.
-            self.outputs
-                .record_open_probing_with(&self.config.path, truncate);
-            let file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .append(append)
-                .truncate(truncate)
-                .open(&self.config.path)
-                .await
-                .map_err(|e| {
-                    FaucetError::Sink(format!(
-                        "failed to open {}: {e}",
-                        self.config.path.display()
-                    ))
-                })?;
-            if !opened_before {
-                sync_parent_dir(&self.config.path)
-                    .await
-                    .map_err(|e| FaucetError::Sink(format!("JSONL directory fsync failed: {e}")))?;
-            }
-            self.opened_once
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            let buffered = tokio::io::BufWriter::new(file);
-            #[cfg(feature = "compression")]
-            let writer: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send + Unpin>> = {
-                let path_str = self.config.path.to_string_lossy();
-                let codec = self.config.compression.resolve(&path_str);
-                faucet_core::compression::warn_mismatch(&path_str, codec);
-                faucet_core::compression::wrap_async_writer(buffered, codec)
-            };
-            #[cfg(not(feature = "compression"))]
-            let writer: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send + Unpin>> =
-                Box::pin(buffered);
-            *guard = Some(writer);
+    async fn ensure_open(&self, state: &mut WriterState) -> Result<(), String> {
+        if state.writer.is_some() {
+            return Ok(());
         }
-        Ok(guard)
+        let opened_before = state.opened_once;
+        // First open obeys `config.append`. Re-opens (after flush()
+        // cleared the writer) always append, so flush-then-write
+        // sequences do not truncate previously-written data.
+        let (append, truncate) = if opened_before {
+            (true, false)
+        } else {
+            (self.config.append, !self.config.append)
+        };
+        if let Some(parent) = self.config.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                format!(
+                    "failed to create parent directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        if append && self.writes_plain_lines() {
+            let trimmed = if self.config.pretty {
+                trim_partial_pretty_record(&self.config.path).await
+            } else {
+                trim_partial_line(&self.config.path).await
+            };
+            trimmed.map_err(|e| {
+                format!(
+                    "failed to repair a partial last line in {}: {e}",
+                    self.config.path.display()
+                )
+            })?;
+        }
+        // Provenance for the retention GC (#587): probe before the open, so
+        // `create(true)` cannot make a file faucet did not create look like
+        // one it did. Idempotent + first-open-wins, so the flush→reopen
+        // cycle above never reclassifies it.
+        self.outputs
+            .record_open_probing_with(&self.config.path, truncate);
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(truncate)
+            .open(&self.config.path)
+            .await
+            .map_err(|e| format!("failed to open {}: {e}", self.config.path.display()))?;
+        if !opened_before {
+            sync_parent_dir(&self.config.path)
+                .await
+                .map_err(|e| format!("JSONL directory fsync failed: {e}"))?;
+        }
+        state.opened_once = true;
+        let buffered = tokio::io::BufWriter::new(file);
+        #[cfg(feature = "compression")]
+        let writer: Writer = {
+            let path_str = self.config.path.to_string_lossy();
+            let codec = self.config.compression.resolve(&path_str);
+            faucet_core::compression::warn_mismatch(&path_str, codec);
+            faucet_core::compression::wrap_async_writer(buffered, codec)
+        };
+        #[cfg(not(feature = "compression"))]
+        let writer: Writer = Box::pin(buffered);
+        state.writer = Some(writer);
+        Ok(())
     }
 }
 
@@ -400,36 +422,26 @@ impl SinkDriver for JsonlDriver {
     }
 
     async fn flush(&self, _calls: &CallSlot) -> Result<(), FaucetError> {
-        let mut guard = self.writer.lock().await;
-        if let Some(mut writer) = guard.take() {
-            use tokio::io::AsyncWriteExt;
-            writer
-                .shutdown()
-                .await
-                .map_err(|e| FaucetError::Sink(format!("flush failed: {e}")))?;
-            // Durable before the pipeline records the bookmark.
-            OpenOptions::new()
-                .append(true)
-                .open(&self.config.path)
-                .await
-                .map_err(|e| FaucetError::Sink(format!("fsync open failed: {e}")))?
-                .sync_all()
-                .await
-                .map_err(|e| FaucetError::Sink(format!("fsync failed: {e}")))?;
-        }
-        Ok(())
+        self.state
+            .lock()
+            .await
+            .finish(Some(&self.config.path))
+            .await
     }
 
-    /// With `append: false` the file must hold exactly this run's output, so a
-    /// successful run that wrote no record still truncates it to an empty (or
-    /// empty-compressed) file rather than leaving the previous run's rows in
-    /// place (#753). Only reached after a successful, uncancelled run.
-    async fn complete_run(&self, calls: &CallSlot) -> Result<(), FaucetError> {
-        if self.config.append || self.opened_once.load(std::sync::atomic::Ordering::Relaxed) {
+    /// A successful empty overwrite produces an empty file or compression stream.
+    async fn complete_run(&self, _calls: &CallSlot) -> Result<(), FaucetError> {
+        let mut state = self.state.lock().await;
+        state.check_finalization()?;
+        if self.config.append || state.opened_once {
             return Ok(());
         }
-        drop(self.ensure_open().await?);
-        self.flush(calls).await
+        state.finalization_failure =
+            Some("JSONL empty overwrite ended without a known outcome".into());
+        let opened = self.ensure_open(&mut state).await;
+        state.finalization_failure = opened.as_ref().err().cloned();
+        opened.map_err(FaucetError::Sink)?;
+        state.finish(Some(&self.config.path)).await
     }
 
     /// Preflight probe for `faucet doctor`. Verifies the configured output
@@ -450,6 +462,8 @@ impl SinkDriver for JsonlDriver {
 
 impl JsonlDriver {
     async fn write_records(&self, records: &[Value]) -> Result<usize, FaucetError> {
+        let mut state = self.state.lock().await;
+        state.check_finalization()?;
         if records.is_empty() {
             return Ok(0);
         }
@@ -462,13 +476,15 @@ impl JsonlDriver {
         #[cfg(feature = "encryption")]
         if let Some(enc) = encryption
             && self.config.append
-            && !self.opened_once.load(std::sync::atomic::Ordering::Relaxed)
+            && !state.opened_once
         {
             refuse_sealed_file(&self.config.path, enc).await?;
         }
 
-        let mut guard = self.ensure_open().await?;
-        let writer = guard.as_mut().expect("writer opened in ensure_open");
+        self.ensure_open(&mut state)
+            .await
+            .map_err(FaucetError::Sink)?;
+        let writer = state.writer.as_mut().expect("writer opened in ensure_open");
 
         for record in records {
             let line = if self.config.pretty {
@@ -492,9 +508,7 @@ impl JsonlDriver {
             if let Err(e) = writer.write_all(&line).await {
                 // Close the file: the next write reopens it and cuts any torn
                 // last line rather than continuing after it.
-                if let Some(mut w) = guard.take() {
-                    let _ = w.shutdown().await;
-                }
+                let _ = state.finish(None).await;
                 return Err(FaucetError::Sink(format!("write failed: {e}")));
             }
         }
@@ -510,6 +524,137 @@ mod tests {
     use faucet_core::Sink;
     use serde_json::json;
     use tempfile::NamedTempFile;
+
+    use std::future::{Future, poll_fn};
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+
+    struct ControlledWriter {
+        fail_write: bool,
+        shutdown: Poll<Result<(), io::ErrorKind>>,
+    }
+
+    impl AsyncWrite for ControlledWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.fail_write {
+                return Poll::Ready(Err(io::Error::other("injected write failure")));
+            }
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shutdown.map(|result| result.map_err(io::Error::from))
+        }
+    }
+
+    async fn assert_finalization_refused(sink: &JsonlSink, expected: &str) {
+        for result in [
+            sink.flush().await,
+            sink.write_batch(&[json!(1)]).await.map(|_| ()),
+            sink.write_batch(&[]).await.map(|_| ()),
+            sink.complete_run().await,
+        ] {
+            assert!(
+                matches!(&result, Err(FaucetError::Sink(message)) if message.contains(expected)),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_failure_is_retained_after_the_writer_is_taken() {
+        let file = NamedTempFile::new().unwrap();
+        let sink = JsonlSink::new(JsonlSinkConfig::new(file.path()));
+        sink.inner.driver().state.lock().await.writer = Some(Box::pin(ControlledWriter {
+            fail_write: false,
+            shutdown: Poll::Ready(Err(io::ErrorKind::BrokenPipe)),
+        }));
+        let error = sink.flush().await.unwrap_err();
+        let FaucetError::Sink(message) = error else {
+            panic!("expected a sink error, got {error}");
+        };
+        assert!(message.starts_with("flush failed:"));
+        assert_finalization_refused(&sink, &message).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_flush_keeps_the_finalization_marker() {
+        let file = NamedTempFile::new().unwrap();
+        let sink = JsonlSink::new(JsonlSinkConfig::new(file.path()));
+        sink.inner.driver().state.lock().await.writer = Some(Box::pin(ControlledWriter {
+            fail_write: false,
+            shutdown: Poll::Pending,
+        }));
+        {
+            let mut flush = std::pin::pin!(sink.flush());
+            poll_fn(|cx| {
+                assert!(flush.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        assert!(sink.inner.driver().state.lock().await.writer.is_none());
+        assert_finalization_refused(&sink, "finalization ended without a known outcome").await;
+    }
+
+    #[tokio::test]
+    async fn sync_open_failure_is_retained_after_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.jsonl");
+        let sink = JsonlSink::new(JsonlSinkConfig::new(&path));
+        sink.inner.driver().state.lock().await.writer = Some(Box::pin(tokio::io::sink()));
+        let error = sink.flush().await.unwrap_err();
+        let FaucetError::Sink(message) = error else {
+            panic!("expected a sink error, got {error}");
+        };
+        assert!(message.starts_with("fsync open failed:"));
+        assert_finalization_refused(&sink, &message).await;
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn empty_overwrite_failure_is_retained() {
+        let file = NamedTempFile::new().unwrap();
+        let sink = JsonlSink::new(JsonlSinkConfig::new(file.path().join("out.jsonl")));
+        let error = sink.complete_run().await.unwrap_err();
+        let FaucetError::Sink(message) = error else {
+            panic!("expected a sink error, got {error}");
+        };
+        assert!(message.starts_with("failed to create parent directory"));
+        assert_finalization_refused(&sink, &message).await;
+    }
+
+    #[tokio::test]
+    async fn successful_shutdown_after_write_error_allows_tail_repair() {
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "1\n{").unwrap();
+        let sink = JsonlSink::new(JsonlSinkConfig::new(file.path()));
+        {
+            let mut state = sink.inner.driver().state.lock().await;
+            state.opened_once = true;
+            state.writer = Some(Box::pin(ControlledWriter {
+                fail_write: true,
+                shutdown: Poll::Ready(Ok(())),
+            }));
+        }
+        let error = sink.write_batch(&[json!(2)]).await.unwrap_err();
+        assert!(
+            matches!(error, FaucetError::Sink(message) if message.contains("injected write failure"))
+        );
+        assert_eq!(sink.write_batch(&[json!(3)]).await.unwrap(), 1);
+        sink.flush().await.unwrap();
+        assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "1\n3\n");
+    }
 
     #[tokio::test]
     async fn an_append_run_cuts_a_torn_last_line_first() {
