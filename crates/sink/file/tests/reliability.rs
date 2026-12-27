@@ -48,6 +48,32 @@ async fn a_failed_rollover_fails_the_rest_of_the_run() {
     );
 }
 
+#[cfg(feature = "file-format-excel")]
+#[tokio::test]
+async fn an_xlsx_part_with_a_trailing_blank_row_is_never_published() {
+    for rollover in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = json!({"path": p(dir.path(), "r.xlsx")});
+        if rollover {
+            config["path"] = json!(p(dir.path(), "r-{part}.xlsx"));
+            config["max_records_per_file"] = json!(2);
+        }
+        let sink = sink(config);
+        assert_eq!(sink.write_batch(&[json!({"id": 1})]).await.unwrap(), 1);
+        let result = sink.write_batch(&[json!({"id": null})]).await;
+        let err = if rollover {
+            result.unwrap_err()
+        } else {
+            assert_eq!(result.unwrap(), 1);
+            sink.flush().await.unwrap_err()
+        };
+        assert!(err.to_string().contains("row 3"), "{err}");
+        assert!(!dir.path().join("r.xlsx").exists());
+        assert!(!dir.path().join("r-00001.xlsx").exists());
+        assert!(sink.flush().await.is_err());
+    }
+}
+
 /// C5: when moving the overwritten files into place stops half-way, the
 /// next run finishes the move instead of discarding the rest.
 #[tokio::test]

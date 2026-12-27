@@ -20,6 +20,7 @@ pub const DEFAULT_SHEET: &str = "Sheet1";
 fn check_sheet_extent<RS: std::io::Read + std::io::Seek>(
     wb: &mut calamine::Xlsx<RS>,
     name: &str,
+    header_row: usize,
     what: &str,
 ) -> Result<(), FaucetError> {
     let mut cells = match wb.worksheet_cells_reader(name) {
@@ -33,11 +34,21 @@ fn check_sheet_extent<RS: std::io::Read + std::io::Seek>(
     };
     let mut extent = super::SheetExtent::default();
     while let Some(cell) = cells
-        .next_cell()
+        .next_cell_with_formula_metadata()
         .map_err(|e| FaucetError::Source(format!("{what}: reading sheet '{name}': {e}")))?
     {
-        if !matches!(cell.get_value(), calamine::DataRef::Empty) {
-            extent.add(cell.get_position());
+        if matches!(cell.value, calamine::DataRef::Empty) {
+            let (row, col) = cell.pos;
+            if cell.formula.is_some() && row as usize >= header_row {
+                return Err(FaucetError::Source(format!(
+                    "{what}: sheet '{name}', row {}, column {}: formula has no cached result; \
+                     recalculate and save the workbook",
+                    u64::from(row) + 1,
+                    u64::from(col) + 1
+                )));
+            }
+        } else {
+            extent.add(cell.pos);
         }
     }
     extent.check(what)
@@ -196,40 +207,24 @@ pub fn decode_bounded(
         .map_err(|e| FaucetError::Source(format!("xlsx: opening workbook: {e}")))?;
     let names = wb.sheet_names().to_vec();
     let name = resolve_sheet(&names, sheet)?;
-    let name_of_sheet = name.clone();
-    check_sheet_extent(&mut wb, &name, "xlsx")?;
+    check_sheet_extent(&mut wb, &name, header_row, "xlsx")?;
     let range = wb
         .worksheet_range(&name)
         .map_err(|e| FaucetError::Source(format!("xlsx: reading sheet '{name}': {e}")))?;
-    // An empty sheet is zero records, not an error: a sink that wrote an empty
-    // page produces exactly this, and failing the read would turn "no data"
-    // into a pipeline failure.
-    let total_rows = range.rows().count();
-    if total_rows == 0 {
+    let Some(header_at) = super::xlsx_header_index(
+        range.start().map(|(row, _)| row),
+        range.height(),
+        header_row,
+        "xlsx",
+        &name,
+    )?
+    else {
         return Ok(Vec::new());
-    }
-    // `header_row` counts sheet rows, but calamine's range starts at the first
-    // non-empty row, so translate. The default 0 keeps meaning "the first row
-    // with content"; any other row above the used range is blank.
-    let start_row = range.start().map_or(0, |(r, _)| r as usize);
-    let header_at = if header_row == 0 {
-        0
-    } else if header_row < start_row {
-        return Err(FaucetError::Source(format!(
-            "xlsx: header_row {header_row} is blank in sheet '{name_of_sheet}' (its first \
-             row with content is {start_row}, 0-based)"
-        )));
-    } else {
-        header_row - start_row
     };
     let headers: Vec<String> = range
         .rows()
         .nth(header_at)
-        .ok_or_else(|| {
-            FaucetError::Source(format!(
-                "xlsx: header_row {header_row} is beyond the sheet ({total_rows} rows)"
-            ))
-        })?
+        .expect("header index is within the used range")
         .iter()
         .enumerate()
         .map(|(i, c)| {
@@ -244,10 +239,10 @@ pub fn decode_bounded(
     // Rows are keyed by header, so a repeated (or blank-defaulted) label would
     // silently drop a column (CORE-37) — the CSV reader's rule.
     let mut seen = std::collections::HashMap::with_capacity(headers.len());
-    for (i, name) in headers.iter().enumerate() {
-        if let Some(first) = seen.insert(name.as_str(), i) {
+    for (i, header) in headers.iter().enumerate() {
+        if let Some(first) = seen.insert(header.as_str(), i) {
             return Err(FaucetError::Source(format!(
-                "xlsx: sheet '{name_of_sheet}' repeats the header `{name}` at columns {first} \
+                "xlsx: sheet '{name}' repeats the header `{header}` at columns {first} \
                  and {i}; rows are keyed by header, so one column would be lost — rename it"
             )));
         }
@@ -310,8 +305,23 @@ pub fn encode(records: &[Value], sheet: Option<&str>) -> Result<Vec<u8>, FaucetE
     let headers = super::header_union(records);
     let mut book = Workbook::new();
     let mut ws = Worksheet::new();
-    ws.set_name(sheet.unwrap_or(DEFAULT_SHEET))
+    let sheet = sheet.unwrap_or(DEFAULT_SHEET);
+    ws.set_name(sheet)
         .map_err(|e| FaucetError::Sink(format!("xlsx: naming the worksheet: {e}")))?;
+    if records
+        .last()
+        .and_then(Value::as_object)
+        .is_some_and(|record| {
+            record
+                .values()
+                .all(|value| value.is_null() || value.as_str() == Some(""))
+        })
+    {
+        return Err(FaucetError::Sink(format!(
+            "xlsx: sheet '{sheet}', row {}: the last record needs a populated cell",
+            records.len() + 1
+        )));
+    }
 
     let err = |e: rust_xlsxwriter::XlsxError| FaucetError::Sink(format!("xlsx: writing: {e}"));
     for (col, h) in headers.iter().enumerate() {
@@ -373,7 +383,7 @@ fn exact_f64(n: &serde_json::Number) -> Option<f64> {
 
 /// An integral double becomes an integer; anything else stays a float.
 fn float_to_value(f: f64) -> Value {
-    if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+    if f.fract() == 0.0 && (i64::MIN as f64..-(i64::MIN as f64)).contains(&f) {
         return Value::from(f as i64);
     }
     serde_json::Number::from_f64(f)
@@ -473,6 +483,10 @@ mod tests {
 
     /// `encode`'s workbook with its shared-string part replaced by `sst`.
     fn with_shared_strings(sst: &[u8]) -> Vec<u8> {
+        with_replaced_part("xl/sharedStrings.xml", sst)
+    }
+
+    fn with_replaced_part(target: &str, contents: &[u8]) -> Vec<u8> {
         use std::io::{Read, Write};
         let base = encode(&[json!({"name": "a"})], None).unwrap();
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(base)).unwrap();
@@ -485,14 +499,14 @@ mod tests {
             let name = String::from_utf8_lossy(part.name_raw()).into_owned();
             let mut body = Vec::new();
             part.read_to_end(&mut body).unwrap();
-            if name.ends_with("sharedStrings.xml") {
-                body = sst.to_vec();
+            if name == target {
+                body = contents.to_vec();
                 found = true;
             }
             out.start_file(name, opts).unwrap();
             out.write_all(&body).unwrap();
         }
-        assert!(found, "the workbook has a shared-string part");
+        assert!(found, "the workbook has no {target} part");
         out.finish().unwrap().into_inner()
     }
 
@@ -571,6 +585,141 @@ mod tests {
     }
 
     #[test]
+    fn a_trailing_record_without_a_cell_fails_to_encode() {
+        for last in [json!({}), json!({"value": null}), json!({"value": ""})] {
+            let err = encode(&[json!({"value": 1}), last], Some("Data")).unwrap_err();
+            assert!(matches!(err, FaucetError::Sink(_)));
+            assert!(err.to_string().contains("sheet 'Data', row 3"), "{err}");
+        }
+        let err = encode(&[json!({})], None).unwrap_err();
+        assert!(err.to_string().contains("row 2"), "{err}");
+    }
+
+    #[test]
+    fn blank_rows_before_a_populated_last_row_keep_their_positions() {
+        let records = [
+            json!({}),
+            json!({"id": 1}),
+            json!({"id": ""}),
+            json!({"id": null}),
+            json!({"id": 0, "flag": false, "space": " "}),
+        ];
+        let bytes = encode(&records, None).unwrap();
+        assert_eq!(
+            decode(&bytes, None, 0).unwrap(),
+            vec![
+                json!({"id": null, "flag": null, "space": null}),
+                json!({"id": 1, "flag": null, "space": null}),
+                json!({"id": null, "flag": null, "space": null}),
+                json!({"id": null, "flag": null, "space": null}),
+                records[4].clone(),
+            ]
+        );
+    }
+
+    fn with_sheet_rows(rows: &str) -> Vec<u8> {
+        let xml = format!(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#
+        );
+        with_replaced_part("xl/worksheets/sheet1.xml", xml.as_bytes())
+    }
+
+    #[test]
+    fn missing_formula_caches_fail_even_at_the_end_of_a_sheet() {
+        for (rows, position) in [
+            (
+                r#"<row r="2"><c r="A2"><f>1+1</f></c></row>"#,
+                "row 2, column 1",
+            ),
+            (
+                r#"<row r="2"><c r="A2" t="n"><f>1+1</f><v/></c></row>"#,
+                "row 2, column 1",
+            ),
+            (
+                r#"<row r="2"><c r="A2" t="str"><f>IF(TRUE,"","x")</f></c></row>"#,
+                "row 2, column 1",
+            ),
+            (
+                r#"<row r="2"><c r="A2"><f t="shared" si="0" ref="A2:A3">1+1</f><v>2</v></c></row><row r="3"><c r="A3"><f t="shared" si="0"/></c></row>"#,
+                "row 3, column 1",
+            ),
+        ] {
+            let data = with_sheet_rows(&format!(
+                r#"<row r="1"><c r="A1" t="str"><v>value</v></c></row>{rows}"#
+            ));
+            let err = decode(&data, None, 0).unwrap_err();
+            assert!(matches!(err, FaucetError::Source(_)));
+            let message = err.to_string();
+            assert!(message.contains(position), "{message}");
+            assert!(
+                message.contains("formula has no cached result"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_empty_strings_and_other_typed_results_are_read() {
+        let data = with_sheet_rows(concat!(
+            r#"<row r="1"><c r="A1" t="str"><v>value</v></c></row>"#,
+            r#"<row r="2"><c r="A2"><f>1-1</f><v>0</v></c></row>"#,
+            r#"<row r="3"><c r="A3" t="b"><f>FALSE()</f><v>0</v></c></row>"#,
+            r#"<row r="4"><c r="A4" t="e"><f>1/0</f><v>#DIV/0!</v></c></row>"#,
+            r#"<row r="5"><c r="A5" t="str"><f>IF(TRUE,"","x")</f><v/></c></row>"#,
+            r#"<row r="6"><c r="A6" t="str"><f>IF(TRUE,"","x")</f><v></v></c></row>"#,
+        ));
+        assert_eq!(
+            decode(&data, None, 0).unwrap(),
+            vec![
+                json!({"value": 0}),
+                json!({"value": false}),
+                json!({"value": "Div0"}),
+                json!({"value": ""}),
+                json!({"value": ""}),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_explicit_header_skips_uncached_formulas_only_above_it() {
+        let data = with_sheet_rows(concat!(
+            r#"<row r="1"><c r="A1"><f>1+1</f></c></row>"#,
+            r#"<row r="2"><c r="A2" t="str"><v>value</v></c></row>"#,
+            r#"<row r="3"><c r="A3"><v>3</v></c></row>"#,
+        ));
+        assert_eq!(decode(&data, None, 1).unwrap(), vec![json!({"value": 3})]);
+        let err = decode(&data, None, 0).unwrap_err().to_string();
+        assert!(err.contains("row 1, column 1"), "{err}");
+
+        let data = with_sheet_rows(concat!(
+            r#"<row r="1"><c r="A1" t="str"><v>preamble</v></c></row>"#,
+            r#"<row r="2"><c r="A2"><f>1+1</f></c></row>"#,
+            r#"<row r="3"><c r="A3"><v>3</v></c></row>"#,
+        ));
+        let err = decode(&data, None, 1).unwrap_err().to_string();
+        assert!(err.contains("row 2, column 1"), "{err}");
+    }
+
+    #[test]
+    fn numeric_cells_at_the_signed_integer_boundaries_keep_their_value() {
+        let lower = i64::MIN as f64;
+        let upper = -lower;
+        let values = [lower.next_down(), lower, upper.next_down(), upper];
+        let mut book = rust_xlsxwriter::Workbook::new();
+        let sheet = book.add_worksheet();
+        sheet.write_string(0, 0, "value").unwrap();
+        for (row, value) in values.into_iter().enumerate() {
+            sheet.write_number(row as u32 + 1, 0, value).unwrap();
+        }
+        let rows = decode(&book.save_to_buffer().unwrap(), None, 0).unwrap();
+        assert_eq!(rows[0]["value"], json!(lower.next_down()));
+        assert_eq!(rows[1]["value"].as_i64(), Some(i64::MIN));
+        assert_eq!(rows[2]["value"].as_i64(), Some(9_223_372_036_854_774_784));
+        assert_eq!(rows[3]["value"], json!(upper));
+        assert!(rows[3]["value"].as_i64().is_none());
+    }
+
+    #[test]
     fn repeated_or_colliding_headers_are_refused() {
         let bytes = encode(
             &[json!({"a": "x", "b": "x"}), json!({"a": 1, "b": 2})],
@@ -604,7 +753,9 @@ mod tests {
         // A sink that wrote an empty page produces exactly this; failing here
         // would turn "no data" into a pipeline failure.
         let bytes = encode(&[], None).expect("encode");
-        assert!(decode(&bytes, None, 0).expect("decode").is_empty());
+        for header_row in [0, 2] {
+            assert!(decode(&bytes, None, header_row).expect("decode").is_empty());
+        }
     }
 
     #[test]
@@ -643,6 +794,21 @@ mod tests {
         assert_eq!(decode(&bytes, None, 0).unwrap(), want);
         let err = decode(&bytes, None, 1).unwrap_err().to_string();
         assert!(err.contains("header_row 1 is blank"), "{err}");
+    }
+
+    #[test]
+    fn an_interior_blank_header_uses_positional_names() {
+        let mut book = rust_xlsxwriter::Workbook::new();
+        let sheet = book.add_worksheet();
+        sheet.write_string(0, 0, "preamble").unwrap();
+        sheet.write_number(2, 0, 1).unwrap();
+        sheet.write_number(2, 1, 2).unwrap();
+        let bytes = book.save_to_buffer().unwrap();
+
+        assert_eq!(
+            decode(&bytes, None, 1).unwrap(),
+            vec![json!({"column_0": 1, "column_1": 2})]
+        );
     }
 
     #[test]

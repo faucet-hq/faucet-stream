@@ -152,13 +152,13 @@ async fn parses_an_xlsx_workbook_download() {
     let mut book = Workbook::new();
     book.add_worksheet().set_name("Cover").unwrap();
     let sheet = book.add_worksheet().set_name("Data").unwrap();
-    sheet.write_string(0, 0, "exported by test").unwrap();
-    sheet.write_string(1, 0, "id").unwrap();
-    sheet.write_string(1, 1, "name").unwrap();
-    sheet.write_number(2, 0, 1).unwrap();
-    sheet.write_string(2, 1, "alice").unwrap();
-    sheet.write_number(3, 0, 2).unwrap();
-    sheet.write_string(3, 1, "bob").unwrap();
+    sheet.write_string(2, 0, "exported by test").unwrap();
+    sheet.write_string(3, 0, "id").unwrap();
+    sheet.write_string(3, 1, "name").unwrap();
+    sheet.write_number(4, 0, 1).unwrap();
+    sheet.write_string(4, 1, "alice").unwrap();
+    sheet.write_number(5, 0, 2).unwrap();
+    sheet.write_string(5, 1, "bob").unwrap();
     let bytes = book.save_to_buffer().unwrap();
 
     let server = MockServer::start().await;
@@ -169,7 +169,7 @@ async fn parses_an_xlsx_workbook_download() {
         .await;
     let mut spec = parse(ParseFormat::Xlsx);
     spec.sheet = Some("Data".into());
-    spec.header_row = 1;
+    spec.header_row = 3;
     let stream = RestStream::new(
         RestStreamConfig::new(&server.uri(), "/report.xlsx")
             .decode(vec![DecodeStep::Parse { parse: spec }]),

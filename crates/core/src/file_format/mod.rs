@@ -698,6 +698,35 @@ impl SheetExtent {
     }
 }
 
+#[doc(hidden)]
+pub fn xlsx_header_index(
+    start_row: Option<u32>,
+    height: usize,
+    header_row: usize,
+    what: &str,
+    sheet: &str,
+) -> Result<Option<usize>, FaucetError> {
+    let Some(start_row) = start_row else {
+        return Ok(None);
+    };
+    let start_row = start_row as usize;
+    if header_row == 0 {
+        return Ok(Some(0));
+    }
+    let index = header_row.checked_sub(start_row).ok_or_else(|| {
+        FaucetError::Source(format!(
+            "{what}: header_row {header_row} is blank in sheet '{sheet}' (its first \
+             row with content is {start_row}, 0-based)"
+        ))
+    })?;
+    if index >= height {
+        return Err(FaucetError::Source(format!(
+            "{what}: header_row {header_row} is beyond the sheet '{sheet}' ({height} used rows)"
+        )));
+    }
+    Ok(Some(index))
+}
+
 /// The error for a file past `max_object_bytes`.
 pub fn check_object_size(len: u64, max: u64, what: &str) -> Result<(), FaucetError> {
     if len > max {

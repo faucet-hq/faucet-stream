@@ -113,7 +113,7 @@ pub fn parse_excel(
     sheet: Option<&str>,
     header_row: usize,
 ) -> Result<Vec<Value>, FaucetError> {
-    use calamine::{Data, Reader, Xlsx};
+    use calamine::{Reader, Xlsx};
     let cursor = std::io::Cursor::new(bytes.to_vec());
     let mut wb: Xlsx<_> = calamine::open_workbook_from_rs(cursor)
         .map_err(|e| FaucetError::Source(format!("rest: opening Excel workbook: {e}")))?;
@@ -140,14 +140,20 @@ pub fn parse_excel(
     let range = wb
         .worksheet_range(&name)
         .map_err(|e| FaucetError::Source(format!("rest: reading Excel sheet '{name}': {e}")))?;
-    let rows: Vec<&[Data]> = range.rows().collect();
-    let header = rows.get(header_row).ok_or_else(|| {
-        FaucetError::Source(format!(
-            "rest: Excel header_row {header_row} is beyond the sheet ({} rows)",
-            rows.len()
-        ))
-    })?;
-    let headers: Vec<String> = header
+    let Some(header_at) = faucet_core::file_format::xlsx_header_index(
+        range.start().map(|(row, _)| row),
+        range.height(),
+        header_row,
+        "xml: Excel",
+        &name,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    let headers: Vec<String> = range
+        .rows()
+        .nth(header_at)
+        .expect("header index is within the used range")
         .iter()
         .enumerate()
         .map(|(i, cell)| {
@@ -158,7 +164,7 @@ pub fn parse_excel(
         .collect();
     check_unique_headers(&headers, "Excel")?;
     let mut out = Vec::new();
-    for row in rows.iter().skip(header_row + 1) {
+    for row in range.rows().skip(header_at + 1) {
         let mut obj = Map::new();
         for (i, cell) in row.iter().enumerate() {
             let key = headers
@@ -234,6 +240,27 @@ fn cell_to_value(cell: &calamine::Data) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "excel")]
+    #[test]
+    fn excel_header_row_is_an_absolute_worksheet_row() {
+        let mut book = rust_xlsxwriter::Workbook::new();
+        let sheet = book.add_worksheet();
+        sheet.write_string(2, 0, "id").unwrap();
+        sheet.write_number(3, 0, 11).unwrap();
+        sheet.write_number(4, 0, 22).unwrap();
+        let bytes = book.save_to_buffer().unwrap();
+
+        let expected = vec![
+            serde_json::json!({"id": 11.0}),
+            serde_json::json!({"id": 22.0}),
+        ];
+        assert_eq!(parse_excel(&bytes, None, 2).unwrap(), expected);
+        assert_eq!(parse_excel(&bytes, None, 0).unwrap(), expected);
+        let err = parse_excel(&bytes, None, 1).unwrap_err();
+        assert!(matches!(err, FaucetError::Source(_)));
+        assert!(err.to_string().contains("header_row 1 is blank"), "{err}");
+    }
 
     #[cfg(feature = "excel")]
     #[test]

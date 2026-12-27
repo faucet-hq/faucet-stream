@@ -126,7 +126,13 @@ sink:
 
 - **`json_lines` / `json_array`** are lossless: any JSON value round-trips.
 - **`xlsx`** carries numbers and booleans as themselves. A spreadsheet stores
-  every number as a double, so an integral value reads back as an integer.
+  every number as a double. An integral value within the signed 64-bit range
+  reads back as an integer. Larger numeric cells retain their double value.
+  The file readers require cached formula results in the header and data.
+  Recalculate and save a workbook with missing results before reading it.
+  A cached empty string reads as `""`. Each written XLSX file or rollover part
+  needs at least one populated cell in its last record. Interior blank rows
+  remain readable, and an empty input workbook reads back as zero records.
   A date-formatted cell reads back as text: `2023-03-15` for a whole day,
   `2023-03-15T12:30:00` otherwise, an ISO 8601 duration for a time span
   (workbooks on the 1904 date system included).

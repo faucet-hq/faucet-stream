@@ -551,19 +551,20 @@ pub fn parse_excel(
     let range = wb
         .worksheet_range(&name)
         .map_err(|e| FaucetError::Source(format!("rest: reading Excel sheet '{name}': {e}")))?;
-    // Iterate the range twice rather than collecting every row into a `Vec`
-    // first (#624): `rows()` is a cheap iterator over the already-parsed
-    // range, so the collect bought nothing and cost one pointer per row on
-    // top of a sheet that is already fully in memory.
+    let Some(header_at) = faucet_core::file_format::xlsx_header_index(
+        range.start().map(|(row, _)| row),
+        range.height(),
+        header_row,
+        "rest: Excel",
+        &name,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
     let headers: Vec<String> = range
         .rows()
-        .nth(header_row)
-        .ok_or_else(|| {
-            FaucetError::Source(format!(
-                "rest: Excel header_row {header_row} is beyond the sheet ({} rows)",
-                range.rows().count()
-            ))
-        })?
+        .nth(header_at)
+        .expect("header index is within the used range")
         .iter()
         .enumerate()
         .map(|(i, cell)| {
@@ -573,9 +574,9 @@ pub fn parse_excel(
         })
         .collect();
     check_unique_headers(&headers, "Excel")?;
-    let timestamps = timestamp_columns(range.rows().skip(header_row + 1));
+    let timestamps = timestamp_columns(range.rows().skip(header_at + 1));
     let mut out = Vec::new();
-    for row in range.rows().skip(header_row + 1) {
+    for row in range.rows().skip(header_at + 1) {
         let mut obj = Map::new();
         for (i, cell) in row.iter().enumerate() {
             let key = headers
@@ -839,6 +840,26 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "excel")]
+    #[test]
+    fn excel_header_row_is_an_absolute_worksheet_row() {
+        let mut book = rust_xlsxwriter::Workbook::new();
+        let sheet = book.add_worksheet();
+        sheet.write_string(2, 0, "Report").unwrap();
+        sheet.write_string(3, 0, "id").unwrap();
+        sheet.write_number(4, 0, 11).unwrap();
+        sheet.write_number(5, 0, 22).unwrap();
+        let bytes = book.save_to_buffer().unwrap();
+
+        assert_eq!(
+            super::parse_excel(&bytes, None, 3).unwrap(),
+            vec![
+                serde_json::json!({"id": 11.0}),
+                serde_json::json!({"id": 22.0})
+            ]
+        );
+    }
+
     #[cfg(feature = "excel")]
     #[test]
     fn a_sheet_whose_cells_span_too_large_a_range_is_refused() {

@@ -76,6 +76,11 @@ looking through a compression suffix, so `export.csv.gz` is gzip-compressed CSV:
 | `.orc` | ORC (projection from `orc:`) | streamed by stripe |
 | `.txt` | raw text: one record `{path, content}` per file | whole file |
 
+For Excel, `excel.header_row: 0` selects the first row with content. Positive
+values are absolute 0-based worksheet rows. A formula in the selected header
+or data without a cached result fails the read. Recalculate and save the
+workbook before retrying. An explicitly cached empty string reads as `""`.
+
 With `format: auto`, a file whose extension names no format is skipped with a
 warning. `strict: true` fails the run on such a file instead. An explicit
 `format:` applies to every file whatever its name.

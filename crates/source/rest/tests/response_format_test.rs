@@ -113,6 +113,58 @@ async fn excel_body_named_and_default_sheet() {
     assert_eq!(recs[0]["v"], 42.0);
 }
 
+#[cfg(feature = "excel")]
+#[tokio::test]
+async fn excel_body_header_uses_worksheet_coordinates() {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let sheet = book.add_worksheet().set_name("Data").unwrap();
+    sheet.write_string(2, 0, "id").unwrap();
+    sheet.write_number(3, 0, 11).unwrap();
+    sheet.write_number(4, 0, 22).unwrap();
+    book.add_worksheet().set_name("Empty").unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/headers.xlsx"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(book.save_to_buffer().unwrap()))
+        .mount(&server)
+        .await;
+
+    let mut config = cfg(&server, "/headers.xlsx");
+    config.response_format = ResponseFormat::Excel;
+    for header_row in [0, 2] {
+        config.excel_header_row = header_row;
+        let records = RestStream::new(config.clone())
+            .unwrap()
+            .fetch_all()
+            .await
+            .unwrap();
+        assert_eq!(
+            records,
+            vec![
+                serde_json::json!({"id": 11.0}),
+                serde_json::json!({"id": 22.0})
+            ]
+        );
+    }
+    for (header_row, reason) in [(1, "is blank"), (5, "is beyond")] {
+        config.excel_header_row = header_row;
+        let err = RestStream::new(config.clone())
+            .unwrap()
+            .fetch_all()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("header_row {header_row} {reason}")),
+            "{err}"
+        );
+    }
+    config.excel_sheet = Some("Empty".into());
+    let records = RestStream::new(config).unwrap().fetch_all().await.unwrap();
+    assert!(records.is_empty(), "{records:?}");
+}
+
 /// #789 FILE-07: a date-formatted cell arrives as a date, not its serial.
 #[cfg(feature = "excel")]
 #[tokio::test]
