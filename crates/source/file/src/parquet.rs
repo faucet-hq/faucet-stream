@@ -2,8 +2,11 @@
 
 use crate::stream::Decoders;
 use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
 use faucet_core::{FaucetError, FileInput};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::parquet_to_arrow_schema_by_columns;
+use std::sync::Arc;
 
 /// Stream one Parquet file's batches (at most `batch_size` rows; `0` = the
 /// reader default). The first Parquet file's schema is the reference; a file
@@ -31,11 +34,10 @@ fn read_from<R: parquet::file::reader::ChunkReader + 'static>(
     let err = |e: &dyn std::fmt::Display| {
         FaucetError::Source(format!("file source: parquet '{path}': {e}"))
     };
-    let mut builder = open(path, reader, decoders.parquet_columns())?;
+    let (mut builder, schema) = open(path, reader, decoders.parquet_columns())?;
     if batch_size > 0 {
         builder = builder.with_batch_size(batch_size);
     }
-    let schema = builder.schema().clone();
     let reference = decoders.parquet_reference();
     match reference {
         Some((first, s)) if !faucet_core::file_format::container::same_shape(s, &schema) => {
@@ -61,39 +63,45 @@ fn open<R: parquet::file::reader::ChunkReader + 'static>(
     path: &str,
     reader: R,
     columns: Option<&[String]>,
-) -> Result<ParquetRecordBatchReaderBuilder<R>, FaucetError> {
+) -> Result<(ParquetRecordBatchReaderBuilder<R>, SchemaRef), FaucetError> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
         .map_err(|e| FaucetError::Source(format!("file source: parquet '{path}': {e}")))?;
-    let Some(columns) = columns else {
-        return Ok(builder);
-    };
     let opts = faucet_core::ParquetReadOptions {
-        columns: Some(columns.to_vec()),
+        columns: columns.map(<[String]>::to_vec),
     };
-    Ok(
-        match faucet_core::file_format::parquet_io::projection_mask(
-            &opts,
-            builder.parquet_schema(),
-            path,
-        )? {
-            Some(mask) => builder.with_projection(mask),
-            None => builder,
-        },
+    let Some(mask) = faucet_core::file_format::parquet_io::projection_mask(
+        &opts,
+        builder.parquet_schema(),
+        path,
+    )?
+    else {
+        let schema = builder.schema().clone();
+        return Ok((builder, schema));
+    };
+    let schema = parquet_to_arrow_schema_by_columns(
+        builder.parquet_schema(),
+        mask.clone(),
+        builder.metadata().file_metadata().key_value_metadata(),
     )
+    .map_err(|e| FaucetError::Source(format!("file source: parquet '{path}': {e}")))?;
+    Ok((builder.with_projection(mask), Arc::new(schema)))
 }
 
 /// Read every file's footer and fail, naming both files, when two schemas
 /// differ — before any row is read, so a mismatch in a late file never
 /// leaves earlier files half-delivered.
 pub(crate) fn check_schemas(
-    files: Vec<(String, std::fs::File)>,
+    paths: &[String],
     columns: Option<&[String]>,
+    open_file: impl Fn(&str) -> Result<std::fs::File, FaucetError>,
 ) -> Result<(), FaucetError> {
-    let mut first: Option<(String, arrow::datatypes::SchemaRef)> = None;
-    for (path, file) in files {
-        let path = path.as_str();
-        let builder = open(path, file, columns)?;
-        let schema = builder.schema().clone();
+    let mut first: Option<(String, SchemaRef)> = None;
+    for path in paths {
+        let file = open_file(path)?;
+        if paths.len() == 1 {
+            return Ok(());
+        }
+        let (_, schema) = open(path, file, columns)?;
         match &first {
             Some((p, s)) if !faucet_core::file_format::container::same_shape(s, &schema) => {
                 return Err(faucet_core::file_format::container::schema_conflict(

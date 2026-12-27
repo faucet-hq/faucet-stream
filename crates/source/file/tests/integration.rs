@@ -474,6 +474,189 @@ async fn orc_from_a_reference_writer_is_read_with_projection() {
     assert_eq!(n, 3);
 }
 
+fn write_parquet(path: &Path, batch: &arrow::array::RecordBatch) {
+    let mut writer = parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(path).unwrap(),
+        batch.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn parquet_preflight_opens_one_footer_at_a_time() {
+    use arrow::array::{Int64Array, RecordBatch};
+
+    const CHILD: &str = "FAUCET_TEST_PARQUET_PREFLIGHT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new("sh")
+            .args(["-c", r#"ulimit -n 64 && exec "$@""#, "parquet-preflight"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "parquet_preflight_opens_one_footer_at_a_time"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = Vec::new();
+    for id in 0_i64..80 {
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![id])) as _)])
+            .unwrap();
+        write_parquet(&dir.path().join(format!("{id:03}.parquet")), &batch);
+        expected.push(json!({"id": id}));
+    }
+    let source = FileSource::new(
+        FileSourceConfig::new(dir_str(dir.path())).format(FileSourceFormat::Parquet),
+    )
+    .unwrap();
+    assert_eq!(read_all(&source).await.unwrap(), expected);
+    let ctx = HashMap::new();
+    let mut batches = source.stream_batches(&ctx, 0);
+    let mut records = Vec::new();
+    while let Some(batch) = batches.next().await {
+        records.extend(faucet_core::record_batch_to_values(&batch.unwrap().batch).unwrap());
+    }
+    assert_eq!(records, expected);
+}
+
+#[tokio::test]
+async fn parquet_preflight_keeps_the_scoped_reference_policy() {
+    use arrow::array::{Int64Array, RecordBatch, StringArray};
+    use faucet_core::resolve::ReferencePolicy;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let allowed = root.join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let integer =
+        RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![1])) as _)]).unwrap();
+    let string =
+        RecordBatch::try_from_iter([("id", Arc::new(StringArray::from(vec!["one"])) as _)])
+            .unwrap();
+    write_parquet(&allowed.join("a.parquet"), &integer);
+    write_parquet(&root.join("z.parquet"), &string);
+    let source = FileSource::new(
+        FileSourceConfig::new(dir_str(&root))
+            .recursive(true)
+            .format(FileSourceFormat::Parquet),
+    )
+    .unwrap();
+    let policy = Arc::new(ReferencePolicy::deny_all().with_path_roots([allowed]));
+    let error = faucet_core::http::with_reference_policy(policy, async {
+        let ctx = HashMap::new();
+        let mut rows = source.stream_pages(&ctx, 0);
+        rows.next().await.unwrap().err().unwrap().to_string()
+    })
+    .await;
+    assert!(
+        error.contains("z.parquet") && error.contains("outside the allowed path roots"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn parquet_projection_compares_only_selected_columns() {
+    use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+
+    for compressed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let first = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            (
+                "unused",
+                Arc::new(StringArray::from(vec!["first"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let second = RecordBatch::try_from_iter([
+            ("unused", Arc::new(Int64Array::from(vec![7])) as ArrayRef),
+            ("id", Arc::new(Int64Array::from(vec![2])) as ArrayRef),
+        ])
+        .unwrap();
+        write_parquet(&dir.path().join("a.parquet"), &first);
+        let second_path = dir.path().join("b.parquet");
+        write_parquet(&second_path, &second);
+        if compressed {
+            let bytes = std::fs::read(&second_path).unwrap();
+            write(dir.path(), "b.parquet.gz", &gzip(&bytes));
+            std::fs::remove_file(second_path).unwrap();
+        }
+        write_parquet(
+            &dir.path().join("c.parquet"),
+            &RecordBatch::new_empty(first.schema()),
+        );
+
+        let source = FileSource::new(
+            FileSourceConfig::new(dir_str(dir.path()))
+                .format(FileSourceFormat::Parquet)
+                .parquet_columns(["id"]),
+        )
+        .unwrap();
+        let expected = vec![json!({"id": 1}), json!({"id": 2})];
+        assert_eq!(read_all(&source).await.unwrap(), expected);
+        let ctx = HashMap::new();
+        let mut batches = source.stream_batches(&ctx, 0);
+        let mut records = Vec::new();
+        while let Some(page) = batches.next().await {
+            let batch = page.unwrap().batch;
+            assert_eq!(batch.num_columns(), 1);
+            records.extend(faucet_core::record_batch_to_values(&batch).unwrap());
+        }
+        assert_eq!(records, expected);
+    }
+}
+
+#[tokio::test]
+async fn parquet_projection_checks_empty_footers_before_output() {
+    use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+
+    let dir = tempfile::tempdir().unwrap();
+    let first =
+        RecordBatch::try_from_iter([("id", Arc::new(Int64Array::from(vec![1])) as ArrayRef)])
+            .unwrap();
+    write_parquet(&dir.path().join("a.parquet"), &first);
+    let source = FileSource::new(
+        FileSourceConfig::new(dir_str(dir.path()))
+            .format(FileSourceFormat::Parquet)
+            .parquet_columns(["id"]),
+    )
+    .unwrap();
+    let ctx = HashMap::new();
+
+    for column in ["id", "other"] {
+        let late = RecordBatch::try_from_iter([(
+            column,
+            Arc::new(StringArray::from(Vec::<&str>::new())) as ArrayRef,
+        )])
+        .unwrap();
+        write_parquet(&dir.path().join("z.parquet"), &late);
+        let mut rows = source.stream_pages(&ctx, 0);
+        let mut batches = source.stream_batches(&ctx, 0);
+        let row_error = rows.next().await.unwrap().err().unwrap().to_string();
+        let batch_error = batches.next().await.unwrap().err().unwrap().to_string();
+        for error in [row_error, batch_error] {
+            assert!(error.contains("z.parquet"), "{error}");
+            if column == "id" {
+                assert!(error.contains("a.parquet"), "{error}");
+            } else {
+                assert!(error.contains("column `id` is not in"), "{error}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn parquet_files_stream_and_conflicting_schemas_name_both_files() {
     use arrow::array::{Int64Array, StringArray};
