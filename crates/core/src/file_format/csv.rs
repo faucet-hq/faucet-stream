@@ -77,7 +77,7 @@ impl<R: tokio::io::AsyncRead + Unpin + Send> CsvRowReader<R> {
         let flexible = opts.flexible_or(default_flexible);
         let inner = csv_async::AsyncReaderBuilder::new()
             .has_headers(false)
-            .delimiter(delimiter)
+            .delimiter(super::csv_dialect_byte("delimiter", delimiter)?)
             .quote(opts.quote_byte()?)
             .flexible(flexible)
             .create_reader(reader);
@@ -231,6 +231,8 @@ fn encode_rows(
     quote: u8,
     has_headers: bool,
 ) -> Result<Vec<u8>, FaucetError> {
+    let delimiter = super::csv_dialect_byte("delimiter", delimiter)?;
+    let quote = super::csv_dialect_byte("quote", quote)?;
     super::require_objects(records, "csv")?;
     let headers = super::header_union(records);
     let mut wtr = csv::WriterBuilder::new()
@@ -346,6 +348,38 @@ mod tests {
         let mut o = CsvOptions::default();
         f(&mut o);
         o
+    }
+
+    #[tokio::test]
+    async fn record_terminators_are_refused_as_dialect_bytes() {
+        fn assert_config_error(error: FaucetError, field: &str) {
+            assert!(
+                matches!(&error, FaucetError::Config(message) if message == &format!("csv.{field} cannot be CR or LF")),
+                "{error}"
+            );
+        }
+
+        let rows = [json!({"a": "1", "b": "2"})];
+        for byte in [b'\r', b'\n'] {
+            assert_config_error(encode(&rows, byte, true).unwrap_err(), "delimiter");
+            assert_config_error(
+                decode(b"a,b\n1,2\n", byte, true).await.unwrap_err(),
+                "delimiter",
+            );
+
+            let delimiter = opts(|o| o.delimiter = char::from(byte).to_string());
+            let quote = opts(|o| o.quote = char::from(byte).to_string());
+            for (field, options) in [("delimiter", delimiter), ("quote", quote)] {
+                assert_config_error(options.validate().unwrap_err(), field);
+                assert_config_error(encode_with(&rows, &options).unwrap_err(), field);
+                assert_config_error(
+                    decode_with(b"a,b\n1,2\n", &options, false)
+                        .await
+                        .unwrap_err(),
+                    field,
+                );
+            }
+        }
     }
 
     #[tokio::test]

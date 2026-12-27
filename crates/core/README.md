@@ -1026,7 +1026,7 @@ Defaults: `transform-flatten`, `transform-rename-keys`, `transform-keys-case`.
 | `masking` | PII detection + column-level masking (the `masking:` config block; pulls `regex`+`sha2`+`hmac`) |
 | `signature` | `faucet_core::signature`: HMAC request signatures (`SignatureSpec`; `SignatureCheck::verify` checks a request, `SignatureCheck::sign` produces the header value a sender sets) and constant-time token comparison (pulls `hmac`+`subtle`) |
 | `compression` | `CompressionConfig` + gzip/zstd helpers |
-| `file-format-csv` / `-xml` / `-excel` | The CSV, XML and Excel codecs in `file_format` |
+| `file-format-csv` / `-xml` / `-excel` | The CSV, XML and Excel codecs in `file_format`. CSV reserves CR and LF for record boundaries and rejects them as delimiters or quote characters. |
 | `file-format-avro` | Avro Object Container Files (`apache-avro`) — read with an optional reader schema, write with a supplied or inferred schema and a `null` / `deflate` / `snappy` / `zstd` codec |
 | `file-format-orc` | ORC reading (`orc-rust`, Arrow-native, so it turns on `arrow`); read-only by design |
 | `file-formats` | All of the above |

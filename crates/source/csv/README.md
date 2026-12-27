@@ -159,6 +159,8 @@ source:
 
 Without `flexible: true` (the default), a row shorter or longer than the
 header aborts the run with `FaucetError::Source` naming the offending line.
+With `flexible: true`, extra fields use `column_N` keys. A row fails if one of
+those keys is already used by a named header.
 
 ### Compressed file (gzip), one page per file
 

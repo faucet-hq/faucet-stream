@@ -299,11 +299,20 @@ fn single_byte(name: &str, value: &str) -> Result<u8, FaucetError> {
         other => other,
     };
     match d.as_bytes() {
-        [b] => Ok(*b),
+        [b] => csv_dialect_byte(name, *b),
         _ => Err(FaucetError::Config(format!(
             "csv.{name} must be exactly one byte, got {value:?}"
         ))),
     }
+}
+
+fn csv_dialect_byte(name: &str, byte: u8) -> Result<u8, FaucetError> {
+    if matches!(byte, b'\r' | b'\n') {
+        return Err(FaucetError::Config(format!(
+            "csv.{name} cannot be CR or LF"
+        )));
+    }
+    Ok(byte)
 }
 
 /// Excel worksheet selection.
