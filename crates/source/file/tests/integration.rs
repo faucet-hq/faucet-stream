@@ -501,7 +501,7 @@ async fn columnar_name_mode_does_not_bookmark_a_file_that_changed() {
         "a.avro",
         &encode(&rows, FileFormat::Avro, &opts).unwrap(),
     );
-    write(
+    let b = write(
         dir.path(),
         "b.avro",
         &encode(&[json!({"i": 9})], FileFormat::Avro, &opts).unwrap(),
@@ -509,18 +509,20 @@ async fn columnar_name_mode_does_not_bookmark_a_file_that_changed() {
     let mut cfg = FileSourceConfig::new(dir_str(dir.path()))
         .format(FileSourceFormat::Avro)
         .incremental(IncrementalBy::Name);
+    for path in [&a, &b] {
+        set_file_modified(path, std::time::UNIX_EPOCH);
+    }
+    cfg.stable_for_secs = Some(3600);
     cfg.batch_size = 1;
     let src = FileSource::new(cfg).unwrap();
     let ctx = HashMap::new();
     let mut batches = src.stream_batches(&ctx, 1);
     let first = batches.next().await.unwrap().unwrap();
     assert!(first.bookmark.is_none());
-    std::fs::File::options()
-        .write(true)
-        .open(&a)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(7))
-        .unwrap();
+    set_file_modified(
+        &a,
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(7),
+    );
     let mut rows = first.batch.num_rows();
     let mut marks = 0;
     while let Some(b) = batches.next().await {
@@ -749,22 +751,42 @@ async fn a_rewrite_within_one_timestamp_tick_is_read_again() {
     assert!(run(store).await.is_empty());
 }
 
-/// In `by: name` mode without `stable_for_secs`, a file that grows while it
-/// is read keeps the bookmark before it and stops the run there; the next
-/// run reads it again, then the files after it.
 #[tokio::test]
 async fn name_mode_does_not_bookmark_a_file_that_grew_while_read() {
+    assert_name_mode_defers_changed_file(None).await;
+}
+
+#[tokio::test]
+async fn name_mode_rechecks_a_file_that_passed_the_settling_window() {
+    assert_name_mode_defers_changed_file(Some(3600)).await;
+}
+
+fn set_file_modified(path: &str, modified: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+async fn assert_name_mode_defers_changed_file(stable_for_secs: Option<u64>) {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let a = write(d, "a.jsonl", b"{\"n\":1}\n{\"n\":2}\n");
-    write(d, "b.jsonl", b"{\"n\":9}\n");
+    let b = write(d, "b.jsonl", b"{\"n\":9}\n");
+    for path in [&a, &b] {
+        set_file_modified(path, std::time::UNIX_EPOCH);
+    }
     let mut cfg = FileSourceConfig::new(dir_str(d)).incremental(IncrementalBy::Name);
+    cfg.stable_for_secs = stable_for_secs;
     cfg.batch_size = 1;
     let src = FileSource::new(cfg.clone()).unwrap();
     let ctx = HashMap::new();
     let mut pages = src.stream_pages(&ctx, 1);
     let first = pages.next().await.unwrap().unwrap();
     assert_eq!(first.records, vec![json!({"n": 1})]);
+    assert!(first.bookmark.is_none());
     std::fs::OpenOptions::new()
         .append(true)
         .open(&a)
@@ -785,7 +807,17 @@ async fn name_mode_does_not_bookmark_a_file_that_grew_while_read() {
     );
     assert!(!rest.contains(&json!({"n": 9})), "b.jsonl waits: {rest:?}");
 
-    let again = read_all(&FileSource::new(cfg).unwrap()).await.unwrap();
+    set_file_modified(&a, std::time::UNIX_EPOCH);
+    let resumed = FileSource::new(cfg).unwrap();
+    let mut pages = resumed.stream_pages(&ctx, 1);
+    let mut again = Vec::new();
+    let mut marks = 0;
+    while let Some(page) = pages.next().await {
+        let page = page.unwrap();
+        again.extend(page.records);
+        marks += usize::from(page.bookmark.is_some());
+    }
+    assert_eq!(marks, 2);
     assert_eq!(
         again,
         vec![
@@ -801,6 +833,104 @@ mod http {
     use super::*;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn partial_gets_never_deliver_rows_or_advance_the_file_bookmark() {
+        let server = MockServer::start().await;
+        let file = "/f.jsonl";
+        Mock::given(method("HEAD"))
+            .and(path(file))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Last-Modified", "Wed, 21 Oct 2026 07:28:00 GMT")
+                    .insert_header("ETag", "\"v1\""),
+            )
+            .mount(&server)
+            .await;
+        for (status, range, body) in [
+            (206, Some("bytes 0-7/16"), "{\"n\":1}\n"),
+            (206, Some("bytes 8-15/16"), "{\"n\":2}\n"),
+            (206, None, "{\"n\":1}\n"),
+            (200, Some("bytes 0-7/16"), "{\"n\":1}\n"),
+        ] {
+            let mut response = ResponseTemplate::new(status).set_body_string(body);
+            if let Some(range) = range {
+                response = response.insert_header("Content-Range", range);
+            }
+            Mock::given(method("GET"))
+                .and(path(file))
+                .respond_with(response)
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(file))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{\"n\":1}\n{\"n\":2}\n"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cfg = FileSourceConfig::new(format!("{}{file}", server.uri()))
+            .incremental(IncrementalBy::Mtime);
+        let src = FileSource::new(cfg.clone()).unwrap();
+        let state_key = src.state_key().unwrap();
+        let store = Arc::new(MemoryStateStore::new());
+        for _ in 0..4 {
+            let src = FileSource::new(cfg.clone()).unwrap();
+            let sink = Capture::default();
+            let err = Pipeline::new(&src, &sink)
+                .with_state_store(store.clone())
+                .run()
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("GET returned partial content"),
+                "{err}"
+            );
+            assert!(sink.0.lock().unwrap().is_empty());
+            assert!(store.get(&state_key).await.unwrap().is_none());
+        }
+
+        let sink = Capture::default();
+        Pipeline::new(&src, &sink)
+            .with_state_store(store.clone())
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(
+            *sink.0.lock().unwrap(),
+            vec![json!({"n": 1}), json!({"n": 2})]
+        );
+        assert!(store.get(&state_key).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_partial_head_refuses_the_file_before_get() {
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path("/f.jsonl"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("Last-Modified", "Wed, 21 Oct 2026 07:28:00 GMT")
+                    .insert_header("Content-Range", "bytes 0-7/16"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let src = FileSource::new(
+            FileSourceConfig::new(format!("{}/f.jsonl", server.uri()))
+                .incremental(IncrementalBy::Mtime),
+        )
+        .unwrap();
+        let err = read_all(&src).await.unwrap_err();
+        assert!(err.contains("HEAD returned partial content"), "{err}");
+    }
 
     /// A remote file whose `Last-Modified` is unchanged but whose strong
     /// `ETag` moved is read again.

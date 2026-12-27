@@ -169,14 +169,12 @@ incremental: { by: mtime }   # or: { by: name }
   unseen: a file rewritten within its own old tick after the watermark has
   moved past that tick (only with coarse clocks and preserved timestamps).
 - `by: name` reads files whose path sorts after the last one read. Use it for
-  dated names that are never rewritten. The bookmark never moves past a file
-  that changed while it was read: the run stops at that file (later names
-  wait) and the next run reads it again from the start, so its rows may be
-  delivered twice but never lost. A file appended to on every run (a live
-  log) is therefore re-read in full each run and holds back every later name;
-  set `stable_for_secs` to the producer's write time for such producers.
-  Without `stable_for_secs`, `faucet validate` warns, because a producer that
-  pauses between writes is not seen.
+  dated names that are never rewritten. After reading a local file, Faucet
+  compares its metadata with the listing, including when `stable_for_secs`
+  is set. If it detects a change, it stops without advancing the bookmark.
+  Later names wait, and the changed file is read again from the start when
+  eligible. This can deliver some rows twice. Without `stable_for_secs`,
+  `faucet validate` warns because a producer may pause between writes.
 - **Producers that preserve timestamps.** `by: mtime` is a watermark: a file
   that lands *after* a newer file was read but keeps an older modification
   time — moved in with `mv`, copied with `cp -p` or `rsync -t`, extracted from
@@ -214,7 +212,9 @@ memory.
 
 ## HTTP
 
-A URL `path` is one file. `headers:` are sent with every request, for example
+A URL `path` is one file. Reads and metadata requests require a whole-file
+response. HTTP 206 or a `Content-Range` response header fails the operation.
+`headers:` are sent with every request, for example
 `Authorization: "Bearer ${env:TOKEN}"`. Connection errors, `429` and `5xx`
 responses are retried up to `http_retries` times (default 3) with exponential
 backoff that honours `Retry-After`. Any other status fails the run with the

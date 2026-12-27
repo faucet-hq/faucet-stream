@@ -112,6 +112,15 @@ impl HttpFetcher {
             .await
     }
 
+    pub(crate) async fn get_whole_in(
+        &self,
+        url: &str,
+        slot: &RecorderSlot,
+        calls: &CallContext,
+    ) -> Result<reqwest::Response, FaucetError> {
+        require_whole_response(self.get_in(url, slot, calls).await?, "GET")
+    }
+
     /// `HEAD` the file for its modification time.
     pub async fn head(&self, url: &str, slot: &RecorderSlot) -> Result<HttpMeta, FaucetError> {
         self.head_in(url, slot, &unbounded()).await
@@ -127,6 +136,7 @@ impl HttpFetcher {
         let resp = self
             .send(reqwest::Method::HEAD, url, "head", slot, calls)
             .await?;
+        let resp = require_whole_response(resp, "HEAD")?;
         let header = |name| {
             resp.headers()
                 .get(name)
@@ -217,6 +227,23 @@ impl HttpFetcher {
             attempt += 1;
         }
     }
+}
+
+fn require_whole_response(
+    response: reqwest::Response,
+    method: &str,
+) -> Result<reqwest::Response, FaucetError> {
+    if response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        return Err(FaucetError::Source(format!(
+            "file source: HTTP {method} returned partial content (status {}); expected a whole file",
+            response.status()
+        )));
+    }
+    Ok(response)
 }
 
 /// The context a fetcher call runs in when the caller gives none: no attempt
