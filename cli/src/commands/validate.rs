@@ -102,7 +102,7 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
         }
 
         if args.show_composed {
-            let composed = crate::compose::compose(&path, args.profile.as_deref())?;
+            let composed = crate::compose::compose_preview(&path, args.profile.as_deref())?;
             // Normalize to exactly one trailing newline: the YAML serializer appends
             // one but `serde_json::to_string_pretty` (JSON-format configs) does not,
             // and the fast path echoes the file verbatim. A single `\n` keeps

@@ -27,6 +27,10 @@ use serde_json::{Map, Value, json};
 
 /// Build the composed top-level config schema.
 pub fn config_schema() -> Value {
+    config_schema_for(&source_kinds(), &sink_kinds())
+}
+
+fn config_schema_for(sources: &[&str], sinks: &[&str]) -> Value {
     let mut root = serde_json::to_value(faucet_core::schema_for!(crate::config::PipelineConfig))
         .unwrap_or_else(|_| json!({"type": "object"}));
 
@@ -44,7 +48,7 @@ pub fn config_schema() -> Value {
     let spec_props = connector_spec_properties(root_obj);
     let source_union = connector_union(
         "source",
-        &source_kinds(),
+        sources,
         source_schema,
         true,
         &spec_props,
@@ -52,7 +56,7 @@ pub fn config_schema() -> Value {
     );
     let sink_union = connector_union(
         "sink",
-        &sink_kinds(),
+        sinks,
         sink_schema,
         false,
         &spec_props,
@@ -187,7 +191,11 @@ fn connector_union(
             "additionalProperties": false,
         }));
     }
-    json!({ "oneOf": variants })
+    if variants.is_empty() {
+        Value::Bool(false)
+    } else {
+        json!({ "oneOf": variants })
+    }
 }
 
 /// Take a connector's standalone config schema, lift its internal `$defs` into
@@ -335,6 +343,50 @@ mod tests {
         assert_eq!(props["sinks"]["additionalProperties"]["$ref"], "#/k");
         assert!(props["sink"].get("description").is_none());
         assert!(!props.contains_key("absent"));
+    }
+
+    #[test]
+    fn unavailable_connector_unions_are_valid_and_keep_nullable_slots() {
+        let source = ["example-source"];
+        let sink = ["example-sink"];
+        for (sources, sinks) in [
+            (&[][..], &[][..]),
+            (&source[..], &[][..]),
+            (&[][..], &sink[..]),
+            (&source[..], &sink[..]),
+        ] {
+            let schema = config_schema_for(sources, sinks);
+            jsonschema::draft202012::meta::validate(&schema).unwrap();
+            let validator = jsonschema::validator_for(&schema).unwrap();
+
+            assert!(validator.is_valid(&json!({
+                "version": 1,
+                "pipeline": { "source": null, "sink": null, "sources": {}, "sinks": null }
+            })));
+            assert!(validator.is_valid(&json!({
+                "version": 1,
+                "pipeline": { "sources": null, "sinks": {} }
+            })));
+
+            for (single, named, def, kinds, kind) in [
+                ("source", "sources", "SourceConnector", sources, source[0]),
+                ("sink", "sinks", "SinkConnector", sinks, sink[0]),
+            ] {
+                assert_eq!(schema["$defs"][def] == false, kinds.is_empty());
+                assert_eq!(
+                    validator.is_valid(&json!({
+                        "version": 1, "pipeline": { (single): { "type": kind } }
+                    })),
+                    !kinds.is_empty()
+                );
+                assert_eq!(
+                    validator.is_valid(&json!({
+                        "version": 1, "pipeline": { (named): { "example": { "type": kind } } }
+                    })),
+                    !kinds.is_empty()
+                );
+            }
+        }
     }
 
     #[test]

@@ -322,6 +322,82 @@ fn extract_scope_conflict_detection_is_order_independent() {
 }
 
 #[test]
+fn extract_scope_rejects_case_aliases_in_both_encodings() {
+    for (first, second, first_value, second_value) in [
+        (
+            "TOKEN",
+            "token",
+            "first-fixture-value",
+            "second-fixture-value",
+        ),
+        (
+            "TOKEN_JSON",
+            "token_Json",
+            r#"{"value":"first-fixture-value"}"#,
+            r#"{"value":"second-fixture-value"}"#,
+        ),
+    ] {
+        let first = format!("FAUCET_SOURCE_REST_{first}");
+        let second = format!("FAUCET_SOURCE_REST_{second}");
+        let mut pairs = [
+            (first.as_str(), first_value),
+            (second.as_str(), second_value),
+        ];
+        for _ in 0..2 {
+            let error = extract_scope(&env(&pairs), "FAUCET_SOURCE_REST_").unwrap_err();
+            assert!(matches!(error, CliError::Config(_)));
+            let message = error.to_string();
+            assert!(message.contains(&format!("'{first}' and '{second}'")));
+            assert!(!message.contains("fixture-value"));
+            pairs.reverse();
+        }
+    }
+}
+
+#[test]
+fn extract_scope_reports_cross_mode_conflicts_before_decoding_values() {
+    let e = env(&[
+        ("FAUCET_SOURCE_REST_TOKEN_JSON", "invalid-json-fixture"),
+        ("FAUCET_SOURCE_REST_token", "scalar-fixture"),
+    ]);
+    let err = extract_scope(&e, "FAUCET_SOURCE_REST_").unwrap_err();
+    assert!(matches!(
+        err,
+        CliError::EnvConflict { ref field, ref scalar_var, ref json_var }
+            if field == "token"
+                && scalar_var == "FAUCET_SOURCE_REST_token"
+                && json_var == "FAUCET_SOURCE_REST_TOKEN_JSON"
+    ));
+    assert!(!err.to_string().contains("fixture"));
+}
+
+#[test]
+fn named_template_fields_are_checked_in_their_own_scope() {
+    let mut e = env(&[
+        ("FAUCET_SOURCES_USERS_TYPE", "rest"),
+        ("FAUCET_SOURCES_USERS_REFS", "users-fixture"),
+        ("FAUCET_SOURCES_USERS_API_TYPE", "rest"),
+        ("FAUCET_SOURCES_USERS_API_refs", "api-fixture"),
+    ]);
+    let templates = build_named_catalog(&e, "FAUCET_SOURCES_", &["rest"]).unwrap();
+    assert_eq!(templates["users"].config, json!({"refs": "users-fixture"}));
+    assert_eq!(
+        templates["users_api"].config,
+        json!({"refs": "api-fixture"})
+    );
+
+    e.insert(
+        "FAUCET_SOURCES_USERS_API_REFS".into(),
+        "alias-fixture".into(),
+    );
+    let error = build_named_catalog(&e, "FAUCET_SOURCES_", &["rest"])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("'FAUCET_SOURCES_USERS_API_REFS' and 'FAUCET_SOURCES_USERS_API_refs'"));
+    assert!(!error.contains("fixture"));
+}
+
+#[test]
 fn extract_scope_skips_bare_prefix() {
     let e = env(&[("FAUCET_SOURCE_REST_", "ignored")]);
     let v = extract_scope(&e, "FAUCET_SOURCE_REST_").unwrap();

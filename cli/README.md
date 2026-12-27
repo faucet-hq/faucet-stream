@@ -735,7 +735,7 @@ connector, and yield no suggestions when no config is present.
 
 ### `faucet init`
 
-`faucet init` writes a starter `pipeline.yaml` by walking each selected connector's JSON Schema. Required fields are surfaced with a `# REQUIRED` comment and a typed placeholder (`""`, `0`, `false`, `[]`, `{}`); optional fields are commented out so connector-level defaults stay in force. Enum-typed fields list valid values in the trailing comment. Tagged-enum blocks (the `#[serde(tag = "type")]` shape used by `auth:`, `pagination:`, BigQuery `credentials:`, etc.) inline the chosen variant and emit every other variant as a commented-out "Alternative variants" block right below it — so users can switch auth modes (or pagination, or credentials) without leaving the file to consult `faucet schema`. Run `faucet init --interactive` (requires `--features cli-interactive`) to be prompted for each variant up front.
+`faucet init` writes a starter `pipeline.yaml` by walking each selected connector's JSON Schema. Required fields are surfaced with a `# REQUIRED` comment and a typed placeholder (`""`, `0`, `false`, `[]`, `{}`); optional fields are commented out so connector-level defaults stay in force. Enum-typed fields list valid values in the trailing comment. Tagged-enum blocks such as `auth:`, `pagination:` and PostgreSQL CDC `tls:` use the tag key declared in the connector schema. The scaffold inlines the chosen variant and emit every other variant as a commented-out "Alternative variants" block right below it — so users can switch auth modes (or pagination, or credentials) without leaving the file to consult `faucet schema`. Run `faucet init --interactive` (requires `--features cli-interactive`) to be prompted for each variant up front.
 
 ```bash
 faucet init                                              # rest → file, name = my-pipeline
@@ -860,7 +860,9 @@ faucet validate app.yaml --show-composed --profile prod   # print the merged con
 Precedence (last wins): `extended base → child document → profile → matrix row`,
 all via the same deep-merge as `matrix` rows. `faucet validate --show-composed`
 prints the fully composed document (bases merged, profile applied, fragments
-substituted, `extends:`/`profiles:` metadata stripped) before interpolation.
+substituted, `extends:`/`profiles:` metadata stripped) after syntax and
+composition checks and before interpolation or pipeline validation. Every
+profile must be a mapping, including profiles that are never selected.
 
 **Composition is file-loads-only** — `extends`/`profiles`/`!include` apply to
 configs read from disk (`run`/`validate`/`preview`/`doctor`/`schedule`), **not**
@@ -1730,7 +1732,7 @@ FAUCET_SINK_FILE_PATH=./issues.jsonl \
   faucet run --from-env
 ```
 
-Setting both `FAUCET_SOURCE_REST_AUTH=...` and `FAUCET_SOURCE_REST_AUTH_JSON=...` for the same field is a hard error — pick one. The error names both variables.
+Supply each field through one variable in its scope. For example, `FAUCET_SOURCE_REST_AUTH` and `FAUCET_SOURCE_REST_AUTH_JSON` conflict, as do `FAUCET_SOURCE_REST_AUTH_JSON` and `FAUCET_SOURCE_REST_auth_json`. The error shows the variable names and omits their values.
 
 ### Loading a `.env` file first
 

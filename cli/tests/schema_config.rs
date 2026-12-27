@@ -1,11 +1,8 @@
 //! Tests for the composed top-level config JSON Schema (`faucet schema config`,
 //! #213).
 //!
-//! These run under any feature set: the composed schema always includes every
-//! compiled-in connector (the `default` feature already pulls the `source` /
-//! `sink` aggregates) and the top-level grammar. Example validation skips any
-//! example whose top-level uses a block not compiled into this build, so a
-//! slim build never fails on a feature-gated block it doesn't know.
+//! The current schema covers the compiled-in connectors. On slim builds,
+//! shipped examples are checked against the committed full schema.
 
 #[path = "support/schema_subset.rs"]
 mod schema_subset;
@@ -20,13 +17,11 @@ use std::path::Path;
 /// `!include` / `profiles:`) and non-config example files are skipped.
 #[test]
 fn shipped_examples_validate_against_composed_schema() {
-    let schema = config_schema();
-    // Top-level keys this build's schema knows about (feature-gated blocks like
-    // `schedule` / `lineage` are absent from a slim build).
-    let known_keys: Vec<String> = schema["properties"]
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
+    let schema = if cfg!(feature = "full") {
+        config_schema()
+    } else {
+        committed_config_schema()
+    };
     let validator = jsonschema::validator_for(&schema).expect("composed schema compiles");
 
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
@@ -57,11 +52,6 @@ fn shipped_examples_validate_against_composed_schema() {
         if obj.contains_key("extends") || obj.contains_key("profiles") {
             continue;
         }
-        // Skip examples that use a top-level block this build doesn't compile in
-        // (e.g. a `schedule:` example on a build without the `schedule` feature).
-        if obj.keys().any(|k| !known_keys.contains(k)) {
-            continue;
-        }
         let errors: Vec<String> = validator
             .iter_errors(&value)
             .map(|e| e.to_string())
@@ -85,7 +75,7 @@ fn rejects_unknown_top_level_key() {
     let validator = jsonschema::validator_for(&schema).unwrap();
     let bad = json!({
         "version": 1,
-        "pipeline": { "source": { "type": "csv", "config": {} }, "sink": { "type": "jsonl", "config": {} } },
+        "pipeline": {},
         "not_a_real_top_level_key": true,
     });
     assert!(
@@ -101,7 +91,7 @@ fn rejects_unknown_connector_kind() {
     let validator = jsonschema::validator_for(&schema).unwrap();
     let bad = json!({
         "version": 1,
-        "pipeline": { "source": { "type": "not-a-connector", "config": {} }, "sink": { "type": "jsonl", "config": {} } },
+        "pipeline": { "source": { "type": "not-a-connector", "config": {} } },
     });
     assert!(
         !validator.is_valid(&bad),
@@ -109,7 +99,13 @@ fn rejects_unknown_connector_kind() {
     );
 }
 
+#[test]
+fn current_build_schema_is_valid_draft_2020_12() {
+    jsonschema::draft202012::meta::validate(&config_schema()).unwrap();
+}
+
 /// A minimal valid document validates.
+#[cfg(all(feature = "source-csv", feature = "sink-jsonl"))]
 #[test]
 fn minimal_valid_document_passes() {
     let schema = config_schema();
@@ -138,10 +134,8 @@ fn minimal_valid_document_passes() {
 #[test]
 fn committed_schema_covers_current_build() {
     let current = config_schema();
-    let committed: Value = serde_json::from_str(include_str!("../../schemas/faucet.schema.json"))
-        .expect("committed schema parses");
-    let mut stale = Vec::new();
-    divergences(&current, &committed, String::new(), &mut stale);
+    let committed = committed_config_schema();
+    let stale = current_schema_divergences(&current, &committed, !cfg!(feature = "full"));
     if !stale.is_empty() {
         // Every stale node in one run, each printed whole: a bare JSON
         // pointer inside an order-insensitive `oneOf` names the *current*
@@ -169,8 +163,7 @@ fn committed_schema_covers_current_build() {
 #[test]
 fn committed_schema_has_nothing_the_full_build_dropped() {
     let current = config_schema();
-    let committed: Value = serde_json::from_str(include_str!("../../schemas/faucet.schema.json"))
-        .expect("committed schema parses");
+    let committed = committed_config_schema();
     let mut dropped = Vec::new();
     divergences(&committed, &current, String::new(), &mut dropped);
     assert!(
@@ -178,6 +171,68 @@ fn committed_schema_has_nothing_the_full_build_dropped() {
         "schemas/faucet.schema.json still carries {dropped:?}, which the full build no longer \
          emits — regenerate with \
          `cargo test -p faucet-cli --all-features --test schema_config -- --ignored regenerate`"
+    );
+}
+
+fn committed_config_schema() -> Value {
+    serde_json::from_str(include_str!("../../schemas/faucet.schema.json"))
+        .expect("committed schema parses")
+}
+
+fn current_schema_divergences(current: &Value, committed: &Value, slim: bool) -> Vec<String> {
+    let mut stale = Vec::new();
+    divergences(current, committed, String::new(), &mut stale);
+    if slim {
+        stale.retain(|path| {
+            let is_connector_union = matches!(
+                path.as_str(),
+                "/$defs/SourceConnector"
+                    | "/$defs/SinkConnector"
+                    | "/definitions/SourceConnector"
+                    | "/definitions/SinkConnector"
+            );
+            !(is_connector_union
+                && node_at(current, path) == Some(&Value::Bool(false))
+                && node_at(committed, path)
+                    .and_then(|union| union.get("oneOf"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|variants| !variants.is_empty()))
+        });
+    }
+    stale
+}
+
+#[test]
+fn slim_comparison_only_excuses_unavailable_connector_definitions() {
+    let committed = json!({
+        "$defs": {
+            "SourceConnector": { "oneOf": [{ "type": "object" }] },
+            "SinkConnector": { "oneOf": [{ "type": "object" }] },
+            "Other": { "type": "object" }
+        },
+        "properties": { "SourceConnector": { "type": "integer" } }
+    });
+    let mut current = committed.clone();
+    current["$defs"]["SourceConnector"] = json!(false);
+    current["$defs"]["SinkConnector"] = json!(false);
+    assert!(current_schema_divergences(&current, &committed, true).is_empty());
+    assert_eq!(
+        current_schema_divergences(&current, &committed, false).len(),
+        2
+    );
+
+    current["$defs"]["Other"] = json!(false);
+    current["properties"]["SourceConnector"] = json!(false);
+    let mut stale = current_schema_divergences(&current, &committed, true);
+    stale.sort();
+    assert_eq!(stale, ["/$defs/Other", "/properties/SourceConnector"]);
+
+    let mut broken = committed.clone();
+    broken["$defs"]["SourceConnector"] = json!({"oneOf": []});
+    assert!(
+        current_schema_divergences(&current, &broken, true)
+            .iter()
+            .any(|path| path == "/$defs/SourceConnector")
     );
 }
 

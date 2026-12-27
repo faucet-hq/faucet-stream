@@ -11,54 +11,53 @@ use crate::error::{CliError, CliResult};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
-/// Walk every env var starting with `prefix`, strip the prefix, lowercase the
-/// remainder into a field name, apply the `_JSON` precedence rule, and assemble
-/// a `Value::Object`. Returns the object verbatim — no shape validation; the
-/// connector's own `Deserialize` impl is the gate.
-///
-/// The `_JSON` suffix is the escape hatch for nested / tagged-enum fields
-/// (auth, pagination, etc.) that don't flatten cleanly into env-var names.
+/// Collect the fields under `prefix`, lowercasing each field name and
+/// interpreting a trailing `_JSON` as the encoding for its value. A field
+/// supplied by more than one variable is ambiguous and is rejected.
 pub fn extract_scope(env: &HashMap<String, String>, prefix: &str) -> CliResult<Value> {
-    let mut object: Map<String, Value> = Map::new();
-    // Track which env var supplied each field so a conflict error can name both.
-    let mut json_fields: HashMap<String, String> = HashMap::new();
-    let mut scalar_fields: HashMap<String, String> = HashMap::new();
+    let mut scoped: Vec<_> = env
+        .iter()
+        .filter_map(|(key, value)| {
+            let suffix = key.strip_prefix(prefix)?;
+            (!suffix.is_empty()).then_some((key, suffix, value))
+        })
+        .collect();
+    scoped.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
-    for (key, value) in env {
-        let Some(suffix) = key.strip_prefix(prefix) else {
-            continue;
-        };
-        if suffix.is_empty() {
-            // Bare prefix (e.g. exactly "FAUCET_SOURCE_REST_") — skip, no field.
-            continue;
+    let mut fields: BTreeMap<String, (&String, &String, bool)> = BTreeMap::new();
+    for (key, suffix, value) in scoped {
+        let mut field = suffix.to_ascii_lowercase();
+        let is_json = field.ends_with("_json");
+        if is_json {
+            field.truncate(field.len() - "_json".len());
         }
-        let lowercase = suffix.to_ascii_lowercase();
-        if let Some(field) = lowercase.strip_suffix("_json") {
-            if let Some(scalar_var) = scalar_fields.get(field) {
-                return Err(CliError::EnvConflict {
-                    field: field.to_owned(),
-                    scalar_var: scalar_var.clone(),
-                    json_var: key.clone(),
-                });
+        if let Some(&(other, _, other_is_json)) = fields.get(&field) {
+            if is_json == other_is_json {
+                return Err(CliError::Config(format!(
+                    "conflicting environment variables '{other}' and '{key}' supply the same field — pick one"
+                )));
             }
-            let parsed: Value =
-                serde_json::from_str(value).map_err(|e| CliError::InvalidEnvJson {
-                    var: key.clone(),
-                    message: e.to_string(),
-                })?;
-            object.insert(field.to_owned(), parsed);
-            json_fields.insert(field.to_owned(), key.clone());
+            let (scalar_var, json_var) = if is_json { (other, key) } else { (key, other) };
+            return Err(CliError::EnvConflict {
+                field,
+                scalar_var: scalar_var.clone(),
+                json_var: json_var.clone(),
+            });
+        }
+        fields.insert(field, (key, value, is_json));
+    }
+
+    let mut object = Map::new();
+    for (field, (key, value, is_json)) in fields {
+        let parsed = if is_json {
+            serde_json::from_str(value).map_err(|e| CliError::InvalidEnvJson {
+                var: key.clone(),
+                message: e.to_string(),
+            })?
         } else {
-            if let Some(json_var) = json_fields.get(&lowercase) {
-                return Err(CliError::EnvConflict {
-                    field: lowercase.clone(),
-                    scalar_var: key.clone(),
-                    json_var: json_var.clone(),
-                });
-            }
-            object.insert(lowercase.clone(), coerce_scalar(value));
-            scalar_fields.insert(lowercase, key.clone());
-        }
+            coerce_scalar(value)
+        };
+        object.insert(field, parsed);
     }
     Ok(Value::Object(object))
 }
@@ -207,7 +206,7 @@ fn build_named_catalog(
 ) -> CliResult<HashMap<String, ConnectorSpec>> {
     // First sweep: find each template's `<NAME>` by spotting
     // `<prefix><NAME>_TYPE`.
-    let mut kinds: HashMap<String, String> = HashMap::new();
+    let mut kinds: BTreeMap<String, String> = BTreeMap::new();
     for (key, value) in env {
         let Some(suffix) = key.strip_prefix(prefix) else {
             continue;

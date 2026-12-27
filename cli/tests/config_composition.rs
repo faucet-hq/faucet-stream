@@ -116,6 +116,49 @@ fn show_composed_prints_merged_config_with_profile_applied() {
 }
 
 #[test]
+fn show_composed_rejects_malformed_yaml_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body) in [
+        ("raw.yaml", "pipeline: ["),
+        ("raw.json", r#"{"pipeline": "#),
+        ("composed.yaml", "profiles: { dev: {} }\npipeline: ["),
+        ("composed.json", r#"{"profiles": {"dev": {}}, "pipeline": "#),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, body).unwrap();
+        faucet()
+            .current_dir(dir.path())
+            .args(["validate", "--no-env-file", "--show-composed"])
+            .arg(&path)
+            .env_remove("FAUCET_PROFILE")
+            .assert()
+            .failure()
+            .stdout("")
+            .stderr(predicates::str::contains(format!(
+                "failed to parse config '{}'",
+                path.display()
+            )));
+    }
+}
+
+#[test]
+fn show_composed_preserves_plain_text_and_leaves_directives_unresolved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("raw.yaml");
+    let body = "# retained comment\npipeline: { arbitrary: '${env:FAUCET_TEST_PREVIEW_VALUE}' }\n";
+    fs::write(&path, body).unwrap();
+    faucet()
+        .current_dir(dir.path())
+        .args(["validate", "--no-env-file", "--show-composed"])
+        .arg(&path)
+        .env_remove("FAUCET_PROFILE")
+        .env_remove("FAUCET_TEST_PREVIEW_VALUE")
+        .assert()
+        .success()
+        .stdout(body);
+}
+
+#[test]
 fn shipped_compose_example_validates_under_each_profile() {
     let app = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/compose/app.yaml");
     for profile in ["dev", "prod"] {

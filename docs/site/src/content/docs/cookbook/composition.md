@@ -118,7 +118,8 @@ Bases may themselves `extends:` other files; the chain is followed to its root
 
 A top-level `profiles:` block maps a name to a partial config that is
 deep-merged **over** the composed document when that profile is selected.
-Nothing is applied unless a profile is chosen:
+Every profile must be a mapping, even when you select a different profile
+or run without one. Select an overlay with either of these commands.
 
 ```bash
 faucet run app.yaml --profile prod          # explicit flag
@@ -184,7 +185,8 @@ can carry `${...}` tokens resolved only after the merge.
 `faucet validate --show-composed` prints the fully composed config — bases
 merged, the selected profile applied, fragments substituted, and the
 `extends:` / `profiles:` metadata stripped — *before* `${...}` interpolation.
-It's the fastest way to confirm a multi-file setup resolves to what you expect:
+The command checks YAML or JSON syntax and resolves composition. It prints
+the result before parameter binding and pipeline validation.
 
 ```bash
 faucet validate cli/examples/compose/app.yaml --show-composed --profile prod
