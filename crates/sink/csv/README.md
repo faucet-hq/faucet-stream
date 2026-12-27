@@ -142,6 +142,13 @@ pipeline:
       append: true
 ```
 
+With `append: true` and `write_headers: false`, a new sink instance requires a
+missing or zero-byte file. Any existing bytes, including a compressed stream
+with no rows, cause the first write to fail before the file is modified. Use a
+new output path for headerless exports, or create the file with a header and
+keep `write_headers: true` on subsequent runs. The same sink instance keeps its
+column order when it reopens after `flush()`.
+
 ### Dated partition path with gzip compression
 
 ```yaml

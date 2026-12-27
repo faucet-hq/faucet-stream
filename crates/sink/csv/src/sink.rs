@@ -491,21 +491,23 @@ fn cut_torn_row(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn has_existing_bytes(path: &str) -> Result<bool, FaucetError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len() > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(FaucetError::Sink(format!(
+            "failed to inspect CSV file '{path}': {e}"
+        ))),
+    }
+}
+
 /// The header row of the file an `append: true` run continues, or `None`
 /// when the file is missing or empty (the run then writes one).
 fn read_existing_header(config: &CsvSinkConfig) -> Result<Option<Vec<String>>, FaucetError> {
-    let path = std::path::Path::new(&config.path);
-    match std::fs::metadata(path) {
-        Ok(m) if m.len() > 0 => {}
-        Ok(_) => return Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(FaucetError::Sink(format!(
-                "failed to inspect CSV file '{}': {e}",
-                config.path
-            )));
-        }
+    if !has_existing_bytes(&config.path)? {
+        return Ok(None);
     }
+    let path = std::path::Path::new(&config.path);
     let file = std::fs::File::open(path).map_err(|e| {
         FaucetError::Sink(format!("failed to open CSV file '{}': {e}", config.path))
     })?;
@@ -682,6 +684,13 @@ fn open_writer(
     opened_before: bool,
     frozen_columns: Option<Vec<String>>,
 ) -> Result<WriterState, FaucetError> {
+    if !opened_before && config.append && !config.write_headers && has_existing_bytes(&config.path)?
+    {
+        return Err(FaucetError::Sink(format!(
+            "cannot append without headers to nonempty CSV file '{}': existing column order is unknown",
+            config.path
+        )));
+    }
     let config = config.clone();
     {
         {
