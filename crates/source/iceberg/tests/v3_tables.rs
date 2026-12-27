@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use faucet_core::Source;
+use faucet_core::check::{CheckContext, ProbeStatus};
 use faucet_source_iceberg::{IcebergSource, IcebergSourceConfig};
 use futures::StreamExt;
 use iceberg::io::LocalFsStorageFactory;
@@ -86,6 +87,10 @@ fn metadata_location(table: &str) -> String {
 
 async fn source(table: &str, extra: Value) -> IcebergSource {
     install_fixture();
+    source_at_metadata(table, extra, metadata_location(table)).await
+}
+
+async fn source_at_metadata(table: &str, extra: Value, location: String) -> IcebergSource {
     let catalog = MemoryCatalogBuilder::default()
         .with_storage_factory(Arc::new(LocalFsStorageFactory))
         .load(
@@ -97,10 +102,7 @@ async fn source(table: &str, extra: Value) -> IcebergSource {
     let ns = NamespaceIdent::new("db".to_string());
     catalog.create_namespace(&ns, HashMap::new()).await.unwrap();
     catalog
-        .register_table(
-            &TableIdent::new(ns, table.to_string()),
-            metadata_location(table),
-        )
+        .register_table(&TableIdent::new(ns, table.to_string()), location)
         .await
         .unwrap();
     let mut config = json!({
@@ -113,6 +115,128 @@ async fn source(table: &str, extra: Value) -> IcebergSource {
         .extend(extra.as_object().unwrap().clone());
     let config: IcebergSourceConfig = serde_json::from_value(config).unwrap();
     IcebergSource::with_catalog(config, Arc::new(catalog)).unwrap()
+}
+
+fn historical_metadata() -> Value {
+    install_fixture();
+    let mut metadata: Value =
+        serde_json::from_str(&std::fs::read_to_string(metadata_location("dv")).unwrap()).unwrap();
+    let mut renamed = metadata["schemas"][0].clone();
+    renamed["schema-id"] = json!(1);
+    let name = renamed["fields"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|field| field["name"] == "name")
+        .unwrap();
+    name["name"] = json!("current_name");
+    metadata["schemas"].as_array_mut().unwrap().push(renamed);
+    metadata["current-schema-id"] = json!(1);
+    metadata
+}
+
+fn historical_source_location(dir: &tempfile::TempDir, metadata: &Value) -> String {
+    let path = dir.path().join("historical.metadata.json");
+    std::fs::write(&path, serde_json::to_vec(metadata).unwrap()).unwrap();
+    path.display().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_and_read_bind_historical_projection_and_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let metadata = historical_metadata();
+    let location = historical_source_location(&dir, &metadata);
+    let oldest = &metadata["snapshots"][0];
+    let timestamp =
+        chrono::DateTime::from_timestamp_millis(oldest["timestamp-ms"].as_i64().unwrap())
+            .unwrap()
+            .to_rfc3339();
+
+    for selection in [
+        json!({"snapshot_id": oldest["snapshot-id"]}),
+        json!({"as_of_timestamp": timestamp}),
+    ] {
+        let mut cfg = selection;
+        cfg["columns"] = json!(["name"]);
+        cfg["filter"] = json!("name = 'a'");
+        let src = source_at_metadata("dv", cfg, location.clone()).await;
+        let report = src.check(&CheckContext::default()).await.unwrap();
+        assert!(
+            matches!(report.probes[0].status, ProbeStatus::Pass),
+            "{report:?}"
+        );
+        assert_eq!(src.fetch_all().await.unwrap(), [json!({"name": "a"})]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_and_read_refuse_the_same_invalid_historical_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let metadata = historical_metadata();
+    let location = historical_source_location(&dir, &metadata);
+    let oldest = &metadata["snapshots"][0]["snapshot-id"];
+
+    for (cfg, expected) in [
+        (json!({"snapshot_id": 1}), "not in the table metadata"),
+        (
+            json!({"as_of_timestamp": "1970-01-01T00:00:00Z"}),
+            "no snapshot was current",
+        ),
+        (
+            json!({"snapshot_id": oldest, "columns": ["current_name"]}),
+            "Column current_name not found",
+        ),
+        (
+            json!({"snapshot_id": oldest, "filter": "current_name = 'a'"}),
+            "`filter` references column",
+        ),
+    ] {
+        let src = source_at_metadata("dv", cfg, location.clone()).await;
+        let report = src.check(&CheckContext::default()).await.unwrap();
+        assert_eq!(report.probes.len(), 1, "{report:?}");
+        let ProbeStatus::Fail { reason } = &report.probes[0].status else {
+            panic!("{report:?}");
+        };
+        assert!(reason.contains(expected), "{reason}");
+        let error = src.fetch_all().await.unwrap_err().to_string();
+        assert_eq!(&error, reason);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_validates_a_pinned_scan_without_opening_its_manifest_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut metadata = historical_metadata();
+    let oldest = &mut metadata["snapshots"][0];
+    oldest["manifest-list"] = json!(dir.path().join("missing.avro").display().to_string());
+    let cfg = json!({"snapshot_id": oldest["snapshot-id"], "columns": ["name"]});
+    let src = source_at_metadata("dv", cfg, historical_source_location(&dir, &metadata)).await;
+
+    let report = src.check(&CheckContext::default()).await.unwrap();
+    assert!(
+        matches!(report.probes[0].status, ProbeStatus::Pass),
+        "{report:?}"
+    );
+    let error = src.fetch_all().await.unwrap_err().to_string();
+    assert!(error.contains("missing.avro"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_does_not_bind_a_filter_for_a_checkpoint_only_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let metadata = historical_metadata();
+    let cfg = json!({"mode": "incremental", "columns": ["name"], "filter": "name = 'a'"});
+    let src = source_at_metadata("dv", cfg, historical_source_location(&dir, &metadata)).await;
+    src.apply_start_bookmark(json!({"snapshot_id": metadata["current-snapshot-id"]}))
+        .await
+        .unwrap();
+
+    let report = src.check(&CheckContext::default()).await.unwrap();
+    assert!(
+        matches!(report.probes[0].status, ProbeStatus::Pass),
+        "{report:?}"
+    );
+    assert!(src.fetch_all().await.unwrap().is_empty());
 }
 
 fn ids(rows: &[Value]) -> Vec<i64> {
@@ -271,7 +395,6 @@ async fn the_other_columns_of_a_variant_table_read_with_deletes_and_a_filter() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn doctor_reports_the_variant_column_and_passes_without_it() {
-    use faucet_core::check::{CheckContext, ProbeStatus};
     let report = source("variant", json!({}))
         .await
         .check(&CheckContext::default())

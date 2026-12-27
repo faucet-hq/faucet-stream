@@ -130,7 +130,7 @@ List the other columns in `columns` and the table reads, with its deletes and fi
 
 ## Preflight (`faucet doctor`)
 
-`check()` loads the table metadata (no data read), then verifies every `columns` entry exists and that `filter` types against the current schema. A second `storage` probe checks the table's storage with the credentials reads will use (see [Vended credentials](#vended-credentials)).
+`check()` loads table metadata and validates the selected snapshots, projection, and filter using the same snapshot planner and scan schemas as a read. An invalid or expired snapshot selection fails the table probe. For an empty unpinned table, the probe validates against the current schema. The table probe does not read manifests or data files. A second `storage` probe checks the table's storage with the credentials reads will use (see [Vended credentials](#vended-credentials)).
 
 ## Vended credentials
 

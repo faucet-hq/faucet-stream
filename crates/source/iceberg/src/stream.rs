@@ -12,8 +12,8 @@ use faucet_common_iceberg::{StorageReload, credential_expiry_ms, storage_reload}
 use faucet_core::shard::{HashShard, ShardSpec, parse_hash_shard, plan_hash_shards};
 use faucet_core::{FaucetError, Stream, StreamPage};
 use futures::{StreamExt, TryStreamExt};
-use iceberg::scan::{ArrowRecordBatchStream, FileScanTask};
-use iceberg::spec::{DataContentType, ManifestContentType, ManifestStatus};
+use iceberg::scan::{ArrowRecordBatchStream, FileScanTask, TableScan};
+use iceberg::spec::{DataContentType, ManifestContentType, ManifestStatus, SchemaRef};
 use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use serde_json::Value;
@@ -280,58 +280,58 @@ impl IcebergSource {
         Ok(added)
     }
 
-    /// The schema `snapshot_id` reads with.
-    fn snapshot_schema(
-        table: &Table,
-        snapshot_id: i64,
-    ) -> Result<iceberg::spec::SchemaRef, FaucetError> {
-        let metadata = table.metadata();
-        let snapshot = metadata
-            .snapshot_by_id(snapshot_id)
-            .ok_or_else(|| source_err("snapshot vanished while planning", snapshot_id))?;
-        snapshot
-            .schema(metadata)
-            .map_err(|e| source_err("could not resolve the snapshot schema", e))
-    }
-
-    /// Whether the schema a run would read holds only columns the reader can
-    /// decode: the snapshot the config selects in `mode: full`, the current
-    /// schema in `mode: incremental` (each step is checked when the run starts).
-    fn readable_schema(&self, table: &Table) -> Result<(), FaucetError> {
+    fn read_plan(&self, table: &Table) -> Result<Vec<Step>, FaucetError> {
+        let opts = self.plan_options()?;
         let metadata = table.metadata();
         let snapshots: Vec<SnapshotInfo> = metadata
             .snapshots()
             .map(|s| SnapshotInfo::from(s.as_ref()))
             .collect();
-        let selected = match self.config.mode {
-            ReadMode::Incremental => None,
-            ReadMode::Full => self
-                .plan_options()
-                .and_then(|opts| plan(&opts, &snapshots, metadata.current_snapshot_id(), None))
-                .ok()
-                .and_then(|steps| {
-                    steps.into_iter().find_map(|step| match step {
-                        Step::Full { snapshot_id, .. } => Some(snapshot_id),
-                        _ => None,
-                    })
-                }),
-        };
-        let schema = match selected {
-            Some(id) => Self::snapshot_schema(table, id)?,
-            None => metadata.current_schema().clone(),
-        };
-        ensure_no_variant_projected(&schema, &self.config.columns)
+        let bookmark = *self.bookmark.lock().expect("bookmark lock");
+        let steps = plan(&opts, &snapshots, metadata.current_snapshot_id(), bookmark)?;
+        for step in &steps {
+            if let Step::Full { snapshot_id, .. } | Step::Append(snapshot_id) = step {
+                self.build_scan(table, *snapshot_id)?;
+            }
+        }
+        Ok(steps)
     }
 
-    /// Plan one snapshot (optionally only the files in `added`): the data
-    /// files to read, with their delete files.
-    async fn plan_tasks(
+    fn check_read_plan(&self, table: &Table) -> Result<(), FaucetError> {
+        if self.read_plan(table)?.is_empty() {
+            let schema = table.metadata().current_schema();
+            let missing: Vec<_> = self
+                .config
+                .columns
+                .iter()
+                .filter(|c| schema.field_by_name(c).is_none())
+                .collect();
+            if !missing.is_empty() {
+                return Err(FaucetError::Source(format!(
+                    "iceberg: `columns` not in the table schema: {missing:?}"
+                )));
+            }
+            if let Some(expr) = &self.filter {
+                filter::to_predicate(expr, schema)?;
+            }
+            ensure_no_variant_projected(schema, &self.config.columns)?;
+        }
+        Ok(())
+    }
+
+    fn build_scan(
         &self,
         table: &Table,
         snapshot_id: i64,
-        added: Option<&HashSet<String>>,
-    ) -> Result<(Vec<FileScanTask>, UuidColumns), FaucetError> {
-        let schema = Self::snapshot_schema(table, snapshot_id)?;
+    ) -> Result<(TableScan, SchemaRef), FaucetError> {
+        let metadata = table.metadata();
+        let snapshot = metadata
+            .snapshot_by_id(snapshot_id)
+            .ok_or_else(|| source_err("snapshot vanished while planning", snapshot_id))?;
+        let schema = snapshot
+            .schema(metadata)
+            .map_err(|e| source_err("could not resolve the snapshot schema", e))?;
+        ensure_no_variant_projected(&schema, &self.config.columns)?;
         let mut builder = table.scan().snapshot_id(snapshot_id);
         builder = if self.config.columns.is_empty() {
             builder.select_all()
@@ -345,6 +345,18 @@ impl IcebergSource {
             .with_batch_size(self.batch_size())
             .build()
             .map_err(|e| source_err("could not build the table scan", e))?;
+        Ok((scan, schema))
+    }
+
+    /// Plan one snapshot (optionally only the files in `added`): the data
+    /// files to read, with their delete files.
+    async fn plan_tasks(
+        &self,
+        table: &Table,
+        snapshot_id: i64,
+        added: Option<&HashSet<String>>,
+    ) -> Result<(Vec<FileScanTask>, UuidColumns), FaucetError> {
+        let (scan, schema) = self.build_scan(table, snapshot_id)?;
         let tasks: Vec<FileScanTask> = self
             .calls
             .call_once("plan", async {
@@ -474,24 +486,10 @@ impl IcebergSource {
 
     fn events(&self) -> EventStream<'_> {
         Box::pin(async_stream::try_stream! {
-            let opts = self.plan_options()?;
             let mut table = self.load_table().await?;
             self.preflight(&table).await?;
             let mut credentials = self.credentials_of(&table);
-            let steps = {
-                let metadata = table.metadata();
-                let snapshots: Vec<SnapshotInfo> =
-                    metadata.snapshots().map(|s| SnapshotInfo::from(s.as_ref())).collect();
-                let bookmark = *self.bookmark.lock().expect("bookmark lock");
-                plan(&opts, &snapshots, metadata.current_snapshot_id(), bookmark)?
-            };
-            // Checked for every step before the first page.
-            for step in &steps {
-                if let Step::Full { snapshot_id, .. } | Step::Append(snapshot_id) = step {
-                    let schema = Self::snapshot_schema(&table, *snapshot_id)?;
-                    ensure_no_variant_projected(&schema, &self.config.columns)?;
-                }
-            }
+            let steps = self.read_plan(&table)?;
 
             for step in steps {
                 let (snapshot_id, incremental, checkpoint) = match step {
@@ -689,46 +687,18 @@ impl faucet_core::Source for IcebergSource {
                 e.to_string(),
                 "Verify the catalog settings and that `table` exists.",
             ),
-            Ok(Ok(table)) => {
-                let schema = table.metadata().current_schema();
-                let missing: Vec<&String> = self
-                    .config
-                    .columns
-                    .iter()
-                    .filter(|c| schema.field_by_name(c).is_none())
-                    .collect();
-                let filter = self
-                    .filter
-                    .as_ref()
-                    .map(|e| filter::to_predicate(e, schema))
-                    .transpose();
-                match (missing.is_empty(), filter) {
-                    (false, _) => Probe::fail_hint(
-                        "table",
-                        started.elapsed(),
-                        format!("iceberg: `columns` not in the table schema: {missing:?}"),
-                        "Fix the projection in `columns`.",
-                    ),
-                    (true, Err(e)) => Probe::fail_hint(
-                        "table",
-                        started.elapsed(),
-                        e.to_string(),
-                        "Fix the `filter` expression.",
-                    ),
-                    (true, Ok(_)) => match self.readable_schema(&table) {
-                        Err(e) => Probe::fail_hint(
-                            "table",
-                            started.elapsed(),
-                            e.to_string(),
-                            "List the columns to read in `columns`.",
-                        ),
-                        Ok(()) => {
-                            loaded = Some(table.clone());
-                            Probe::pass("table", started.elapsed())
-                        }
-                    },
+            Ok(Ok(table)) => match self.check_read_plan(&table) {
+                Err(e) => Probe::fail_hint(
+                    "table",
+                    started.elapsed(),
+                    e.to_string(),
+                    "Verify the snapshot selection, `columns`, and `filter`.",
+                ),
+                Ok(()) => {
+                    loaded = Some(table);
+                    Probe::pass("table", started.elapsed())
                 }
-            }
+            },
         };
         let mut report = CheckReport::single(probe);
         if let Some(table) = loaded {
