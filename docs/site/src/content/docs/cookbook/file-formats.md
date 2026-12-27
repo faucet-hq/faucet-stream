@@ -544,6 +544,11 @@ replace. The
 format × option matrix that pins the local sink runs against MinIO,
 fake-gcs-server, Azurite and an SFTP server too.
 
+When appending to a single gzip or Zstandard JSON Lines or raw-text object,
+Faucet streams through the existing compressed data before publishing. Every
+member or frame must decode successfully, and nonempty decoded output must end
+in a newline. A validation failure leaves the existing object intact.
+
 When appending to a single uncompressed object, raw text and complete JSON
 records are preserved if the existing object has no final newline. Faucet adds
 the separator before writing new records. It drops a final JSON record only

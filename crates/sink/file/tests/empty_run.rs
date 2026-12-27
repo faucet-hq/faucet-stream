@@ -164,3 +164,48 @@ async fn malformed_append_tail_keeps_the_bookmark_until_output_is_repaired() {
         json!(2)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compressed_append_only_checkpoints_after_validation() {
+    use faucet_core::compression::{Compression, compress_buf, wrap_sync_reader};
+    use faucet_core::{MemoryStateStore, StateStore};
+    use std::io::Read as _;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.jsonl.gz");
+    let cfg = json!({ "path": path, "if_exists": "append" });
+    let store = Arc::new(MemoryStateStore::new());
+    store.put("append-page", &json!(1)).await.unwrap();
+
+    let valid = compress_buf(b"{\"id\":1}\n", Compression::Gzip).unwrap();
+    let incomplete = &valid[..valid.len() - 1];
+    std::fs::write(&path, incomplete).unwrap();
+    let sink = FileSink::new(serde_json::from_value(cfg.clone()).unwrap()).unwrap();
+    let error = Pipeline::new(&AppendPage, &sink)
+        .with_state_store(store.clone())
+        .run()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("invalid Gzip stream"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), incomplete);
+    assert_eq!(store.get("append-page").await.unwrap(), Some(json!(1)));
+
+    std::fs::write(&path, valid).unwrap();
+    let sink = FileSink::new(serde_json::from_value(cfg).unwrap()).unwrap();
+    Pipeline::new(&AppendPage, &sink)
+        .with_state_store(store.clone())
+        .run()
+        .await
+        .unwrap();
+    let mut decoded = String::new();
+    wrap_sync_reader(std::fs::File::open(&path).unwrap(), Compression::Gzip)
+        .read_to_string(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, "{\"id\":1}\n{\"id\":2}\n");
+    let checkpoint = store.get("append-page").await.unwrap().unwrap();
+    assert_eq!(
+        faucet_core::state_version::StoredState::parse(&checkpoint).data,
+        json!(2)
+    );
+}

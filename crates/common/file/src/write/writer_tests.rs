@@ -1364,6 +1364,128 @@ mod in_place {
         assert_eq!(text.lines().count(), 6);
     }
 
+    #[tokio::test]
+    async fn compressed_append_preserves_existing_members() {
+        use faucet_core::compression::{compress_buf, wrap_sync_reader};
+        use std::io::Read as _;
+
+        for (codec, name) in [
+            (Compression::Gzip, "out.jsonl.gz"),
+            (Compression::Zstd, "out.jsonl.zst"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let output = dir.path().join(name);
+            let stored = [
+                compress_buf(b"{\"i\":7}\n", codec).unwrap(),
+                compress_buf(b"", codec).unwrap(),
+                compress_buf(b"{\"i\":8}\n", codec).unwrap(),
+            ]
+            .concat();
+            std::fs::write(&output, &stored).unwrap();
+
+            let mut settings = WriteSettings::new(FileFormat::JsonLines, codec);
+            settings.if_exists = IfExists::Append;
+            let writer = local(dir.path(), name, settings);
+            for value in [9, 10] {
+                writer.write_rows(&[json!({"i": value})]).await.unwrap();
+                writer.flush().await.unwrap();
+            }
+
+            let published = std::fs::read(output).unwrap();
+            assert!(published.starts_with(&stored));
+            let mut decoded = String::new();
+            wrap_sync_reader(published.as_slice(), codec)
+                .read_to_string(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, "{\"i\":7}\n{\"i\":8}\n{\"i\":9}\n{\"i\":10}\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn compressed_append_rejects_unreadable_or_unterminated_output() {
+        use faucet_core::compression::compress_buf;
+
+        for (codec, other, name) in [
+            (Compression::Gzip, Compression::Zstd, "out.jsonl.gz"),
+            (Compression::Zstd, Compression::Gzip, "out.jsonl.zst"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let output = dir.path().join(name);
+            let good = compress_buf(b"{\"i\":7}\n", codec).unwrap();
+            let mut damaged = good.clone();
+            damaged.extend_from_slice(&good[..good.len() - 1]);
+            let mut cases = vec![
+                (Vec::new(), "no compressed member or frame"),
+                (b"x".to_vec(), "invalid"),
+                (compress_buf(b"{}\n", other).unwrap(), "invalid"),
+                (damaged, "invalid"),
+                (compress_buf(b"{}", codec).unwrap(), "no final newline"),
+            ];
+            if codec == Compression::Gzip {
+                let mut bad_checksum = good.clone();
+                let crc = bad_checksum.len() - 8;
+                bad_checksum[crc] ^= 1;
+                cases.push((bad_checksum, "invalid"));
+            }
+            let mut settings = WriteSettings::new(FileFormat::JsonLines, codec);
+            settings.if_exists = IfExists::Append;
+            for (stored, reason) in cases {
+                std::fs::write(&output, &stored).unwrap();
+                let writer = local(dir.path(), name, settings.clone());
+                writer.write_rows(&rows(1)).await.unwrap();
+                let error = writer.flush().await.unwrap_err();
+                assert!(matches!(&error, FaucetError::Sink(_)), "{error}");
+                assert!(error.to_string().contains(reason), "{error}");
+                assert_eq!(std::fs::read(&output).unwrap(), stored);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compressed_append_remote_fetch_and_validation_precede_publication() {
+        use faucet_core::compression::{compress_buf, wrap_sync_reader};
+        use std::io::Read as _;
+
+        let mem = Arc::new(Mem::default());
+        let name = "out.jsonl.gz";
+        let key = "pre/out.jsonl.gz";
+        let codec = Compression::Gzip;
+        let mut settings = WriteSettings::new(FileFormat::JsonLines, codec);
+        settings.if_exists = IfExists::Append;
+        let existing = compress_buf(b"{\"i\":7}\n", codec).unwrap();
+        let short = existing[..existing.len() - 1].to_vec();
+        for (stored, deny_fetch, reason) in [
+            (&existing, true, "download refused"),
+            (&short, false, "invalid Gzip stream"),
+        ] {
+            mem.objects
+                .lock()
+                .unwrap()
+                .insert(key.into(), stored.to_vec());
+            *mem.fail_download_key.lock().unwrap() = deny_fetch.then(|| key.to_string());
+            let writer = remote(&mem, Some(name), settings.clone(), 1);
+            writer.write_rows(&rows(1)).await.unwrap();
+            let error = writer.flush().await.unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(&mem.objects.lock().unwrap()[key], stored);
+        }
+
+        mem.objects
+            .lock()
+            .unwrap()
+            .insert(key.into(), existing.clone());
+        let writer = remote(&mem, Some(name), settings, 1);
+        writer.write_rows(&rows(1)).await.unwrap();
+        writer.flush().await.unwrap();
+        let published = mem.objects.lock().unwrap()[key].clone();
+        assert!(published.starts_with(&existing));
+        let mut decoded = String::new();
+        wrap_sync_reader(published.as_slice(), codec)
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, "{\"i\":7}\n{\"i\":0}\n");
+    }
+
     /// #862 M-088: a compressed file is renamed into place on every flush,
     /// never appended to, so a crash cannot leave a torn member in it.
     #[cfg(unix)]

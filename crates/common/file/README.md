@@ -41,6 +41,12 @@ CSV output is published after the writer accepts rows for that part. If a
 write is rejected before it accepts any rows, the cleanup flush leaves any
 existing file at that path intact.
 
+Appending to one gzip or Zstandard JSON Lines or raw-text output streams the
+existing output through its configured decoder before publication. Every member
+or frame must decode successfully, and nonempty decoded output must end in a
+newline. After validation, the writer preserves the existing compressed bytes
+and adds the new member or frame.
+
 Appending to one uncompressed JSON Lines or raw-text file preserves complete
 records missing their final newline. Only a provably incomplete final JSON
 record is removed. Malformed data encountered during validation is left intact

@@ -82,6 +82,11 @@ line. Pretty JSON scans the file in order. Each checked record can be at most
 8 MiB. A compressed (`.gz` / `.zst`) file is never appended to in place — a
 torn gzip/zstd member would hide every member after it — so, like the other
 formats, it is rewritten whole and renamed into place to continue it.
+
+For fixed-name append of compressed JSON Lines or raw text, each flush validates every existing member
+or frame and requires a final newline when the decoded output contains data.
+An invalid stream leaves the existing output intact.
+
 Rewriting a file whole to continue it means a long run with frequent flushes into one file costs
 time and I/O that grow with the square of its size — the sink warns once per
 file, `faucet validate` / `run` warn at load when a source that bookmarks every

@@ -763,28 +763,40 @@ impl FileWriter {
             return self.backend.settle().await;
         }
         self.backend.fetch(area, &name, &old).await?;
-        let joined = blocking(|| {
-            super::encode::refuse_encrypted(&old, &label, plain)?;
+        let joined = async {
+            blocking(|| super::encode::refuse_encrypted(&old, &label, plain))?;
             if plain {
-                super::encode::prepare_plain_append(&old, &label, format, pretty)?;
+                blocking(|| super::encode::prepare_plain_append(&old, &label, format, pretty))?;
+            } else {
+                let ctx = self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                ctx.with_roundtrip_metering(false)
+                    .call_once(
+                        "validate compressed append",
+                        validate_compressed_append(&old, &label, self.settings.codec),
+                    )
+                    .await?;
             }
-            let mut out = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&old)
-                .map_err(|e| super::layout::io_err("opening", &old, e))?;
-            let mut src =
-                std::fs::File::open(&tmp).map_err(|e| super::layout::io_err("opening", &tmp, e))?;
-            std::io::copy(&mut src, &mut out)
-                .map_err(|e| super::layout::io_err("appending to", &old, e))?;
-            Ok::<_, FaucetError>(())
-        });
+            blocking(|| {
+                let mut out = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&old)
+                    .map_err(|e| super::layout::io_err("opening", &old, e))?;
+                let mut src = std::fs::File::open(&tmp)
+                    .map_err(|e| super::layout::io_err("opening", &tmp, e))?;
+                std::io::copy(&mut src, &mut out)
+                    .map_err(|e| super::layout::io_err("appending to", &old, e))?;
+                Ok::<_, FaucetError>(())
+            })
+        }
+        .await;
         if let Err(e) = joined {
-            let _ = std::fs::remove_file(&old);
+            remove_fetched(&old);
             return Err(e);
         }
-        let _ = std::fs::remove_file(&tmp);
         self.backend.publish(&old, area, &name).await?;
-        self.backend.settle().await
+        self.backend.settle().await?;
+        remove_fetched(&tmp);
+        Ok(())
     }
 
     /// A local copy of the published file when the next write continues it.
@@ -1800,6 +1812,45 @@ struct Rebase {
     tmp: PathBuf,
     label: String,
     old: PathBuf,
+}
+
+async fn validate_compressed_append(
+    path: &Path,
+    label: &str,
+    codec: Compression,
+) -> Result<(), FaucetError> {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let invalid = |reason: &dyn std::fmt::Display| {
+        FaucetError::Sink(format!(
+            "file sink: cannot append to '{label}': invalid {codec:?} stream: {reason}"
+        ))
+    };
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| super::layout::io_err("opening", path, e))?;
+    let mut raw = BufReader::with_capacity(faucet_core::file_format::READ_BUFFER_BYTES, file);
+    if raw.fill_buf().await.map_err(|e| invalid(&e))?.is_empty() {
+        return Err(invalid(&"no compressed member or frame"));
+    }
+    let mut decoded = faucet_core::compression::wrap_async_reader(raw, codec);
+    let mut last = None;
+    loop {
+        let bytes = decoded.fill_buf().await.map_err(|e| invalid(&e))?;
+        let Some(&byte) = bytes.last() else {
+            break;
+        };
+        last = Some(byte);
+        let len = bytes.len();
+        decoded.consume(len);
+        tokio::task::consume_budget().await;
+    }
+    if last.is_some_and(|byte| byte != b'\n') {
+        return Err(FaucetError::Sink(format!(
+            "file sink: cannot append to '{label}': the decoded stream has no final newline"
+        )));
+    }
+    Ok(())
 }
 
 /// The `wall=` second a claim was written.

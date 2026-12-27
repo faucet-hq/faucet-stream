@@ -939,6 +939,7 @@ pub(crate) mod tests {
     pub(crate) struct Mem {
         pub objects: Mutex<BTreeMap<String, Vec<u8>>>,
         pub fail_upload: AtomicBool,
+        pub fail_download_key: Mutex<Option<String>>,
         pub fail_key: Mutex<Option<String>>,
         pub fail_rename_key: Mutex<Option<String>>,
         pub panic_key: Mutex<Option<String>>,
@@ -1018,6 +1019,9 @@ pub(crate) mod tests {
             Ok(self.objects.lock().unwrap().contains_key(key))
         }
         async fn download(&self, key: &str, to: &Path) -> Result<(), FaucetError> {
+            if self.fail_download_key.lock().unwrap().as_deref() == Some(key) {
+                return Err(FaucetError::Sink("download refused".into()));
+            }
             let body = self.objects.lock().unwrap().get(key).cloned();
             let body = body.ok_or_else(|| FaucetError::Sink(format!("missing {key}")))?;
             std::fs::write(to, body).map_err(io)
