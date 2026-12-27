@@ -37,6 +37,10 @@ rest, `{part}` rollover by records or bytes, `if_exists: replace | append |
 error`, the `write_mode: overwrite` swap, CSV headers written when a file is
 published, and Parquet schema inference, widening or an explicit schema.
 Parquet integer columns refuse fractional floats and decimals on both write paths.
+CSV output is published after the writer accepts rows for that part. If a
+write is rejected before it accepts any rows, the cleanup flush leaves any
+existing file at that path intact.
+
 Appending to a stored CSV file reads it back first; a stored file larger than
 2 GiB (compressed or once decompressed), or with a record longer than 256 MiB,
 is refused instead of read into memory — add `{part}` to start new files.

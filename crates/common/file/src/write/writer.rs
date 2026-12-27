@@ -850,11 +850,10 @@ impl FileWriter {
             remove_fetched(p);
         }
         match result {
-            Ok(()) => {}
+            Ok(()) => cur.has_accepted_rows = true,
             Err(Failure::Clean(e)) => return Err(e),
             Err(Failure::Dirty(e)) => return Err(self.lose(st, call, e).await),
         }
-        let cur = st.current.as_mut().expect("a file is open");
         let parts = cur.take_parts();
         if !parts.is_empty()
             && let Err(e) = self.put_parts(cur, parts).await
@@ -878,6 +877,9 @@ impl FileWriter {
     /// Publish `f` so it holds everything written so far. `keep` keeps a
     /// local copy to continue from.
     async fn publish_file(&self, f: &mut OpenFile, keep: bool) -> Result<(), FaucetError> {
+        if !f.has_accepted_rows {
+            return Ok(());
+        }
         let ctx = self.ctx();
         match blocking(|| f.close(&ctx))? {
             Closed::Nothing => {}
@@ -1067,7 +1069,10 @@ impl FileWriter {
     /// upload fails the batch that wrote it (and a DLQ receives the right
     /// rows) rather than a later one.
     async fn end_of_write(&self, st: &mut State, call: u64) -> Result<(), FaucetError> {
-        if self.settings.object_per_write && self.template.numbered() && st.current.is_some() {
+        if self.settings.object_per_write
+            && self.template.numbered()
+            && st.current.as_ref().is_some_and(|f| f.has_accepted_rows)
+        {
             self.roll(st, call).await?;
         }
         let at_risk = std::mem::take(&mut st.pending_at_risk);
@@ -1089,7 +1094,7 @@ impl FileWriter {
         st.check()?;
         let call = st.call + 1;
         if self.settings.object_per_flush && self.template.numbered() {
-            if st.current.is_some() {
+            if st.current.as_ref().is_some_and(|f| f.has_accepted_rows) {
                 self.roll(st, call).await?;
             }
         } else if let Some(mut f) = st.current.take() {
@@ -1130,7 +1135,8 @@ impl FileWriter {
             return Ok(());
         }
         let st = self.state.lock().await;
-        let first_unwritten = match (st.next_part, st.current.is_some()) {
+        let has_current_output = st.current.as_ref().is_some_and(|f| f.has_accepted_rows);
+        let first_unwritten = match (st.next_part, has_current_output) {
             (0, _) => 1,
             (n, true) => n + 1,
             (n, false) => n,

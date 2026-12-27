@@ -507,6 +507,7 @@ pub(crate) struct OpenFile {
     pub tmp: PathBuf,
     /// Records in the file, including any carried over from an existing file.
     pub records: usize,
+    pub has_accepted_rows: bool,
     /// Estimated size: the records' JSON length, before compression.
     pub bytes: usize,
     enc: Enc,
@@ -557,6 +558,7 @@ impl OpenFile {
             label,
             tmp,
             records: 0,
+            has_accepted_rows: false,
             bytes: 0,
             published: false,
             prev: None,

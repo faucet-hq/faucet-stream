@@ -85,3 +85,21 @@ async fn failed_and_cancelled_runs_and_append_mode_keep_files() {
     assert!(run(append, rows(0), None).await);
     assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
 }
+
+#[cfg(feature = "file-format-csv")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_first_csv_page_preserves_existing_output_on_unwind() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.csv");
+    let cfg = json!({ "path": path });
+    std::fs::write(&path, b"id\nold\n").unwrap();
+
+    let sink = FileSink::new(serde_json::from_value(cfg.clone()).unwrap()).unwrap();
+    let source = Rows(Ok(vec![json!(42)]));
+    let error = Pipeline::new(&source, &sink).run().await.unwrap_err();
+    assert!(error.to_string().contains("is not an object"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"id\nold\n");
+
+    assert!(run(cfg, rows(0), None).await);
+    assert!(!path.exists());
+}

@@ -315,3 +315,45 @@ async fn csv_append_refuses_ambiguous_existing_columns() {
         "id,,new\n1,a,\n2,,v\n",
     );
 }
+
+#[cfg(feature = "file-format-csv")]
+#[tokio::test]
+async fn csv_flush_keeps_accepted_rows_after_a_clean_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.csv");
+    let writer = sink(json!({"path": output, "if_exists": "error"}));
+
+    assert!(writer.write_batch(&[json!(42)]).await.is_err());
+    writer.flush().await.unwrap();
+    assert!(!output.exists());
+
+    assert_eq!(writer.write_batch(&rows(1, 1)).await.unwrap(), 1);
+    assert!(writer.write_batch(&[json!(42)]).await.is_err());
+    writer.flush().await.unwrap();
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "n\n1\n");
+}
+
+#[cfg(feature = "file-format-csv")]
+#[tokio::test]
+async fn csv_numbered_append_reuses_the_claimed_part_after_a_clean_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = sink(json!({
+        "path": dir.path().join("out-{part}.csv"),
+        "if_exists": "append",
+        "max_records_per_file": 1
+    }));
+    let first = dir.path().join("out-00001.csv");
+    let second = dir.path().join("out-00002.csv");
+    let third = dir.path().join("out-00003.csv");
+
+    assert_eq!(writer.write_batch(&rows(1, 1)).await.unwrap(), 1);
+    assert!(writer.write_batch(&[json!(42)]).await.is_err());
+    writer.flush().await.unwrap();
+    assert_eq!(std::fs::read_to_string(first).unwrap(), "n\n1\n");
+    assert!(!second.exists());
+
+    assert_eq!(writer.write_batch(&rows(2, 1)).await.unwrap(), 1);
+    writer.flush().await.unwrap();
+    assert_eq!(std::fs::read_to_string(second).unwrap(), "n\n2\n");
+    assert!(!third.exists());
+}

@@ -1123,6 +1123,25 @@ async fn error_if_exists_and_append_numbering() {
     w.discard().await;
 }
 
+#[cfg(feature = "file-format-csv")]
+#[tokio::test]
+async fn numbered_csv_flush_leaves_the_claimed_part_available_after_a_clean_rejection() {
+    let mem = Arc::new(Mem::default());
+    let mut settings = WriteSettings::new(FileFormat::Csv, Compression::None);
+    settings.if_exists = IfExists::Append;
+    settings.object_per_flush = true;
+    let writer = remote(&mem, Some("p-{part}.csv"), settings, 1);
+
+    assert!(writer.write_rows(&[json!(42)]).await.is_err());
+    writer.flush().await.unwrap();
+    assert!(output_keys(&mem).is_empty());
+
+    assert_eq!(writer.write_rows(&rows(1)).await.unwrap(), 1);
+    writer.flush().await.unwrap();
+    assert_eq!(output_keys(&mem), ["pre/p-00001.csv"]);
+    assert_eq!(mem.text("pre/p-00001.csv"), "i\n0\n");
+}
+
 /// #789 FILE-06: a store whose uploads go through a temporary name has the
 /// stale ones of this output removed when a run starts; others are kept.
 #[tokio::test]
