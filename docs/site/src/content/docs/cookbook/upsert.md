@@ -424,16 +424,17 @@ holding the lock delays the next commit by about two minutes. S3-compatible
 stores must honour `If-None-Match: *` for this; the sink warns once when one
 does not.
 
-Staging a crashed run left behind is cleaned up by a later run of the same
-table, with one rule: a run drops another run's staging only once that run's
-token is more than 7 days old, because a younger one may still be in use (a
-token stamped ahead of the dropping host's clock counts as in use). Should a
+For table sinks that clean up crashed staging, a later run drops another
+run's staging only once that run's token is more than 7 days old. A token
+stamped ahead of the dropping host's clock counts as in use. Should a
 run that is still going lose its staging anyway, the SQL sinks' next write
 fails rather than re-creating the staging from that page, so its commit never
-swaps in a partial table. It
-also drops the untokened staging (`<table>__faucet_ovw`, the untokened marker
-alias, the untokened `.faucet-overwrite-…` area) an earlier release left. On the
-file sinks a move into place that another run's commit recorded and stopped
+swaps in a partial table. These sinks also drop the untokened staging an
+earlier release left.
+
+File sinks preserve other runs' uncommitted staging, including the untokened
+area. An old token alone gives no evidence that its staging is safe to delete.
+A move into place that another run's commit recorded and stopped
 half-way is finished first, so the output never stays part old, part new — at
 once when that commit failed, or once its marker is an hour old when its process
 was killed mid-move; only the newest such move is finished, and the last

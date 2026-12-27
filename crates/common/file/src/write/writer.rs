@@ -286,6 +286,7 @@ struct State {
     call: u64,
     /// Why the writer can no longer be used.
     poisoned: Option<String>,
+    interrupted: bool,
     /// Whether a publish not yet settled carries data a caller was already
     /// told was written.
     pending_at_risk: bool,
@@ -296,6 +297,11 @@ struct State {
 
 impl State {
     fn check(&self) -> Result<(), FaucetError> {
+        if self.interrupted {
+            return Err(FaucetError::Sink(
+                "file sink: a write or flush was interrupted; this writer cannot continue".into(),
+            ));
+        }
         match &self.poisoned {
             Some(why) => Err(FaucetError::Sink(why.clone())),
             None => Ok(()),
@@ -433,30 +439,6 @@ impl FileWriter {
             return Err(FaucetError::Config(
                 "file sink: already joined another overwrite run".into(),
             ));
-        }
-        Ok(())
-    }
-
-    /// At a tokened begin: drop the untokened swap area (an earlier
-    /// release's, or a run's without a token) and every tokened one another
-    /// run abandoned ([`faucet_core::idempotency::overwrite_run_abandoned`]).
-    /// A live run's area and this run's own are never touched. A move such an
-    /// area recorded was finished first by
-    /// [`finish_other_runs_moves`](Self::finish_other_runs_moves).
-    async fn sweep_swap_areas(&self) -> Result<(), FaucetError> {
-        let Some(own) = self.overwrite_run.get() else {
-            return Ok(());
-        };
-        self.backend.drop_swap_run(None).await?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        for token in self.backend.swap_runs().await? {
-            if faucet_core::idempotency::overwrite_run_abandoned(&token, Some(own), now) {
-                tracing::warn!(run = %token, "file sink: dropping an overwrite swap area an earlier run abandoned");
-                self.backend.drop_swap_run(Some(&token)).await?;
-            }
         }
         Ok(())
     }
@@ -855,6 +837,7 @@ impl FileWriter {
             }
         }
         let existing = self.existing_copy(need).await?;
+        st.interrupted = true;
         let cur = st.current.as_mut().expect("a file is open");
         let ctx = self.ctx();
         let result = blocking(|| op(cur, &ctx, existing.as_deref()));
@@ -952,12 +935,12 @@ impl FileWriter {
 
     /// Publish the open file and move to the next part.
     async fn roll(&self, st: &mut State, call: u64) -> Result<(), FaucetError> {
-        if let Some(mut f) = st.current.take() {
+        if let Some(f) = st.current.as_mut() {
             let at_risk = f.at_risk(call);
-            match self.publish_file(&mut f, false).await {
+            match self.publish_file(f, false).await {
                 Ok(()) => {
                     st.pending_at_risk |= at_risk;
-                    f.discard();
+                    st.current.take().expect("published above").discard();
                 }
                 Err(e) => {
                     // The error may be an earlier file's background upload,
@@ -965,7 +948,6 @@ impl FileWriter {
                     if st.pending_at_risk {
                         st.poison("an earlier upload", &e);
                     }
-                    st.current = Some(f);
                     return Err(self.lose(st, call, e).await);
                 }
             }
@@ -978,15 +960,21 @@ impl FileWriter {
 impl FileWriter {
     /// Write `rows`, rolling to a new file whenever a cap is reached.
     pub async fn write_rows(&self, rows: &[Value]) -> Result<usize, FaucetError> {
-        let mut guard = self.state.lock().await;
-        let st = &mut *guard;
+        let mut st = self.state.lock().await;
         st.check()?;
+        let result = self.write_rows_inner(&mut st, rows).await;
+        st.interrupted = false;
+        result
+    }
+
+    async fn write_rows_inner(&self, st: &mut State, rows: &[Value]) -> Result<usize, FaucetError> {
         st.call += 1;
         let call = st.call;
         let track_bytes = self.settings.max_bytes_per_file.is_some();
         let mut i = 0;
         while i < rows.len() {
             if st.current.is_none() {
+                st.interrupted = true;
                 self.open_next(st, call).await?;
             }
             let cur = st.current.as_ref().expect("opened above");
@@ -1030,19 +1018,30 @@ impl FileWriter {
         &self,
         batch: &arrow::array::RecordBatch,
     ) -> Result<usize, FaucetError> {
+        let mut st = self.state.lock().await;
+        st.check()?;
+        let result = self.write_batch_inner(&mut st, batch).await;
+        st.interrupted = false;
+        result
+    }
+
+    #[cfg(feature = "file-format-parquet")]
+    async fn write_batch_inner(
+        &self,
+        st: &mut State,
+        batch: &arrow::array::RecordBatch,
+    ) -> Result<usize, FaucetError> {
         let rows = batch.num_rows();
         if rows == 0 {
             return Ok(0);
         }
         let per_row = batch.get_array_memory_size().div_ceil(rows);
-        let mut guard = self.state.lock().await;
-        let st = &mut *guard;
-        st.check()?;
         st.call += 1;
         let call = st.call;
         let mut offset = 0;
         while offset < rows {
             if st.current.is_none() {
+                st.interrupted = true;
                 self.open_next(st, call).await?;
             }
             let cur = st.current.as_ref().expect("opened above");
@@ -1087,8 +1086,10 @@ impl FileWriter {
         {
             self.roll(st, call).await?;
         }
+        st.interrupted = true;
+        let settled = self.backend.settle().await;
         let at_risk = std::mem::take(&mut st.pending_at_risk);
-        if let Err(e) = self.backend.settle().await {
+        if let Err(e) = settled {
             if at_risk {
                 st.poison("an upload", &e);
             }
@@ -1101,27 +1102,32 @@ impl FileWriter {
     /// until every file closed earlier has landed too. A failure poisons the
     /// writer: everything unpublished was already reported as written.
     pub async fn flush(&self) -> Result<(), FaucetError> {
-        let mut guard = self.state.lock().await;
-        let st = &mut *guard;
+        let mut st = self.state.lock().await;
         st.check()?;
+        st.interrupted = true;
+        let result = self.flush_inner(&mut st).await;
+        st.interrupted = false;
+        result
+    }
+
+    async fn flush_inner(&self, st: &mut State) -> Result<(), FaucetError> {
         let call = st.call + 1;
         if self.settings.object_per_flush && self.template.numbered() {
             if st.current.as_ref().is_some_and(|f| f.has_accepted_rows) {
                 self.roll(st, call).await?;
             }
-        } else if let Some(mut f) = st.current.take() {
+        } else if let Some(f) = st.current.as_mut() {
             let keep = self.backend.local_path(f.area, &f.name).is_none();
-            let published = self.publish_file(&mut f, keep).await;
-            st.current = Some(f);
-            if let Err(e) = published {
+            if let Err(e) = self.publish_file(f, keep).await {
                 if st.pending_at_risk {
                     st.poison("an earlier upload", &e);
                 }
                 return Err(self.lose(st, call, e).await);
             }
         }
+        let settled = self.backend.settle().await;
         st.pending_at_risk = false;
-        if let Err(e) = self.backend.settle().await {
+        if let Err(e) = settled {
             st.poison("an upload", &e);
             return Err(e);
         }
@@ -1132,7 +1138,11 @@ impl FileWriter {
     /// template's files the run did not write (parts left by a longer
     /// earlier run). Skipped when the template's names are unique to the run.
     pub async fn complete(&self) -> Result<(), FaucetError> {
-        let hold = self.state.lock().await.append_hold.take();
+        let hold = {
+            let mut st = self.state.lock().await;
+            st.check()?;
+            st.append_hold.take()
+        };
         if let Some(g) = hold {
             g.release().await;
         }
@@ -1185,7 +1195,6 @@ impl FileWriter {
             recovered?;
         }
         self.clear_swap().await?;
-        self.sweep_swap_areas().await?;
         self.backend.prepare(Area::Swap).await?;
         self.put_marker(SWAP_MARKER, "").await
     }
@@ -1197,6 +1206,7 @@ impl FileWriter {
     /// commit of the same output finished first, which the commit ledger
     /// records.
     pub async fn commit_overwrite(&self) -> Result<(), FaucetError> {
+        self.state.lock().await.check()?;
         self.backend.settle().await?;
         let wait = self.lock_timings().wait_max;
         let guard = match self.lock(Purpose::Commit, wait).await? {

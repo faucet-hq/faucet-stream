@@ -5,7 +5,9 @@ use crate::write::LocalBackend;
 use crate::write::remote::tests::{Mem, MemParts};
 use crate::write::{RemoteBackend, object_layout};
 use serde_json::json;
+use std::future::Future;
 use std::sync::atomic::Ordering::SeqCst;
+use std::task::{Context, Waker};
 
 /// Lock timings that keep holders alive for 30s and let contended waiters wait
 /// cleanly across instrumentation pauses.
@@ -173,6 +175,125 @@ async fn a_failed_flush_poisons_the_writer() {
     assert!(e.contains("cannot continue"), "{e}");
     let e = w.flush().await.unwrap_err().to_string();
     assert!(e.contains("cannot continue"), "{e}");
+}
+
+fn interrupt_pending(operation: impl Future) {
+    let mut operation = std::pin::pin!(operation);
+    assert!(
+        operation
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+}
+
+async fn assert_interrupted(w: &FileWriter) {
+    for result in [
+        w.flush().await,
+        w.write_rows(&rows(1)).await.map(|_| ()),
+        w.complete().await,
+    ] {
+        assert!(matches!(result, Err(FaucetError::Sink(e)) if e.contains("was interrupted")));
+    }
+}
+
+#[tokio::test]
+async fn interrupted_fixed_flush_refuses_to_republish() {
+    let mem = Arc::new(Mem::default());
+    let w = remote(&mem, Some("out.jsonl"), jsonl(), 1);
+    w.write_rows(&rows(1)).await.unwrap();
+    mem.delay_ms.store(60_000, SeqCst);
+    interrupt_pending(w.flush());
+    assert_eq!(mem.now.load(SeqCst), 1);
+    assert!(w.state.lock().await.current.is_some());
+    mem.delay_ms.store(0, SeqCst);
+    assert_interrupted(&w).await;
+    assert!(mem.keys().is_empty());
+}
+
+#[tokio::test]
+async fn interrupted_numbered_roll_retains_the_current_file() {
+    let mem = Arc::new(Mem::default());
+    let mut settings = jsonl();
+    settings.max_records_per_file = Some(2);
+    let w = remote(&mem, Some("o/"), settings, 1);
+    w.write_rows(&rows(1)).await.unwrap();
+    mem.delay_ms.store(60_000, SeqCst);
+    interrupt_pending(w.write_rows(&rows(1)));
+    assert_eq!(mem.now.load(SeqCst), 1);
+    assert!(w.state.lock().await.current.is_some());
+    mem.delay_ms.store(0, SeqCst);
+    assert_interrupted(&w).await;
+    assert!(mem.keys().is_empty());
+}
+
+#[tokio::test]
+async fn interrupted_settlement_keeps_risk_for_an_admitted_rollover() {
+    let mem = Arc::new(Mem::default());
+    let mut settings = jsonl();
+    settings.max_records_per_file = Some(2);
+    let w = remote(&mem, Some("o/"), settings, 2);
+    w.write_rows(&rows(1)).await.unwrap();
+    interrupt_pending(w.write_rows(&rows(1)));
+    {
+        let state = w.state.lock().await;
+        assert!(state.current.is_none());
+        assert!(state.pending_at_risk);
+    }
+    assert_interrupted(&w).await;
+    w.backend.settle().await.unwrap();
+    assert_eq!(mem.keys(), ["pre/o/part-00001.jsonl"]);
+    assert_eq!(mem.text("pre/o/part-00001.jsonl"), "{\"i\":0}\n{\"i\":0}\n");
+    assert_interrupted(&w).await;
+}
+
+#[tokio::test]
+async fn interrupted_multipart_flush_refuses_to_restart_the_upload() {
+    let mem = Arc::new(Mem::default());
+    let settings = jsonl();
+    let (base, template) = object_layout(
+        "pre/",
+        Some("out.jsonl"),
+        ".jsonl",
+        settings.format,
+        settings.codec,
+        false,
+    )
+    .unwrap();
+    let backend = RemoteBackend::new(mem.clone(), base, &template, None)
+        .unwrap()
+        .with_upload_concurrency(4)
+        .with_multipart(Arc::new(MemParts {
+            mem: mem.clone(),
+            size: 8,
+        }));
+    let w = FileWriter::new(settings, template, Arc::new(backend)).unwrap();
+    w.write_rows(&rows(2)).await.unwrap();
+    interrupt_pending(w.flush());
+    assert!(
+        w.state
+            .lock()
+            .await
+            .current
+            .as_ref()
+            .unwrap()
+            .stream
+            .is_none()
+    );
+    assert_interrupted(&w).await;
+    assert!(mem.keys().is_empty());
+}
+
+#[tokio::test]
+async fn interrupted_mutex_wait_leaves_the_writer_usable() {
+    let mem = Arc::new(Mem::default());
+    let w = remote(&mem, Some("out.jsonl"), jsonl(), 1);
+    let state = w.state.lock().await;
+    interrupt_pending(w.flush());
+    drop(state);
+    w.write_rows(&rows(1)).await.unwrap();
+    w.flush().await.unwrap();
+    assert_eq!(mem.text("pre/out.jsonl"), "{\"i\":0}\n");
 }
 
 /// #783 C1: a rollover whose publish fails loses the records of earlier
@@ -1763,19 +1884,12 @@ async fn an_encrypted_headerless_csv_keeps_its_column_order_after_a_flush() {
 
 /// Two overwrite runs of one remote output at once: each run's begin, writer
 /// and commit instances share its run token and swap area, so neither begin
-/// drops the other's files and each commit moves in only its own. A tokened
-/// begin drops the untokened area and an area a run abandoned a day ago.
+/// drops the other's files and each commit moves in only its own.
 #[tokio::test]
 async fn concurrent_remote_overwrite_runs_keep_their_own_files() {
     use faucet_core::idempotency::new_overwrite_run_token;
     let mem = Arc::new(Mem::default());
     let tag = overwrite_remote(&mem).template().swap_dir_name();
-    for key in [
-        format!("pre/d/{tag}/part-00001.jsonl"),
-        format!("pre/d/{tag}.run-10000000aaaaaa/part-00001.jsonl"),
-    ] {
-        mem.objects.lock().unwrap().insert(key, b"stale\n".to_vec());
-    }
     let run = |token: &str| {
         let w = overwrite_remote(&mem);
         w.join_overwrite_run(token).unwrap();
@@ -1784,13 +1898,6 @@ async fn concurrent_remote_overwrite_runs_keep_their_own_files() {
     let (a, b) = (new_overwrite_run_token(), new_overwrite_run_token());
     run(&a).begin_overwrite().await.unwrap();
     run(&b).begin_overwrite().await.unwrap();
-    let keys = mem.keys();
-    assert!(
-        !keys
-            .iter()
-            .any(|k| k.contains("aaaaaa") || k.contains(&format!("{tag}/"))),
-        "{keys:?}"
-    );
     let wa = run(&a);
     wa.write_rows(&rows(2)).await.unwrap();
     wa.flush().await.unwrap();
@@ -1816,6 +1923,53 @@ async fn concurrent_remote_overwrite_runs_keep_their_own_files() {
     w.join_overwrite_run(&a).unwrap();
     assert!(w.join_overwrite_run(&b).is_err());
     assert!(w.join_overwrite_run("../x").is_err());
+}
+
+#[tokio::test]
+async fn tokened_begin_and_abort_preserve_other_runs_uncommitted_staging() {
+    let mem = Arc::new(Mem::default());
+    let untokened = overwrite_remote(&mem);
+    untokened.begin_overwrite().await.unwrap();
+    untokened
+        .write_rows(&[json!({"run": "untokened"})])
+        .await
+        .unwrap();
+    untokened.flush().await.unwrap();
+
+    let old = overwrite_remote(&mem);
+    old.join_overwrite_run("10000000aaaaaa").unwrap();
+    old.begin_overwrite().await.unwrap();
+    old.write_rows(&[json!({"run": "older-token"})])
+        .await
+        .unwrap();
+    old.flush().await.unwrap();
+
+    let fresh = overwrite_remote(&mem);
+    fresh
+        .join_overwrite_run(&faucet_core::idempotency::new_overwrite_run_token())
+        .unwrap();
+    fresh.begin_overwrite().await.unwrap();
+    fresh
+        .write_rows(&[json!({"run": "cancelled"})])
+        .await
+        .unwrap();
+    fresh.flush().await.unwrap();
+    fresh.abort_overwrite().await.unwrap();
+    assert!(untokened.swap_area_exists().await.unwrap());
+    assert!(old.swap_area_exists().await.unwrap());
+    assert!(!fresh.swap_area_exists().await.unwrap());
+
+    untokened.commit_overwrite().await.unwrap();
+    assert_eq!(
+        mem.text("pre/d/part-00001.jsonl"),
+        "{\"run\":\"untokened\"}\n"
+    );
+    old.commit_overwrite().await.unwrap();
+    assert_eq!(
+        mem.text("pre/d/part-00001.jsonl"),
+        "{\"run\":\"older-token\"}\n"
+    );
+    assert_eq!(output_keys(&mem), ["pre/d/part-00001.jsonl"]);
 }
 
 /// A run's commit that stopped half-way through its move (its commit
@@ -1881,8 +2035,18 @@ async fn concurrent_local_overwrite_runs_keep_their_own_files() {
     let (a, b) = (new_overwrite_run_token(), new_overwrite_run_token());
     run(&a).begin_overwrite().await.unwrap();
     run(&b).begin_overwrite().await.unwrap();
-    assert!(!out.join(&tag).exists());
-    assert!(!out.join(format!("{tag}.run-10000000aaaaaa")).exists());
+    assert_eq!(
+        std::fs::read_to_string(out.join(&tag).join("data.jsonl")).unwrap(),
+        "stale\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            out.join(format!("{tag}.run-10000000aaaaaa"))
+                .join("data.jsonl")
+        )
+        .unwrap(),
+        "stale\n"
+    );
     let wa = run(&a);
     wa.write_rows(&[json!({"a": 1})]).await.unwrap();
     wa.flush().await.unwrap();
@@ -1901,8 +2065,17 @@ async fn concurrent_local_overwrite_runs_keep_their_own_files() {
         std::fs::read_to_string(out.join("data.jsonl")).unwrap(),
         "{\"b\":1}\n"
     );
-    assert_eq!(visible(&out), ["data.jsonl"]);
-    assert!(!open().swap_area_exists().await.unwrap());
+    assert_eq!(
+        visible(&out),
+        [
+            tag.clone(),
+            format!("{tag}.run-10000000aaaaaa"),
+            "data.jsonl".into()
+        ]
+    );
+    assert!(!run(&a).swap_area_exists().await.unwrap());
+    assert!(!run(&b).swap_area_exists().await.unwrap());
+    assert!(open().swap_area_exists().await.unwrap());
 }
 
 /// A commit marker as a run writes it, `age_secs` old.

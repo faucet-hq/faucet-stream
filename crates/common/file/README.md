@@ -97,7 +97,10 @@ Every writer method is `async`: encoding runs on the calling task, storage I/O
 is awaited, so a cancelled run stops waiting on a hung upload. A failure that
 loses records an earlier call was told were written (a rollover, flush or
 upload of a file holding them) poisons the writer: every later write and
-flush fails.
+flush fails. Dropping a write after it starts changing writer state, or a
+flush after it starts, leaves that writer unable to write, flush or complete.
+Publication may already have reached the destination when the caller stops
+waiting.
 
 | `StorageBackend` method | Does |
 |---|---|
@@ -107,7 +110,7 @@ flush fails.
 | `fetch(area, name, to)` / `exists` / `list` / `delete` | read back, check, list and remove files |
 | `promote(name)` | move a file from the overwrite swap area into place |
 | `join_overwrite_run(token)` | (defaulted: refused) make the swap area this overwrite run's own, `.faucet-overwrite-<tag>.run-<token>`, so concurrent runs never share one; `LocalBackend` and `RemoteBackend` support it |
-| `swap_runs()` / `drop_swap_run(run)` | (defaulted: none / no-op) list every run's tokened swap area; delete one (`None`: the untokened area) — how a tokened `begin` drops the untokened area and those a run abandoned more than 7 days ago |
+| `swap_runs()` / `drop_swap_run(run)` | (defaulted: none / no-op) list tokened swap areas and delete a selected area (`None` selects the untokened area) during commit recovery |
 | `read_swap_run_marker(run, name)` / `list_swap_run(run)` / `promote_from_swap_run(run, name)` | (defaulted: none / none / refused) read a marker in, list, and move a file out of another run's swap area — how a tokened `begin` or `abort` finishes a commit another run (or the untokened area) recorded and stopped half-way; `LocalBackend` and `RemoteBackend` support them |
 | `prepare(area)` | create the directory, remove this output's crash leftovers |
 | `part_size()` / `open_stream(area, name)` | upload a line format in parts while it is written |
@@ -124,10 +127,19 @@ memory nor scratch disk grows with the object. A store's common crate wraps a
 `RemoteBackend` over its `ObjectClient` in its own named backend type and
 forwards the trait with `delegate_storage_backend!`.
 
+The remote backend keeps accepted background uploads and their outcomes when
+a settlement waiter is dropped. A later settlement waits for the remaining
+uploads and reports the first failure. Cancellation waits for outstanding
+uploads and attempts cleanup of confirmed swap writes from that settlement.
+
 The overwrite swap writes a `.faucet-swap` marker when it starts and a
 `.faucet-commit` marker listing the files before the first one moves, so a move
 that stops half-way is finished by the next commit, abort or run. Readers can
 see the per-file move in progress: the set is not replaced atomically.
+
+A tokened overwrite leaves other runs' uncommitted staging in place,
+including the untokened area and areas with old tokens. Age alone gives no
+evidence that staging is safe to delete.
 
 Scratch files are named `<file>.faucet-tmp` plus one of `SCRATCH_ROLES`
 (`-body`, `-old`, `-seal`, `-prev`); `is_scratch_name` and `is_swap_dir_name`

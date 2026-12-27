@@ -159,6 +159,59 @@ fn sync_parent(path: &Path) {
     }
 }
 
+fn prepare_directory(
+    dir: &Path,
+    create: bool,
+    sync: impl FnOnce(&Path) -> Result<(), FaucetError>,
+) -> Result<bool, FaucetError> {
+    let existed = dir.is_dir();
+    if !existed {
+        if !create {
+            return Err(FaucetError::Sink(format!(
+                "file sink: directory '{}' does not exist and `create_dirs` is off",
+                dir.display()
+            )));
+        }
+        std::fs::create_dir_all(dir).map_err(|e| io_err("creating directory", dir, e))?;
+    }
+    sync(dir)?;
+    Ok(existed)
+}
+
+fn sync_prepared_directory(dir: &Path) -> Result<(), FaucetError> {
+    #[cfg(unix)]
+    sync_prepared_ancestors(dir, |path| std::fs::File::open(path)?.sync_all())?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_prepared_ancestors(
+    dir: &Path,
+    mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), FaucetError> {
+    let absolute = std::path::absolute(dir)
+        .map_err(|e| io_err("resolving directory for preparation", dir, e))?;
+    let mut synced = std::collections::HashSet::new();
+    // Resolve each prefix because a symlink or `..` can leave the final directory's ancestry.
+    for prefix in absolute.ancestors() {
+        let resolved = prefix
+            .canonicalize()
+            .map_err(|e| io_err("resolving directory for preparation", prefix, e))?;
+        for parent in resolved.ancestors() {
+            if !synced.insert(parent.to_path_buf()) {
+                break;
+            }
+            sync(parent).map_err(|e| io_err("syncing directory for preparation", parent, e))?;
+        }
+        if prefix == resolved.as_path() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Write `bytes` to a new file at `path`, fsynced. Whatever is at `path`
 /// already (a stale file or a link) is removed, never followed.
 pub(crate) fn write_fresh(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -230,15 +283,8 @@ impl StorageBackend for LocalBackend {
             if area == Area::Swap {
                 refuse_linked_dir(&dir)?;
             }
-            if dir.is_dir() {
+            if prepare_directory(&dir, create, sync_prepared_directory)? {
                 remove_stale_scratch(&dir, &template);
-            } else if !create {
-                return Err(FaucetError::Sink(format!(
-                    "file sink: directory '{}' does not exist and `create_dirs` is off",
-                    dir.display()
-                )));
-            } else {
-                std::fs::create_dir_all(&dir).map_err(|e| io_err("creating directory", &dir, e))?;
             }
             if let Some(scratch) = scratch {
                 scratch.make(&dir, &template)?;
@@ -633,8 +679,10 @@ mod tests {
         let strict = backend(&missing, false);
         let e = strict.prepare(Area::Destination).await.unwrap_err();
         assert!(e.to_string().contains("create_dirs"), "{e}");
+        assert!(!missing.exists());
         strict.prepare(Area::Swap).await.unwrap();
         assert!(strict.swap_dir().is_dir());
+        strict.prepare(Area::Destination).await.unwrap();
         let lax = backend(&dir.path().join("n"), true);
         lax.prepare(Area::Destination).await.unwrap();
         for n in [
@@ -648,6 +696,74 @@ mod tests {
         let mut left = lax.list(Area::Destination).await.unwrap();
         left.sort();
         assert_eq!(left, ["g.faucet-tmp"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_retries_the_barrier_for_existing_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let parent = root.join("parent");
+        let dir = parent.join("out");
+        let mut synced = Vec::new();
+        let error = prepare_directory(&dir, true, |dir| {
+            sync_prepared_ancestors(dir, |path| {
+                synced.push(path.to_path_buf());
+                if path == parent.as_path() {
+                    return Err(std::io::Error::other("directory sync failed"));
+                }
+                Ok(())
+            })
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("directory sync failed"),
+            "{error}"
+        );
+        assert!(matches!(error, FaucetError::Sink(_)));
+        assert!(dir.is_dir());
+        assert_eq!(synced, [dir.clone(), parent.clone()]);
+
+        synced.clear();
+        let existed = prepare_directory(&dir, true, |dir| {
+            sync_prepared_ancestors(dir, |path| {
+                synced.push(path.to_path_buf());
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert!(existed);
+        assert_eq!(
+            synced,
+            dir.ancestors().map(Path::to_path_buf).collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_follows_the_filesystem_through_a_link_and_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let aliases = root.join("aliases");
+        let target = root.join("physical").join("target");
+        std::fs::create_dir(&aliases).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, aliases.join("link")).unwrap();
+        let dir = aliases.join("link").join("..").join("out");
+        let mut synced = Vec::new();
+        prepare_directory(&dir, true, |dir| {
+            sync_prepared_ancestors(dir, |path| {
+                synced.push(path.to_path_buf());
+                Ok(())
+            })
+        })
+        .unwrap();
+        let out = root.join("physical").join("out");
+        assert!(out.is_dir());
+        assert!(!aliases.join("out").exists());
+        assert_eq!(synced.first(), Some(&out));
+        assert!(synced.contains(&target));
+        assert!(synced.contains(&aliases));
     }
 
     #[tokio::test]
