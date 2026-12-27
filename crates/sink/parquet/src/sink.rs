@@ -115,10 +115,16 @@ struct WriterState {
     /// accepted into it. Every later write and flush fails with this message,
     /// so the run fails and no bookmark moves past those rows.
     poisoned: Option<String>,
+    finalization_failure: Option<String>,
 }
 
 impl WriterState {
     fn check_poisoned(&self) -> Result<(), FaucetError> {
+        if let Some(error) = &self.finalization_failure {
+            return Err(FaucetError::Sink(format!(
+                "parquet sink: earlier finalization did not succeed ({error}); the run cannot complete"
+            )));
+        }
         match &self.poisoned {
             Some(msg) => Err(FaucetError::Sink(format!(
                 "parquet sink: an earlier write into the current file failed and the file \
@@ -139,6 +145,11 @@ impl WriterState {
         self.poisoned = Some(msg.to_string());
     }
 
+    fn settle_finalization(&mut self, result: Result<(), FaucetError>) -> Result<(), FaucetError> {
+        self.finalization_failure = result.as_ref().err().map(ToString::to_string);
+        result
+    }
+
     fn new() -> Self {
         Self {
             schema: None,
@@ -149,6 +160,7 @@ impl WriterState {
             published: false,
             warned_rewrite: false,
             poisoned: None,
+            finalization_failure: None,
         }
     }
 }
@@ -433,52 +445,41 @@ impl ParquetDriver {
         Ok(batch_rows)
     }
 
-    /// Close the current writer (writing the parquet footer) and reset the
-    /// per-file state so the *next* file re-infers its own schema.
-    ///
-    /// Clearing `state.schema` here is the fix for F34 (silent column-level
-    /// data loss): the schema must not be locked-in from the very first batch
-    /// of the run and reused for every subsequent file. Re-inferring per file
-    /// means a file opened *after* the record shape widens (CDC after an
-    /// `ALTER TABLE ADD COLUMN`, or a non-homogeneous first page) picks up the
-    /// new columns at the next file boundary instead of dropping them forever.
-    /// This is safe because a Parquet file's schema is immutable once its first
-    /// batch is written, so re-inference only ever happens between files, never
-    /// mid-file. `warned_fields` is reset too so a new file re-warns about any
-    /// fields it still drops.
+    /// Close the current file and sync its publication in single-file mode.
     async fn close_current(&self, state: &mut WriterState) -> Result<(), FaucetError> {
         state.check_poisoned()?;
-        if let Some(writer) = state.writer.take() {
-            finish_or_abort(writer).await?;
-            state.files_written += 1;
-            state.rows_in_current_file = 0;
-            state.schema = None;
-            state.warned_fields.clear();
-        }
-        Ok(())
-    }
-
-    /// Single-file flush: write the footer, fsync the file and its directory.
-    /// The object store renames the finished upload over the fixed path, so a
-    /// reader (or a crash) sees either the previous complete file or this one.
-    async fn publish(&self, state: &mut WriterState) -> Result<(), FaucetError> {
-        state.check_poisoned()?;
-        let Some(writer) = state.writer.take() else {
+        if state.writer.is_none() {
             return Ok(());
-        };
-        finish_or_abort(writer).await?;
+        }
+        state.finalization_failure =
+            Some("writer finalization ended without a known outcome".into());
+        let writer = state.writer.take().expect("writer checked above");
+        let result = async {
+            finish_or_abort(writer).await?;
+            if self.single_file {
+                self.sync_published_file().await?;
+            }
+            Ok(())
+        }
+        .await;
+        state.settle_finalization(result)?;
+
         state.files_written += 1;
         state.rows_in_current_file = 0;
         state.schema = None;
         state.warned_fields.clear();
-        state.published = true;
-        let (_, local) = self.next_object_path()?;
-        if let Some(path) = local {
-            tokio::task::spawn_blocking(move || sync_file_and_dir(&path))
-                .await
-                .map_err(|e| FaucetError::Sink(format!("parquet fsync task failed: {e}")))??;
+        if self.single_file {
+            state.published = true;
         }
         Ok(())
+    }
+
+    async fn sync_published_file(&self) -> Result<(), FaucetError> {
+        let (_, local) = self.next_object_path()?;
+        let path = local.expect("single-file mode is a local path");
+        tokio::task::spawn_blocking(move || sync_file_and_dir(&path))
+            .await
+            .map_err(|e| FaucetError::Sink(format!("parquet fsync task failed: {e}")))?
     }
 
     /// Single-file mode, after a publish: reopen the fixed path with the
@@ -658,11 +659,10 @@ impl SinkDriver for ParquetDriver {
             return remote.flush().await;
         }
         let mut state = self.state.lock().await;
+        self.close_current(&mut state).await?;
         if self.single_file {
-            self.publish(&mut state).await?;
             tracing::debug!("Parquet single-file sink published");
         } else {
-            self.close_current(&mut state).await?;
             tracing::debug!(files = state.files_written, "Parquet sink flushed");
         }
         Ok(())
@@ -678,16 +678,21 @@ impl SinkDriver for ParquetDriver {
         if let Some(remote) = &self.remote {
             return remote.complete_run().await;
         }
+        let mut state = self.state.lock().await;
+        state.check_poisoned()?;
         if !self.single_file || self.opened.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
         let (obj_path, _) = self.next_object_path()?;
-        match object_store::ObjectStoreExt::delete(self.local_store()?, &obj_path).await {
+        let store = self.local_store()?;
+        state.finalization_failure = Some("empty run cleanup ended without a known outcome".into());
+        let result = match object_store::ObjectStoreExt::delete(store, &obj_path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(FaucetError::Sink(format!(
                 "could not remove the previous run's parquet file: {e}"
             ))),
-        }
+        };
+        state.settle_finalization(result)
     }
 
     /// Preflight probe for `faucet doctor`.
@@ -769,10 +774,11 @@ impl faucet_core::driver::ColumnarDriver for ParquetDriver {
         if let Some(remote) = &self.remote {
             return remote.write_batch_columnar(batch).await;
         }
+        let mut state = self.state.lock().await;
+        state.check_poisoned()?;
         if batch.num_rows() == 0 {
             return Ok(0);
         }
-        let mut state = self.state.lock().await;
         self.continue_published(&mut state).await?;
         self.write_record_batch(&mut state, batch).await
     }
@@ -783,11 +789,11 @@ impl ParquetDriver {
         if let Some(remote) = &self.remote {
             return remote.write_batch(records).await;
         }
+        let mut state = self.state.lock().await;
+        state.check_poisoned()?;
         if records.is_empty() {
             return Ok(0);
         }
-
-        let mut state = self.state.lock().await;
 
         // Re-chunk the incoming page when the config asks for it. `batch_size
         // = 0` is the "no batching" sentinel: pass the page straight through.

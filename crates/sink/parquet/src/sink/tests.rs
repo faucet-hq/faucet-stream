@@ -128,6 +128,15 @@ struct FailingUploads {
     inner: object_store::memory::InMemory,
     aborts: Arc<std::sync::atomic::AtomicUsize>,
     fail_parts: bool,
+    put: PutBehavior,
+}
+
+#[derive(Debug, Default)]
+enum PutBehavior {
+    #[default]
+    Store,
+    Fail,
+    Stall,
 }
 
 impl std::fmt::Display for FailingUploads {
@@ -174,7 +183,14 @@ impl object_store::ObjectStore for FailingUploads {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, opts).await
+        match self.put {
+            PutBehavior::Store => self.inner.put_opts(location, payload, opts).await,
+            PutBehavior::Fail => Err(object_store::Error::NotImplemented {
+                operation: "put".into(),
+                implementer: "FailingUploads".into(),
+            }),
+            PutBehavior::Stall => std::future::pending().await,
+        }
     }
     async fn put_multipart_opts(
         &self,
@@ -250,6 +266,153 @@ async fn a_failed_close_aborts_the_multipart_upload() {
             "fail_parts={fail_parts}"
         );
     }
+}
+
+async fn local_sink_with_store(
+    config: ParquetSinkConfig,
+    store: Arc<dyn ObjectStore>,
+) -> ParquetSink {
+    let mut driver = ParquetDriver::new(config).await.unwrap();
+    driver.store = Some(store);
+    ParquetSink {
+        inner: DriverSink::new(driver),
+    }
+}
+
+async fn assert_finalization_refused(sink: &ParquetSink, expected: &str) {
+    for result in [
+        sink.flush().await,
+        sink.write_batch(&[]).await.map(|_| ()),
+        sink.write_batch(&[json!({"id": 2})]).await.map(|_| ()),
+        sink.complete_run().await,
+    ] {
+        assert!(
+            matches!(&result, Err(FaucetError::Sink(message)) if message.contains(expected)),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(feature = "arrow")]
+    for batch in [
+        RecordBatch::new_empty(int_schema()),
+        RecordBatch::try_new(
+            int_schema(),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![2]))],
+        )
+        .unwrap(),
+    ] {
+        let error = sink.write_batch_columnar(&batch).await.unwrap_err();
+        assert!(
+            matches!(&error, FaucetError::Sink(message) if message.contains(expected)),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn close_failure_refuses_later_operations_in_both_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (config, fixed) in [
+        (cfg(&tmp.path().join("out.parquet")), true),
+        (cfg(tmp.path()).max_rows_per_file(1), false),
+    ] {
+        let sink = local_sink_with_store(
+            config,
+            Arc::new(FailingUploads {
+                put: PutBehavior::Fail,
+                ..Default::default()
+            }),
+        )
+        .await;
+        let written = sink.write_batch(&[json!({"id": 1})]).await;
+        let error = if fixed {
+            assert_eq!(written.unwrap(), 1);
+            sink.flush().await.unwrap_err()
+        } else {
+            written.unwrap_err()
+        };
+        assert!(error.to_string().contains("could not close parquet writer"));
+        {
+            let state = sink.d().state.lock().await;
+            assert_eq!(state.files_written, 0);
+            assert_eq!(state.rows_in_current_file, 1);
+            assert!(state.schema.is_some());
+            assert!(!state.published);
+        }
+        assert_finalization_refused(&sink, "could not close parquet writer").await;
+    }
+}
+
+#[tokio::test]
+async fn dropped_close_keeps_finalization_pending_in_both_modes() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let tmp = tempfile::tempdir().unwrap();
+    for config in [cfg(&tmp.path().join("out.parquet")), cfg(tmp.path())] {
+        let sink = local_sink_with_store(
+            config,
+            Arc::new(FailingUploads {
+                put: PutBehavior::Stall,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(sink.write_batch(&[json!({"id": 1})]).await.unwrap(), 1);
+        {
+            let mut flush = std::pin::pin!(sink.flush());
+            poll_fn(|cx| {
+                assert!(flush.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        assert!(sink.d().state.lock().await.writer.is_none());
+        assert_finalization_refused(&sink, "writer finalization ended without a known outcome")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn fixed_file_sync_failure_refuses_later_operations_after_footer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("out.parquet");
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let sink = local_sink_with_store(cfg(&path), store.clone()).await;
+    assert_eq!(sink.write_batch(&[json!({"id": 1})]).await.unwrap(), 1);
+    let error = sink.flush().await.unwrap_err();
+    assert!(error.to_string().contains("could not fsync"), "{error}");
+    let (object, _) = sink.d().next_object_path().unwrap();
+    assert!(
+        object_store::ObjectStoreExt::head(store.as_ref(), &object)
+            .await
+            .is_ok()
+    );
+    {
+        let state = sink.d().state.lock().await;
+        assert_eq!(state.files_written, 0);
+        assert_eq!(state.rows_in_current_file, 1);
+        assert!(!state.published);
+    }
+    assert_finalization_refused(&sink, "could not fsync").await;
+}
+
+#[tokio::test]
+async fn failed_empty_run_cleanup_refuses_later_operations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("out.parquet");
+    std::fs::create_dir(&path).unwrap();
+    let sink = ParquetSink::new(cfg(&path)).await.unwrap();
+
+    let error = sink.complete_run().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("could not remove the previous run's parquet file"),
+        "{error}"
+    );
+    assert_finalization_refused(&sink, "could not remove the previous run's parquet file").await;
+    assert!(path.is_dir());
 }
 
 #[tokio::test]

@@ -269,7 +269,9 @@ For Parquet (local or S3) the source-defined page size is usually optimal becaus
 Parquet files are only valid once the trailing footer is written. The sink streams data into the destination as an `object_store` multipart upload. **How `flush()` interacts with the footer depends on the mode:**
 
 - **Rollover / directory / S3 mode** (a `max_rows_per_file` / `max_bytes_per_file` threshold, a directory destination, or any S3 destination): each `flush()` closes the in-flight writer and writes its footer; the next page opens a fresh `<uuid>.parquet`. A row/byte threshold also triggers an automatic mid-run close + rollover. **If you drop the sink without a final `flush()`, the last file's footer is never written** — `object_store` aborts the multipart upload, so you get no half-written object rather than a corrupt one. Pipelines must therefore always call `flush()` at the end of a run.
-- **Single-file mode** (a fixed `*.parquet` local path with no rollover thresholds): one writer stays open for the whole run. The pipeline flushes after every bookmark-carrying page, but those intermediate flushes only push buffered row groups to the open file — they do **not** write the footer, and the file is never reopened/truncated mid-stream. The footer is written exactly once when the sink is dropped at end of run. This is essential for multi-bookmark sources (e.g. CDC), where a footer-on-every-flush would truncate the file on the next page and silently lose all but the last page.
+- **Single-file mode** (a fixed `*.parquet` local path with no rollover thresholds): each `flush()` writes the footer, publishes the replacement file, and syncs the file and its directory. The next write copies the published rows into a fresh writer before adding new rows.
+
+If local finalization fails or is interrupted, subsequent writes, flushes and run completion return an error on that sink instance.
 
 A failed write into the open file (an upload part or a local write that errors) leaves it missing or doubling bytes, so the sink discards that file, aborts its upload, and fails every later write and flush of the run: nothing corrupt is published and no bookmark moves past the rows the file held. The next run re-reads them.
 
@@ -352,7 +354,7 @@ This crate has no optional features of its own; enable it in the CLI/umbrella vi
 
 | Symptom | Likely cause & fix |
 |---------|--------------------|
-| No file appears after a run (rollover / directory / S3 mode) | `flush()` was never called (the multipart upload was aborted on drop). Run via the faucet pipeline, which flushes on success/error/cancel; in library code call `sink.flush().await?`. (Single-file mode writes its footer on drop, so it does not need a final `flush()` to produce a file — though running via the pipeline still flushes.) |
+| No file appears after a run (rollover / directory / S3 mode) | `flush()` was never called (the multipart upload was aborted on drop). Run via the faucet pipeline, which flushes on success/error/cancel; in library code call `sink.flush().await?`. |
 | `FaucetError::Config: row_group_size` | `row_group_size` is `0`. Set it to `≥ 1` (or omit to use the default). |
 | `FaucetError::Config` on `max_rows_per_file` / `max_bytes_per_file` | The threshold is `0`. Use `> 0`, or omit for single-file mode. |
 | `FaucetError::Config` on `destination` | Empty `path` (local) or empty `bucket` (S3). Provide a non-empty value. |
