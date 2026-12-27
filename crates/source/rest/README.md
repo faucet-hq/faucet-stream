@@ -196,6 +196,11 @@ By default the REST source parses a **JSON** body and extracts records via `reco
 | `excel_sheet` | string / null | first sheet | Worksheet name, or a 0-based index as a string. `excel` only. |
 | `excel_header_row` | int | `0` | `0` selects the first row with content. Positive values are 0-based worksheet row numbers, counting leading blank rows. An empty sheet returns no records. `excel` only. |
 
+For CSV response bodies and CSV decode steps, row and native NDJSON reads keep
+extra fields as `column_<i>` using their zero-based column index. If a generated
+name matches a header, the read fails and reports the line, column, and header
+to rename. Arrow reads require rows to fit their fixed column set.
+
 In file mode a **single** response is fetched: `pagination` must be `none` and `records_path` does not apply (both are rejected at load time). CSV values are strings; Excel numbers/booleans/dates are decoded to their JSON types. Enable Excel with `cargo add faucet-source-rest --features excel` (or `cargo install faucet-cli --features source-rest-excel`).
 
 ```yaml
