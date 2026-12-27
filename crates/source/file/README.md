@@ -95,6 +95,9 @@ names both files. For local Parquet files the schemas are compared from the
 footers before any row is read, so a mismatch in a late file never leaves
 earlier files half-delivered.
 
+A file ending partway through an Avro block count fails before its bookmark
+advances.
+
 ### CSV
 
 | `csv.` field | Default | Meaning |

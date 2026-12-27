@@ -368,6 +368,85 @@ async fn avro_round_trip_preserves_logical_types() {
     );
 }
 
+#[tokio::test]
+async fn avro_block_count_must_finish_before_bookmark_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = br#"{"type":"record","name":"R","fields":[{"name":"i","type":"long"}]}"#;
+    let sync = [0x5a; 16];
+    let clean = [
+        &b"Obj\x01\x02\x16avro.schema\x84\x01"[..],
+        schema,
+        &[0],
+        &sync,
+        &[2, 2, 14],
+        &sync,
+    ]
+    .concat();
+
+    for truncated in [false, true] {
+        let mut fixture = clean.clone();
+        if truncated {
+            fixture.push(0x80);
+        }
+        let path = write(dir.path(), "rows.avro", &fixture);
+        let source = FileSource::new(
+            FileSourceConfig::new(path.clone())
+                .format(FileSourceFormat::Avro)
+                .incremental(IncrementalBy::Name)
+                .with_batch_size(1),
+        )
+        .unwrap();
+        let ctx = HashMap::new();
+        for columnar in [false, true] {
+            let mut pages = if columnar {
+                source
+                    .stream_batches(&ctx, 1)
+                    .map(|result| {
+                        let page = result?;
+                        let records = faucet_core::record_batch_to_values(&page.batch)?;
+                        Ok((records, page.bookmark))
+                    })
+                    .boxed()
+            } else {
+                source
+                    .stream_pages(&ctx, 1)
+                    .map(|result| result.map(|page| (page.records, page.bookmark)))
+                    .boxed()
+            };
+            let mut records = Vec::new();
+            let mut bookmarks = Vec::new();
+            let mut error = None;
+            while let Some(page) = pages.next().await {
+                match page {
+                    Ok((rows, bookmark)) => {
+                        records.extend(rows);
+                        bookmarks.extend(bookmark);
+                    }
+                    Err(err) => {
+                        error = Some(err);
+                        break;
+                    }
+                }
+            }
+
+            if truncated {
+                assert!(bookmarks.is_empty(), "{bookmarks:?}");
+                let error = error.expect("a partial block count must fail the read");
+                assert!(
+                    matches!(&error, faucet_core::FaucetError::Source(message)
+                        if message.contains("incomplete record count")),
+                    "{error}"
+                );
+                assert!(pages.next().await.is_none());
+            } else {
+                assert!(error.is_none(), "{error:?}");
+                assert_eq!(records, vec![json!({"i": 7})]);
+                assert_eq!(bookmarks, vec![json!({"by": "name", "last": path})]);
+            }
+        }
+    }
+}
+
 const ORC: &[u8] = include_bytes!("../../../core/tests/fixtures/orc/people.orc");
 
 #[tokio::test]
