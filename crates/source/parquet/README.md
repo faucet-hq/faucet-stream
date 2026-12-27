@@ -21,7 +21,7 @@ Built on the `parquet` + `arrow` crates wired through `object_store`, so local a
 - **Three location modes** — single local file, local glob (sorted for determinism), or S3 (single key **or** prefix listing).
 - **Column projection** — `columns: [a, b]` prunes at the Parquet level via `ProjectionMask`, so unread columns are skipped at the I/O layer, not just in JSON.
 - **Parallel multi-file reads** — Glob / S3-prefix modes read up to `concurrency` files at once via `buffer_unordered`.
-- **Vectorized streaming** — one Arrow `RecordBatch` per row-group; memory is bounded by `batch_size`, not file size.
+- **Vectorized streaming** — Arrow `RecordBatch`es bounded by the configured batch size or the largest row group when it is zero.
 - **Fail-fast schema validation** — multi-file scans validate every file's Arrow schema up front (cheap footer probe) and surface a mismatch naming both files and the first diverging field, *before* any rows are committed downstream.
 - **S3-compatible** — custom `endpoint_url` for MinIO / LocalStack; credentials from the standard AWS chain.
 - **Consistent S3 reads** — an S3 object is read over byte ranges, each carrying the object's ETag (as its first metadata read saw it) as an `If-Match` precondition, so an object replaced mid-read fails the run instead of mixing row groups from two versions. One ranged read may fetch at most 2 GiB (a footer or a column chunk); a larger one is refused before it is requested. This source has no setting for the limit; the `s3` source's `max_object_bytes` sets it.
@@ -141,7 +141,7 @@ Each row becomes a `serde_json::Value::Object`. Field encoding is delegated to `
 
 ## Streaming & batching
 
-`ParquetSource` implements `Source::stream_pages`, writing each Arrow `RecordBatch` to the sink as it's decoded — memory is bounded by `batch_size × row_width`, not file size. `batch_size` is a hint (Arrow may emit smaller batches at row-group boundaries); `batch_size: 0` skips the override so the reader emits one batch per row-group. Multi-file scans flatten in sorted-path order, and **all files' schemas are validated up front** so a later mismatch fails before earlier rows are committed. Every page carries `bookmark: None` — there is no incremental-replication mode for Parquet.
+`ParquetSource` implements `Source::stream_pages`, writing each Arrow `RecordBatch` to the sink as it's decoded — memory is bounded by `batch_size × row_width`, not file size. `batch_size` is a hint (Arrow may emit smaller batches at row-group boundaries); `batch_size: 0` sets the reader limit to the largest row group so each nonempty row group produces one batch. Multi-file scans flatten in sorted-path order, and **all files' schemas are validated up front** so a mismatch found during preflight fails before any rows are emitted. The source checks each reopened file again before yielding from it. Every page carries `bookmark: None` — there is no incremental-replication mode for Parquet.
 
 ## Config loading & schema
 

@@ -11,10 +11,7 @@
 //!   only invariants we can rely on are
 //!   `sum(page.records.len()) == total_rows` and
 //!   `page_count >= ceil(total_rows / N)`.
-//! - `batch_size = 0`: pages align to the file's native row-groups —
-//!   `page_count == row_group_count` (plus, possibly, a final empty page
-//!   from the writer; we tolerate either shape and assert on the row total
-//!   and page bound).
+//! - `batch_size = 0`: exactly one page per nonempty native row group.
 //! - Multi-file scans flatten across files in sorted order.
 //! - The final page never carries a bookmark — the Parquet source has no
 //!   incremental-replication mode.
@@ -176,31 +173,237 @@ async fn stream_pages_partial_final_page() {
 
 #[tokio::test]
 async fn stream_pages_batch_size_zero_aligns_to_row_groups() {
-    // 3 row-groups × 100 rows. `batch_size = 0` skips with_batch_size so
-    // page cadence is driven by the file's native row-groups.
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("rowgroups.parquet");
-    let (total, _) = write_multi_row_group(&path, 100, 3);
+    let (large, schema) = small_batch(1_500);
+    let (small, _) = small_batch(10);
+    let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), schema, None).unwrap();
+    writer.write(&large).unwrap();
+    writer.flush().unwrap();
+    writer.write(&small).unwrap();
+    writer.close().unwrap();
+
+    for (size, expected) in [(0, vec![1_500, 10]), (1_000, vec![1_000, 500, 10])] {
+        let source = ParquetSource::new(
+            ParquetSourceConfig::local(path.to_str().unwrap())
+                .with_batch_size(size)
+                .columns(["id"]),
+        )
+        .await
+        .unwrap();
+        let pages = collect_pages(&source).await;
+        assert_eq!(
+            pages
+                .iter()
+                .map(|page| page.records.len())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            pages
+                .iter()
+                .flat_map(|page| &page.records)
+                .all(|row| row.get("name").is_none())
+        );
+        assert_eq!(source.fetch_all().await.unwrap().len(), 1_510);
+
+        #[cfg(feature = "arrow")]
+        {
+            let context = Default::default();
+            let pages = source.stream_batches(&context, 1).collect::<Vec<_>>().await;
+            let actual: Vec<_> = pages
+                .into_iter()
+                .map(|page| {
+                    let batch = page.unwrap().batch;
+                    assert_eq!(batch.num_columns(), 1);
+                    batch.num_rows()
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn zero_batch_size_accepts_a_parquet_file_without_row_groups() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("empty.parquet");
+    let (_, schema) = small_batch(1);
+    ArrowWriter::try_new(File::create(&path).unwrap(), schema, None)
+        .unwrap()
+        .close()
+        .unwrap();
 
     let source =
         ParquetSource::new(ParquetSourceConfig::local(path.to_str().unwrap()).with_batch_size(0))
             .await
             .unwrap();
-
-    let pages = collect_pages(&source).await;
-    let total_rows: usize = pages.iter().map(|p| p.records.len()).sum();
-    assert_eq!(total_rows, total);
-    // With 3 row-groups of 100 each, the Arrow reader yields three
-    // RecordBatches of exactly 100 rows each. The stream filters out
-    // empty batches so we never see more than 3 pages.
-    assert_eq!(
-        pages.len(),
-        3,
-        "expected one page per row-group, got {}",
-        pages.len()
+    assert!(collect_pages(&source).await.is_empty());
+    #[cfg(feature = "arrow")]
+    assert!(
+        source
+            .stream_batches(&Default::default(), 1)
+            .next()
+            .await
+            .is_none()
     );
-    for page in &pages {
-        assert_eq!(page.records.len(), 100);
+}
+
+#[tokio::test]
+async fn streaming_refuses_a_reopened_file_with_a_different_schema() {
+    let dir = TempDir::new().unwrap();
+    let first = dir.path().join("a.parquet");
+    let second = dir.path().join("b.parquet");
+    let (original, _) = small_batch(1);
+    let replacement = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("other", DataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(Int64Array::from(vec![2])),
+        ],
+    )
+    .unwrap();
+    write_single_row_group(&first, &original);
+    write_single_row_group(&second, &original);
+    let pattern = format!("{}/*.parquet", dir.path().display());
+    let source = ParquetSource::new(ParquetSourceConfig::glob(pattern).columns(["id"]))
+        .await
+        .unwrap();
+    let context = Default::default();
+
+    let mut pages = source.stream_pages(&context, 1);
+    assert_eq!(pages.next().await.unwrap().unwrap().records.len(), 1);
+    write_single_row_group(&second, &replacement);
+    let error = pages.next().await.unwrap().unwrap_err().to_string();
+    assert!(
+        error.contains("b.parquet") && error.contains("before reopening"),
+        "{error}"
+    );
+    assert!(pages.next().await.is_none());
+
+    #[cfg(feature = "arrow")]
+    {
+        write_single_row_group(&second, &original);
+        let mut pages = source.stream_batches(&context, 1);
+        assert_eq!(pages.next().await.unwrap().unwrap().batch.num_rows(), 1);
+        write_single_row_group(&second, &replacement);
+        let Err(error) = pages.next().await.unwrap() else {
+            panic!("the changed file yielded a columnar page");
+        };
+        let error = error.to_string();
+        assert!(
+            error.contains("b.parquet") && error.contains("before reopening"),
+            "{error}"
+        );
+        assert!(pages.next().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn projected_schema_accepts_unselected_differences_even_in_empty_files() {
+    let dir = TempDir::new().unwrap();
+    let (batch, _) = small_batch(1);
+    write_single_row_group(&dir.path().join("a.parquet"), &batch);
+    let other = dir.path().join("b.parquet");
+    let pattern = format!("{}/*.parquet", dir.path().display());
+    let source = ParquetSource::new(ParquetSourceConfig::glob(pattern).columns(["id"]))
+        .await
+        .unwrap();
+
+    for rows in [0, 1] {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("other", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![2; rows])),
+                Arc::new(Int64Array::from(vec![3; rows])),
+            ],
+        )
+        .unwrap();
+        write_single_row_group(&other, &batch);
+        let buffered = source.fetch_all().await.unwrap();
+        assert_eq!(buffered.len(), 1 + rows);
+        assert!(
+            buffered
+                .iter()
+                .all(|row| row.as_object().unwrap().len() == 1)
+        );
+        let pages = collect_pages(&source).await;
+        assert_eq!(
+            pages
+                .into_iter()
+                .flat_map(|page| page.records)
+                .collect::<Vec<_>>(),
+            buffered
+        );
+
+        #[cfg(feature = "arrow")]
+        {
+            let context = Default::default();
+            let pages = source.stream_batches(&context, 1).collect::<Vec<_>>().await;
+            assert_eq!(pages.len(), 1 + rows);
+            for page in pages {
+                let batch = page.unwrap().batch;
+                assert_eq!(batch.num_columns(), 1);
+                assert_eq!(batch.schema().field(0).name(), "id");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn projected_schema_rejects_incompatible_or_missing_selected_fields() {
+    let dir = TempDir::new().unwrap();
+    let (batch, _) = small_batch(1);
+    write_single_row_group(&dir.path().join("a.parquet"), &batch);
+    let other = dir.path().join("b.parquet");
+    let pattern = format!("{}/*.parquet", dir.path().display());
+    let source = ParquetSource::new(ParquetSourceConfig::glob(pattern).columns(["id"]))
+        .await
+        .unwrap();
+    let context = Default::default();
+
+    for name in ["id", "other"] {
+        let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Utf8, false)]));
+        ArrowWriter::try_new(File::create(&other).unwrap(), schema, None)
+            .unwrap()
+            .close()
+            .unwrap();
+        assert!(
+            source
+                .fetch_all()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("b.parquet")
+        );
+        let mut pages = source.stream_pages(&context, 1);
+        assert!(
+            pages
+                .next()
+                .await
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("b.parquet")
+        );
+        assert!(pages.next().await.is_none());
+
+        #[cfg(feature = "arrow")]
+        {
+            let mut pages = source.stream_batches(&context, 1);
+            let Err(error) = pages.next().await.unwrap() else {
+                panic!("the incompatible projection yielded a columnar page");
+            };
+            assert!(error.to_string().contains("b.parquet"));
+            assert!(pages.next().await.is_none());
+        }
     }
 }
 

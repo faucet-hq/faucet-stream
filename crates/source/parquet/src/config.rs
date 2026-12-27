@@ -40,11 +40,8 @@ pub struct ParquetSourceConfig {
     /// than this number. Larger values improve throughput at the cost of
     /// memory.
     ///
-    /// `batch_size = 0` is the "no batching" sentinel: the call to
-    /// `with_batch_size` is skipped and the underlying file's native
-    /// row-group size drives the page cadence (one page per row-group).
-    /// Useful for sinks like SQL `COPY` / BigQuery load jobs that prefer one
-    /// large request to many small ones.
+    /// `batch_size = 0` emits one batch per nonempty native Parquet row group.
+    /// The largest row group in the file determines the reader's batch limit.
     ///
     /// Defaults to [`DEFAULT_BATCH_SIZE`].
     #[serde(default = "default_batch_size")]
