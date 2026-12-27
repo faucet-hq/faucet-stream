@@ -197,7 +197,10 @@ xml:
   root_element: orders             # write only: the document element
 ```
 
-On read, every `<order>` element in the document becomes a record, at any depth.
+A custom selector emits the outermost matching descendants in document order.
+A non-empty document with no matching descendant fails the read. XML input can
+be UTF-8 or BOM-marked UTF-16.
+
 The default name, `record`, is matched only directly under the root or as the
 only child of single wrapper elements (`<export><rows><record/>…</rows></export>`),
 so a field of a row that happens to be called `record` is never taken for the
@@ -218,9 +221,9 @@ character reference, fails the read with the attribute named. Attribute values
 are whitespace-normalised (tabs and newlines become spaces). Documents that
 earlier releases read leniently despite these defects are now refused.
 
-On write, a field name that is not a legal XML element name (a space, a slash, a
-leading digit) has the offending characters replaced with `_` — the document
-stays well-formed rather than the write failing on a field you cannot rename.
+On write, invalid characters in field names are replaced with `_`. If two
+sibling fields produce the same element name, the write fails. The root and
+record framing names must be valid unprefixed XML names.
 
 ## Avro
 

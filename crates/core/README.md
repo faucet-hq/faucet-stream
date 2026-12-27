@@ -1014,6 +1014,11 @@ For Avro reads across files, `ContainerDecoder` checks the inferred reader
 schema for fields that could be dropped at any depth. An explicit
 `avro.schema` enables the projection that it declares.
 
+The shared XML codec accepts UTF-8 and BOM-marked UTF-16. A custom
+`xml.record_element` selects the outermost matching descendants in document
+order and fails on a non-empty document with no match. XML writes require
+unprefixed framing names and reject collisions after field-name sanitization.
+
 Defaults: `transform-flatten`, `transform-rename-keys`, `transform-keys-case`.
 
 | Feature | Enables |
