@@ -316,9 +316,10 @@ source/sink/write-mode/delivery guarantee, the transform chain in lifecycle
 order, which quality/contract/masking/drift policies are in effect, and the
 lineage column ops. Given a sample (`--sample <fixture>` offline, or `--live
 --limit N` for a capped read-only source pull), it also reports the inferred
-output schema, the sink schema delta (adds / widenings / incompatible via
-`diff_schema` when the sink exposes `current_schema()`; "schemaless — no delta"
-otherwise), and a volume estimate. The data pass runs through the offline
+output schema, the sink schema delta, and sample counts. Delta classification
+honors the row's `schema.allow_type_widening` setting. Plan reports whether
+it compared the schemas, the destination is schemaless, its schema is
+unavailable or unreported, or the sample was empty or failed. The data pass runs through the offline
 harness, so no sink is ever written. Offline by default; `--resolve-secrets`
 opts into the real secrets path, and `--live` implies it (a live pull uses the
 real credentials). Without resolved secrets a sink whose config holds a
@@ -327,6 +328,11 @@ secret directive is not probed. `plan` loads `.env` like `run` (`--env-file` /
 param gets a placeholder unless `--live` is set. With a `policy:` block or `--policy`, the
 row's [data-flow policy](/faucet-stream/cookbook/policies/) verdict is reported too
 (`policy` in the JSON; a preview never fails on it).
+
+`--live` samples root rows and replays the source pages separately. The report
+identifies an adjusted source page size or a clipped final page when the limit
+changes the sample. Use an offline fixture for rows that need parent or
+discovery context.
 
 `--live` refuses a source whose read has side effects: CDC sources, `kafka`,
 `webhook` and `websocket` (a read moves or consumes a position), and queue
@@ -355,7 +361,9 @@ A `terraform plan`-style diff of the current config against **what last ran**.
 On every successful `faucet run` / `mirror` / `schedule --once`, a redacted
 snapshot of the *resolved + expanded* config is recorded into the catalog store
 (best-effort — recording never fails a run). `faucet plan --diff` re-expands the
-current config, loads the last snapshot, and renders a per-row semantic diff:
+current config, loads the last snapshot, and renders a per-row semantic diff.
+Use `--row ID` to compare one row across both snapshots, including a row that
+was removed. An unknown ID is an error.
 
 ```text
 Pipeline: hibob   (last run 2026-07-18 09:12 UTC)

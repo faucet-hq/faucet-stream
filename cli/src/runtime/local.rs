@@ -25,6 +25,21 @@ pub async fn plan(
     .await
 }
 
+pub(crate) async fn plan_sample(
+    principal: &Principal,
+    cfg: &PipelineConfig,
+    node: &ExpandedNode,
+    auth: &AuthCatalog,
+    opts: PlanOptions<'_>,
+    live: Option<(crate::commands::plan::LiveSample, String)>,
+) -> CliResult<PlanReport> {
+    super::under(
+        principal,
+        crate::commands::plan::plan_node_sample(cfg, node, auth, opts, live),
+    )
+    .await
+}
+
 /// Compare the destination to the source by content; with `repair`, re-sync
 /// the differences through the sink under the config's governance.
 pub async fn verify(
