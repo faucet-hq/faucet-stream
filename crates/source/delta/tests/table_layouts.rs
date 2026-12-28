@@ -107,6 +107,103 @@ async fn partition_values_come_from_the_add_action_not_the_path() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_literal_hive_marker_is_distinct_from_a_null_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = "__HIVE_DEFAULT_PARTITION__";
+    let adds = [
+        (
+            "region=elsewhere/literal.parquet".to_string(),
+            json!({"region": marker, "n": "7"}),
+        ),
+        (
+            format!("region={marker}/null.parquet"),
+            json!({"region": null, "n": null}),
+        ),
+        (
+            "region=empty/empty.parquet".to_string(),
+            json!({"region": "", "n": ""}),
+        ),
+        ("missing.parquet".to_string(), json!({})),
+    ];
+    for (path, _) in &adds {
+        write_parquet(&dir.path().join(path), &ids(1), 1);
+    }
+    write_log(
+        dir.path(),
+        json!([
+            {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+            {"name": "region", "type": "string", "nullable": true, "metadata": {}},
+            {"name": "n", "type": "long", "nullable": true, "metadata": {}}
+        ]),
+        &["region", "n"],
+        json!({}),
+        &adds,
+        plain_protocol(),
+    );
+
+    let src = DeltaSource::new(source(dir.path())).await.unwrap();
+    let rows = src.fetch_all().await.unwrap();
+    let literal = json!({"id": 0, "region": marker, "n": 7});
+    let nulls = json!({"id": 0, "region": null, "n": null});
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.iter().filter(|row| *row == &literal).count(), 1);
+    assert_eq!(rows.iter().filter(|row| *row == &nulls).count(), 3);
+    #[cfg(feature = "arrow")]
+    {
+        let context = std::collections::HashMap::new();
+        let batches = src.stream_batches(&context, 0).collect::<Vec<_>>().await;
+        let columnar: Vec<_> = batches
+            .into_iter()
+            .flat_map(|page| faucet_core::record_batch_to_values(&page.unwrap().batch).unwrap())
+            .collect();
+        assert_eq!(columnar, rows);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_literal_hive_marker_fails_for_incompatible_partition_types() {
+    let assert_conversion_error = |kind: &str, err: &faucet_core::FaucetError| {
+        let text = err.to_string();
+        assert!(
+            text.contains("partition_key")
+                || (text.contains("Failed to parse value '__HIVE_DEFAULT_PARTITION__'")
+                    && text.contains(kind)),
+            "{kind}: {err}"
+        );
+    };
+    for kind in ["integer", "boolean", "date", "binary"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "partition_key=ordinary/a.parquet";
+        write_parquet(&dir.path().join(path), &ids(1), 1);
+        write_log(
+            dir.path(),
+            json!([
+                {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+                {"name": "partition_key", "type": kind, "nullable": true, "metadata": {}}
+            ]),
+            &["partition_key"],
+            json!({}),
+            &[(
+                path.into(),
+                json!({"partition_key": "__HIVE_DEFAULT_PARTITION__"}),
+            )],
+            plain_protocol(),
+        );
+        let src = DeltaSource::new(source(dir.path())).await.unwrap();
+        let err = src.fetch_all().await.unwrap_err();
+        assert_conversion_error(kind, &err);
+        #[cfg(feature = "arrow")]
+        {
+            let context = std::collections::HashMap::new();
+            let batches = src.stream_batches(&context, 0).collect::<Vec<_>>().await;
+            assert_eq!(batches.len(), 1, "{kind}");
+            let err = batches[0].as_ref().err().expect("typed conversion failed");
+            assert_conversion_error(kind, err);
+        }
+    }
+}
+
 /// Float partition values decode as the numbers the log spells, and a
 /// non-finite one is null.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -379,6 +476,68 @@ async fn columnar_batches_carry_the_table_schema_for_an_evolved_table() {
             .downcast_ref::<Int64Array>()
             .unwrap();
         assert_eq!(ids.values(), &[1, 2]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn historical_struct_children_match_by_name() {
+    use arrow::array::Array;
+    use arrow::buffer::NullBuffer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let children: Fields = [
+        Arc::new(Field::new("a", DataType::Int64, true)),
+        Arc::new(Field::new("b", DataType::Int64, true)),
+    ]
+    .into();
+    let payload = StructArray::try_new(
+        children,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![10, 20])),
+        ],
+        Some(NullBuffer::from(vec![true, false])),
+    )
+    .unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "payload",
+        payload.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(payload)]).unwrap();
+    write_parquet(&dir.path().join("old.parquet"), &batch, 1);
+    write_log(
+        dir.path(),
+        json!([{"name": "payload", "nullable": true, "metadata": {}, "type": {
+            "type": "struct",
+            "fields": [
+                {"name": "b", "type": "long", "nullable": true, "metadata": {}},
+                {"name": "c", "type": "long", "nullable": true, "metadata": {}}
+            ]
+        }}]),
+        &[],
+        json!({}),
+        &[("old.parquet".into(), json!({}))],
+        plain_protocol(),
+    );
+
+    let mut config = source(dir.path());
+    config.columns = vec!["payload".into()];
+    let src = DeltaSource::new(config).await.unwrap();
+    let expected = [
+        json!({"payload": {"b": 10, "c": null}}),
+        json!({"payload": null}),
+    ];
+    assert_eq!(src.fetch_all().await.unwrap(), expected);
+    #[cfg(feature = "arrow")]
+    {
+        let context = std::collections::HashMap::new();
+        let batches = src.stream_batches(&context, 0).collect::<Vec<_>>().await;
+        let columnar: Vec<_> = batches
+            .into_iter()
+            .flat_map(|page| faucet_core::record_batch_to_values(&page.unwrap().batch).unwrap())
+            .collect();
+        assert_eq!(columnar, expected);
     }
 }
 

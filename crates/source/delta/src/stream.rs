@@ -10,8 +10,15 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::Arc;
 
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::array::{
+    Array, ArrayRef, AsArray, FixedSizeListArray, GenericListArray, GenericListViewArray, MapArray,
+    OffsetSizeTrait, StructArray, new_null_array,
+};
+use arrow::compute::{CastOptions, cast_with_options};
+use arrow::datatypes::{DataType, Field, FieldRef, SchemaRef};
+use arrow::error::ArrowError;
 use async_trait::async_trait;
 use faucet_common_delta::convert::record_batch_to_json;
 use faucet_core::{FaucetError, Stream, StreamPage};
@@ -40,7 +47,7 @@ struct DataFile {
     /// range request, which Azure Blob Storage refuses.
     size: Option<u64>,
     /// `col -> JSON value` for every partition column, typed against the table
-    /// schema. `null` for the Hive default-partition sentinel.
+    /// schema.
     partitions: HashMap<String, Value>,
 }
 
@@ -454,8 +461,7 @@ fn append_partition_columns(
     table_schema: &SchemaRef,
     requested: Option<&[String]>,
 ) -> Result<arrow::array::RecordBatch, FaucetError> {
-    use arrow::datatypes::{Field, Schema};
-    use std::sync::Arc;
+    use arrow::datatypes::Schema;
 
     if partitions.is_empty() {
         return Ok(batch);
@@ -507,7 +513,6 @@ fn conform_to_table(
     file: &impl std::fmt::Display,
 ) -> Result<arrow::array::RecordBatch, FaucetError> {
     use arrow::datatypes::Schema;
-    use std::sync::Arc;
 
     let n = batch.num_rows();
     let in_schema = batch.schema();
@@ -522,25 +527,21 @@ fn conform_to_table(
         match in_schema.index_of(field.name()) {
             Ok(i) => {
                 let column = batch.column(i);
-                let column = if column.data_type() == field.data_type() {
-                    column.clone()
-                } else {
-                    arrow::compute::cast(column, field.data_type()).map_err(|e| {
-                        FaucetError::Source(format!(
-                            "delta: column '{}' in '{file}' is {} but the table declares {}: {e}",
-                            field.name(),
-                            column.data_type(),
-                            field.data_type()
-                        ))
-                    })?
-                };
+                let column = conform_column(column, field.data_type()).map_err(|e| {
+                    FaucetError::Source(format!(
+                        "delta: column '{}' in '{file}' is {} but the table declares {}: {e}",
+                        field.name(),
+                        column.data_type(),
+                        field.data_type()
+                    ))
+                })?;
                 let nullable = field.is_nullable() || column.null_count() > 0;
                 fields.push(Arc::new(field.as_ref().clone().with_nullable(nullable)));
                 columns.push(column);
             }
             Err(_) => {
                 fields.push(Arc::new(field.as_ref().clone().with_nullable(true)));
-                columns.push(arrow::array::new_null_array(field.data_type(), n));
+                columns.push(new_null_array(field.data_type(), n));
             }
         }
     }
@@ -551,6 +552,155 @@ fn conform_to_table(
         &options,
     )
     .map_err(|e| FaucetError::Source(format!("delta: assembling columnar batch failed: {e}")))
+}
+
+fn conform_column(column: &ArrayRef, target: &DataType) -> Result<ArrayRef, ArrowError> {
+    use DataType::*;
+    let physical = column.data_type();
+    if physical == target {
+        return Ok(column.clone());
+    }
+    if physical.is_null() {
+        return Ok(new_null_array(target, column.len()));
+    }
+    match (physical, target) {
+        (Struct(source_fields), Struct(fields)) => {
+            let values = column.as_struct();
+            let mut by_name = HashMap::with_capacity(source_fields.len());
+            for (field, child) in source_fields.iter().zip(values.columns()) {
+                if by_name.insert(field.name().as_str(), child).is_some() {
+                    return Err(ArrowError::CastError(format!(
+                        "duplicate struct field {:?}",
+                        field.name()
+                    )));
+                }
+            }
+            let children = fields
+                .iter()
+                .map(|field| match by_name.get(field.name().as_str()) {
+                    Some(child) => conform_child(child, field),
+                    None => Ok(new_null_array(field.data_type(), values.len())),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Arc::new(StructArray::try_new_with_length(
+                fields.clone(),
+                children,
+                values.nulls().cloned(),
+                values.len(),
+            )?))
+        }
+        (Map(_, source_ordered), Map(entries, ordered)) if source_ordered == ordered => {
+            let map = column.as_map();
+            let Struct(fields) = entries.data_type() else {
+                return Err(ArrowError::CastError("map entries must be structs".into()));
+            };
+            let [key, value] = &fields[..] else {
+                return Err(ArrowError::CastError(
+                    "map entries need a key and value".into(),
+                ));
+            };
+            let children = vec![
+                conform_child(map.keys(), key)?,
+                conform_child(map.values(), value)?,
+            ];
+            let entries_array = StructArray::try_new(fields.clone(), children, None)?;
+            Ok(Arc::new(MapArray::try_new(
+                entries.clone(),
+                map.offsets().clone(),
+                entries_array,
+                map.nulls().cloned(),
+                *ordered,
+            )?))
+        }
+        (
+            _,
+            List(field)
+            | LargeList(field)
+            | FixedSizeList(field, _)
+            | ListView(field)
+            | LargeListView(field),
+        ) => {
+            let aligned: ArrayRef = match physical {
+                List(_) => conform_list(column.as_list::<i32>(), field)?,
+                LargeList(_) => conform_list(column.as_list::<i64>(), field)?,
+                ListView(_) => conform_list_view(column.as_list_view::<i32>(), field)?,
+                LargeListView(_) => conform_list_view(column.as_list_view::<i64>(), field)?,
+                FixedSizeList(_, width) => {
+                    let list = column.as_fixed_size_list();
+                    Arc::new(FixedSizeListArray::try_new_with_length(
+                        field.clone(),
+                        *width,
+                        conform_child(list.values(), field)?,
+                        list.nulls().cloned(),
+                        list.len(),
+                    )?)
+                }
+                _ => return Err(incompatible_types(physical, target)),
+            };
+            if aligned.data_type() == target {
+                Ok(aligned)
+            } else {
+                cast_for_delta(&aligned, target)
+            }
+        }
+        _ if physical.is_nested() || target.is_nested() => {
+            Err(incompatible_types(physical, target))
+        }
+        _ => cast_for_delta(column, target),
+    }
+}
+
+fn conform_child(column: &ArrayRef, field: &Field) -> Result<ArrayRef, ArrowError> {
+    conform_column(column, field.data_type())
+        .map_err(|err| ArrowError::CastError(format!("field {:?}: {err}", field.name())))
+}
+
+fn conform_list<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    field: &FieldRef,
+) -> Result<ArrayRef, ArrowError> {
+    Ok(Arc::new(GenericListArray::try_new(
+        field.clone(),
+        list.offsets().clone(),
+        conform_child(list.values(), field)?,
+        list.nulls().cloned(),
+    )?))
+}
+
+fn conform_list_view<O: OffsetSizeTrait>(
+    list: &GenericListViewArray<O>,
+    field: &FieldRef,
+) -> Result<ArrayRef, ArrowError> {
+    Ok(Arc::new(GenericListViewArray::try_new(
+        field.clone(),
+        list.offsets().clone(),
+        list.sizes().clone(),
+        conform_child(list.values(), field)?,
+        list.nulls().cloned(),
+    )?))
+}
+
+fn incompatible_types(physical: &DataType, target: &DataType) -> ArrowError {
+    ArrowError::CastError(format!("incompatible types {physical} and {target}"))
+}
+
+fn cast_for_delta(column: &ArrayRef, target: &DataType) -> Result<ArrayRef, ArrowError> {
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let cast = cast_with_options(column.as_ref(), target, &options)?;
+    if let Some(nulls) = cast.logical_nulls()
+        && nulls.null_count() != 0
+        && !column
+            .logical_nulls()
+            .is_some_and(|source| source.contains(&nulls))
+    {
+        return Err(ArrowError::CastError(
+            "cast introduced nulls for non-null values".into(),
+        ));
+    }
+    Ok(cast)
 }
 
 /// The Arrow reader's batch size: `batch_size`, or the whole file for the
@@ -587,14 +737,15 @@ fn typed_partition_values(
         .collect()
 }
 
-/// The Delta Hive-default-partition sentinel — represents a NULL partition
-/// value.
-const HIVE_NULL: &str = "__HIVE_DEFAULT_PARTITION__";
+const HIVE_MARKER: &str = "__HIVE_DEFAULT_PARTITION__";
 
 /// Coerce a string partition value to JSON, typed by the column's Arrow type.
 fn coerce_partition_value(raw: &str, dt: &DataType) -> Value {
-    if raw == HIVE_NULL || raw.is_empty() {
+    if raw.is_empty() {
         return Value::Null;
+    }
+    if raw == HIVE_MARKER {
+        return Value::String(raw.to_string());
     }
     match dt {
         DataType::Boolean => match raw {
@@ -735,6 +886,141 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_cast_cannot_turn_a_nonnull_value_into_null() {
+        use arrow::array::{Int64Array, RecordBatch};
+
+        let child = Arc::new(Field::new("value", DataType::Int64, true));
+        let input = StructArray::from(vec![(
+            child,
+            Arc::new(Int64Array::from(vec![Some(128), None])) as ArrayRef,
+        )]);
+        let file_schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            input.data_type().clone(),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(file_schema, vec![Arc::new(input)]).unwrap();
+        let table = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Struct(vec![Field::new("value", DataType::Int8, true)].into()),
+            true,
+        )]));
+        let err = conform_to_table(batch, &table, None, &"old.parquet")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("old.parquet") && err.contains("value"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn sliced_lists_and_maps_preserve_their_offsets_and_nulls() {
+        use arrow::array::{Int64Array, ListArray, StringArray};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+
+        let values: ArrayRef = Arc::new(StructArray::from(vec![
+            (
+                Arc::new(Field::new("a", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("b", DataType::Int64, true)),
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])) as ArrayRef,
+            ),
+        ]));
+        let target = DataType::Struct(
+            vec![
+                Field::new("b", DataType::Int64, true),
+                Field::new("c", DataType::Int64, true),
+            ]
+            .into(),
+        );
+        let offsets = OffsetBuffer::new(vec![0, 1, 2, 3, 4].into());
+        let nulls = Some(NullBuffer::from(vec![true, true, false, true]));
+        let physical_value = Arc::new(Field::new("element", values.data_type().clone(), true));
+        let list: ArrayRef = Arc::new(
+            ListArray::try_new(
+                physical_value,
+                offsets.clone(),
+                values.clone(),
+                nulls.clone(),
+            )
+            .unwrap()
+            .slice(1, 2),
+        );
+        let list = conform_column(
+            &list,
+            &DataType::List(Arc::new(Field::new("item", target.clone(), true))),
+        )
+        .unwrap();
+        let list = list.as_list::<i32>();
+        assert_eq!(list.value_offsets(), [1, 2, 3]);
+        assert!(list.is_null(1));
+        let list_row = list.value(0);
+        let list_row = list_row.as_struct();
+        assert_eq!(
+            list_row
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(0),
+            20
+        );
+        assert!(list_row.column(1).is_null(0));
+
+        let physical_entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("key", DataType::Utf8, false)),
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", values.data_type().clone(), true)),
+                values,
+            ),
+        ]);
+        let physical_entry = Arc::new(Field::new(
+            "entries",
+            physical_entries.data_type().clone(),
+            false,
+        ));
+        let map: ArrayRef = Arc::new(
+            MapArray::try_new(physical_entry, offsets, physical_entries, nulls, false)
+                .unwrap()
+                .slice(1, 2),
+        );
+        let target_entries = DataType::Struct(
+            vec![
+                Field::new("keys", DataType::Utf8, false),
+                Field::new("values", target, true),
+            ]
+            .into(),
+        );
+        let target_map = DataType::Map(
+            Arc::new(Field::new("entries", target_entries, false)),
+            false,
+        );
+        let aligned = conform_column(&map, &target_map).unwrap();
+        let map = aligned.as_map();
+        assert_eq!(map.value_offsets(), [1, 2, 3]);
+        assert!(map.is_null(1));
+        let entry = map.value(0);
+        assert_eq!(entry.column(0).as_string::<i32>().value(0), "b");
+        let value = entry.column(1).as_struct();
+        assert_eq!(
+            value
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(0),
+            20
+        );
+        assert!(value.column(1).is_null(0));
+        assert!(Arc::ptr_eq(
+            &aligned,
+            &conform_column(&aligned, &target_map).unwrap()
+        ));
+    }
+
+    #[test]
     fn partition_values_come_from_the_log_typed_by_the_schema() {
         let s = schema();
         let cols = vec!["dt".to_string(), "part".to_string(), "region".to_string()];
@@ -836,12 +1122,13 @@ mod tests {
             coerce_partition_value("nan-ish", &DataType::Float32),
             json!("nan-ish")
         );
-        // Empty and the Hive sentinel both become JSON null.
         assert_eq!(coerce_partition_value("", &DataType::Utf8), Value::Null);
-        assert_eq!(
-            coerce_partition_value(HIVE_NULL, &DataType::Int64),
-            Value::Null
-        );
+        for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            assert_eq!(
+                coerce_partition_value(HIVE_MARKER, &data_type),
+                json!(HIVE_MARKER)
+            );
+        }
         assert_eq!(
             coerce_partition_value(
                 "2026-01-01 00:00:00",
@@ -896,10 +1183,6 @@ mod tests {
         assert_eq!(
             coerce_partition_value("\u{263a}", &DataType::Binary),
             json!("\u{263a}")
-        );
-        assert_eq!(
-            coerce_partition_value(HIVE_NULL, &DataType::Int64),
-            Value::Null
         );
         // A date column keeps the logical string form.
         assert_eq!(

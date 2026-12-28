@@ -32,7 +32,7 @@ Fabric) write.
 
 Every column is present in every row (a null is `null`); a decimal keeps every digit as a string.
 
-Rows carry the table's schema, not each file's: a column added to the table after a file was written (`ALTER TABLE … ADD COLUMNS`) is `null` in that file's rows, a column a file stores at a narrower or zone-less physical type reads as the table's type (a timestamp as UTC, `…Z`), and partition values are decoded to their column's type. A file column that cannot be cast to the table's type, or a partition value its column cannot hold, fails the read naming the column and the file. The row and columnar paths give the same rows.
+Rows carry the table's schema, not each file's: a column added to the table after a file was written (`ALTER TABLE … ADD COLUMNS`) is `null` in that file's rows, a column a file stores at a narrower or zone-less physical type reads as the table's type (a timestamp as UTC, `…Z`), and partition values are decoded to their column's type. A file column that cannot be cast to the table's type, or a partition value its column cannot hold, fails the read naming the column and the file. The row and columnar paths give the same rows. Nested structs match by field name, including structs inside arrays and maps. A literal `__HIVE_DEFAULT_PARTITION__` stays a string in a string partition and fails typed conversion for incompatible columns. Empty partition values decode as null as specified by the Delta protocol.
 
 ## Configuration
 
