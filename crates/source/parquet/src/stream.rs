@@ -114,13 +114,17 @@ impl ParquetSource {
     /// Every worker resolves the same sorted file list and hashes the same
     /// deterministic path strings, so the partition is disjoint and complete.
     fn shard_filter(&self, targets: Vec<FileTarget>) -> Vec<FileTarget> {
-        match *self.applied_shard.lock().expect("shard mutex poisoned") {
+        match self.shard_member() {
             Some(member) => targets
                 .into_iter()
                 .filter(|t| member.contains(&t.display()))
                 .collect(),
             None => targets,
         }
+    }
+
+    fn shard_member(&self) -> Option<HashShard> {
+        *self.applied_shard.lock().expect("shard mutex poisoned")
     }
 
     async fn resolve_s3_files(
@@ -197,7 +201,11 @@ impl ParquetSource {
     where
         R: parquet::arrow::async_reader::AsyncFileReader + Send + Unpin + 'static,
     {
-        let (mut batches, arrow_schema) = self.build_batch_stream(reader, display).await?;
+        let TargetStream {
+            mut batches,
+            output_schema,
+            ..
+        } = self.build_batch_stream(reader, display).await?;
 
         let mut rows: Vec<Value> = Vec::new();
         while let Some(batch) = batches.next().await {
@@ -211,14 +219,13 @@ impl ParquetSource {
         Ok(FileOutput {
             path: display.to_string(),
             rows,
-            arrow_schema,
+            arrow_schema: output_schema,
         })
     }
 
     /// Build a per-file Arrow `RecordBatch` stream from a low-level
     /// `AsyncFileReader`. Applies the configured projection and `batch_size`
-    /// hint (skipped when `batch_size == 0`, so the file's native row-group
-    /// size governs page cadence).
+    /// hint. A zero size uses the largest row group in the footer.
     ///
     /// Used by both [`decode`](Self::decode) (which materialises all rows
     /// into a `FileOutput`) and [`stream_pages`](
@@ -228,7 +235,7 @@ impl ParquetSource {
         &self,
         reader: R,
         display: &str,
-    ) -> Result<(BatchStream, arrow::datatypes::SchemaRef), FaucetError>
+    ) -> Result<TargetStream, FaucetError>
     where
         R: parquet::arrow::async_reader::AsyncFileReader + Send + Unpin + 'static,
     {
@@ -240,13 +247,23 @@ impl ParquetSource {
                 ))
             })?;
 
-        // `batch_size == 0` is the sentinel meaning "use the file's native
-        // row-group size as the batch cadence" — i.e. don't override the
-        // Arrow reader's default, which already yields one batch per
-        // row-group.
-        if self.config.batch_size > 0 {
-            builder = builder.with_batch_size(self.config.batch_size);
-        }
+        let batch_size = if self.config.batch_size == 0 {
+            builder
+                .metadata()
+                .row_groups()
+                .iter()
+                .try_fold(1, |max, group| {
+                    let rows = usize::try_from(group.num_rows()).map_err(|_| {
+                        FaucetError::Source(format!(
+                            "invalid parquet row group size in '{display}'"
+                        ))
+                    })?;
+                    Ok::<_, FaucetError>(max.max(rows))
+                })?
+        } else {
+            self.config.batch_size
+        };
+        builder = builder.with_batch_size(batch_size);
 
         if let Some(cols) = self.config.columns.as_deref() {
             let parquet_schema = builder.parquet_schema();
@@ -255,7 +272,7 @@ impl ParquetSource {
             builder = builder.with_projection(mask);
         }
 
-        let arrow_schema = builder.schema().clone();
+        let full_schema = builder.schema().clone();
 
         let stream = builder.build().map_err(|e| {
             FaucetError::Source(format!(
@@ -263,32 +280,85 @@ impl ParquetSource {
             ))
         })?;
 
-        Ok((Box::pin(stream), arrow_schema))
+        Ok(TargetStream {
+            full_schema,
+            output_schema: stream.schema().clone(),
+            batches: Box::pin(stream),
+        })
     }
 
-    /// Open a per-file Arrow `RecordBatch` stream for a resolved target
-    /// (local or S3), returning the boxed stream, the Arrow schema, and a
-    /// display string for error messages.
     async fn open_target_stream(
         &self,
         target: &FileTarget,
-    ) -> Result<(BatchStream, arrow::datatypes::SchemaRef, String), FaucetError> {
-        let display = target.display();
+        display: &str,
+    ) -> Result<TargetStream, FaucetError> {
         match target {
             FileTarget::Local(path) => {
                 let file = tokio::fs::File::open(path).await.map_err(|e| {
                     FaucetError::Source(format!("failed to open parquet file '{display}': {e}"))
                 })?;
-                let (stream, schema) = self.build_batch_stream(file, &display).await?;
-                Ok((stream, schema, display))
+                self.build_batch_stream(file, display).await
             }
             FileTarget::S3(path) => {
-                let reader = self.s3_reader(path, &display).await?;
-                let (stream, schema) = self.build_batch_stream(reader, &display).await?;
-                Ok((stream, schema, display))
+                let reader = self.s3_reader(path, display).await?;
+                self.build_batch_stream(reader, display).await
             }
         }
     }
+
+    async fn preflight(
+        &self,
+        targets: Vec<FileTarget>,
+    ) -> Result<Vec<(FileTarget, arrow::datatypes::SchemaRef)>, FaucetError> {
+        let member = self.shard_member();
+        let mut selected = Vec::new();
+        let mut reference: Option<(String, arrow::datatypes::SchemaRef)> = None;
+        for target in targets {
+            let display = target.display();
+            let opened = self.open_target_stream(&target, &display).await?;
+            if let Some((first_path, first_schema)) = &reference {
+                if first_schema.fields() != opened.output_schema.fields() {
+                    return Err(FaucetError::Source(schema_mismatch_message_pair(
+                        first_path,
+                        first_schema,
+                        &display,
+                        &opened.output_schema,
+                    )));
+                }
+            } else {
+                reference = Some((display.clone(), opened.output_schema));
+            }
+            if member.is_none_or(|member| member.contains(&display)) {
+                selected.push((target, opened.full_schema));
+            }
+        }
+        Ok(selected)
+    }
+
+    async fn open_checked(
+        &self,
+        target: &FileTarget,
+        expected: &arrow::datatypes::SchemaRef,
+        display: &str,
+    ) -> Result<BatchStream, FaucetError> {
+        let opened = self.open_target_stream(target, display).await?;
+        if expected.fields() != opened.full_schema.fields() {
+            let before = format!("{display} before reopening");
+            return Err(FaucetError::Source(schema_mismatch_message_pair(
+                &before,
+                expected,
+                display,
+                &opened.full_schema,
+            )));
+        }
+        Ok(opened.batches)
+    }
+}
+
+struct TargetStream {
+    full_schema: arrow::datatypes::SchemaRef,
+    output_schema: arrow::datatypes::SchemaRef,
+    batches: BatchStream,
 }
 
 /// Byte ranges of one object, each read carrying the ETag the `head` saw as
@@ -398,15 +468,14 @@ impl faucet_core::Source for ParquetSource {
     ///   [`ParquetRecordBatchStreamBuilder::with_batch_size`]. Arrow may
     ///   emit a *smaller* batch at row-group boundaries, so an emitted page
     ///   can be smaller than `batch_size`.
-    /// - `batch_size == 0` — the sentinel skips `with_batch_size`, so the
-    ///   file's native row-group size drives the page cadence (one page per
-    ///   row-group).
+    /// - `batch_size == 0` — emit one page for each nonempty row group.
     ///
     /// **Multi-file scans** (glob / S3 prefix) iterate sequentially in
-    /// sorted order. The first file's Arrow schema is the reference; any
+    /// sorted order. The first file's projected Arrow schema is the reference; any
     /// subsequent file with a different schema surfaces as
     /// [`FaucetError::Source`] naming both paths and the first diverging
-    /// field — matching the eager `fetch_with_context` behaviour.
+    /// field — matching the eager `fetch_with_context` behaviour. The full
+    /// schema of each reopened target must also match its preflight schema.
     ///
     /// Every page carries `bookmark: None` — the Parquet source has no
     /// incremental-replication mode.
@@ -423,47 +492,15 @@ impl faucet_core::Source for ParquetSource {
             // see an internally-consistent subset) and silently mix shapes
             // downstream — the exact failure the unsharded path rejects.
             let all_targets = self.resolve_all_files(context).await?;
-            let targets = self.shard_filter(all_targets.clone());
-            tracing::info!(
-                files = targets.len(),
-                resolved = all_targets.len(),
-                "Parquet source resolved files",
-            );
+            let resolved = all_targets.len();
+            let targets = self.preflight(all_targets).await?;
+            tracing::info!(files = targets.len(), resolved, "Parquet source resolved files");
 
-            if all_targets.is_empty() {
-                return;
-            }
-
-            // Validate every file's schema UP FRONT, before yielding any rows.
-            // A divergent schema on a *later* file must fail before earlier
-            // files' rows are committed downstream — otherwise the streaming
-            // path performs a partial, non-atomic write and only then aborts
-            // (#146 M11). Opening a target reads just the Parquet footer
-            // metadata (not row data), so this is a cheap probe; we drop each
-            // probe stream immediately. The cost is one extra footer read per
-            // file, paid once before streaming begins.
-            let mut reference: Option<(String, arrow::datatypes::SchemaRef)> = None;
-            for target in &all_targets {
-                let (_, arrow_schema, display) = self.open_target_stream(target).await?;
-                if let Some((first_path, first_schema)) = &reference {
-                    if first_schema.fields() != arrow_schema.fields() {
-                        Err(FaucetError::Source(schema_mismatch_message_pair(
-                            first_path,
-                            first_schema,
-                            &display,
-                            &arrow_schema,
-                        )))?;
-                    }
-                } else {
-                    reference = Some((display, arrow_schema));
-                }
-            }
-
-            // Schemas are consistent across all files; stream rows file by file.
             let mut total_records = 0usize;
             let mut total_pages = 0usize;
-            for target in &targets {
-                let (mut batches, _schema, display) = self.open_target_stream(target).await?;
+            for (target, expected) in &targets {
+                let display = target.display();
+                let mut batches = self.open_checked(target, expected, &display).await?;
                 while let Some(batch) = batches.next().await {
                     let batch = batch.map_err(|e| {
                         FaucetError::Source(format!(
@@ -524,47 +561,15 @@ impl faucet_core::Source for ParquetSource {
             // see an internally-consistent subset) and silently mix shapes
             // downstream — the exact failure the unsharded path rejects.
             let all_targets = self.resolve_all_files(context).await?;
-            let targets = self.shard_filter(all_targets.clone());
-            tracing::info!(
-                files = targets.len(),
-                resolved = all_targets.len(),
-                "Parquet source resolved files",
-            );
+            let resolved = all_targets.len();
+            let targets = self.preflight(all_targets).await?;
+            tracing::info!(files = targets.len(), resolved, "Parquet source resolved files");
 
-            if all_targets.is_empty() {
-                return;
-            }
-
-            // Validate every file's schema UP FRONT, before yielding any rows.
-            // A divergent schema on a *later* file must fail before earlier
-            // files' rows are committed downstream — otherwise the streaming
-            // path performs a partial, non-atomic write and only then aborts
-            // (#146 M11). Opening a target reads just the Parquet footer
-            // metadata (not row data), so this is a cheap probe; we drop each
-            // probe stream immediately. The cost is one extra footer read per
-            // file, paid once before streaming begins.
-            let mut reference: Option<(String, arrow::datatypes::SchemaRef)> = None;
-            for target in &all_targets {
-                let (_, arrow_schema, display) = self.open_target_stream(target).await?;
-                if let Some((first_path, first_schema)) = &reference {
-                    if first_schema.fields() != arrow_schema.fields() {
-                        Err(FaucetError::Source(schema_mismatch_message_pair(
-                            first_path,
-                            first_schema,
-                            &display,
-                            &arrow_schema,
-                        )))?;
-                    }
-                } else {
-                    reference = Some((display, arrow_schema));
-                }
-            }
-
-            // Schemas are consistent across all files; stream batches file by file.
             let mut total_records = 0usize;
             let mut total_pages = 0usize;
-            for target in &targets {
-                let (mut batches, _schema, display) = self.open_target_stream(target).await?;
+            for (target, expected) in &targets {
+                let display = target.display();
+                let mut batches = self.open_checked(target, expected, &display).await?;
                 while let Some(batch) = batches.next().await {
                     let batch = batch.map_err(|e| {
                         FaucetError::Source(format!(

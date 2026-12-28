@@ -31,7 +31,7 @@ use std::time::Duration;
 use faucet_common_mssql::{MssqlConnectionConfig, MssqlPool, MssqlTls, MssqlTlsMode, build_pool};
 use faucet_conformance::containers::{self, Endpoint, ReadyProbe, StartOptions};
 use faucet_conformance::{
-    assert_bookmark_roundtrip, assert_bounded_memory, assert_config_schema_valid_value,
+    assert_bookmark_resume_records, assert_bounded_memory, assert_config_schema_valid_value,
     assert_connector_name_nonempty, assert_preflight_check_wellformed,
 };
 use faucet_source_mssql_cdc::{MssqlCdcSource, MssqlCdcSourceConfig};
@@ -290,7 +290,7 @@ async fn conformance_bookmark_roundtrip() {
 
     // First drain consumes all N pre-seeded change rows and emits an LSN
     // bookmark; no new writes occur, so the resumed drain yields zero.
-    assert_bookmark_roundtrip(&source).await;
+    assert_bookmark_resume_records(&source, &[]).await;
 }
 
 // ── Check: backend calls honour the deadline and cancel (#880) ───────────────

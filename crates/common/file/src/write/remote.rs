@@ -88,10 +88,9 @@ pub trait ObjectClient: Send + Sync {
         }
         Ok(())
     }
-    /// Whether [`upload`](Self::upload) writes a temporary object named by
-    /// [`upload_scratch_key`](super::upload_scratch_key) and renames it into
-    /// place, so a crash can leave one behind for the next run to remove.
-    /// Default `false` (an atomic put leaves nothing).
+    /// Enable the first-publish sweep of template-matching upload scratch.
+    /// Opt in only when the backend guarantees no active upload can match.
+    /// Clients that manage their own scratch use the default `false`.
     fn leaves_upload_scratch(&self) -> bool {
         false
     }
@@ -171,33 +170,57 @@ fn sink_io(what: impl std::fmt::Display) -> impl FnOnce(std::io::Error) -> Fauce
 
 type Upload = tokio::task::JoinHandle<Result<(), FaucetError>>;
 
-/// An upload running in the background, and what it publishes.
 struct InFlight {
     key: String,
+    area: Area,
     handle: Upload,
 }
 
-/// Await `uploads` and return the first error; every one is awaited even
-/// after a failure, so none is left running unobserved. The keys of the
-/// uploads that succeeded come back too.
-async fn join_all(uploads: Vec<InFlight>) -> (Result<(), FaucetError>, Vec<String>) {
-    let mut first = Ok(());
-    let mut landed = Vec::new();
-    for u in uploads {
-        let r = match u.handle.await {
-            Ok(r) => r,
-            Err(e) => Err(FaucetError::Sink(format!(
-                "remote file sink: the upload of '{}' did not finish: {e}",
-                u.key
-            ))),
-        };
-        match r {
-            Ok(()) => landed.push(u.key),
-            Err(e) if first.is_ok() => first = Err(e),
-            Err(_) => {}
+#[derive(Default)]
+struct Uploads {
+    pending: Vec<InFlight>,
+    first_error: Option<FaucetError>,
+    landed_swap: Vec<String>,
+    cancelling: bool,
+}
+
+impl Uploads {
+    fn check_active(&self) -> Result<(), FaucetError> {
+        if self.cancelling {
+            return Err(FaucetError::Sink(
+                "remote file sink: cancelling background uploads".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn join_matching(&mut self, key: Option<&str>) {
+        let mut i = 0;
+        while let Some(upload) = self.pending.get_mut(i) {
+            if key.is_some_and(|key| upload.key != key && !upload.handle.is_finished()) {
+                i += 1;
+                continue;
+            }
+            let result = (&mut upload.handle).await;
+            let upload = self.pending.remove(i);
+            let result = result.unwrap_or_else(|e| {
+                Err(FaucetError::Sink(format!(
+                    "remote file sink: the upload of '{}' did not finish: {e}",
+                    upload.key
+                )))
+            });
+            match result {
+                Ok(()) if upload.area == Area::Swap => self.landed_swap.push(upload.key),
+                Err(e) if self.first_error.is_none() => self.first_error = Some(e),
+                _ => {}
+            }
         }
     }
-    (first, landed)
+
+    fn report(&mut self) -> Result<(), FaucetError> {
+        self.landed_swap.clear();
+        self.first_error.take().map_or(Ok(()), Err)
+    }
 }
 
 /// A [`StorageBackend`] over an [`ObjectClient`].
@@ -227,17 +250,15 @@ pub struct RemoteBackend {
     _owner: Option<std::fs::File>,
     uploads: usize,
     slots: Arc<tokio::sync::Semaphore>,
-    in_flight: std::sync::Mutex<Vec<InFlight>>,
+    in_flight: tokio::sync::Mutex<Uploads>,
     seq: std::sync::atomic::AtomicU64,
     scrubbed: tokio::sync::Mutex<[bool; 2]>,
 }
 
 const SCRATCH_PREFIX: &str = "faucet-remote-";
-/// A dropped backend (a cancelled or hard-dropped sink) stops its background
-/// uploads, so nothing is published for a sink that is gone.
 impl Drop for RemoteBackend {
     fn drop(&mut self) {
-        for u in self.pending().drain(..) {
+        for u in self.in_flight.get_mut().pending.drain(..) {
             u.handle.abort();
         }
     }
@@ -294,7 +315,7 @@ impl RemoteBackend {
             scratch,
             uploads: 1,
             slots: Arc::new(tokio::sync::Semaphore::new(1)),
-            in_flight: std::sync::Mutex::new(Vec::new()),
+            in_flight: tokio::sync::Mutex::new(Uploads::default()),
             seq: std::sync::atomic::AtomicU64::new(0),
             scrubbed: tokio::sync::Mutex::new([false; 2]),
         })
@@ -346,30 +367,6 @@ impl RemoteBackend {
         self.scratch.path()
     }
 
-    fn pending(&self) -> std::sync::MutexGuard<'_, Vec<InFlight>> {
-        self.in_flight.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// Collect finished uploads, returning the first error among them, and
-    /// wait for an in-flight upload of `key` so two versions never race. On
-    /// an error every other upload is awaited too, so none is still running
-    /// when the failure reaches the caller.
-    async fn reap(&self, key: &str) -> Result<(), FaucetError> {
-        let done: Vec<InFlight> = {
-            let mut pending = self.pending();
-            let (done, running): (Vec<_>, Vec<_>) = pending
-                .drain(..)
-                .partition(|u| u.handle.is_finished() || u.key == key);
-            *pending = running;
-            done
-        };
-        let (result, _) = join_all(done).await;
-        if result.is_err() {
-            let _ = self.settle().await;
-        }
-        result
-    }
-
     async fn permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, FaucetError> {
         self.slots.clone().acquire_owned().await.map_err(|e| {
             FaucetError::Sink(format!("remote file sink: waiting for an upload slot: {e}"))
@@ -378,7 +375,21 @@ impl RemoteBackend {
 
     /// Move `scratch` aside and upload it in the background. On an error the
     /// caller still owns `scratch`.
-    async fn spawn_upload(&self, scratch: &Path, key: String) -> Result<(), FaucetError> {
+    async fn spawn_upload(
+        &self,
+        uploads: &mut Uploads,
+        scratch: &Path,
+        area: Area,
+        key: String,
+    ) -> Result<(), FaucetError> {
+        uploads.check_active()?;
+        if uploads.first_error.is_none() {
+            uploads.join_matching(Some(&key)).await;
+        }
+        if uploads.first_error.is_some() {
+            uploads.join_matching(None).await;
+            return Err(uploads.first_error.take().expect("an upload failed"));
+        }
         let permit = self.permit().await?;
         let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let moved = self.scratch.path().join(format!("inflight-{n}"));
@@ -394,7 +405,11 @@ impl RemoteBackend {
             drop(permit);
             r
         });
-        self.pending().push(InFlight { key, handle: task });
+        uploads.pending.push(InFlight {
+            key,
+            area,
+            handle: task,
+        });
         Ok(())
     }
 
@@ -437,6 +452,22 @@ impl RemoteBackend {
     }
 
     /// Download `key` into a private scratch file and read it as text.
+    async fn list_staged(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
+        let mut names = Vec::new();
+        for key in self.client.list(prefix).await? {
+            match key.strip_prefix(prefix) {
+                Some("") => {}
+                Some(name) if !name.contains('/') => names.push(name.to_owned()),
+                _ => {
+                    return Err(FaucetError::Sink(
+                        "remote file sink: invalid entry in overwrite swap area".into(),
+                    ));
+                }
+            }
+        }
+        Ok(names)
+    }
+
     async fn read_text(&self, key: &str, what: &str) -> Result<Option<String>, FaucetError> {
         if !self.client.exists(key).await? {
             return Ok(None);
@@ -501,9 +532,12 @@ impl StorageBackend for RemoteBackend {
     }
 
     async fn list(&self, area: Area) -> Result<Vec<String>, FaucetError> {
-        let prefix = self.prefix(area).to_string();
-        let keys = self.client.list(&prefix).await?;
-        Ok(direct_children(&prefix, keys))
+        let prefix = self.prefix(area);
+        if area == Area::Swap {
+            return self.list_staged(prefix).await;
+        }
+        let keys = self.client.list(prefix).await?;
+        Ok(direct_children(prefix, keys))
     }
 
     async fn exists(&self, area: Area, name: &str) -> Result<bool, FaucetError> {
@@ -525,10 +559,8 @@ impl StorageBackend for RemoteBackend {
             let _ = std::fs::remove_file(scratch);
             return result;
         }
-        let result = match self.reap(&key).await {
-            Ok(()) => self.spawn_upload(scratch, key).await,
-            Err(e) => Err(e),
-        };
+        let mut uploads = self.in_flight.lock().await;
+        let result = self.spawn_upload(&mut uploads, scratch, area, key).await;
         if result.is_err() {
             let _ = std::fs::remove_file(scratch);
         }
@@ -536,16 +568,21 @@ impl StorageBackend for RemoteBackend {
     }
 
     async fn settle(&self) -> Result<(), FaucetError> {
-        let all = std::mem::take(&mut *self.pending());
-        join_all(all).await.0
+        let mut uploads = self.in_flight.lock().await;
+        uploads.check_active()?;
+        uploads.join_matching(None).await;
+        uploads.report()
     }
 
     async fn cancel(&self) {
-        let all = std::mem::take(&mut *self.pending());
-        let (_, landed) = join_all(all).await;
-        if !landed.is_empty() {
-            let _ = self.client.delete_many(&landed).await;
+        let mut uploads = self.in_flight.lock().await;
+        uploads.cancelling = true;
+        uploads.join_matching(None).await;
+        if !uploads.landed_swap.is_empty() {
+            let _ = self.client.delete_many(&uploads.landed_swap).await;
         }
+        let _ = uploads.report();
+        uploads.cancelling = false;
     }
 
     async fn delete(&self, area: Area, name: &str) -> Result<(), FaucetError> {
@@ -589,10 +626,13 @@ impl StorageBackend for RemoteBackend {
 
     async fn drop_swap_run(&self, run: Option<&str>) -> Result<(), FaucetError> {
         let prefix = self.run_prefix(run);
-        let keys = self.client.list(&prefix).await?;
+        let marker = format!("{prefix}{}", super::COMMIT_MARKER);
+        let mut keys = self.client.list(&prefix).await?;
+        keys.retain(|key| key != &marker);
         if !keys.is_empty() {
             self.client.delete_many(&keys).await?;
         }
+        self.client.delete(&marker).await?;
         self.client
             .remove_empty_dir(prefix.trim_end_matches('/'))
             .await
@@ -622,9 +662,7 @@ impl StorageBackend for RemoteBackend {
     }
 
     async fn list_swap_run(&self, run: Option<&str>) -> Result<Vec<String>, FaucetError> {
-        let prefix = self.run_prefix(run);
-        let keys = self.client.list(&prefix).await?;
-        Ok(direct_children(&prefix, keys))
+        self.list_staged(&self.run_prefix(run)).await
     }
 
     async fn promote_from_swap_run(
@@ -633,13 +671,9 @@ impl StorageBackend for RemoteBackend {
         name: &str,
     ) -> Result<(), FaucetError> {
         let from = format!("{}{name}", self.run_prefix(run));
-        let to = self.key(Area::Destination, name);
-        match self.client.rename(&from, &to).await {
-            Ok(()) => Ok(()),
-            // Another begin finished this move first.
-            Err(_) if !self.client.exists(&from).await? && self.client.exists(&to).await? => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.client
+            .rename(&from, &self.key(Area::Destination, name))
+            .await
     }
 
     async fn read_commit_record(&self) -> Result<Option<String>, FaucetError> {
@@ -939,7 +973,10 @@ pub(crate) mod tests {
     pub(crate) struct Mem {
         pub objects: Mutex<BTreeMap<String, Vec<u8>>>,
         pub fail_upload: AtomicBool,
+        pub fail_download_key: Mutex<Option<String>>,
+        pub fail_delete_key: Mutex<Option<String>>,
         pub fail_key: Mutex<Option<String>>,
+        pub fail_after_upload_key: Mutex<Option<String>>,
         pub fail_rename_key: Mutex<Option<String>>,
         pub panic_key: Mutex<Option<String>>,
         pub delay_ms: std::sync::atomic::AtomicU64,
@@ -1018,6 +1055,9 @@ pub(crate) mod tests {
             Ok(self.objects.lock().unwrap().contains_key(key))
         }
         async fn download(&self, key: &str, to: &Path) -> Result<(), FaucetError> {
+            if self.fail_download_key.lock().unwrap().as_deref() == Some(key) {
+                return Err(FaucetError::Sink("download refused".into()));
+            }
             let body = self.objects.lock().unwrap().get(key).cloned();
             let body = body.ok_or_else(|| FaucetError::Sink(format!("missing {key}")))?;
             std::fs::write(to, body).map_err(io)
@@ -1029,9 +1069,17 @@ pub(crate) mod tests {
             self.slow(key).await?;
             let body = std::fs::read(from).map_err(io)?;
             self.objects.lock().unwrap().insert(key.to_string(), body);
+            if self.fail_after_upload_key.lock().unwrap().as_deref() == Some(key) {
+                return Err(FaucetError::Sink(format!(
+                    "upload of {key} was not acknowledged"
+                )));
+            }
             Ok(())
         }
         async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+            if self.fail_delete_key.lock().unwrap().as_deref() == Some(key) {
+                return Err(FaucetError::Sink(format!("delete of {key} refused")));
+            }
             self.objects.lock().unwrap().remove(key);
             Ok(())
         }
@@ -1115,10 +1163,12 @@ pub(crate) mod tests {
     async fn dropping_the_backend_or_a_stream_stops_its_uploads() {
         let mem = Arc::new(Mem::default());
         mem.delay_ms.store(300, SeqCst);
-        let b = RemoteBackend::new(mem.clone(), "a/", &template("x"), None).unwrap();
+        let b = RemoteBackend::new(mem.clone(), "a/", &template("x"), None)
+            .unwrap()
+            .with_upload_concurrency(2);
         let scratch = b.scratch_dir().join("f");
         std::fs::write(&scratch, b"x").unwrap();
-        b.spawn_upload(&scratch, "a/x".into()).await.unwrap();
+        b.publish(&scratch, Area::Destination, "x").await.unwrap();
         drop(b);
 
         let parts = MemParts {
@@ -1302,6 +1352,143 @@ pub(crate) mod tests {
         assert_eq!(mem.now.load(SeqCst), 0, "nothing is left running");
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
         assert_eq!(mem.keys().len(), 5);
+        b.settle().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropped_settle_keeps_the_first_failure_and_waits_for_remaining_uploads() {
+        let mem = Arc::new(Mem::default());
+        let b = RemoteBackend::new(mem, "", &template("x"), None)
+            .unwrap()
+            .with_upload_concurrency(2);
+        let first = tokio::spawn(async { Err(FaucetError::Sink("first upload failed".into())) });
+        while !first.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        b.in_flight.lock().await.pending.extend([
+            InFlight {
+                key: "first".into(),
+                area: Area::Destination,
+                handle: first,
+            },
+            InFlight {
+                key: "second".into(),
+                area: Area::Destination,
+                handle: tokio::spawn(async move {
+                    blocked.await.unwrap();
+                    Err(FaucetError::Sink("second upload failed".into()))
+                }),
+            },
+        ]);
+        {
+            let mut settle = b.settle();
+            assert!(futures::poll!(&mut settle).is_pending());
+        }
+        assert!(b.in_flight.lock().await.first_error.is_some());
+        let mut settle = b.settle();
+        assert!(futures::poll!(&mut settle).is_pending());
+        release.send(()).unwrap();
+        let error = settle.await.unwrap_err().to_string();
+        assert!(error.contains("first upload failed"), "{error}");
+        assert!(!error.contains("second upload failed"), "{error}");
+        b.settle().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropped_settle_and_reap_keep_same_key_uploads_ordered() {
+        let mem = Arc::new(Mem::default());
+        let b = RemoteBackend::new(mem.clone(), "", &template("x"), None)
+            .unwrap()
+            .with_upload_concurrency(2);
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let store = mem.clone();
+        b.in_flight.lock().await.pending.push(InFlight {
+            key: "out".into(),
+            area: Area::Destination,
+            handle: tokio::spawn(async move {
+                blocked.await.unwrap();
+                store
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .insert("out".into(), b"old".to_vec());
+                Ok(())
+            }),
+        });
+        {
+            let mut settle = b.settle();
+            assert!(futures::poll!(&mut settle).is_pending());
+        }
+        let scratch = b.scratch_path(Area::Destination, "out");
+        std::fs::write(&scratch, b"new").unwrap();
+        {
+            let mut publish = b.publish(&scratch, Area::Destination, "out");
+            assert!(futures::poll!(&mut publish).is_pending());
+        }
+        assert!(scratch.exists());
+        let mut publish = b.publish(&scratch, Area::Destination, "out");
+        assert!(futures::poll!(&mut publish).is_pending());
+        release.send(()).unwrap();
+        publish.await.unwrap();
+        b.settle().await.unwrap();
+        assert_eq!(mem.text("out"), "new");
+    }
+
+    #[tokio::test]
+    async fn dropped_cancel_keeps_landed_swap_keys_for_retry() {
+        let mem = Arc::new(Mem::default());
+        let b = RemoteBackend::new(mem.clone(), "", &template("x"), None)
+            .unwrap()
+            .with_upload_concurrency(2);
+        b.join_overwrite_run("10000000aaaaaa").unwrap();
+        let staged = b.key(Area::Swap, "part");
+        mem.objects
+            .lock()
+            .unwrap()
+            .insert(staged.clone(), b"staged".to_vec());
+        let first = tokio::spawn(async { Ok(()) });
+        while !first.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let store = mem.clone();
+        b.in_flight.lock().await.pending.extend([
+            InFlight {
+                key: staged.clone(),
+                area: Area::Swap,
+                handle: first,
+            },
+            InFlight {
+                key: "out".into(),
+                area: Area::Destination,
+                handle: tokio::spawn(async move {
+                    blocked.await.unwrap();
+                    store
+                        .objects
+                        .lock()
+                        .unwrap()
+                        .insert("out".into(), b"live".to_vec());
+                    Ok(())
+                }),
+            },
+        ]);
+        {
+            let mut cancel = Box::pin(b.cancel());
+            assert!(futures::poll!(&mut cancel).is_pending());
+        }
+        assert!(mem.exists(&staged).await.unwrap());
+        assert!(
+            b.settle()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cancelling")
+        );
+        release.send(()).unwrap();
+        b.cancel().await;
+        assert!(!mem.exists(&staged).await.unwrap());
+        assert_eq!(mem.text("out"), "live");
         b.settle().await.unwrap();
     }
 

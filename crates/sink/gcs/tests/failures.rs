@@ -161,10 +161,59 @@ fn overwrite() -> Value {
     json!({"path": "d/", "if_exists": "replace", "write_mode": "overwrite"})
 }
 
+const SWAP_DIR: &str = "d/.faucet-overwrite-part-_part_.jsonl";
+
+async fn mount_abort_lock_and_discovery(server: &MockServer) {
+    SideFiles::mount(server).await;
+    mount(
+        server,
+        list_prefix(format!("{SWAP_DIR}.run-")),
+        ResponseTemplate::new(200).set_body_json(json!({"items": []})),
+    )
+    .await;
+}
+
+fn list_prefix(prefix: String) -> impl Fn(&Request) -> bool {
+    move |r| {
+        is("GET")(r)
+            && r.url.path() == "/storage/v1/b/b/o"
+            && query(r, "prefix").as_deref() == Some(prefix.as_str())
+    }
+}
+
+fn commit_marker_metadata(r: &Request) -> bool {
+    is("GET")(r)
+        && query(r, "alt").is_none()
+        && SideFiles::object(r).as_deref() == Some(format!("{SWAP_DIR}/.faucet-commit").as_str())
+}
+
+fn swap_marker_delete(r: &Request) -> bool {
+    is("DELETE")(r)
+        && SideFiles::object(r).as_deref() == Some(format!("{SWAP_DIR}/.faucet-swap").as_str())
+}
+
+async fn mount_swap_cleanup(server: &MockServer) {
+    mount_abort_lock_and_discovery(server).await;
+    mount(server, commit_marker_metadata, ResponseTemplate::new(404)).await;
+    mount(
+        server,
+        list_prefix(format!("{SWAP_DIR}/")),
+        ResponseTemplate::new(200).set_body_json(json!({
+            "items": [SideFiles::metadata(&format!("{SWAP_DIR}/.faucet-swap"), 0)]
+        })),
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_listing_fails_the_overwrite_abort() {
+async fn a_refused_commit_marker_read_fails_the_overwrite_abort() {
     let server = MockServer::start().await;
-    mount(&server, |_: &Request| true, denied()).await;
+    mount_abort_lock_and_discovery(&server).await;
+    Mock::given(commit_marker_metadata)
+        .respond_with(denied())
+        .expect(1)
+        .mount(&server)
+        .await;
     let s = sink(&server, overwrite()).await;
     assert!(s.is_overwrite());
     assert_eq!(
@@ -176,7 +225,9 @@ async fn a_refused_listing_fails_the_overwrite_abort() {
     );
     let e = s.abort_overwrite().await.unwrap_err().to_string();
     assert!(
-        e.contains("GCS get metadata error for key 'd/.faucet-overwrite-"),
+        e.contains(&format!(
+            "GCS get metadata error for key '{SWAP_DIR}/.faucet-commit'"
+        )),
         "{e}"
     );
 }
@@ -184,47 +235,27 @@ async fn a_refused_listing_fails_the_overwrite_abort() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_delete_fails_the_overwrite_abort() {
     let server = MockServer::start().await;
-    mount(
-        &server,
-        |r: &Request| {
-            let path = r.url.path();
-            path.ends_with(".faucet-commit") || path.contains(".commits")
-        },
-        ResponseTemplate::new(404),
-    )
-    .await;
-    mount(
-        &server,
-        is("GET"),
-        ResponseTemplate::new(200).set_body_json(json!({})),
-    )
-    .await;
-    mount(&server, is("DELETE"), denied()).await;
+    mount_swap_cleanup(&server).await;
+    Mock::given(swap_marker_delete)
+        .respond_with(denied())
+        .expect(1)
+        .mount(&server)
+        .await;
     let s = sink(&server, overwrite()).await;
     let e = s.abort_overwrite().await.unwrap_err().to_string();
-    assert!(e.contains("GCS delete error for key"), "{e}");
-    assert!(e.contains(".faucet-swap"), "{e}");
+    assert!(
+        e.contains(&format!(
+            "GCS delete error for key '{SWAP_DIR}/.faucet-swap'"
+        )),
+        "{e}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn aborting_an_overwrite_deletes_the_swap_marker() {
     let server = MockServer::start().await;
-    mount(
-        &server,
-        |r: &Request| {
-            let path = r.url.path();
-            path.ends_with(".faucet-commit") || path.contains(".commits")
-        },
-        ResponseTemplate::new(404),
-    )
-    .await;
-    mount(
-        &server,
-        is("GET"),
-        ResponseTemplate::new(200).set_body_json(json!({})),
-    )
-    .await;
-    Mock::given(is("DELETE"))
+    mount_swap_cleanup(&server).await;
+    Mock::given(swap_marker_delete)
         .respond_with(ResponseTemplate::new(204))
         .expect(1)
         .mount(&server)
@@ -232,6 +263,8 @@ async fn aborting_an_overwrite_deletes_the_swap_marker() {
     let s = sink(&server, overwrite()).await;
     s.abort_overwrite().await.unwrap();
     server.verify().await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.iter().filter(|r| is("DELETE")(r)).count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

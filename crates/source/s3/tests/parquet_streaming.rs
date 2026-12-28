@@ -178,6 +178,116 @@ async fn collect_ids(source: &S3Source, batch: usize) -> Vec<i64> {
     ids
 }
 
+#[derive(Clone, Copy)]
+enum RangeReply {
+    Exact,
+    MissingInterval,
+    WrongSize,
+    ShortBody,
+}
+
+async fn ranged_object_server(reply: RangeReply) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let data = parquet_bytes(3, 2, 4);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut read = [0_u8; 4096];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let n = socket.read(&mut read).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&read[..n]);
+            }
+            let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+            let (status, range_header, length, body) = if request.contains("list-type=2") {
+                let xml = format!(
+                    r#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                    <IsTruncated>false</IsTruncated><Contents>
+                    <Key>rows.parquet</Key><Size>{}</Size></Contents></ListBucketResult>"#,
+                    data.len()
+                );
+                ("200 OK", String::new(), xml.len(), xml.into_bytes())
+            } else if request.starts_with("head ") {
+                ("200 OK", String::new(), data.len(), Vec::new())
+            } else {
+                assert!(request.lines().any(|line| line == "if-match: \"fixture\""));
+                let interval = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("range: bytes="))
+                    .unwrap();
+                let (first, last) = interval.split_once('-').unwrap();
+                let first: usize = first.parse().unwrap();
+                let last: usize = last.parse().unwrap();
+                let range_header = match reply {
+                    RangeReply::MissingInterval => String::new(),
+                    RangeReply::WrongSize => {
+                        format!("Content-Range: bytes {first}-{last}/{}\r\n", data.len() + 1)
+                    }
+                    _ => format!("Content-Range: bytes {first}-{last}/{}\r\n", data.len()),
+                };
+                let mut body = data[first..=last].to_vec();
+                if matches!(reply, RangeReply::ShortBody) {
+                    body.pop();
+                }
+                ("206 Partial Content", range_header, body.len(), body)
+            };
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\n{range_header}\
+                 ETag: \"fixture\"\r\nConnection: close\r\n\r\n"
+            );
+            if socket.write_all(header.as_bytes()).await.is_ok() {
+                let _ = socket.write_all(&body).await;
+            }
+        }
+    });
+    endpoint
+}
+
+#[tokio::test]
+async fn s3_range_response_matches_the_request() {
+    for (reply, expected_error) in [
+        (RangeReply::Exact, None),
+        (RangeReply::MissingInterval, Some("Content-Range")),
+        (RangeReply::WrongSize, Some("Content-Range")),
+        (RangeReply::ShortBody, Some("object is truncated")),
+    ] {
+        let source = S3Source::new(
+            config(2)
+                .endpoint_url(ranged_object_server(reply).await)
+                .region(REGION.to_string())
+                .credentials(faucet_source_s3::S3Credentials::Anonymous),
+        )
+        .await
+        .unwrap();
+        let ctx = HashMap::new();
+        let mut batches = source.stream_batches(&ctx, 2);
+        if let Some(expected) = expected_error {
+            let mut rows = source.stream_pages(&ctx, 2);
+            let row_error = rows.next().await.unwrap().err().unwrap().to_string();
+            let batch_error = batches.next().await.unwrap().err().unwrap().to_string();
+            for error in [row_error, batch_error] {
+                assert!(
+                    error.contains("rows.parquet") && error.contains(expected),
+                    "{error}"
+                );
+            }
+        } else {
+            assert_eq!(collect_ids(&source, 2).await, vec![0, 1, 2]);
+            let mut ids = Vec::new();
+            while let Some(batch) = batches.next().await {
+                let values = faucet_core::record_batch_to_values(&batch.unwrap().batch).unwrap();
+                ids.extend(values.iter().map(|row| row["id"].as_i64().unwrap()));
+            }
+            assert_eq!(ids, vec![0, 1, 2]);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_ranged_reader_yields_exactly_what_the_buffered_reader_did() {
     // Correctness first: a byte-range reader that got an offset wrong would

@@ -142,15 +142,12 @@ impl FileSource {
         codec
     }
 
-    /// In `by: name` mode without `stable_for_secs`, whether `file` changed
+    /// In local `by: name` mode, whether `file` changed
     /// between the listing and the end of its read. Its bookmark must not be
     /// written then: the next run would start after it and never read the
     /// rest. The run stops at it instead and the next run reads it again.
     async fn grew_while_read(&self, file: &Candidate) -> bool {
-        if self.by() != Some(IncrementalBy::Name)
-            || self.config.stable_for_secs.is_some()
-            || self.http.is_some()
-        {
+        if self.by() != Some(IncrementalBy::Name) || self.http.is_some() {
             return false;
         }
         let path = file.path.clone();
@@ -163,9 +160,7 @@ impl FileSource {
             tracing::warn!(
                 path = %file.path,
                 "file source: '{}' changed while it was read; the bookmark stays before it and \
-                 the next run reads it again from the start (a file appended to on every run is \
-                 re-read in full each time and holds back every later name) — set \
-                 `stable_for_secs` to the producer's write time",
+                 later names wait until a run reads it without changes",
                 file.path
             );
         }
@@ -257,7 +252,7 @@ impl FileSource {
         Ok(match &self.http {
             Some(http) => {
                 let resp = http
-                    .get_in(path, &self.roundtrips, &self.calls.get())
+                    .get_whole_in(path, &self.roundtrips, &self.calls.get())
                     .await?;
                 let body = resp
                     .bytes_stream()
@@ -368,15 +363,18 @@ impl FileSource {
                 if self.format_of(&f.path)? == Some(FileFormat::Parquet)
                     && self.codec_of(&f.path) == Compression::None
                 {
-                    local.push((f.path.clone(), open_local(&f.path)?));
+                    local.push(f.path.clone());
                 }
             }
-            if local.len() < 2 {
+            if local.is_empty() {
                 return Ok(());
             }
             let columns = self.config.parquet.columns.clone();
+            let policy = faucet_core::http::current_reference_policy();
             tokio::task::spawn_blocking(move || {
-                crate::parquet::check_schemas(local, columns.as_deref())
+                crate::parquet::check_schemas(&local, columns.as_deref(), |path| {
+                    open_local_with_policy(path, policy.as_deref())
+                })
             })
             .await
             .map_err(|e| FaucetError::Source(format!("file source: schema check failed: {e}")))??;
@@ -403,9 +401,17 @@ fn now_ns() -> i64 {
 /// Open a listed local file. Under a scoped reference policy with path roots
 /// the file is reached without following links and must resolve under a root.
 fn open_local(path: &str) -> Result<std::fs::File, FaucetError> {
-    match faucet_core::http::current_reference_policy() {
+    let policy = faucet_core::http::current_reference_policy();
+    open_local_with_policy(path, policy.as_deref())
+}
+
+fn open_local_with_policy(
+    path: &str,
+    policy: Option<&faucet_core::resolve::ReferencePolicy>,
+) -> Result<std::fs::File, FaucetError> {
+    match policy {
         Some(policy) if policy.path_roots().is_some() => {
-            faucet_core::path_guard::open_within(std::path::Path::new(path), Some(&policy))
+            faucet_core::path_guard::open_within(std::path::Path::new(path), Some(policy))
         }
         _ => std::fs::File::open(path).map_err(|e| read_err(path, e)),
     }

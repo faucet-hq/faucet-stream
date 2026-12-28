@@ -95,7 +95,7 @@
       "default": 2147483648
     },
     "max_decoded_bytes": {
-      "description": "Most bytes one object may decode to in memory where a format can\nexpand past its input: an Avro file's records (per batch where the file\nstreams), an Excel workbook's parts and shared strings. A file past it\nfails with an error instead of exhausting memory. Default 64 ×\n`max_object_bytes`, at most 16 GiB.",
+      "description": "Decoded-size limit in bytes. Avro and ORC row streams check each decoder\nchunk and emitted page. Buffered row reads and row streams with\n`batch_size: 0` check the whole object. Avro Arrow checks decoded records\nbefore conversion. ORC Arrow checks each projected batch's buffers,\nincluding natural batches at `batch_size: 0`. Excel checks workbook\nparts and shared strings. Default 64 × `max_object_bytes`, at most 16 GiB.",
       "type": [
         "integer",
         "null"

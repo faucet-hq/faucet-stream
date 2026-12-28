@@ -326,7 +326,60 @@ async fn a_preloaded_table_is_checked_before_the_first_upload() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn orphans_are_deleted_with_working_credentials() {
+async fn failed_writer_close_leaves_the_sink_unusable() {
+    let fakes = Fakes::start(Vend::Always).await;
+    let sink = seeded(&fakes).await;
+    sink.write_batch(&page(2)).await.unwrap();
+    fakes.expire_issued();
+
+    let err = sink.flush().await.unwrap_err();
+    assert!(err.to_string().contains("close failed"), "{err}");
+    assert!(
+        sink.flush()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("close failed")
+    );
+    assert!(sink.write_batch(&page(3)).await.is_err());
+    assert_eq!(fakes.snapshots(TABLE), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_a_pending_commit_leaves_the_sink_unusable() {
+    let fakes = Fakes::start(Vend::Always).await;
+    let sink = seeded(&fakes).await;
+    sink.write_batch(&page(2)).await.unwrap();
+    fakes.hang_next_loads(1);
+    let before = fakes.catalog_calls().len();
+    let mut flush = Box::pin(sink.flush());
+    let wait_for_commit_load = async {
+        while !fakes.catalog_calls()[before..]
+            .iter()
+            .any(|call| call.method == "GET" && call.status == 500)
+        {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        result = &mut flush => panic!("flush finished before cancellation: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), wait_for_commit_load) => {
+            result.expect("flush reached the transaction's catalog load");
+        }
+    }
+    drop(flush);
+
+    let err = sink.flush().await.unwrap_err().to_string();
+    assert!(
+        err.contains("committing the buffered files did not complete"),
+        "{err}"
+    );
+    assert!(sink.write_batch(&page(3)).await.is_err());
+    assert_eq!(fakes.snapshots(TABLE), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_submitted_commit_conflict_keeps_the_data_files() {
     let fakes = Fakes::start(Vend::Always).await;
     let sink = IcebergSink::new(config_with(
         fakes.catalog(json!({})),
@@ -342,19 +395,15 @@ async fn orphans_are_deleted_with_working_credentials() {
     fakes.conflict_on_commit();
     sink.write_batch(&page(2)).await.unwrap();
     assert!(sink.flush().await.is_err());
-    assert_eq!(fakes.object_count("/data/"), 1, "the orphan was deleted");
-    let deletes: Vec<_> = fakes
-        .s3_calls()
-        .into_iter()
-        .filter(|c| c.method == "DELETE")
-        .collect();
-    assert!(!deletes.is_empty());
+    let retry = sink.flush().await.unwrap_err().to_string();
     assert!(
-        deletes
-            .iter()
-            .all(|c| c.generation.is_some() && c.status < 300),
-        "{deletes:?}"
+        retry.contains("cannot be reused") && retry.contains("commit"),
+        "{retry}"
     );
+    assert!(sink.write_batch(&page(3)).await.is_err());
+    assert_eq!(fakes.snapshots(TABLE), 1);
+    assert_eq!(fakes.object_count("/data/"), 2);
+    assert!(fakes.s3_calls().iter().all(|call| call.method != "DELETE"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

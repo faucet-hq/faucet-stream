@@ -49,6 +49,7 @@ RAW = [
 ALLOWED = [
     ("scripts/vendor-names.py", r".*"),
     ("scripts/test_vendor_names.py", r".*"),
+    ("scripts/conformance-evidence/src/scan.rs", r"^use syn::\{Meta as AttributeMeta, MetaList as AttributeList\};$"),
     # npm integrity hashes are random base64 that can spell a name ("AdP").
     ("docs/site/package-lock.json", r'^\s*"integrity": "sha\d+-[A-Za-z0-9+/=]+",?$'),
     # An ORC file is made of stripes: the format's own word, in the ORC

@@ -4,8 +4,7 @@
 The required-assertion table lives in `faucet_conformance::required` (RFC 0013).
 This script reads it, with every built-in connector's kind-level capabilities,
 from the committed snapshot `crates/conformance/declared-capabilities.json`
-(kept fresh by `cli/tests/declared_capabilities.rs` in the Test job, so this
-job builds no Rust). It then reads each connector crate's `src/` for the
+(kept fresh by `cli/tests/declared_capabilities.rs`). It then reads each connector crate's `src/` for the
 declarations a descriptor does not carry (trait-method overrides, a buffering
 `flush`, a declared `BatchAtomicity`) and its conformance tests for assertion
 calls: the crate's `tests/conformance.rs`, plus
@@ -24,7 +23,15 @@ A requirement applies to a connector when any of its triggers holds:
   driver                 the crate is built on a family driver (RFC 0014): its
                          non-test `src/` holds a `DriverSink<` or implements
                          `SinkDriver`, `SqlDriver`, `MessageDriver` or `HttpDriver`
-and is met when one of those test files calls any of its assertions.
+and is met when the Rust evidence helper finds an assertion in an enabled,
+non-ignored test for the x86_64 Linux Coverage integration profile. Cargo
+metadata supplies each test target's own feature namespace and required features.
+The kind-level snapshot and evidence both cover --all-features. Evidence from
+a feature-gated assertion applies only within that full profile. Slim builds
+would need their own capability snapshot and test profile. The extractor
+supports direct calls and explicit imports in test bodies and inline modules.
+It reports an unknown cfg that could affect evidence and leaves glob imports,
+macro expansions and calls through wrappers to the runtime tests.
 
 Exemptions: `crates/conformance/conformance-coverage-exempt.txt`, one
 `<crate> <requirement-id>: <reason>` per line; the `call_deadline` requirement
@@ -38,12 +45,17 @@ Usage: scripts/conformance-coverage.py   (from the repo root)
 import json
 import os
 import re
+import subprocess
 import sys
+from pathlib import Path
 
 SNAPSHOT = "crates/conformance/declared-capabilities.json"
 EXEMPT = "crates/conformance/conformance-coverage-exempt.txt"
 CALL_EXEMPT = "crates/conformance/call-deadline-exempt.txt"
 INTEROP = "crates/interop-tests/tests"
+TARGET = "x86_64-unknown-linux-gnu"
+PROFILE = f"{TARGET} --all-features"
+HELPER = Path(__file__).resolve().with_name("conformance-evidence") / "Cargo.toml"
 ROLE_DIRS = {"sources": ("source", "crates/source"), "sinks": ("sink", "crates/sink")}
 
 
@@ -184,8 +196,52 @@ def applies(trigger, caps, src):
     raise ValueError(f"unknown trigger kind {kind!r}")
 
 
-def calls(test_src, name):
-    return re.search(r"\b" + re.escape(name) + r"\s*(::<[^>]*>)?\s*\(", test_src) is not None
+def test_paths(crate_dir, kind, role):
+    stem = kind.replace("-", "_")
+    return (
+        f"{crate_dir}/tests/conformance.rs",
+        f"{INTEROP}/{stem}_conformance.rs",
+        f"{INTEROP}/{stem}_{role}_conformance.rs",
+    )
+
+
+def coverage_targets(root, metadata):
+    members = set(metadata["workspace_members"])
+    targets = {}
+    for package in metadata["packages"]:
+        if package["id"] not in members:
+            continue
+        features = set(package["features"])
+        for target in package["targets"]:
+            if "test" not in target["kind"]:
+                continue
+            if set(target.get("required-features", ())) <= features:
+                path = Path(target["src_path"]).resolve().relative_to(root).as_posix()
+                targets[path] = sorted(features)
+    return targets
+
+
+def evidence(root, paths):
+    def run(args, **kwargs):
+        return subprocess.run(args, cwd=root, check=True, text=True, stdout=subprocess.PIPE, **kwargs).stdout
+
+    metadata = json.loads(run(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
+    targets = coverage_targets(root, metadata)
+    cfg = {}
+    for line in run(["rustc", "--print", "cfg", "--target", TARGET,
+                     "--cfg", "coverage", "--cfg", "test"]).splitlines():
+        key, sep, value = line.partition("=")
+        values = cfg.setdefault(key, [])
+        if sep:
+            values.append(json.loads(value))
+    tests = [{"path": path, "features": targets[path]} for path in sorted(paths & targets.keys())]
+    result = json.loads(run(
+        ["cargo", "run", "--quiet", "--locked", "--manifest-path", str(HELPER)],
+        input=json.dumps({"cfg": cfg, "tests": tests}),
+    ))
+    if result.keys() != {target["path"] for target in tests}:
+        raise ValueError("conformance evidence helper did not report every requested test target")
+    return result
 
 
 def crate_name(crate_dir):
@@ -214,7 +270,8 @@ def parse_exemptions(path, with_requirement):
     return out, errors
 
 
-def check(root="."):
+def check(root=".", extract=evidence):
+    root = Path(root).resolve()
     """Return the list of failures (empty when every requirement is met)."""
     with open(os.path.join(root, SNAPSHOT), encoding="utf-8") as fh:
         snapshot = json.load(fh)
@@ -224,6 +281,14 @@ def check(root="."):
     exemptions = {**exempt, **call_exempt}
     used, applicable = set(), set()
     known = set()
+
+    paths = {
+        path
+        for role_key, (role, base) in ROLE_DIRS.items()
+        for kind in snapshot.get(role_key, {})
+        for path in test_paths(f"{base}/{kind}", kind, role)
+    }
+    assertions_by_path = extract(root, paths)
 
     for role_key, (role, base) in ROLE_DIRS.items():
         reqs = [r for r in snapshot.get("requirements", []) if r["role"] == role]
@@ -235,22 +300,17 @@ def check(root="."):
             crate = crate_name(crate_dir)
             known.add(crate)
             src = crate_sources(crate_dir)
-            stem = kind.replace("-", "_")
-            test_src = ""
-            for test_path in (
-                os.path.join(crate_dir, "tests", "conformance.rs"),
-                os.path.join(root, INTEROP, f"{stem}_conformance.rs"),
-                os.path.join(root, INTEROP, f"{stem}_{role}_conformance.rs"),
-            ):
-                if os.path.exists(test_path):
-                    with open(test_path, encoding="utf-8") as fh:
-                        test_src += drop_ignored_tests(strip_comments(fh.read()))
+            assertions = {
+                name
+                for path in test_paths(f"{base}/{kind}", kind, role)
+                for name in assertions_by_path.get(path, ())
+            }
             for req in reqs:
                 if not any(applies(t, caps, src) for t in req["triggers"]):
                     continue
                 key = (crate, req["id"])
                 applicable.add(key)
-                met = any(calls(test_src, a) for a in req["assertions"])
+                met = not assertions.isdisjoint(req["assertions"])
                 if key in exemptions:
                     used.add(key)
                     if met:
@@ -262,7 +322,7 @@ def check(root="."):
                 if not met:
                     errors.append(
                         f"{crate} declares `{req['id']}` ({req['summary']}) but "
-                        f"its conformance tests call none of: {', '.join(req['assertions'])}"
+                        f"its conformance tests call none of: {', '.join(req['assertions'])} ({PROFILE})"
                     )
 
     for key, _reason in sorted(exemptions.items()):
@@ -277,8 +337,12 @@ def check(root="."):
     return errors
 
 
-def main():
-    errors = check()
+def main(extract=evidence):
+    try:
+        errors = check(extract=extract)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"conformance coverage: evidence collection failed for {PROFILE}: {error}", file=sys.stderr)
+        return 1
     if errors:
         print("conformance coverage: declared capabilities without their conformance test:")
         for e in errors:

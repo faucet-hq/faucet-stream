@@ -420,7 +420,7 @@ records and the token atomically inside its own transaction:
 
 - **SQL sinks** (postgres, mysql, mssql, sqlite) — an in-transaction `UPSERT`
   into a `_faucet_commit_token(scope TEXT, token TEXT)` watermark table.
-- **Iceberg sink** — the token is written as snapshot summary properties
+- **Iceberg sink** (REST and SQL catalogs) — the token is written as snapshot summary properties
   `faucet.commit-scope` and `faucet.commit-token` on the committed snapshot.
 - **BigQuery sink** — the rows and the token are written in one BigQuery
   multi-statement transaction (a typed `INSERT … SELECT FROM

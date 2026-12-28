@@ -35,11 +35,12 @@ pub(crate) async fn connect(common: &CatalogConfigArgs) -> CliResult<CatalogHand
     let env_path =
         crate::env_loader::resolve_env_file(common.env_file.as_deref(), common.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(common.profile.as_deref());
     let path = match &common.config {
         Some(p) => p.clone(),
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
-    let cfg = PipelineConfig::from_path_async(&path, common.profile.as_deref()).await?;
+    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
     let spec = cfg.catalog.as_ref().ok_or_else(|| {
         CliError::Config(
             "no `catalog:` block in this config — add one naming the store (e.g. \

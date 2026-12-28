@@ -91,10 +91,6 @@ async fn overwrite_replaces_the_previous_part_set() {
     );
 }
 
-/// Each overwrite run stages in its own swap directory: a run leaves a
-/// concurrent run's young swap directory alone, drops the untokened one and
-/// one a crashed run abandoned more than a day ago, and moves in only its own
-/// files.
 #[tokio::test]
 async fn an_overwrite_run_leaves_a_concurrent_runs_swap_area_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -119,7 +115,15 @@ async fn an_overwrite_run_leaves_a_concurrent_runs_swap_area_alone() {
     assert_eq!(summary.failure_count(), 0);
     let mut names = visible(&snap);
     names.sort();
-    assert_eq!(names, vec![live.clone(), "rows.jsonl".to_string()]);
+    assert_eq!(
+        names,
+        vec![
+            ".faucet-overwrite-rows.jsonl".to_string(),
+            ".faucet-overwrite-rows.jsonl.run-10000000aaaaaa".to_string(),
+            live,
+            "rows.jsonl".to_string(),
+        ]
+    );
     let back = faucet_source_file::read_records(snap.join("rows.jsonl").to_string_lossy())
         .await
         .unwrap();

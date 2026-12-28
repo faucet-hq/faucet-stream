@@ -109,14 +109,23 @@ pub fn interpolate_value_with_env(value: &mut Value, overlay: &EnvOverlay) -> Cl
         Value::Object(map) => {
             // Keys may also carry directives (rare, but supported by the old
             // raw-text pass). Rebuild the map so an interpolated key is honoured.
-            let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
-            for (key, mut val) in entries {
-                interpolate_value_with_env(&mut val, overlay)?;
+            for (key, mut val) in std::mem::take(map) {
                 let resolved_key = interpolate_with_env(&key, overlay)?;
+                check_interpolated_key(map, &resolved_key)?;
+                interpolate_value_with_env(&mut val, overlay)?;
                 map.insert(resolved_key, val);
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn check_interpolated_key(map: &serde_json::Map<String, Value>, key: &str) -> CliResult<()> {
+    if map.contains_key(key) {
+        return Err(CliError::Config(
+            "config interpolation produced a duplicate mapping key".into(),
+        ));
     }
     Ok(())
 }
@@ -172,9 +181,9 @@ pub fn interpolate_value_traced(
                 }
             }
             Value::Object(map) => {
-                let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
-                for (key, mut val) in entries {
+                for (key, mut val) in std::mem::take(map) {
                     let resolved_key = interpolate_with_env(&key, overlay)?;
+                    check_interpolated_key(map, &resolved_key)?;
                     let secret =
                         iter_directives(&key).any(|(_, d)| matches!(d, Directive::LoadTime { .. }));
                     let next = cur.key(&key, &resolved_key, secret);
@@ -1387,6 +1396,39 @@ mod tests {
         assert_eq!(v["ckey"], "kv"); // interpolated key
         unsafe { std::env::remove_var("FAUCET_F43_TOKEN") };
         unsafe { std::env::remove_var("FAUCET_F43_KEY") };
+    }
+
+    #[test]
+    fn interpolated_key_collisions_are_rejected_without_key_text() {
+        let overlay = EnvOverlay::from([
+            ("FIRST".into(), "private-resolved-key".into()),
+            ("SECOND".into(), "private-resolved-key".into()),
+        ]);
+        let expected = "config interpolation produced a duplicate mapping key";
+        for original in [
+            json!({"nested": [{"private-resolved-key": 1, "${env:FIRST}": 2}]}),
+            json!({"nested": [{"${env:FIRST}": 1, "${secret:SECOND}": 2}]}),
+        ] {
+            let mut plain = original.clone();
+            let err = interpolate_value_with_env(&mut plain, &overlay).unwrap_err();
+            assert!(matches!(err, CliError::Config(message) if message == expected));
+
+            let mut traced = original;
+            let carried = crate::params::CallerFields::default();
+            let Err(err) = interpolate_value_traced(&mut traced, &overlay, &carried) else {
+                panic!("traced interpolation must reject the duplicate key");
+            };
+            assert!(matches!(err, CliError::Config(message) if message == expected));
+        }
+    }
+
+    #[test]
+    fn interpolated_keys_can_match_in_separate_objects() {
+        let overlay = EnvOverlay::from([("KEY".into(), "shared".into())]);
+        let mut doc = json!([{"${env:KEY}": 1}, {"shared": 2}]);
+        let carried = crate::params::CallerFields::default();
+        interpolate_value_traced(&mut doc, &overlay, &carried).unwrap();
+        assert_eq!(doc, json!([{"shared": 1}, {"shared": 2}]));
     }
 
     #[test]

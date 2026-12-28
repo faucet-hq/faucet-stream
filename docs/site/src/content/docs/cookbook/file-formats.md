@@ -126,7 +126,13 @@ sink:
 
 - **`json_lines` / `json_array`** are lossless: any JSON value round-trips.
 - **`xlsx`** carries numbers and booleans as themselves. A spreadsheet stores
-  every number as a double, so an integral value reads back as an integer.
+  every number as a double. An integral value within the signed 64-bit range
+  reads back as an integer. Larger numeric cells retain their double value.
+  The file readers require cached formula results in the header and data.
+  Recalculate and save a workbook with missing results before reading it.
+  A cached empty string reads as `""`. Each written XLSX file or rollover part
+  needs at least one populated cell in its last record. Interior blank rows
+  remain readable, and an empty input workbook reads back as zero records.
   A date-formatted cell reads back as text: `2023-03-15` for a whole day,
   `2023-03-15T12:30:00` otherwise, an ISO 8601 duration for a time span
   (workbooks on the 1904 date system included).
@@ -170,9 +176,7 @@ rather than being rounded. Write such values as JSON strings.
 
 ## Streaming and memory
 
-Only `json_lines` can be built a record at a time. Every other format has a
-header, a document element, a container index, or a pair of brackets, so its
-records are **buffered and encoded together**:
+The file formats use different units for buffering, decoding and writing:
 
 - On the **sink** side the records accumulate to the same `max_records_per_file`
   / `max_bytes_per_file` caps that size a JSON Lines object, then the whole
@@ -182,6 +186,10 @@ records are **buffered and encoded together**:
   before their records are chunked into pages, the same way `json_array`
   already was. The object-store sources read `csv` whole too; the `file`
   source streams it row by row.
+- Remote Avro and ORC sources fetch one complete object before decoding it
+  into chunks. For row streams, `max_decoded_bytes` applies to each decoder
+  chunk and each assembled page. Buffered row reads and row streams with
+  `batch_size: 0` apply it to the whole object.
 
 `xlsx` is the strictest case: a workbook is a zip container whose directory sits
 at the end, so it cannot be decoded incrementally in either direction. Size
@@ -197,7 +205,10 @@ xml:
   root_element: orders             # write only: the document element
 ```
 
-On read, every `<order>` element in the document becomes a record, at any depth.
+A custom selector emits the outermost matching descendants in document order.
+A non-empty document with no matching descendant fails the read. XML input can
+be UTF-8 or BOM-marked UTF-16.
+
 The default name, `record`, is matched only directly under the root or as the
 only child of single wrapper elements (`<export><rows><record/>…</rows></export>`),
 so a field of a row that happens to be called `record` is never taken for the
@@ -218,9 +229,9 @@ character reference, fails the read with the attribute named. Attribute values
 are whitespace-normalised (tabs and newlines become spaces). Documents that
 earlier releases read leniently despite these defects are now refused.
 
-On write, a field name that is not a legal XML element name (a space, a slash, a
-leading digit) has the offending characters replaced with `_` — the document
-stays well-formed rather than the write failing on a field you cannot rename.
+On write, invalid characters in field names are replaced with `_`. If two
+sibling fields produce the same element name, the write fails. The root and
+record framing names must be valid unprefixed XML names.
 
 ## Avro
 
@@ -383,6 +394,12 @@ an `avro → parquet` run moves typed batches end to end, with no JSON records
 in between, and Avro decimals and timestamps land in Parquet as
 `DECIMAL` and `TIMESTAMP` columns. Build with `arrow` (ORC turns it on).
 
+Avro applies `max_decoded_bytes` to decoded records before Arrow conversion.
+ORC applies it to the projected buffers of each Arrow batch. With
+`batch_size: 0`, Avro produces one batch per file and ORC uses the decoder's
+natural batches. The ORC reader may allocate stripe buffers before this limit
+is checked.
+
 ## The local file source
 
 The `file` source reads local files with everything above. It takes a file, a
@@ -457,9 +474,9 @@ after a successful run; a failed run leaves the previous output as it was.
 Every option works with every writable format: `compression` (a Parquet or
 Avro file is compressed whole on top of its own codec), `encryption`, rollover
 by records or bytes, `{part}` templates and directories, and both write modes.
-The one refusal is `if_exists: append` to a single whole-document file (JSON array,
-XML, Excel, Avro, Parquet), which cannot be extended without a rewrite — a
-numbered output appends new parts instead. ORC is read-only and refused.
+Appending to one whole-document file (JSON array, XML, Excel, Avro, or Parquet)
+requires rewriting the file, so use a numbered output to append new parts.
+ORC is read-only.
 
 ```yaml
 sink:
@@ -480,7 +497,9 @@ sink:
 CSV headers are written when a file is finalised, so a field that appears
 later becomes a new column and earlier rows get an empty cell;
 `csv: { on_unknown_field: warn | error }` fixes the header from the first page
-instead (drop the field with a warning, or fail). `json_lines: { pretty: true }`
+instead (drop the field with a warning, or fail). Appending to one CSV file
+requires a header. Duplicate names or existing rows wider than that header cause
+the append to fail before replacing the file. `json_lines: { pretty: true }`
 pretty-prints each record. Two matrix rows writing the same path, or a fan-out
 row without a per-invocation token in its path, are refused at load time — for
 the `file` sink and for `jsonl` / `csv` / `parquet` writing one fixed file
@@ -533,6 +552,19 @@ replace. The
 format × option matrix that pins the local sink runs against MinIO,
 fake-gcs-server, Azurite and an SFTP server too.
 
+When appending to a single gzip or Zstandard JSON Lines or raw-text object,
+Faucet streams through the existing compressed data before publishing. Every
+member or frame must decode successfully, and nonempty decoded output must end
+in a newline. A validation failure leaves the existing object intact.
+
+When appending to a single uncompressed object, raw text and complete JSON
+records are preserved if the existing object has no final newline. Faucet adds
+the separator before writing new records. It drops a final JSON record only
+when it can establish that the record is incomplete. Malformed JSON encountered
+during the check makes the append fail with the existing object intact.
+Compact JSON Lines checks the unterminated last line. Pretty JSON Lines
+scans the file in order. Each checked record can be at most 8 MiB.
+
 With a `path` (`file_name` on SFTP) the names are fixed, so the same load-time
 rule as the local file sink applies: two rows may not write the same bucket /
 container / host + `prefix` + `path`, and a fan-out row needs a per-invocation
@@ -542,9 +574,26 @@ overwrite each other's parts and the last to finish prunes the rest.
 ### Run it locally
 
 ```bash
-faucet run cli/examples/rest_to_file.yaml        # REST API → ./out/posts/<date>/posts-00001.jsonl …
-faucet run cli/examples/file_to_jsonl.yaml       # and read files back in the next pipeline
+cd cli/examples
+faucet run rest_to_file.yaml --clock 2026-01-01
+faucet run rest_files_readback.yaml --clock 2026-01-01
 ```
+
+The first command publishes JSON Lines parts under `out/posts/2026-01-01`.
+The second reads those finished parts and writes `out/posts-readback.jsonl`.
+Use the same clock for both commands so they address the same directory.
+
+The incremental inbox example has its own input directory and bookmark.
+You can seed it with a shipped CSV fixture:
+
+```bash
+mkdir -p inbox
+cp -p data/orders.csv inbox/orders.csv
+faucet run file_to_jsonl.yaml
+```
+
+It appends records from eligible files to `out/inbox.jsonl`. It waits for each
+file's modification age to reach 30 seconds before reading it.
 
 ## Parquet is separate on purpose
 

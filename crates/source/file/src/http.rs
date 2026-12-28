@@ -112,6 +112,17 @@ impl HttpFetcher {
             .await
     }
 
+    pub(crate) async fn get_whole_in(
+        &self,
+        url: &str,
+        slot: &RecorderSlot,
+        calls: &CallContext,
+    ) -> Result<reqwest::Response, FaucetError> {
+        let response = self.get_in(url, slot, calls).await?;
+        require_whole_response(response.status(), response.headers(), "GET")?;
+        Ok(response)
+    }
+
     /// `HEAD` the file for its modification time.
     pub async fn head(&self, url: &str, slot: &RecorderSlot) -> Result<HttpMeta, FaucetError> {
         self.head_in(url, slot, &unbounded()).await
@@ -127,6 +138,7 @@ impl HttpFetcher {
         let resp = self
             .send(reqwest::Method::HEAD, url, "head", slot, calls)
             .await?;
+        require_whole_response(resp.status(), resp.headers(), "HEAD")?;
         let header = |name| {
             resp.headers()
                 .get(name)
@@ -219,6 +231,21 @@ impl HttpFetcher {
     }
 }
 
+fn require_whole_response(
+    status: reqwest::StatusCode,
+    headers: &HeaderMap,
+    method: &str,
+) -> Result<(), FaucetError> {
+    if status == reqwest::StatusCode::PARTIAL_CONTENT
+        || headers.contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        return Err(FaucetError::Source(format!(
+            "file source: HTTP {method} returned partial content (status {status}); expected a whole file"
+        )));
+    }
+    Ok(())
+}
+
 /// The context a fetcher call runs in when the caller gives none: no attempt
 /// bound beyond the client's own timeouts.
 fn unbounded() -> CallContext {
@@ -260,6 +287,31 @@ pub fn parse_http_date(v: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_file_http_operations_refuse_partial_responses() {
+        use reqwest::StatusCode;
+
+        let plain = HeaderMap::new();
+        let mut ranged = HeaderMap::new();
+        ranged.insert(
+            reqwest::header::CONTENT_RANGE,
+            HeaderValue::from_static("bytes 0-1/4"),
+        );
+        for method in ["GET", "HEAD"] {
+            require_whole_response(StatusCode::OK, &plain, method).unwrap();
+            for (status, headers) in [
+                (StatusCode::PARTIAL_CONTENT, &plain),
+                (StatusCode::OK, &ranged),
+            ] {
+                assert!(matches!(
+                    require_whole_response(status, headers, method),
+                    Err(FaucetError::Source(message))
+                        if message.contains(method) && message.contains("expected a whole file")
+                ));
+            }
+        }
+    }
 
     #[test]
     fn the_fingerprint_prefers_a_strong_etag_then_the_length() {

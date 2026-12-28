@@ -66,7 +66,20 @@ async fn conformance_live_battery() {
     common::exec(&conn, &["DELETE FROM \"t\""]).await;
     faucet_conformance::assert_capabilities_truthful(&sink, count).await;
     common::exec(&conn, &["DELETE FROM \"t\""]).await;
-    faucet_conformance::assert_write_modes_truthful(&sink, count).await;
+    faucet_conformance::assert_write_modes_with_readback(&sink, count, |id| {
+        let conn = conn.clone();
+        async move {
+            common::query_strings(
+                &conn,
+                &format!("SELECT \"v\" FROM \"t\" WHERE \"id\" = {id}"),
+            )
+            .await
+            .into_iter()
+            .next()
+            .flatten()
+        }
+    })
+    .await;
     faucet_conformance::assert_schema_evolution_effective(&sink).await;
 
     // #878: per-row outcomes, a replay-safe keyed write, an atomic batch (a

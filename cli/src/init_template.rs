@@ -11,7 +11,7 @@
 //! round-trip: comments and required/optional distinctions matter to the
 //! reader and would be lost by any round-trip through a generic YAML value.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -120,7 +120,7 @@ fn emit_property(
         .and_then(|v| v.as_str())
         .map(collapse_whitespace);
 
-    // Tagged-enum (oneOf with `type` discriminator) — emit the chosen variant
+    // Tagged enum — emit the chosen variant
     // inline and append the remaining variants as commented-out alternatives
     // so users see every option without having to leave the file.
     if let Some(variants) = tagged_enum_variants(&resolved, defs) {
@@ -199,18 +199,18 @@ fn emit_tagged_enum(
 ) {
     let pad = " ".repeat(indent);
     let inner_pad = " ".repeat(indent + 2);
-    let all_tags: Vec<&str> = variants.iter().map(|v| v.tag).collect();
+    let all_tags: Vec<String> = variants.iter().map(|v| render_tag_scalar(v.tag)).collect();
     let chosen_idx = choices
         .get(key)
         .and_then(|tag| variants.iter().position(|v| v.tag == tag))
         .unwrap_or(0);
     let chosen = &variants[chosen_idx];
+    let tag = chosen.yaml_tag();
 
     if required {
         out.push_str(&format!("{pad}{key}:\n"));
         out.push_str(&format!(
-            "{inner_pad}type: {tag}    # one of: {tags}\n",
-            tag = chosen.tag,
+            "{inner_pad}{tag}    # one of: {tags}\n",
             tags = all_tags.join(", "),
         ));
         for (field_key, field_schema, field_required) in &chosen.fields {
@@ -233,8 +233,7 @@ fn emit_tagged_enum(
         // commented line. Also emit the alternatives block so the user can
         // see every option.
         out.push_str(&format!(
-            "{pad}# {key}: {{ type: {tag} }}    # one of: {tags}\n",
-            tag = chosen.tag,
+            "{pad}# {key}: {{ {tag} }}    # one of: {tags}\n",
             tags = all_tags.join(", "),
         ));
         emit_alternative_variants(variants, chosen_idx, defs, indent + 2, out);
@@ -267,7 +266,7 @@ fn emit_alternative_variants(
         if i > 0 {
             out.push_str(&format!("{pad}#\n"));
         }
-        out.push_str(&format!("{pad}# type: {tag}\n", tag = alt.tag));
+        out.push_str(&format!("{pad}# {}\n", alt.yaml_tag()));
         for (field_key, field_schema, field_required) in &alt.fields {
             if *field_key == alt.discriminator {
                 continue;
@@ -336,6 +335,34 @@ struct TaggedVariant<'a> {
     fields: Vec<(&'a str, &'a Value, bool)>,
 }
 
+impl TaggedVariant<'_> {
+    fn yaml_tag(&self) -> String {
+        format!(
+            "{}: {}",
+            render_tag_scalar(self.discriminator),
+            render_tag_scalar(self.tag)
+        )
+    }
+}
+
+fn render_tag_scalar(value: &str) -> String {
+    if value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !["null", "true", "false"]
+            .iter()
+            .any(|word| value.eq_ignore_ascii_case(word))
+    {
+        value.to_owned()
+    } else {
+        render_default(&Value::String(value.to_owned()))
+    }
+}
+
 fn tagged_enum_variants<'a>(
     schema: &'a Value,
     defs: Option<&'a Value>,
@@ -355,23 +382,28 @@ fn tagged_enum_variants<'a>(
             inner.get("oneOf")?.as_array()?
         }
     };
-    if arr.is_empty() {
-        return None;
-    }
-    // Discover the discriminator from the first variant.
-    let first = resolve_ref_borrowed(&arr[0], defs);
-    let props = first.get("properties")?.as_object()?;
-    let (disc, _) = props
-        .iter()
-        .find(|(_, v)| v.get("const").and_then(|c| c.as_str()).is_some())?;
+    let branches: Vec<&Value> = arr.iter().map(|v| resolve_ref_borrowed(v, defs)).collect();
+    let first = branches.first()?;
+    let properties = first.get("properties")?.as_object()?;
+    let mut candidates = properties.keys().map(String::as_str).filter(|key| {
+        let mut tags = HashSet::new();
+        branches
+            .iter()
+            .all(|branch| required_string_tag(branch, key).is_some_and(|tag| tags.insert(tag)))
+    });
+    let disc = if candidates.clone().any(|key| key == "type") {
+        "type"
+    } else {
+        let key = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        key
+    };
     let mut variants = Vec::new();
-    for v in arr {
-        let resolved = resolve_ref_borrowed(v, defs);
-        let v_props = resolved.get("properties").and_then(|p| p.as_object())?;
-        let tag = v_props
-            .get(disc)
-            .and_then(|t| t.get("const"))
-            .and_then(|c| c.as_str())?;
+    for resolved in branches {
+        let v_props = resolved.get("properties")?.as_object()?;
+        let tag = required_string_tag(resolved, disc)?;
         let required: Vec<&str> = resolved
             .get("required")
             .and_then(|r| r.as_array())
@@ -388,6 +420,14 @@ fn tagged_enum_variants<'a>(
         });
     }
     Some(variants)
+}
+
+fn required_string_tag<'a>(branch: &'a Value, key: &str) -> Option<&'a str> {
+    let required = branch.get("required")?.as_array()?;
+    if !required.iter().any(|field| field.as_str() == Some(key)) {
+        return None;
+    }
+    branch.get("properties")?.get(key)?.get("const")?.as_str()
 }
 
 fn is_object_with_properties(schema: &Value) -> bool {
@@ -743,6 +783,133 @@ mod tests {
         let yaml = schema_to_yaml_template(&schema, 0);
         assert!(yaml.contains("# auth: { type: none }"), "yaml: {yaml}");
         assert!(yaml.contains("one of: none, bearer"), "yaml: {yaml}");
+    }
+
+    #[test]
+    fn postgres_cdc_tls_scaffold_uses_mode_for_every_tag() {
+        #[cfg(feature = "source-postgres-cdc")]
+        let mut schema = crate::registry::source_schema("postgres-cdc").unwrap();
+        #[cfg(not(feature = "source-postgres-cdc"))]
+        let mut schema: Value = serde_json::from_str(include_str!(
+            "../../schemas/targets/source/postgres-cdc.json"
+        ))
+        .unwrap();
+        let optional = schema_to_yaml_template(&schema, 0);
+        assert!(optional.contains("# tls: { mode: disable }"), "{optional}");
+        assert!(optional.contains("# mode: require\n"), "{optional}");
+        assert!(optional.contains("# mode: verify_full\n"), "{optional}");
+        assert!(!optional.contains("# type: verify_full"), "{optional}");
+
+        let line = optional
+            .lines()
+            .find_map(|line| line.strip_prefix("# tls: "))
+            .unwrap();
+        let uncommented: Value = crate::yaml::from_str(&format!("tls: {line}")).unwrap();
+        assert_eq!(uncommented["tls"], json!({"mode": "disable"}));
+
+        schema["required"] = json!(["tls"]);
+        let selected = schema_to_yaml_template_with_choices(
+            &schema,
+            0,
+            &HashMap::from([("tls".into(), "verify_full".into())]),
+        );
+        let parsed: Value = crate::yaml::from_str(&selected).unwrap();
+        assert_eq!(parsed["tls"], json!({"mode": "verify_full"}));
+        #[cfg(feature = "source-postgres-cdc")]
+        for tls in [&uncommented["tls"], &parsed["tls"]] {
+            let _: faucet_source_postgres_cdc::CdcTls =
+                serde_json::from_value(tls.clone()).unwrap();
+        }
+    }
+
+    #[test]
+    fn custom_discriminator_scaffolds_required_fields_for_an_alternative() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(tag = "run mode", rename_all = "snake_case")]
+        enum Mode {
+            Off,
+            #[serde(rename = "true")]
+            Enabled {
+                name: String,
+            },
+        }
+
+        let mut schema = json!({
+            "properties": {
+                "settings": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "optional_constant": { "type": "string", "const": "extra" },
+                                "run mode": { "const": "off" }
+                            },
+                            "required": ["run mode"]
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "run mode": { "const": "true" },
+                                "name": { "type": "string" }
+                            },
+                            "required": ["run mode", "name"]
+                        }
+                    ]
+                }
+            }
+        });
+
+        let optional = schema_to_yaml_template(&schema, 0);
+        let preview = optional
+            .lines()
+            .find_map(|line| line.strip_prefix("# settings: "))
+            .unwrap();
+        assert_eq!(crate::yaml::from_str::<Mode>(preview).unwrap(), Mode::Off);
+        assert!(optional.contains(r#"# "run mode": "true""#), "{optional}");
+        assert!(
+            optional.contains(r#"# name: ""    # REQUIRED"#),
+            "{optional}"
+        );
+
+        schema["required"] = json!(["settings"]);
+        let selected = schema_to_yaml_template_with_choices(
+            &schema,
+            0,
+            &HashMap::from([("settings".into(), "true".into())]),
+        );
+        let parsed: HashMap<String, Mode> = crate::yaml::from_str(&selected).unwrap();
+        assert_eq!(
+            parsed["settings"],
+            Mode::Enabled {
+                name: String::new()
+            }
+        );
+
+        schema["properties"]["settings"]["oneOf"][1]["required"] = json!(["name"]);
+        assert!(discover_tagged_enum_fields(&schema).is_empty());
+    }
+
+    #[test]
+    fn tag_scalars_round_trip_in_a_flow_mapping() {
+        for (key, value) in [
+            ("type", "bearer"),
+            ("tag: name", "yes, no"),
+            ("mode", "true"),
+        ] {
+            let variant = TaggedVariant {
+                tag: value,
+                discriminator: key,
+                fields: Vec::new(),
+            };
+            let yaml = format!("{{ {} }}", variant.yaml_tag());
+            let parsed: std::collections::HashMap<String, String> =
+                crate::yaml::from_str(&yaml).unwrap();
+            assert_eq!(
+                parsed,
+                HashMap::from([(key.into(), value.into())]),
+                "{yaml}"
+            );
+        }
     }
 
     #[test]

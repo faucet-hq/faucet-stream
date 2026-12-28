@@ -74,10 +74,19 @@ every flush. Uncompressed JSON Lines and raw text are renamed into place once
 and then extended in place: each later flush appends only its own lines (a
 per-line encrypted file a new trailer) and `fsync`s, so a flush costs its own
 size, not the file's. A run killed during that append can leave a torn last
-line; the next `append` run cuts it, and a `replace` run writes a new file
-anyway. A compressed (`.gz` / `.zst`) file is never appended to in place — a
+record. A subsequent append preserves an unterminated raw-text line or complete
+JSON record by adding a newline, and cuts a JSON tail only when it can establish
+that the last record is incomplete. It refuses malformed data encountered during
+the check and leaves the file intact. Compact JSON checks the unterminated last
+line. Pretty JSON scans the file in order. Each checked record can be at most
+8 MiB. A compressed (`.gz` / `.zst`) file is never appended to in place — a
 torn gzip/zstd member would hide every member after it — so, like the other
 formats, it is rewritten whole and renamed into place to continue it.
+
+For fixed-name append of compressed JSON Lines or raw text, each flush validates every existing member
+or frame and requires a final newline when the decoded output contains data.
+An invalid stream leaves the existing output intact.
+
 Rewriting a file whole to continue it means a long run with frequent flushes into one file costs
 time and I/O that grow with the square of its size — the sink warns once per
 file, `faucet validate` / `run` warn at load when a source that bookmarks every
@@ -102,7 +111,13 @@ file is already in place).
   one cell per column. With `csv.on_unknown_field: warn` or `error` the header
   is fixed by the first page instead — the `csv` sink's behaviour. Every
   record must be an object; `null` is an empty cell and nested values are
-  written as JSON.
+  written as JSON. If a part's first write is rejected, the cleanup flush
+  preserves any existing file at that path. Append refuses an existing file
+  with duplicate header names or data rows wider than its header.
+- **Excel** requires a populated cell in the last record of each output file
+  or rollover part. If every field in that record is missing, null, or an
+  empty string, the flush or rollover fails before that file is published.
+  Blank rows before a populated row keep their positions.
 - **JSON array, XML, Excel, Avro** are whole-document formats: a rollover
   finalises each file, and `if_exists: append` to a single file is refused because
   it cannot be extended without a rewrite (a numbered output appends new
@@ -164,38 +179,27 @@ CSV's plaintext side file is removed at each publish.
 
 ## Write modes
 
-`write_mode: overwrite` replaces the output set: the run writes into a hidden
-`.faucet-overwrite-<name>` swap directory beside the destination, and only when
-it succeeds are the files moved into place and files of an earlier run that
-match the path template (and were not rewritten) removed. A failed or
-cancelled run removes the swap directory and leaves the previous output
-untouched. Before the first file moves, the list of files is recorded in the
-swap directory, so a move that stops half-way (a crash, a full disk) is
-finished by the next commit, abort or run rather than thrown away. Each file is
-replaced atomically, but not the set: a reader listing the directory while the
-move runs can see new parts next to old ones. A run that produces no records
-leaves the destination empty. `if_exists` must be `replace`.
+`write_mode: overwrite` stages the output beside the destination and records
+its manifest before moving any files. Each file is replaced atomically.
+Readers that list the directory during publication can see old and new parts.
+Once all moves succeed, the sink removes prior output files matching the
+template that the run did not write. An empty overwrite removes all matching
+output files. `if_exists` must be `replace`.
 
-The begin, write and commit steps may run on different sink instances (the CLI
-does that), so all state lives on the filesystem.
+The CLI uses separate begin, write and commit instances with a shared run
+token. Each token has its own staging directory for finished parts and
+commit metadata. Writers keep temporary data, including CSV bodies, in a
+private scratch directory beside the destination. Library callers without a
+token share the untokened staging directory and must serialize their runs.
 
-**Concurrent runs.** Under the CLI each overwrite run gets its own token, shared
-by its begin, writer and commit instances, and stages in its own
-`.faucet-overwrite-<name>.run-<token>` directory: two overwrite runs of one output
-at once never drop or move in each other's files, and the last commit wins. A
-tokened begin drops the untokened `.faucet-overwrite-<name>` directory, and
-another run's directory only once that run's token is more than 7 days old (a
-crashed run's). A move into place that another run's commit (or the untokened
-directory) recorded and stopped half-way is finished first, by the next begin
-or abort, so the output never stays part old, part new: at once when that
-commit failed, or once its marker is an hour old when its process was killed
-mid-move (it may still be moving files until then). Only the newest such move
-is finished; an older one, or one a later commit has replaced since, is dropped
-without moving its files. The last finished commit is recorded in a hidden
-`.faucet-overwrite-<name>.commits/` directory beside the destination, which
-stays. A
-library caller without a token keeps the single untokened directory, so two such
-runs of one output must not overlap.
+Recovery checks commit markers, receipts, staging and the numeric last-commit
+ledger before moving or pruning files. Once the destination is synced, a
+completion receipt lets recovery finish cleanup without repeating the moves.
+The latest tokened commit can be retried after cleanup. Missing staged files
+without a matching receipt, corrupt metadata and ambiguous commit order
+return a sink error. Preserve the destination and staging for reconciliation.
+Use upgraded writers to recover interrupted commits during a mixed-version
+rollout.
 
 ## Other behaviour
 
@@ -249,41 +253,24 @@ enables the columnar write path; `encryption` enables the `encryption` block.
 
 ## Concurrent writers of one output
 
-Writers of one output coordinate through small hidden side files in
-`.faucet-overwrite-<name>.commits/` beside it (readers of the output skip
-that directory), so it is safe to run more than one at once:
+Run local writers on a Unix filesystem that provides coherent advisory locks.
+Writers for the same output template share an execution fence, including when
+they address that template through path aliases. Use disjoint filenames for
+independent templates in one directory. Stop writers before upgrading them
+together. A waiting run can time out while another run or a dispatched
+filesystem operation holds the fence.
 
-- **Overwrite commits** take an output lock: a second run that reaches its
-  commit while another is committing waits (an INFO log says so) and then
-  commits; the output always ends as exactly one run's files — the run that
-  committed last — never a mix, and the commit ledger never goes back. A
-  wait longer than an hour fails the commit with nothing moved. A run that
-  crashed while holding the lock delays the next commit by about two
-  minutes. Runs still stage concurrently; only the move into place is one at
-  a time.
-- **`if_exists: append` to a numbered (`{part}`) output** claims each part
-  number before writing it, so two runs never publish the same name (a
-  crashed run can leave a gap in the numbering). Each new part costs one
-  extra small create and one existence check, and one delete when the claim
-  is pruned at the end of a successful run (claims of crashed runs are
-  pruned after seven days) — roughly three times the requests per part for
-  very small parts.
-- **`if_exists: append` to one JSON Lines or raw-text file** adds each
-  flush's new lines to what is stored, under the output lock, so concurrent
-  appenders (including dead-letter queues sharing one file) interleave by
-  flush and lose nothing. A CSV or encrypted file cannot be added to that
-  way: its appender holds the output until it finishes, and a second one
-  waits.
-- **`if_exists: error`** claims the name, so of two runs that both find it
-  absent only one writes it; the other fails. A claim left by a run that
-  died more than an hour ago is taken over.
-
-The lock needs a store that creates an object only when it is absent: S3
-`If-None-Match: *`, GCS `ifGenerationMatch=0`, Azure Blob `If-None-Match`,
-SFTP exclusive open, or a local exclusive create. An S3-compatible store
-that ignores `If-None-Match` cannot coordinate writers; the sink warns once
-when it detects one. Upgrade every writer of an output: an older release
-does not take the lock.
+- **Replace** holds the fence from the first write through stale-part
+  cleanup. A successful empty replacement also holds it while pruning. A
+  fixed JSON Lines or raw-text file continues through its original file
+  handle and fails if the destination path has changed.
+- **Overwrite** takes the same fence for staging operations and through
+  each begin, commit, and abort. Run tokens isolate staging between those
+  operations. Recovery checks remain in force if a process stops mid-commit.
+- **Append** to one JSON Lines or raw-text file can interleave by flush.
+  Writers that retain part allocations or rewrite existing files hold the
+  fence until completion. Numbered append and `if_exists: error` still
+  record part claims.
 
 ## Capabilities
 

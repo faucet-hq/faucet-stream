@@ -136,6 +136,18 @@ pub async fn count_rows(conn: &SpannerConnection, table: &str) -> usize {
     c as usize
 }
 
+#[allow(dead_code)]
+pub async fn value_for_id(conn: &SpannerConnection, id: i64) -> Option<String> {
+    let client = conn.connect().await.expect("readback client");
+    let mut tx = client.single().await.expect("single txn");
+    let mut iter = tx
+        .query(Statement::new(format!("SELECT v FROM t WHERE id = {id}")))
+        .await
+        .expect("readback query");
+    let row = iter.next().await.expect("readback result")?;
+    Some(row.column_by_name::<String>("v").expect("readback decode"))
+}
+
 /// The `id` values `table` holds, via a raw client.
 #[allow(dead_code)] // used by the conformance battery only
 pub async fn ids(conn: &SpannerConnection, table: &str) -> Vec<i64> {

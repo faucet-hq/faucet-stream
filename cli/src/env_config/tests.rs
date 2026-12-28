@@ -275,6 +275,33 @@ fn extract_scope_rejects_invalid_json_suffix() {
 }
 
 #[test]
+fn extract_scope_rejects_duplicate_json_keys_in_both_encodings() {
+    for var in [
+        "FAUCET_SOURCE_REST_OPTIONS",
+        "FAUCET_SOURCE_REST_OPTIONS_JSON",
+    ] {
+        let input = r#"{"items":[{"sample-private-key":1,"sample-private-key":2}]}"#;
+        let err = extract_scope(&env(&[(var, input)]), "FAUCET_SOURCE_REST_").unwrap_err();
+        assert!(
+            matches!(&err, CliError::InvalidEnvJson { var: found, message }
+            if found == var && message == "duplicate JSON object key")
+        );
+        assert!(!err.to_string().contains("sample-private-key"));
+    }
+}
+
+#[test]
+fn extract_scope_keeps_the_plain_text_fallback_for_malformed_json() {
+    let text = r#"{"x":1,"x":2} plain text"#;
+    let values = extract_scope(
+        &env(&[("FAUCET_SOURCE_REST_OPTIONS", text)]),
+        "FAUCET_SOURCE_REST_",
+    )
+    .unwrap();
+    assert_eq!(values["options"], text);
+}
+
+#[test]
 fn extract_scope_conflict_scalar_then_json() {
     let e = env(&[
         ("FAUCET_SOURCE_REST_AUTH", "bearer"),
@@ -319,6 +346,138 @@ fn extract_scope_conflict_detection_is_order_independent() {
             other => panic!("expected EnvConflict, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn extract_scope_rejects_case_aliases_in_both_encodings() {
+    for (first, second, first_value, second_value) in [
+        (
+            "TOKEN",
+            "token",
+            "first-fixture-value",
+            "second-fixture-value",
+        ),
+        (
+            "TOKEN_JSON",
+            "token_Json",
+            r#"{"value":"first-fixture-value"}"#,
+            r#"{"value":"second-fixture-value"}"#,
+        ),
+    ] {
+        let first = format!("FAUCET_SOURCE_REST_{first}");
+        let second = format!("FAUCET_SOURCE_REST_{second}");
+        let mut pairs = [
+            (first.as_str(), first_value),
+            (second.as_str(), second_value),
+        ];
+        for _ in 0..2 {
+            let error = extract_scope(&env(&pairs), "FAUCET_SOURCE_REST_").unwrap_err();
+            assert!(matches!(error, CliError::Config(_)));
+            let message = error.to_string();
+            assert!(message.contains(&format!("'{first}' and '{second}'")));
+            assert!(!message.contains("fixture-value"));
+            pairs.reverse();
+        }
+    }
+}
+
+#[test]
+fn extract_scope_reports_cross_mode_conflicts_before_decoding_values() {
+    let e = env(&[
+        ("FAUCET_SOURCE_REST_TOKEN_JSON", "invalid-json-fixture"),
+        ("FAUCET_SOURCE_REST_token", "scalar-fixture"),
+    ]);
+    let err = extract_scope(&e, "FAUCET_SOURCE_REST_").unwrap_err();
+    assert!(matches!(
+        err,
+        CliError::EnvConflict { ref field, ref scalar_var, ref json_var }
+            if field == "token"
+                && scalar_var == "FAUCET_SOURCE_REST_token"
+                && json_var == "FAUCET_SOURCE_REST_TOKEN_JSON"
+    ));
+    assert!(!err.to_string().contains("fixture"));
+}
+
+#[test]
+fn named_source_and_sink_selectors_reject_case_collisions() {
+    let e = env(&[
+        ("FAUCET_SOURCES_USERS_TYPE", "source-fixture"),
+        ("FAUCET_SOURCES_Users_TYPE", "source-fixture"),
+        ("FAUCET_SOURCES_users_TYPE", "source-fixture"),
+        ("FAUCET_SINKS_OUTPUT_TYPE", "sink-fixture"),
+        ("FAUCET_SINKS_output_TYPE", "other-sink-fixture"),
+    ]);
+    for (result, first, second, template) in [
+        (
+            build_named_sources(&e),
+            "FAUCET_SOURCES_USERS_TYPE",
+            "FAUCET_SOURCES_Users_TYPE",
+            "users",
+        ),
+        (
+            build_named_sinks(&e),
+            "FAUCET_SINKS_OUTPUT_TYPE",
+            "FAUCET_SINKS_output_TYPE",
+            "output",
+        ),
+    ] {
+        let error = result.unwrap_err();
+        assert!(matches!(error, CliError::Config(_)));
+        let message = error.to_string();
+        assert!(message.contains(&format!("'{first}' and '{second}'")));
+        assert!(message.contains(&format!("template '{template}'")));
+        assert!(!message.contains("fixture"));
+    }
+}
+
+#[test]
+fn a_known_nested_selector_cannot_be_hidden_by_an_unknown_case_variant() {
+    let mut e = env(&[
+        ("FAUCET_SOURCES_Users_TYPE", "rest"),
+        ("FAUCET_SOURCES_USERS_SLOT_TYPE", "temporary"),
+        ("FAUCET_SOURCES_USERS_API_TYPE", "rest"),
+        ("FAUCET_SOURCES_USERS_API_PATH", "/api"),
+    ]);
+    let templates = build_named_catalog(&e, "FAUCET_SOURCES_", &["rest"]).unwrap();
+    assert_eq!(templates["users"].config, json!({"slot_type": "temporary"}));
+    assert_eq!(templates["users_api"].config, json!({"path": "/api"}));
+
+    e.insert(
+        "FAUCET_SOURCES_USERS_Api_TYPE".into(),
+        "unknown-fixture".into(),
+    );
+    let error = build_named_catalog(&e, "FAUCET_SOURCES_", &["rest"])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("'FAUCET_SOURCES_USERS_API_TYPE' and 'FAUCET_SOURCES_USERS_Api_TYPE'"));
+    assert!(error.contains("template 'users_api'"));
+    assert!(!error.contains("unknown-fixture"));
+}
+
+#[test]
+fn named_template_fields_are_checked_in_their_own_scope() {
+    let mut e = env(&[
+        ("FAUCET_SOURCES_USERS_TYPE", "rest"),
+        ("FAUCET_SOURCES_USERS_REFS", "users-fixture"),
+        ("FAUCET_SOURCES_USERS_API_TYPE", "rest"),
+        ("FAUCET_SOURCES_USERS_API_refs", "api-fixture"),
+    ]);
+    let templates = build_named_catalog(&e, "FAUCET_SOURCES_", &["rest"]).unwrap();
+    assert_eq!(templates["users"].config, json!({"refs": "users-fixture"}));
+    assert_eq!(
+        templates["users_api"].config,
+        json!({"refs": "api-fixture"})
+    );
+
+    e.insert(
+        "FAUCET_SOURCES_USERS_API_REFS".into(),
+        "alias-fixture".into(),
+    );
+    let error = build_named_catalog(&e, "FAUCET_SOURCES_", &["rest"])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("'FAUCET_SOURCES_USERS_API_REFS' and 'FAUCET_SOURCES_USERS_API_refs'"));
+    assert!(!error.contains("fixture"));
 }
 
 #[test]
@@ -510,13 +669,66 @@ fn build_transforms_must_start_at_one() {
 }
 
 #[test]
-fn build_transforms_ignores_field_vars_when_indexing_kinds() {
-    // FAUCET_TRANSFORM_1_SEPARATOR should NOT be mistaken for a kind at index 1.
-    let e = env(&[("FAUCET_TRANSFORM_1_SEPARATOR", "__")]);
-    // No FAUCET_TRANSFORM_1 selector means no transforms at all (not a gap error,
-    // because the indices set is empty).
-    let t = build_transforms(&e).unwrap();
-    assert!(t.is_empty());
+fn build_transforms_rejects_orphan_fields() {
+    for pairs in [
+        &[("FAUCET_TRANSFORM_1_SEPARATOR", "__")][..],
+        &[("FAUCET_TRANSFORM_2_SEPARATOR", "__")][..],
+        &[
+            ("FAUCET_TRANSFORM_2_SEPARATOR", "__"),
+            ("FAUCET_TRANSFORM_1", "keys_case"),
+        ][..],
+    ] {
+        let error = build_transforms(&env(pairs)).unwrap_err().to_string();
+        assert!(error.contains(pairs[0].0), "{error}");
+        assert!(error.contains("requires transform selector"), "{error}");
+        assert!(!error.contains("__"), "{error}");
+    }
+}
+
+#[test]
+fn build_transforms_normalizes_padded_indices_for_selectors_and_fields() {
+    let e = env(&[
+        ("FAUCET_TRANSFORM_01", "set"),
+        ("FAUCET_TRANSFORM_01_values_JSON", r#"{"enabled":true}"#),
+        ("FAUCET_TRANSFORM_1_OTHER", "false"),
+    ]);
+    let transforms = build_transforms(&e).unwrap();
+    assert_eq!(transforms[0].kind, "set");
+    assert_eq!(
+        transforms[0].config,
+        json!({"values": {"enabled": true}, "other": false})
+    );
+}
+
+#[test]
+fn build_transforms_rejects_duplicate_selectors_and_fields() {
+    let mut e = env(&[
+        ("FAUCET_TRANSFORM_01", "set"),
+        ("FAUCET_TRANSFORM_1", "flatten"),
+    ]);
+    let error = build_transforms(&e).unwrap_err().to_string();
+    assert!(error.contains("'FAUCET_TRANSFORM_01' and 'FAUCET_TRANSFORM_1'"));
+    e.remove("FAUCET_TRANSFORM_1");
+    e.insert("FAUCET_TRANSFORM_01_VALUES_JSON".into(), "{}".into());
+    e.insert("FAUCET_TRANSFORM_1_values_Json".into(), "{}".into());
+    let error = build_transforms(&e).unwrap_err().to_string();
+    assert!(
+        error.contains("'FAUCET_TRANSFORM_01_VALUES_JSON' and 'FAUCET_TRANSFORM_1_values_Json'")
+    );
+}
+
+#[test]
+fn build_transforms_rejects_zero_and_overflowing_indices() {
+    for var in [
+        "FAUCET_TRANSFORM_0",
+        "FAUCET_TRANSFORM_4294967296_VALUES_JSON",
+    ] {
+        let error = build_transforms(&env(&[(var, "fixture")]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(var));
+        assert!(error.contains("invalid transform index"));
+    }
 }
 
 #[test]

@@ -82,6 +82,17 @@ pub trait StorageBackend: Send + Sync {
         None
     }
 
+    /// Whether the writer must acquire a native execution fence for mutations.
+    fn requires_execution_fence(&self) -> bool {
+        false
+    }
+
+    /// Try once to acquire a local execution fence. A supporting backend must
+    /// retain it inside dispatched filesystem work, even after the caller is dropped.
+    async fn try_execution_fence(&self) -> Result<super::ExecutionFenceAttempt, FaucetError> {
+        Ok(super::ExecutionFenceAttempt::Unsupported)
+    }
+
     /// A local path where the writer may build `name` before
     /// [`publish`](Self::publish). The writer also creates siblings of it by
     /// appending one of [`SCRATCH_ROLES`](super::SCRATCH_ROLES). A local
@@ -142,6 +153,12 @@ pub trait StorageBackend: Send + Sync {
             .try_collect::<Vec<()>>()
             .await
             .map(|_| ())
+    }
+
+    /// Make destination directory changes durable after pruning, including a
+    /// retry that finds the deletes already visible. The default is a no-op.
+    async fn sync_destination(&self) -> Result<(), FaucetError> {
+        Ok(())
     }
 
     /// Move `name` from the swap area to the destination, replacing any file
@@ -224,9 +241,8 @@ pub trait StorageBackend: Send + Sync {
     }
 
     /// Move `name` from overwrite run `run`'s swap area into the destination
-    /// (see [`promote`](Self::promote)). A file already moved (missing from
-    /// the area, present in the destination) is not an error. Default:
-    /// refused.
+    /// (see [`promote`](Self::promote)). Propagate movement failures so recovery
+    /// can preserve the remaining staged files and commit evidence. Default: refused.
     async fn promote_from_swap_run(
         &self,
         run: Option<&str>,
@@ -266,6 +282,11 @@ pub trait StorageBackend: Send + Sync {
     async fn create_side_file(&self, name: &str, text: &str) -> Result<SideCreate, FaucetError> {
         let _ = (name, text);
         Ok(SideCreate::Unsupported)
+    }
+
+    /// Whether reading back the owner can settle an uncertain side-file create.
+    fn can_confirm_side_create_error(&self) -> bool {
+        true
     }
 
     /// The text of side file `name`, or `None` when it is not there.
@@ -321,6 +342,17 @@ macro_rules! delegate_storage_backend {
                 name: &str,
             ) -> ::std::option::Option<::std::path::PathBuf> {
                 $crate::write::StorageBackend::local_path(&self.$field, area, name)
+            }
+            fn requires_execution_fence(&self) -> bool {
+                $crate::write::StorageBackend::requires_execution_fence(&self.$field)
+            }
+            async fn try_execution_fence(
+                &self,
+            ) -> ::std::result::Result<
+                $crate::write::ExecutionFenceAttempt,
+                $crate::__private::FaucetError,
+            > {
+                $crate::write::StorageBackend::try_execution_fence(&self.$field).await
             }
             fn scratch_path(&self, area: $crate::write::Area, name: &str) -> ::std::path::PathBuf {
                 $crate::write::StorageBackend::scratch_path(&self.$field, area, name)
@@ -382,6 +414,11 @@ macro_rules! delegate_storage_backend {
                 names: &[::std::string::String],
             ) -> ::std::result::Result<(), $crate::__private::FaucetError> {
                 $crate::write::StorageBackend::delete_many(&self.$field, area, names).await
+            }
+            async fn sync_destination(
+                &self,
+            ) -> ::std::result::Result<(), $crate::__private::FaucetError> {
+                $crate::write::StorageBackend::sync_destination(&self.$field).await
             }
             async fn promote(
                 &self,
@@ -478,6 +515,9 @@ macro_rules! delegate_storage_backend {
             ) -> ::std::result::Result<$crate::write::SideCreate, $crate::__private::FaucetError>
             {
                 $crate::write::StorageBackend::create_side_file(&self.$field, name, text).await
+            }
+            fn can_confirm_side_create_error(&self) -> bool {
+                $crate::write::StorageBackend::can_confirm_side_create_error(&self.$field)
             }
             async fn read_side_file(
                 &self,

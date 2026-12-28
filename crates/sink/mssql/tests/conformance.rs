@@ -140,10 +140,30 @@ async fn conformance_capabilities_truthful() {
     // missing/null keys are reported failed). Needs a clean table because the
     // capabilities check above wrote rows.
     reset_rows(&pool).await;
-    faucet_conformance::assert_write_modes_truthful(&sink, || {
-        let pool = pool.clone();
-        async move { count_rows(&pool).await }
-    })
+    faucet_conformance::assert_write_modes_with_readback(
+        &sink,
+        || {
+            let pool = pool.clone();
+            async move { count_rows(&pool).await }
+        },
+        |id| {
+            let pool = pool.clone();
+            async move {
+                let mut conn = pool.get().await.expect("readback checkout");
+                let id = i32::try_from(id).expect("fixture id");
+                let rows = conn
+                    .query("SELECT v FROM dbo.t WHERE id = @P1", &[&id])
+                    .await
+                    .expect("readback query")
+                    .into_first_result()
+                    .await
+                    .expect("readback result");
+                rows.first()
+                    .and_then(|row| row.get::<&str, _>("v"))
+                    .map(str::to_owned)
+            }
+        },
+    )
     .await;
 }
 

@@ -74,6 +74,76 @@ fn source(dir: &std::path::Path) -> DeltaSourceConfig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timestamp_reads_refuse_before_history_and_take_the_last_tied_version() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fields = json!([{"name": "id", "type": "long", "nullable": true, "metadata": {}}]);
+    write_parquet(&root.join("v0.parquet"), &ids(1), 100);
+    write_log(
+        root,
+        fields,
+        &[],
+        json!({}),
+        &[("v0.parquet".into(), json!({}))],
+        plain_protocol(),
+    );
+    for version in 0..=4 {
+        let log = root.join(format!("_delta_log/{version:020}.json"));
+        if version > 0 {
+            let path = format!("v{version}.parquet");
+            write_parquet(&root.join(&path), &ids(1), 100);
+            let size = std::fs::metadata(root.join(&path)).unwrap().len();
+            std::fs::write(
+                &log,
+                format!(
+                    "{}\n",
+                    json!({"add": {
+                        "path": path, "partitionValues": {}, "size": size,
+                        "modificationTime": 0, "dataChange": true
+                    }})
+                ),
+            )
+            .unwrap();
+        }
+        let seconds = [1, 2, 2, 2, 3][version];
+        File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+            .unwrap();
+    }
+
+    for (timestamp, expected_rows) in [
+        ("1970-01-01T00:00:01Z", 1),
+        ("1970-01-01T00:00:02Z", 4),
+        ("1970-01-01T00:00:02.500Z", 4),
+        ("1970-01-01T00:00:03Z", 5),
+        ("1970-01-01T00:00:04Z", 5),
+    ] {
+        let mut cfg = source(root);
+        cfg.timestamp = Some(timestamp.into());
+        let src = DeltaSource::new(cfg).await.unwrap();
+        assert_eq!(
+            src.fetch_all().await.unwrap().len(),
+            expected_rows,
+            "{timestamp}"
+        );
+    }
+    let mut cfg = source(root);
+    cfg.timestamp = Some("1970-01-01T00:00:00Z".into());
+    let src = DeltaSource::new(cfg).await.unwrap();
+    let error = src.fetch_all().await.unwrap_err();
+    assert!(
+        error.to_string().contains("retained Delta history"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partition_values_come_from_the_add_action_not_the_path() {
     let dir = tempfile::tempdir().unwrap();
     write_parquet(&dir.path().join("ab/random-prefix.parquet"), &ids(2), 1_000);
@@ -105,6 +175,103 @@ async fn partition_values_come_from_the_add_action_not_the_path() {
             json!({"id": 1, "region": "eu/west", "n": 7})
         ]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_literal_hive_marker_is_distinct_from_a_null_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = "__HIVE_DEFAULT_PARTITION__";
+    let adds = [
+        (
+            "region=elsewhere/literal.parquet".to_string(),
+            json!({"region": marker, "n": "7"}),
+        ),
+        (
+            format!("region={marker}/null.parquet"),
+            json!({"region": null, "n": null}),
+        ),
+        (
+            "region=empty/empty.parquet".to_string(),
+            json!({"region": "", "n": ""}),
+        ),
+        ("missing.parquet".to_string(), json!({})),
+    ];
+    for (path, _) in &adds {
+        write_parquet(&dir.path().join(path), &ids(1), 1);
+    }
+    write_log(
+        dir.path(),
+        json!([
+            {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+            {"name": "region", "type": "string", "nullable": true, "metadata": {}},
+            {"name": "n", "type": "long", "nullable": true, "metadata": {}}
+        ]),
+        &["region", "n"],
+        json!({}),
+        &adds,
+        plain_protocol(),
+    );
+
+    let src = DeltaSource::new(source(dir.path())).await.unwrap();
+    let rows = src.fetch_all().await.unwrap();
+    let literal = json!({"id": 0, "region": marker, "n": 7});
+    let nulls = json!({"id": 0, "region": null, "n": null});
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.iter().filter(|row| *row == &literal).count(), 1);
+    assert_eq!(rows.iter().filter(|row| *row == &nulls).count(), 3);
+    #[cfg(feature = "arrow")]
+    {
+        let context = std::collections::HashMap::new();
+        let batches = src.stream_batches(&context, 0).collect::<Vec<_>>().await;
+        let columnar: Vec<_> = batches
+            .into_iter()
+            .flat_map(|page| faucet_core::record_batch_to_values(&page.unwrap().batch).unwrap())
+            .collect();
+        assert_eq!(columnar, rows);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_literal_hive_marker_fails_for_incompatible_partition_types() {
+    let assert_conversion_error = |kind: &str, err: &faucet_core::FaucetError| {
+        let text = err.to_string();
+        assert!(
+            text.contains("partition_key")
+                || (text.contains("Failed to parse value '__HIVE_DEFAULT_PARTITION__'")
+                    && text.contains(kind)),
+            "{kind}: {err}"
+        );
+    };
+    for kind in ["integer", "boolean", "date", "binary"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "partition_key=ordinary/a.parquet";
+        write_parquet(&dir.path().join(path), &ids(1), 1);
+        write_log(
+            dir.path(),
+            json!([
+                {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+                {"name": "partition_key", "type": kind, "nullable": true, "metadata": {}}
+            ]),
+            &["partition_key"],
+            json!({}),
+            &[(
+                path.into(),
+                json!({"partition_key": "__HIVE_DEFAULT_PARTITION__"}),
+            )],
+            plain_protocol(),
+        );
+        let src = DeltaSource::new(source(dir.path())).await.unwrap();
+        let err = src.fetch_all().await.unwrap_err();
+        assert_conversion_error(kind, &err);
+        #[cfg(feature = "arrow")]
+        {
+            let context = std::collections::HashMap::new();
+            let batches = src.stream_batches(&context, 0).collect::<Vec<_>>().await;
+            assert_eq!(batches.len(), 1, "{kind}");
+            let err = batches[0].as_ref().err().expect("typed conversion failed");
+            assert_conversion_error(kind, err);
+        }
+    }
 }
 
 /// Float partition values decode as the numbers the log spells, and a
@@ -382,6 +549,68 @@ async fn columnar_batches_carry_the_table_schema_for_an_evolved_table() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn historical_struct_children_match_by_name() {
+    use arrow::array::Array;
+    use arrow::buffer::NullBuffer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let children: Fields = [
+        Arc::new(Field::new("a", DataType::Int64, true)),
+        Arc::new(Field::new("b", DataType::Int64, true)),
+    ]
+    .into();
+    let payload = StructArray::try_new(
+        children,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![10, 20])),
+        ],
+        Some(NullBuffer::from(vec![true, false])),
+    )
+    .unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "payload",
+        payload.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(payload)]).unwrap();
+    write_parquet(&dir.path().join("old.parquet"), &batch, 1);
+    write_log(
+        dir.path(),
+        json!([{"name": "payload", "nullable": true, "metadata": {}, "type": {
+            "type": "struct",
+            "fields": [
+                {"name": "b", "type": "long", "nullable": true, "metadata": {}},
+                {"name": "c", "type": "long", "nullable": true, "metadata": {}}
+            ]
+        }}]),
+        &[],
+        json!({}),
+        &[("old.parquet".into(), json!({}))],
+        plain_protocol(),
+    );
+
+    let mut config = source(dir.path());
+    config.columns = vec!["payload".into()];
+    let src = DeltaSource::new(config).await.unwrap();
+    let expected = [
+        json!({"payload": {"b": 10, "c": null}}),
+        json!({"payload": null}),
+    ];
+    assert_eq!(src.fetch_all().await.unwrap(), expected);
+    #[cfg(feature = "arrow")]
+    {
+        let context = std::collections::HashMap::new();
+        let batches = src.stream_batches(&context, 0).collect::<Vec<_>>().await;
+        let columnar: Vec<_> = batches
+            .into_iter()
+            .flat_map(|page| faucet_core::record_batch_to_values(&page.unwrap().batch).unwrap())
+            .collect();
+        assert_eq!(columnar, expected);
+    }
+}
+
 /// Timestamp, decimal and binary partition values render like data columns
 /// of the same type.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -607,7 +836,7 @@ async fn row_and_columnar_paths_render_every_partition_type_alike() {
                 "a.parquet".into(),
                 json!({"s": "eu", "i": "7", "l": "9000000000", "f": "1.5", "b": "true",
                        "d": "2026-01-02", "ts": "2026-01-01 10:00:00", "amount": "1.50",
-                       "tag": "\u{1}\u{2}"}),
+                       "tag": r"\u0000\u0001\u0041\u00ff"}),
             ),
             (
                 "b.parquet".into(),
@@ -629,5 +858,6 @@ async fn row_and_columnar_paths_render_every_partition_type_alike() {
     assert_eq!(rows, columnar);
     assert_eq!(rows[0]["i"], json!(7));
     assert_eq!(rows[0]["b"], json!(true));
+    assert_eq!(rows[0]["tag"], json!("AAFB/w=="));
     assert_eq!(rows[2]["s"], Value::Null);
 }

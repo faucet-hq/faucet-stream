@@ -398,6 +398,65 @@ async fn decode_pipeline_renders_excel_dates_as_iso_text() {
     );
 }
 
+#[cfg(feature = "excel")]
+#[tokio::test]
+async fn decode_pipeline_uses_absolute_excel_header_rows_and_accepts_empty_sheets() {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let sheet = book.add_worksheet().set_name("Data").unwrap();
+    sheet.write_string(2, 0, "id").unwrap();
+    sheet.write_number(3, 0, 11).unwrap();
+    sheet.write_number(4, 0, 22).unwrap();
+    book.add_worksheet().set_name("Empty").unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(book.save_to_buffer().unwrap());
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/headers"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(format!("<report><bytes>{b64}</bytes></report>")),
+        )
+        .mount(&server)
+        .await;
+
+    let data = vec![
+        serde_json::json!({"id": 11.0}),
+        serde_json::json!({"id": 22.0}),
+    ];
+    for (sheet, header_row, expected) in [
+        ("Data", 0, Ok(data.as_slice())),
+        ("Data", 2, Ok(data.as_slice())),
+        ("Data", 1, Err("header_row 1 is blank")),
+        ("Data", 5, Err("header_row 5 is beyond")),
+        ("Empty", 2, Ok(&[])),
+    ] {
+        let config = XmlStreamConfig::new(server.uri(), "/headers").decode(vec![
+            DecodeStep::Extract {
+                extract: "report.bytes".into(),
+            },
+            DecodeStep::Simple(SimpleStep::Base64),
+            DecodeStep::Parse {
+                parse: ParseSpec {
+                    format: ParseFormat::Xlsx,
+                    records_path: None,
+                    delimiter: None,
+                    has_headers: true,
+                    sheet: Some(sheet.into()),
+                    header_row,
+                },
+            },
+        ]);
+        let result = XmlStream::new(config).fetch_all().await;
+        match expected {
+            Ok(records) => assert_eq!(result.unwrap(), records),
+            Err(reason) => {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains(reason), "{err}");
+            }
+        }
+    }
+}
+
 /// A zipped JSON report member keeps its numbers exact: an integer beyond
 /// `u64` and a decimal longer than a double stay their digits.
 #[tokio::test]

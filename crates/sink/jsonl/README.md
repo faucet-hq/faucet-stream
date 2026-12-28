@@ -158,6 +158,8 @@ Because the write path is inherently per-record, `batch_size` has **no observabl
 
 When a bookmark-carrying page arrives (e.g. from a CDC source), the pipeline calls `flush()` after the page. This sink finalises the writer and the next `write_batch` reopens the file in **append mode regardless of `append`**, so per-transaction durability never truncates previously-written records.
 
+If writer shutdown or file sync fails, or finalization is interrupted, the sink instance returns an error on subsequent writes, flushes, and run completion.
+
 ## Compression
 
 Behind the crate-local `compression` Cargo feature. Adds a `compression` config field with values `none`, `gzip`, `zstd`, or `auto` (the default — detects `.gz` / `.zst` from the file path):

@@ -104,12 +104,13 @@ async fn replay(args: DlqReplayArgs) -> CliResult<()> {
     let env_path =
         crate::env_loader::resolve_env_file(args.env_file.as_deref(), args.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(args.profile.as_deref());
     let path = match args.config {
         Some(p) => p,
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
 
-    let cfg = PipelineConfig::from_path_async(&path, args.profile.as_deref()).await?;
+    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
     crate::obs::install(&cfg)?;
     let _otel = crate::obs::flush_on_exit();
 

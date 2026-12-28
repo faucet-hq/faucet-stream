@@ -194,7 +194,12 @@ By default the REST source parses a **JSON** body and extracts records via `reco
 | `csv_has_headers` | bool | `true` | Whether the first CSV row supplies field names (else `column_0`, `column_1`, …). `csv` only. When several header cells are empty, each is named `column_<i>` by position (as Excel header cells are); a single empty one stays `""`. A header name that still repeats fails the read, since rows are keyed by header and one column would be lost. |
 | `csv_null_values` | list of strings | `[]` | CSV fields equal to any listed string decode as JSON `null` rather than a string — on the `Value`, native NDJSON, columnar and streaming decode paths alike. Some bulk-export APIs write a null as an empty field, so set `[""]` for them; list sentinels such as `"NULL"` / `"#N/A"` for other APIs. Headers are never mapped, and a quoted empty field maps like an unquoted one. Applies to `response_format: csv` and to a `parse: { format: csv }` decode step; set anywhere else it is a config error. |
 | `excel_sheet` | string / null | first sheet | Worksheet name, or a 0-based index as a string. `excel` only. |
-| `excel_header_row` | int | `0` | 0-based index of the Excel header row. `excel` only. |
+| `excel_header_row` | int | `0` | `0` selects the first row with content. Positive values are 0-based worksheet row numbers, counting leading blank rows. An empty sheet returns no records. `excel` only. |
+
+For CSV response bodies and CSV decode steps, row and native NDJSON reads keep
+extra fields as `column_<i>` using their zero-based column index. If a generated
+name matches a header, the read fails and reports the line, column, and header
+to rename. Arrow reads require rows to fit their fixed column set.
 
 In file mode a **single** response is fetched: `pagination` must be `none` and `records_path` does not apply (both are rejected at load time). CSV values are strings; Excel numbers/booleans/dates are decoded to their JSON types. Enable Excel with `cargo add faucet-source-rest --features excel` (or `cargo install faucet-cli --features source-rest-excel`).
 
@@ -509,6 +514,10 @@ decode:
   - base64
   - parse: { format: xlsx, sheet: "Sheet1", header_row: 4 }
 ```
+
+In `parse: xlsx`, `header_row: 0` selects the first row with content. Positive
+values count worksheet rows from zero, including leading blank rows. An empty
+worksheet returns no records.
 
 ### Async-job pattern (`async_job`)
 

@@ -67,7 +67,7 @@
       "default": 10000
     },
     "cleanup_orphans_on_failure": {
-      "description": "Delete the Parquet data files this flush already uploaded when the\nsnapshot commit *definitively* fails, so they do not accumulate as\norphans.\n\nIceberg commits use optimistic concurrency: the data files are written\nto object storage *before* the snapshot commit. iceberg-rust already\nretries retryable commit conflicts internally (reloading table metadata\nand re-applying the append against the latest snapshot — tunable via the\nstandard `commit.retry.*` table properties). If those retries are\nexhausted (a competing writer won) the just-written files are orphaned —\nvalid Parquet, but referenced by no snapshot.\n\nWith this flag set, such orphans are deleted automatically on a\n**definitive** loss (an exhausted commit conflict, or a catalog-rejected\ncommit). An **ambiguous** failure — e.g. a network error on the catalog\nupdate where the commit may have landed server-side — is *never* cleaned\nup regardless of this flag, because deleting then could remove files a\nsuccessful-but-unacknowledged commit references.\n\nDefault `false`: leave orphans in place (recoverable later via Iceberg's\nstandard `remove_orphan_files` maintenance) so cleanup is an explicit,\nopt-in choice.",
+      "description": "Delete this flush's uploaded Parquet files when the sink can confirm the commit was never submitted. Files are kept after a submitted or interrupted commit, including a catalog conflict, and when the table disappeared or was replaced. Default false. Use Iceberg's `remove_orphan_files` to reclaim abandoned files after confirming they are unreferenced.",
       "type": "boolean",
       "default": false
     }

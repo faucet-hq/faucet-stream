@@ -2,37 +2,33 @@
 //! depend on where files are stored.
 
 use super::backend::{Area, SideCreate, StorageBackend};
-use super::encode::{Closed, Ctx, Failure, OpenFile, remove_fetched};
+use super::encode::{Closed, Ctx, Failure, OpenFile, PublishedFile, remove_fetched};
 use super::layout::{NameTemplate, OLD_ROLE, tmp_path};
-use super::lock::{Acquired, LockGuard, Purpose};
+use super::lock::{Acquired, ExecutionFence, LockGuard, Purpose};
 use super::options::{FileWriteMode, IfExists, JsonLinesOptions, ParquetCodec, ParquetOptions};
 use faucet_core::{Compression, FaucetError, FileFormat, FormatOptions};
 use futures::stream::{self, StreamExt};
 use serde_json::Value;
+use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The marker file that says an overwrite run's swap area exists.
 pub const SWAP_MARKER: &str = ".faucet-swap";
-/// The marker file that says an overwrite run started moving its files into
-/// place. It lists them, one name per line, so an interrupted move can be
-/// finished.
+/// The manifest persisted before moving an overwrite run's files into place.
 pub const COMMIT_MARKER: &str = ".faucet-commit";
-/// The first line of a [`COMMIT_MARKER`]: `#faucet-commit <seq> <written>`,
-/// the commit's sequence (ordering commits of one output) and the Unix
-/// second the marker was written (its owner's lease). A marker an earlier
-/// release wrote has no such line.
 const COMMIT_HEADER: &str = "#faucet-commit ";
-/// How long after its commit marker was written another run may take over a
-/// commit that has not finished: until then its owner counts as alive. An
-/// owner still moving files after a takeover finishes without error, since
-/// every move tolerates a file already moved.
+const MANIFEST_HEADER: &str = "#faucet-commit-v1";
+const COMPLETION_RECEIPT: &str = "overwrite-receipt";
+/// How long a peer's commit marker is treated as live.
 pub const COMMIT_LEASE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// Files moved or deleted at once when an overwrite run's files are moved
 /// into place.
 const SWAP_CONCURRENCY: usize = 8;
-/// The side-file name prefix of a part claim: `claim-<file name>`.
-const CLAIM_PREFIX: &str = "claim-";
+const LEGACY_CLAIM_PREFIX: &str = "claim-";
+const APPEND_CLAIM_PREFIX: &str = "append-claim-";
+const NAME_CLAIM_PREFIX: &str = "name-claim-";
 /// Part numbers a numbered append tries before it gives up.
 const MAX_CLAIM_TRIES: u32 = 10_000;
 /// Age past which a claim whose part was never published (its writer
@@ -278,6 +274,11 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+struct NameClaim {
+    key: String,
+    owner: String,
+}
+
 #[derive(Default)]
 struct State {
     current: Option<OpenFile>,
@@ -286,16 +287,30 @@ struct State {
     call: u64,
     /// Why the writer can no longer be used.
     poisoned: Option<String>,
+    interrupted: bool,
     /// Whether a publish not yet settled carries data a caller was already
     /// told was written.
     pending_at_risk: bool,
     /// The output lock an append that cannot add to the stored object per
     /// flush holds until the writer is done.
     append_hold: Option<LockGuard>,
+    execution: Option<ExecutionFence>,
+    local_name_claims: Vec<NameClaim>,
+    completed: bool,
 }
 
 impl State {
     fn check(&self) -> Result<(), FaucetError> {
+        if self.interrupted {
+            return Err(FaucetError::Sink(
+                "file sink: a write or flush was interrupted; this writer cannot continue".into(),
+            ));
+        }
+        if self.completed {
+            return Err(FaucetError::Sink(
+                "file sink: this writer already completed".into(),
+            ));
+        }
         match &self.poisoned {
             Some(why) => Err(FaucetError::Sink(why.clone())),
             None => Ok(()),
@@ -410,6 +425,63 @@ impl FileWriter {
         .await
     }
 
+    async fn acquire_execution(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<Option<ExecutionFence>, FaucetError> {
+        if !self.backend.requires_execution_fence() {
+            return Ok(None);
+        }
+        let ctx = self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let poll = self
+            .lock_timings()
+            .poll
+            .min(std::time::Duration::from_millis(50));
+        let owner = ExecutionFence::acquire(&*self.backend, &self.lock_label(), wait, poll, &ctx)
+            .await?
+            .ok_or_else(|| {
+                FaucetError::Sink(format!(
+                    "file sink: local execution fencing is unavailable for '{}'",
+                    self.lock_label()
+                ))
+            })?;
+        Ok(Some(owner))
+    }
+
+    async fn writer_execution(
+        &self,
+        st: &mut State,
+        needed: bool,
+    ) -> Result<Option<ExecutionFence>, FaucetError> {
+        if let Some(owner) = &st.execution {
+            return Ok(Some(owner.clone()));
+        }
+        if !needed {
+            return Ok(None);
+        }
+        let owner = self.acquire_execution(self.lock_timings().wait_max).await?;
+        if !self.overwriting() && !self.rebases() {
+            st.execution = owner.clone();
+        }
+        Ok(owner)
+    }
+
+    fn verify_execution(&self) -> Result<(), FaucetError> {
+        #[cfg(unix)]
+        if let Some(owner) = ExecutionFence::current()
+            && let Some(path) = self
+                .backend
+                .local_path(Area::Destination, &self.template.name)
+        {
+            return owner.check_directory(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new(".")),
+            );
+        }
+        Ok(())
+    }
+
     /// Whether an append adds to one shared line file per flush: the scratch
     /// file holds only this writer's new lines, and each publish appends them
     /// to the stored object under the output lock, so concurrent appenders
@@ -433,30 +505,6 @@ impl FileWriter {
             return Err(FaucetError::Config(
                 "file sink: already joined another overwrite run".into(),
             ));
-        }
-        Ok(())
-    }
-
-    /// At a tokened begin: drop the untokened swap area (an earlier
-    /// release's, or a run's without a token) and every tokened one another
-    /// run abandoned ([`faucet_core::idempotency::overwrite_run_abandoned`]).
-    /// A live run's area and this run's own are never touched. A move such an
-    /// area recorded was finished first by
-    /// [`finish_other_runs_moves`](Self::finish_other_runs_moves).
-    async fn sweep_swap_areas(&self) -> Result<(), FaucetError> {
-        let Some(own) = self.overwrite_run.get() else {
-            return Ok(());
-        };
-        self.backend.drop_swap_run(None).await?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        for token in self.backend.swap_runs().await? {
-            if faucet_core::idempotency::overwrite_run_abandoned(&token, Some(own), now) {
-                tracing::warn!(run = %token, "file sink: dropping an overwrite swap area an earlier run abandoned");
-                self.backend.drop_swap_run(Some(&token)).await?;
-            }
         }
         Ok(())
     }
@@ -538,10 +586,18 @@ impl FileWriter {
         }
         let name = self.template.file_name(st.next_part);
         if self.settings.if_exists == IfExists::Error {
-            self.claim_name(area, &name).await?;
+            let claim = self.claim_name(area, &name).await?;
+            if st.execution.is_some() {
+                st.local_name_claims.push(claim);
+            }
         }
         let rebase = self.rebases();
-        if append && !self.template.numbered() && !rebase && st.append_hold.is_none() {
+        if append
+            && !self.template.numbered()
+            && !rebase
+            && st.append_hold.is_none()
+            && ExecutionFence::current().is_none()
+        {
             let wait = self.lock_timings().wait_max;
             match self.lock(Purpose::Append, wait).await? {
                 Acquired::Held(g) => st.append_hold = Some(g),
@@ -567,13 +623,7 @@ impl FileWriter {
             IfExists::Append | IfExists::Error => self.backend.exists(area, &name).await?,
         };
         if exists && self.settings.if_exists == IfExists::Error {
-            if let Err(e) = self
-                .backend
-                .delete_side_file(&format!("{CLAIM_PREFIX}{name}"))
-                .await
-            {
-                tracing::warn!(error = %e, "file sink: could not drop the claim of a refused file; a later run prunes it");
-            }
+            self.release_pristine_local_claim(st).await?;
             return Err(FaucetError::Sink(format!(
                 "file sink: '{}' already exists and `if_exists` is `error`",
                 self.backend.describe(area, &name)
@@ -603,7 +653,15 @@ impl FileWriter {
         if let Some(p) = &existing {
             remove_fetched(p);
         }
-        let mut file = opened?;
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(e) => {
+                if self.settings.if_exists == IfExists::Error {
+                    self.release_pristine_local_claim(st).await?;
+                }
+                return Err(e);
+            }
+        };
         file.first_call = call;
         file.rebase = rebase;
         st.current = Some(file);
@@ -633,9 +691,13 @@ impl FileWriter {
     async fn claim_part(&self, st: &mut State, area: Area) -> Result<(), FaucetError> {
         for _ in 0..MAX_CLAIM_TRIES {
             let name = self.template.file_name(st.next_part);
+            if self.has_legacy_claim(&name).await? {
+                st.next_part += 1;
+                continue;
+            }
             match self
                 .backend
-                .create_side_file(&format!("{CLAIM_PREFIX}{name}"), &Self::claim_body())
+                .create_side_file(&format!("{APPEND_CLAIM_PREFIX}{name}"), &Self::claim_body())
                 .await?
             {
                 SideCreate::Unsupported => return Ok(()),
@@ -649,41 +711,68 @@ impl FileWriter {
         )))
     }
 
-    /// `if_exists: error`: claim `name`, so of two runs that both find it
-    /// absent only one writes it. A claim older than [`COMMIT_LEASE`] whose
-    /// file never landed was left by a run that is gone, and is taken over.
-    async fn claim_name(&self, area: Area, name: &str) -> Result<(), FaucetError> {
-        let claim = format!("{CLAIM_PREFIX}{name}");
-        if self
+    async fn has_legacy_claim(&self, name: &str) -> Result<bool, FaucetError> {
+        Ok(self
             .backend
-            .create_side_file(&claim, &Self::claim_body())
+            .read_side_file(&format!("{LEGACY_CLAIM_PREFIX}{name}"))
             .await?
-            != SideCreate::Exists
-        {
+            .is_some())
+    }
+
+    async fn claim_name(&self, area: Area, name: &str) -> Result<NameClaim, FaucetError> {
+        if self.has_legacy_claim(name).await? {
+            return Err(FaucetError::Sink(format!(
+                "file sink: '{}' has a legacy name claim; quiesce writers before clearing it",
+                self.backend.describe(area, name)
+            )));
+        }
+        let key = format!("{NAME_CLAIM_PREFIX}{name}");
+        let owner = uuid::Uuid::new_v4().to_string();
+        match self.backend.create_side_file(&key, &owner).await? {
+            SideCreate::Created => Ok(NameClaim { key, owner }),
+            SideCreate::Exists => Err(FaucetError::Sink(format!(
+                "file sink: '{}' is reserved by another run and `if_exists` is `error`; quiesce writers before clearing an abandoned reservation",
+                self.backend.describe(area, name)
+            ))),
+            SideCreate::Unsupported => Err(FaucetError::Sink(format!(
+                "file sink: '{}' requires atomic name reservation with `if_exists: error`",
+                self.backend.describe(area, name)
+            ))),
+        }
+    }
+
+    async fn release_local_name_claim(&self, claim: NameClaim) -> Result<(), FaucetError> {
+        if !self.backend.requires_execution_fence() || ExecutionFence::current().is_none() {
+            return Err(FaucetError::Sink(
+                "file sink: releasing a name reservation requires the local execution fence".into(),
+            ));
+        }
+        if self.backend.read_side_file(&claim.key).await?.as_deref() != Some(claim.owner.as_str()) {
+            return Err(FaucetError::Sink(format!(
+                "file sink: name reservation '{}' no longer belongs to this writer",
+                claim.key
+            )));
+        }
+        self.backend.delete_side_file(&claim.key).await
+    }
+
+    async fn release_pristine_local_claim(&self, st: &mut State) -> Result<(), FaucetError> {
+        let Some(claim) = st.local_name_claims.pop() else {
             return Ok(());
+        };
+        let result = self.release_local_name_claim(claim).await;
+        if let Err(e) = &result {
+            st.poisoned.get_or_insert_with(|| {
+                format!("file sink: a name reservation could not be released: {e}")
+            });
         }
-        let stale = self
-            .backend
-            .read_side_file(&claim)
-            .await?
-            .and_then(|b| claim_wall(&b))
-            .is_none_or(|w| unix_secs().saturating_sub(w) >= COMMIT_LEASE.as_secs());
-        if stale && !self.backend.exists(area, name).await? {
-            return self
-                .backend
-                .write_side_file(&claim, &Self::claim_body())
-                .await;
-        }
-        Err(FaucetError::Sink(format!(
-            "file sink: '{}' is being written by another run and `if_exists` is `error`",
-            self.backend.describe(area, name)
-        )))
+        result
     }
 
     /// Delete the part claims whose files landed, and those older than
     /// [`CLAIM_MAX_AGE`] (left by runs that crashed). Best effort.
-    async fn prune_claims(&self) -> Result<(), FaucetError> {
-        let claims = self.backend.list_side_files(CLAIM_PREFIX).await?;
+    async fn prune_append_claims(&self) -> Result<(), FaucetError> {
+        let claims = self.backend.list_side_files(APPEND_CLAIM_PREFIX).await?;
         if claims.is_empty() {
             return Ok(());
         }
@@ -695,7 +784,9 @@ impl FileWriter {
             .collect();
         let now = unix_secs();
         for claim in claims {
-            let name = claim.strip_prefix(CLAIM_PREFIX).unwrap_or_default();
+            let Some(name) = claim.strip_prefix(APPEND_CLAIM_PREFIX) else {
+                continue;
+            };
             let gone = landed.contains(name)
                 || self
                     .backend
@@ -713,6 +804,16 @@ impl FileWriter {
     /// Publish a [`rebases`](Self::rebases) file: under the output lock, add
     /// this writer's new lines to the stored object (or create it).
     async fn publish_rebased(&self, f: &mut OpenFile) -> Result<(), FaucetError> {
+        let target = Rebase {
+            area: f.area,
+            name: f.name.clone(),
+            tmp: f.tmp.clone(),
+            label: f.label.clone(),
+            old: f.fetch_path(),
+        };
+        if ExecutionFence::current().is_some() {
+            return self.add_to_stored(target).await;
+        }
         let wait = self.lock_timings().wait_max;
         let guard = match self.lock(Purpose::Append, wait).await? {
             Acquired::Held(g) => Some(g),
@@ -720,13 +821,6 @@ impl FileWriter {
             Acquired::Busy => {
                 return Err(self.busy_error(wait, "nothing of this flush was published"));
             }
-        };
-        let target = Rebase {
-            area: f.area,
-            name: f.name.clone(),
-            tmp: f.tmp.clone(),
-            label: f.label.clone(),
-            old: f.fetch_path(),
         };
         let result = fenced(guard.as_ref(), self.add_to_stored(target)).await;
         if let Some(g) = guard {
@@ -736,8 +830,8 @@ impl FileWriter {
     }
 
     async fn add_to_stored(&self, f: Rebase) -> Result<(), FaucetError> {
-        let pretty =
-            self.settings.format == FileFormat::JsonLines && self.settings.json_lines.pretty;
+        let format = self.settings.format;
+        let pretty = self.settings.json_lines.pretty;
         let plain = self.settings.codec == Compression::None;
         let Rebase {
             area,
@@ -751,9 +845,11 @@ impl FileWriter {
         {
             if dest.exists() {
                 return blocking(|| {
+                    self.verify_execution()?;
                     super::encode::refuse_encrypted(&dest, &label, plain)?;
-                    super::encode::cut_torn_line(&dest, pretty)?;
-                    super::encode::append_published(&tmp, &dest, &label)
+                    super::encode::prepare_plain_append(&dest, &label, format, pretty)?;
+                    super::encode::append_published(&tmp, &dest, &label)?;
+                    self.verify_execution()
                 });
             }
             return self.backend.publish(&tmp, area, &name).await;
@@ -763,28 +859,40 @@ impl FileWriter {
             return self.backend.settle().await;
         }
         self.backend.fetch(area, &name, &old).await?;
-        let joined = blocking(|| {
-            super::encode::refuse_encrypted(&old, &label, plain)?;
+        let joined = async {
+            blocking(|| super::encode::refuse_encrypted(&old, &label, plain))?;
             if plain {
-                super::encode::cut_torn_line(&old, pretty)?;
+                blocking(|| super::encode::prepare_plain_append(&old, &label, format, pretty))?;
+            } else {
+                let ctx = self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                ctx.with_roundtrip_metering(false)
+                    .call_once(
+                        "validate compressed append",
+                        validate_compressed_append(&old, &label, self.settings.codec),
+                    )
+                    .await?;
             }
-            let mut out = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&old)
-                .map_err(|e| super::layout::io_err("opening", &old, e))?;
-            let mut src =
-                std::fs::File::open(&tmp).map_err(|e| super::layout::io_err("opening", &tmp, e))?;
-            std::io::copy(&mut src, &mut out)
-                .map_err(|e| super::layout::io_err("appending to", &old, e))?;
-            Ok::<_, FaucetError>(())
-        });
+            blocking(|| {
+                let mut out = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&old)
+                    .map_err(|e| super::layout::io_err("opening", &old, e))?;
+                let mut src = std::fs::File::open(&tmp)
+                    .map_err(|e| super::layout::io_err("opening", &tmp, e))?;
+                std::io::copy(&mut src, &mut out)
+                    .map_err(|e| super::layout::io_err("appending to", &old, e))?;
+                Ok::<_, FaucetError>(())
+            })
+        }
+        .await;
         if let Err(e) = joined {
-            let _ = std::fs::remove_file(&old);
+            remove_fetched(&old);
             return Err(e);
         }
-        let _ = std::fs::remove_file(&tmp);
         self.backend.publish(&old, area, &name).await?;
-        self.backend.settle().await
+        self.backend.settle().await?;
+        remove_fetched(&tmp);
+        Ok(())
     }
 
     /// A local copy of the published file when the next write continues it.
@@ -843,6 +951,7 @@ impl FileWriter {
             }
         }
         let existing = self.existing_copy(need).await?;
+        st.interrupted = true;
         let cur = st.current.as_mut().expect("a file is open");
         let ctx = self.ctx();
         let result = blocking(|| op(cur, &ctx, existing.as_deref()));
@@ -850,11 +959,19 @@ impl FileWriter {
             remove_fetched(p);
         }
         match result {
-            Ok(()) => {}
-            Err(Failure::Clean(e)) => return Err(e),
+            Ok(()) => cur.has_accepted_rows = true,
+            Err(Failure::Clean(e)) => {
+                if !st.local_name_claims.is_empty() && !cur.has_accepted_rows {
+                    st.current
+                        .take()
+                        .expect("a pristine file is open")
+                        .discard();
+                    self.release_pristine_local_claim(st).await?;
+                }
+                return Err(e);
+            }
             Err(Failure::Dirty(e)) => return Err(self.lose(st, call, e).await),
         }
-        let cur = st.current.as_mut().expect("a file is open");
         let parts = cur.take_parts();
         if !parts.is_empty()
             && let Err(e) = self.put_parts(cur, parts).await
@@ -878,23 +995,47 @@ impl FileWriter {
     /// Publish `f` so it holds everything written so far. `keep` keeps a
     /// local copy to continue from.
     async fn publish_file(&self, f: &mut OpenFile, keep: bool) -> Result<(), FaucetError> {
+        if !f.has_accepted_rows {
+            return Ok(());
+        }
         let ctx = self.ctx();
         match blocking(|| f.close(&ctx))? {
-            Closed::Nothing => {}
-            Closed::File if f.rebase => self.publish_rebased(f).await?,
-            Closed::File => match f.delta.clone() {
-                Some(dest) => {
-                    let (tmp, label) = (f.tmp.clone(), f.label.clone());
-                    blocking(|| super::encode::append_published(&tmp, &dest, &label))?;
+            Closed::Nothing => {
+                if let Some(target) = &f.delta {
+                    blocking(|| target.verify())?;
                 }
+            }
+            Closed::File if f.rebase => self.publish_rebased(f).await?,
+            Closed::File => match &mut f.delta {
+                Some(dest) => blocking(|| {
+                    self.verify_execution()?;
+                    dest.append(&f.tmp, &f.label)?;
+                    self.verify_execution()
+                })?,
                 None => {
                     if keep {
                         f.keep_copy();
                     }
+                    let target = if ctx.appends_in_place() {
+                        self.backend.local_path(f.area, &f.name)
+                    } else {
+                        None
+                    };
+                    let published = match target {
+                        Some(path)
+                            if f.area == Area::Destination
+                                && ExecutionFence::current().is_some() =>
+                        {
+                            Some(blocking(|| PublishedFile::pin(&f.tmp, path))?)
+                        }
+                        Some(path) => Some(PublishedFile::Path(path)),
+                        None => None,
+                    };
                     self.backend.publish(&f.tmp, f.area, &f.name).await?;
-                    if ctx.appends_in_place() {
-                        f.delta = self.backend.local_path(f.area, &f.name);
+                    if let Some(target) = &published {
+                        blocking(|| target.verify())?;
                     }
+                    f.delta = published;
                 }
             },
             Closed::Parts(parts) if f.stream.is_none() && parts.len() <= 1 => {
@@ -915,8 +1056,15 @@ impl FileWriter {
     /// loses data a caller was already told was written.
     async fn lose(&self, st: &mut State, call: u64, e: FaucetError) -> FaucetError {
         if let Some(mut f) = st.current.take() {
-            if f.at_risk(call) {
+            if f.at_risk(call) || super::local::rename_outcome_uncertain(&e) {
                 st.poison(&f.label, &e);
+            } else if self.settings.if_exists == IfExists::Error {
+                st.poisoned.get_or_insert_with(|| {
+                    format!(
+                        "file sink: a write to reserved output '{}' failed: {e}",
+                        f.label
+                    )
+                });
             }
             if let Some(s) = f.stream.take() {
                 s.abort().await;
@@ -938,12 +1086,12 @@ impl FileWriter {
 
     /// Publish the open file and move to the next part.
     async fn roll(&self, st: &mut State, call: u64) -> Result<(), FaucetError> {
-        if let Some(mut f) = st.current.take() {
+        if let Some(f) = st.current.as_mut() {
             let at_risk = f.at_risk(call);
-            match self.publish_file(&mut f, false).await {
+            match self.publish_file(f, false).await {
                 Ok(()) => {
                     st.pending_at_risk |= at_risk;
-                    f.discard();
+                    st.current.take().expect("published above").discard();
                 }
                 Err(e) => {
                     // The error may be an earlier file's background upload,
@@ -951,7 +1099,6 @@ impl FileWriter {
                     if st.pending_at_risk {
                         st.poison("an earlier upload", &e);
                     }
-                    st.current = Some(f);
                     return Err(self.lose(st, call, e).await);
                 }
             }
@@ -964,15 +1111,22 @@ impl FileWriter {
 impl FileWriter {
     /// Write `rows`, rolling to a new file whenever a cap is reached.
     pub async fn write_rows(&self, rows: &[Value]) -> Result<usize, FaucetError> {
-        let mut guard = self.state.lock().await;
-        let st = &mut *guard;
+        let mut st = self.state.lock().await;
         st.check()?;
+        let owner = self.writer_execution(&mut st, !rows.is_empty()).await?;
+        let result = execution_scope(owner.as_ref(), self.write_rows_inner(&mut st, rows)).await;
+        st.interrupted = false;
+        result
+    }
+
+    async fn write_rows_inner(&self, st: &mut State, rows: &[Value]) -> Result<usize, FaucetError> {
         st.call += 1;
         let call = st.call;
         let track_bytes = self.settings.max_bytes_per_file.is_some();
         let mut i = 0;
         while i < rows.len() {
             if st.current.is_none() {
+                st.interrupted = true;
                 self.open_next(st, call).await?;
             }
             let cur = st.current.as_ref().expect("opened above");
@@ -1016,19 +1170,33 @@ impl FileWriter {
         &self,
         batch: &arrow::array::RecordBatch,
     ) -> Result<usize, FaucetError> {
+        let mut st = self.state.lock().await;
+        st.check()?;
+        let owner = self
+            .writer_execution(&mut st, batch.num_rows() != 0)
+            .await?;
+        let result = execution_scope(owner.as_ref(), self.write_batch_inner(&mut st, batch)).await;
+        st.interrupted = false;
+        result
+    }
+
+    #[cfg(feature = "file-format-parquet")]
+    async fn write_batch_inner(
+        &self,
+        st: &mut State,
+        batch: &arrow::array::RecordBatch,
+    ) -> Result<usize, FaucetError> {
         let rows = batch.num_rows();
         if rows == 0 {
             return Ok(0);
         }
         let per_row = batch.get_array_memory_size().div_ceil(rows);
-        let mut guard = self.state.lock().await;
-        let st = &mut *guard;
-        st.check()?;
         st.call += 1;
         let call = st.call;
         let mut offset = 0;
         while offset < rows {
             if st.current.is_none() {
+                st.interrupted = true;
                 self.open_next(st, call).await?;
             }
             let cur = st.current.as_ref().expect("opened above");
@@ -1067,13 +1235,22 @@ impl FileWriter {
     /// upload fails the batch that wrote it (and a DLQ receives the right
     /// rows) rather than a later one.
     async fn end_of_write(&self, st: &mut State, call: u64) -> Result<(), FaucetError> {
-        if self.settings.object_per_write && self.template.numbered() && st.current.is_some() {
+        if self.settings.object_per_write
+            && self.template.numbered()
+            && st.current.as_ref().is_some_and(|f| f.has_accepted_rows)
+        {
             self.roll(st, call).await?;
         }
+        st.interrupted = true;
+        let settled = self.backend.settle().await;
         let at_risk = std::mem::take(&mut st.pending_at_risk);
-        if let Err(e) = self.backend.settle().await {
+        if let Err(e) = settled {
             if at_risk {
                 st.poison("an upload", &e);
+            } else if self.settings.if_exists == IfExists::Error {
+                st.poisoned.get_or_insert_with(|| {
+                    format!("file sink: settling a reserved output failed: {e}")
+                });
             }
             return Err(e);
         }
@@ -1084,59 +1261,124 @@ impl FileWriter {
     /// until every file closed earlier has landed too. A failure poisons the
     /// writer: everything unpublished was already reported as written.
     pub async fn flush(&self) -> Result<(), FaucetError> {
-        let mut guard = self.state.lock().await;
-        let st = &mut *guard;
+        let mut st = self.state.lock().await;
+        if st.completed
+            && !st.pending_at_risk
+            && !st
+                .current
+                .as_ref()
+                .is_some_and(|f| f.has_accepted_rows && !f.published)
+        {
+            return Ok(());
+        }
         st.check()?;
+        let has_output = st.current.is_some();
+        let owner = self.writer_execution(&mut st, has_output).await?;
+        st.interrupted = true;
+        let result = execution_scope(owner.as_ref(), self.flush_inner(&mut st)).await;
+        st.interrupted = false;
+        result
+    }
+
+    async fn flush_inner(&self, st: &mut State) -> Result<(), FaucetError> {
         let call = st.call + 1;
         if self.settings.object_per_flush && self.template.numbered() {
-            if st.current.is_some() {
+            if st.current.as_ref().is_some_and(|f| f.has_accepted_rows) {
                 self.roll(st, call).await?;
             }
-        } else if let Some(mut f) = st.current.take() {
+        } else if let Some(f) = st.current.as_mut() {
             let keep = self.backend.local_path(f.area, &f.name).is_none();
-            let published = self.publish_file(&mut f, keep).await;
-            st.current = Some(f);
-            if let Err(e) = published {
+            if let Err(e) = self.publish_file(f, keep).await {
                 if st.pending_at_risk {
                     st.poison("an earlier upload", &e);
                 }
                 return Err(self.lose(st, call, e).await);
             }
         }
+        let settled = self.backend.settle().await;
         st.pending_at_risk = false;
-        if let Err(e) = self.backend.settle().await {
+        if let Err(e) = settled {
             st.poison("an upload", &e);
             return Err(e);
         }
-        Ok(())
+        blocking(|| self.verify_execution())
     }
 
     /// End of a successful run: with `if_exists: replace`, delete this
     /// template's files the run did not write (parts left by a longer
     /// earlier run). Skipped when the template's names are unique to the run.
     pub async fn complete(&self) -> Result<(), FaucetError> {
-        let hold = self.state.lock().await.append_hold.take();
-        if let Some(g) = hold {
+        let mut st = self.state.lock().await;
+        if st.completed {
+            return Ok(());
+        }
+        st.check()?;
+        let error_mode = self.settings.if_exists == IfExists::Error;
+        if error_mode
+            && st
+                .current
+                .as_ref()
+                .is_some_and(|f| f.has_accepted_rows && !f.published)
+        {
+            return Err(FaucetError::Sink(
+                "file sink: flush the reserved output before completing the writer".into(),
+            ));
+        }
+        if error_mode || (self.backend.requires_execution_fence() && !self.overwriting()) {
+            let needs_prune =
+                self.settings.if_exists != IfExists::Replace || self.settings.prune_stale;
+            let owner = match st.execution.take() {
+                Some(owner) => Some(owner),
+                None if needs_prune => self.acquire_execution(self.lock_timings().wait_max).await?,
+                None => None,
+            };
+            st.interrupted = true;
+            let result = execution_scope(owner.as_ref(), self.complete_inner(&mut st)).await;
+            if result.is_ok() {
+                st.completed = true;
+                st.interrupted = false;
+            }
+            return result;
+        }
+        self.complete_inner(&mut st).await
+    }
+
+    async fn complete_inner(&self, st: &mut State) -> Result<(), FaucetError> {
+        if let Some(g) = st.append_hold.take() {
             g.release().await;
         }
-        if self.settings.if_exists != IfExists::Replace {
-            self.backend.settle().await?;
-            if let Err(e) = self.prune_claims().await {
-                tracing::warn!(error = %e, "file sink: could not prune part claims; they are pruned by a later run");
+        match self.settings.if_exists {
+            IfExists::Error => {
+                self.backend.settle().await?;
+                while let Some(claim) = st.local_name_claims.pop() {
+                    self.release_local_name_claim(claim).await?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            IfExists::Append => {
+                self.backend.settle().await?;
+                if self.template.numbered()
+                    && let Err(e) = self.prune_append_claims().await
+                {
+                    tracing::warn!(error = %e, "file sink: could not prune part claims; they are pruned by a later run");
+                }
+                return Ok(());
+            }
+            IfExists::Replace => {}
         }
         if self.overwriting() || !self.settings.prune_stale {
             return Ok(());
         }
-        let st = self.state.lock().await;
-        let first_unwritten = match (st.next_part, st.current.is_some()) {
+        let has_current_output = st.current.as_ref().is_some_and(|f| f.has_accepted_rows);
+        let first_unwritten = match (st.next_part, has_current_output) {
             (0, _) => 1,
             (n, true) => n + 1,
             (n, false) => n,
         };
-        drop(st);
         self.backend.settle().await?;
+        if let Some(target) = st.current.as_ref().and_then(|file| file.delta.as_ref()) {
+            blocking(|| target.verify())?;
+        }
         let stale: Vec<String> = self
             .existing(Area::Destination)
             .await?
@@ -1144,43 +1386,63 @@ impl FileWriter {
             .filter(|(n, _)| *n >= first_unwritten)
             .map(|(_, name)| name)
             .collect();
-        self.delete_all(Area::Destination, stale).await
+        self.delete_all(Area::Destination, stale).await?;
+        self.backend.sync_destination().await
     }
 
     /// `write_mode: overwrite`: finish an interrupted move of an earlier run,
     /// then start with an empty swap area.
     pub async fn begin_overwrite(&self) -> Result<(), FaucetError> {
-        self.backend.prepare(Area::Destination).await?;
-        if self.needs_recovery().await? {
-            let wait = self.lock_timings().wait_max;
-            let guard = match self.lock(Purpose::Commit, wait).await? {
-                Acquired::Held(g) => Some(g),
-                Acquired::Unsupported => None,
-                Acquired::Busy => {
-                    return Err(self.busy_error(wait, "this overwrite run did not start"));
-                }
-            };
-            let recovered = self.recover(guard.as_ref()).await;
-            if let Some(g) = guard {
-                g.release().await;
-            }
-            recovered?;
+        let wait = self.lock_timings().wait_max;
+        if let Some(owner) = self.acquire_execution(wait).await? {
+            return owner
+                .scope(async {
+                    self.backend.prepare(Area::Destination).await?;
+                    self.begin_locked(None).await
+                })
+                .await;
         }
-        self.clear_swap().await?;
-        self.sweep_swap_areas().await?;
-        self.backend.prepare(Area::Swap).await?;
-        self.put_marker(SWAP_MARKER, "").await
+        self.backend.prepare(Area::Destination).await?;
+        let guard = match self.lock(Purpose::Commit, wait).await? {
+            Acquired::Held(g) => Some(g),
+            Acquired::Unsupported => None,
+            Acquired::Busy => {
+                return Err(self.busy_error(wait, "this overwrite run did not start"));
+            }
+        };
+        let result = self.begin_locked(guard.as_ref()).await;
+        if let Some(g) = guard {
+            g.release().await;
+        }
+        result
     }
 
-    /// `write_mode: overwrite`: move every file in the swap area into place,
-    /// delete this template's files the run did not write, and drop the swap
-    /// area. The files to move are recorded first, so a move that stops
-    /// half-way is finished by the next commit, abort or run — unless a later
-    /// commit of the same output finished first, which the commit ledger
-    /// records.
+    async fn begin_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
+        let census = self.commit_census().await?;
+        if census.completed_token(self.overwrite_run.get().map(String::as_str)) {
+            self.cleanup_completed(&census, g).await?;
+            return Err(overwrite_metadata("this overwrite run already completed"));
+        }
+        self.recover(census, g).await?;
+        verify(g).await?;
+        fenced(g, self.clear_swap()).await?;
+        fenced(g, self.backend.prepare(Area::Swap)).await?;
+        fenced(g, self.put_marker(SWAP_MARKER, "")).await
+    }
+
+    /// Publish the validated staged files, then remove stale output and staging.
     pub async fn commit_overwrite(&self) -> Result<(), FaucetError> {
-        self.backend.settle().await?;
+        self.state.lock().await.check()?;
         let wait = self.lock_timings().wait_max;
+        if let Some(owner) = self.acquire_execution(wait).await? {
+            return owner
+                .scope(async {
+                    self.backend.settle().await?;
+                    self.commit_locked(None).await
+                })
+                .await;
+        }
+        self.backend.settle().await?;
         let guard = match self.lock(Purpose::Commit, wait).await? {
             Acquired::Held(g) => Some(g),
             Acquired::Unsupported => None,
@@ -1198,134 +1460,112 @@ impl FileWriter {
         result
     }
 
-    /// Whether a begin or abort has a commit to finish or drop: this run's
-    /// own, or one whose owner is gone. A live commit is left alone, so a
-    /// begin does not wait behind it.
-    async fn needs_recovery(&self) -> Result<bool, FaucetError> {
-        if self.backend.exists(Area::Swap, COMMIT_MARKER).await? {
-            return Ok(true);
-        }
-        let Some(own) = self.overwrite_run.get() else {
-            return Ok(false);
-        };
-        let mut runs: Vec<Option<String>> = vec![None];
-        runs.extend(
-            self.backend
-                .swap_runs()
-                .await?
-                .into_iter()
-                .filter(|t| t != own)
-                .map(Some),
-        );
-        let now = unix_secs();
-        for run in runs {
-            if let Some(text) = self
-                .backend
-                .read_swap_run_marker(run.as_deref(), COMMIT_MARKER)
-                .await?
-                && !CommitMarker::parse(&text).owner_alive(now)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Under the output lock: finish this run's interrupted move, then the
-    /// commits other runs left. Every read is made after the lock is taken.
-    async fn recover(&self, g: Option<&LockGuard>) -> Result<OwnMove, FaucetError> {
-        let own = self.finish_interrupted_move(g).await?;
-        self.finish_other_runs_moves(g).await?;
-        Ok(own)
-    }
-
     async fn commit_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
-        match self.finish_interrupted_move(g).await? {
-            OwnMove::None => {}
-            OwnMove::Finished => return Ok(()),
-            OwnMove::Superseded => {
-                return Err(FaucetError::Sink(format!(
-                    "file sink: this run's earlier commit into '{}' stopped half-way and a later \
-                     overwrite of the same output finished since, so this run's files were \
-                     discarded; the destination holds the later run's output",
-                    self.backend.describe(Area::Destination, "")
-                )));
+        let census = self.commit_census().await?;
+        if census.completed.as_ref().is_some_and(|entry| entry.own) {
+            return self.cleanup_completed(&census, g).await;
+        }
+        let run = self.overwrite_run.get().map(String::as_str);
+        if census.completed_token(run) {
+            if self.backend.exists(Area::Swap, SWAP_MARKER).await? {
+                return Err(overwrite_metadata(
+                    "completed run has an unexpected swap marker",
+                ));
             }
+            return Ok(());
+        }
+        if census.markers.iter().any(|entry| entry.own) {
+            return match self.recover(census, g).await? {
+                OwnMove::Finished => Ok(()),
+                OwnMove::Superseded => Err(overwrite_metadata(
+                    "a later overwrite finished; this run's staged files were discarded",
+                )),
+                OwnMove::None => Err(overwrite_metadata("this run's commit is still pending")),
+            };
         }
         if !self.backend.exists(Area::Swap, SWAP_MARKER).await? {
             return Err(FaucetError::Sink(format!(
                 "file sink: overwrite swap area '{}' is missing, so there is nothing to move \
-                 into place; the destination is unchanged",
+             into place; the destination is unchanged",
                 self.backend.describe(Area::Swap, "")
             )));
         }
-        let names: Vec<String> = self
-            .existing(Area::Swap)
-            .await?
-            .into_iter()
-            .map(|(_, n)| n)
-            .collect();
-        let seq = self.next_commit_seq().await?;
+        let names = self.staged_names(None, true).await?;
+        let seq = census.next_seq()?;
         let marker = CommitMarker {
             seq,
             written: Some(unix_secs()),
             names,
         };
-        self.put_marker(COMMIT_MARKER, &marker.render()).await?;
-        let result = self
-            .move_into_place(marker.seq, marker.names.clone(), g)
-            .await;
-        if result.is_err() {
-            self.release_marker(marker).await;
+        self.cleanup_completed(&census, g).await?;
+        verify(g).await?;
+        fenced(
+            g,
+            self.put_marker(COMMIT_MARKER, &marker.render(run, &self.template.name)?),
+        )
+        .await?;
+        if let Err(error) = self.publish_and_record(run, true, &marker, g).await {
+            self.release_marker(marker, g).await;
+            return Err(error);
         }
-        result
+        self.drop_commit_area(run, true, g).await
     }
 
-    /// After this run's move into place failed: rewrite its commit marker
-    /// without an owner, so the next run finishes the move at once instead
-    /// of waiting out [`COMMIT_LEASE`]. Best effort: a failed rewrite only
-    /// leaves the lease to expire.
-    async fn release_marker(&self, mut marker: CommitMarker) {
+    async fn release_marker(&self, mut marker: CommitMarker, g: Option<&LockGuard>) {
         marker.written = Some(0);
-        if let Err(e) = self.put_marker(COMMIT_MARKER, &marker.render()).await {
+        let run = self.overwrite_run.get().map(String::as_str);
+        let result = async {
+            verify(g).await?;
+            fenced(
+                g,
+                self.put_marker(COMMIT_MARKER, &marker.render(run, &self.template.name)?),
+            )
+            .await
+        }
+        .await;
+        if let Err(e) = result {
             tracing::warn!(error = %e, "file sink: could not release the overwrite commit marker");
         }
     }
 
-    /// `write_mode: overwrite`: discard the open file and the swap area. A
-    /// move into place that already started is finished instead, so the
-    /// destination is never left half old, half new.
+    /// Discard this run's staging or recover a commit with intact staging.
     pub async fn abort_overwrite(&self) -> Result<(), FaucetError> {
-        self.discard().await;
-        self.backend.cancel().await;
-        if self.needs_recovery().await? {
-            let guard = match self
-                .lock(Purpose::Commit, self.lock_timings().abort_wait)
-                .await?
-            {
-                Acquired::Held(g) => Some(g),
-                Acquired::Unsupported => None,
-                Acquired::Busy => {
-                    tracing::info!(
-                        output = %self.lock_label(),
-                        "file sink: another run is committing this output; leaving the \
-                         recovery of interrupted commits to the next run"
-                    );
-                    if self.backend.exists(Area::Swap, COMMIT_MARKER).await? {
-                        return Ok(());
-                    }
-                    return self.clear_swap().await;
-                }
-            };
-            let recovered = self.recover(guard.as_ref()).await;
-            if let Some(g) = guard {
-                g.release().await;
-            }
-            if recovered? != OwnMove::None {
-                return Ok(());
-            }
+        let wait = self.lock_timings().abort_wait;
+        if self.backend.requires_execution_fence() {
+            let mut st = self.state.lock().await;
+            let owner = self.acquire_execution(wait).await?;
+            return execution_scope(owner.as_ref(), async {
+                self.discard_inner(&mut st).await;
+                self.abort_locked(None).await
+            })
+            .await;
         }
-        self.clear_swap().await
+        self.discard().await;
+        let guard = match self.lock(Purpose::Commit, wait).await? {
+            Acquired::Held(g) => Some(g),
+            Acquired::Unsupported => None,
+            Acquired::Busy => {
+                return Err(self.busy_error(wait, "this overwrite run's staging was preserved"));
+            }
+        };
+        let result = self.abort_locked(guard.as_ref()).await;
+        if let Some(g) = guard {
+            g.release().await;
+        }
+        result
+    }
+
+    async fn abort_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
+        let census = self.commit_census().await?;
+        if self.recover(census, g).await? == OwnMove::None {
+            verify(g).await?;
+            fenced(g, async {
+                self.backend.cancel().await;
+                self.clear_swap().await
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// Whether an overwrite swap area exists right now: this run's own; or,
@@ -1343,6 +1583,10 @@ impl FileWriter {
     /// Drop the open file's scratch files without publishing it.
     pub async fn discard(&self) {
         let mut st = self.state.lock().await;
+        self.discard_inner(&mut st).await;
+    }
+
+    async fn discard_inner(&self, st: &mut State) {
         if let Some(mut f) = st.current.take() {
             if let Some(s) = f.stream.take() {
                 s.abort().await;
@@ -1352,9 +1596,13 @@ impl FileWriter {
         if let Some(g) = st.append_hold.take() {
             g.release().await;
         }
+        if st.execution.take().is_some() {
+            st.interrupted = true;
+        }
     }
 
     async fn put_marker(&self, name: &str, body: &str) -> Result<(), FaucetError> {
+        self.verify_execution()?;
         let scratch = self.backend.scratch_path(Area::Swap, name);
         faucet_core::path_guard::check(&scratch)?;
         super::local::write_fresh(&scratch, body.as_bytes()).map_err(|e| {
@@ -1367,274 +1615,271 @@ impl FileWriter {
         self.backend.settle().await
     }
 
-    /// The sequence of the last overwrite commit of this output that
-    /// finished, from the commit ledger; `None` when none is recorded.
-    async fn last_commit_seq(&self) -> Result<Option<u128>, FaucetError> {
-        Ok(self
+    async fn own_marker(&self, run: Option<&str>) -> Result<Option<String>, FaucetError> {
+        let text = self
             .backend
-            .read_commit_record()
-            .await?
-            .and_then(|t| t.trim().parse::<u128>().ok()))
-    }
-
-    /// Record that the commit with sequence `seq` finished, unless the ledger
-    /// already holds a later one.
-    async fn record_commit(&self, seq: u128, g: Option<&LockGuard>) -> Result<(), FaucetError> {
-        verify(g).await?;
-        fenced(g, self.write_ledger(seq)).await
-    }
-
-    async fn write_ledger(&self, seq: u128) -> Result<(), FaucetError> {
-        if self
-            .last_commit_seq()
-            .await?
-            .is_some_and(|last| last >= seq)
-        {
-            return Ok(());
-        }
-        self.backend.write_commit_record(&seq.to_string()).await
-    }
-
-    /// The sequences of the commit markers other runs' swap areas hold (the
-    /// untokened area's included).
-    async fn other_commit_seqs(&self) -> Result<Vec<u128>, FaucetError> {
-        let own = self.overwrite_run.get();
-        let mut runs: Vec<Option<String>> = Vec::new();
-        if own.is_some() {
-            runs.push(None);
-        }
-        runs.extend(
-            self.backend
-                .swap_runs()
-                .await?
-                .into_iter()
-                .filter(|t| Some(t) != own)
-                .map(Some),
-        );
-        let mut seqs = Vec::new();
-        for run in runs {
-            if let Some(text) = self
-                .backend
-                .read_swap_run_marker(run.as_deref(), COMMIT_MARKER)
-                .await?
-            {
-                seqs.push(CommitMarker::parse(&text).seq);
-            }
-        }
-        Ok(seqs)
-    }
-
-    /// A sequence for a commit starting now: later than the last finished
-    /// commit and than every commit marker another run left, and otherwise
-    /// the wall clock in nanoseconds. So a commit that starts after another
-    /// one stopped half-way always orders after it, whatever the clocks.
-    async fn next_commit_seq(&self) -> Result<u128, FaucetError> {
-        let floor = self
-            .other_commit_seqs()
-            .await?
-            .into_iter()
-            .chain(self.last_commit_seq().await?)
-            .max()
-            .unwrap_or(0);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        Ok(now.max(floor.saturating_add(1)))
-    }
-
-    /// At a tokened begin or abort: settle the commits other runs recorded
-    /// ([`COMMIT_MARKER`] in their swap areas, or in the untokened area an
-    /// earlier release used) and never finished. Only a commit whose owner is
-    /// gone — its marker older than [`COMMIT_LEASE`], or one an earlier
-    /// release wrote — is touched. Of those, the newest is finished when no
-    /// later commit has finished since (the commit ledger) and no live commit
-    /// is newer; every other one is dropped without moving its files, so the
-    /// destination never goes back to an older run's output. A crashed
-    /// commit would otherwise leave the destination part old, part new until
-    /// the next successful overwrite, since every run stages in an area of
-    /// its own.
-    async fn finish_other_runs_moves(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
-        let Some(own) = self.overwrite_run.get() else {
-            return Ok(());
-        };
-        let mut runs: Vec<Option<String>> = vec![None];
-        runs.extend(
-            self.backend
-                .swap_runs()
-                .await?
-                .into_iter()
-                .filter(|t| t != own)
-                .map(Some),
-        );
-        let now = unix_secs();
-        let mut gone: Vec<(Option<String>, CommitMarker)> = Vec::new();
-        let mut newest_live: Option<u128> = None;
-        for run in runs {
-            let Some(text) = self
-                .backend
-                .read_swap_run_marker(run.as_deref(), COMMIT_MARKER)
-                .await?
-            else {
-                continue;
-            };
-            let marker = CommitMarker::parse(&text);
-            if marker.owner_alive(now) {
-                newest_live = newest_live.max(Some(marker.seq));
-            } else {
-                gone.push((run, marker));
-            }
-        }
-        gone.sort_by_key(|g| std::cmp::Reverse(g.1.seq));
-        let last = self.last_commit_seq().await?;
-        for (i, (run, marker)) in gone.into_iter().enumerate() {
-            let run = run.as_deref();
-            let newest = i == 0
-                && last.is_none_or(|l| marker.seq > l)
-                && newest_live.is_none_or(|l| marker.seq > l);
-            if newest {
-                tracing::warn!(
-                    run = run.unwrap_or("untokened"),
-                    files = marker.names.len(),
-                    "file sink: finishing another overwrite run's move into place that stopped half-way"
-                );
-                let staged: std::collections::HashSet<String> =
-                    self.backend.list_swap_run(run).await?.into_iter().collect();
-                let to_move: Vec<String> = marker
-                    .names
-                    .iter()
-                    .filter(|n| staged.contains(n.as_str()))
-                    .cloned()
-                    .collect();
-                verify(g).await?;
-                let moves = stream::iter(to_move)
-                    .map(|name| async move {
-                        fenced(g, self.backend.promote_from_swap_run(run, &name)).await
-                    })
-                    .buffer_unordered(SWAP_CONCURRENCY)
-                    .collect::<Vec<_>>()
-                    .await;
-                moves.into_iter().collect::<Result<Vec<()>, _>>()?;
-                verify(g).await?;
-                fenced(g, self.delete_unlisted(&marker.names)).await?;
-                self.record_commit(marker.seq, g).await?;
-            } else {
-                tracing::warn!(
-                    run = run.unwrap_or("untokened"),
-                    files = marker.names.len(),
-                    "file sink: dropping another overwrite run's move into place that stopped \
-                     half-way, since a later commit of this output replaced it"
-                );
-            }
-            fenced(g, self.backend.drop_swap_run(run)).await?;
-        }
-        Ok(())
-    }
-
-    /// Finish the move this run's commit started, when its marker is there:
-    /// [`OwnMove::Superseded`] (and the area dropped) when a later commit of
-    /// the output has finished since.
-    async fn finish_interrupted_move(&self, g: Option<&LockGuard>) -> Result<OwnMove, FaucetError> {
-        if !self.backend.exists(Area::Swap, COMMIT_MARKER).await? {
-            return Ok(OwnMove::None);
+            .read_swap_run_marker(run, COMMIT_MARKER)
+            .await?;
+        if text.is_some() || !self.backend.exists(Area::Swap, COMMIT_MARKER).await? {
+            return Ok(text);
         }
         let to = self.backend.scratch_path(Area::Swap, COMMIT_MARKER);
         self.backend.fetch(Area::Swap, COMMIT_MARKER, &to).await?;
         let text = std::fs::read_to_string(&to);
         let _ = std::fs::remove_file(&to);
-        let text = text.map_err(|e| {
-            FaucetError::Sink(format!("file sink: reading the overwrite marker: {e}"))
-        })?;
-        let marker = CommitMarker::parse(&text);
-        if self
-            .last_commit_seq()
-            .await?
-            .is_some_and(|last| last > marker.seq)
-        {
-            tracing::warn!(
-                area = %self.backend.describe(Area::Swap, ""),
-                "file sink: dropping this run's overwrite that stopped while moving its files into \
-                 place, since a later commit of this output finished"
-            );
-            self.clear_swap().await?;
-            self.backend.delete(Area::Swap, COMMIT_MARKER).await?;
-            return Ok(OwnMove::Superseded);
-        }
-        tracing::warn!(
-            area = %self.backend.describe(Area::Swap, ""),
-            files = marker.names.len(),
-            "file sink: finishing an overwrite that stopped while moving its files into place"
-        );
-        if let Err(e) = self
-            .move_into_place(marker.seq, marker.names.clone(), g)
-            .await
-        {
-            self.release_marker(marker).await;
-            return Err(e);
-        }
-        Ok(OwnMove::Finished)
+        text.map(Some)
+            .map_err(|e| FaucetError::Sink(format!("file sink: reading the overwrite marker: {e}")))
     }
 
-    async fn move_into_place(
+    fn staged_names<'a>(
+        &'a self,
+        run: Option<&'a str>,
+        own: bool,
+    ) -> impl Future<Output = Result<Vec<String>, FaucetError>> + Send + 'a {
+        let listing = if own {
+            self.backend.list(Area::Swap)
+        } else {
+            self.backend.list_swap_run(run)
+        };
+        async move {
+            let mut names = listing.await?;
+            names.retain(|name| name != SWAP_MARKER && name != COMMIT_MARKER);
+            validate_names(&self.template, &names)?;
+            names.sort_unstable();
+            Ok(names)
+        }
+    }
+
+    async fn commit_census(&self) -> Result<CommitCensus, FaucetError> {
+        let ledger = self
+            .backend
+            .read_commit_record()
+            .await?
+            .as_deref()
+            .map(parse_ledger)
+            .transpose()?;
+        let receipt = self
+            .backend
+            .read_side_file(COMPLETION_RECEIPT)
+            .await?
+            .as_deref()
+            .map(|text| CommitReceipt::parse(text, &self.template))
+            .transpose()?
+            .filter(|receipt| ledger.is_none_or(|seq| receipt.seq >= seq));
+        let own = self.overwrite_run.get().map(String::as_str);
+        let mut runs = vec![None];
+        let mut tokens = HashSet::new();
+        for token in self.backend.swap_runs().await? {
+            if !faucet_core::idempotency::is_overwrite_run_token(&token)
+                || !tokens.insert(token.clone())
+            {
+                return Err(overwrite_metadata(
+                    "invalid or duplicate swap run in discovery",
+                ));
+            }
+            runs.push(Some(token));
+        }
+        if let Some(token) = own
+            && !tokens.contains(token)
+        {
+            runs.push(Some(token.to_owned()));
+        }
+        let now = unix_secs();
+        let mut markers = Vec::new();
+        let mut sequences = HashSet::new();
+        let mut completed = None;
+        for run in runs {
+            let is_own = run.as_deref() == own;
+            let text = if is_own {
+                self.own_marker(own).await?
+            } else {
+                self.backend
+                    .read_swap_run_marker(run.as_deref(), COMMIT_MARKER)
+                    .await?
+            };
+            let Some(text) = text else { continue };
+            let mut marker = CommitMarker::parse(&text, run.as_deref(), &self.template.name)?;
+            validate_names(&self.template, &marker.names)?;
+            if !sequences.insert(marker.seq) {
+                return Err(overwrite_metadata("conflicting commit sequence"));
+            }
+            marker.names.sort_unstable();
+            let run_identity = run.as_deref().unwrap_or("");
+            if let Some(receipt) = &receipt
+                && (receipt.seq == marker.seq || (run.is_some() && receipt.run == run_identity))
+            {
+                if receipt.run != run_identity
+                    || receipt.seq != marker.seq
+                    || receipt.names != marker.names
+                {
+                    return Err(overwrite_metadata(
+                        "completion receipt does not match commit marker",
+                    ));
+                }
+                completed = Some(CompletedCommit { run, own: is_own });
+                continue;
+            }
+            if ledger == Some(marker.seq) {
+                return Err(overwrite_metadata("conflicting commit sequence"));
+            }
+            let live = !is_own && marker.owner_alive(now);
+            if !live && self.staged_names(run.as_deref(), is_own).await? != marker.names {
+                return Err(overwrite_metadata("manifest does not match staged files"));
+            }
+            markers.push(PendingCommit {
+                run,
+                marker,
+                own: is_own,
+                live,
+            });
+        }
+        markers.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.marker.seq));
+        if completed.is_none() && receipt.as_ref().is_some_and(|r| Some(r.seq) != ledger) {
+            return Err(overwrite_metadata(
+                "completion receipt has no matching commit marker",
+            ));
+        }
+        Ok(CommitCensus {
+            ledger: receipt.as_ref().map(|r| r.seq).or(ledger),
+            receipt,
+            completed,
+            markers,
+        })
+    }
+
+    async fn cleanup_completed(
         &self,
-        seq: u128,
-        names: Vec<String>,
+        census: &CommitCensus,
         g: Option<&LockGuard>,
     ) -> Result<(), FaucetError> {
-        let staged: std::collections::HashSet<String> =
-            self.backend.list(Area::Swap).await?.into_iter().collect();
+        if let Some((entry, receipt)) = census.completed.as_ref().zip(census.receipt.as_ref()) {
+            self.record_completion(receipt, g).await?;
+            self.drop_commit_area(entry.run.as_deref(), entry.own, g)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn recover(
+        &self,
+        census: CommitCensus,
+        g: Option<&LockGuard>,
+    ) -> Result<OwnMove, FaucetError> {
+        self.cleanup_completed(&census, g).await?;
+        let mut last = census.ledger;
+        let mut own = if census.completed.as_ref().is_some_and(|entry| entry.own) {
+            OwnMove::Finished
+        } else {
+            OwnMove::None
+        };
+        let blocked_by_live = census.markers.first().is_some_and(|entry| entry.live);
+        for entry in census.markers {
+            if entry.live {
+                continue;
+            }
+            let run = entry.run.as_deref();
+            let seq = entry.marker.seq;
+            if last.is_some_and(|seq_done| seq_done > seq) {
+                self.drop_commit_area(run, entry.own, g).await?;
+                if entry.own {
+                    own = OwnMove::Superseded;
+                }
+            } else if blocked_by_live {
+                if entry.own {
+                    return Err(overwrite_metadata("a newer overwrite is still pending"));
+                }
+            } else {
+                self.publish_and_record(run, entry.own, &entry.marker, g)
+                    .await?;
+                self.drop_commit_area(run, entry.own, g).await?;
+                last = Some(seq);
+                if entry.own {
+                    own = OwnMove::Finished;
+                }
+            }
+        }
+        Ok(own)
+    }
+
+    async fn publish_and_record(
+        &self,
+        run: Option<&str>,
+        own: bool,
+        marker: &CommitMarker,
+        g: Option<&LockGuard>,
+    ) -> Result<(), FaucetError> {
+        let stale = self.unlisted_destination(&marker.names).await?;
         verify(g).await?;
-        let to_move: Vec<String> = names
-            .iter()
-            .filter(|n| staged.contains(*n))
-            .cloned()
-            .collect();
-        let moves = stream::iter(to_move)
-            .map(|name| async move { fenced(g, self.promote_own(&name)).await })
+        let moves = stream::iter(0..marker.names.len())
+            .map(|index| async move {
+                let name = &marker.names[index];
+                if own {
+                    fenced(g, self.backend.promote(name)).await
+                } else {
+                    fenced(g, self.backend.promote_from_swap_run(run, name)).await
+                }
+            })
             .buffer_unordered(SWAP_CONCURRENCY)
             .collect::<Vec<_>>()
             .await;
         moves.into_iter().collect::<Result<Vec<()>, _>>()?;
         verify(g).await?;
-        fenced(g, self.delete_unlisted(&names)).await?;
-        // Only an unfinished commit another run left can be replayed over
-        // this one later, so the ledger is kept once one has been seen.
-        if !self.other_commit_seqs().await?.is_empty() || self.last_commit_seq().await?.is_some() {
-            self.record_commit(seq, g).await?;
-        }
-        self.clear_swap().await?;
-        self.backend.delete(Area::Swap, COMMIT_MARKER).await
+        fenced(g, self.delete_all(Area::Destination, stale)).await?;
+        verify(g).await?;
+        fenced(g, self.backend.sync_destination()).await?;
+        let receipt = CommitReceipt {
+            version: 1,
+            seq: marker.seq,
+            run: run.unwrap_or("").to_owned(),
+            template: self.template.name.clone(),
+            names: marker.names.clone(),
+        };
+        self.record_completion(&receipt, g).await
     }
 
-    /// Move `name` from this run's swap area into place. A file another run
-    /// already moved (it took over this commit after [`COMMIT_LEASE`]) is
-    /// not an error.
-    async fn promote_own(&self, name: &str) -> Result<(), FaucetError> {
-        match self.backend.promote(name).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if !self.backend.exists(Area::Swap, name).await?
-                    && self.backend.exists(Area::Destination, name).await?
-                {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            }
+    async fn record_completion(
+        &self,
+        receipt: &CommitReceipt,
+        g: Option<&LockGuard>,
+    ) -> Result<(), FaucetError> {
+        let text = serde_json::to_string(receipt)
+            .map_err(|_| overwrite_metadata("could not encode completion receipt"))?;
+        verify(g).await?;
+        fenced(g, self.backend.write_side_file(COMPLETION_RECEIPT, &text)).await?;
+        verify(g).await?;
+        fenced(
+            g,
+            self.backend.write_commit_record(&receipt.seq.to_string()),
+        )
+        .await
+    }
+
+    async fn drop_commit_area(
+        &self,
+        run: Option<&str>,
+        own: bool,
+        g: Option<&LockGuard>,
+    ) -> Result<(), FaucetError> {
+        verify(g).await?;
+        if own {
+            fenced(g, self.clear_swap()).await?;
+            verify(g).await?;
+            fenced(g, self.backend.delete(Area::Swap, COMMIT_MARKER)).await
+        } else {
+            fenced(g, self.backend.drop_swap_run(run)).await
         }
     }
 
-    /// Delete this template's destination files not in `names`.
-    async fn delete_unlisted(&self, names: &[String]) -> Result<(), FaucetError> {
-        let kept: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-        let stale: Vec<String> = self
+    async fn unlisted_destination(&self, names: &[String]) -> Result<Vec<String>, FaucetError> {
+        let kept: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let stale = self
             .existing(Area::Destination)
             .await?
             .into_iter()
             .map(|(_, n)| n)
             .filter(|n| !kept.contains(n.as_str()))
             .collect();
-        self.delete_all(Area::Destination, stale).await
+        Ok(stale)
     }
 
     /// Delete everything in the swap area but the commit marker, the swap
@@ -1681,40 +1926,184 @@ struct CommitMarker {
     names: Vec<String>,
 }
 
-impl CommitMarker {
-    fn parse(text: &str) -> Self {
-        let mut lines = text.lines().peekable();
-        let mut seq = 0;
-        let mut written = None;
-        if let Some(header) = lines.peek().and_then(|l| l.strip_prefix(COMMIT_HEADER)) {
-            let mut fields = header.split_whitespace();
-            seq = fields.next().and_then(|f| f.parse().ok()).unwrap_or(0);
-            written = fields.next().and_then(|f| f.parse().ok());
-            lines.next();
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct CommitManifest {
+    run: String,
+    template: String,
+    seq: u128,
+    written: u64,
+    count: usize,
+    names: Vec<String>,
+}
+
+struct PendingCommit {
+    run: Option<String>,
+    marker: CommitMarker,
+    own: bool,
+    live: bool,
+}
+
+struct CompletedCommit {
+    run: Option<String>,
+    own: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct CommitReceipt {
+    version: u8,
+    seq: u128,
+    run: String,
+    template: String,
+    names: Vec<String>,
+}
+
+impl CommitReceipt {
+    fn parse(text: &str, template: &NameTemplate) -> Result<Self, FaucetError> {
+        let receipt: Self = serde_json::from_str(text)
+            .map_err(|_| overwrite_metadata("invalid completion receipt"))?;
+        if receipt.version != 1
+            || receipt.template != template.name
+            || (!receipt.run.is_empty()
+                && !faucet_core::idempotency::is_overwrite_run_token(&receipt.run))
+        {
+            return Err(overwrite_metadata("invalid completion receipt"));
         }
-        Self {
+        validate_names(template, &receipt.names)?;
+        if !receipt.names.is_sorted() {
+            return Err(overwrite_metadata("unsorted completion receipt manifest"));
+        }
+        Ok(receipt)
+    }
+}
+
+struct CommitCensus {
+    ledger: Option<u128>,
+    receipt: Option<CommitReceipt>,
+    completed: Option<CompletedCommit>,
+    markers: Vec<PendingCommit>,
+}
+
+impl CommitCensus {
+    fn completed_token(&self, run: Option<&str>) -> bool {
+        run.is_some()
+            && self
+                .receipt
+                .as_ref()
+                .is_some_and(|r| Some(r.run.as_str()) == run)
+    }
+
+    fn next_seq(&self) -> Result<u128, FaucetError> {
+        let floor = self
+            .markers
+            .first()
+            .map(|entry| entry.marker.seq)
+            .max(self.ledger)
+            .unwrap_or(0);
+        let next = floor
+            .checked_add(1)
+            .ok_or_else(|| overwrite_metadata("commit sequence exhausted"))?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Ok(now.max(next))
+    }
+}
+
+fn overwrite_metadata(reason: &str) -> FaucetError {
+    FaucetError::Sink(format!("file sink: overwrite recovery: {reason}"))
+}
+
+fn decimal<T: std::str::FromStr + ToString>(text: &str) -> Option<T> {
+    let value: T = text.parse().ok()?;
+    (value.to_string() == text).then_some(value)
+}
+
+fn parse_ledger(text: &str) -> Result<u128, FaucetError> {
+    decimal(text).ok_or_else(|| overwrite_metadata("invalid commit ledger"))
+}
+
+fn validate_names(template: &NameTemplate, names: &[String]) -> Result<(), FaucetError> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if name.contains(['/', '\\', '\0', ':'])
+            || matches!(name.as_str(), "" | "." | ".." | SWAP_MARKER | COMMIT_MARKER)
+            || template.part_of(name).is_none()
+            || !seen.insert(name)
+        {
+            return Err(overwrite_metadata("invalid or duplicate staged filename"));
+        }
+    }
+    Ok(())
+}
+
+impl CommitMarker {
+    fn parse(text: &str, run: Option<&str>, template: &str) -> Result<Self, FaucetError> {
+        let invalid = || overwrite_metadata("invalid commit marker");
+        let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+        if first == MANIFEST_HEADER {
+            let body = rest.strip_suffix('\n').ok_or_else(invalid)?;
+            if body.contains(['\r', '\n']) {
+                return Err(invalid());
+            }
+            let manifest: CommitManifest = serde_json::from_str(body).map_err(|_| invalid())?;
+            if manifest.count != manifest.names.len()
+                || manifest.run != run.unwrap_or("")
+                || manifest.template != template
+            {
+                return Err(invalid());
+            }
+            return Ok(Self {
+                seq: manifest.seq,
+                written: Some(manifest.written),
+                names: manifest.names,
+            });
+        }
+        let (seq, written, body) = if let Some(header) = first.strip_prefix(COMMIT_HEADER) {
+            let (seq, written) = header.split_once(' ').ok_or_else(invalid)?;
+            (
+                decimal(seq).ok_or_else(invalid)?,
+                Some(decimal(written).ok_or_else(invalid)?),
+                rest,
+            )
+        } else if first.starts_with("#faucet-commit") {
+            return Err(invalid());
+        } else {
+            (0, None, text)
+        };
+        let mut names = Vec::new();
+        for name in body.split('\n') {
+            if name.is_empty() || name.contains('\r') {
+                return Err(invalid());
+            }
+            names.push(name.to_owned());
+        }
+        Ok(Self {
             seq,
             written,
-            names: lines.filter(|l| !l.is_empty()).map(String::from).collect(),
-        }
+            names,
+        })
     }
 
-    fn render(&self) -> String {
-        let mut out = format!(
-            "{COMMIT_HEADER}{} {}\n",
-            self.seq,
-            self.written.unwrap_or(0)
-        );
-        out.push_str(&self.names.join("\n"));
-        out
+    fn render(&self, run: Option<&str>, template: &str) -> Result<String, FaucetError> {
+        let manifest = CommitManifest {
+            run: run.unwrap_or("").to_owned(),
+            template: template.to_owned(),
+            seq: self.seq,
+            written: self.written.unwrap_or(0),
+            count: self.names.len(),
+            names: self.names.clone(),
+        };
+        let body = serde_json::to_string(&manifest)
+            .map_err(|_| overwrite_metadata("could not encode commit marker"))?;
+        Ok(format!("{MANIFEST_HEADER}\n{body}\n"))
     }
 
-    /// Whether the run that wrote it may still be moving its files: written
-    /// less than [`COMMIT_LEASE`] before `now`, or after it (another host's
-    /// fast clock). An earlier release's marker has no owner left.
     fn owner_alive(&self, now: u64) -> bool {
         self.written
-            .is_some_and(|w| w > now || now - w < COMMIT_LEASE.as_secs())
+            .is_some_and(|w| w != 0 && now.saturating_sub(w) < COMMIT_LEASE.as_secs())
     }
 }
 
@@ -1780,6 +2169,16 @@ async fn fenced<T>(
 }
 
 /// [`LockGuard::verify`] before a destructive phase; nothing without a lock.
+async fn execution_scope<T>(
+    owner: Option<&ExecutionFence>,
+    work: impl Future<Output = Result<T, FaucetError>>,
+) -> Result<T, FaucetError> {
+    match owner {
+        Some(owner) => owner.scope(work).await,
+        None => work.await,
+    }
+}
+
 async fn verify(g: Option<&LockGuard>) -> Result<(), FaucetError> {
     match g {
         Some(g) => g.verify().await,
@@ -1794,6 +2193,45 @@ struct Rebase {
     tmp: PathBuf,
     label: String,
     old: PathBuf,
+}
+
+async fn validate_compressed_append(
+    path: &Path,
+    label: &str,
+    codec: Compression,
+) -> Result<(), FaucetError> {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let invalid = |reason: &dyn std::fmt::Display| {
+        FaucetError::Sink(format!(
+            "file sink: cannot append to '{label}': invalid {codec:?} stream: {reason}"
+        ))
+    };
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| super::layout::io_err("opening", path, e))?;
+    let mut raw = BufReader::with_capacity(faucet_core::file_format::READ_BUFFER_BYTES, file);
+    if raw.fill_buf().await.map_err(|e| invalid(&e))?.is_empty() {
+        return Err(invalid(&"no compressed member or frame"));
+    }
+    let mut decoded = faucet_core::compression::wrap_async_reader(raw, codec);
+    let mut last = None;
+    loop {
+        let bytes = decoded.fill_buf().await.map_err(|e| invalid(&e))?;
+        let Some(&byte) = bytes.last() else {
+            break;
+        };
+        last = Some(byte);
+        let len = bytes.len();
+        decoded.consume(len);
+        tokio::task::consume_budget().await;
+    }
+    if last.is_some_and(|byte| byte != b'\n') {
+        return Err(FaucetError::Sink(format!(
+            "file sink: cannot append to '{label}': the decoded stream has no final newline"
+        )));
+    }
+    Ok(())
 }
 
 /// The `wall=` second a claim was written.

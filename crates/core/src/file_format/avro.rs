@@ -240,24 +240,18 @@ fn named(schema: &Schema) -> Names {
 }
 
 fn collect_named(s: &Schema, out: &mut Names) {
+    if !matches!(s, Schema::Ref { .. })
+        && let Some(name) = s.name()
+    {
+        out.insert(name.fullname(None), s.clone());
+        out.entry(name.name().to_string())
+            .or_insert_with(|| s.clone());
+    }
     match s {
         Schema::Record(r) => {
-            out.insert(r.name.fullname(None), s.clone());
-            out.entry(r.name.name().to_string())
-                .or_insert_with(|| s.clone());
             for f in &r.fields {
                 collect_named(&f.schema, out);
             }
-        }
-        Schema::Enum(e) => {
-            out.insert(e.name.fullname(None), s.clone());
-            out.entry(e.name.name().to_string())
-                .or_insert_with(|| s.clone());
-        }
-        Schema::Fixed(x) | Schema::Duration(x) => {
-            out.insert(x.name.fullname(None), s.clone());
-            out.entry(x.name.name().to_string())
-                .or_insert_with(|| s.clone());
         }
         Schema::Array(a) => collect_named(&a.items, out),
         Schema::Map(m) => collect_named(&m.types, out),
@@ -1578,6 +1572,77 @@ mod tests {
             matches!(&err, FaucetError::Sink(m) if m.starts_with("json->avro: ")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn named_fixed_logical_types_keep_their_types_through_references() {
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"sample.Payment","fields":[
+              {"name":"fee","type":{"type":"fixed","name":"fee_t","size":4,
+                "logicalType":"decimal","precision":8,"scale":3}},
+              {"name":"other_fee","type":"sample.fee_t"},
+              {"name":"uid","type":{"type":"fixed","name":"uuid_t","size":16,
+                "logicalType":"uuid"}},
+              {"name":"other_uid","type":"uuid_t"},
+              {"name":"raw","type":{"type":"fixed","name":"raw_t","size":2}},
+              {"name":"other_raw","type":"sample.raw_t"}
+            ]}"#,
+        )
+        .unwrap();
+        let uuid_text = "550e8400-e29b-41d4-a716-446655440000";
+        let uuid = apache_avro::Uuid::parse_str(uuid_text).unwrap();
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new()).unwrap();
+        writer
+            .append_value(Av::Record(vec![
+                (
+                    "fee".into(),
+                    Av::Decimal(apache_avro::Decimal::from(1230_i32.to_be_bytes())),
+                ),
+                (
+                    "other_fee".into(),
+                    Av::Decimal(apache_avro::Decimal::from((-125_i32).to_be_bytes())),
+                ),
+                ("uid".into(), Av::Uuid(uuid)),
+                ("other_uid".into(), Av::Uuid(uuid)),
+                ("raw".into(), Av::Fixed(2, vec![1, 2])),
+                ("other_raw".into(), Av::Fixed(2, vec![3, 4])),
+            ]))
+            .unwrap();
+        let bytes = writer.into_inner().unwrap();
+        assert_eq!(
+            decode(&bytes, &AvroOptions::default()).unwrap(),
+            vec![json!({
+                "fee": "1.230", "other_fee": "-0.125",
+                "uid": uuid_text, "other_uid": uuid_text,
+                "raw": "AQI=", "other_raw": "AwQ="
+            })]
+        );
+
+        #[cfg(feature = "arrow")]
+        {
+            use arrow::array::{Decimal128Array, StringArray};
+            use arrow::datatypes::DataType;
+
+            let mut batches = Vec::new();
+            read_batches(&bytes[..], None, 1, &mut |batch| {
+                batches.push(batch);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(batches.len(), 1);
+            let batch = &batches[0];
+            for (field, value) in [("fee", 1230), ("other_fee", -125)] {
+                let column = batch.column_by_name(field).unwrap();
+                assert_eq!(column.data_type(), &DataType::Decimal128(8, 3));
+                let decimal = column.as_any().downcast_ref::<Decimal128Array>().unwrap();
+                assert_eq!(decimal.value(0), value);
+            }
+            for field in ["uid", "other_uid"] {
+                let column = batch.column_by_name(field).unwrap();
+                let text = column.as_any().downcast_ref::<StringArray>().unwrap();
+                assert_eq!(text.value(0), uuid_text);
+            }
+        }
     }
 
     fn logical_schema() -> Value {

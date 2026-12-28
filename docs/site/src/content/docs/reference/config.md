@@ -1191,6 +1191,10 @@ With `LinkHeader` / `NextLinkInBody` pagination, next-page links are resolved
 against the request URL (relative links work), and query binds are sent on the
 first request only — the link already carries them.
 
+REST CSV row and native NDJSON reads keep extra fields under zero-based
+`column_<i>` names. A generated name that matches a header fails the read.
+This applies to both `response_format: csv` and CSV decode steps.
+
 **`csv` source**
 
 | Field | Default | Meaning |

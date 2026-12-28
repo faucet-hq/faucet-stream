@@ -30,9 +30,12 @@ crates/
   interop-tests/              — unpublished: tests that need two connectors (round trips, fidelity)
 faucet-stream/                — umbrella crate with feature-gated re-exports
 cli/                          — faucet-cli: `faucet` binary, YAML/JSON pipeline runner
+  src/json_document.rs        — duplicate-key checks for pipeline JSON and environment config values
   src/serve/feeds/            — feeds for `faucet serve`: ingest, the delivery scheduler, the stores and the management rules (`src/commands/feed.rs` is the `faucet feed` command)
   examples/                   — ready-to-run pipeline YAMLs
   tests/schema_quality.rs     — the schema quality gate over every `faucet schema` target, and the snapshot checks
+  examples/project_users_to_stdout.yaml — projection cookbook example over data/users.jsonl
+  examples/rest_files_readback.yaml — reads the dated JSON Lines parts from rest_to_file.yaml
   examples/postgres_to_parquet.yaml — opt-in PostgreSQL scalar batches to Parquet
   examples/feeds/             — a feeds file for `faucet serve --feeds` and its delivery pipeline
   tests/                      — assert_cmd + wiremock + testcontainers integration tests
@@ -65,6 +68,7 @@ deploy/                       — container + Kubernetes assets
   otel/                       — log-shipping recipes (Alloy → Loki, OTel Collector → S3/GCS/Azure)
 supply-chain/                 — cargo-vet audits, imports and exemptions (checked by `cargo vet --locked` in CI)
 scripts/                      — helper and CI-check scripts (try-local.sh, build-image.sh, chaos/run.sh, …)
+  conformance-evidence/       — Rust AST evidence for the conformance coverage gate
   schema-breaking.py          — classifies schema snapshot changes against the newest release tag (test_schema_breaking.py)
   schema-quality-allow.txt    — ledger of reasoned exceptions to the config schema quality gate
 docs/site/                    — Astro Starlight documentation site (pages under docs/site/src/content/docs, generated reference pages under docs/site/generated)

@@ -97,6 +97,7 @@ async fn an_explicit_parquet_schema_types_and_fixes_the_columns() {
     assert_eq!(rows[0]["amount"], json!("12.50"));
     assert_eq!(rows[1]["label"], Value::Null);
 
+    drop(s);
     let e = pages(
         &sink(json!({"path": p(dir.path(), "x.parquet"), "parquet": {"schema": schema}})),
         &[vec![json!({"id": 1, "extra": true})]],
@@ -141,6 +142,7 @@ async fn an_explicit_schema_casts_and_checks_columnar_batches() {
         vec![json!({"id": 1}), json!({"id": 2})]
     );
 
+    drop(s);
     let extra = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("more", DataType::Utf8, false),
@@ -188,6 +190,7 @@ async fn an_explicit_schema_refuses_values_that_do_not_fit() {
         .to_string();
     assert!(e.contains("'id'"), "{e}");
 
+    drop(s);
     let s = sink(json!({"path": p(dir.path(), "r.parquet"), "parquet": int32}));
     let e = pages(&s, &[vec![json!({"id": 1}), json!({"id": 3.7})]])
         .await

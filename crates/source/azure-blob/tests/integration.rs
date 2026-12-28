@@ -135,6 +135,93 @@ async fn drain_pages(source: &AzureBlobSource) -> (Vec<Value>, Vec<usize>) {
     (records, sizes)
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn azure_object_cap_limits_listing_and_reads() {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let body = b"{\"id\":1}\n";
+    let container_path = format!("/{AZURITE_ACCOUNT}/{CONTAINER}");
+    let object_path = format!("{container_path}/data/a.jsonl");
+    let modified = "Mon, 01 Jan 2024 00:00:00 GMT";
+    let blobs: String = ["data/_SUCCESS", "data/a.jsonl", "data/b.jsonl"]
+        .into_iter()
+        .map(|name| {
+            let size = if name.ends_with("_SUCCESS") {
+                0
+            } else {
+                body.len()
+            };
+            format!(
+                "<Blob><Name>{name}</Name><Properties><Last-Modified>{modified}</Last-Modified>\
+                 <Etag>0x8D1</Etag><Content-Length>{size}</Content-Length>\
+                 <Content-Type>application/x-ndjson</Content-Type><BlobType>BlockBlob</BlobType>\
+                 </Properties></Blob>"
+            )
+        })
+        .collect();
+    let listing = format!(
+        r#"<EnumerationResults ContainerName="{CONTAINER}"><Prefix>data/</Prefix>
+           <Blobs>{blobs}</Blobs><NextMarker /></EnumerationResults>"#
+    );
+    Mock::given(method("GET"))
+        .and(path(container_path.as_str()))
+        .and(query_param("comp", "list"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(listing, "application/xml"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(object_path.as_str()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Last-Modified", modified)
+                .insert_header("ETag", "0x8D1")
+                .insert_header("x-ms-blob-type", "BlockBlob")
+                .set_body_bytes(body.to_vec()),
+        )
+        .mount(&server)
+        .await;
+
+    let config = source_config(server.address().port());
+    let prefix = config.clone().prefix("data/");
+    let explicit = config.object_keys(vec!["data/a.jsonl".into(), "data/b.jsonl".into()]);
+    for config in [&prefix, &explicit] {
+        let zero = config.clone().max_objects(0);
+        let source = AzureBlobSource::new(zero.clone()).await.unwrap();
+        assert!(source.fetch_all().await.unwrap().is_empty());
+        assert!(drain_pages(&source).await.0.is_empty());
+
+        #[cfg(feature = "arrow")]
+        {
+            let parquet = AzureBlobSource::new(zero.file_format(AzureFileFormat::Parquet))
+                .await
+                .unwrap();
+            assert!(
+                parquet
+                    .stream_batches(&HashMap::new(), 1)
+                    .next()
+                    .await
+                    .is_none()
+            );
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let source = AzureBlobSource::new(prefix.max_objects(1)).await.unwrap();
+    assert_eq!(source.fetch_all().await.unwrap(), vec![json!({"id": 1})]);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].url.path(), container_path);
+    assert_eq!(requests[1].url.path(), object_path);
+
+    let source = AzureBlobSource::new(explicit.max_objects(1)).await.unwrap();
+    assert_eq!(source.fetch_all().await.unwrap(), vec![json!({"id": 1})]);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].url.path(), object_path);
+}
+
 // ── JSON Lines: fetch_all over a prefix listing of multiple objects ──────────
 
 #[tokio::test(flavor = "multi_thread")]

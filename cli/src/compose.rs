@@ -54,22 +54,34 @@ fn cycle_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Cheap substring pre-check: are there any composition markers in the text?
-/// A false positive only forces the (still-correct) merge path; never a false
-/// negative for real directives, so the fast path stays safe.
+/// Cheap substring pre-check for literal composition markers.
 fn has_composition_markers(raw: &str) -> bool {
     raw.contains("extends") || raw.contains("profiles") || raw.contains("!include")
 }
 
 /// Public entry: returns text ready to feed into `interpolate` + `from_text`.
 pub fn compose(entry: &Path, profile: Option<&str>) -> CliResult<String> {
+    compose_text(entry, profile, false)
+}
+
+pub(crate) fn compose_preview(entry: &Path, profile: Option<&str>) -> CliResult<String> {
+    compose_text(entry, profile, true)
+}
+
+fn compose_text(entry: &Path, profile: Option<&str>, check_syntax: bool) -> CliResult<String> {
     let raw = std::fs::read_to_string(entry).map_err(|source| CliError::ReadConfig {
         path: entry.to_path_buf(),
         source,
     })?;
-    // Fast path: no directives + no profile selected → byte-identical passthrough.
     if profile.is_none() && !has_composition_markers(&raw) {
-        return Ok(raw);
+        let needs_composition = if check_syntax {
+            parsed_composition_keys(&raw, entry)?
+        } else {
+            raw.contains('\\') && parsed_composition_keys(&raw, entry).unwrap_or(false)
+        };
+        if !needs_composition {
+            return Ok(raw);
+        }
     }
     let mut visited: Vec<PathBuf> = Vec::new();
     let mut merged = compose_document(entry, &mut visited, 0)?;
@@ -100,6 +112,7 @@ fn compose_document(path: &Path, visited: &mut Vec<PathBuf>, depth: usize) -> Cl
     visited.push(key);
 
     let mut doc = load_value(path, visited, depth)?;
+    validate_profiles(&doc, path)?;
     let bases = take_extends(&mut doc, path)?;
     let result = if bases.is_empty() {
         doc
@@ -139,19 +152,39 @@ fn load_value(path: &Path, visited: &mut Vec<PathBuf>, depth: usize) -> CliResul
     })?;
     match format_of(path)? {
         Format::Yaml => {
-            let mut yv: crate::yaml::Value =
-                crate::yaml::from_str(&text).map_err(|e| CliError::ParseConfig {
-                    path: path.to_path_buf(),
-                    message: e.to_string(),
-                })?;
+            let mut yv = parse_yaml(&text, path)?;
             resolve_includes(&mut yv, path, visited, depth)?;
             yaml_to_json(yv, path)
         }
-        Format::Json => serde_json::from_str(&text).map_err(|e| CliError::ParseConfig {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        }),
+        Format::Json => parse_json(&text, path),
     }
+}
+
+fn parse_yaml(text: &str, path: &Path) -> CliResult<crate::yaml::Value> {
+    crate::yaml::from_str(text).map_err(|error| CliError::ParseConfig {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })
+}
+
+fn parse_json(text: &str, path: &Path) -> CliResult<JsonValue> {
+    crate::json_document::parse(text).map_err(|error| CliError::ParseConfig {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })
+}
+
+fn parsed_composition_keys(text: &str, path: &Path) -> CliResult<bool> {
+    Ok(match format_of(path)? {
+        Format::Yaml => {
+            let doc = parse_yaml(text, path)?;
+            doc.get("extends").is_some() || doc.get("profiles").is_some()
+        }
+        Format::Json => {
+            let doc = parse_json(text, path)?;
+            doc.get("extends").is_some() || doc.get("profiles").is_some()
+        }
+    })
 }
 
 /// Convert a (fully include-resolved) YAML value to JSON. Non-string map keys
@@ -190,6 +223,23 @@ fn take_extends(doc: &mut JsonValue, path: &Path) -> CliResult<Vec<String>> {
             path.display()
         ))),
     }
+}
+
+fn validate_profiles(doc: &JsonValue, path: &Path) -> CliResult<()> {
+    let Some(profiles) = doc.get("profiles") else {
+        return Ok(());
+    };
+    let profiles = profiles.as_object().ok_or_else(|| CliError::ParseConfig {
+        path: path.to_path_buf(),
+        message: "`profiles` must be a mapping".into(),
+    })?;
+    if profiles.values().any(|profile| !profile.is_object()) {
+        return Err(CliError::ParseConfig {
+            path: path.to_path_buf(),
+            message: "each entry in `profiles` must be a mapping".into(),
+        });
+    }
+    Ok(())
 }
 
 /// Deep-merge `profiles[name]` over `merged` when a profile is selected.
@@ -311,15 +361,9 @@ fn load_fragment(
         source,
     })?;
     let mut yv: crate::yaml::Value = match format_of(path)? {
-        Format::Yaml => crate::yaml::from_str(&text).map_err(|e| CliError::ParseConfig {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?,
+        Format::Yaml => parse_yaml(&text, path)?,
         Format::Json => {
-            let jv: JsonValue = serde_json::from_str(&text).map_err(|e| CliError::ParseConfig {
-                path: path.to_path_buf(),
-                message: e.to_string(),
-            })?;
+            let jv = parse_json(&text, path)?;
             crate::yaml::to_value(jv).map_err(|e| CliError::ParseConfig {
                 path: path.to_path_buf(),
                 message: format!("could not convert JSON fragment to YAML: {e}"),
@@ -431,6 +475,75 @@ mod tests {
     }
 
     #[test]
+    fn malformed_profiles_fail_with_or_without_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body, expected) in [
+            ("p.yaml", "profiles: null\n", "`profiles` must be a mapping"),
+            (
+                "p.yaml",
+                "profiles: { prod: [], dev: {} }\n",
+                "each entry in `profiles` must be a mapping",
+            ),
+            (
+                "p.yaml",
+                r#""\u0070rofiles": []"#,
+                "`profiles` must be a mapping",
+            ),
+            (
+                "p.json",
+                r#"{"\u0070rofiles":[]}"#,
+                "`profiles` must be a mapping",
+            ),
+        ] {
+            let p = write(dir.path(), name, body);
+            for profile in [None, Some("dev"), Some("prod")] {
+                let err = compose(&p, profile).unwrap_err();
+                assert!(
+                    matches!(err, CliError::ParseConfig { path, message }
+                        if path == p && message == expected),
+                    "{name} with profile {profile:?} must report the malformed catalog"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_child_cannot_hide_a_malformed_base_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = write(dir.path(), "base.yaml", "profiles: { prod: null }\n");
+        let app = write(
+            dir.path(),
+            "app.yaml",
+            "extends: base.yaml\nprofiles: { prod: {} }\n",
+        );
+        assert!(matches!(
+            compose(&app, None),
+            Err(CliError::ParseConfig { path, .. }) if path == base
+        ));
+    }
+
+    #[test]
+    fn valid_profile_overrides_merge_across_documents() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "base.yaml",
+            "profiles: { prod: { name: base, pipeline: { transforms: [] } } }\n",
+        );
+        let app = write(
+            dir.path(),
+            "app.yaml",
+            "extends: base.yaml\nprofiles: { prod: { name: child } }\n",
+        );
+        let merged: JsonValue =
+            crate::yaml::from_str(&compose(&app, Some("prod")).unwrap()).unwrap();
+        assert_eq!(
+            merged,
+            serde_json::json!({"name": "child", "pipeline": {"transforms": []}})
+        );
+    }
+
+    #[test]
     fn unknown_profile_errors_with_known_list() {
         let dir = tempfile::tempdir().unwrap();
         let p = write(
@@ -524,6 +637,28 @@ mod tests {
             compose(&a, None).unwrap_err(),
             CliError::CompositionCycle { .. }
         ));
+    }
+
+    #[test]
+    fn json_composition_rejects_duplicates_within_each_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = write(dir.path(), "base.json", r#"{"pipeline":{},"name":"base"}"#);
+        let child = write(
+            dir.path(),
+            "child.json",
+            r#"{"extends":"base.json","name":"child"}"#,
+        );
+        let composed = compose(&child, None).unwrap();
+        let value: JsonValue = serde_json::from_str(&composed).unwrap();
+        assert_eq!(value["name"], "child");
+
+        std::fs::write(&base, r#"{"pipeline":{},"name":"base","name":"other"}"#).unwrap();
+        assert!(matches!(compose(&child, None).unwrap_err(),
+            CliError::ParseConfig { path, message }
+                if path == base && message == "duplicate JSON object key"));
+        assert!(matches!(compose_preview(&base, None).unwrap_err(),
+            CliError::ParseConfig { path, message }
+                if path == base && message == "duplicate JSON object key"));
     }
 
     #[test]

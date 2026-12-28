@@ -22,6 +22,7 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
     let env_path =
         crate::env_loader::resolve_env_file(args.env_file.as_deref(), args.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(args.profile.as_deref());
 
     // Template Hub (#571): validate a composed pairing offline. Placeholder
     // binding unless `--param` is given, exactly like a file. A single
@@ -102,7 +103,7 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
         }
 
         if args.show_composed {
-            let composed = crate::compose::compose(&path, args.profile.as_deref())?;
+            let composed = crate::compose::compose_preview(&path, profile.as_deref())?;
             // Normalize to exactly one trailing newline: the YAML serializer appends
             // one but `serde_json::to_string_pretty` (JSON-format configs) does not,
             // and the fast path echoes the file verbatim. A single `\n` keeps
@@ -129,17 +130,12 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
 
         if args.no_secrets {
             // Grammar / structure only — never touch the network.
-            PipelineConfig::from_path_tolerating_secrets_with(
-                &path,
-                args.profile.as_deref(),
-                &inputs,
-            )?
+            PipelineConfig::from_path_tolerating_secrets_with(&path, profile.as_deref(), &inputs)?
         } else {
             // Real preflight: report each secret reference, then resolve.
-            let refs =
-                crate::secrets::scan_path_refs_with(&path, args.profile.as_deref(), &inputs)?;
-            let cfg = PipelineConfig::from_path_async_with(&path, args.profile.as_deref(), &inputs)
-                .await?;
+            let refs = crate::secrets::scan_path_refs_with(&path, profile.as_deref(), &inputs)?;
+            let cfg =
+                PipelineConfig::from_path_async_with(&path, profile.as_deref(), &inputs).await?;
             if !args.json {
                 for (scheme, reference) in &refs {
                     println!("secret: {scheme}:{reference} → resolved");

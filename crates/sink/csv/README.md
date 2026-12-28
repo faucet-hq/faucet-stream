@@ -142,6 +142,13 @@ pipeline:
       append: true
 ```
 
+With `append: true` and `write_headers: false`, a new sink instance requires a
+missing or zero-byte file. Any existing bytes, including a compressed stream
+with no rows, cause the first write to fail before the file is modified. Use a
+new output path for headerless exports, or create the file with a header and
+keep `write_headers: true` on subsequent runs. The same sink instance keeps its
+column order when it reopens after `flush()`.
+
 ### Dated partition path with gzip compression
 
 ```yaml
@@ -274,10 +281,10 @@ The builder methods are `delimiter(u8)`, `write_headers(bool)`, `append(bool)`, 
 ## How it works
 
 1. The file is opened **lazily** on the first `write_batch` call. Column order is computed from the union of keys across that first batch's records.
-2. The first open obeys `config.append` (truncate when `false`). A `Mutex` guards the writer state (column order + `csv::Writer`) for thread-safe access.
+2. The first open obeys `config.append` (truncate when `false`). An async mutex serializes writes, flushes and run completion on each sink instance.
 3. Each record's cells are written in column order; missing fields become empty strings, and the `csv` crate applies RFC 4180 quoting automatically.
-4. All CSV I/O runs inside `tokio::task::spawn_blocking` so the async runtime is never blocked; the writer state is moved in and out of the `Mutex` across the blocking boundary (never held across an await).
-5. `flush()` finalises the writer (and the compression encoder, with its error surfaced), `fsync`s the file so the bookmark the pipeline records next never outlives the rows, and **clears the writer slot**. A batch refused before any byte is written (a non-object record, `on_unknown_field: error`) leaves the open writer in place, so earlier rows and an open compressed frame are still finished by the next `flush()`. An I/O error part-way through a row closes the writer instead: the rows before it are flushed and the file is cut back to its last complete row, so no glued or partial row is ever followed by later ones; when that is impossible (a compressed stream, or the flush fails too) the sink refuses every later write and flush, so the run fails rather than letting a bookmark pass rows that may be lost. A subsequent `write_batch` reopens the file in **append mode regardless of `config.append`**, so the pipeline's per-bookmark flush is safe for CDC-style sources — every transaction appends rather than truncates. The header is written only on the very first open.
+4. All CSV I/O runs inside `tokio::task::spawn_blocking` so the async runtime is never blocked; the blocking job holds the owned mutex guard until I/O and state updates finish, even if the caller stops waiting.
+5. `flush()` finalises the writer (and the compression encoder, with its error surfaced), `fsync`s the file so the bookmark the pipeline records next never outlives the rows, and **clears the writer slot**. A batch refused before any byte is written (a non-object record, `on_unknown_field: error`) leaves the open writer in place, so earlier rows and an open compressed frame are still finished by the next `flush()`. An I/O error part-way through a row closes the writer instead: the rows before it are flushed and the file is cut back to its last complete row, so no glued or partial row is ever followed by later ones; when that is impossible (a compressed stream, or the flush fails too) the sink refuses every later write and flush, so the run fails rather than letting a bookmark pass rows that may be lost. A failed finalization or fsync also poisons the instance, so a later flush cannot report success. A subsequent `write_batch` after a successful flush reopens the file in **append mode regardless of `config.append`**, so the pipeline's per-bookmark flush is safe for CDC-style sources — every transaction appends rather than truncates. The header is written only on the very first open.
 6. The default `Sink` impl does **not** flush on `Drop` — always call `flush()` before dropping the sink or reading the file.
 7. `check()` (for `faucet doctor`) verifies the nearest existing ancestor of the output path is a writable directory (the sink creates missing directories) by creating then removing a temp file there; it never touches your actual output file.
 

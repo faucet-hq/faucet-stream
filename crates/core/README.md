@@ -1005,14 +1005,22 @@ wrapper with `faucet_conformance::forwarding::assert_sink_forwards_every_hook` /
 | `observability` | Pipeline-internal `tracing`/`metrics` decorators; `install_observability` |
 | `time-zones` | `faucet_core::time::Zone`: named IANA zones from the compiled-in database (pulls `jiff` with `jiff-tzdb`) |
 | `compression` | `CompressionConfig`, `compress_buf` (the `compression` feature) |
-| `file_format` | One format vocabulary for every file connector — `FileFormat` (incl. `from_path` extension detection), `decode` / `encode`, `ContainerDecoder` (Avro / ORC across many files, resolved against the first file's schema), `avro` (OCF read + write, explicit logical-type mapping, schema inference), `orc` (read-only, projection, stripe streaming, rejects timestamp conversions that would lose a value), `budget` (`DecodeBudget`: `max_decoded_bytes`, what one object or batch may decode to; `decode_bounded` / `decode_owned_bounded` / `ContainerDecoder::with_max_decoded_bytes` apply it to Avro and Excel) |
+| `file_format` | One format vocabulary for every file connector — `FileFormat` (incl. `from_path` extension detection), `decode` / `encode`, `ContainerDecoder` (Avro / ORC across many files, resolved against the first file's schema), `avro` (OCF read + write, explicit logical-type mapping, schema inference), `orc` (read-only, projection, stripe streaming, rejects timestamp conversions that would lose a value), `budget` (`DecodeBudget`: `max_decoded_bytes`, what one object or batch may decode to; `decode_bounded` / `decode_owned_bounded` / `ContainerDecoder::with_max_decoded_bytes` apply it to Avro and Excel). XLSX reads cached formula results and rejects a nonempty export ending in a blank-only record. |
 | `util` | `quote_ident`, `extract_records`, `check_http_response`, `redact_uri_credentials`, `encode_url_component` (percent-encode one URL path segment or query value) |
 
 ## Feature flags
 
 For Avro reads across files, `ContainerDecoder` checks the inferred reader
 schema for fields that could be dropped at any depth. An explicit
-`avro.schema` enables the projection that it declares.
+`avro.schema` enables the projection that it declares. References to named
+fixed Avro types retain their decimal precision and scale or UUID type.
+
+The shared XML codec accepts UTF-8 and BOM-marked UTF-16. A custom
+`xml.record_element` selects the outermost matching descendants in document
+order. If no descendant matches and the root matches, the root becomes one
+record, including an empty string for an empty matching root. A non-empty
+document with no match fails. XML writes require
+unprefixed framing names and reject collisions after field-name sanitization.
 
 Defaults: `transform-flatten`, `transform-rename-keys`, `transform-keys-case`.
 
@@ -1026,7 +1034,7 @@ Defaults: `transform-flatten`, `transform-rename-keys`, `transform-keys-case`.
 | `masking` | PII detection + column-level masking (the `masking:` config block; pulls `regex`+`sha2`+`hmac`) |
 | `signature` | `faucet_core::signature`: HMAC request signatures (`SignatureSpec`; `SignatureCheck::verify` checks a request, `SignatureCheck::sign` produces the header value a sender sets) and constant-time token comparison (pulls `hmac`+`subtle`) |
 | `compression` | `CompressionConfig` + gzip/zstd helpers |
-| `file-format-csv` / `-xml` / `-excel` | The CSV, XML and Excel codecs in `file_format` |
+| `file-format-csv` / `-xml` / `-excel` | The CSV, XML and Excel codecs in `file_format`. CSV reserves CR and LF for record boundaries and rejects them as delimiters or quote characters. |
 | `file-format-avro` | Avro Object Container Files (`apache-avro`) — read with an optional reader schema, write with a supplied or inferred schema and a `null` / `deflate` / `snappy` / `zstd` codec |
 | `file-format-orc` | ORC reading (`orc-rust`, Arrow-native, so it turns on `arrow`); read-only by design |
 | `file-formats` | All of the above |
@@ -1034,6 +1042,10 @@ Defaults: `transform-flatten`, `transform-rename-keys`, `transform-keys-case`.
 | `otel` | OTLP export of traces and metrics (`OtelSignal::Logs` is accepted in `export` for the CLI's durable log shipping, #806; this crate's installer does not export logs itself). A host that installs its own global subscriber first registers a `tracing_subscriber::reload` slot with `observability::otel::register_trace_layer_slot`; `install_observability` puts the OTLP trace layer there. A host that renders `/metrics` from its own Prometheus recorder installs `observability::install_prometheus_with_otel_metrics` to fan its metrics out to OTLP too |
 
 > Connector authors: enable in your **own** `Cargo.toml` every feature your crate uses — the feature-isolation CI matrix builds each connector alone, so relying on workspace feature unification compiles locally but fails CI.
+
+ORC decoded limits charge Arrow batches by their slice buffer sizes and whole-object
+row decodes by the cumulative size of their JSON values. The reader may allocate
+stripe buffers before the output is checked.
 
 ## Troubleshooting / FAQ
 

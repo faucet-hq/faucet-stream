@@ -29,11 +29,14 @@ Connection, authentication, and host-key verification come from
 | `batch_size` | integer | `1000` | Records per page; `0` = one page per file. |
 | `concurrency` | integer | `4` | Files read concurrently. The prefetch is ordered, so records stay in listing order and a failing file is still blamed at its own position; `0` is clamped to 1. Lower than the object-store sources' default because every read shares one SSH channel. For `jsonl` it overlaps only the `open` round-trip (peak memory stays `O(batch_size)`); for `json_array` / `raw_text` up to `concurrency` whole files are resident. |
 | `max_object_bytes` | integer | `2147483648` (2 GiB) | Largest file a format read whole into memory (`json_array`, `raw_text`, `csv`, `xml`, `xlsx`, `avro`, `orc`) may reach. The size the server reports is checked before reading and the read stops one byte past the cap, so a larger file fails with an error naming it instead of exhausting memory. It also bounds one line of a streamed `jsonl` file, so a file with no newline fails the same way. `parquet` streams; one byte range it reads is capped at this size. |
-| `max_decoded_bytes` | integer | 64 × `max_object_bytes`, at most 16 GiB | Most bytes one object may decode to in memory where a format can expand past its input: an Avro file's records (per batch where the file streams) and an Excel workbook's parts and shared strings. A file past it fails with an error instead of exhausting memory. |
+| `max_decoded_bytes` | integer | 64 × `max_object_bytes`, at most 16 GiB | Decoded-size limit for Avro, ORC and Excel. See [Avro and ORC](#avro-and-orc-719) for the units on row and Arrow paths. Excel checks workbook parts and shared strings. |
 | `max_listed_entries` | integer | `1000000` | Entries one directory listing may scan. Every entry the server sends counts, whether or not it matches `glob`; a directory with more fails the run with an error naming this field. Must be at least 1. |
 | `list_timeout_secs` | integer | `300` | Seconds the directory listing may take, including the stat of each symbolic link in it; a slower listing fails the run with an error naming this field. `0` is treated as `1`. |
 
-Symlinks are followed: a link to a file is read, a link to a directory is skipped.
+Directory scans follow symlinks and read entries confirmed as regular files.
+Directories and special files are skipped. For a matching entry with missing
+file type information, the source asks the server for its metadata (STAT).
+If the server still supplies no file type, the scan fails and names the entry.
 
 The listing runs on its own SSH channel, which is closed (and the server's
 close awaited) before the read session opens, so a server that allows one
@@ -126,6 +129,18 @@ an exact string on the row path and `Decimal128` on the columnar path, and
 `format: orc` reads ORC (read-only; there is no ORC sink), projected by
 `orc.columns`. The whole file is fetched first, because the footer is at the
 end, and then decoded stripe by stripe. Every file must share one schema.
+
+Avro and ORC decode in listing order. The source finishes fetching each object
+before decoding it. A two-slot queue holds decoded chunks during streaming, so
+a decode error can follow previously emitted rows or Arrow batches from the
+same object. Row streams enforce `max_decoded_bytes` on each decoder chunk
+and each assembled page, including pages that span objects. A page that
+crosses the limit fails before it is emitted. Buffered row reads and row
+streams with `batch_size: 0` apply the limit to the whole object. Avro checks
+decoded records before Arrow conversion. ORC checks the projected Arrow
+buffers of each batch. With `batch_size: 0`, Avro Arrow reads use one batch per
+object and ORC Arrow reads use the decoder's natural batches. ORC can
+allocate stripe buffers before checking decoded output.
 
 ```yaml
 format: avro

@@ -98,6 +98,7 @@ opaque def:TableOverride snapshot  # partial source config; its keys depend on t
 opaque def:TablesSpec destination  # partial sink config; its keys depend on the sink connector
 opaque def:TemplateTrigger params  # template parameter value of any JSON type
 opaque def:TestCase input  # fixture records of any JSON shape, or a fixture file path
+opaque def:TestCase params  # fixture parameter value of any JSON type
 opaque def:TransformSpec config  # transform config; its fields depend on the transform type
 opaque def:TriggerSpec config  # pipeline config file path or inline pipeline config document
 opaque def:WebhookConfig extra_fields  # static JSON value of any type merged into the webhook body

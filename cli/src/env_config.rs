@@ -11,54 +11,58 @@ use crate::error::{CliError, CliResult};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
-/// Walk every env var starting with `prefix`, strip the prefix, lowercase the
-/// remainder into a field name, apply the `_JSON` precedence rule, and assemble
-/// a `Value::Object`. Returns the object verbatim — no shape validation; the
-/// connector's own `Deserialize` impl is the gate.
-///
-/// The `_JSON` suffix is the escape hatch for nested / tagged-enum fields
-/// (auth, pagination, etc.) that don't flatten cleanly into env-var names.
+/// Collect the fields under `prefix`, lowercasing each field name and
+/// interpreting a trailing `_JSON` as the encoding for its value. A field
+/// supplied by more than one variable is ambiguous and is rejected.
 pub fn extract_scope(env: &HashMap<String, String>, prefix: &str) -> CliResult<Value> {
-    let mut object: Map<String, Value> = Map::new();
-    // Track which env var supplied each field so a conflict error can name both.
-    let mut json_fields: HashMap<String, String> = HashMap::new();
-    let mut scalar_fields: HashMap<String, String> = HashMap::new();
+    config_fields(env.iter().filter_map(|(key, value)| {
+        let suffix = key.strip_prefix(prefix)?;
+        (!suffix.is_empty()).then_some((key, suffix, value))
+    }))
+}
 
-    for (key, value) in env {
-        let Some(suffix) = key.strip_prefix(prefix) else {
-            continue;
-        };
-        if suffix.is_empty() {
-            // Bare prefix (e.g. exactly "FAUCET_SOURCE_REST_") — skip, no field.
-            continue;
+fn config_fields<'a>(
+    fields: impl IntoIterator<Item = (&'a String, &'a str, &'a String)>,
+) -> CliResult<Value> {
+    let mut scoped: Vec<_> = fields.into_iter().collect();
+    scoped.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    let mut fields: BTreeMap<String, (&String, &String, bool)> = BTreeMap::new();
+    for (key, suffix, value) in scoped {
+        let mut field = suffix.to_ascii_lowercase();
+        let is_json = field.ends_with("_json");
+        if is_json {
+            field.truncate(field.len() - "_json".len());
         }
-        let lowercase = suffix.to_ascii_lowercase();
-        if let Some(field) = lowercase.strip_suffix("_json") {
-            if let Some(scalar_var) = scalar_fields.get(field) {
-                return Err(CliError::EnvConflict {
-                    field: field.to_owned(),
-                    scalar_var: scalar_var.clone(),
-                    json_var: key.clone(),
-                });
+        if let Some(&(other, _, other_is_json)) = fields.get(&field) {
+            if is_json == other_is_json {
+                return Err(CliError::Config(format!(
+                    "conflicting environment variables '{other}' and '{key}' supply the same field — pick one"
+                )));
             }
-            let parsed: Value =
-                serde_json::from_str(value).map_err(|e| CliError::InvalidEnvJson {
+            let (scalar_var, json_var) = if is_json { (other, key) } else { (key, other) };
+            return Err(CliError::EnvConflict {
+                field,
+                scalar_var: scalar_var.clone(),
+                json_var: json_var.clone(),
+            });
+        }
+        fields.insert(field, (key, value, is_json));
+    }
+
+    let mut object = Map::new();
+    for (field, (key, value, is_json)) in fields {
+        let parsed = match crate::json_document::parse(value) {
+            Ok(parsed) => parsed,
+            Err(crate::json_document::Error::Json(_)) if !is_json => Value::String(value.clone()),
+            Err(error) => {
+                return Err(CliError::InvalidEnvJson {
                     var: key.clone(),
-                    message: e.to_string(),
-                })?;
-            object.insert(field.to_owned(), parsed);
-            json_fields.insert(field.to_owned(), key.clone());
-        } else {
-            if let Some(json_var) = json_fields.get(&lowercase) {
-                return Err(CliError::EnvConflict {
-                    field: lowercase.clone(),
-                    scalar_var: key.clone(),
-                    json_var: json_var.clone(),
+                    message: error.to_string(),
                 });
             }
-            object.insert(lowercase.clone(), coerce_scalar(value));
-            scalar_fields.insert(lowercase, key.clone());
-        }
+        };
+        object.insert(field, parsed);
     }
     Ok(Value::Object(object))
 }
@@ -149,38 +153,69 @@ pub fn build_state(env: &HashMap<String, String>) -> CliResult<Option<StateStore
 /// Construct an ordered `Vec<TransformSpec>` from `FAUCET_TRANSFORM_<N>` selectors
 /// and `FAUCET_TRANSFORM_<N>_<FIELD>` config fields. Indices must be contiguous
 /// starting at 1; any gap is an error so a misnumbered var never silently drops
-/// a transform.
+/// a transform. A padded index refers to the same transform as its unpadded
+/// spelling. Each index must name one selector and each field one value.
 pub fn build_transforms(env: &HashMap<String, String>) -> CliResult<Vec<TransformSpec>> {
-    // Collect the kind selectors first — keys that are exactly
-    // `FAUCET_TRANSFORM_<digits>` (no trailing field name).
-    let mut kinds: BTreeMap<u32, String> = BTreeMap::new();
-    for (key, value) in env {
-        let Some(rest) = key.strip_prefix("FAUCET_TRANSFORM_") else {
-            continue;
+    const PREFIX: &str = "FAUCET_TRANSFORM_";
+    #[derive(Default)]
+    struct TransformEnv<'a> {
+        selector: Option<(&'a String, &'a String)>,
+        settings: Vec<(&'a String, &'a str, &'a String)>,
+    }
+
+    let mut vars: Vec<_> = env
+        .iter()
+        .filter_map(|(key, value)| Some((key, key.strip_prefix(PREFIX)?, value)))
+        .collect();
+    vars.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    let mut transforms = BTreeMap::<u32, TransformEnv<'_>>::new();
+    for (key, suffix, value) in vars {
+        let (index_text, field) = match suffix.split_once('_') {
+            Some((_, "")) => continue,
+            Some((index, field)) => (index, Some(field)),
+            None => (suffix, None),
         };
-        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+        if index_text.is_empty() || !index_text.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let Ok(idx) = rest.parse::<u32>() else {
-            continue;
-        };
-        kinds.insert(idx, value.clone());
+        let index = index_text
+            .parse::<u32>()
+            .ok()
+            .filter(|index| *index > 0)
+            .ok_or_else(|| {
+                CliError::Config(format!(
+                    "invalid transform index in '{key}'; expected 1 through {}",
+                    u32::MAX
+                ))
+            })?;
+        let entry = transforms.entry(index).or_default();
+        if let Some(field) = field {
+            entry.settings.push((key, field, value));
+        } else if let Some((other, _)) = entry.selector {
+            return Err(CliError::Config(format!(
+                "conflicting transform selectors '{other}' and '{key}' specify index {index}"
+            )));
+        } else {
+            entry.selector = Some((key, value));
+        }
     }
-    if kinds.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Indices must be 1, 2, 3, …
-    for (expected, actual) in (1u32..).zip(kinds.keys().copied()) {
-        if expected != actual {
+
+    let mut out = Vec::with_capacity(transforms.len());
+    for (expected, (index, entry)) in (1..).zip(transforms) {
+        let (_, kind) = entry.selector.ok_or_else(|| {
+            CliError::Config(format!(
+                "environment variable '{}' requires transform selector '{PREFIX}{index}'",
+                entry.settings[0].0
+            ))
+        })?;
+        if index != expected {
             return Err(CliError::TransformIndexGap { missing: expected });
         }
-    }
-    // Harvest per-transform config blocks.
-    let mut out = Vec::with_capacity(kinds.len());
-    for (idx, kind) in kinds {
-        let prefix = format!("FAUCET_TRANSFORM_{idx}_");
-        let config = extract_scope(env, &prefix)?;
-        out.push(TransformSpec { kind, config });
+        out.push(TransformSpec {
+            kind: kind.clone(),
+            config: config_fields(entry.settings)?,
+        });
     }
     Ok(out)
 }
@@ -207,7 +242,7 @@ fn build_named_catalog(
 ) -> CliResult<HashMap<String, ConnectorSpec>> {
     // First sweep: find each template's `<NAME>` by spotting
     // `<prefix><NAME>_TYPE`.
-    let mut kinds: HashMap<String, String> = HashMap::new();
+    let mut selectors: BTreeMap<String, Vec<(&String, &String)>> = BTreeMap::new();
     for (key, value) in env {
         let Some(suffix) = key.strip_prefix(prefix) else {
             continue;
@@ -218,14 +253,19 @@ fn build_named_catalog(
         if name_upper.is_empty() {
             continue;
         }
-        kinds.insert(name_upper.to_ascii_lowercase(), value.clone());
+        selectors
+            .entry(name_upper.to_ascii_lowercase())
+            .or_default()
+            .push((key, value));
     }
     // A `*_TYPE` var nested under another template whose value is no
     // connector kind is that template's field (`PG_SLOT_TYPE=temporary` is
     // `pg`'s `slot_type`), not a template of its own (#789 CLI-138).
-    let candidates: Vec<String> = kinds.keys().cloned().collect();
-    kinds.retain(|name, kind| {
-        known_kinds.contains(&kind.as_str())
+    let candidates: Vec<String> = selectors.keys().cloned().collect();
+    selectors.retain(|name, entries| {
+        entries
+            .iter()
+            .any(|(_, kind)| known_kinds.contains(&kind.as_str()))
             || !candidates
                 .iter()
                 .any(|other| other != name && name.starts_with(&format!("{other}_")))
@@ -235,14 +275,22 @@ fn build_named_catalog(
     // absorb `users_api`'s vars, since `FAUCET_SOURCES_USERS_` is a prefix of
     // `FAUCET_SOURCES_USERS_API_` — the shorter template silently gets the
     // longer one's fields (#146 M17).
-    let scope_prefixes: Vec<String> = kinds
+    let scope_prefixes: Vec<String> = selectors
         .keys()
         .map(|name| format!("{prefix}{}_", name.to_ascii_uppercase()))
         .collect();
 
     // Second sweep: harvest each template's config block.
     let mut out: HashMap<String, ConnectorSpec> = HashMap::new();
-    for (name, kind) in kinds {
+    for (name, mut entries) in selectors {
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        if let [first, second, ..] = entries.as_slice() {
+            return Err(CliError::Config(format!(
+                "conflicting environment variables '{}' and '{}' select named connector template '{name}' — pick one",
+                first.0, second.0
+            )));
+        }
+        let kind = entries[0].1.clone();
         let scope_prefix = format!("{prefix}{}_", name.to_ascii_uppercase());
         // A view of `env` containing only the vars whose longest matching
         // template prefix is THIS template's — i.e. drop any var that also

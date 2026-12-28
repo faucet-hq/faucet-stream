@@ -8,80 +8,42 @@
 //! (`a:id` and `b:id` stay `@a:id` / `@b:id`).
 //!
 //! XML has **no canonical record boundary**, so one is declared
-//! ([`XmlOptions::record_element`](super::XmlOptions)). Selecting the wrong
-//! element yields no records rather than the wrong ones, which is why the
-//! decoder reports the elements it did see.
+//! ([`XmlOptions::record_element`](super::XmlOptions)). A custom selector that
+//! misses in a non-empty document is reported as a source error.
 
 use crate::error::FaucetError;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 /// Parse XML bytes into records.
 ///
-/// `record_element` names the repeated element, matched at any depth. The
-/// default name (`record`) is matched only directly under the root or under
-/// a chain of single (non-repeated) wrapper elements. When no
-/// element of that name exists, the document root's direct children are used instead — right for the
-/// common `<rows><row/>…</rows>` shape without forcing every config to spell it
-/// out, and reported in the error when neither yields anything.
+/// A custom `record_element` selects the outermost matching descendants of
+/// the document root in document order. If none match, a matching root is one
+/// record. A missing match is an error for a non-empty root. The default name
+/// (`record`) uses direct children or a chain of single wrappers, then falls
+/// back to the root's children if they all have one name.
 pub fn decode(bytes: &[u8], record_element: &str) -> Result<Vec<Value>, FaucetError> {
+    if record_element != super::default_record_element() {
+        let (text, encoding) = xml_text(bytes)?;
+        return parse(&text, encoding, Some(record_element)).map(|(_, records)| records);
+    }
+
     let doc = to_json(bytes)?;
-    let mut out = Vec::new();
-    if record_element == super::default_record_element() {
-        // The default name is not a declaration: match it directly under the
-        // root (where the writer puts it) or under a chain of single wrapper
-        // elements (`<export><rows><record/>…`), never inside a repeated
-        // element, so a nested field that happens to be called `record` never
-        // replaces the real rows.
-        if let Some(found) = default_records(&doc, record_element) {
-            collect_value(found, &mut out);
-        }
-    } else {
-        collect(&doc, record_element, &mut out);
+    if let Some(found) = default_records(&doc, record_element) {
+        return Ok(match found {
+            Value::Array(items) => items.clone(),
+            other => vec![other.clone()],
+        });
     }
-    if !out.is_empty() {
-        return Ok(out);
-    }
-    // Fall back to the root's children.
     match root_children(&doc) {
         Some(children) => Ok(children),
-        // An empty document element is zero records, not an error: a sink that
-        // wrote an empty page produces exactly this, and failing the read
-        // would turn "no data" into a pipeline failure.
         None if is_empty_document(&doc) => Ok(Vec::new()),
         None => Err(FaucetError::Source(format!(
             "xml: no <{record_element}> elements, and the document root has no repeated child to \
              use instead — set `xml.record_element` to the element that delimits one record"
         ))),
-    }
-}
-
-/// Every value stored under `key`, at any depth, flattened out of arrays, in
-/// document order.
-fn collect(v: &Value, key: &str, out: &mut Vec<Value>) {
-    enum Work<'a> {
-        Visit(&'a Value),
-        Emit(&'a Value),
-    }
-    let mut pending = vec![Work::Visit(v)];
-    while let Some(work) = pending.pop() {
-        match work {
-            Work::Emit(Value::Array(items)) => out.extend(items.iter().cloned()),
-            Work::Emit(other) => out.push(other.clone()),
-            Work::Visit(Value::Object(map)) => {
-                for (k, child) in map.iter().rev() {
-                    pending.push(if k == key {
-                        Work::Emit(child)
-                    } else {
-                        Work::Visit(child)
-                    });
-                }
-            }
-            Work::Visit(Value::Array(items)) => {
-                pending.extend(items.iter().rev().map(Work::Visit));
-            }
-            Work::Visit(_) => {}
-        }
     }
 }
 
@@ -111,14 +73,6 @@ fn default_records<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
             }
             _ => return None,
         }
-    }
-}
-
-/// `v` as records: an array's items, or `v` itself.
-fn collect_value(v: &Value, out: &mut Vec<Value>) {
-    match v {
-        Value::Array(items) => out.extend(items.iter().cloned()),
-        other => out.push(other.clone()),
     }
 }
 
@@ -166,9 +120,8 @@ pub fn encode(
     record_element: &str,
 ) -> Result<Vec<u8>, FaucetError> {
     for (what, name) in [("root", root_element), ("record", record_element)] {
-        let legal = name.split(':').count() <= 2
-            && name.split(':').all(|p| !p.is_empty() && sanitize(p) == p);
-        if !legal {
+        let mut chars = name.chars();
+        if !chars.next().is_some_and(name_start) || !chars.all(name_char) {
             return Err(FaucetError::Sink(format!(
                 "xml: the {what} element name `{name}` is not a legal XML element name"
             )));
@@ -177,10 +130,10 @@ pub fn encode(
     let mut w = quick_xml::Writer::new(Vec::new());
     w.write_event(Event::Start(BytesStart::new(root_element)))
         .map_err(err)?;
-    for r in records {
+    for (index, r) in records.iter().enumerate() {
         w.write_event(Event::Start(BytesStart::new(record_element)))
             .map_err(err)?;
-        write_value(&mut w, r, record_element)?;
+        write_value(&mut w, r, record_element, index + 1)?;
         w.write_event(Event::End(BytesEnd::new(record_element)))
             .map_err(err)?;
     }
@@ -193,17 +146,24 @@ fn write_value(
     w: &mut quick_xml::Writer<Vec<u8>>,
     v: &Value,
     field: &str,
+    record: usize,
 ) -> Result<(), FaucetError> {
     match v {
         Value::Object(map) => {
+            let mut names = HashSet::with_capacity(map.len());
             for (k, child) in map {
                 let name = sanitize(k);
+                if !names.insert(name.clone()) {
+                    return Err(FaucetError::Sink(format!(
+                        "xml: record {record} has sibling fields with the same XML element name after substitution"
+                    )));
+                }
                 match child {
                     Value::Array(items) => {
                         for item in items {
                             w.write_event(Event::Start(BytesStart::new(&name)))
                                 .map_err(err)?;
-                            write_value(w, item, k)?;
+                            write_value(w, item, k, record)?;
                             w.write_event(Event::End(BytesEnd::new(&name)))
                                 .map_err(err)?;
                         }
@@ -211,7 +171,7 @@ fn write_value(
                     other => {
                         w.write_event(Event::Start(BytesStart::new(&name)))
                             .map_err(err)?;
-                        write_value(w, other, k)?;
+                        write_value(w, other, k, record)?;
                         w.write_event(Event::End(BytesEnd::new(&name)))
                             .map_err(err)?;
                     }
@@ -239,19 +199,32 @@ fn is_xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
 }
 
-/// A field name that is a legal XML element name.
-///
-/// JSON keys can hold spaces, slashes and leading digits; an element name
-/// cannot. Substituting `_` keeps the document well-formed and the mapping
-/// obvious, which beats failing the write on a field the user cannot rename.
+fn name_start(c: char) -> bool {
+    matches!(
+        c,
+        'A'..='Z' | '_' | 'a'..='z'
+            | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
+fn name_char(c: char) -> bool {
+    name_start(c)
+        || matches!(c, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+}
+
 fn sanitize(key: &str) -> String {
+    if key.is_empty() {
+        return "field".into();
+    }
     let mut out = String::with_capacity(key.len());
     for (i, c) in key.chars().enumerate() {
-        let ok = c.is_alphanumeric() || c == '_' || c == '-' || c == '.';
-        let ok = ok && !(i == 0 && (c.is_numeric() || c == '-' || c == '.'));
-        out.push(if ok { c } else { '_' });
+        let legal = if i == 0 { name_start(c) } else { name_char(c) };
+        out.push(if legal { c } else { '_' });
     }
-    if out.is_empty() { "field".into() } else { out }
+    out
 }
 
 /// One open element: its object and its accumulated text.
@@ -263,12 +236,10 @@ fn unbalanced(detail: &str) -> FaucetError {
     ))
 }
 
-fn top<'a>(stack: &'a mut [Frame], detail: &str) -> Result<&'a mut Frame, FaucetError> {
-    stack.last_mut().ok_or_else(|| unbalanced(detail))
-}
-
-fn pop(stack: &mut Vec<Frame>, detail: &str) -> Result<Frame, FaucetError> {
-    stack.pop().ok_or_else(|| unbalanced(detail))
+fn top(stack: &mut [Option<Frame>]) -> Result<&mut Option<Frame>, FaucetError> {
+    stack
+        .last_mut()
+        .ok_or_else(|| unbalanced("missing parent frame"))
 }
 
 fn attrs(e: &BytesStart) -> Result<Map<String, Value>, FaucetError> {
@@ -349,13 +320,73 @@ fn finish(obj: Map<String, Value>, text: String) -> Value {
 /// converter, see [`crate::util::MAX_XML_DEPTH`]).
 pub use crate::util::MAX_XML_DEPTH;
 
+fn encoding_error(detail: &str) -> FaucetError {
+    FaucetError::Source(format!("xml: {detail}"))
+}
+
+fn xml_text(bytes: &[u8]) -> Result<(Cow<'_, str>, Option<&'static str>), FaucetError> {
+    if bytes.starts_with(&[0, 0, 0xFE, 0xFF]) || bytes.starts_with(&[0xFF, 0xFE, 0, 0]) {
+        return Err(encoding_error("UTF-32 is unsupported"));
+    }
+    type ReadUnit = fn([u8; 2]) -> u16;
+    let (payload, read_unit, encoding): (&[u8], ReadUnit, _) = match bytes {
+        [0xFF, 0xFE, payload @ ..] => (payload, u16::from_le_bytes, "UTF-16LE"),
+        [0xFE, 0xFF, payload @ ..] => (payload, u16::from_be_bytes, "UTF-16BE"),
+        _ => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| FaucetError::Source(format!("xml: not UTF-8: {e}")))?;
+            return Ok((Cow::Borrowed(text), None));
+        }
+    };
+    let (units, remainder) = payload.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(encoding_error("UTF-16 input has an incomplete code unit"));
+    }
+    let mut text = String::new();
+    text.try_reserve_exact(units.len() * 3)
+        .map_err(|_| encoding_error("could not allocate a UTF-16 decoding buffer"))?;
+    for ch in char::decode_utf16(units.iter().copied().map(read_unit)) {
+        text.push(ch.map_err(|_| encoding_error("UTF-16 input contains an unpaired surrogate"))?);
+    }
+    Ok((Cow::Owned(text), Some(encoding)))
+}
+
+fn check_encoding(
+    decl: &quick_xml::events::BytesDecl<'_>,
+    encoding: &str,
+) -> Result<(), FaucetError> {
+    if let Some(declared) = decl.encoding() {
+        let declared =
+            declared.map_err(|_| encoding_error("malformed XML encoding declaration"))?;
+        if !declared.eq_ignore_ascii_case("UTF-16") && !declared.eq_ignore_ascii_case(encoding) {
+            return Err(encoding_error(
+                "XML encoding declaration disagrees with the UTF-16 BOM",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Compact XML → JSON.
 pub fn to_json(bytes: &[u8]) -> Result<Value, FaucetError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|e| FaucetError::Source(format!("xml: not UTF-8: {e}")))?;
+    let (text, encoding) = xml_text(bytes)?;
+    parse(&text, encoding, None).map(|(root, _)| Value::Object(root))
+}
+
+fn parse(
+    text: &str,
+    encoding: Option<&str>,
+    selector: Option<&str>,
+) -> Result<(Map<String, Value>, Vec<Value>), FaucetError> {
     let mut reader = quick_xml::Reader::from_str(text);
-    let mut stack: Vec<Frame> = vec![(Map::new(), String::new())];
-    let mut names: Vec<String> = Vec::new();
+    reader.config_mut().expand_empty_elements = true;
+    let mut stack = vec![Some((Map::new(), String::new()))];
+    let mut names = Vec::new();
+    let mut records = Vec::new();
+    let mut selected_depth = None;
+    let mut root_has_children = false;
+    let mut root_nonempty = None;
+    let mut root_matches = false;
 
     loop {
         match reader
@@ -369,39 +400,71 @@ pub fn to_json(bytes: &[u8]) -> Result<Value, FaucetError> {
                         "xml: elements are nested more than {MAX_XML_DEPTH} levels deep"
                     )));
                 }
-                names.push(local(e.name().as_ref()));
-                stack.push((attrs(&e)?, String::new()));
-            }
-            Event::Empty(e) => {
                 let name = local(e.name().as_ref());
-                let val = finish(attrs(&e)?, String::new());
-                let t = top(&mut stack, "element after the document root closed")?;
-                insert_child(&mut t.0, name, val);
+                let depth = names.len() + 1;
+                if selector.is_some() {
+                    if depth == 1 && root_nonempty.is_some() {
+                        return Err(FaucetError::Source(
+                            "xml: multiple document elements".into(),
+                        ));
+                    }
+                    root_has_children |= depth == 2;
+                    if depth > 1 && selected_depth.is_none() && selector == Some(name.as_str()) {
+                        selected_depth = Some(depth);
+                    }
+                }
+                let obj = attrs(&e)?;
+                let retain = selector.is_none() || depth == 1 || selected_depth.is_some();
+                stack.push(retain.then_some((obj, String::new())));
+                names.push(name);
             }
             Event::Text(t) => {
-                top(&mut stack, "text after the document root closed")?
-                    .1
-                    .push_str(&t.xml10_content());
+                if let Some((_, text)) = top(&mut stack)? {
+                    text.push_str(&t.xml10_content());
+                }
             }
             Event::CData(t) => {
-                top(&mut stack, "CDATA after the document root closed")?
-                    .1
-                    .push_str(&t.xml10_content());
+                if let Some((_, text)) = top(&mut stack)? {
+                    text.push_str(&t.xml10_content());
+                }
             }
             Event::GeneralRef(r) => {
-                let s = reference(&r)?;
-                top(&mut stack, "text after the document root closed")?
-                    .1
-                    .push_str(&s);
+                let value = reference(&r)?;
+                if let Some((_, text)) = top(&mut stack)? {
+                    text.push_str(&value);
+                }
             }
             Event::End(_) => {
-                let (obj, text) = pop(&mut stack, "unmatched closing tag")?;
+                let depth = names.len();
                 let name = names
                     .pop()
                     .ok_or_else(|| unbalanced("unmatched closing tag"))?;
-                let val = finish(obj, text);
-                let parent = top(&mut stack, "unmatched closing tag")?;
-                insert_child(&mut parent.0, name, val);
+                let frame = stack
+                    .pop()
+                    .ok_or_else(|| unbalanced("unmatched closing tag"))?;
+                if let Some((obj, text)) = frame {
+                    if depth == 1 && selector.is_some() {
+                        root_matches = selector == Some(name.as_str());
+                        root_nonempty = Some(
+                            root_has_children
+                                || !obj.is_empty()
+                                || !text.trim_matches([' ', '\t', '\r', '\n']).is_empty(),
+                        );
+                    } else {
+                        let val = finish(obj, text);
+                        if selected_depth == Some(depth) {
+                            records.push(val);
+                            selected_depth = None;
+                        } else if let Some((parent, _)) = top(&mut stack)? {
+                            insert_child(parent, name, val);
+                        }
+                    }
+                }
+            }
+            Event::Decl(decl) => {
+                if let Some(encoding) = encoding {
+                    check_encoding(&decl, encoding)?;
+                }
             }
             _ => {}
         }
@@ -411,10 +474,30 @@ pub fn to_json(bytes: &[u8]) -> Result<Value, FaucetError> {
             "xml: document ended inside <{open}> — the input is truncated or not closed"
         )));
     }
-    let (root, _) = stack
-        .pop()
-        .ok_or_else(|| unbalanced("document root closed twice"))?;
-    Ok(Value::Object(root))
+    let Some(Some((root, outside_text))) = stack.pop() else {
+        return Err(unbalanced("document root closed twice"));
+    };
+    if let Some(selector) = selector {
+        let nonempty = root_nonempty
+            .ok_or_else(|| FaucetError::Source("xml: missing document element".into()))?;
+        if !outside_text
+            .trim_matches([' ', '\t', '\r', '\n'])
+            .is_empty()
+        {
+            return Err(FaucetError::Source(
+                "xml: text outside the document element".into(),
+            ));
+        }
+        if records.is_empty() && root_matches {
+            let (document, _) = parse(text, encoding, None)?;
+            records.extend(document.into_values());
+        } else if records.is_empty() && nonempty {
+            return Err(FaucetError::Source(format!(
+                "xml: no <{selector}> descendants of the document root — check `xml.record_element`"
+            )));
+        }
+    }
+    Ok((root, records))
 }
 
 #[cfg(test)]
@@ -550,35 +633,82 @@ mod tests {
         assert!(to_json(&nested(MAX_XML_DEPTH + 1)).is_err());
     }
 
-    fn collect_recursive(v: &Value, key: &str, out: &mut Vec<Value>) {
-        match v {
-            Value::Object(map) => {
-                for (k, child) in map {
-                    if k == key {
-                        match child {
-                            Value::Array(items) => out.extend(items.iter().cloned()),
-                            other => out.push(other.clone()),
-                        }
-                    } else {
-                        collect_recursive(child, key, out);
-                    }
-                }
-            }
-            Value::Array(items) => items.iter().for_each(|i| collect_recursive(i, key, out)),
-            _ => {}
-        }
+    #[test]
+    fn a_custom_selector_keeps_document_order_and_owns_nested_matches() {
+        let xml = br#"<row xmlns:p="urn:rows"><a><row id="1"><row id="nested"/></row></a><b><p:row id="2"/></b><a><row id="3"/><row/></a></row>"#;
+        assert_eq!(
+            decode(xml, "row").expect("decode"),
+            vec![
+                json!({"@id": "1", "row": {"@id": "nested"}}),
+                json!({"@id": "2"}),
+                json!({"@id": "3"}),
+                json!(""),
+            ]
+        );
     }
 
     #[test]
-    fn the_iterative_walk_matches_a_recursive_one() {
-        let xml = br#"<r><row><id>1</id></row><g><row><id>2</id><row><id>2.1</id></row></row><h><row><id>3</id></row></h></g><row><id>4</id></row><z><row><id>5</id></row></z></r>"#;
-        let doc = to_json(xml).expect("json");
-        let mut iterative = Vec::new();
-        collect(&doc, "row", &mut iterative);
-        let mut recursive = Vec::new();
-        collect_recursive(&doc, "row", &mut recursive);
-        assert_eq!(iterative.len(), 5);
-        assert_eq!(iterative, recursive);
+    fn a_custom_selector_uses_a_matching_root_without_matching_descendants() {
+        for (xml, expected) in [
+            (
+                r#"<p:row xmlns:p="urn:rows" id="7"><p:field>a</p:field><field>b</field> text </p:row>"#,
+                json!({"@p": "urn:rows", "@id": "7", "field": ["a", "b"], "#text": "text"}),
+            ),
+            ("<row> some text </row>", json!("some text")),
+            ("<row/>", json!("")),
+            ("<row> \r\n\t </row>", json!("")),
+        ] {
+            assert_eq!(
+                decode(xml.as_bytes(), "row").expect("decode"),
+                vec![expected]
+            );
+        }
+
+        let xml = utf16("<row><id>1</id></row>", true);
+        assert_eq!(
+            decode(&xml, "row").expect("decode"),
+            vec![json!({"id": "1"})]
+        );
+    }
+
+    #[test]
+    fn a_custom_selector_miss_requires_an_empty_root() {
+        for xml in [
+            "<rows><summary>empty export</summary></rows>",
+            "<rows><summary/><totals/></rows>",
+            "<rows count='0'/>",
+            "<rows>text</rows>",
+            "<rows>&#160;</rows>",
+        ] {
+            let err = decode(xml.as_bytes(), "row").expect_err("missing descendant");
+            assert!(matches!(err, FaucetError::Source(_)));
+            assert!(err.to_string().contains("no <row> descendants"), "{err}");
+        }
+        for xml in ["<rows/>", "<rows> \r\n\t </rows>"] {
+            assert!(
+                decode(xml.as_bytes(), "row")
+                    .expect("empty root")
+                    .is_empty()
+            );
+        }
+        assert!(decode(b"", "row").is_err());
+    }
+
+    #[test]
+    fn custom_selection_validates_input_after_a_match() {
+        for xml in [
+            "<rows><row id='1'/>",
+            "<rows><row id='1'/><summary id='1' id='2'/></rows>",
+            "<rows><row id='1'/><summary>&unknown;</summary></rows>",
+            "<rows><row id='1'/></rows><summary/>",
+            "<rows><row id='1'/></rows>trailing text",
+            "<row><id>1</id>",
+            "<row><id>1</id></row><summary/>",
+            "<row/>trailing text",
+        ] {
+            let err = decode(xml.as_bytes(), "row").expect_err("malformed document");
+            assert!(matches!(err, FaucetError::Source(_)), "{err}");
+        }
     }
 
     #[test]
@@ -609,7 +739,6 @@ mod tests {
 
     #[test]
     fn a_self_closing_element_and_cdata_decode() {
-        // `Event::Empty` and `Event::CData` are separate arms from Start/Text.
         let v = to_json(br#"<r><e/><c><![CDATA[raw <>&]]></c><!-- ignored --></r>"#).expect("json");
         assert_eq!(v["r"]["e"], json!(""));
         assert_eq!(v["r"]["c"], json!("raw <>&"));
@@ -626,7 +755,7 @@ mod tests {
     #[test]
     fn a_root_wrapping_a_single_child_still_yields_one_record() {
         // `root_children` has a distinct arm for a lone non-array child.
-        let recs = decode(br#"<rows><row><id>1</id></row></rows>"#, "nope").expect("decode");
+        let recs = decode(br#"<rows><row><id>1</id></row></rows>"#, "record").expect("decode");
         assert_eq!(recs, vec![json!({"id": "1"})]);
     }
 
@@ -689,8 +818,9 @@ mod tests {
             .to_string();
         assert!(err.contains("`note`") && err.contains("U+0001"), "{err}");
         assert!(encode(&[json!({"t": "tab\tand\nnewline é"})], "rs", "r").is_ok());
-        assert!(encode(&[], "ns:rows", "r").is_ok());
-        for bad in ["", "1rows", "a b", "a:b:c", ":r"] {
+        for bad in [
+            "", "1rows", "a b", "ns:rows", "a:b:c", ":r", "x²", "\u{301}a",
+        ] {
             assert!(encode(&[], bad, "r").is_err(), "{bad:?}");
             assert!(encode(&[], "rs", bad).is_err(), "{bad:?}");
         }
@@ -722,6 +852,116 @@ mod tests {
         let s = String::from_utf8(bytes).unwrap();
         assert!(s.contains("<a_b_c>1</a_b_c>"), "{s}");
         assert!(s.contains("<_x>2</_x>"), "{s}");
+    }
+
+    #[test]
+    fn xml_name_character_ranges_apply_to_framing_and_fields() {
+        for valid in ["é", "\u{200C}r", "a\u{301}", "a·b", "\u{10000}"] {
+            assert!(encode(&[], valid, valid).is_ok(), "{valid:?}");
+        }
+        let bytes = encode(&[json!({"x²": "one", "a\u{301}": "two"})], "rs", "r").expect("encode");
+        assert_eq!(
+            decode(&bytes, "r").expect("decode"),
+            vec![json!({"x_": "one", "a\u{301}": "two"})]
+        );
+    }
+
+    #[test]
+    fn colliding_xml_field_names_fail_with_a_scoped_error() {
+        for record in [
+            json!({"customer id": "one", "customer_id": "two"}),
+            json!({"nested": [{"customer id": "one", "customer_id": "two"}]}),
+            json!({"": "one", "field": "two"}),
+            json!({"x²": "one", "x_": "two"}),
+            json!({"customer id": [], "customer_id": "two"}),
+        ] {
+            let err = encode(&[json!({"id": "first"}), record], "rows", "row")
+                .expect_err("colliding fields");
+            assert!(matches!(err, FaucetError::Sink(_)));
+            let message = err.to_string();
+            assert!(message.contains("record 2 has sibling fields"), "{message}");
+            assert!(!message.contains("customer"), "{message}");
+        }
+        let bytes = encode(
+            &[json!({"a": {"customer id": "one"}, "b": {"customer_id": "two"}})],
+            "rows",
+            "row",
+        )
+        .expect("independent objects");
+        assert_eq!(
+            decode(&bytes, "row").expect("decode"),
+            vec![json!({"a": {"customer_id": "one"}, "b": {"customer_id": "two"}})]
+        );
+    }
+
+    fn utf16(text: &str, little_endian: bool) -> Vec<u8> {
+        let mut bytes = if little_endian {
+            vec![0xFF, 0xFE]
+        } else {
+            vec![0xFE, 0xFF]
+        };
+        for unit in text.encode_utf16() {
+            bytes.extend(if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
+        }
+        bytes
+    }
+
+    #[test]
+    fn bom_marked_utf16_uses_the_same_mapping_as_utf8() {
+        let body = r#"<rows><row label="café">あ😀 &amp; data</row></rows>"#;
+        let expected = vec![json!({"@label": "café", "#text": "あ😀 & data"})];
+        for (little_endian, endian_encoding) in [(true, "utf-16le"), (false, "utf-16be")] {
+            for declaration in [
+                String::new(),
+                r#"<?xml version="1.0" encoding="UTF-16"?>"#.to_owned(),
+                format!(r#"<?xml version="1.0" encoding="{endian_encoding}"?>"#),
+            ] {
+                let bytes = utf16(&format!("{declaration}{body}"), little_endian);
+                assert_eq!(decode(&bytes, "row").unwrap(), expected);
+                assert_eq!(to_json(&bytes).unwrap(), to_json(body.as_bytes()).unwrap());
+            }
+        }
+        let bom_utf8 = format!("\u{FEFF}{body}");
+        assert_eq!(decode(bom_utf8.as_bytes(), "row").unwrap(), expected);
+    }
+
+    #[test]
+    fn utf16_refuses_incomplete_units_invalid_surrogates_and_encoding_mismatches() {
+        let mut odd = utf16("<rows/>", true);
+        odd.push(0);
+        let mut surrogate = utf16("<rows/>", false);
+        surrogate.extend(0xD800u16.to_be_bytes());
+        let contradictory = utf16(r#"<?xml version="1.0" encoding="UTF-8"?><rows/>"#, true);
+        let wrong_endian = utf16(r#"<?xml version="1.0" encoding="UTF-16BE"?><rows/>"#, true);
+        let malformed = utf16(r#"<?xml version="1.0" encoding=UTF-16?><rows/>"#, false);
+        for (bytes, expected) in [
+            (odd, "incomplete code unit"),
+            (surrogate, "unpaired surrogate"),
+            (contradictory, "disagrees with the UTF-16 BOM"),
+            (wrong_endian, "disagrees with the UTF-16 BOM"),
+            (malformed, "malformed XML encoding declaration"),
+            (vec![0xFF, 0xFE, 0, 0], "UTF-32 is unsupported"),
+        ] {
+            let err = to_json(&bytes).expect_err("invalid encoding");
+            assert!(matches!(err, FaucetError::Source(_)));
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn self_closing_elements_count_toward_the_depth_limit() {
+        let depth = MAX_XML_DEPTH - 1;
+        let xml = format!("{}<leaf/>{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        assert_eq!(decode(xml.as_bytes(), "leaf").unwrap(), vec![json!("")]);
+
+        let depth = MAX_XML_DEPTH;
+        let xml = format!("{}<leaf/>{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        let err = decode(xml.as_bytes(), "leaf").expect_err("too deep");
+        assert!(err.to_string().contains("nested more than"), "{err}");
     }
 
     #[test]

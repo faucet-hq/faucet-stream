@@ -42,10 +42,12 @@ Each case needs `name`, `input`, `expect`, and exactly one of:
   file). The case runs that config's transform chain, `quality:` checks, and
   `contract:` against the fixtures. The configured source and sink are **never
   built or contacted** — fixtures replace the source and an in-memory capture
-  replaces the sink (a `dlq:` block's sink is likewise replaced by an
-  in-memory capture, and quarantine works in tests even without one).
+  replaces the sink. A file-backed case goes through config expansion, so
+  quarantine requires a `pipeline.dlq:` block. An in-memory capture replaces
+  its configured DLQ sink.
 - **`pipeline:`** — the same logic inline, for testing a transform chain or
-  contract in isolation:
+  contract in isolation. Inline cases always have a DLQ capture and can
+  assert quarantine directly:
 
   ```yaml
   - name: flatten then stamp
@@ -70,6 +72,7 @@ Each case needs `name`, `input`, `expect`, and exactly one of:
 | `name` | Unique case name (also the `--filter` target). |
 | `config` / `pipeline` | What to test — a config file or inline logic (exactly one). |
 | `row` | Matrix row id to test when `config` expands to several invocations. The error lists available ids when omitted ambiguously. Row-level transform overrides apply, exactly as in `faucet run`. |
+| `params` | Map of typed run parameter values for a referenced `config`. The config declares their types, defaults and secret status. |
 | `input` | Inline record array, **or** a path (relative to the spec) to a `.jsonl` / `.ndjson` (one record per line), `.json`, `.yaml` / `.yml` (top-level array) fixture file. |
 | `page_size` | Chunk fixtures into pages of N records. Default `0` = one page (like `batch_size: 0`). Set it to exercise per-page semantics — batch quality checks and aggregating SQL transforms operate per page. |
 | `clock` | Fixed `${now.*}` clock for the case (RFC 3339 or `YYYY-MM-DD`). Overrides `--clock`; default is process start. Pin it whenever the pipeline stamps `${now.*}` so the case is deterministic. |
@@ -122,9 +125,10 @@ what a test observes is what production does for the same records:
   contract block. `${env:VAR}` / `${file:…}` interpolation and `--profile`
   overlays work as usual.
 
-Note: `${now.*}` tokens resolve in source/sink configs (untested here) and in
-**inline** test transforms; a config file's transform chain cannot contain
-them (`faucet run` rejects that too).
+Both inline transforms and transforms from a referenced config resolve
+`${now.*}` using the case clock. The runner reports case setup failures in the
+same checklist or JSON report as assertion failures and continues with later
+cases. Use `expect.error` to assert errors from the pipeline run itself.
 
 ## CI recipe
 

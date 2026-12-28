@@ -7,7 +7,7 @@ mod common;
 use aws_sdk_dynamodb::types::ScalarAttributeType;
 use common::{config, create_table, item, n, put_items, s, start};
 use faucet_conformance::{
-    assert_batch_size_zero_single_page, assert_bookmark_roundtrip, assert_bounded_memory,
+    assert_batch_size_zero_single_page, assert_bookmark_resume_records, assert_bounded_memory,
     assert_config_schema_valid_value, assert_connector_name_nonempty, assert_discover_roundtrips,
     assert_errors_not_panics, assert_preflight_check_wellformed, merge_config_patch,
 };
@@ -87,7 +87,7 @@ async fn conformance_streams_bookmark_roundtrip() {
     cfg.batch_size = 100;
     let source = DynamoDbSource::new(cfg).await.unwrap();
     assert_preflight_check_wellformed(&source, &faucet_core::check::CheckContext::default()).await;
-    assert_bookmark_roundtrip(&source).await;
+    assert_bookmark_resume_records(&source, &[]).await;
 }
 
 /// The static descriptor answers exactly what the built source declares (RFC 0013).

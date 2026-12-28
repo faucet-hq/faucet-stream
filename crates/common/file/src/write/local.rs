@@ -4,9 +4,14 @@
 //! the caller's future stops waiting on it.
 
 use super::backend::{Area, SideCreate, StorageBackend};
-use super::layout::{NameTemplate, TMP_SUFFIX, io_err, tmp_path};
+use super::layout::{COMMIT_LEDGER_SUFFIX, NameTemplate, TMP_SUFFIX, io_err, tmp_path};
+#[cfg(unix)]
+use super::lock::ExecutionFence;
+use super::lock::ExecutionFenceAttempt;
 use faucet_core::FaucetError;
 use std::path::{Path, PathBuf};
+
+const EXECUTION_FENCE_FILE: &str = ".execution-fence";
 
 /// Files in one local directory; overwrite runs keep their files in a hidden
 /// swap directory inside it.
@@ -116,6 +121,13 @@ impl LocalBackend {
         self.run_swap.get().unwrap_or(&self.swap)
     }
 
+    fn swap_run_dir(&self, run: Option<&str>) -> Result<PathBuf, FaucetError> {
+        if let Some(token) = run {
+            faucet_core::idempotency::check_overwrite_run_token(token)?;
+        }
+        Ok(self.dir.join(self.template.swap_run_dir_name(run)))
+    }
+
     fn area(&self, area: Area) -> &Path {
         match area {
             Area::Destination => &self.dir,
@@ -125,6 +137,25 @@ impl LocalBackend {
 
     fn path(&self, area: Area, name: &str) -> PathBuf {
         self.area(area).join(name)
+    }
+
+    async fn fs<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> Result<T, FaucetError> + Send + 'static,
+    ) -> Result<T, FaucetError> {
+        #[cfg(unix)]
+        if let Some(fence) = ExecutionFence::current() {
+            let dir = self.dir.clone();
+            let lock_path = self.side_dir().join(EXECUTION_FENCE_FILE);
+            return fs(move || {
+                fence.check_family(&dir, &lock_path)?;
+                let result = f();
+                drop(fence);
+                result
+            })
+            .await;
+        }
+        fs(f).await
     }
 }
 
@@ -137,26 +168,211 @@ async fn fs<T: Send + 'static>(
     })?
 }
 
-/// Fsync `dir`, so a rename or delete in it survives a crash. Best effort; a
-/// no-op off Unix.
-fn sync_directory(dir: &Path) {
+fn sync_directory(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    if let Ok(d) = std::fs::File::open(if dir.as_os_str().is_empty() {
+    return std::fs::File::open(if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         dir
-    }) {
-        let _ = d.sync_all();
-    }
+    })?
+    .sync_all();
+
     #[cfg(not(unix))]
-    let _ = dir;
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
-/// Fsync the directory holding `path`.
-fn sync_parent(path: &Path) {
-    if let Some(dir) = path.parent() {
-        sync_directory(dir);
+fn parent(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new("."))
+}
+
+fn sync_file(path: &Path) -> Result<(), FaucetError> {
+    std::fs::File::open(path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| io_err("syncing", path, e))
+}
+
+#[derive(Debug)]
+struct UncertainRename(FaucetError);
+
+impl std::fmt::Display for UncertainRename {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
     }
+}
+
+impl std::error::Error for UncertainRename {}
+
+pub(crate) fn rename_outcome_uncertain(error: &FaucetError) -> bool {
+    matches!(error, FaucetError::Custom(error) if error.is::<UncertainRename>())
+}
+
+fn sync_existing_ancestor(dir: &Path) -> std::io::Result<()> {
+    let mut result = sync_directory(dir);
+    for ancestor in dir.ancestors().skip(1) {
+        if !result
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            break;
+        }
+        result = sync_directory(ancestor);
+    }
+    result
+}
+
+fn rename_durably(
+    from: &Path,
+    to: &Path,
+    mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), FaucetError> {
+    sync_file(from)?;
+    std::fs::rename(from, to).map_err(|e| io_err("renaming into place", to, e))?;
+    let destination = parent(to);
+    let source = parent(from);
+    let mut post_rename = || {
+        sync(destination)
+            .map_err(|e| io_err("syncing destination directory after rename", destination, e))?;
+        if source != destination {
+            sync(source).map_err(|e| io_err("syncing source directory after rename", source, e))?;
+        }
+        Ok(())
+    };
+    post_rename().map_err(|e| FaucetError::Custom(Box::new(UncertainRename(e))))
+}
+
+fn create_durable_side_file(
+    path: &Path,
+    text: &str,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<SideCreate, FaucetError> {
+    use std::io::Write as _;
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(SideCreate::Exists),
+        Err(e) => return Err(io_err("creating", path, e)),
+    };
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io_err("writing", path, e))?;
+    let dir = parent(path);
+    sync(dir).map_err(|e| io_err("syncing side-file directory after create", dir, e))?;
+    Ok(SideCreate::Created)
+}
+
+fn remove_durable_file(
+    path: &Path,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), FaucetError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err("removing earlier output", path, e)),
+    }
+    let dir = parent(path);
+    sync(dir).map_err(|e| io_err("syncing directory after deletion", dir, e))
+}
+
+fn remove_swap_file(
+    path: &Path,
+    swap: &Path,
+    mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), FaucetError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err("removing earlier output", path, e)),
+    }
+    match std::fs::remove_dir(swap) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => match sync(swap) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(io_err(
+                    "syncing overwrite swap directory after deletion",
+                    swap,
+                    e,
+                ));
+            }
+        },
+        Err(e) => return Err(io_err("removing empty overwrite swap area", swap, e)),
+    }
+    let dir = parent(swap);
+    sync(dir).map_err(|e| io_err("syncing destination after swap directory removal", dir, e))
+}
+
+fn remove_swap_directory(
+    swap: &Path,
+    sync: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), FaucetError> {
+    match std::fs::remove_dir_all(swap) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err("removing an overwrite swap area", swap, e)),
+    }
+    let dir = parent(swap);
+    sync(dir).map_err(|e| io_err("syncing destination after swap directory removal", dir, e))
+}
+
+fn prepare_directory(
+    dir: &Path,
+    create: bool,
+    sync: impl FnOnce(&Path) -> Result<(), FaucetError>,
+) -> Result<bool, FaucetError> {
+    let existed = dir.is_dir();
+    if !existed {
+        if !create {
+            return Err(FaucetError::Sink(format!(
+                "file sink: directory '{}' does not exist and `create_dirs` is off",
+                dir.display()
+            )));
+        }
+        std::fs::create_dir_all(dir).map_err(|e| io_err("creating directory", dir, e))?;
+    }
+    sync(dir)?;
+    Ok(existed)
+}
+
+fn sync_prepared_directory(dir: &Path) -> Result<(), FaucetError> {
+    #[cfg(unix)]
+    sync_prepared_ancestors(dir, |path| std::fs::File::open(path)?.sync_all())?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_prepared_ancestors(
+    dir: &Path,
+    mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), FaucetError> {
+    let absolute = std::path::absolute(dir)
+        .map_err(|e| io_err("resolving directory for preparation", dir, e))?;
+    let mut synced = std::collections::HashSet::new();
+    // Resolve each prefix because a symlink or `..` can leave the final directory's ancestry.
+    for prefix in absolute.ancestors() {
+        let resolved = prefix
+            .canonicalize()
+            .map_err(|e| io_err("resolving directory for preparation", prefix, e))?;
+        for parent in resolved.ancestors() {
+            if !synced.insert(parent.to_path_buf()) {
+                break;
+            }
+            sync(parent).map_err(|e| io_err("syncing directory for preparation", parent, e))?;
+        }
+        if prefix == resolved.as_path() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Write `bytes` to a new file at `path`, fsynced. Whatever is at `path`
@@ -187,6 +403,87 @@ fn refuse_linked_dir(dir: &Path) -> Result<(), FaucetError> {
     }
 }
 
+fn check_swap_directory(dir: &Path) -> Result<(), FaucetError> {
+    if dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(COMMIT_LEDGER_SUFFIX))
+    {
+        return Err(FaucetError::Sink(format!(
+            "file sink: overwrite swap area '{}' conflicts with a commit ledger",
+            dir.display()
+        )));
+    }
+    refuse_linked_dir(dir)
+}
+
+fn check_side_file_name(name: &str, operation: &str) -> Result<(), FaucetError> {
+    if Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
+        || name.eq_ignore_ascii_case(EXECUTION_FENCE_FILE)
+    {
+        return Err(FaucetError::Sink(format!(
+            "file sink: {operation} side file: invalid or reserved name '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_execution_fence(path: &Path) -> Result<std::fs::File, FaucetError> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt as _;
+
+    match std::fs::File::create_new(path) {
+        Ok(file) => Ok(file),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|e| io_err("checking the execution fence", path, e))?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(FaucetError::Sink(format!(
+                    "file sink: execution fence '{}' must be a regular file with one link",
+                    path.display()
+                )));
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map_err(|e| io_err("opening the execution fence", path, e))
+        }
+        Err(e) => Err(io_err("creating the execution fence", path, e)),
+    }
+}
+
+fn read_recovery_text(dir: &Path, path: &Path, op: &str) -> Result<Option<String>, FaucetError> {
+    refuse_linked_dir(dir)?;
+    faucet_core::path_guard::check(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| io_err(op, path, e)),
+        Ok(_) => Err(FaucetError::Sink(format!(
+            "file sink: {op}: '{}' is not a regular file",
+            path.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err(op, path, e)),
+    }
+}
+
+fn read_durable_commit_record(
+    dir: &Path,
+    path: &Path,
+    mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<Option<String>, FaucetError> {
+    let record = read_recovery_text(dir, path, "reading the overwrite commit ledger")?;
+    if record.is_some() {
+        sync(dir).map_err(|e| io_err("syncing the overwrite commit ledger directory", dir, e))?;
+        let output = parent(dir);
+        sync(output)
+            .map_err(|e| io_err("syncing the overwrite commit ledger parent", output, e))?;
+    }
+    Ok(record)
+}
+
 /// Remove the scratch files of `template` a crashed run left in `dir`.
 fn remove_stale_scratch(dir: &Path, template: &NameTemplate) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -213,36 +510,101 @@ impl StorageBackend for LocalBackend {
         Some(self.path(area, name))
     }
 
-    fn scratch_path(&self, area: Area, name: &str) -> PathBuf {
-        match area {
-            Area::Destination => tmp_path(&self.scratch.dir.join(name), TMP_SUFFIX),
-            Area::Swap => tmp_path(&self.path(area, name), TMP_SUFFIX),
+    fn requires_execution_fence(&self) -> bool {
+        true
+    }
+
+    async fn try_execution_fence(&self) -> Result<ExecutionFenceAttempt, FaucetError> {
+        #[cfg(unix)]
+        {
+            let dir = self.dir.clone();
+            let create_dirs = self.create_dirs;
+            let ledger_name = self.template.commit_ledger_dir_name();
+            let ledger = dir.join(&ledger_name);
+            let lock_name = PathBuf::from(ledger_name).join(EXECUTION_FENCE_FILE);
+            let lock_path = dir.join(&lock_name);
+            fs(move || {
+                faucet_core::path_guard::check(&dir)?;
+                let directory = match std::fs::File::open(&dir) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_dirs => {
+                        std::fs::create_dir_all(&dir)
+                            .map_err(|e| io_err("creating the fenced directory", &dir, e))?;
+                        std::fs::File::open(&dir)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(FaucetError::Sink(format!(
+                            "file sink: directory '{}' is missing (create_dirs is false)",
+                            dir.display()
+                        )));
+                    }
+                    other => other,
+                }
+                .map_err(|e| io_err("opening the directory for locking", &dir, e))?;
+                if !directory
+                    .metadata()
+                    .map_err(|e| io_err("checking the directory for locking", &dir, e))?
+                    .is_dir()
+                {
+                    return Err(FaucetError::Sink(format!(
+                        "file sink: '{}' is not a directory",
+                        dir.display()
+                    )));
+                }
+                faucet_core::path_guard::check(&ledger)?;
+                refuse_linked_dir(&ledger)?;
+                match std::fs::create_dir(&ledger) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(io_err("creating the fence's commit ledger", &ledger, e)),
+                }
+                refuse_linked_dir(&ledger)?;
+                faucet_core::path_guard::check(&lock_path)?;
+                let file = open_execution_fence(&lock_path)?;
+                match file.try_lock() {
+                    Ok(()) => {
+                        let fence = ExecutionFence::from_locked_file(directory, file, lock_name)
+                            .map_err(|e| {
+                                io_err("identifying the execution fence", &lock_path, e)
+                            })?;
+                        fence.check_directory(&dir)?;
+                        Ok(ExecutionFenceAttempt::Held(fence))
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => Ok(ExecutionFenceAttempt::Busy),
+                    Err(std::fs::TryLockError::Error(e)) => {
+                        Err(io_err("locking the output family", &lock_path, e))
+                    }
+                }
+            })
+            .await
         }
+        #[cfg(not(unix))]
+        Err(FaucetError::Sink(
+            "file sink: local execution fencing is unsupported on this platform".into(),
+        ))
+    }
+
+    fn scratch_path(&self, area: Area, name: &str) -> PathBuf {
+        if area == Area::Swap && self.template.part_of(name).is_none() {
+            return tmp_path(&self.path(area, name), TMP_SUFFIX);
+        }
+        tmp_path(&self.scratch.dir.join(name), TMP_SUFFIX)
     }
 
     async fn prepare(&self, area: Area) -> Result<(), FaucetError> {
         let dir = self.area(area).to_path_buf();
         let template = self.template.clone();
         let create = area == Area::Swap || self.create_dirs;
-        let scratch = (area == Area::Destination).then(|| self.scratch.clone());
-        fs(move || {
+        let scratch = self.scratch.clone();
+        let destination = self.dir.clone();
+        self.fs(move || {
             faucet_core::path_guard::check(&dir)?;
             if area == Area::Swap {
-                refuse_linked_dir(&dir)?;
+                check_swap_directory(&dir)?;
             }
-            if dir.is_dir() {
+            if prepare_directory(&dir, create, sync_prepared_directory)? {
                 remove_stale_scratch(&dir, &template);
-            } else if !create {
-                return Err(FaucetError::Sink(format!(
-                    "file sink: directory '{}' does not exist and `create_dirs` is off",
-                    dir.display()
-                )));
-            } else {
-                std::fs::create_dir_all(&dir).map_err(|e| io_err("creating directory", &dir, e))?;
             }
-            if let Some(scratch) = scratch {
-                scratch.make(&dir, &template)?;
-            }
+            scratch.make(&destination, &template)?;
             Ok(())
         })
         .await
@@ -250,7 +612,10 @@ impl StorageBackend for LocalBackend {
 
     async fn list(&self, area: Area) -> Result<Vec<String>, FaucetError> {
         let dir = self.area(area).to_path_buf();
-        fs(move || {
+        self.fs(move || {
+            if area == Area::Swap {
+                check_swap_directory(&dir)?;
+            }
             let entries = match std::fs::read_dir(&dir) {
                 Ok(e) => e,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -263,8 +628,15 @@ impl StorageBackend for LocalBackend {
                     .file_type()
                     .map_err(|e| io_err("listing", &entry.path(), e))?
                     .is_file();
-                if is_file && let Some(name) = entry.file_name().to_str() {
-                    out.push(name.to_string());
+                match (is_file, entry.file_name().to_str()) {
+                    (true, Some(name)) => out.push(name.to_owned()),
+                    _ if area == Area::Swap => {
+                        return Err(FaucetError::Sink(format!(
+                            "file sink: invalid entry in overwrite swap area '{}'",
+                            dir.display()
+                        )));
+                    }
+                    _ => {}
                 }
             }
             Ok(out)
@@ -274,13 +646,14 @@ impl StorageBackend for LocalBackend {
 
     async fn exists(&self, area: Area, name: &str) -> Result<bool, FaucetError> {
         let path = self.path(area, name);
-        fs(move || path.try_exists().map_err(|e| io_err("checking", &path, e))).await
+        self.fs(move || path.try_exists().map_err(|e| io_err("checking", &path, e)))
+            .await
     }
 
     async fn fetch(&self, area: Area, name: &str, to: &Path) -> Result<(), FaucetError> {
         let from = self.path(area, name);
         let to = to.to_path_buf();
-        fs(move || {
+        self.fs(move || {
             std::fs::copy(&from, &to)
                 .map(|_| ())
                 .map_err(|e| io_err("copying", &from, e))
@@ -291,15 +664,13 @@ impl StorageBackend for LocalBackend {
     async fn publish(&self, scratch: &Path, area: Area, name: &str) -> Result<(), FaucetError> {
         let dest = self.path(area, name);
         let scratch = scratch.to_path_buf();
-        fs(move || {
+        let swap = (area == Area::Swap).then(|| self.swap_dir().to_path_buf());
+        self.fs(move || {
+            if let Some(swap) = swap {
+                check_swap_directory(&swap)?;
+            }
             faucet_core::path_guard::check(&dest)?;
-            std::fs::File::open(&scratch)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| io_err("syncing", &scratch, e))?;
-            std::fs::rename(&scratch, &dest)
-                .map_err(|e| io_err("renaming into place", &dest, e))?;
-            sync_parent(&dest);
-            Ok(())
+            rename_durably(&scratch, &dest, sync_directory)
         })
         .await
     }
@@ -307,18 +678,12 @@ impl StorageBackend for LocalBackend {
     async fn delete(&self, area: Area, name: &str) -> Result<(), FaucetError> {
         let path = self.path(area, name);
         let swap = (area == Area::Swap).then(|| self.swap_dir().to_path_buf());
-        fs(move || {
-            match std::fs::remove_file(&path) {
-                Ok(()) => sync_parent(&path),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(io_err("removing earlier output", &path, e)),
+        self.fs(move || {
+            if let Some(swap) = swap {
+                check_swap_directory(&swap)?;
+                return remove_swap_file(&path, &swap, sync_directory);
             }
-            if let Some(dir) = swap
-                && std::fs::remove_dir(&dir).is_ok()
-            {
-                sync_parent(&dir);
-            }
-            Ok(())
+            remove_durable_file(&path, sync_existing_ancestor)
         })
         .await
     }
@@ -337,34 +702,56 @@ impl StorageBackend for LocalBackend {
     async fn swap_runs(&self) -> Result<Vec<String>, FaucetError> {
         let dir = self.dir.clone();
         let template = self.template.clone();
-        fs(move || {
+        self.fs(move || {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(e) => e,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
                 Err(e) => return Err(io_err("listing", &dir, e)),
             };
-            Ok(entries
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .filter_map(|e| {
-                    e.file_name()
-                        .to_str()
-                        .and_then(|n| template.swap_run_token(n))
-                })
-                .collect())
+            let mut runs = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|e| io_err("listing", &dir, e))?;
+                let name = entry.file_name();
+                let Some(token) = name.to_str().and_then(|name| template.swap_run_token(name))
+                else {
+                    continue;
+                };
+                if !entry
+                    .file_type()
+                    .map_err(|e| io_err("listing", &entry.path(), e))?
+                    .is_dir()
+                {
+                    return Err(FaucetError::Sink(format!(
+                        "file sink: invalid overwrite swap area '{}'",
+                        entry.path().display()
+                    )));
+                }
+                runs.push(token);
+            }
+            Ok(runs)
         })
         .await
     }
 
     async fn drop_swap_run(&self, run: Option<&str>) -> Result<(), FaucetError> {
-        let dir = self.dir.join(self.template.swap_run_dir_name(run));
-        fs(move || match std::fs::remove_dir_all(&dir) {
-            Ok(()) => {
-                sync_parent(&dir);
-                Ok(())
+        let dir = self.swap_run_dir(run)?;
+        self.fs(move || {
+            check_swap_directory(&dir)?;
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {
+                    remove_durable_file(&dir.join(super::SWAP_MARKER), sync_existing_ancestor)?;
+                }
+                Ok(_) => {
+                    return Err(io_err(
+                        "removing an overwrite swap area",
+                        &dir,
+                        std::io::ErrorKind::NotADirectory.into(),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err("reading an overwrite swap area", &dir, e)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(io_err("removing an overwrite swap area", &dir, e)),
+            remove_swap_directory(&dir, sync_directory)
         })
         .await
     }
@@ -374,23 +761,18 @@ impl StorageBackend for LocalBackend {
         run: Option<&str>,
         name: &str,
     ) -> Result<Option<String>, FaucetError> {
-        let path = self
-            .dir
-            .join(self.template.swap_run_dir_name(run))
-            .join(name);
-        fs(move || match std::fs::read_to_string(&path) {
-            Ok(text) => Ok(Some(text)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io_err("reading the overwrite marker", &path, e)),
+        let dir = self.swap_run_dir(run)?;
+        let path = dir.join(name);
+        self.fs(move || {
+            check_swap_directory(&dir)?;
+            read_recovery_text(&dir, &path, "reading the overwrite marker")
         })
         .await
     }
 
     async fn list_swap_run(&self, run: Option<&str>) -> Result<Vec<String>, FaucetError> {
         let view = Self {
-            run_swap: std::sync::OnceLock::from(
-                self.dir.join(self.template.swap_run_dir_name(run)),
-            ),
+            run_swap: std::sync::OnceLock::from(self.swap_run_dir(run)?),
             ..self.clone()
         };
         view.list(Area::Swap).await
@@ -401,61 +783,39 @@ impl StorageBackend for LocalBackend {
         run: Option<&str>,
         name: &str,
     ) -> Result<(), FaucetError> {
-        let from = self
-            .dir
-            .join(self.template.swap_run_dir_name(run))
-            .join(name);
+        let dir = self.swap_run_dir(run)?;
+        let from = dir.join(name);
         let dest = self.path(Area::Destination, name);
-        fs(move || {
+        self.fs(move || {
+            check_swap_directory(&dir)?;
             faucet_core::path_guard::check(&dest)?;
-            match std::fs::rename(&from, &dest) {
-                Ok(()) => {
-                    sync_parent(&dest);
-                    Ok(())
-                }
-                // Another begin finished this move first.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && dest.exists() => Ok(()),
-                Err(e) => Err(io_err("moving into place", &dest, e)),
-            }
+            rename_durably(&from, &dest, sync_directory)
         })
         .await
     }
 
     async fn create_side_file(&self, name: &str, text: &str) -> Result<SideCreate, FaucetError> {
+        check_side_file_name(name, "creating")?;
         let dir = self.side_dir();
-        let text = text.to_string();
-        let name = name.to_string();
-        fs(move || {
-            use std::io::Write as _;
+        let text = text.to_owned();
+        let path = dir.join(name);
+        self.fs(move || {
             faucet_core::path_guard::check(&dir)?;
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| io_err("creating the side-file directory", &dir, e))?;
             refuse_linked_dir(&dir)?;
-            let path = dir.join(&name);
+            prepare_directory(&dir, true, sync_prepared_directory)?;
             faucet_core::path_guard::check(&path)?;
-            let mut f = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Ok(SideCreate::Exists);
-                }
-                Err(e) => return Err(io_err("creating", &path, e)),
-            };
-            f.write_all(text.as_bytes())
-                .and_then(|()| f.sync_all())
-                .map_err(|e| io_err("writing", &path, e))?;
-            sync_parent(&path);
-            Ok(SideCreate::Created)
+            create_durable_side_file(&path, &text, sync_directory)
         })
         .await
     }
 
+    fn can_confirm_side_create_error(&self) -> bool {
+        false
+    }
+
     async fn read_side_file(&self, name: &str) -> Result<Option<String>, FaucetError> {
         let path = self.side_dir().join(name);
-        fs(move || match std::fs::read_to_string(&path) {
+        self.fs(move || match std::fs::read_to_string(&path) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io_err("reading", &path, e)),
@@ -464,14 +824,14 @@ impl StorageBackend for LocalBackend {
     }
 
     async fn write_side_file(&self, name: &str, text: &str) -> Result<(), FaucetError> {
+        check_side_file_name(name, "writing")?;
         let dir = self.side_dir();
         let text = text.to_string();
         let name = name.to_string();
-        fs(move || {
+        self.fs(move || {
             faucet_core::path_guard::check(&dir)?;
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| io_err("creating the side-file directory", &dir, e))?;
             refuse_linked_dir(&dir)?;
+            prepare_directory(&dir, true, sync_prepared_directory)?;
             let path = dir.join(&name);
             let tmp = dir.join(format!(
                 ".{name}.{}.tmp",
@@ -480,25 +840,22 @@ impl StorageBackend for LocalBackend {
             faucet_core::path_guard::check(&tmp)?;
             faucet_core::path_guard::check(&path)?;
             write_fresh(&tmp, text.as_bytes()).map_err(|e| io_err("writing", &tmp, e))?;
-            if let Err(e) = std::fs::rename(&tmp, &path) {
+            let result = rename_durably(&tmp, &path, sync_directory);
+            if result.is_err() {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(io_err("writing", &path, e));
             }
-            sync_parent(&path);
-            Ok(())
+            result
         })
         .await
     }
 
     async fn delete_side_file(&self, name: &str) -> Result<(), FaucetError> {
-        let path = self.side_dir().join(name);
-        fs(move || match std::fs::remove_file(&path) {
-            Ok(()) => {
-                sync_parent(&path);
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(io_err("removing", &path, e)),
+        check_side_file_name(name, "removing")?;
+        let dir = self.side_dir();
+        let path = dir.join(name);
+        self.fs(move || {
+            refuse_linked_dir(&dir)?;
+            remove_durable_file(&path, sync_existing_ancestor)
         })
         .await
     }
@@ -506,23 +863,33 @@ impl StorageBackend for LocalBackend {
     async fn list_side_files(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
         let dir = self.side_dir();
         let prefix = prefix.to_string();
-        fs(move || {
+        self.fs(move || {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(e) => e,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
                 Err(e) => return Err(io_err("listing", &dir, e)),
             };
-            Ok(entries
-                .flatten()
-                .filter_map(|e| e.file_name().to_str().map(str::to_string))
-                .filter(|n| n.starts_with(&prefix) && !n.starts_with('.'))
-                .collect())
+            let mut names = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|e| io_err("listing", &dir, e))?;
+                let name = entry.file_name();
+                if let Some(name) = name.to_str()
+                    && name.starts_with(&prefix)
+                    && !name.starts_with('.')
+                {
+                    names.push(name.to_owned());
+                }
+            }
+            Ok(names)
         })
         .await
     }
 
     async fn read_commit_record(&self) -> Result<Option<String>, FaucetError> {
-        self.read_side_file(super::layout::COMMIT_LEDGER_FILE).await
+        let dir = self.side_dir();
+        let path = dir.join(super::layout::COMMIT_LEDGER_FILE);
+        self.fs(move || read_durable_commit_record(&dir, &path, sync_directory))
+            .await
     }
 
     async fn write_commit_record(&self, text: &str) -> Result<(), FaucetError> {
@@ -530,14 +897,23 @@ impl StorageBackend for LocalBackend {
             .await
     }
 
+    async fn sync_destination(&self) -> Result<(), FaucetError> {
+        let dir = self.dir.clone();
+        self.fs(move || {
+            sync_existing_ancestor(&dir)
+                .map_err(|e| io_err("syncing destination directory", &dir, e))
+        })
+        .await
+    }
+
     async fn promote(&self, name: &str) -> Result<(), FaucetError> {
-        let from = self.path(Area::Swap, name);
+        let dir = self.swap_dir().to_path_buf();
+        let from = dir.join(name);
         let dest = self.path(Area::Destination, name);
-        fs(move || {
+        self.fs(move || {
+            check_swap_directory(&dir)?;
             faucet_core::path_guard::check(&dest)?;
-            std::fs::rename(&from, &dest).map_err(|e| io_err("moving into place", &dest, e))?;
-            sync_parent(&dest);
-            Ok(())
+            rename_durably(&from, &dest, sync_directory)
         })
         .await
     }
@@ -545,6 +921,171 @@ impl StorageBackend for LocalBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn promotion_returns_barrier_errors_and_cannot_retry_from_visible_destination() {
+        for fail_source_sync in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let swap = dir.path().join("swap");
+            let from = swap.join("file");
+            let to = dir.path().join("file");
+            std::fs::create_dir(&swap).unwrap();
+            std::fs::write(&from, b"intended").unwrap();
+            std::fs::write(&to, b"prior").unwrap();
+            let mut called = Vec::new();
+            let result = rename_durably(&from, &to, |path| {
+                called.push(path.to_path_buf());
+                if (path == swap) == fail_source_sync {
+                    return Err(std::io::Error::other("injected sync failure"));
+                }
+                Ok(())
+            });
+            let err = result.unwrap_err();
+            assert!(rename_outcome_uncertain(&err));
+            assert!(err.to_string().contains("after rename"), "{err}");
+            assert_eq!(called[0], dir.path());
+            if fail_source_sync {
+                assert_eq!(called, [dir.path().to_path_buf(), swap]);
+            } else {
+                assert_eq!(called.len(), 1);
+            }
+            assert_eq!(std::fs::read(&to).unwrap(), b"intended");
+            assert!(!from.exists());
+            let err = rename_durably(&from, &to, |_| panic!("no rename")).unwrap_err();
+            assert!(!rename_outcome_uncertain(&err));
+        }
+    }
+
+    #[test]
+    fn destination_delete_retries_the_barrier_when_the_file_is_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stale");
+        std::fs::write(&path, b"stale").unwrap();
+        let err = remove_durable_file(&path, |parent| {
+            assert_eq!(parent, dir.path());
+            Err(std::io::Error::other("injected sync failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("injected sync failure"));
+        assert!(!path.exists());
+        let mut retried = false;
+        remove_durable_file(&path, |parent| {
+            assert_eq!(parent, dir.path());
+            retried = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(retried);
+    }
+
+    #[test]
+    fn swap_deletion_retries_the_barrier_after_the_unlink_is_visible() {
+        for keep_swap in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let swap = dir.path().join("swap");
+            std::fs::create_dir(&swap).unwrap();
+            let path = swap.join("part");
+            std::fs::write(&path, b"staged").unwrap();
+            if keep_swap {
+                std::fs::write(swap.join("other"), b"keep").unwrap();
+            }
+            let expected = if keep_swap {
+                swap.as_path()
+            } else {
+                dir.path()
+            };
+            let result = remove_swap_file(&path, &swap, |parent| {
+                assert_eq!(parent, expected);
+                Err(std::io::Error::other("injected sync failure"))
+            });
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected sync failure")
+            );
+            assert!(!path.exists());
+            assert_eq!(swap.exists(), keep_swap);
+            let mut retried = false;
+            remove_swap_file(&path, &swap, |parent| {
+                assert_eq!(parent, expected);
+                retried = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(retried);
+        }
+    }
+
+    #[test]
+    fn visible_side_file_does_not_resolve_a_failed_create_barrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("side");
+        let err = create_durable_side_file(&path, "owner=first", |_| {
+            Err(std::io::Error::other("injected sync failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("injected sync failure"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "owner=first");
+        assert!(!backend(dir.path(), true).can_confirm_side_create_error());
+        assert!(matches!(
+            create_durable_side_file(&path, "owner=second", |_| panic!("no create")).unwrap(),
+            SideCreate::Exists
+        ));
+    }
+
+    #[test]
+    fn visible_ledger_requires_successful_directory_barriers_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("ledger");
+        std::fs::create_dir(&ledger).unwrap();
+        let path = ledger.join("last");
+        assert_eq!(
+            read_durable_commit_record(&ledger, &path, |_| panic!("no ledger")).unwrap(),
+            None
+        );
+        write_fresh(&path, b"2").unwrap();
+        let err = read_durable_commit_record(&ledger, &path, |directory| {
+            if directory == dir.path() {
+                Err(std::io::Error::other("injected sync failure"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("injected sync failure"));
+        let mut synced = Vec::new();
+        let record = read_durable_commit_record(&ledger, &path, |directory| {
+            synced.push(directory.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(synced, [ledger, dir.path().to_path_buf()]);
+        assert_eq!(record.as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn dropped_swap_area_retries_the_surviving_parent_barrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let swap = dir.path().join("swap");
+        std::fs::create_dir(&swap).unwrap();
+        std::fs::write(swap.join("part"), b"staged").unwrap();
+        let err = remove_swap_directory(&swap, |parent| {
+            assert_eq!(parent, dir.path());
+            Err(std::io::Error::other("injected sync failure"))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("injected sync failure"));
+        assert!(!swap.exists());
+        let mut retried = false;
+        remove_swap_directory(&swap, |parent| {
+            assert_eq!(parent, dir.path());
+            retried = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(retried);
+    }
+
     #[tokio::test]
     async fn overwrite_runs_join_once_and_surface_listing_and_removal_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -581,6 +1122,302 @@ mod tests {
         LocalBackend::new(&dir.to_string_lossy(), &template(), create)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r372_same_family_aliases_share_the_fence() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shared");
+        std::fs::create_dir(&dir).unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let first = backend(&dir, false);
+        let second = backend(&alias, false);
+        let colliding = LocalBackend::new(
+            &dir.to_string_lossy(),
+            &NameTemplate {
+                name: "f-_part_".into(),
+            },
+            false,
+        );
+
+        let ExecutionFenceAttempt::Held(fence) = first.try_execution_fence().await.unwrap() else {
+            panic!("the first family lock should be available");
+        };
+        assert!(matches!(
+            second.try_execution_fence().await.unwrap(),
+            ExecutionFenceAttempt::Busy
+        ));
+        assert!(matches!(
+            colliding.try_execution_fence().await.unwrap(),
+            ExecutionFenceAttempt::Busy
+        ));
+        fence
+            .scope(fence.scope(second.write_side_file("ledger", "held")))
+            .await
+            .unwrap();
+        assert_eq!(
+            second.read_side_file("ledger").await.unwrap().as_deref(),
+            Some("held")
+        );
+        drop(fence);
+        assert!(matches!(
+            second.try_execution_fence().await.unwrap(),
+            ExecutionFenceAttempt::Held(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r372_distinct_families_publish_while_both_writers_are_live() {
+        use super::super::{FileWriter, WriteSettings};
+        use faucet_core::{Compression, FileFormat, io::CallContext, json};
+        use std::{sync::Arc, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let writer = |name: &str| {
+            let template = NameTemplate { name: name.into() };
+            let backend = LocalBackend::new(&dir.path().to_string_lossy(), &template, false);
+            let writer = FileWriter::new(
+                WriteSettings::new(FileFormat::JsonLines, Compression::None),
+                template,
+                Arc::new(backend),
+            )
+            .unwrap();
+            writer.set_call_context(
+                CallContext::new()
+                    .with_deadline(tokio::time::Instant::now() + Duration::from_secs(5)),
+            );
+            writer
+        };
+        let left = writer("left.jsonl");
+        let right = writer("right.jsonl");
+        left.write_rows(&[json!({"row": 1})]).await.unwrap();
+        left.flush().await.unwrap();
+        right.write_rows(&[json!({"row": 2})]).await.unwrap();
+        right.flush().await.unwrap();
+        left.write_rows(&[json!({"row": 3})]).await.unwrap();
+        right.write_rows(&[json!({"row": 4})]).await.unwrap();
+        left.flush().await.unwrap();
+        right.flush().await.unwrap();
+        left.complete().await.unwrap();
+        right.complete().await.unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("left.jsonl")).unwrap(),
+            b"{\"row\":1}\n{\"row\":3}\n"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("right.jsonl")).unwrap(),
+            b"{\"row\":2}\n{\"row\":4}\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r372_swap_and_side_file_cleanup_cannot_replace_the_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = backend(dir.path(), false);
+        let conflicting = LocalBackend::new(
+            &dir.path().to_string_lossy(),
+            &NameTemplate {
+                name: format!("{}{}", template().name, COMMIT_LEDGER_SUFFIX),
+            },
+            false,
+        );
+        let ExecutionFenceAttempt::Held(fence) = owner.try_execution_fence().await.unwrap() else {
+            panic!("the family lock should be available");
+        };
+        assert_eq!(conflicting.swap_dir(), owner.side_dir());
+        assert!(conflicting.prepare(Area::Swap).await.is_err());
+        assert!(
+            conflicting
+                .delete(Area::Swap, EXECUTION_FENCE_FILE)
+                .await
+                .is_err()
+        );
+        assert!(
+            conflicting
+                .promote_from_swap_run(None, EXECUTION_FENCE_FILE)
+                .await
+                .is_err()
+        );
+        let error = conflicting.drop_swap_run(None).await.unwrap_err();
+        assert!(
+            error.to_string().contains("conflicts with a commit ledger"),
+            "{error}"
+        );
+        assert!(
+            owner
+                .create_side_file(EXECUTION_FENCE_FILE, "other")
+                .await
+                .is_err()
+        );
+        assert!(
+            owner
+                .write_side_file(EXECUTION_FENCE_FILE, "other")
+                .await
+                .is_err()
+        );
+        assert!(owner.delete_side_file(EXECUTION_FENCE_FILE).await.is_err());
+        assert!(owner.list_side_files("").await.unwrap().is_empty());
+        fence.check_directory(dir.path()).unwrap();
+
+        drop(fence);
+        assert!(matches!(
+            owner.try_execution_fence().await.unwrap(),
+            ExecutionFenceAttempt::Held(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r372_rebound_fence_file_is_refused_before_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = backend(dir.path(), false);
+        let ExecutionFenceAttempt::Held(fence) = local.try_execution_fence().await.unwrap() else {
+            panic!("the family lock should be available");
+        };
+        let lock_path = local.side_dir().join(EXECUTION_FENCE_FILE);
+        std::fs::rename(&lock_path, local.side_dir().join("previous")).unwrap();
+        std::fs::File::create_new(lock_path).unwrap();
+        let output = dir.path().join("untouched");
+        std::fs::write(&output, b"keep").unwrap();
+
+        let error = fence
+            .scope(local.delete(Area::Destination, "untouched"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("execution fence"), "{error}");
+        assert_eq!(std::fs::read(output).unwrap(), b"keep");
+        assert!(fence.check_directory(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r372_dispatched_rename_keeps_the_fence_after_cancellation() {
+        use faucet_core::io::CallContext;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = backend(dir.path(), false);
+        let second = backend(dir.path(), false);
+        let from = dir.path().join("first");
+        let destination = dir.path().join("final");
+        let live = destination.clone();
+        std::fs::write(&from, b"first").unwrap();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (resume, suspended) = std::sync::mpsc::channel();
+        let ExecutionFenceAttempt::Held(fence) = first.try_execution_fence().await.unwrap() else {
+            panic!("the first family lock should be available");
+        };
+        let task = tokio::spawn(async move {
+            fence
+                .scope(first.fs(move || {
+                    entered.send(()).unwrap();
+                    suspended.recv().unwrap();
+                    std::fs::rename(from, live).map_err(|e| FaucetError::Sink(e.to_string()))
+                }))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        let ctx = CallContext::new();
+        let refused = ExecutionFence::acquire(
+            &second,
+            "final",
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+            &ctx,
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(FaucetError::Timeout { .. })),
+            "{refused:?}"
+        );
+        assert!(!destination.exists());
+
+        resume.send(()).unwrap();
+        let next = ExecutionFence::acquire(
+            &second,
+            "final",
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+        let next_file = dir.path().join("second");
+        std::fs::write(&next_file, b"second").unwrap();
+        next.scope(second.publish(&next_file, Area::Destination, "final"))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"second");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r372_rebound_directory_is_refused_before_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shared");
+        let previous = root.path().join("previous");
+        std::fs::create_dir(&dir).unwrap();
+        let local = backend(&dir, false);
+        let ExecutionFenceAttempt::Held(fence) = local.try_execution_fence().await.unwrap() else {
+            panic!("the first family lock should be available");
+        };
+        std::fs::rename(&dir, &previous).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("untouched"), b"replacement").unwrap();
+
+        let error = fence
+            .scope(local.delete(Area::Destination, "untouched"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("has changed"), "{error}");
+        assert_eq!(
+            std::fs::read(dir.join("untouched")).unwrap(),
+            b"replacement"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r372_acquisition_honors_cancellation_and_create_dirs() {
+        use faucet_core::{CancellationToken, io::CallContext};
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("missing");
+        let no_create = backend(&dir, false);
+        assert!(no_create.try_execution_fence().await.is_err());
+        assert!(!dir.exists());
+
+        let local = backend(&dir, true);
+        let ExecutionFenceAttempt::Held(_fence) = local.try_execution_fence().await.unwrap() else {
+            panic!("the new directory should be lockable");
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = ExecutionFence::acquire(
+            &local,
+            "final",
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            &CallContext::new().with_cancel(cancel),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(FaucetError::Cancelled { .. })),
+            "{result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn side_file_failures_name_what_failed() {
         let dir = tempfile::tempdir().unwrap();
@@ -591,7 +1428,7 @@ mod tests {
         assert!(e.to_string().contains("creating"), "{e}");
         std::fs::create_dir_all(side.join("taken").join("inner")).unwrap();
         let e = b.write_side_file("taken", "t").await.unwrap_err();
-        assert!(e.to_string().contains("writing"), "{e}");
+        assert!(e.to_string().contains("renaming into place"), "{e}");
         let e = b.read_side_file("taken").await.unwrap_err();
         assert!(e.to_string().contains("reading"), "{e}");
         let e = b.delete_side_file("taken").await.unwrap_err();
@@ -633,8 +1470,10 @@ mod tests {
         let strict = backend(&missing, false);
         let e = strict.prepare(Area::Destination).await.unwrap_err();
         assert!(e.to_string().contains("create_dirs"), "{e}");
+        assert!(!missing.exists());
         strict.prepare(Area::Swap).await.unwrap();
         assert!(strict.swap_dir().is_dir());
+        strict.prepare(Area::Destination).await.unwrap();
         let lax = backend(&dir.path().join("n"), true);
         lax.prepare(Area::Destination).await.unwrap();
         for n in [
@@ -648,6 +1487,74 @@ mod tests {
         let mut left = lax.list(Area::Destination).await.unwrap();
         left.sort();
         assert_eq!(left, ["g.faucet-tmp"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_retries_the_barrier_for_existing_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let parent = root.join("parent");
+        let dir = parent.join("out");
+        let mut synced = Vec::new();
+        let error = prepare_directory(&dir, true, |dir| {
+            sync_prepared_ancestors(dir, |path| {
+                synced.push(path.to_path_buf());
+                if path == parent.as_path() {
+                    return Err(std::io::Error::other("directory sync failed"));
+                }
+                Ok(())
+            })
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("directory sync failed"),
+            "{error}"
+        );
+        assert!(matches!(error, FaucetError::Sink(_)));
+        assert!(dir.is_dir());
+        assert_eq!(synced, [dir.clone(), parent.clone()]);
+
+        synced.clear();
+        let existed = prepare_directory(&dir, true, |dir| {
+            sync_prepared_ancestors(dir, |path| {
+                synced.push(path.to_path_buf());
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert!(existed);
+        assert_eq!(
+            synced,
+            dir.ancestors().map(Path::to_path_buf).collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_follows_the_filesystem_through_a_link_and_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let aliases = root.join("aliases");
+        let target = root.join("physical").join("target");
+        std::fs::create_dir(&aliases).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, aliases.join("link")).unwrap();
+        let dir = aliases.join("link").join("..").join("out");
+        let mut synced = Vec::new();
+        prepare_directory(&dir, true, |dir| {
+            sync_prepared_ancestors(dir, |path| {
+                synced.push(path.to_path_buf());
+                Ok(())
+            })
+        })
+        .unwrap();
+        let out = root.join("physical").join("out");
+        assert!(out.is_dir());
+        assert!(!aliases.join("out").exists());
+        assert_eq!(synced.first(), Some(&out));
+        assert!(synced.contains(&target));
+        assert!(synced.contains(&aliases));
     }
 
     #[tokio::test]
@@ -748,7 +1655,7 @@ mod tests {
         let e = b.delete(Area::Destination, "d").await.unwrap_err();
         assert!(e.to_string().contains("removing earlier output"), "{e}");
         assert!(dir.path().join("d").is_dir());
-        sync_parent(Path::new("no-directory-part"));
-        sync_directory(Path::new(""));
+        assert_eq!(parent(Path::new("no-directory-part")), Path::new(""));
+        assert!(sync_directory(Path::new("")).is_ok());
     }
 }

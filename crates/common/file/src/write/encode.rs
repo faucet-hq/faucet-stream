@@ -14,7 +14,7 @@ use faucet_core::compression::{SyncCompressWriter, sync_compress_writer};
 use faucet_core::{Compression, FaucetError, FileFormat, FormatOptions};
 use serde_json::Value;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -182,9 +182,7 @@ impl Ctx<'_> {
     }
 
     /// Whether a published file can be extended by appending each flush's
-    /// bytes: an uncompressed line format not sealed as a whole file. A torn
-    /// line is cut on continuation, but a torn gzip/zstd member would hide
-    /// every later member, so a compressed file is rewritten and renamed.
+    /// bytes. A compressed file is rewritten and renamed.
     pub(crate) fn appends_in_place(&self) -> bool {
         matches!(self.format, FileFormat::JsonLines | FileFormat::RawText)
             && self.codec == Compression::None
@@ -228,7 +226,6 @@ impl Ctx<'_> {
     ) -> Result<(), FaucetError> {
         #[cfg(feature = "encryption")]
         {
-            use std::io::BufRead as _;
             let file = File::open(existing).map_err(|e| io_err("opening", existing, e))?;
             let mut first = String::new();
             std::io::BufReader::new(file)
@@ -252,7 +249,6 @@ impl Ctx<'_> {
     pub(crate) fn check_unsealed(&self, existing: &Path, label: &str) -> Result<(), FaucetError> {
         #[cfg(feature = "encryption")]
         {
-            use std::io::Read as _;
             let mut head = Vec::with_capacity(64);
             File::open(existing)
                 .and_then(|f| f.take(64).read_to_end(&mut head))
@@ -325,7 +321,6 @@ impl Ctx<'_> {
 pub(crate) fn refuse_encrypted(stored: &Path, label: &str, lines: bool) -> Result<(), FaucetError> {
     #[cfg(feature = "encryption")]
     {
-        use std::io::{BufRead as _, Read as _};
         let file = File::open(stored).map_err(|e| io_err("opening", stored, e))?;
         let mut first = Vec::new();
         std::io::BufReader::new(file.take(64 * 1024))
@@ -507,6 +502,7 @@ pub(crate) struct OpenFile {
     pub tmp: PathBuf,
     /// Records in the file, including any carried over from an existing file.
     pub records: usize,
+    pub has_accepted_rows: bool,
     /// Estimated size: the records' JSON length, before compression.
     pub bytes: usize,
     enc: Enc,
@@ -528,7 +524,7 @@ pub(crate) struct OpenFile {
     /// The published local file this one is extended in place: after its
     /// first publish an appendable line file gets only each flush's new
     /// lines appended, instead of a copy of the whole file renamed over it.
-    pub delta: Option<PathBuf>,
+    pub delta: Option<PublishedFile>,
     /// Whether rewriting the whole file to continue it was warned about.
     pub rewrite_warned: bool,
     /// Whether the scratch file holds only what this writer has not yet
@@ -557,6 +553,7 @@ impl OpenFile {
             label,
             tmp,
             records: 0,
+            has_accepted_rows: false,
             bytes: 0,
             published: false,
             prev: None,
@@ -841,15 +838,14 @@ fn open_lines(
     let mut resumed = None;
     if let Some(existing) = existing {
         if ctx.seals_lines() {
-            ctx.check_line_sealing(existing, label)?;
-            copy_or_move(existing, tmp)?;
             if ctx.encrypted() {
+                ctx.check_line_sealing(existing, label)?;
+                copy_or_move(existing, tmp)?;
                 resumed = Some(ctx.resume_seal(tmp, label)?);
             } else {
-                cut_torn_line(
-                    tmp,
-                    ctx.format == FileFormat::JsonLines && ctx.json_lines.pretty,
-                )?;
+                refuse_encrypted(existing, label, true)?;
+                copy_or_move(existing, tmp)?;
+                prepare_plain_append(tmp, label, ctx.format, ctx.json_lines.pretty)?;
             }
         } else if ctx.encrypted() {
             let stored = ctx.read_stored(existing, label);
@@ -875,72 +871,214 @@ fn open_lines(
     }
 }
 
-/// End of the last whole record of pretty-printed JSON Lines, where one
-/// record spans several lines: just past the last complete line that starts
-/// at column 0 and does not open an object or array.
-pub(crate) fn pretty_record_end(raw: &[u8]) -> usize {
-    let (mut keep, mut start) = (0, 0);
-    while let Some(i) = raw[start..].iter().position(|b| *b == b'\n') {
-        let line = &raw[start..start + i];
-        start += i + 1;
-        if line.first().is_some_and(|b| !b.is_ascii_whitespace()) && line != b"{" && line != b"[" {
-            keep = start;
-        }
-    }
-    keep
-}
+const MAX_APPEND_JSON_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Cut bytes after the last newline — a line torn by a run that stopped
-/// mid-write — so appended lines start on a line boundary. With `pretty`
-/// output a record spans lines, so the cut goes back to the last whole one.
-pub(crate) fn cut_torn_line(path: &Path, pretty: bool) -> Result<(), FaucetError> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut f = OpenOptions::new()
+pub(crate) fn prepare_plain_append(
+    path: &Path,
+    label: &str,
+    format: FileFormat,
+    pretty: bool,
+) -> Result<(), FaucetError> {
+    let mut file = OpenOptions::new()
         .read(true)
         .write(true)
+        .truncate(false)
         .open(path)
         .map_err(|e| io_err("opening", path, e))?;
-    let len = f.metadata().map_err(|e| io_err("reading", path, e))?.len();
-    if pretty {
-        let mut raw = Vec::new();
-        f.read_to_end(&mut raw)
-            .map_err(|e| io_err("reading", path, e))?;
-        let keep = pretty_record_end(&raw) as u64;
-        if keep < len {
-            tracing::warn!(
-                path = %path.display(),
-                bytes = len - keep,
-                "file sink: cutting a partial last record left by an interrupted write"
-            );
-            f.set_len(keep).map_err(|e| io_err("truncating", path, e))?;
-        }
+    let len = file
+        .metadata()
+        .map_err(|e| io_err("reading", path, e))?
+        .len();
+    if len == 0 {
         return Ok(());
     }
-    let mut end = len;
-    let mut buf = vec![0u8; 8192];
-    let keep = loop {
-        if end == 0 {
-            break 0;
-        }
-        let start = end.saturating_sub(buf.len() as u64);
-        let n = (end - start) as usize;
-        f.seek(SeekFrom::Start(start))
-            .and_then(|_| f.read_exact(&mut buf[..n]))
-            .map_err(|e| io_err("reading", path, e))?;
-        if let Some(i) = buf[..n].iter().rposition(|b| *b == b'\n') {
-            break start + i as u64 + 1;
-        }
-        end = start;
+    let read_error = |e| io_err("reading", path, e);
+    file.seek(SeekFrom::End(-1)).map_err(read_error)?;
+    let mut last = [0];
+    file.read_exact(&mut last).map_err(read_error)?;
+    let needs_newline = last[0] != b'\n';
+    let truncated_at = if format == FileFormat::JsonLines && (pretty || needs_newline) {
+        let start = if pretty {
+            0
+        } else {
+            last_line_start(&mut file, len).map_err(read_error)?
+        };
+        file.seek(SeekFrom::Start(start)).map_err(read_error)?;
+        let mut input =
+            BufReader::with_capacity(faucet_core::file_format::READ_BUFFER_BYTES, &mut file);
+        incomplete_json_record(&mut input, path, label, start, len)?
+    } else {
+        None
     };
-    if keep < len {
+    if let Some(keep) = truncated_at {
+        file.set_len(keep)
+            .map_err(|e| io_err("truncating", path, e))?;
         tracing::warn!(
             path = %path.display(),
             bytes = len - keep,
-            "file sink: cutting a partial last line left by an interrupted write"
+            "file sink: cutting a partial last record left by an interrupted write"
         );
-        f.set_len(keep).map_err(|e| io_err("truncating", path, e))?;
+    } else if needs_newline {
+        file.seek(SeekFrom::Start(len)).map_err(read_error)?;
+        file.write_all(b"\n")
+            .map_err(|e| io_err("appending to", path, e))?;
     }
     Ok(())
+}
+
+fn last_line_start(file: &mut File, mut end: u64) -> std::io::Result<u64> {
+    let mut buf = [0; 8192];
+    while end > 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let block = &mut buf[..(end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(block)?;
+        if let Some(i) = block.iter().rposition(|&byte| byte == b'\n') {
+            return Ok(start + i as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+fn skip_json_space(input: &mut impl BufRead, mut at: u64) -> std::io::Result<(u64, Option<u64>)> {
+    let mut line_start = None;
+    loop {
+        let block = input.fill_buf()?;
+        let count = block
+            .iter()
+            .take_while(|&&byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+            .count();
+        if let Some(i) = block[..count].iter().rposition(|&byte| byte == b'\n') {
+            line_start = Some(at + i as u64 + 1);
+        }
+        let ended = block.is_empty() || count < block.len();
+        input.consume(count);
+        at += count as u64;
+        if ended {
+            return Ok((at, line_start));
+        }
+    }
+}
+
+fn incomplete_json_record(
+    input: &mut (impl BufRead + Seek),
+    path: &Path,
+    label: &str,
+    mut at: u64,
+    len: u64,
+) -> Result<Option<u64>, FaucetError> {
+    let read_error = |e| io_err("reading", path, e);
+    let invalid =
+        |reason| FaucetError::Sink(format!("file sink: cannot append to '{label}': {reason}"));
+    let mut first = true;
+    loop {
+        let (start, line_start) = skip_json_space(input, at).map_err(read_error)?;
+        if start == len {
+            return Ok(None);
+        }
+        if !first && line_start.is_none() {
+            return Err(invalid("JSON records must be separated by a newline"));
+        }
+
+        let limit = MAX_APPEND_JSON_RECORD_BYTES + 1;
+        let mut bounded = (&mut *input).take(limit);
+        let mut values = serde_json::Deserializer::from_reader(&mut bounded).into_iter::<Value>();
+        let value = values.next();
+        let parsed = values.byte_offset() as u64;
+        let read = limit - bounded.limit();
+        if parsed > MAX_APPEND_JSON_RECORD_BYTES
+            || (read == limit && value.as_ref().is_some_and(Result::is_err))
+        {
+            return Err(invalid(
+                "JSON record exceeds the 8 MiB append validation limit",
+            ));
+        }
+        match value {
+            Some(Ok(_)) => {
+                input
+                    .seek_relative(parsed as i64 - read as i64)
+                    .map_err(read_error)?;
+                at = start + parsed;
+                first = false;
+            }
+            Some(Err(e)) if e.is_eof() && start + read == len => {
+                input.seek(SeekFrom::Start(start)).map_err(read_error)?;
+                let mut tail = vec![0; read as usize];
+                input.read_exact(&mut tail).map_err(read_error)?;
+                let valid_prefix = std::str::from_utf8(&tail).is_ok_and(|text| {
+                    text.rsplit_once("\\u")
+                        .is_none_or(|(_, suffix)| suffix.len() >= 4)
+                });
+                if valid_prefix {
+                    return Ok(Some(line_start.unwrap_or(at)));
+                }
+                return Err(invalid("ambiguous incomplete JSON record"));
+            }
+            _ => return Err(invalid("malformed JSON record")),
+        }
+    }
+}
+
+pub(crate) enum PublishedFile {
+    Path(PathBuf),
+    Owned { path: PathBuf, file: File },
+}
+
+impl PublishedFile {
+    pub(crate) fn pin(scratch: &Path, path: PathBuf) -> Result<Self, FaucetError> {
+        faucet_core::path_guard::check(&path)?;
+        let file = OpenOptions::new()
+            .append(true)
+            .open(scratch)
+            .map_err(|e| io_err("opening the file to publish", scratch, e))?;
+        Ok(Self::Owned { path, file })
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), FaucetError> {
+        let Self::Owned { path, file } = self else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let pinned = file
+                .metadata()
+                .map_err(|e| io_err("checking the published handle", path, e))?;
+            match std::fs::symlink_metadata(path) {
+                Ok(actual)
+                    if actual.is_file()
+                        && actual.dev() == pinned.dev()
+                        && actual.ino() == pinned.ino() =>
+                {
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err("checking the published file", path, e)),
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = file;
+        Err(FaucetError::Sink(format!(
+            "file sink: '{}' no longer names the file published by this run",
+            path.display()
+        )))
+    }
+
+    pub(crate) fn append(&mut self, scratch: &Path, label: &str) -> Result<(), FaucetError> {
+        self.verify()?;
+        match self {
+            Self::Path(path) => return append_published(scratch, path, label),
+            Self::Owned { path, file } => {
+                faucet_core::path_guard::check(path)?;
+                append_delta(scratch, path, file)?;
+            }
+        }
+        self.verify()?;
+        let _ = std::fs::remove_file(scratch);
+        Ok(())
+    }
 }
 
 /// Append the finished scratch file `delta` to the published file `dest`
@@ -956,11 +1094,15 @@ pub(crate) fn append_published(delta: &Path, dest: &Path, label: &str) -> Result
         }
         Err(e) => return Err(io_err("opening", dest, e)),
     };
-    let mut src = File::open(delta).map_err(|e| io_err("opening", delta, e))?;
-    std::io::copy(&mut src, &mut out).map_err(|e| io_err("appending to", dest, e))?;
-    out.sync_all().map_err(|e| io_err("syncing", dest, e))?;
+    append_delta(delta, dest, &mut out)?;
     let _ = std::fs::remove_file(delta);
     Ok(())
+}
+
+fn append_delta(delta: &Path, dest: &Path, out: &mut File) -> Result<(), FaucetError> {
+    let mut src = File::open(delta).map_err(|e| io_err("opening", delta, e))?;
+    std::io::copy(&mut src, out).map_err(|e| io_err("appending to", dest, e))?;
+    out.sync_all().map_err(|e| io_err("syncing", dest, e))
 }
 
 /// Make `to` a copy of `from`: a rename when `from` is a fetched copy, a
@@ -1128,10 +1270,25 @@ impl CsvState {
                 record_start.set(rdr.position().byte());
                 if first {
                     first = false;
-                    for h in &rec {
-                        state.add_column(h);
+                    for (index, name) in rec.iter().enumerate() {
+                        if !state.add_column(name) {
+                            return Err(state.refuse_existing(
+                                label,
+                                format_args!("duplicate CSV header at column {}", index + 1),
+                            ));
+                        }
                     }
                     continue;
+                }
+                if has_headers && rec.len() > state.header.len() {
+                    let header_len = state.header.len();
+                    return Err(state.refuse_existing(
+                        label,
+                        format_args!(
+                            "CSV record has {} fields but the stored header has {header_len}",
+                            rec.len(),
+                        ),
+                    ));
                 }
                 state
                     .body
@@ -1144,10 +1301,21 @@ impl CsvState {
         Ok((state, carried))
     }
 
-    fn add_column(&mut self, name: &str) {
-        if self.known.insert(name.to_string()) {
-            self.header.push(name.to_string());
+    fn refuse_existing(self, label: &str, reason: std::fmt::Arguments<'_>) -> FaucetError {
+        let Self {
+            body, body_path, ..
+        } = self;
+        drop(body);
+        let _ = std::fs::remove_file(body_path);
+        FaucetError::Sink(format!("file sink: reading existing '{label}': {reason}"))
+    }
+
+    fn add_column(&mut self, name: &str) -> bool {
+        if !self.known.insert(name.to_string()) {
+            return false;
         }
+        self.header.push(name.to_string());
+        true
     }
 
     fn write(

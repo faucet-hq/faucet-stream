@@ -133,7 +133,7 @@ pub const REQUIREMENTS: &[Requirement] = &[
         id: "keyed_write_modes",
         role: Role::Sink,
         triggers: &[Trigger::WriteMode("upsert"), Trigger::WriteMode("delete")],
-        assertions: &["assert_write_modes_truthful"],
+        assertions: &["assert_write_modes_with_readback"],
         summary: "upsert converges by key, delete removes, a missing key fails the row",
     },
     Requirement {
@@ -252,7 +252,10 @@ pub const REQUIREMENTS: &[Requirement] = &[
         id: "exactly_once",
         role: Role::Source,
         triggers: &[Trigger::Capability("exactly_once")],
-        assertions: &["assert_bookmark_roundtrip"],
+        assertions: &[
+            "assert_bookmark_resume_records",
+            "assert_bookmark_resume_records_after",
+        ],
         summary: "a resumed run picks up after the emitted bookmark",
     },
     Requirement {

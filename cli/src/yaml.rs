@@ -36,6 +36,17 @@ impl Error {
     pub fn line(&self) -> Option<usize> {
         self.0.location().map(|l| l.line())
     }
+
+    pub(crate) fn without_location(&self) -> String {
+        let message = self.to_string();
+        if let Some(location) = self.0.location() {
+            let suffix = format!(" at line {} column {}", location.line(), location.column());
+            if let Some(message) = message.strip_suffix(&suffix) {
+                return message.to_owned();
+            }
+        }
+        message
+    }
 }
 
 impl std::error::Error for Error {

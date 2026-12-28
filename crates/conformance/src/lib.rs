@@ -22,7 +22,7 @@
 //! 1. [`assert_config_schema_valid`] — the config schema is a valid JSON Schema.
 //! 2. [`assert_bounded_memory`] — the source hands records over in pages of at
 //!    most `batch_size` (see check 22 for buffering).
-//! 3. [`assert_bookmark_roundtrip`] — an incremental source resumes from its
+//! 3. [`assert_bookmark_resume_records`] — an incremental source resumes from its
 //!    bookmark rather than restarting.
 //! 4. [`assert_idempotent_replay`] — re-delivering committed rows leaves no
 //!    duplicates (atomic-watermark or keyed-upsert mechanism).
@@ -395,45 +395,85 @@ where
 /// resumed run replays the same volume (the bookmark was ignored).
 pub async fn assert_bookmark_roundtrip<S: Source + ?Sized>(source: &S) {
     let label = source.connector_name();
-    let ctx: HashMap<String, Value> = HashMap::new();
-
-    // First run: consume every page, remembering how many records we saw and the
-    // last non-null bookmark.
-    let (first_records, bookmark) = drain(source, &ctx, label).await;
+    let first_records = apply_terminal_bookmark(source).await;
+    let (second_records, _) = drain(source, |_| {}).await;
     assert!(
-        first_records > 0,
+        second_records < first_records,
+        "[{label}] resumed run replayed {second_records} records (first run: {first_records}); \
+         the bookmark was ignored — no incremental resume"
+    );
+}
+
+/// **Check 3 (content).** Assert that applying the terminal bookmark emits
+/// exactly the fixture's expected resumed records in order, including duplicates.
+pub async fn assert_bookmark_resume_records<S: Source + ?Sized>(source: &S, expected: &[Value]) {
+    assert_bookmark_resume_records_after(source, expected, || std::future::ready(())).await;
+}
+
+/// Run the content check with a fixture update between the first drain and
+/// resumed read. Use this to prove that new records arrive after the bookmark.
+pub async fn assert_bookmark_resume_records_after<S, Update, Fut>(
+    source: &S,
+    expected: &[Value],
+    update: Update,
+) where
+    S: Source + ?Sized,
+    Update: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    apply_terminal_bookmark(source).await;
+    update().await;
+    let mut index = 0;
+    let (count, _) = drain(source, |record| {
+        assert_eq!(
+            expected.get(index),
+            Some(&record),
+            "[{}] resumed record {index} differed from the fixture",
+            source.connector_name()
+        );
+        index += 1;
+    })
+    .await;
+    assert_eq!(
+        count,
+        expected.len(),
+        "[{}] resumed record count differed from the fixture",
+        source.connector_name()
+    );
+}
+
+async fn apply_terminal_bookmark<S: Source + ?Sized>(source: &S) -> usize {
+    let label = source.connector_name();
+    let (count, bookmark) = drain(source, |_| {}).await;
+    assert!(
+        count > 0,
         "[{label}] produced no records — cannot exercise bookmark round-trip"
     );
     let bookmark = bookmark.unwrap_or_else(|| {
         panic!("[{label}] produced no bookmark to round-trip (stream_pages never set one)")
     });
-
-    // Resume from the captured bookmark.
     source
-        .apply_start_bookmark(bookmark.clone())
+        .apply_start_bookmark(bookmark)
         .await
         .unwrap_or_else(|e| panic!("[{label}] apply_start_bookmark errored: {e}"));
-
-    let (second_records, _) = drain(source, &ctx, label).await;
-    assert!(
-        second_records < first_records,
-        "[{label}] resumed run replayed {second_records} records (first run: {first_records}); \
-         the bookmark {bookmark} was ignored — no incremental resume"
-    );
+    count
 }
 
-/// Drive `stream_pages` to completion, returning `(record_count, last_bookmark)`.
 async fn drain<S: Source + ?Sized>(
     source: &S,
-    ctx: &HashMap<String, Value>,
-    label: &str,
+    mut observe: impl FnMut(Value),
 ) -> (usize, Option<Value>) {
-    let mut stream = source.stream_pages(ctx, 100);
+    let ctx = HashMap::new();
+    let mut stream = source.stream_pages(&ctx, 100);
     let mut count = 0usize;
     let mut last_bookmark = None;
     while let Some(page) = stream.next().await {
-        let page = page.unwrap_or_else(|e| panic!("[{label}] stream_pages errored: {e}"));
+        let page = page
+            .unwrap_or_else(|e| panic!("[{}] stream_pages errored: {e}", source.connector_name()));
         count += page.records.len();
+        for record in page.records {
+            observe(record);
+        }
         if page.bookmark.is_some() {
             last_bookmark = page.bookmark;
         }
@@ -724,6 +764,44 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = usize>,
 {
+    check_write_modes(sink, distinct_count, || std::future::ready(())).await;
+}
+
+/// **Check 7 (content).** Exercise the write modes and also read the stored
+/// `v` field after the update to key `id: 1` has flushed.
+pub async fn assert_write_modes_with_readback<S, F, Fut, Read, ReadFuture>(
+    sink: &S,
+    distinct_count: F,
+    read_value: Read,
+) where
+    S: Sink + ?Sized,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = usize>,
+    Read: FnOnce(i64) -> ReadFuture,
+    ReadFuture: std::future::Future<Output = Option<String>>,
+{
+    check_write_modes(sink, distinct_count, || async {
+        assert_eq!(
+            read_value(1).await.as_deref(),
+            Some("updated"),
+            "[{}] upsert did not replace the stored value at id=1",
+            sink.connector_name()
+        );
+    })
+    .await;
+}
+
+async fn check_write_modes<S, F, Fut, Check, CheckFuture>(
+    sink: &S,
+    distinct_count: F,
+    check_updated: Check,
+) where
+    S: Sink + ?Sized,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = usize>,
+    Check: FnOnce() -> CheckFuture,
+    CheckFuture: std::future::Future<Output = ()>,
+{
     use faucet_core::write_mode::WriteMode;
 
     let label = sink.connector_name();
@@ -763,6 +841,7 @@ where
              (expected 2: ids 1 and 2) — it appended a duplicate instead of updating",
             after - before
         );
+        check_updated().await;
     }
 
     // ── Delete: a delete-marked record removes its keyed row. ──
@@ -1257,6 +1336,7 @@ mod tests {
         ErringCheckSource, EvolvingSink, FailingSource, LyingIdempotentSink, LyingKeyedSink,
         MultiPageZeroSource, NoOpEvolvingSink, PanickingSource, TestSink,
     };
+    use faucet_core::FaucetError;
 
     #[test]
     fn check1_accepts_a_valid_source_schema() {
@@ -1333,6 +1413,101 @@ mod tests {
     async fn check3_fails_when_source_ignores_the_bookmark() {
         let s = CountingSource::non_resumable(500, 100);
         assert_bookmark_roundtrip(&s).await;
+    }
+
+    struct ResumeFixture {
+        resumed: std::sync::atomic::AtomicBool,
+        tail: Vec<Value>,
+    }
+
+    #[faucet_core::async_trait]
+    impl Source for ResumeFixture {
+        async fn fetch_with_context(
+            &self,
+            _: &HashMap<String, Value>,
+        ) -> Result<Vec<Value>, FaucetError> {
+            Ok(if self.resumed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.tail.clone()
+            } else {
+                rows(&[1, 2, 3])
+            })
+        }
+
+        async fn fetch_with_context_incremental(
+            &self,
+            context: &HashMap<String, Value>,
+        ) -> Result<(Vec<Value>, Option<Value>), FaucetError> {
+            Ok((
+                self.fetch_with_context(context).await?,
+                Some(serde_json::json!(1)),
+            ))
+        }
+
+        async fn apply_start_bookmark(&self, _: Value) -> Result<(), FaucetError> {
+            self.resumed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn content_check_accepts_the_expected_resume_tail() {
+        let tail = rows(&[4, 5]);
+        let source = ResumeFixture {
+            resumed: false.into(),
+            tail: tail.clone(),
+        };
+        assert_bookmark_resume_records(&source, &tail).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "resumed record 0 differed")]
+    async fn content_check_rejects_a_short_replayed_prefix() {
+        let source = ResumeFixture {
+            resumed: false.into(),
+            tail: rows(&[1, 2]),
+        };
+        assert_bookmark_resume_records(&source, &rows(&[4, 5])).await;
+    }
+
+    struct KeepsOriginal(TestSink);
+
+    #[faucet_core::async_trait]
+    impl Sink for KeepsOriginal {
+        async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+            if records.len() == 1 && records[0]["v"] == "updated" {
+                return Ok(1);
+            }
+            self.0.write_batch(records).await
+        }
+
+        fn dedups_by_key(&self) -> bool {
+            true
+        }
+
+        fn supported_write_modes(&self) -> &'static [faucet_core::WriteMode] {
+            self.0.supported_write_modes()
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "upsert did not replace the stored value")]
+    async fn write_mode_content_check_detects_acknowledged_no_op_updates() {
+        let sink = KeepsOriginal(TestSink::keyed_upsert("id"));
+        assert_write_modes_with_readback(
+            &sink,
+            || async { sink.0.len() },
+            |id| {
+                std::future::ready(
+                    sink.0
+                        .records()
+                        .into_iter()
+                        .find(|record| record["id"] == id)
+                        .and_then(|record| record["v"].as_str().map(str::to_owned)),
+                )
+            },
+        )
+        .await;
     }
 
     // ── Check 4: idempotent replay ───────────────────────────────────────────

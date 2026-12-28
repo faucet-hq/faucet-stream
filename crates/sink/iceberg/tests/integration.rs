@@ -142,6 +142,8 @@ async fn write_and_flush_creates_iceberg_snapshots() {
         .await
         .expect("load_table after flush 1");
     let meta1 = table1.metadata();
+    assert!(meta1.default_partition_spec().is_unpartitioned());
+    assert_eq!(meta1.default_partition_spec().spec_id(), 0);
 
     let snap_count_1 = meta1.snapshots().count();
     assert_eq!(
@@ -317,6 +319,12 @@ async fn commit_failure_on_dropped_table_propagates_and_keeps_orphans() {
         !uploaded.is_empty(),
         "the failed commit's data file stays on disk: {after:?}"
     );
+    let retry = writer.flush().await.unwrap_err().to_string();
+    assert!(
+        retry.contains("cannot be reused") && retry.contains("commit"),
+        "{retry}"
+    );
+    assert!(writer.write_batch(&rows).await.is_err());
     for f in uploaded {
         assert!(f.exists(), "{f:?}");
     }
@@ -625,6 +633,79 @@ async fn writes_to_a_partitioned_table_commit() {
     assert_eq!(rows[1]["region"], "us");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_to_an_evolved_unpartitioned_spec() {
+    use iceberg::{MetadataLocation, spec::UnboundPartitionSpec};
+
+    let dir = TempDir::new().unwrap();
+    let cfg = sink_config(&dir, "evolved_spec");
+    let mut partitioned = serde_json::to_value(&cfg).unwrap();
+    partitioned["partition_spec"] = json!([{"source": "region", "transform": "identity"}]);
+    let setup = IcebergSink::new(serde_json::from_value(partitioned).unwrap())
+        .await
+        .unwrap();
+    let first = json!({"id": 1, "region": "eu"});
+    setup
+        .write_batch(std::slice::from_ref(&first))
+        .await
+        .unwrap();
+    setup.flush().await.unwrap();
+
+    let catalog = open_reader_catalog(&dir).await;
+    let tid = TableIdent::new(
+        NamespaceIdent::from_strs(["db"]).unwrap(),
+        "evolved_spec".into(),
+    );
+    let table = catalog.load_table(&tid).await.unwrap();
+    assert_eq!(table.metadata().default_partition_spec().spec_id(), 0);
+    let evolved = table
+        .metadata()
+        .clone()
+        .into_builder(None)
+        .add_partition_spec(UnboundPartitionSpec::builder().build())
+        .unwrap()
+        .set_default_partition_spec(1)
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+    assert!(evolved.default_partition_spec().is_unpartitioned());
+    let metadata_path: MetadataLocation =
+        table.metadata_location_result().unwrap().parse().unwrap();
+    evolved
+        .write_to(table.file_io(), &metadata_path)
+        .await
+        .unwrap();
+
+    let sink = IcebergSink::new(cfg).await.unwrap();
+    let second = json!({"id": 2, "region": "us"});
+    sink.write_batch(std::slice::from_ref(&second))
+        .await
+        .unwrap();
+    sink.flush().await.unwrap();
+
+    let table = catalog.load_table(&tid).await.unwrap();
+    let snapshot = table.metadata().current_snapshot().unwrap();
+    let manifests = table.manifest_list_reader(snapshot).load().await.unwrap();
+    let added: Vec<_> = manifests
+        .entries()
+        .iter()
+        .filter(|entry| entry.added_snapshot_id == snapshot.snapshot_id())
+        .collect();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].partition_spec_id, 1);
+    let manifest = table.manifest_reader().read(added[0]).await.unwrap();
+    assert_eq!(manifest.entries().len(), 1);
+    assert!(
+        manifest.entries()[0]
+            .data_file()
+            .partition()
+            .fields()
+            .is_empty()
+    );
+    assert_eq!(read_rows(&dir, "evolved_spec").await, vec![first, second]);
+}
+
 /// #789 FILE-11: values of a column added by `evolve_schema` mid-run land.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn values_of_an_evolved_column_are_written() {
@@ -733,6 +814,199 @@ async fn a_failed_idempotent_page_commits_nothing_and_tokens_are_carried() {
     assert_eq!(
         fresh.last_committed_token("p::r").await.unwrap().as_deref(),
         Some(faucet_core::idempotency::format_token(1).as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detached_watermark_refuses_resume_even_after_its_snapshot_expires() {
+    use faucet_core::idempotency::format_token;
+    use iceberg::{
+        MetadataLocation,
+        spec::{SnapshotReference, SnapshotRetention},
+    };
+
+    let dir = TempDir::new().unwrap();
+    let cfg = sink_config(&dir, "rolled_back");
+    let sink = IcebergSink::new(cfg.clone()).await.unwrap();
+    let catalog = open_reader_catalog(&dir).await;
+    let tid = TableIdent::new(
+        NamespaceIdent::from_strs(["db"]).unwrap(),
+        "rolled_back".into(),
+    );
+
+    sink.write_batch_idempotent(&[json!({"id": 1})], "orders", &format_token(1))
+        .await
+        .unwrap();
+    sink.flush().await.unwrap();
+    let first = catalog
+        .load_table(&tid)
+        .await
+        .unwrap()
+        .metadata()
+        .current_snapshot_id()
+        .unwrap();
+
+    sink.write_batch_idempotent(&[json!({"id": 2})], "orders", &format_token(2))
+        .await
+        .unwrap();
+    sink.flush().await.unwrap();
+    let table = catalog.load_table(&tid).await.unwrap();
+    let detached = table.metadata().current_snapshot_id().unwrap();
+    let metadata_path: MetadataLocation =
+        table.metadata_location_result().unwrap().parse().unwrap();
+    let rolled_back = table
+        .metadata()
+        .clone()
+        .into_builder(None)
+        .set_ref(
+            "main",
+            SnapshotReference {
+                snapshot_id: first,
+                retention: SnapshotRetention::Branch {
+                    min_snapshots_to_keep: None,
+                    max_snapshot_age_ms: None,
+                    max_ref_age_ms: None,
+                },
+            },
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+    let expired = rolled_back
+        .clone()
+        .into_builder(None)
+        .remove_snapshots(&[detached])
+        .build()
+        .unwrap()
+        .metadata;
+
+    for metadata in [rolled_back, expired] {
+        metadata
+            .write_to(table.file_io(), &metadata_path)
+            .await
+            .unwrap();
+        assert_eq!(read_rows(&dir, "rolled_back").await, vec![json!({"id": 1})]);
+        let fresh = IcebergSink::new(cfg.clone()).await.unwrap();
+        let err = fresh.last_committed_token("orders").await.unwrap_err();
+        assert!(
+            err.to_string().contains("outside retained main ancestry"),
+            "{err}"
+        );
+        assert_eq!(fresh.last_committed_token("unrelated").await.unwrap(), None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tokened_page_owns_its_flush() {
+    use faucet_core::idempotency::format_token;
+
+    let dir = TempDir::new().unwrap();
+    let sink = IcebergSink::new(sink_config(&dir, "tokened_page"))
+        .await
+        .unwrap();
+    let row = json!({"id": 1});
+    let token = format_token(1);
+    assert_eq!(
+        sink.write_batch_idempotent(&[], "orders", &token)
+            .await
+            .unwrap(),
+        0
+    );
+    sink.write_batch(std::slice::from_ref(&row)).await.unwrap();
+    let next = json!({"id": 2});
+    let err = sink
+        .write_batch_idempotent(std::slice::from_ref(&next), "orders", &token)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("pending rows"), "{err}");
+    sink.flush().await.unwrap();
+    assert_eq!(sink.last_committed_token("orders").await.unwrap(), None);
+
+    let err = sink
+        .write_batch_idempotent(std::slice::from_ref(&next), "orders", "invalid")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("invalid page commit token"),
+        "{err}"
+    );
+    sink.write_batch_idempotent(std::slice::from_ref(&next), "orders", &token)
+        .await
+        .unwrap();
+    let err = sink.write_batch(&[json!({"id": 3})]).await.unwrap_err();
+    assert!(err.to_string().contains("pending tokened page"), "{err}");
+    let err = sink
+        .write_batch_idempotent(&[json!({"id": 3})], "orders", &format_token(2))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("pending rows"), "{err}");
+    sink.flush().await.unwrap();
+    assert_eq!(
+        sink.last_committed_token("orders").await.unwrap(),
+        Some(token)
+    );
+    assert_eq!(read_rows(&dir, "tokened_page").await, vec![row, next]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recreated_table_never_receives_old_buffered_files() {
+    let dir = TempDir::new().unwrap();
+    let cfg = sink_config(&dir, "recreated");
+    let old = IcebergSink::new(cfg.clone()).await.unwrap();
+    old.write_batch(&[json!({"id": 1})]).await.unwrap();
+    old.flush().await.unwrap();
+    old.write_batch(&[json!({"id": 2})]).await.unwrap();
+
+    let reader = open_reader_catalog(&dir).await;
+    let tid = TableIdent::new(
+        NamespaceIdent::from_strs(["db"]).unwrap(),
+        "recreated".into(),
+    );
+    let original = reader.load_table(&tid).await.unwrap().metadata().uuid();
+    reader.drop_table(&tid).await.unwrap();
+    let new = IcebergSink::new(cfg).await.unwrap();
+    let replacement_row = json!({"id": 3});
+    new.write_batch(std::slice::from_ref(&replacement_row))
+        .await
+        .unwrap();
+    new.flush().await.unwrap();
+    assert_ne!(
+        original,
+        reader.load_table(&tid).await.unwrap().metadata().uuid()
+    );
+
+    let err = old.flush().await.unwrap_err();
+    assert!(err.to_string().contains("table was replaced"), "{err}");
+    assert_eq!(read_rows(&dir, "recreated").await, vec![replacement_row]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_same_scope_appends_publish_one_logical_page() {
+    use faucet_core::idempotency::format_token_with_bookmark;
+    let dir = TempDir::new().unwrap();
+    let cfg = sink_config(&dir, "same_scope");
+    let initial = IcebergSink::new(cfg.clone()).await.unwrap();
+    initial.write_batch(&[json!({"id": 1})]).await.unwrap();
+    initial.flush().await.unwrap();
+
+    let a = IcebergSink::new(cfg.clone()).await.unwrap();
+    let b = IcebergSink::new(cfg).await.unwrap();
+    let token = format_token_with_bookmark(1, Some(&json!({"position": 2})));
+    let records = [json!({"id": 2})];
+    a.write_batch_idempotent(&records, "orders", &token)
+        .await
+        .unwrap();
+    b.write_batch_idempotent(&records, "orders", &token)
+        .await
+        .unwrap();
+    let (a_result, b_result) = tokio::join!(a.flush(), b.flush());
+    a_result.unwrap();
+    b_result.unwrap();
+    assert_eq!(a.last_committed_token("orders").await.unwrap(), Some(token));
+    assert_eq!(
+        read_rows(&dir, "same_scope").await,
+        vec![json!({"id": 1}), records[0].clone()]
     );
 }
 

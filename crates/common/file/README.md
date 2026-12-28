@@ -37,6 +37,23 @@ rest, `{part}` rollover by records or bytes, `if_exists: replace | append |
 error`, the `write_mode: overwrite` swap, CSV headers written when a file is
 published, and Parquet schema inference, widening or an explicit schema.
 Parquet integer columns refuse fractional floats and decimals on both write paths.
+CSV output is published after the writer accepts rows for that part. If a
+write is rejected before it accepts any rows, the cleanup flush leaves any
+existing file at that path intact.
+
+Appending to one gzip or Zstandard JSON Lines or raw-text output streams the
+existing output through its configured decoder before publication. Every member
+or frame must decode successfully, and nonempty decoded output must end in a
+newline. After validation, the writer preserves the existing compressed bytes
+and adds the new member or frame.
+
+Appending to one uncompressed JSON Lines or raw-text file preserves complete
+records missing their final newline. Only a provably incomplete final JSON
+record is removed. Malformed data encountered during validation is left intact
+and the append fails. Compact JSON Lines checks the unterminated last line.
+Pretty output scans records in order. Both checks limit each parsed record to
+8 MiB. Raw text preserves the stored bytes and adds a newline if needed.
+
 Appending to a stored CSV file reads it back first; a stored file larger than
 2 GiB (compressed or once decompressed), or with a record longer than 256 MiB,
 is refused instead of read into memory — add `{part}` to start new files.
@@ -80,7 +97,10 @@ Every writer method is `async`: encoding runs on the calling task, storage I/O
 is awaited, so a cancelled run stops waiting on a hung upload. A failure that
 loses records an earlier call was told were written (a rollover, flush or
 upload of a file holding them) poisons the writer: every later write and
-flush fails.
+flush fails. Dropping a write after it starts changing writer state, or a
+flush after it starts, leaves that writer unable to write, flush or complete.
+Publication may already have reached the destination when the caller stops
+waiting.
 
 | `StorageBackend` method | Does |
 |---|---|
@@ -90,8 +110,8 @@ flush fails.
 | `fetch(area, name, to)` / `exists` / `list` / `delete` | read back, check, list and remove files |
 | `promote(name)` | move a file from the overwrite swap area into place |
 | `join_overwrite_run(token)` | (defaulted: refused) make the swap area this overwrite run's own, `.faucet-overwrite-<tag>.run-<token>`, so concurrent runs never share one; `LocalBackend` and `RemoteBackend` support it |
-| `swap_runs()` / `drop_swap_run(run)` | (defaulted: none / no-op) list every run's tokened swap area; delete one (`None`: the untokened area) — how a tokened `begin` drops the untokened area and those a run abandoned more than 7 days ago |
-| `read_swap_run_marker(run, name)` / `list_swap_run(run)` / `promote_from_swap_run(run, name)` | (defaulted: none / none / refused) read a marker in, list, and move a file out of another run's swap area — how a tokened `begin` or `abort` finishes a commit another run (or the untokened area) recorded and stopped half-way; `LocalBackend` and `RemoteBackend` support them |
+| `swap_runs()` / `drop_swap_run(run)` | (defaulted: none / no-op) list tokened swap areas and delete a selected area (`None` selects the untokened area) during commit recovery |
+| `read_swap_run_marker(run, name)` / `list_swap_run(run)` / `promote_from_swap_run(run, name)` | (defaulted: none / none / refused) read a marker in, list, and move a file out of another run's swap area — how recovery inspects and finishes a commit with intact staging; `LocalBackend` and `RemoteBackend` support them |
 | `prepare(area)` | create the directory, remove this output's crash leftovers |
 | `part_size()` / `open_stream(area, name)` | upload a line format in parts while it is written |
 | `describe`, `local_path` | messages, local-output previews |
@@ -107,10 +127,33 @@ memory nor scratch disk grows with the object. A store's common crate wraps a
 `RemoteBackend` over its `ObjectClient` in its own named backend type and
 forwards the trait with `delegate_storage_backend!`.
 
+The remote backend keeps accepted background uploads and their outcomes when
+a settlement waiter is dropped. A later settlement waits for the remaining
+uploads and reports the first failure. Cancellation waits for outstanding
+uploads and attempts cleanup of confirmed swap writes from that settlement.
+
 The overwrite swap writes a `.faucet-swap` marker when it starts and a
-`.faucet-commit` marker listing the files before the first one moves, so a move
-that stops half-way is finished by the next commit, abort or run. Readers can
-see the per-file move in progress: the set is not replaced atomically.
+versioned `.faucet-commit` manifest before moving files. The manifest records
+the run and exact filenames, including line breaks and an explicit zero-file
+commit. Recovery checks the ledger, markers and eligible staged sets before
+moving or pruning files. Both legacy marker formats are readable when their
+names unambiguously describe intact staging. After the destination is synced,
+the backend writes a completion receipt followed by the numeric ledger entry.
+A matching receipt lets recovery finish staging cleanup even if promotion
+consumed staged files. The latest tokened commit can also be retried after
+cleanup. Without a matching receipt, missing staged files stop recovery and
+preserve the remaining evidence. Backends with default side-file hooks
+retain numeric-ledger recovery. Readers can see individual files move during
+publication. During a mixed-version rollout, use receipt-aware writers to
+recover interrupted commits.
+
+A tokened overwrite leaves other runs' uncommitted staging in place,
+including the untokened area and areas with old tokens. Age alone gives no
+evidence that staging is safe to delete.
+
+Local data files, including overwrite parts, are built in a per-writer
+scratch directory beside the destination. The swap directory holds finished
+parts and commit metadata.
 
 Scratch files are named `<file>.faucet-tmp` plus one of `SCRATCH_ROLES`
 (`-body`, `-old`, `-seal`, `-prev`); `is_scratch_name` and `is_swap_dir_name`
@@ -120,6 +163,9 @@ readable by their owner only. A remote backend's private scratch directory
 (`faucet-remote-*`) holds an `.owner` file locked for the run's life; a new
 backend removes every such directory whose lock it can take — the scratch of a
 run that crashed (SIGKILL, OOM) — so plaintext does not outlive the run.
+
+CSV append refuses duplicate names in the stored header or a stored row
+wider than its header. The existing file is preserved on refusal.
 
 Features mirror the formats: `file-format-csv`, `-xml`, `-excel`, `-avro`,
 `-parquet` (`file-formats` is all of them), `arrow`, `encryption`.
@@ -150,13 +196,41 @@ Unsupported}` —, `read_side_file`, `write_side_file`, `delete_side_file`,
 `list_side_files(prefix)`) over `.faucet-overwrite-<name>.commits/`, and
 `ObjectClient` has `create_new` / `supports_create_new`. `LocalBackend`
 (exclusive create) and `RemoteBackend` implement them, and
-`delegate_storage_backend!` forwards them. The writer builds two things on
+`delegate_storage_backend!` forwards them. The remote writer builds two things on
 them: an output lock (`lock-<epoch>`, renewed by its holder, taken over by a
 waiter that sees it unchanged for its lease; the holder stops itself once
 it cannot renew, and every call it makes under the lock is cut off at that
 instant) that serialises overwrite commits and appends to one shared file,
-and part claims (`claim-<file name>`) for numbered appends and
-`if_exists: error`. A backend without them keeps today's behaviour and the
-writer warns once per output that concurrent writers are not coordinated.
+and part claims (`append-claim-<file name>`) for numbered appends. A backend
+without atomic side-file creation can still use the existing uncoordinated
+append and overwrite paths.
+
+`if_exists: error` requires atomic creation of a separate
+`name-claim-<file name>` reservation. Each reservation covers publication,
+settlement and later flushes. Local writers release their own reservations
+under the directory execution fence after successful completion or a refusal
+before writing the output. Remote writers retain reservations after completion,
+failure or refusal. Deleting a remote output does not make its name available.
+Before manually clearing a reservation, quiesce all writers and confirm that
+outstanding requests to the destination and reservation are resolved. Preserve
+destination data when clearing a claim.
+
+Numbered append cleanup sweeps only `append-claim-` files. Legacy `claim-`
+files deny reuse of the same name, including old or malformed claims. Quiesce
+writers and settle outstanding requests before upgrading or rolling back. On
+remote storage, give cooperating writers one output template and mode per
+object namespace. The store must honor atomic creation of the reservation.
+The reservation does not condition the final data write on its object revision.
+Local writers use a persistent advisory fence in the output family’s hidden
+commit directory. Aliases of the same output family share the fence. Distinct
+families can write concurrently and must use disjoint output names.
+A blocking filesystem job retains ownership even if the caller stops waiting.
+Replace holds ownership through publication, settlement and pruning. Local
+overwrite holds the fence across recovery, promotion and cleanup. Local
+line appenders can still interleave their flushes. Fixed-file in-place
+continuation uses the file published by that writer and fails if the path
+no longer names it. Local fencing requires a Unix filesystem with coherent
+advisory locks and a coordinated upgrade of all writers to that directory.
+
 `LocalBackend` builds files in a per-writer scratch directory
 (`scratch_dir()`), removed when the writer goes.

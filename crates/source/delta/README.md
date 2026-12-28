@@ -12,7 +12,7 @@ Fabric) write.
 - **Bounded streaming** — the active file set is read from the Delta log and
   each parquet data file is streamed through the async Arrow reader; memory
   stays at one `batch_size`, no whole-table buffering, no datafusion.
-- **Time travel** — read a pinned `version` or as-of `timestamp`.
+- **Time travel** — read a pinned `version` or as-of `timestamp`. Timestamp selection uses the configured store's commit file modification times at millisecond precision. Requests before retained history fail. On histories with nondecreasing modification times, tied commits resolve to the highest version. Use a pinned version when storage modification times do not preserve commit order.
 - **Projection pushdown** — `columns` limits the columns read.
 - **Partition-aware** — partition-column values are read from each add
   action's `partitionValues` in the log (authoritative, whatever the file path
@@ -32,7 +32,7 @@ Fabric) write.
 
 Every column is present in every row (a null is `null`); a decimal keeps every digit as a string.
 
-Rows carry the table's schema, not each file's: a column added to the table after a file was written (`ALTER TABLE … ADD COLUMNS`) is `null` in that file's rows, a column a file stores at a narrower or zone-less physical type reads as the table's type (a timestamp as UTC, `…Z`), and partition values are decoded to their column's type. A file column that cannot be cast to the table's type, or a partition value its column cannot hold, fails the read naming the column and the file. The row and columnar paths give the same rows.
+Rows carry the table's schema, not each file's: a column added to the table after a file was written (`ALTER TABLE … ADD COLUMNS`) is `null` in that file's rows, a column a file stores at a narrower or zone-less physical type reads as the table's type (a timestamp as UTC, `…Z`), and partition values are decoded to their column's type. A file column that cannot be cast to the table's type, or a partition value its column cannot hold, fails the read naming the column and the file. The row and columnar paths give the same rows. Nested structs match by field name, including structs inside arrays and maps. A literal `__HIVE_DEFAULT_PARTITION__` stays a string in a string partition and fails typed conversion for incompatible columns. Empty partition values decode as null as specified by the Delta protocol. Binary partitions decode the complete Delta byte-escape form to bytes before base64 rendering. A binary value beginning with a byte escape uses that convention throughout.
 
 ## Configuration
 
@@ -42,7 +42,7 @@ Rows carry the table's schema, not each file's: a column added to the table afte
 | `credentials` | tagged enum | `{ type: default }` | `default` / `aws` / `azure` / `gcp` |
 | `storage_options` | map | `{}` | Passed verbatim to delta-rs; explicit keys win over `credentials` |
 | `version` | int? | — | Time travel: read as of this version (mutually exclusive with `timestamp`) |
-| `timestamp` | string? | — | Time travel: read as of this RFC 3339 timestamp |
+| `timestamp` | string? | — | Time travel: read as of this RFC 3339 timestamp using retained commit modification times |
 | `columns` | string[] | `[]` (all) | Projection pushdown over top-level columns (a struct / list / map column is one name). A name the table does not have is a config error; a column a given file lacks reads as `null`. |
 | `batch_size` | int | `1000` | Rows per page; `0` = one page per data file, whatever its row groups |
 

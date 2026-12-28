@@ -78,7 +78,7 @@ async fn fresh_sink(database: &str) -> SpannerSink {
 }
 
 /// Like [`fresh_sink`] but configured with the standard `cdc_unwrap` delete
-/// marker, so the delete sub-check of `assert_write_modes_truthful` can drive a
+/// marker, so the delete sub-check of `assert_write_modes_with_readback` can drive a
 /// keyed removal through the trait.
 async fn fresh_sink_delete(database: &str) -> SpannerSink {
     let conn = support::create_database(
@@ -150,10 +150,17 @@ async fn conformance_write_modes_truthful() {
     // remove on the delete marker; missing/null keys are reported as failed.
     let sink = fresh_sink_delete("conf-wm").await;
     let conn = support::connection("conf-wm", &support::emulator_host().await);
-    faucet_conformance::assert_write_modes_truthful(&sink, || {
-        let conn = conn.clone();
-        async move { support::count_rows(&conn, "t").await }
-    })
+    faucet_conformance::assert_write_modes_with_readback(
+        &sink,
+        || {
+            let conn = conn.clone();
+            async move { support::count_rows(&conn, "t").await }
+        },
+        |id| {
+            let conn = conn.clone();
+            async move { support::value_for_id(&conn, id).await }
+        },
+    )
     .await;
 }
 

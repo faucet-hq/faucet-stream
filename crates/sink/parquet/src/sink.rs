@@ -1,10 +1,11 @@
 //! Parquet sink executor.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use crate::upload::AbortableUpload;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Fields, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use faucet_common_file::write::{FileSink, SinkIdentity, WriteConfig};
@@ -115,10 +116,16 @@ struct WriterState {
     /// accepted into it. Every later write and flush fails with this message,
     /// so the run fails and no bookmark moves past those rows.
     poisoned: Option<String>,
+    finalization_failure: Option<String>,
 }
 
 impl WriterState {
     fn check_poisoned(&self) -> Result<(), FaucetError> {
+        if let Some(error) = &self.finalization_failure {
+            return Err(FaucetError::Sink(format!(
+                "parquet sink: earlier finalization did not succeed ({error}); the run cannot complete"
+            )));
+        }
         match &self.poisoned {
             Some(msg) => Err(FaucetError::Sink(format!(
                 "parquet sink: an earlier write into the current file failed and the file \
@@ -139,6 +146,11 @@ impl WriterState {
         self.poisoned = Some(msg.to_string());
     }
 
+    fn settle_finalization(&mut self, result: Result<(), FaucetError>) -> Result<(), FaucetError> {
+        self.finalization_failure = result.as_ref().err().map(ToString::to_string);
+        result
+    }
+
     fn new() -> Self {
         Self {
             schema: None,
@@ -149,6 +161,7 @@ impl WriterState {
             published: false,
             warned_rewrite: false,
             poisoned: None,
+            finalization_failure: None,
         }
     }
 }
@@ -322,9 +335,9 @@ impl ParquetDriver {
         schema: SchemaRef,
         records: &[Value],
     ) -> Result<RecordBatch, FaucetError> {
-        warn_on_unknown_fields(warned_fields, &schema, records);
         let owned = crate::schema::stringify_null_inferred(&schema, records);
         let records = owned.as_deref().unwrap_or(records);
+        let unknown = inspect_json_records(&schema, records)?;
 
         let mut decoder = arrow_json::ReaderBuilder::new(schema.clone())
             .build_decoder()
@@ -340,6 +353,7 @@ impl ParquetDriver {
             .ok_or_else(|| {
                 FaucetError::Sink("json decoder produced no record batch".to_string())
             })?;
+        warn_on_unknown_fields(warned_fields, unknown);
         Ok(batch)
     }
 
@@ -433,52 +447,41 @@ impl ParquetDriver {
         Ok(batch_rows)
     }
 
-    /// Close the current writer (writing the parquet footer) and reset the
-    /// per-file state so the *next* file re-infers its own schema.
-    ///
-    /// Clearing `state.schema` here is the fix for F34 (silent column-level
-    /// data loss): the schema must not be locked-in from the very first batch
-    /// of the run and reused for every subsequent file. Re-inferring per file
-    /// means a file opened *after* the record shape widens (CDC after an
-    /// `ALTER TABLE ADD COLUMN`, or a non-homogeneous first page) picks up the
-    /// new columns at the next file boundary instead of dropping them forever.
-    /// This is safe because a Parquet file's schema is immutable once its first
-    /// batch is written, so re-inference only ever happens between files, never
-    /// mid-file. `warned_fields` is reset too so a new file re-warns about any
-    /// fields it still drops.
+    /// Close the current file and sync its publication in single-file mode.
     async fn close_current(&self, state: &mut WriterState) -> Result<(), FaucetError> {
         state.check_poisoned()?;
-        if let Some(writer) = state.writer.take() {
-            finish_or_abort(writer).await?;
-            state.files_written += 1;
-            state.rows_in_current_file = 0;
-            state.schema = None;
-            state.warned_fields.clear();
-        }
-        Ok(())
-    }
-
-    /// Single-file flush: write the footer, fsync the file and its directory.
-    /// The object store renames the finished upload over the fixed path, so a
-    /// reader (or a crash) sees either the previous complete file or this one.
-    async fn publish(&self, state: &mut WriterState) -> Result<(), FaucetError> {
-        state.check_poisoned()?;
-        let Some(writer) = state.writer.take() else {
+        if state.writer.is_none() {
             return Ok(());
-        };
-        finish_or_abort(writer).await?;
+        }
+        state.finalization_failure =
+            Some("writer finalization ended without a known outcome".into());
+        let writer = state.writer.take().expect("writer checked above");
+        let result = async {
+            finish_or_abort(writer).await?;
+            if self.single_file {
+                self.sync_published_file().await?;
+            }
+            Ok(())
+        }
+        .await;
+        state.settle_finalization(result)?;
+
         state.files_written += 1;
         state.rows_in_current_file = 0;
         state.schema = None;
         state.warned_fields.clear();
-        state.published = true;
-        let (_, local) = self.next_object_path()?;
-        if let Some(path) = local {
-            tokio::task::spawn_blocking(move || sync_file_and_dir(&path))
-                .await
-                .map_err(|e| FaucetError::Sink(format!("parquet fsync task failed: {e}")))??;
+        if self.single_file {
+            state.published = true;
         }
         Ok(())
+    }
+
+    async fn sync_published_file(&self) -> Result<(), FaucetError> {
+        let (_, local) = self.next_object_path()?;
+        let path = local.expect("single-file mode is a local path");
+        tokio::task::spawn_blocking(move || sync_file_and_dir(&path))
+            .await
+            .map_err(|e| FaucetError::Sink(format!("parquet fsync task failed: {e}")))?
     }
 
     /// Single-file mode, after a publish: reopen the fixed path with the
@@ -658,11 +661,10 @@ impl SinkDriver for ParquetDriver {
             return remote.flush().await;
         }
         let mut state = self.state.lock().await;
+        self.close_current(&mut state).await?;
         if self.single_file {
-            self.publish(&mut state).await?;
             tracing::debug!("Parquet single-file sink published");
         } else {
-            self.close_current(&mut state).await?;
             tracing::debug!(files = state.files_written, "Parquet sink flushed");
         }
         Ok(())
@@ -678,16 +680,21 @@ impl SinkDriver for ParquetDriver {
         if let Some(remote) = &self.remote {
             return remote.complete_run().await;
         }
+        let mut state = self.state.lock().await;
+        state.check_poisoned()?;
         if !self.single_file || self.opened.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
         let (obj_path, _) = self.next_object_path()?;
-        match object_store::ObjectStoreExt::delete(self.local_store()?, &obj_path).await {
+        let store = self.local_store()?;
+        state.finalization_failure = Some("empty run cleanup ended without a known outcome".into());
+        let result = match object_store::ObjectStoreExt::delete(store, &obj_path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(FaucetError::Sink(format!(
                 "could not remove the previous run's parquet file: {e}"
             ))),
-        }
+        };
+        state.settle_finalization(result)
     }
 
     /// Preflight probe for `faucet doctor`.
@@ -769,10 +776,11 @@ impl faucet_core::driver::ColumnarDriver for ParquetDriver {
         if let Some(remote) = &self.remote {
             return remote.write_batch_columnar(batch).await;
         }
+        let mut state = self.state.lock().await;
+        state.check_poisoned()?;
         if batch.num_rows() == 0 {
             return Ok(0);
         }
-        let mut state = self.state.lock().await;
         self.continue_published(&mut state).await?;
         self.write_record_batch(&mut state, batch).await
     }
@@ -783,11 +791,11 @@ impl ParquetDriver {
         if let Some(remote) = &self.remote {
             return remote.write_batch(records).await;
         }
+        let mut state = self.state.lock().await;
+        state.check_poisoned()?;
         if records.is_empty() {
             return Ok(0);
         }
-
-        let mut state = self.state.lock().await;
 
         // Re-chunk the incoming page when the config asks for it. `batch_size
         // = 0` is the "no batching" sentinel: pass the page straight through.
@@ -830,37 +838,161 @@ fn should_rollover(cfg: &ParquetSinkConfig, state: &WriterState, bytes_written: 
     false
 }
 
-/// Warn (once per field per file) about fields present in `records` but absent
-/// from the current file's locked `schema` — these are silently dropped by the
-/// `arrow_json` decoder (`strict_mode = false`).
-///
-/// `already_warned` is the per-file dedupe set carried in `WriterState`; it is
-/// cleared on rollover so a new file re-warns. This makes the *unavoidable*
-/// within-a-single-file widening (a field that appears after this file's schema
-/// is locked, which cannot be added mid-file) visible rather than silent.
-fn warn_on_unknown_fields(
-    already_warned: &mut std::collections::HashSet<String>,
-    schema: &SchemaRef,
-    records: &[Value],
-) {
-    if records.is_empty() {
-        return;
+enum JsonCheck<'schema> {
+    Object(HashMap<&'schema str, JsonCheck<'schema>>),
+    List(Box<JsonCheck<'schema>>),
+    Integer,
+    Ignore,
+}
+
+enum FieldPathSegment<'value> {
+    Key(&'value str),
+    Element,
+}
+
+impl<'schema> JsonCheck<'schema> {
+    fn object(fields: &'schema Fields) -> Self {
+        Self::Object(
+            fields
+                .iter()
+                .map(|field| (field.name().as_str(), Self::for_type(field.data_type())))
+                .collect(),
+        )
     }
-    let known: std::collections::HashSet<&str> =
-        schema.fields().iter().map(|f| f.name().as_str()).collect();
-    for r in records {
-        if let Value::Object(map) = r {
-            for k in map.keys() {
-                if !known.contains(k.as_str()) && already_warned.insert(k.clone()) {
-                    tracing::warn!(
-                        field = %k,
-                        "parquet sink: dropping field absent from this file's schema; \
-                         it was added after the file's first batch and a Parquet file's \
-                         schema is immutable mid-file. It will be captured in the next \
-                         file on rollover, or in a fresh run."
-                    );
+
+    fn for_type(data_type: &'schema DataType) -> Self {
+        match data_type {
+            DataType::Struct(fields) => Self::object(fields),
+            DataType::List(field)
+            | DataType::LargeList(field)
+            | DataType::FixedSizeList(field, _)
+            | DataType::ListView(field)
+            | DataType::LargeListView(field) => match Self::for_type(field.data_type()) {
+                Self::Ignore => Self::Ignore,
+                check => Self::List(Box::new(check)),
+            },
+            ty if ty.is_integer() => Self::Integer,
+            _ => Self::Ignore,
+        }
+    }
+
+    fn inspect<'value>(
+        &self,
+        value: &'value Value,
+        path: &mut Vec<FieldPathSegment<'value>>,
+        unknown: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        match (self, value) {
+            (Self::Object(fields), Value::Object(values)) => {
+                for (key, value) in values {
+                    path.push(FieldPathSegment::Key(key));
+                    if let Some(field) = fields.get(key.as_str()) {
+                        field.inspect(value, path, unknown)?;
+                    } else {
+                        unknown.insert(render_field_path(path));
+                    }
+                    path.pop();
                 }
             }
+            (Self::List(check), Value::Array(values)) => {
+                path.push(FieldPathSegment::Element);
+                for value in values {
+                    check.inspect(value, path, unknown)?;
+                }
+                path.pop();
+            }
+            (Self::Integer, Value::Number(number))
+                if !number.is_i64()
+                    && !number.is_u64()
+                    && fractional_literal(&number.to_string()) =>
+            {
+                return Err(render_field_path(path));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn render_field_path(path: &[FieldPathSegment<'_>]) -> String {
+    let mut rendered = String::new();
+    for part in path {
+        match part {
+            FieldPathSegment::Key(key)
+                if key.as_bytes().split_first().is_some_and(|(first, rest)| {
+                    (first.is_ascii_alphabetic() || *first == b'_')
+                        && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                }) =>
+            {
+                if !rendered.is_empty() {
+                    rendered.push('.');
+                }
+                rendered.push_str(key);
+            }
+            FieldPathSegment::Key(key) => {
+                rendered.push('[');
+                rendered.push_str(&serde_json::to_string(key).expect("field names serialize"));
+                rendered.push(']');
+            }
+            FieldPathSegment::Element => rendered.push_str("[]"),
+        }
+    }
+    rendered
+}
+
+fn fractional_literal(literal: &str) -> bool {
+    let (mantissa, exponent) = literal.split_once(['e', 'E']).unwrap_or((literal, "0"));
+    let Some(last_nonzero) = mantissa.rfind(|c: char| matches!(c, '1'..='9')) else {
+        return false;
+    };
+    let trailing_zeroes = mantissa[last_nonzero + 1..]
+        .bytes()
+        .filter(|&b| b == b'0')
+        .count();
+    let fraction_digits = mantissa
+        .split_once('.')
+        .map_or(0, |(_, digits)| digits.len());
+    let exponent = exponent.parse::<i128>().unwrap_or_else(|_| {
+        if exponent.starts_with('-') {
+            i128::MIN
+        } else {
+            i128::MAX
+        }
+    });
+    fraction_digits as i128 - trailing_zeroes as i128 > exponent
+}
+
+fn inspect_json_records(
+    schema: &arrow::datatypes::Schema,
+    records: &[Value],
+) -> Result<BTreeSet<String>, FaucetError> {
+    let check = JsonCheck::object(schema.fields());
+    let mut path = Vec::new();
+    let mut unknown = BTreeSet::new();
+    for (row, record) in records.iter().enumerate() {
+        check
+            .inspect(record, &mut path, &mut unknown)
+            .map_err(|field| {
+                FaucetError::Sink(format!(
+                    "parquet chunk row {}: fractional number for integer field {field}",
+                    row + 1
+                ))
+            })?;
+    }
+    Ok(unknown)
+}
+
+fn warn_on_unknown_fields(
+    already_warned: &mut std::collections::HashSet<String>,
+    unknown: BTreeSet<String>,
+) {
+    for field in unknown {
+        if !already_warned.contains(&field) {
+            tracing::warn!(
+                field = %field,
+                "parquet sink: dropping field absent from this file's schema; it can be written in a later file"
+            );
+            already_warned.insert(field);
         }
     }
 }

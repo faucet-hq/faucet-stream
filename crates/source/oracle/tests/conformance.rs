@@ -5,7 +5,7 @@
 mod common;
 
 use faucet_conformance::{
-    assert_batch_size_zero_single_page, assert_bookmark_roundtrip, assert_bounded_memory,
+    assert_batch_size_zero_single_page, assert_bookmark_resume_records, assert_bounded_memory,
     assert_config_schema_valid_value, assert_connector_name_nonempty, assert_discover_roundtrips,
     assert_errors_not_panics, assert_preflight_check_wellformed, merge_config_patch,
 };
@@ -53,7 +53,7 @@ async fn conformance_live_battery() {
         column: "ID".into(),
         initial_value: json!(0),
     };
-    assert_bookmark_roundtrip(&OracleSource::new(inc).await.unwrap()).await;
+    assert_bookmark_resume_records(&OracleSource::new(inc).await.unwrap(), &[]).await;
 
     let bad = OracleSource::new(OracleSourceConfig::new(
         conn.clone(),

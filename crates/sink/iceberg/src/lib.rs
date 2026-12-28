@@ -1,5 +1,6 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod commit_guard;
 pub mod config;
 pub(crate) mod schema;
 pub mod sink;

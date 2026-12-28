@@ -48,10 +48,34 @@ async fn a_failed_rollover_fails_the_rest_of_the_run() {
     );
 }
 
-/// C5: when moving the overwritten files into place stops half-way, the
-/// next run finishes the move instead of discarding the rest.
+#[cfg(feature = "file-format-excel")]
 #[tokio::test]
-async fn an_interrupted_overwrite_is_finished_by_the_next_run() {
+async fn an_xlsx_part_with_a_trailing_blank_row_is_never_published() {
+    for rollover in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = json!({"path": p(dir.path(), "r.xlsx")});
+        if rollover {
+            config["path"] = json!(p(dir.path(), "r-{part}.xlsx"));
+            config["max_records_per_file"] = json!(2);
+        }
+        let sink = sink(config);
+        assert_eq!(sink.write_batch(&[json!({"id": 1})]).await.unwrap(), 1);
+        let result = sink.write_batch(&[json!({"id": null})]).await;
+        let err = if rollover {
+            result.unwrap_err()
+        } else {
+            assert_eq!(result.unwrap(), 1);
+            sink.flush().await.unwrap_err()
+        };
+        assert!(err.to_string().contains("row 3"), "{err}");
+        assert!(!dir.path().join("r.xlsx").exists());
+        assert!(!dir.path().join("r-00001.xlsx").exists());
+        assert!(sink.flush().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_partial_overwrite_preserves_its_evidence_on_begin() {
     let dir = tempfile::tempdir().unwrap();
     for n in 1..=3 {
         std::fs::write(dir.path().join(format!("o-0000{n}.jsonl")), "{\"old\":1}\n").unwrap();
@@ -73,10 +97,19 @@ async fn an_interrupted_overwrite_is_finished_by_the_next_run() {
     assert!(sink(cfg.clone()).commit_overwrite().await.is_err());
     std::fs::remove_dir_all(&blocker).unwrap();
 
-    sink(cfg.clone()).begin_overwrite().await.unwrap();
+    let area = dir.path().join(".faucet-overwrite-o-_part_.jsonl");
+    let marker = area.join(".faucet-commit");
+    let before = std::fs::read(&marker).unwrap();
+    let error = sink(cfg.clone()).begin_overwrite().await.unwrap_err();
+    assert!(matches!(error, faucet_core::FaucetError::Sink(e) if e.contains("does not match")));
+    assert_eq!(std::fs::read(marker).unwrap(), before);
+    assert_eq!(lines(&area.join("o-00002.jsonl")), rows(1, 1));
     assert_eq!(lines(&dir.path().join("o-00001.jsonl")), rows(0, 1));
-    assert_eq!(lines(&dir.path().join("o-00002.jsonl")), rows(1, 1));
-    assert!(!dir.path().join("o-00003.jsonl").exists());
+    assert!(!dir.path().join("o-00002.jsonl").exists());
+    assert_eq!(
+        lines(&dir.path().join("o-00003.jsonl")),
+        vec![json!({"old":1})]
+    );
 }
 
 /// Under the CLI every overwrite run stages in an area of its own, so the
@@ -103,12 +136,16 @@ async fn another_runs_interrupted_overwrite_is_finished_by_the_next_run() {
         let w = open(&crashed);
         w.write_batch(&rows(0, 2)).await.unwrap();
         w.flush().await.unwrap();
-        let blocker = dir.path().join("o-00002.jsonl");
-        std::fs::remove_file(&blocker).unwrap();
-        std::fs::create_dir(&blocker).unwrap();
-        std::fs::write(blocker.join("x"), b"").unwrap();
-        assert!(open(&crashed).commit_overwrite().await.is_err());
-        std::fs::remove_dir_all(&blocker).unwrap();
+        let area_name = ".faucet-overwrite-o-_part_.jsonl";
+        let area = match &crashed {
+            Some(token) => dir.path().join(format!("{area_name}.run-{token}")),
+            None => dir.path().join(area_name),
+        };
+        std::fs::write(
+            area.join(".faucet-commit"),
+            "#faucet-commit 7 0\no-00001.jsonl\no-00002.jsonl",
+        )
+        .unwrap();
 
         // The next run, with a token of its own.
         let next = Some(new_overwrite_run_token());
@@ -132,19 +169,27 @@ async fn another_runs_interrupted_overwrite_is_finished_by_the_next_run() {
             .collect();
         let mut kept = kept;
         kept.sort();
-        assert_eq!(kept.len(), 2, "{kept:?}");
-        assert_eq!(kept[0], "last", "the commit ledger stays");
-        assert!(
-            kept[1].starts_with("lock-"),
-            "and the released output lock: {kept:?}"
+        assert_eq!(kept, [".execution-fence", "last", "overwrite-receipt"]);
+        assert_eq!(std::fs::read_to_string(ledger.join("last")).unwrap(), "7");
+        let receipt: faucet_core::Value = faucet_core::serde_json::from_slice(
+            &std::fs::read(ledger.join("overwrite-receipt")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            receipt,
+            json!({
+                "version": 1,
+                "seq": 7,
+                "run": crashed.as_deref().unwrap_or(""),
+                "template": "o-{part}.jsonl",
+                "names": ["o-00001.jsonl", "o-00002.jsonl"],
+            })
         );
     }
 }
 
-/// C5: an abort after the move started finishes it rather than leaving the
-/// destination half old, half new.
 #[tokio::test]
-async fn an_abort_after_the_move_started_finishes_it() {
+async fn abort_refuses_a_partial_overwrite_and_preserves_staging() {
     let dir = tempfile::tempdir().unwrap();
     for n in 1..=3 {
         std::fs::write(dir.path().join(format!("o-0000{n}.jsonl")), "{\"old\":1}\n").unwrap();
@@ -165,14 +210,23 @@ async fn an_abort_after_the_move_started_finishes_it() {
     assert!(sink(cfg.clone()).commit_overwrite().await.is_err());
     std::fs::remove_dir_all(&blocker).unwrap();
 
-    sink(cfg.clone()).abort_overwrite().await.unwrap();
-    assert_eq!(lines(&dir.path().join("o-00002.jsonl")), rows(1, 1));
-    assert!(!dir.path().join("o-00003.jsonl").exists());
+    let area = dir.path().join(".faucet-overwrite-o-_part_.jsonl");
+    let marker = area.join(".faucet-commit");
+    let before = std::fs::read(&marker).unwrap();
+    let error = sink(cfg.clone()).abort_overwrite().await.unwrap_err();
+    assert!(matches!(error, faucet_core::FaucetError::Sink(e) if e.contains("does not match")));
+    assert_eq!(std::fs::read(marker).unwrap(), before);
+    assert_eq!(lines(&area.join("o-00002.jsonl")), rows(1, 1));
+    assert!(!dir.path().join("o-00002.jsonl").exists());
+    assert_eq!(
+        lines(&dir.path().join("o-00003.jsonl")),
+        vec![json!({"old":1})]
+    );
 }
 
 /// H2: a write stuck in storage I/O (here: reading a FIFO nobody writes)
 /// does not stop the caller's timeout from firing.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "encryption"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_storage_io_does_not_block_a_timeout() {
     let dir = tempfile::tempdir().unwrap();
@@ -187,7 +241,12 @@ async fn stuck_storage_io_does_not_block_a_timeout() {
         let fifo = fifo.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(3));
-            drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+            drop(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&fifo),
+            );
         })
     };
     let started = std::time::Instant::now();
@@ -198,7 +257,7 @@ async fn stuck_storage_io_does_not_block_a_timeout() {
     .await;
     let waited = started.elapsed();
     unblock.join().unwrap();
-    assert!(r.is_err(), "the write is still waiting on the FIFO");
+    assert!(r.is_err(), "the write is still waiting on the FIFO: {r:?}");
     assert!(
         waited < std::time::Duration::from_secs(2),
         "the timeout fired on time, not after the I/O: {waited:?}"
@@ -270,4 +329,90 @@ async fn concurrent_appends_to_one_file_keep_every_line() {
         t.await.unwrap();
     }
     assert_eq!(lines(&dir.path().join("log.jsonl")).len(), 15);
+}
+
+#[cfg(feature = "file-format-csv")]
+#[tokio::test]
+async fn csv_append_refuses_ambiguous_existing_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("append.csv");
+    let config = json!({"path": output, "if_exists": "append"});
+    let next = [json!({"id": "2", "new": "v"})];
+
+    for (stored, reason) in [
+        ("id,,\n1,a,b\n", "duplicate CSV header at column 3"),
+        ("id,id\n1,a\n", "duplicate CSV header at column 2"),
+        (
+            "id,\n1,a\n2,b,orphan\n",
+            "CSV record has 3 fields but the stored header has 2",
+        ),
+    ] {
+        std::fs::write(&output, stored).unwrap();
+        let writer = sink(config.clone());
+        let error = writer.write_batch(&next).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), stored);
+        let scratch = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".scratch-")
+            })
+            .unwrap();
+        assert!(!scratch.join("append.csv.faucet-tmp-body").exists());
+    }
+
+    std::fs::write(&output, "id,\n1,a\n").unwrap();
+    let writer = sink(config);
+    assert_eq!(writer.write_batch(&next).await.unwrap(), 1);
+    writer.flush().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        "id,,new\n1,a,\n2,,v\n",
+    );
+}
+
+#[cfg(feature = "file-format-csv")]
+#[tokio::test]
+async fn csv_flush_keeps_accepted_rows_after_a_clean_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.csv");
+    let writer = sink(json!({"path": output, "if_exists": "error"}));
+
+    assert!(writer.write_batch(&[json!(42)]).await.is_err());
+    writer.flush().await.unwrap();
+    assert!(!output.exists());
+
+    assert_eq!(writer.write_batch(&rows(1, 1)).await.unwrap(), 1);
+    assert!(writer.write_batch(&[json!(42)]).await.is_err());
+    writer.flush().await.unwrap();
+    assert_eq!(std::fs::read_to_string(output).unwrap(), "n\n1\n");
+}
+
+#[cfg(feature = "file-format-csv")]
+#[tokio::test]
+async fn csv_numbered_append_reuses_the_claimed_part_after_a_clean_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = sink(json!({
+        "path": dir.path().join("out-{part}.csv"),
+        "if_exists": "append",
+        "max_records_per_file": 1
+    }));
+    let first = dir.path().join("out-00001.csv");
+    let second = dir.path().join("out-00002.csv");
+    let third = dir.path().join("out-00003.csv");
+
+    assert_eq!(writer.write_batch(&rows(1, 1)).await.unwrap(), 1);
+    assert!(writer.write_batch(&[json!(42)]).await.is_err());
+    writer.flush().await.unwrap();
+    assert_eq!(std::fs::read_to_string(first).unwrap(), "n\n1\n");
+    assert!(!second.exists());
+
+    assert_eq!(writer.write_batch(&rows(2, 1)).await.unwrap(), 1);
+    writer.flush().await.unwrap();
+    assert_eq!(std::fs::read_to_string(second).unwrap(), "n\n2\n");
+    assert!(!third.exists());
 }

@@ -424,24 +424,27 @@ holding the lock delays the next commit by about two minutes. S3-compatible
 stores must honour `If-None-Match: *` for this; the sink warns once when one
 does not.
 
-Staging a crashed run left behind is cleaned up by a later run of the same
-table, with one rule: a run drops another run's staging only once that run's
-token is more than 7 days old, because a younger one may still be in use (a
-token stamped ahead of the dropping host's clock counts as in use). Should a
+For table sinks that clean up crashed staging, a later run drops another
+run's staging only once that run's token is more than 7 days old. A token
+stamped ahead of the dropping host's clock counts as in use. Should a
 run that is still going lose its staging anyway, the SQL sinks' next write
 fails rather than re-creating the staging from that page, so its commit never
-swaps in a partial table. It
-also drops the untokened staging (`<table>__faucet_ovw`, the untokened marker
-alias, the untokened `.faucet-overwrite-…` area) an earlier release left. On the
-file sinks a move into place that another run's commit recorded and stopped
-half-way is finished first, so the output never stays part old, part new — at
-once when that commit failed, or once its marker is an hour old when its process
-was killed mid-move; only the newest such move is finished, and the last
-finished commit is recorded in a hidden `.faucet-overwrite-….commits` entry
-beside the destination. Until
-then, `faucet status --probe` reports the leftover staging as `present`. You may
-drop a leftover `<table>__faucet_ovw_<token>` yourself once you know its run is
-gone. Library callers that drive the lifecycle without a token keep the single
+swaps in a partial table. These sinks also drop the untokened staging an
+earlier release left.
+
+File sinks preserve other runs' uncommitted staging, including the untokened
+area. An old token alone gives no evidence that its staging is safe to delete.
+Recovery can finish a recorded move when every manifest entry is still staged
+and the commit ledger permits replay. A stopped peer becomes eligible after
+it releases its marker or the marker's one-hour lease expires. After syncing
+the destination, the writer saves a completion receipt before updating the
+numeric commit ledger. A matching receipt lets recovery finish cleanup
+without republishing. The latest tokened commit can be retried after cleanup.
+Missing or extra staged files without a matching receipt, corrupt metadata
+and ambiguous order stop recovery and preserve the remaining evidence.
+`faucet status --probe` reports leftover staging as `present`. Use upgraded
+writers to recover interrupted commits during a mixed-version rollout.
+Library callers that drive the lifecycle without a token keep the single
 `<table>__faucet_ovw` name and its old behaviour: concurrent runs share it.
 
 ### Supported sinks & mechanism
@@ -459,7 +462,7 @@ gone. Library callers that drive the lifecycle without a token keep the single
 | `databricks` | load a `CREATE TABLE … LIKE` staging Delta table, then one atomic `INSERT OVERWRITE target SELECT * FROM staging` + `DROP` (a first run renames staging into place) |
 | `file` | files written into a hidden `.faucet-overwrite-*.run-<token>` directory beside the destination, each renamed into place on commit; parts the run did not write are removed |
 | `s3` / `gcs` / `azure-blob` | objects written under a hidden `.faucet-overwrite-*/` key prefix (marked by a `.faucet-staging` object, so any sink instance can commit), copied into place on commit, then stale parts deleted. Each object is replaced atomically; the set is swapped object by object, so a reader listing mid-commit can see new and old parts together |
-| `sftp` | files written into a hidden `.faucet-overwrite-*` directory, renamed into place on commit; stale parts removed |
+| `sftp` | files written into a hidden `.faucet-overwrite-*` directory and renamed into place on commit, then stale parts removed. Replacing an existing destination file requires the server's POSIX rename extension |
 
 **Elasticsearch requires `index` to be an alias** (not a concrete index): the
 overwrite swaps the alias atomically, so a reader never sees a half-replaced

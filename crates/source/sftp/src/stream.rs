@@ -8,7 +8,8 @@
 use crate::config::{SftpFormat, SftpSourceConfig, glob_match};
 use async_trait::async_trait;
 use faucet_common_sftp::{
-    ChunkedReader, SftpFile, SftpHandle, SftpLister, SftpSession, authenticate,
+    ChunkedReader, ListedEntry, SftpFile, SftpHandle, SftpLister, SftpMetadata, SftpSession,
+    authenticate,
 };
 #[cfg(feature = "arrow")]
 use faucet_core::CallExt as _;
@@ -203,24 +204,10 @@ impl SftpSource {
             })
             .await
             .map_err(source_err)?;
-        let mut files = Vec::with_capacity(entries.len());
-        for entry in entries {
-            // A symlink, or an entry whose READDIR omitted its permissions,
-            // is stat'ed (following links) to learn what it really is.
-            if !entry.metadata.file_type().is_file() {
-                let target = lister.metadata(&entry.path).await.map_err(source_err)?;
-                if !target.file_type().is_file() {
-                    tracing::debug!(
-                        path = %entry.path,
-                        "SFTP source: skipping an entry that is not a regular file"
-                    );
-                    continue;
-                }
-            }
-            files.push(entry.path);
-        }
-        files.sort();
-        Ok(files)
+        select_directory_files(entries, |path| async move {
+            lister.metadata(&path).await.map_err(source_err)
+        })
+        .await
     }
 
     /// Read a whole remote file into a UTF-8 `String` (used by `raw_text` and
@@ -448,37 +435,11 @@ impl SftpSource {
     }
 }
 
-#[async_trait]
-impl faucet_core::Source for SftpSource {
-    async fn fetch_with_context(
-        &self,
-        context: &HashMap<String, Value>,
-    ) -> Result<Vec<Value>, FaucetError> {
-        use futures::StreamExt;
-        let mut all = Vec::new();
-        let mut pages = self.stream_pages(context, self.config.batch_size);
-        while let Some(page) = pages.next().await {
-            all.extend(page?.records);
-        }
-        Ok(all)
-    }
-
-    /// Stream records from the resolved remote files without buffering the full
-    /// scan. Each emitted [`StreamPage`] holds up to
-    /// [`SftpSourceConfig::batch_size`] records.
-    ///
-    /// - `jsonl` / `raw_text`: files are decoded incrementally (line-by-line
-    ///   for JSONL; one record per file for raw text) so client memory is
-    ///   bounded regardless of file size. Multi-file scans flatten — a page
-    ///   may carry records from more than one file.
-    /// - `json_array`: each file is buffered fully, then its records chunked.
-    ///
-    /// `batch_size = 0` emits one page per file. Every page carries
-    /// `bookmark: None` — the SFTP source is not resumable.
-    fn stream_pages<'a>(
+impl SftpSource {
+    fn pages<'a>(
         &'a self,
         context: &'a HashMap<String, Value>,
-        _batch_size: usize,
+        _whole_container: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
         let batch_size = self.config.batch_size;
 
@@ -521,6 +482,8 @@ impl faucet_core::Source for SftpSource {
                 .buffered(concurrency);
             #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
             let mut container = self.container_decoder()?;
+            #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
+            let mut page_budget = faucet_core::file_format::DecodeBudget::new(self.config.decoded_bytes_limit());
 
             while let Some((file, payload)) = fetched.next().await {
                 let file = &file;
@@ -528,9 +491,34 @@ impl faucet_core::Source for SftpSource {
                 #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
                 let payload = match payload {
                     Fetched::Container(bytes) => {
-                        let (d, rows) = container
+                        let decoder = container
                             .take()
-                            .expect("a container file implies a container format")
+                            .expect("a container payload implies a container format");
+                        if !_whole_container && batch_size != 0 {
+                            let mut read = decoder.records_offloaded(
+                                file.to_string(),
+                                faucet_core::FileInput::Bytes(bytes),
+                                batch_size,
+                            );
+                            while let Some(rows) = read.next_chunk().await {
+                                for row in rows {
+                                    page_budget.charge_value(&row, "a container row page")?;
+                                    buffer.push(row);
+                                    if buffer.len() == batch_size {
+                                        let records = std::mem::replace(
+                                            &mut buffer,
+                                            Vec::with_capacity(initial_capacity),
+                                        );
+                                        page_budget.reset();
+                                        total += records.len();
+                                        yield StreamPage { records, bookmark: None };
+                                    }
+                                }
+                            }
+                            container = Some(read.finish().await?);
+                            continue;
+                        }
+                        let (d, rows) = decoder
                             .decode_all_offloaded(file.to_string(), faucet_core::FileInput::Bytes(bytes))
                             .await?;
                         container = Some(d);
@@ -689,6 +677,42 @@ impl faucet_core::Source for SftpSource {
             tracing::info!(total_records = total, files = files.len(), "SFTP source stream complete");
         })
     }
+}
+
+#[async_trait]
+impl faucet_core::Source for SftpSource {
+    async fn fetch_with_context(
+        &self,
+        context: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        use futures::StreamExt;
+        let mut all = Vec::new();
+        let mut pages = self.pages(context, true);
+        while let Some(page) = pages.next().await {
+            all.extend(page?.records);
+        }
+        Ok(all)
+    }
+
+    /// Stream records from the resolved remote files without buffering the full
+    /// scan. Each emitted [`StreamPage`] holds up to
+    /// [`SftpSourceConfig::batch_size`] records.
+    ///
+    /// - `jsonl` / `raw_text`: files are decoded incrementally (line-by-line
+    ///   for JSONL; one record per file for raw text) so client memory is
+    ///   bounded regardless of file size. Multi-file scans flatten — a page
+    ///   may carry records from more than one file.
+    /// - `json_array`: each file is buffered fully, then its records chunked.
+    ///
+    /// `batch_size = 0` emits one page per file. Every page carries
+    /// `bookmark: None` — the SFTP source is not resumable.
+    fn stream_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
+        self.pages(context, false)
+    }
 
     fn config_schema(&self) -> Value {
         serde_json::to_value(faucet_core::schema_for!(SftpSourceConfig))
@@ -813,6 +837,45 @@ fn listing_timeout(e: FaucetError, path: &str, limit: std::time::Duration) -> Fa
         )),
         other => other,
     }
+}
+
+fn has_file_type(metadata: &SftpMetadata) -> bool {
+    const FILE_TYPE_MASK: u32 = 0o170000;
+    metadata.permissions.unwrap_or_default() & FILE_TYPE_MASK != 0
+}
+
+async fn select_directory_files<
+    F: std::future::Future<Output = Result<SftpMetadata, FaucetError>> + Send,
+>(
+    entries: Vec<ListedEntry>,
+    mut stat: impl FnMut(String) -> F,
+) -> Result<Vec<String>, FaucetError> {
+    let mut files = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let kind = entry.metadata.file_type();
+        let regular = if kind.is_symlink() || !has_file_type(&entry.metadata) {
+            let target = stat(entry.path.clone()).await?;
+            if !has_file_type(&target) {
+                return Err(FaucetError::Source(format!(
+                    "SFTP directory scan: file type unavailable after STAT for '{}'",
+                    entry.path
+                )));
+            }
+            target.file_type().is_file()
+        } else {
+            kind.is_file()
+        };
+        if regular {
+            files.push(entry.path);
+        } else {
+            tracing::debug!(
+                path = %entry.path,
+                "SFTP source: skipping an entry that is not a regular file"
+            );
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// A listing error as the source's error.

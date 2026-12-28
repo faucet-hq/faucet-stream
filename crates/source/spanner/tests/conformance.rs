@@ -8,7 +8,7 @@
 mod support;
 
 use faucet_conformance::{
-    assert_bookmark_roundtrip, assert_bounded_memory, assert_config_schema_valid_value,
+    assert_bookmark_resume_records, assert_bounded_memory, assert_config_schema_valid_value,
     assert_connector_name_nonempty, assert_errors_not_panics,
 };
 use faucet_source_spanner::{SpannerReplication, SpannerSource, SpannerSourceConfig};
@@ -100,7 +100,7 @@ async fn conformance_bookmark_roundtrip() {
     };
     let source = SpannerSource::new(cfg).await.expect("source");
 
-    assert_bookmark_roundtrip(&source).await;
+    assert_bookmark_resume_records(&source, &[]).await;
 }
 
 // ── Check 12: discovery round-trips (Docker) ────────────────────────────────

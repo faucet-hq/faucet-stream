@@ -39,6 +39,7 @@ pub mod hub;
 pub mod impact;
 pub mod init_template;
 pub mod interpolate;
+mod json_document;
 #[cfg(feature = "lineage")]
 pub mod lineage_glue;
 /// Shared live-view metrics plumbing (recorder install + Prometheus-text

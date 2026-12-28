@@ -45,6 +45,12 @@ pub fn load_env_file_if_present(path: Option<&Path>) -> CliResult<()> {
     Ok(())
 }
 
+pub(crate) fn effective_profile(profile: Option<&str>) -> Option<String> {
+    profile
+        .map(str::to_owned)
+        .or_else(|| std::env::var("FAUCET_PROFILE").ok())
+}
+
 /// Probe `dir` for `faucet.yaml`, `faucet.yml`, then `faucet.json`. Returns the
 /// first match in priority order, or `None`. When more than one candidate is
 /// present, emits a `tracing::warn!` naming the runner-ups so a stale

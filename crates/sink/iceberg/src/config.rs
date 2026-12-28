@@ -111,6 +111,10 @@ pub enum CatalogConfig {
 }
 
 impl CatalogConfig {
+    pub(crate) fn supports_guarded_tokens(&self) -> bool {
+        matches!(self, Self::Rest(_) | Self::Sql(_))
+    }
+
     pub(crate) fn inner(&self) -> &CatalogInner {
         match self {
             CatalogConfig::Rest(i)
@@ -297,28 +301,7 @@ pub struct IcebergSinkConfig {
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
 
-    /// Delete the Parquet data files this flush already uploaded when the
-    /// snapshot commit *definitively* fails, so they do not accumulate as
-    /// orphans.
-    ///
-    /// Iceberg commits use optimistic concurrency: the data files are written
-    /// to object storage *before* the snapshot commit. iceberg-rust already
-    /// retries retryable commit conflicts internally (reloading table metadata
-    /// and re-applying the append against the latest snapshot — tunable via the
-    /// standard `commit.retry.*` table properties). If those retries are
-    /// exhausted (a competing writer won) the just-written files are orphaned —
-    /// valid Parquet, but referenced by no snapshot.
-    ///
-    /// With this flag set, such orphans are deleted automatically on a
-    /// **definitive** loss (an exhausted commit conflict, or a catalog-rejected
-    /// commit). An **ambiguous** failure — e.g. a network error on the catalog
-    /// update where the commit may have landed server-side — is *never* cleaned
-    /// up regardless of this flag, because deleting then could remove files a
-    /// successful-but-unacknowledged commit references.
-    ///
-    /// Default `false`: leave orphans in place (recoverable later via Iceberg's
-    /// standard `remove_orphan_files` maintenance) so cleanup is an explicit,
-    /// opt-in choice.
+    /// Delete this flush's uploaded Parquet files when the sink can confirm the commit was never submitted. Files are kept after a submitted or interrupted commit, including a catalog conflict, and when the table disappeared or was replaced. Default false. Use Iceberg's `remove_orphan_files` to reclaim abandoned files after confirming they are unreferenced.
     #[serde(default)]
     pub cleanup_orphans_on_failure: bool,
 }
@@ -407,6 +390,19 @@ impl IcebergSinkConfig {
             }
         }
 
+        use faucet_core::idempotency::{ICEBERG_SCOPE_PROP, ICEBERG_TOKEN_PROP};
+        if self.snapshot_properties.keys().any(|key| {
+            key == ICEBERG_SCOPE_PROP
+                || key == ICEBERG_TOKEN_PROP
+                || key
+                    .strip_prefix(ICEBERG_TOKEN_PROP)
+                    .is_some_and(|tail| tail.starts_with('.'))
+        }) {
+            return Err(FaucetError::Config(
+                "iceberg: snapshot_properties cannot set Faucet commit watermark properties".into(),
+            ));
+        }
+
         // Catalog connection: required URI + a warehouse scheme faucet can serve. (#181)
         faucet_common_iceberg::CatalogConfig::from(&self.catalog).validate_connection()?;
 
@@ -449,6 +445,29 @@ impl IcebergSinkConfig {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn snapshot_properties_reserve_watermark_keys() {
+        for key in [
+            "faucet.commit-scope",
+            "faucet.commit-token",
+            "faucet.commit-token.orders",
+        ] {
+            let config: super::IcebergSinkConfig = serde_json::from_value(serde_json::json!({
+                "catalog": {"type": "rest", "uri": "http://localhost:8181"},
+                "namespace": ["db"],
+                "table": "events",
+                "snapshot_properties": {(key): "reserved", "custom.owner": "valid"}
+            }))
+            .unwrap();
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("cannot set Faucet commit watermark properties"),
+                "{err}"
+            );
+        }
+    }
 
     #[test]
     fn both_gcs_endpoint_names_are_url_resources() {

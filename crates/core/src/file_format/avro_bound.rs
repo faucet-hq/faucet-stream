@@ -114,13 +114,14 @@ impl<R: Read> Bounded<R> {
     }
 
     /// A zig-zag long; `Ok(None)` at a clean end of input or a malformed one.
-    fn long(&mut self, eof_ok: &mut bool) -> io::Result<Option<i64>> {
+    fn long(&mut self, eof: &mut bool) -> io::Result<Option<i64>> {
+        *eof = false;
         let mut value: u64 = 0;
         let mut shift = 0;
         loop {
             let mut b = [0u8; 1];
             if self.inner.read(&mut b)? == 0 {
-                *eof_ok = shift == 0;
+                *eof = true;
                 return Ok(None);
             }
             self.recorded.push(b[0]);
@@ -261,9 +262,14 @@ impl<R: Read> Bounded<R> {
         let mut eof = false;
         let count = match self.long(&mut eof)? {
             Some(n) if n >= 0 => n,
-            None if eof => {
+            None if eof && self.recorded.is_empty() => {
                 self.state = State::Done;
                 return Ok(());
+            }
+            None if eof => {
+                return Err(self.fail(FaucetError::Source(
+                    "avro block: incomplete record count at end of input".into(),
+                )));
             }
             _ => {
                 self.pass_through();

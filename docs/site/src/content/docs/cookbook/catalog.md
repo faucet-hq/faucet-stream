@@ -52,7 +52,7 @@ catalog:
   sample_records: 100        # schema-inference sample per side (default 100)
 
 pipeline:
-  source: { type: file, config: { path: ./data/input.csv } }
+  source: { type: file, config: { path: ./data/metadata_demo.csv } }
   sink:   { type: file, config: { path: ./out/records.jsonl } }
 ```
 
@@ -79,13 +79,17 @@ accumulated history is the point. Only per-dataset volume points are capped
 ## Browsing: CLI
 
 ```bash
-faucet catalog datasets --config pipeline.yaml            # list (newest first)
-faucet catalog datasets --config pipeline.yaml --kind csv --q users
-faucet catalog show 3f2a9c1e0b7d4a55 --config pipeline.yaml
-faucet catalog lineage --config pipeline.yaml --root 3f2a9c1e0b7d4a55 --depth 3
+cd cli/examples
+faucet run csv_to_jsonl_with_catalog.yaml
+faucet catalog datasets --config csv_to_jsonl_with_catalog.yaml
+faucet catalog datasets --config csv_to_jsonl_with_catalog.yaml --kind file --q metadata_demo
+faucet catalog lineage --config csv_to_jsonl_with_catalog.yaml --depth 3
 ```
 
-`show` accepts a unique prefix of the dataset id. Every subcommand takes
+The source reads CSV through the `file` connector, so `--kind file` selects
+the connector and `--q metadata_demo` selects the source path. Pass an ID from
+the list to `faucet catalog show` with the same config. `show` also accepts a
+unique ID prefix. Every subcommand takes
 `--json` for machine-readable output. `faucet schema catalog` prints the
 `catalog:` block's JSON Schema. `faucet catalog annotate <id> --owner … --consumer …`
 sets a dataset's owners and declared consumers (the one write; see

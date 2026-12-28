@@ -171,11 +171,12 @@ pub async fn load(
     let env_path =
         crate::env_loader::resolve_env_file(load.env_file.as_deref(), load.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(load.profile.as_deref());
     let path = match config {
         Some(p) => p.to_path_buf(),
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
-    let cfg = PipelineConfig::from_path_async(&path, load.profile.as_deref()).await?;
+    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
     let name = cli_pipeline_name(&cfg, &path);
     let target = PipelineTarget::resolve_live(&cfg, &name).await?;
     Ok((cfg, target, path))

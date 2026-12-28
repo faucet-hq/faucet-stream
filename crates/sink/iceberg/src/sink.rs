@@ -30,12 +30,9 @@
 //! the orphans remain until you run Iceberg's standard `remove_orphan_files`
 //! maintenance (e.g. via Spark / pyiceberg).
 //!
-//! Set [`IcebergSinkConfig::cleanup_orphans_on_failure`] to delete those
-//! orphans automatically. Cleanup runs **only** on a definitive loss
-//! (`CatalogCommitConflicts` / `DataInvalid`); an *ambiguous* failure
-//! (`Unexpected` / transport error, where the commit may have landed
-//! server-side) is never cleaned up, because deleting then could remove files a
-//! successful-but-unacknowledged commit references.
+//! Set [`IcebergSinkConfig::cleanup_orphans_on_failure`] to reclaim newly
+//! uploaded files when the sink can confirm no commit was submitted. Once a
+//! submission is attempted, the files remain available for catalog recovery.
 //!
 //! ## Schema management
 //!
@@ -62,10 +59,11 @@ use iceberg::io::FileIO;
 use iceberg::spec::{DataFile, Transform, UnboundPartitionSpec};
 use iceberg::table::Table;
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
-use iceberg::{Catalog, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
+use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::commit_guard::{CommitFailure, CommitGuard, CommitOutcome, Watermark};
 use crate::config::{IcebergSinkConfig, PartitionField};
 use crate::schema::{
     arrow_to_iceberg_schema, arrow_to_json_schema, iceberg_to_arrow_schema, infer_arrow_schema,
@@ -95,9 +93,7 @@ struct SinkState {
     /// Set by `write_batch_idempotent` and consumed (cleared) by `commit_pending`.
     pending_commit: Option<(String, String)>,
 
-    /// Set when a write failed after part of it may have reached the open
-    /// writer: everything uncommitted is discarded and every later write and
-    /// flush fails, so nothing partial is ever committed.
+    /// Blocks reuse after a partial write or a consuming operation whose outcome is uncertain.
     poisoned: Option<String>,
 
     /// Record fields the table schema lacks, already warned about once.
@@ -142,15 +138,23 @@ impl SinkState {
         });
     }
 
-    /// Fail when an earlier write poisoned the sink.
     fn check_poisoned(&self) -> Result<(), FaucetError> {
         match &self.poisoned {
             Some(cause) => Err(FaucetError::Sink(format!(
-                "iceberg: an earlier write failed part-way ({cause}); nothing written since the \
-                 last commit is kept, so the run must restart from its last bookmark"
+                "iceberg: this sink cannot be reused after an incomplete operation ({cause}); \
+                 start a fresh sink and resume from durable state"
             ))),
             None => Ok(()),
         }
+    }
+
+    fn check_untracked_write(&self) -> Result<(), FaucetError> {
+        if self.pending_commit.is_some() {
+            return Err(FaucetError::Sink(
+                "iceberg: flush the pending tokened page before writing more rows".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Discard everything uncommitted and refuse further writes.
@@ -174,8 +178,8 @@ impl SinkState {
     }
 }
 
-/// The table property that carries `scope`'s last committed token, so the
-/// watermark outlives the expiry of the snapshot that recorded it. A long
+/// The table property that retains evidence of `scope`'s most recent commit
+/// after its snapshot expires. A long
 /// scope is shortened to a digest form, since catalogs cap property keys
 /// (Glue at 255 bytes); shorter scopes keep their verbatim key.
 pub(crate) fn token_property(scope: &str) -> String {
@@ -653,14 +657,22 @@ impl IcebergDriver {
         Ok(row_count)
     }
 
-    /// Close the open writer (if any) and collect its `DataFile`s into
-    /// `state.pending_files`. Does nothing when no writer is open.
-    async fn close_writer(state: &mut SinkState) -> Result<(), FaucetError> {
-        if let Some(writer) = state.writer.take() {
-            let files = writer.close().await?;
-            state.pending_files.extend(files);
+    async fn close_writer(calls: &CallSlot, state: &mut SinkState) -> Result<(), FaucetError> {
+        let Some(writer) = state.writer.take() else {
+            return Ok(());
+        };
+        state.poisoned = Some("closing the data writer did not complete".into());
+        match calls.call_once("write", writer.close()).await {
+            Ok(files) => {
+                state.pending_files.extend(files);
+                state.poisoned = None;
+                Ok(())
+            }
+            Err(err) => {
+                state.poison(&err);
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     /// Load the table read-only from the catalog, without creating it.
@@ -704,7 +716,7 @@ impl IcebergDriver {
     ///
     /// On a commit failure the data files this flush uploaded are orphaned. When
     /// [`IcebergSinkConfig::cleanup_orphans_on_failure`] is set and the failure
-    /// is a *definitive* loss (see [`commit_failure_is_definite_loss`]) those
+    /// is known to precede submission those
     /// files are deleted before the error propagates; an ambiguous failure is
     /// never cleaned up. Either way the original error is returned so the run
     /// aborts without advancing the bookmark.
@@ -714,11 +726,6 @@ impl IcebergDriver {
         state: &mut SinkState,
     ) -> Result<(), FaucetError> {
         let files = std::mem::take(&mut state.pending_files);
-
-        if files.is_empty() {
-            // No data files — do not emit an empty snapshot.
-            return Ok(());
-        }
 
         let table = state
             .table
@@ -760,10 +767,10 @@ impl IcebergDriver {
 
         // Building the transaction fails locally, so its data files were
         // uploaded but definitively never committed.
-        let prepared = match carried {
+        let prepared = match carried.as_ref() {
             Some((scope, token)) => tx
                 .update_table_properties()
-                .set(token_property(&scope), token)
+                .set(token_property(scope), token.clone())
                 .apply(tx)
                 .map_err(|e| format!("recording the commit token as a table property failed: {e}")),
             None => Ok(tx),
@@ -773,27 +780,73 @@ impl IcebergDriver {
                 .apply(tx)
                 .map_err(|e| format!("fast_append apply failed: {e}"))
         });
-        let outcome = match prepared {
-            Ok(tx) => commit_outcome(
-                tx.commit(self.catalog.as_ref())
-                    .within(calls, "commit")
-                    .await,
-            ),
-            Err(e) => Err((FaucetError::Sink(format!("iceberg: {e}")), true)),
-        };
-        let updated_table = match outcome {
-            Ok(updated_table) => updated_table,
-            Err((err, definite_loss)) => {
+        let updated_table = match prepared {
+            Err(error) => {
                 maybe_cleanup_orphans(
                     calls,
                     table.file_io(),
                     &self.config.table,
                     self.config.cleanup_orphans_on_failure,
-                    definite_loss,
+                    true,
                     &file_paths,
                 )
                 .await;
-                return Err(err);
+                return Err(FaucetError::Sink(format!("iceberg: {error}")));
+            }
+            Ok(tx) => {
+                let watermark = carried.as_ref().map(|(scope, token)| Watermark {
+                    scope,
+                    token,
+                    read: &table_watermark,
+                });
+                let guard = CommitGuard::new(
+                    self.catalog.as_ref(),
+                    &self.config.catalog,
+                    &table,
+                    watermark,
+                )?;
+                let result = tx.commit(&guard).within(calls, "commit").await;
+                let resolution = guard.resolve(result);
+                match resolution.outcome {
+                    Ok(CommitOutcome::Published(updated)) => updated,
+                    Ok(CommitOutcome::AlreadyCommitted(updated)) => {
+                        if resolution.never_submitted && self.config.cleanup_orphans_on_failure {
+                            delete_data_files(calls, table.file_io(), &file_paths).await;
+                        }
+                        updated
+                    }
+                    Err(failure) => {
+                        let identity_lost =
+                            matches!(failure, CommitFailure::Missing | CommitFailure::Replaced);
+                        let may_delete = resolution.never_submitted && !identity_lost;
+                        let error = match failure {
+                            CommitFailure::Missing => FaucetError::Sink(
+                                "iceberg: commit stopped because the table disappeared after buffering".into(),
+                            ),
+                            CommitFailure::Replaced => FaucetError::Sink(
+                                "iceberg: commit stopped because the table was replaced after buffering".into(),
+                            ),
+                            CommitFailure::Ahead => {
+                                let (scope, token) = carried.as_ref().expect("watermark guard set");
+                                faucet_core::idempotency::watermark_ahead_error(scope, token)
+                            }
+                            CommitFailure::Watermark(error) | CommitFailure::Interrupted(error) => error,
+                            CommitFailure::Catalog(error) => FaucetError::Sink(format!(
+                                "iceberg: transaction commit failed ({}): {error}", error.kind(),
+                            )),
+                        };
+                        maybe_cleanup_orphans(
+                            calls,
+                            table.file_io(),
+                            &self.config.table,
+                            self.config.cleanup_orphans_on_failure,
+                            may_delete,
+                            &file_paths,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                }
             }
         };
 
@@ -801,25 +854,6 @@ impl IcebergDriver {
         // data files were written through.
         state.keep_committed(updated_table, &table);
         Ok(())
-    }
-}
-
-/// A commit attempt's result, or the error to return with whether its data
-/// files are definitely orphaned. A spent call context is never a definite
-/// loss: the commit may have landed.
-fn commit_outcome<T>(
-    committed: Result<Result<T, iceberg::Error>, FaucetError>,
-) -> Result<T, (FaucetError, bool)> {
-    match committed {
-        Ok(Ok(table)) => Ok(table),
-        Err(spent) => Err((spent, false)),
-        Ok(Err(e)) => Err((
-            FaucetError::Sink(format!(
-                "iceberg: transaction commit failed ({}): {e}",
-                e.kind()
-            )),
-            commit_failure_is_definite_loss(e.kind()),
-        )),
     }
 }
 
@@ -870,23 +904,6 @@ pub(crate) async fn maybe_cleanup_orphans(
     );
 }
 
-/// Classify whether a commit failure of `kind` means the commit *definitively*
-/// did not land — so the data files we uploaded are safe to delete — versus an
-/// *ambiguous* outcome where the commit may have succeeded server-side.
-///
-/// `CatalogCommitConflicts` (a competing writer won, after iceberg-rust's
-/// internal retries are exhausted) and `DataInvalid` (the catalog rejected the
-/// commit request) both mean our commit did not apply, so our uploaded files
-/// are safely orphaned. Every other kind — notably `Unexpected` (transport / IO
-/// failure on the catalog update) — is treated as ambiguous and is never
-/// cleaned up.
-pub(crate) fn commit_failure_is_definite_loss(kind: ErrorKind) -> bool {
-    matches!(
-        kind,
-        ErrorKind::CatalogCommitConflicts | ErrorKind::DataInvalid
-    )
-}
-
 /// Map an iceberg error from the schema-evolution transaction (`update_schema`
 /// apply or commit) to a sink error. Shared by both fallible steps so the
 /// error surface is a single covered path.
@@ -897,32 +914,80 @@ fn evolve_schema_err(e: iceberg::Error) -> FaucetError {
     ))
 }
 
-/// Select the highest commit token recorded for `scope` from a sequence of
-/// snapshot summary `(scope, token)` property pairs.
-///
-/// The authoritative "which page was last committed" ordering is the **token
-/// value** (a monotonic per-page sequence rendered by
-/// [`faucet_core::idempotency::format_token`]), not the snapshot wall-clock
-/// timestamp. This iterates every snapshot, keeps only those whose scope
-/// property equals `scope`, parses each token via
-/// [`faucet_core::idempotency::parse_token`], and returns the original
-/// (formatted) token string for the maximum parsed sequence. Tokens that fail
-/// to parse are ignored. Returns `None` when no snapshot matches the scope (or
-/// every matching snapshot lacks a parseable token).
-pub(crate) fn max_token_for_scope<'a, I>(snapshots: I, scope: &str) -> Option<String>
-where
-    I: IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
-{
-    snapshots
-        .into_iter()
-        .filter(|(snap_scope, _)| *snap_scope == Some(scope))
-        .filter_map(|(_, token)| {
-            let token = token?;
-            let seq = faucet_core::idempotency::parse_token(token)?;
-            Some((seq, token.to_string()))
+fn watermark_recovery_error(scope: &str, reason: &str) -> FaucetError {
+    FaucetError::Sink(format!(
+        "iceberg: cannot verify the commit watermark for scope {scope:?} ({reason}); \
+         reconcile the destination and the saved source position before resuming"
+    ))
+}
+
+fn active_watermark<'a>(
+    scope: &str,
+    tokens: impl IntoIterator<Item = (bool, Option<&'a str>)>,
+) -> Result<Option<String>, FaucetError> {
+    let mut highest = None;
+    let mut active = false;
+    let mut conflicting = false;
+    for (on_main, token) in tokens {
+        let token = token.ok_or_else(|| watermark_recovery_error(scope, "missing token"))?;
+        let seq = faucet_core::idempotency::parse_token(token)
+            .ok_or_else(|| watermark_recovery_error(scope, "invalid token"))?;
+        match highest {
+            Some((previous, _)) if seq < previous => {}
+            Some((previous, value)) if seq == previous => {
+                active |= on_main;
+                conflicting |= token != value;
+            }
+            _ => {
+                highest = Some((seq, token));
+                active = on_main;
+                conflicting = false;
+            }
+        }
+    }
+    match highest {
+        None => Ok(None),
+        Some((_, value)) if active && !conflicting => Ok(Some(value.to_owned())),
+        Some(_) if conflicting => Err(watermark_recovery_error(scope, "conflicting tokens")),
+        Some(_) => Err(watermark_recovery_error(
+            scope,
+            "token outside retained main ancestry",
+        )),
+    }
+}
+
+fn table_watermark(
+    meta: &iceberg::spec::TableMetadata,
+    scope: &str,
+) -> Result<Option<String>, FaucetError> {
+    let mut ancestry = std::collections::HashSet::new();
+    let mut next = meta.current_snapshot_id();
+    if next.is_some_and(|id| meta.snapshot_by_id(id).is_none()) {
+        return Err(watermark_recovery_error(scope, "missing main snapshot"));
+    }
+    while let Some(snapshot) = next.and_then(|id| meta.snapshot_by_id(id)) {
+        if !ancestry.insert(snapshot.snapshot_id()) {
+            return Err(watermark_recovery_error(scope, "cyclic main ancestry"));
+        }
+        next = snapshot.parent_snapshot_id();
+    }
+
+    let snapshots = meta.snapshots().filter_map(|snapshot| {
+        let props = &snapshot.summary().additional_properties;
+        (props.get(faucet_core::idempotency::ICEBERG_SCOPE_PROP)? == scope).then(|| {
+            (
+                ancestry.contains(&snapshot.snapshot_id()),
+                props
+                    .get(faucet_core::idempotency::ICEBERG_TOKEN_PROP)
+                    .map(String::as_str),
+            )
         })
-        .max_by_key(|(seq, _)| *seq)
-        .map(|(_, token)| token)
+    });
+    let carried = [token_property(scope), legacy_token_property(scope)]
+        .into_iter()
+        .filter_map(|key| meta.properties().get(&key))
+        .map(|token| (false, Some(token.as_str())));
+    active_watermark(scope, snapshots.chain(carried))
 }
 
 /// Delete each path in `paths` via `file_io`, returning `(deleted, failed)`.
@@ -1103,20 +1168,25 @@ impl SinkDriver for IcebergDriver {
         let mut state = self.state.lock().await;
         state.check_poisoned()?;
 
-        // Step 1: close the open writer and collect its data files.
-        calls
-            .call_once("write", Self::close_writer(&mut state))
-            .await?;
-
-        // Step 2 + 3: commit pending files (or no-op when empty).
-        self.commit_pending(calls, &mut state).await?;
+        Self::close_writer(calls, &mut state).await?;
+        if !state.pending_files.is_empty() {
+            state.poisoned = Some("committing the buffered files did not complete".into());
+            if let Err(err) = self.commit_pending(calls, &mut state).await {
+                state.poison(&err);
+                return Err(err);
+            }
+            state.poisoned = None;
+        }
 
         tracing::debug!(table = %self.config.table, "iceberg: flush complete");
         Ok(())
     }
 
     fn commit_tokens(&self) -> Option<&dyn CommitTokenDriver> {
-        Some(self)
+        self.config
+            .catalog
+            .supports_guarded_tokens()
+            .then_some(self)
     }
 
     fn schema(&self) -> Option<&dyn SchemaDriver> {
@@ -1126,19 +1196,6 @@ impl SinkDriver for IcebergDriver {
 
 #[async_trait]
 impl CommitTokenDriver for IcebergDriver {
-    /// Return the last commit token recorded for `scope` in this table's
-    /// snapshot history, or `None` if no token has been committed yet.
-    ///
-    /// All snapshots whose `faucet.commit-scope` property matches `scope` are
-    /// scanned and the **maximum commit token** is returned. Ordering by the
-    /// token value — not by snapshot wall-clock timestamp — is authoritative:
-    /// the commit token is a monotonic per-page sequence
-    /// ([`faucet_core::idempotency::format_token`]), and snapshots can share a
-    /// `timestamp_ms` or be reordered relative to token issuance. Picking the
-    /// newest-timestamp snapshot could return a token smaller than the true
-    /// committed max, causing the pipeline to re-write already-committed pages
-    /// on resume (duplicate rows, silently breaking exactly-once). If the table
-    /// does not yet exist `Ok(None)` is returned immediately.
     async fn last_token(
         &self,
         calls: &CallSlot,
@@ -1149,29 +1206,7 @@ impl CommitTokenDriver for IcebergDriver {
             None => return Ok(None),
         };
 
-        let meta = table.metadata();
-        let carried = meta
-            .properties()
-            .get(&token_property(scope))
-            .or_else(|| meta.properties().get(&legacy_token_property(scope)));
-        let props = meta.snapshots().map(|s| {
-            let summary = s.summary();
-            (
-                summary
-                    .additional_properties
-                    .get(faucet_core::idempotency::ICEBERG_SCOPE_PROP)
-                    .map(String::as_str),
-                summary
-                    .additional_properties
-                    .get(faucet_core::idempotency::ICEBERG_TOKEN_PROP)
-                    .map(String::as_str),
-            )
-        });
-
-        Ok(max_token_for_scope(
-            props.chain(carried.map(|t| (Some(scope), Some(t.as_str())))),
-            scope,
-        ))
+        table_watermark(table.metadata(), scope)
     }
 
     async fn write_with_token(
@@ -1246,10 +1281,21 @@ impl SchemaDriver for IcebergDriver {
         // The table must exist to evolve it; if absent (e.g. a race with table
         // creation), stay inert — the create path lays down the full schema.
         let mut state = self.state.lock().await;
+        state.check_poisoned()?;
         let table = match self.load_table_readonly(calls).await? {
             Some(t) => t,
             None => return Ok(()),
         };
+
+        if let Some(buffered) = &state.table
+            && (state.writer.is_some() || !state.pending_files.is_empty())
+            && buffered.metadata().uuid() != table.metadata().uuid()
+        {
+            return Err(FaucetError::Sink(
+                "iceberg: the table was replaced while buffered data awaited schema evolution"
+                    .into(),
+            ));
+        }
 
         let tx = Transaction::new(&table);
         let mut action = tx.update_schema();
@@ -1263,9 +1309,13 @@ impl SchemaDriver for IcebergDriver {
             .within(calls, "commit")
             .await?
             .map_err(evolve_schema_err)?;
-        calls
-            .call_once("write", Self::close_writer(&mut state))
-            .await?;
+        if evolved.metadata().uuid() != table.metadata().uuid() {
+            let error =
+                FaucetError::Sink("iceberg: the table was replaced during schema evolution".into());
+            state.poison(&error);
+            return Err(error);
+        }
+        Self::close_writer(calls, &mut state).await?;
         state.keep_committed(evolved, &table);
         Ok(())
     }
@@ -1286,6 +1336,7 @@ impl IcebergDriver {
         }
 
         let mut state = self.state.lock().await;
+        state.check_untracked_write()?;
         let total = self
             .write_page(calls, &mut state, records, self.config.batch_size)
             .await?;
@@ -1323,6 +1374,7 @@ impl IcebergDriver {
         }
 
         let mut state = self.state.lock().await;
+        state.check_untracked_write()?;
         state.check_poisoned()?;
 
         // Resolve table (and potentially create it) from the full record set so
@@ -1370,20 +1422,30 @@ impl IcebergDriver {
         token: &str,
     ) -> Result<usize, FaucetError> {
         let mut state = self.state.lock().await;
-        match self
-            .write_page(calls, &mut state, records, self.config.batch_size)
-            .await
-        {
-            Ok(n) => {
-                state.pending_commit = Some((scope.to_string(), token.to_string()));
-                Ok(n)
-            }
-            // A failure before anything reached the writer (table resolution,
-            // a record that does not fit) leaves no uncommitted rows of this
-            // page, so the sink stays usable; a writer failure part-way has
-            // already poisoned it in `write_page`.
-            Err(e) => Err(e),
+        state.check_poisoned()?;
+        if records.is_empty() {
+            return Ok(0);
         }
+        if state.pending_commit.is_some()
+            || state.writer.is_some()
+            || !state.pending_files.is_empty()
+        {
+            return Err(FaucetError::Sink(
+                "iceberg: flush the pending rows before writing a tokened page".into(),
+            ));
+        }
+        if faucet_core::idempotency::parse_token(token).is_none() {
+            return Err(FaucetError::Sink(
+                "iceberg: invalid page commit token".into(),
+            ));
+        }
+        let written = self
+            .write_page(calls, &mut state, records, self.config.batch_size)
+            .await?;
+        if written != 0 {
+            state.pending_commit = Some((scope.to_string(), token.to_string()));
+        }
+        Ok(written)
     }
 }
 
@@ -1532,55 +1594,7 @@ mod tests {
 
     // ── Orphan cleanup (#193) ───────────────────────────────────────────────
 
-    use iceberg::ErrorKind;
     use iceberg::io::FileIO;
-
-    // Only a definitive loss (our commit certainly did not land) is safe to
-    // clean up; an ambiguous outcome must never delete files.
-    #[test]
-    fn definite_loss_classification() {
-        assert!(
-            commit_failure_is_definite_loss(ErrorKind::CatalogCommitConflicts),
-            "an exhausted commit conflict means our commit definitively lost"
-        );
-        assert!(
-            commit_failure_is_definite_loss(ErrorKind::DataInvalid),
-            "a catalog-rejected commit definitively did not apply"
-        );
-        // Ambiguous / not-our-loss kinds must NOT be treated as definite.
-        assert!(
-            !commit_failure_is_definite_loss(ErrorKind::Unexpected),
-            "a transport error is ambiguous — the commit may have landed"
-        );
-        assert!(!commit_failure_is_definite_loss(
-            ErrorKind::PreconditionFailed
-        ));
-        assert!(!commit_failure_is_definite_loss(
-            ErrorKind::FeatureUnsupported
-        ));
-    }
-
-    #[test]
-    fn commit_outcome_classifies_each_result() {
-        assert_eq!(commit_outcome::<u8>(Ok(Ok(7))).ok(), Some(7));
-        let (err, definite) = commit_outcome::<u8>(Err(FaucetError::Timeout {
-            operation: "commit call (deadline)".into(),
-            after: std::time::Duration::from_secs(1),
-        }))
-        .unwrap_err();
-        assert!(matches!(err, FaucetError::Timeout { .. }), "{err:?}");
-        assert!(!definite, "a spent context may have landed the commit");
-        let (err, definite) = commit_outcome::<u8>(Ok(Err(iceberg::Error::new(
-            ErrorKind::CatalogCommitConflicts,
-            "lost the race",
-        ))))
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("transaction commit failed"),
-            "{err}"
-        );
-        assert!(definite);
-    }
 
     /// Write `n` files via `io` under `dir`, returning their `file://` paths.
     async fn seed_files(io: &FileIO, dir: &std::path::Path, n: usize) -> Vec<String> {
@@ -1877,100 +1891,61 @@ mod tests {
         assert!(err.contains("could not reload table 'ns.t'"), "{err}");
     }
 
-    // ── max_token_for_scope (exactly-once watermark resolution) ─────────────
+    use faucet_core::idempotency::{format_token, format_token_with_bookmark};
 
-    use faucet_core::idempotency::format_token;
-
-    // The bug (F6): resolving by snapshot timestamp could return a token
-    // SMALLER than the true committed max. This asserts the MAX token wins
-    // regardless of the order snapshots are scanned — i.e. a snapshot that
-    // would be "newest" by timestamp but carries a smaller token must NOT win.
     #[test]
-    fn max_token_for_scope_returns_largest_token_ignoring_order() {
-        let t1 = format_token(1);
-        let t5 = format_token(5);
-        let t10 = format_token(10);
-        // Out of token order on purpose: a smaller token appears last (as if it
-        // were the newest-timestamp snapshot under the old buggy sort).
-        let snaps = vec![
-            (Some("scopeA"), Some(t10.as_str())),
-            (Some("scopeA"), Some(t1.as_str())),
-            (Some("scopeA"), Some(t5.as_str())),
+    fn active_watermark_uses_largest_live_sequence_in_any_order() {
+        let earlier = format_token(1);
+        let current = format_token(10);
+        let evidence = [
+            (false, Some(current.as_str())),
+            (true, Some(current.as_str())),
+            (true, Some(earlier.as_str())),
         ];
-        assert_eq!(
-            max_token_for_scope(snaps, "scopeA"),
-            Some(t10.clone()),
-            "must return the maximum token, not the last/newest-timestamp one"
-        );
-    }
-
-    // The exact duplicate-rows scenario: a newer-timestamp snapshot carrying a
-    // smaller token must lose to the older-timestamp snapshot with the larger
-    // token. `max_token_for_scope` has no timestamp input, so ordering by token
-    // is structurally guaranteed — this documents the intent.
-    #[test]
-    fn max_token_for_scope_smaller_late_token_does_not_win() {
-        let big = format_token(99);
-        let small = format_token(3);
-        let snaps = vec![
-            (Some("s"), Some(big.as_str())),   // committed earlier, larger token
-            (Some("s"), Some(small.as_str())), // committed later, smaller token
-        ];
-        assert_eq!(max_token_for_scope(snaps, "s"), Some(big));
+        assert_eq!(active_watermark("a", evidence).unwrap(), Some(current));
+        assert_eq!(active_watermark("b", []).unwrap(), None);
     }
 
     #[test]
-    fn max_token_for_scope_isolates_per_scope() {
-        let a_hi = format_token(7);
-        let a_lo = format_token(2);
-        let b_hi = format_token(100);
-        let snaps = vec![
-            (Some("a"), Some(a_lo.as_str())),
-            (Some("b"), Some(b_hi.as_str())),
-            (Some("a"), Some(a_hi.as_str())),
-        ];
-        assert_eq!(max_token_for_scope(snaps.clone(), "a"), Some(a_hi.clone()));
-        assert_eq!(max_token_for_scope(snaps, "b"), Some(b_hi.clone()));
+    fn active_watermark_refuses_detached_or_expired_highest_token() {
+        let earlier = format_token(1);
+        let detached = format_token(10);
+        for evidence in [
+            vec![
+                (true, Some(earlier.as_str())),
+                (false, Some(detached.as_str())),
+            ],
+            vec![(false, Some(detached.as_str()))],
+        ] {
+            let err = active_watermark("orders", evidence)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("outside retained main ancestry"), "{err}");
+            assert!(err.contains("orders"), "{err}");
+            assert!(!err.contains(&detached), "{err}");
+        }
     }
 
     #[test]
-    fn max_token_for_scope_no_match_returns_none() {
-        let t = format_token(5);
-        let snaps = vec![(Some("other"), Some(t.as_str()))];
-        assert_eq!(max_token_for_scope(snaps, "missing"), None);
-    }
-
-    #[test]
-    fn max_token_for_scope_single_match() {
-        let t = format_token(42);
-        let snaps = vec![(Some("only"), Some(t.as_str()))];
-        assert_eq!(max_token_for_scope(snaps, "only"), Some(t));
-    }
-
-    #[test]
-    fn max_token_for_scope_empty_returns_none() {
-        let snaps: Vec<(Option<&str>, Option<&str>)> = vec![];
-        assert_eq!(max_token_for_scope(snaps, "any"), None);
-    }
-
-    // Snapshots whose scope matches but token is missing or unparseable are
-    // skipped; a matching, parseable token still wins.
-    #[test]
-    fn max_token_for_scope_skips_missing_and_garbage_tokens() {
-        let good = format_token(8);
-        let snaps = vec![
-            (Some("s"), None),            // matching scope, no token property
-            (Some("s"), Some("garbage")), // matching scope, unparseable token
-            (Some("s"), Some(good.as_str())),
-        ];
-        assert_eq!(max_token_for_scope(snaps, "s"), Some(good));
-    }
-
-    // A scope match whose only tokens are unparseable yields None (no fallback
-    // to a wrong token).
-    #[test]
-    fn max_token_for_scope_all_unparseable_returns_none() {
-        let snaps = vec![(Some("s"), Some("xyz")), (Some("s"), None)];
-        assert_eq!(max_token_for_scope(snaps, "s"), None);
+    fn active_watermark_refuses_conflicting_or_damaged_evidence() {
+        let current = format_token_with_bookmark(8, Some(&serde_json::json!(42)));
+        let conflict = format_token_with_bookmark(8, Some(&serde_json::json!(43)));
+        let err = active_watermark(
+            "a",
+            [
+                (true, Some(current.as_str())),
+                (false, Some(conflict.as_str())),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("conflicting tokens"));
+        for invalid in [None, Some("garbage")] {
+            let err = active_watermark("a", [(true, Some(current.as_str())), (false, invalid)])
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("cannot verify the commit watermark")
+            );
+        }
     }
 }

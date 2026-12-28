@@ -76,6 +76,11 @@ looking through a compression suffix, so `export.csv.gz` is gzip-compressed CSV:
 | `.orc` | ORC (projection from `orc:`) | streamed by stripe |
 | `.txt` | raw text: one record `{path, content}` per file | whole file |
 
+For Excel, `excel.header_row: 0` selects the first row with content. Positive
+values are absolute 0-based worksheet rows. A formula in the selected header
+or data without a cached result fails the read. Recalculate and save the
+workbook before retrying. An explicitly cached empty string reads as `""`.
+
 With `format: auto`, a file whose extension names no format is skipped with a
 warning. `strict: true` fails the run on such a file instead. An explicit
 `format:` applies to every file whatever its name.
@@ -85,10 +90,13 @@ the first Avro file's schema, or against `avro.schema` when you set it. A later
 file whose schema cannot be resolved against it fails with an error naming both
 files. When the reader schema is inferred, the source refuses a later Avro file
 before emitting its rows if schema resolution could discard a field at any
-depth. Parquet and ORC files must share one schema, and a mismatch likewise
-names both files. For local Parquet files the schemas are compared from the
-footers before any row is read, so a mismatch in a late file never leaves
-earlier files half-delivered.
+depth. Parquet files must share the same output schema, including when
+`parquet.columns` selects a subset. ORC files must share one schema. For local
+uncompressed Parquet files the source opens one footer at a time and compares
+output schemas before reading any rows. A schema mismatch names both files.
+
+A file ending partway through an Avro block count fails before its bookmark
+advances.
 
 ### CSV
 
@@ -169,14 +177,12 @@ incremental: { by: mtime }   # or: { by: name }
   unseen: a file rewritten within its own old tick after the watermark has
   moved past that tick (only with coarse clocks and preserved timestamps).
 - `by: name` reads files whose path sorts after the last one read. Use it for
-  dated names that are never rewritten. The bookmark never moves past a file
-  that changed while it was read: the run stops at that file (later names
-  wait) and the next run reads it again from the start, so its rows may be
-  delivered twice but never lost. A file appended to on every run (a live
-  log) is therefore re-read in full each run and holds back every later name;
-  set `stable_for_secs` to the producer's write time for such producers.
-  Without `stable_for_secs`, `faucet validate` warns, because a producer that
-  pauses between writes is not seen.
+  dated names that are never rewritten. After reading a local file, Faucet
+  compares its metadata with the listing, including when `stable_for_secs`
+  is set. If it detects a change, it stops without advancing the bookmark.
+  Later names wait, and the changed file is read again from the start when
+  eligible. This can deliver some rows twice. Without `stable_for_secs`,
+  `faucet validate` warns because a producer may pause between writes.
 - **Producers that preserve timestamps.** `by: mtime` is a watermark: a file
   that lands *after* a newer file was read but keeps an older modification
   time — moved in with `mv`, copied with `cp -p` or `rsync -t`, extracted from
@@ -206,15 +212,18 @@ CSV files have no whole-file limit, but one line may not exceed
 `max_object_bytes`: a file (or `http(s)://` body) with no newline fails the
 same way instead of being buffered whole.
 
-`max_decoded_bytes` (default 64 × `max_object_bytes`, at most 16 GiB) bounds
-what a file may decode to where a format can expand past its input: an Avro
-file's records (per batch, since Avro streams) and an Excel workbook's parts
-and shared strings. A file past it fails with an error instead of exhausting
-memory.
+`max_decoded_bytes` (default 64 × `max_object_bytes`, at most 16 GiB)
+bounds each decoded Avro or ORC row chunk, or the whole file with
+`batch_size: 0`. Avro checks decoded records before Arrow conversion. ORC
+checks the projected Arrow buffers of each batch, including the decoder's
+natural batches at `batch_size: 0`. ORC can allocate stripe buffers before
+checking decoded output. Excel checks workbook parts and shared strings.
 
 ## HTTP
 
-A URL `path` is one file. `headers:` are sent with every request, for example
+A URL `path` is one file. Reads and metadata requests require a whole-file
+response. HTTP 206 or a `Content-Range` response header fails the operation.
+`headers:` are sent with every request, for example
 `Authorization: "Bearer ${env:TOKEN}"`. Connection errors, `429` and `5xx`
 responses are retried up to `http_retries` times (default 3) with exponential
 backoff that honours `Retry-After`. Any other status fails the run with the

@@ -21,16 +21,17 @@ pub async fn run(args: DiscoverArgs) -> CliResult<()> {
     let env_path =
         crate::env_loader::resolve_env_file(args.env_file.as_deref(), args.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(args.profile.as_deref());
     let path = match args.config {
         Some(p) => p,
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
 
     // Interpolated + secrets-resolved config: used to CONNECT.
-    let cfg = PipelineConfig::from_path_async(&path, args.profile.as_deref()).await?;
+    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
     // Raw composed text (extends/!include/profile folded, `${…}` untouched):
     // used to ECHO the connection config without leaking resolved secrets.
-    let raw_composed = crate::compose::compose(&path, args.profile.as_deref())?;
+    let raw_composed = crate::compose::compose(&path, profile.as_deref())?;
 
     let template = args.source.as_deref().unwrap_or("default");
     let spec = select_source_template(&cfg.pipeline, template)?;

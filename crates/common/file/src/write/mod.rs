@@ -46,6 +46,7 @@ pub use layout::{
     is_unfinished_output_path, upload_scratch_key,
 };
 pub use local::LocalBackend;
+pub use lock::{ExecutionFence, ExecutionFenceAttempt};
 #[doc(hidden)]
 pub use lock::{LockTimings, set_lock_timings};
 pub use options::{

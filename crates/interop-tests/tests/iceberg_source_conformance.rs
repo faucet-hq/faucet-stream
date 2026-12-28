@@ -11,7 +11,7 @@ mod common;
 
 use common::Lake;
 use faucet_conformance::{
-    assert_batch_size_zero_single_page, assert_bookmark_roundtrip, assert_bounded_memory,
+    assert_batch_size_zero_single_page, assert_bookmark_resume_records, assert_bounded_memory,
     assert_connector_name_nonempty, assert_discover_roundtrips, assert_errors_not_panics,
     assert_preflight_check_wellformed,
 };
@@ -34,7 +34,7 @@ async fn conformance_bookmark_roundtrip() {
     let source = lake
         .source("events", json!({ "mode": "incremental" }))
         .await;
-    assert_bookmark_roundtrip(&source).await;
+    assert_bookmark_resume_records(&source, &[]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

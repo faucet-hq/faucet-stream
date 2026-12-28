@@ -364,6 +364,7 @@ acting on a synthetic row built from the `default` templates.
 - `cli/examples/topology_join_orders_countries.yaml` — left-join enrichment.
 
 ```bash
-faucet validate cli/examples/topology_join_orders_countries.yaml
-faucet run      cli/examples/topology_join_orders_countries.yaml
+cd cli/examples
+faucet validate topology_join_orders_countries.yaml
+faucet run topology_join_orders_countries.yaml
 ```

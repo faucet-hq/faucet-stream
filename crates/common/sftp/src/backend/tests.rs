@@ -57,6 +57,51 @@ fn prefixes_split_into_directory_and_name_start() {
     assert_eq!(o.describe("/out/a.jsonl"), "sftp://h:22/out/a.jsonl");
 }
 
+#[test]
+fn upload_scratch_stays_beside_the_output_and_is_hidden_from_legacy_readers() {
+    use faucet_common_file::write::{is_scratch_name, upload_scratch_key};
+    let id = uuid::Uuid::from_u128(1);
+    let scratch = ".faucet-tmp-upload-sftp-00000000000000000000000000000001";
+    for (key, expected) in [
+        ("fixed.jsonl", scratch.to_string()),
+        ("/fixed.jsonl", format!("/{scratch}")),
+        ("nested/part-00001.jsonl", format!("nested/{scratch}")),
+        (
+            "/out/.faucet-overwrite-run/part-00001.jsonl",
+            format!("/out/.faucet-overwrite-run/{scratch}"),
+        ),
+        (
+            "/out/.faucet-overwrite-run.commits/last",
+            format!("/out/.faucet-overwrite-run.commits/{scratch}"),
+        ),
+    ] {
+        assert_eq!(upload_scratch(key, id), expected);
+    }
+    assert!(is_scratch_name(scratch));
+    assert!(is_scratch_name(&upload_scratch_key("fixed.jsonl", "old")));
+    for name in ["fixed.jsonl", "part-{part}.jsonl", "{part}"] {
+        let template = NameTemplate { name: name.into() };
+        assert!(template.owns_scratch(&upload_scratch_key(&template.file_name(1), "old")));
+        assert!(!template.owns_scratch(scratch), "{name}");
+        assert!(template.part_of(scratch).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn sftp_builder_refuses_reserved_fixed_and_numbered_outputs() {
+    for name in [
+        ".faucet-tmp-upload-sftp-fixed.jsonl",
+        ".faucet-tmp-upload-sftp-{part}.jsonl",
+    ] {
+        let template = NameTemplate { name: name.into() };
+        let cfg = SftpConnectionConfig::with_password("127.0.0.1", "u", "p");
+        assert!(matches!(
+            SftpBackend::builder(cfg).build("/out/", &template),
+            Err(FaucetError::Config(message)) if message.contains("reserved for uploads")
+        ));
+    }
+}
+
 fn status(code: crate::StatusCode) -> SftpError {
     SftpError::Status(russh_sftp::protocol::Status {
         id: 1,
@@ -180,32 +225,141 @@ async fn refused_stats_are_errors_not_missing_files() {
         .unwrap();
     assert!(o.exists("/data/moved/deep/f").await.unwrap());
     assert!(!o.exists("/data/locked/sub/f").await.unwrap());
+    std::fs::write(&src, b"y\n").unwrap();
     o.upload(&src, "/data/moved/deep/g").await.unwrap();
     o.rename("/data/moved/deep/g", "/data/moved/deep/f")
         .await
         .unwrap();
     let out = dir.path().join("out");
     o.download("/data/moved/deep/f", &out).await.unwrap();
-    assert_eq!(std::fs::read(&out).unwrap(), b"x\n");
-    assert!(conn.supports_posix_rename());
-
-    let mut plain = SftpObjects::new(o.connection.clone());
-    plain.posix_rename = false;
-    std::fs::write(&src, b"y\n").unwrap();
-    plain.upload(&src, "/data/moved/deep/f").await.unwrap();
-    plain.upload(&src, "/data/moved/deep/h").await.unwrap();
-    plain
-        .rename("/data/moved/deep/h", "/data/moved/deep/f")
-        .await
-        .unwrap();
-    plain.download("/data/moved/deep/f", &out).await.unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), b"y\n");
-    let e = plain
-        .rename("/data/moved/deep/none", "/data/moved/deep/f")
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("rename into place"), "{e}");
+    assert!(conn.supports_posix_rename());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_rename_publishes_new_names_and_preserves_existing_destinations() {
+    let Some((_c, mut plain)) = live_objects().await else {
+        return;
+    };
+    plain.posix_rename = false;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let out = dir.path().join("out");
+    let live = "/data/standard/live";
+    let staged = "/data/standard/staged";
+
+    std::fs::write(&src, b"old\n").unwrap();
+    plain.upload(&src, live).await.unwrap();
+    std::fs::write(&src, b"new\n").unwrap();
+    let error = plain.upload(&src, live).await.unwrap_err();
+    assert!(
+        error.to_string().contains("without POSIX replacement"),
+        "{error}"
+    );
+    assert_eq!(plain.list("/data/standard/").await.unwrap(), [live]);
+
+    plain.upload(&src, staged).await.unwrap();
+    let error = plain.rename(staged, live).await.unwrap_err();
+    assert!(
+        error.to_string().contains("without POSIX replacement"),
+        "{error}"
+    );
+    plain.download(live, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"old\n");
+    plain.download(staged, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"new\n");
+
+    let new_name = "/data/standard/new";
+    plain.rename(staged, new_name).await.unwrap();
+    assert!(!plain.exists(staged).await.unwrap());
+    plain.download(new_name, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"new\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn numbered_publication_preserves_peer_and_legacy_upload_scratch() {
+    use faucet_common_file::write::{Area, StorageBackend, upload_scratch_key};
+
+    let Some((_container, first)) = live_objects().await else {
+        return;
+    };
+    let template = NameTemplate {
+        name: "part-{part}.jsonl".into(),
+    };
+    for concurrency in [1, 2] {
+        let base = format!("/data/concurrency-{concurrency}/");
+        let first_key = format!("{base}part-00001.jsonl");
+        let second_key = format!("{base}part-00002.jsonl");
+        let first_scratch = upload_scratch(&first_key, uuid::Uuid::new_v4());
+        let legacy = upload_scratch_key(&first_key, "legacy");
+        assert!(first.create_new(&legacy, b"legacy").await.unwrap());
+
+        let conn = first.connection().await.unwrap();
+        let mut pending = conn
+            .session()
+            .open_with_flags(
+                first_scratch.as_str(),
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            )
+            .await
+            .unwrap();
+        pending.write_all(b"first").await.unwrap();
+        pending.flush().await.unwrap();
+
+        let second = SftpBackend::builder(first.connection.clone())
+            .concurrency(concurrency)
+            .build(&base, &template)
+            .unwrap();
+        let local = second.scratch_path(Area::Destination, "part-00002.jsonl");
+        std::fs::write(&local, b"second").unwrap();
+        second
+            .publish(&local, Area::Destination, "part-00002.jsonl")
+            .await
+            .unwrap();
+        second.settle().await.unwrap();
+        assert!(first.exists(&first_scratch).await.unwrap());
+        assert!(first.exists(&legacy).await.unwrap());
+
+        pending.shutdown().await.unwrap();
+        first.rename(&first_scratch, &first_key).await.unwrap();
+        let readback = tempfile::tempdir().unwrap();
+        let path = readback.path().join("result");
+        for (key, expected) in [
+            (first_key, b"first".as_slice()),
+            (second_key, b"second".as_slice()),
+            (legacy, b"legacy".as_slice()),
+        ] {
+            first.download(&key, &path).await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exclusive_open_refusal_preserves_unowned_scratch() {
+    let Some((_container, objects)) = live_objects().await else {
+        return;
+    };
+    let id = uuid::Uuid::new_v4();
+    let key = "/data/owned/part-00001.jsonl";
+    let scratch = upload_scratch(key, id);
+    assert!(objects.create_new(&scratch, b"peer").await.unwrap());
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("new");
+    std::fs::write(&src, b"new").unwrap();
+    let error = objects.upload_now(&src, key, id).await.unwrap_err();
+    assert!(error.to_string().contains("open for write"), "{error}");
+    assert!(!objects.exists(key).await.unwrap());
+    let readback = dir.path().join("readback");
+    objects.download(&scratch, &readback).await.unwrap();
+    assert_eq!(std::fs::read(&readback).unwrap(), b"peer");
+
+    objects.upload(&src, key).await.unwrap();
+    objects.download(key, &readback).await.unwrap();
+    assert_eq!(std::fs::read(&readback).unwrap(), b"new");
+    objects.download(&scratch, &readback).await.unwrap();
+    assert_eq!(std::fs::read(&readback).unwrap(), b"peer");
 }
 
 const OVERSIZED: u32 = crate::MAX_INBOUND_PACKET + 1;

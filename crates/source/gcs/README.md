@@ -73,9 +73,9 @@ faucet run pipeline.yaml
 | `auth` | `GcsCredentials` | `application_default` | Authentication — see [Authentication](#authentication). |
 | `file_format` | enum | `json_lines` | `json_lines`, `json_array`, `raw_text`, `parquet`, `csv`, `xml`, `xlsx`, `avro`, `orc` — see [File formats](#file-formats-604). |
 | `include` | string | *(unset)* | Glob over the whole object key selecting what to read (e.g. `exports/*.parquet`). Without it, zero-byte folder markers and keys with a `_`- or `.`-prefixed segment below the prefix (`_SUCCESS`, `_temporary/…`, `.crc`) are skipped; with it, exactly the matching keys are read. |
-| `max_objects` | int | *(unset)* | Hard cap on the number of objects read (applied after listing, and to an explicit `object_keys` list). |
-| `max_object_bytes` | int | `2147483648` | Largest object, once decompressed, that a whole-object format (JSON array, raw text, CSV, XML, Excel, Avro, ORC, buffered Parquet, and JSON Lines under `verify_checksum`) may reach; a larger one fails the run instead of exhausting memory. It also bounds one line of a streamed JSON Lines object, so an object with no newline fails the same way, and one ranged read of a streamed Parquet object (a footer or a column chunk), refused before it is requested. |
-| `max_decoded_bytes` | int | 64 × `max_object_bytes`, at most 16 GiB | Most bytes one object may decode to in memory where a format can expand past its input: an Avro file's records (per batch where the file streams) and an Excel workbook's parts and shared strings. A file past it fails with an error instead of exhausting memory. |
+| `max_objects` | int | *(unset)* | Hard cap on the number of objects read (applied after listing, and to an explicit `object_keys` list). Zero skips listing and reads no objects. |
+| `max_object_bytes` | int | `2147483648` | Largest object, once decompressed, that a whole-object format (JSON array, raw text, CSV, XML, Excel, Avro, ORC, buffered Parquet, and JSON Lines under `verify_checksum`) may reach; a larger one fails the run instead of exhausting memory. It also bounds one line of a JSON Lines object, so an object with no newline fails the same way, and one ranged read of a streamed Parquet object (a footer or a column chunk), refused before it is requested. |
+| `max_decoded_bytes` | int | 64 × `max_object_bytes`, at most 16 GiB | Decoded-size limit for Avro, ORC and Excel. See [Avro and ORC](#avro-and-orc-719) for the units on row and Arrow paths. Excel checks workbook parts and shared strings. |
 
 ### Performance
 
@@ -191,6 +191,18 @@ an exact string on the row path and `Decimal128` on the columnar path, and
 `orc.columns`. The whole object is fetched first, because the footer is at the
 end, and then decoded stripe by stripe. Every object must share one schema.
 
+Avro and ORC decode in listing order. The source finishes fetching each object
+before decoding it. A two-slot queue holds decoded chunks during streaming, so
+a decode error can follow previously emitted rows or Arrow batches from the
+same object. Row streams enforce `max_decoded_bytes` on each decoder chunk
+and each assembled page, including pages that span objects. A page that
+crosses the limit fails before it is emitted. Buffered row reads and row
+streams with `batch_size: 0` apply the limit to the whole object. Avro checks
+decoded records before Arrow conversion. ORC checks the projected Arrow
+buffers of each batch. With `batch_size: 0`, Avro Arrow reads use one batch per
+object and ORC Arrow reads use the decoder's natural batches. ORC can
+allocate stripe buffers before checking decoded output.
+
 ```yaml
 file_format: avro
 avro:
@@ -272,6 +284,7 @@ source:
 The source overrides `Source::stream_pages`. It lists object keys once, then walks them in order:
 
 - **`json_lines`** decodes the (optionally decompressed) body line-by-line off an async buffered reader, emitting a `StreamPage` every `batch_size` records. Memory stays at `O(batch_size)` no matter how large the file is. Under `verify_checksum: true` each object is instead read whole (up to `max_object_bytes`, larger objects fail) and verified before its lines are decoded, so no record of a corrupt object reaches the sink.
+- **Buffered JSON Lines reads** use the same line reader and accumulate the returned records in memory. Without checksum verification, `max_object_bytes` limits each decoded line. With checksum verification, it also limits the whole decoded object.
 - **`raw_text`** emits one `{key, content}` record per object, streamed straight into a single `String` (no separate raw + decompressed copies for compressed objects).
 - **`json_array`** buffers each object fully (a JSON array isn't parseable until its closing `]`), then chunks its records into pages.
 

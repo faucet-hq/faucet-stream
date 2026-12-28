@@ -1020,7 +1020,7 @@ async fn avro_and_orc_objects_decode_on_both_paths() {
     cfg.orc = OrcOptions {
         columns: Some(vec!["id".into()]),
     };
-    let orc = GcsSource::new(cfg).await.unwrap();
+    let orc = GcsSource::new(cfg.with_batch_size(1)).await.unwrap();
     assert_eq!(stream_all(&orc).await.len(), 3);
     assert_eq!(columnar(&orc).await, Ok(3));
 }

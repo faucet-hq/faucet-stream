@@ -54,7 +54,7 @@ mod tests {
     use super::*;
     use crate::observability::decorator::source_tests::{LOCK, snapshotter};
     use crate::stage::{CompiledStage, TransformStage, compile_stage};
-    use crate::transform::{KeyCaseMode, RecordTransform};
+    use crate::transform::RecordTransform;
     use metrics_util::debugging::DebugValue;
     use serde_json::json;
 
@@ -63,18 +63,16 @@ mod tests {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let snap = snapshotter();
         let labels = Labels::new("p", "r", "rid");
-        let stage = compile_stage(&TransformStage::Map(RecordTransform::KeysCase {
-            mode: KeyCaseMode::Snake,
-            on_collision: Default::default(),
-            suffix_keys: Vec::new(),
-        }))
-        .expect("Map(KeysCase) compiles");
+        let stage = compile_stage(&TransformStage::Map(RecordTransform::custom(|record| {
+            record
+        })))
+        .expect("custom map compiles");
         let result = instrumented_apply_stages(
             vec![json!({"FooBar": 1}), json!({"BazQux": 2})],
             &[stage],
             &labels,
         )
-        .expect("Map keys_case succeeds");
+        .expect("custom map succeeds");
         assert_eq!(result.len(), 2);
         let snapshot = snap.snapshot().into_vec();
         let in_found = snapshot.iter().any(|(key, _, _, v)| {

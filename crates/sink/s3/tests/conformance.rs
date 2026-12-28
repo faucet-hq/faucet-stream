@@ -260,54 +260,52 @@ async fn visible_records(client: &Client, prefix: &str) -> usize {
 /// The SDK's upload futures are deep, so the body runs on a large stack.
 #[test]
 fn conformance_declared_capabilities() {
-    faucet_conformance::block_on_large_stack(declared_capabilities());
-}
+    faucet_conformance::block_on_large_stack(async {
+        let (_container, endpoint) = start_minio().await;
+        let admin = admin_client(&endpoint).await;
+        admin
+            .create_bucket()
+            .bucket(TEST_BUCKET)
+            .send()
+            .await
+            .expect("create bucket");
+        set_test_env();
+        let admin_ref = &admin;
 
-async fn declared_capabilities() {
-    let (_container, endpoint) = start_minio().await;
-    let admin = admin_client(&endpoint).await;
-    admin
-        .create_bucket()
-        .bucket(TEST_BUCKET)
-        .send()
+        let sink = S3Sink::new(
+            S3SinkConfig::new(TEST_BUCKET)
+                .prefix("cancel/")
+                .endpoint_url(endpoint.clone())
+                .region(REGION.to_string()),
+        )
         .await
-        .expect("create bucket");
-    set_test_env();
-    let admin_ref = &admin;
+        .expect("S3Sink::new");
+        faucet_conformance::assert_cancellation_flushes(&sink, || async move {
+            visible_records(admin_ref, "cancel/").await
+        })
+        .await;
 
-    let sink = S3Sink::new(
-        S3SinkConfig::new(TEST_BUCKET)
-            .prefix("cancel/")
+        admin
+            .put_object()
+            .bucket(TEST_BUCKET)
+            .key("ovw/out-00001.jsonl")
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(
+                b"{\"id\":-1}\n{\"id\":-2}\n{\"id\":-3}\n",
+            ))
+            .send()
+            .await
+            .expect("seed object");
+        let mut cfg = S3SinkConfig::new(TEST_BUCKET)
             .endpoint_url(endpoint.clone())
-            .region(REGION.to_string()),
-    )
-    .await
-    .expect("S3Sink::new");
-    faucet_conformance::assert_cancellation_flushes(&sink, || async move {
-        visible_records(admin_ref, "cancel/").await
-    })
-    .await;
-
-    admin
-        .put_object()
-        .bucket(TEST_BUCKET)
-        .key("ovw/out-00001.jsonl")
-        .body(aws_sdk_s3::primitives::ByteStream::from_static(
-            b"{\"id\":-1}\n{\"id\":-2}\n{\"id\":-3}\n",
-        ))
-        .send()
-        .await
-        .expect("seed object");
-    let mut cfg = S3SinkConfig::new(TEST_BUCKET)
-        .endpoint_url(endpoint.clone())
-        .region(REGION.to_string());
-    cfg.path = Some("ovw/out-{part}.jsonl".into());
-    cfg.write_mode = faucet_common_file::write::FileWriteMode::Overwrite;
-    let overwrite = S3Sink::new(cfg).await.expect("overwrite sink");
-    faucet_conformance::assert_overwrite_lifecycle(&overwrite, || async move {
-        visible_records(admin_ref, "ovw/").await
-    })
-    .await;
+            .region(REGION.to_string());
+        cfg.path = Some("ovw/out-{part}.jsonl".into());
+        cfg.write_mode = faucet_common_file::write::FileWriteMode::Overwrite;
+        let overwrite = S3Sink::new(cfg).await.expect("overwrite sink");
+        faucet_conformance::assert_overwrite_lifecycle(&overwrite, || async move {
+            visible_records(admin_ref, "ovw/").await
+        })
+        .await;
+    });
 }
 
 /// Set the AWS variables every test in this binary shares, once per process:

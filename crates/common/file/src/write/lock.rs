@@ -19,6 +19,8 @@ use super::backend::{SideCreate, StorageBackend};
 use faucet_core::io::CallContext;
 use faucet_core::{CancellationToken, FaucetError};
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -95,6 +97,149 @@ pub(crate) enum Acquired {
     Unsupported,
     /// Another writer held it for the whole wait.
     Busy,
+}
+
+/// The result of a single attempt to take a backend execution fence.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ExecutionFenceAttempt {
+    /// The output family is locked.
+    Held(ExecutionFence),
+    /// Another owner holds the output family.
+    Busy,
+    /// The backend does not provide a local execution fence.
+    Unsupported,
+}
+
+/// An owned advisory lock for a local output family.
+#[derive(Debug, Clone)]
+pub struct ExecutionFence {
+    file: Arc<std::fs::File>,
+    #[cfg(unix)]
+    _directory: Arc<std::fs::File>,
+    #[cfg(unix)]
+    directory_identity: (u64, u64),
+    #[cfg(unix)]
+    lock_identity: (u64, u64),
+    #[cfg(unix)]
+    lock_name: PathBuf,
+}
+
+tokio::task_local! {
+    static EXECUTION_FENCE: ExecutionFence;
+}
+
+impl ExecutionFence {
+    #[cfg(unix)]
+    pub(crate) fn from_locked_file(
+        directory: std::fs::File,
+        file: std::fs::File,
+        lock_name: PathBuf,
+    ) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir_meta = directory.metadata()?;
+        let lock_meta = file.metadata()?;
+        Ok(Self {
+            file: Arc::new(file),
+            _directory: Arc::new(directory),
+            directory_identity: (dir_meta.dev(), dir_meta.ino()),
+            lock_identity: (lock_meta.dev(), lock_meta.ino()),
+            lock_name,
+        })
+    }
+
+    /// Wait for a local fence using the supplied polling interval and call context.
+    /// Returns `None` when the backend does not provide one.
+    pub async fn acquire(
+        backend: &dyn StorageBackend,
+        label: &str,
+        wait: Duration,
+        poll: Duration,
+        ctx: &CallContext,
+    ) -> Result<Option<Self>, FaucetError> {
+        if Self::current().is_some() {
+            return Err(FaucetError::Sink(format!(
+                "file sink: cannot acquire a fence for '{label}' inside an active execution fence"
+            )));
+        }
+        let ctx = ctx.clone().with_roundtrip_metering(false);
+        tokio::time::timeout(wait, async {
+            let poll = poll.max(Duration::from_millis(1));
+            loop {
+                match ctx
+                    .call_once("local execution fence", backend.try_execution_fence())
+                    .await?
+                {
+                    ExecutionFenceAttempt::Held(fence) => return Ok(Some(fence)),
+                    ExecutionFenceAttempt::Unsupported => return Ok(None),
+                    ExecutionFenceAttempt::Busy => ctx.wait(poll).await?,
+                }
+            }
+        })
+        .await
+        .map_err(|_| FaucetError::Timeout {
+            operation: format!("acquiring the local execution fence for '{label}'"),
+            after: wait,
+        })?
+    }
+
+    /// Enter the fence for backend calls on this task. A spawned task must enter
+    /// its own scope with a clone. Dispatched local jobs retain their own clone.
+    pub async fn scope<T>(
+        &self,
+        work: impl Future<Output = Result<T, FaucetError>>,
+    ) -> Result<T, FaucetError> {
+        if let Some(active) = Self::current() {
+            if !Arc::ptr_eq(&active.file, &self.file) {
+                return Err(FaucetError::Sink(
+                    "file sink: cannot enter a different local execution fence within an active fence"
+                        .into(),
+                ));
+            }
+            return work.await;
+        }
+        EXECUTION_FENCE.scope(self.clone(), work).await
+    }
+
+    pub(crate) fn current() -> Option<Self> {
+        EXECUTION_FENCE.try_with(Clone::clone).ok()
+    }
+
+    /// Confirm the directory and this family's lock file still have their original identities.
+    #[cfg(unix)]
+    pub fn check_directory(&self, dir: &Path) -> Result<(), FaucetError> {
+        self.check_family(dir, &dir.join(&self.lock_name))
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn check_family(&self, dir: &Path, lock_path: &Path) -> Result<(), FaucetError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(dir)
+            .map_err(|e| super::layout::io_err("checking the fenced directory", dir, e))?;
+        if !meta.is_dir() || (meta.dev(), meta.ino()) != self.directory_identity {
+            return Err(FaucetError::Sink(format!(
+                "file sink: the fenced directory '{}' has changed",
+                dir.display()
+            )));
+        }
+
+        let ledger = lock_path.parent().unwrap_or_else(|| Path::new("."));
+        let ledger_meta = std::fs::symlink_metadata(ledger)
+            .map_err(|e| super::layout::io_err("checking the fence's commit ledger", ledger, e))?;
+        let lock_meta = std::fs::symlink_metadata(lock_path)
+            .map_err(|e| super::layout::io_err("checking the execution fence", lock_path, e))?;
+        if !ledger_meta.is_dir()
+            || !lock_meta.is_file()
+            || lock_meta.nlink() != 1
+            || (lock_meta.dev(), lock_meta.ino()) != self.lock_identity
+        {
+            return Err(FaucetError::Sink(format!(
+                "file sink: the execution fence '{}' has changed or belongs to a different output family",
+                lock_path.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn epoch_of(name: &str) -> Option<u64> {
@@ -227,10 +372,13 @@ pub(crate) async fn acquire_with(
             let sent = (Instant::now(), SystemTime::now());
             let created = match backend.create_side_file(&name, &text).await {
                 Ok(c) => c,
-                Err(e) => match backend.read_side_file(&name).await {
-                    Ok(Some(b)) if names_owner(&b, &owner) => SideCreate::Created,
-                    _ => return Err(e),
-                },
+                Err(e) if backend.can_confirm_side_create_error() => {
+                    match backend.read_side_file(&name).await {
+                        Ok(Some(b)) if names_owner(&b, &owner) => SideCreate::Created,
+                        _ => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
             };
             match created {
                 SideCreate::Unsupported => {

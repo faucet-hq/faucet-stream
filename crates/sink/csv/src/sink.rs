@@ -6,7 +6,8 @@ use faucet_core::driver::{DriverSink, PageWrite, RowPolicy, SinkDriver};
 use faucet_core::{CallSlot, FaucetError};
 use serde_json::Value;
 use std::fs::OpenOptions;
-use std::sync::Mutex;
+use std::sync::Arc;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// The inner writer the CSV serializer writes into. With compression enabled
 /// it is a [`SyncCompressWriter`](faucet_core::compression::SyncCompressWriter)
@@ -19,35 +20,34 @@ type SinkWriter = std::fs::File;
 
 /// Create or truncate the output to an empty file (a valid empty compressed
 /// stream when a codec applies).
-fn truncate_blocking(config: &CsvSinkConfig) -> Result<(), FaucetError> {
-    if let Some(parent) = std::path::Path::new(&config.path).parent()
+fn truncate_blocking(config: &CsvSinkConfig) -> Result<(), String> {
+    let path = std::path::Path::new(&config.path);
+    if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| {
-            FaucetError::Sink(format!(
+            format!(
                 "failed to create parent directory '{}': {e}",
                 parent.display()
-            ))
+            )
         })?;
     }
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(&config.path)
-        .map_err(|e| {
-            FaucetError::Sink(format!("failed to open CSV file '{}': {e}", config.path))
-        })?;
+        .open(path)
+        .map_err(|e| format!("failed to open CSV file '{}': {e}", path.display()))?;
     #[cfg(feature = "compression")]
-    {
+    let file = {
         let codec = config.compression.resolve(&config.path);
         faucet_core::compression::sync_compress_writer(file, codec)
             .finish()
-            .map_err(|e| FaucetError::Sink(format!("CSV compression finalise failed: {e}")))?;
-    }
-    #[cfg(not(feature = "compression"))]
-    drop(file);
-    Ok(())
+            .map_err(|e| format!("CSV compression finalise failed: {e}"))?
+    };
+    file.sync_all()
+        .map_err(|e| format!("CSV fsync failed: {e}"))?;
+    sync_parent_dir(path).map_err(|e| format!("CSV directory fsync failed: {e}"))
 }
 
 /// State for the CSV writer, including the determined column order.
@@ -73,48 +73,39 @@ struct WriterState {
     note = "use faucet-sink-file: FileSinkConfig with `format: csv`, CSV options under `csv:`"
 )]
 pub struct CsvSink {
-    inner: DriverSink<CsvDriver>,
+    inner: std::panic::AssertUnwindSafe<DriverSink<CsvDriver>>,
 }
 
 /// The connector's I/O primitives (RFC 0014).
 pub(crate) struct CsvDriver {
     config: CsvSinkConfig,
-    state: Mutex<Option<WriterState>>,
-    /// The column order frozen at the first open, retained **across `flush()`**.
-    /// `flush()` drops `state` (and its `columns`), so without this a re-open
-    /// after flush would re-derive columns from the *current* batch — a
-    /// different order or subset than the already-written header — silently
-    /// misaligning later rows and defeating the `on_unknown_field` guard (audit
-    /// #321 H2). Set once on the first write; every re-open reuses it.
-    frozen_columns: Mutex<Option<Vec<String>>>,
-    /// Tracks whether the file has been opened at least once.
-    /// On re-opens (after `flush()` clears the writer), we always use
-    /// append mode regardless of `config.append` so the new gzip / zstd
-    /// member appends instead of truncating the file. Without this, the
-    /// pipeline's per-bookmark flush would silently lose data when
-    /// `config.append = false` (the default).
-    opened_once: std::sync::atomic::AtomicBool,
-    /// One-shot guard for the "dropping unknown field" warning. The CSV header
-    /// is frozen from the first batch, so a field that first appears later
-    /// cannot be added to the header and its value is dropped. We warn at most
-    /// once per run (like the parquet sink's `warn_on_unknown_fields`) so the
-    /// loss is visible rather than silent, without flooding the log.
-    warned_unknown: std::sync::atomic::AtomicBool,
-    /// The file this sink opened, for the local-output retention GC (#587).
-    /// Recorded at the first open — before the file is created — so a path that
-    /// already held someone else's data is flagged `pre_existing` and never
-    /// collected. See `faucet_core::local_outputs`.
+    state: Arc<Mutex<CsvState>>,
+}
+
+#[derive(Default)]
+struct CsvState {
+    writer: Option<WriterState>,
+    frozen_columns: Option<Vec<String>>,
+    opened_once: bool,
+    warned_unknown: bool,
     outputs: faucet_core::LocalOutputLog,
-    /// Set when a write failed part-way and the output could not be repaired:
-    /// rows already reported written may be lost, so every later call fails.
-    poisoned: Mutex<Option<String>>,
+    poisoned: Option<String>,
+}
+
+impl CsvState {
+    fn check_poisoned(&self) -> Result<(), FaucetError> {
+        match &self.poisoned {
+            Some(message) => Err(FaucetError::Sink(message.clone())),
+            None => Ok(()),
+        }
+    }
 }
 
 impl CsvSink {
     /// Create a new CSV sink. The file is opened on the first `write_batch` call.
     pub fn new(config: CsvSinkConfig) -> Self {
         Self {
-            inner: DriverSink::new(CsvDriver::new(config)),
+            inner: std::panic::AssertUnwindSafe(DriverSink::new(CsvDriver::new(config))),
         }
     }
 
@@ -138,22 +129,7 @@ impl CsvDriver {
     fn new(config: CsvSinkConfig) -> Self {
         Self {
             config,
-            state: Mutex::new(None),
-            frozen_columns: Mutex::new(None),
-            opened_once: std::sync::atomic::AtomicBool::new(false),
-            warned_unknown: std::sync::atomic::AtomicBool::new(false),
-            outputs: faucet_core::LocalOutputLog::new(),
-            poisoned: Mutex::new(None),
-        }
-    }
-
-    fn check_poisoned(&self) -> Result<(), FaucetError> {
-        match self.poisoned.lock() {
-            Ok(guard) => match guard.as_ref() {
-                Some(msg) => Err(FaucetError::Sink(msg.clone())),
-                None => Ok(()),
-            },
-            Err(e) => Err(FaucetError::Sink(format!("CSV sink lock poisoned: {e}"))),
+            state: Arc::new(Mutex::new(CsvState::default())),
         }
     }
 
@@ -202,7 +178,7 @@ impl SinkDriver for CsvDriver {
     }
 
     async fn local_outputs(&self) -> Vec<faucet_core::LocalOutput> {
-        self.outputs.snapshot()
+        self.state.lock().await.outputs.snapshot()
     }
 
     async fn write(
@@ -215,62 +191,27 @@ impl SinkDriver for CsvDriver {
     }
 
     async fn flush(&self, _calls: &CallSlot) -> Result<(), FaucetError> {
-        self.check_poisoned()?;
-        // Take the state out of the mutex so we can move it into a blocking
-        // task. Replacing it with None means the next write_batch reopens
-        // the file in append mode — for compressed output this starts a
-        // fresh gzip/zstd member, which decoders read back transparently.
-        let state = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|e| FaucetError::Sink(format!("CSV sink lock poisoned: {e}")))?;
-            guard.take()
-        };
-        if let Some(state) = state {
-            tokio::task::spawn_blocking(move || -> Result<(), FaucetError> {
-                let WriterState { writer, .. } = state;
-                // Flush the csv serializer's buffer and recover the inner
-                // writer so the compression encoder can be finalised with its
-                // error captured, rather than swallowed on drop (#78/#41).
-                let inner = writer
-                    .into_inner()
-                    .map_err(|e| FaucetError::Sink(format!("CSV flush failed: {e}")))?;
-                #[cfg(feature = "compression")]
-                let file = inner.finish().map_err(|e| {
-                    FaucetError::Sink(format!("CSV compression finalise failed: {e}"))
-                })?;
-                #[cfg(not(feature = "compression"))]
-                let file = inner;
-                // Durable before the pipeline records the bookmark.
-                file.sync_all()
-                    .map_err(|e| FaucetError::Sink(format!("CSV fsync failed: {e}")))?;
-                Ok(())
-            })
+        self.flush_with(|writer| finish_writer(writer, std::fs::File::sync_all))
             .await
-            .map_err(|e| FaucetError::Sink(format!("CSV flush task failed: {e}")))??;
-        }
-        Ok(())
     }
 
-    /// With `append: false` the file must hold exactly this run's output, so a
-    /// successful run that wrote no record still truncates it (#753). There is
-    /// no record to derive a header from, so the result is an empty file (an
-    /// empty gzip / zstd stream under compression). Only reached after a
-    /// successful, uncancelled run.
     async fn complete_run(&self, _calls: &CallSlot) -> Result<(), FaucetError> {
-        if self.config.append || self.opened_once.load(std::sync::atomic::Ordering::Relaxed) {
+        let state = Arc::clone(&self.state).lock_owned().await;
+        state.check_poisoned()?;
+        if self.config.append || state.opened_once {
             return Ok(());
         }
-        self.outputs
-            .record_open_probing_with(std::path::PathBuf::from(&self.config.path), true);
+
         let config = self.config.clone();
-        tokio::task::spawn_blocking(move || truncate_blocking(&config))
-            .await
-            .map_err(|e| FaucetError::Sink(format!("CSV truncate task failed: {e}")))??;
-        self.opened_once
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
+        run_blocking(state, "truncate", move |state| {
+            let path = std::path::PathBuf::from(&config.path);
+            let pre_existing = faucet_core::probe_pre_existing(&path);
+            truncate_blocking(&config).map_err(Failure::Lost)?;
+            state.outputs.record_open_with(path, pre_existing, true);
+            state.opened_once = true;
+            Ok(())
+        })
+        .await
     }
 
     /// Preflight probe for `faucet doctor`. Verifies the configured output
@@ -297,121 +238,81 @@ impl SinkDriver for CsvDriver {
 
 impl CsvDriver {
     async fn write_records(&self, records: &[Value]) -> Result<usize, FaucetError> {
-        self.check_poisoned()?;
+        let state = Arc::clone(&self.state).lock_owned().await;
+        state.check_poisoned()?;
         if records.is_empty() {
             return Ok(0);
         }
 
-        if records.iter().any(|r| !r.is_object()) {
+        if records.iter().any(|record| !record.is_object()) {
             return Err(FaucetError::Sink(
                 "CSV sink expects JSON objects, got non-object record".into(),
             ));
         }
 
         let config = self.config.clone();
-        let records: Vec<Value> = records.to_vec();
-
-        // Extract state from the mutex before entering the blocking task.
-        // This avoids holding the MutexGuard across an await point.
-        let current_state = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|e| FaucetError::Sink(format!("CSV sink lock poisoned: {e}")))?;
-            guard.take()
-        };
-
-        let opened_before = self.opened_once.load(std::sync::atomic::Ordering::Relaxed);
-        let already_warned = self
-            .warned_unknown
-            .load(std::sync::atomic::Ordering::Relaxed);
-        // The frozen header, if a prior open already established it. On a re-open
-        // after `flush()` this is reused verbatim so the column order never
-        // drifts from the written header (#321 H2).
-        let frozen_columns = {
-            let guard = self
-                .frozen_columns
-                .lock()
-                .map_err(|e| FaucetError::Sink(format!("CSV sink lock poisoned: {e}")))?;
-            guard.clone()
-        };
-
-        // Provenance for the retention GC (#587). Probed here — on the async side,
-        // before the blocking task can create the file — so a path that already
-        // held someone else's data is never mistaken for one faucet created.
-        // Idempotent and first-open-wins, so the flush→reopen cycle cannot
-        // reclassify it.
-        self.outputs.record_open_probing_with(
-            std::path::PathBuf::from(&self.config.path),
-            !opened_before && !self.config.append,
-        );
-
-        let result = tokio::task::spawn_blocking(move || {
-            write_csv_blocking(
-                config,
-                current_state,
-                &records,
-                opened_before,
-                already_warned,
-                frozen_columns,
-            )
+        let records = records.to_vec();
+        run_blocking(state, "write", move |state| {
+            write_csv_blocking(&config, state, &records)
         })
         .await
-        .map_err(|e| FaucetError::Sink(format!("CSV write task failed: {e}")))?;
+    }
 
-        let (state, result) = result;
-        if let Err(Failure::Lost(msg)) = &result
-            && let Ok(mut guard) = self.poisoned.lock()
-        {
-            *guard = Some(msg.clone());
+    async fn flush_with(
+        &self,
+        finish: impl FnOnce(WriterState) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), FaucetError> {
+        let state = Arc::clone(&self.state).lock_owned().await;
+        state.check_poisoned()?;
+        if state.writer.is_none() {
+            return Ok(());
         }
-        let result = result.map_err(Failure::into_error);
-        // After a clean failure the writer goes back, so earlier rows (and a
-        // compressed stream's open frame) are still finished by `flush()`.
-        if let Some(state) = state {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|e| FaucetError::Sink(format!("CSV sink lock poisoned: {e}")))?;
-            *guard = Some(state);
-        }
-        let WriteOutcome {
-            columns,
-            count,
-            warned_unknown,
-        } = result?;
-
-        // Mark opened. From now on, re-opens (after flush) use append mode.
-        self.opened_once
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-
-        // Latch the frozen column order on the first open so it survives future
-        // `flush()`-then-write cycles (set once; never changes thereafter).
-        {
-            let mut guard = self
-                .frozen_columns
-                .lock()
-                .map_err(|e| FaucetError::Sink(format!("CSV sink lock poisoned: {e}")))?;
-            if guard.is_none() {
-                *guard = Some(columns);
+        run_blocking(state, "flush", move |state| {
+            if let Some(writer) = state.writer.take() {
+                finish(writer).map_err(Failure::Lost)?;
             }
-        }
-
-        // Latch the one-shot unknown-field warning so it fires once per run.
-        if warned_unknown {
-            self.warned_unknown
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        Ok(count)
+            Ok(())
+        })
+        .await
     }
 }
 
-/// Result of one blocking CSV write: the (returned) writer state, the number
-/// of records written, and whether this batch emitted the one-shot
-/// "dropping unknown field" warning (so the caller can latch its atomic flag).
+async fn run_blocking<T: Send + 'static>(
+    mut state: OwnedMutexGuard<CsvState>,
+    operation: &'static str,
+    work: impl FnOnce(&mut CsvState) -> Result<T, Failure> + Send + 'static,
+) -> Result<T, FaucetError> {
+    tokio::task::spawn_blocking(move || {
+        state.poisoned = Some(format!("CSV {operation} ended without a known outcome"));
+        let result = work(&mut state);
+        state.poisoned = match &result {
+            Err(Failure::Lost(message)) => Some(message.clone()),
+            _ => None,
+        };
+        result.map_err(Failure::into_error)
+    })
+    .await
+    .map_err(|e| FaucetError::Sink(format!("CSV {operation} task failed: {e}")))?
+}
+
+fn finish_writer(
+    state: WriterState,
+    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let inner = state
+        .writer
+        .into_inner()
+        .map_err(|e| format!("CSV flush failed: {e}"))?;
+    #[cfg(feature = "compression")]
+    let file = inner
+        .finish()
+        .map_err(|e| format!("CSV compression finalise failed: {e}"))?;
+    #[cfg(not(feature = "compression"))]
+    let file = inner;
+    sync(&file).map_err(|e| format!("CSV fsync failed: {e}"))
+}
+
 struct WriteOutcome {
-    columns: Vec<String>,
     count: usize,
     warned_unknown: bool,
 }
@@ -491,21 +392,23 @@ fn cut_torn_row(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn has_existing_bytes(path: &str) -> Result<bool, FaucetError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len() > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(FaucetError::Sink(format!(
+            "failed to inspect CSV file '{path}': {e}"
+        ))),
+    }
+}
+
 /// The header row of the file an `append: true` run continues, or `None`
 /// when the file is missing or empty (the run then writes one).
 fn read_existing_header(config: &CsvSinkConfig) -> Result<Option<Vec<String>>, FaucetError> {
-    let path = std::path::Path::new(&config.path);
-    match std::fs::metadata(path) {
-        Ok(m) if m.len() > 0 => {}
-        Ok(_) => return Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(FaucetError::Sink(format!(
-                "failed to inspect CSV file '{}': {e}",
-                config.path
-            )));
-        }
+    if !has_existing_bytes(&config.path)? {
+        return Ok(None);
     }
+    let path = std::path::Path::new(&config.path);
     let file = std::fs::File::open(path).map_err(|e| {
         FaucetError::Sink(format!("failed to open CSV file '{}': {e}", config.path))
     })?;
@@ -546,9 +449,7 @@ fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-/// Synchronous CSV writing logic, run inside `spawn_blocking`. The writer
-/// state comes back whatever happened, so a failed batch never drops it.
-/// How a blocking write failed.
+/// How a blocking output operation failed.
 #[derive(Debug)]
 enum Failure {
     /// Nothing reached the writer; it can be reused.
@@ -556,7 +457,7 @@ enum Failure {
     /// A row was cut part-way, but the file was flushed and cut back to its
     /// last complete row; the writer was dropped, the next write reopens it.
     Repaired(FaucetError),
-    /// A row was cut part-way and the file could not be repaired.
+    /// The operation may have left the output incomplete.
     Lost(String),
 }
 
@@ -570,28 +471,56 @@ impl Failure {
 }
 
 fn write_csv_blocking(
-    config: CsvSinkConfig,
-    existing_state: Option<WriterState>,
+    config: &CsvSinkConfig,
+    state: &mut CsvState,
     records: &[Value],
-    opened_before: bool,
-    already_warned: bool,
-    frozen_columns: Option<Vec<String>>,
-) -> (Option<WriterState>, Result<WriteOutcome, Failure>) {
-    let mut state = match existing_state {
-        Some(s) => s,
-        None => match open_writer(&config, records, opened_before, frozen_columns) {
-            Ok(s) => s,
-            Err(e) => return (None, Err(Failure::Clean(e))),
-        },
+) -> Result<usize, Failure> {
+    let mut writer = match state.writer.take() {
+        Some(writer) => writer,
+        None => {
+            let path = std::path::PathBuf::from(&config.path);
+            let first_open = !state.opened_once;
+            let pre_existing = first_open && faucet_core::probe_pre_existing(&path);
+            let mut opened_file = false;
+            let writer = open_writer(
+                config,
+                records,
+                state.opened_once,
+                state.frozen_columns.clone(),
+                &mut opened_file,
+            )
+            .map_err(|error| match error {
+                FaucetError::Sink(message) if opened_file => Failure::Lost(message),
+                error => Failure::Clean(error),
+            })?;
+            if first_open {
+                state
+                    .outputs
+                    .record_open_with(path, pre_existing, !config.append);
+                state.opened_once = true;
+            }
+            if state.frozen_columns.is_none() {
+                state.frozen_columns = Some(writer.columns.clone());
+            }
+            writer
+        }
     };
-    let mark = match batch_start(&config, &mut state) {
+
+    let mark = match batch_start(config, &mut writer) {
         Ok(mark) => mark,
-        Err(e) => return (None, Err(repair(&config, state, e, None))),
+        Err(error) => return Err(repair(config, writer, error, None)),
     };
-    match write_rows(&config, &mut state, records, already_warned) {
-        Ok(outcome) => (Some(state), Ok(outcome)),
-        Err(RowsError::Clean(e)) => (Some(state), Err(Failure::Clean(e))),
-        Err(RowsError::Dirty(e)) => (None, Err(repair(&config, state, e, mark))),
+    match write_rows(config, &mut writer, records, state.warned_unknown) {
+        Ok(outcome) => {
+            state.writer = Some(writer);
+            state.warned_unknown |= outcome.warned_unknown;
+            Ok(outcome.count)
+        }
+        Err(RowsError::Clean(error)) => {
+            state.writer = Some(writer);
+            Err(Failure::Clean(error))
+        }
+        Err(RowsError::Dirty(error)) => Err(repair(config, writer, error, mark)),
     }
 }
 
@@ -681,7 +610,15 @@ fn open_writer(
     records: &[Value],
     opened_before: bool,
     frozen_columns: Option<Vec<String>>,
+    opened_file: &mut bool,
 ) -> Result<WriterState, FaucetError> {
+    if !opened_before && config.append && !config.write_headers && has_existing_bytes(&config.path)?
+    {
+        return Err(FaucetError::Sink(format!(
+            "cannot append without headers to nonempty CSV file '{}': existing column order is unknown",
+            config.path
+        )));
+    }
     let config = config.clone();
     {
         {
@@ -702,6 +639,7 @@ fn open_writer(
             let plain = true;
             if (opened_before || config.append) && plain {
                 cut_torn_row(std::path::Path::new(&config.path)).map_err(|e| {
+                    *opened_file = true;
                     FaucetError::Sink(format!(
                         "failed to repair CSV file '{}' before appending: {e}",
                         config.path
@@ -765,6 +703,7 @@ fn open_writer(
                 .map_err(|e| {
                     FaucetError::Sink(format!("failed to open CSV file '{}': {e}", config.path))
                 })?;
+            *opened_file = true;
             if !opened_before {
                 sync_parent_dir(std::path::Path::new(&config.path))
                     .map_err(|e| FaucetError::Sink(format!("CSV directory fsync failed: {e}")))?;
@@ -872,7 +811,6 @@ fn write_rows_to<W: std::io::Write>(
     tracing::debug!(records = count, path = %config.path, "CSV batch written");
 
     Ok(WriteOutcome {
-        columns: columns.to_vec(),
         count,
         warned_unknown,
     })
@@ -1030,10 +968,109 @@ mod tests {
     async fn a_poisoned_sink_refuses_writes_and_flushes() {
         let tmp = NamedTempFile::new().unwrap();
         let sink = CsvSink::new(CsvSinkConfig::new(tmp.path().to_str().unwrap()));
-        *sink.d().poisoned.lock().unwrap() = Some("lost rows".into());
+        sink.d().state.lock().await.poisoned = Some("lost rows".into());
         let err = sink.write_batch(&[json!({"a": 1})]).await.unwrap_err();
         assert!(err.to_string().contains("lost rows"), "{err}");
         assert!(sink.flush().await.is_err());
+    }
+
+    fn assert_pending<F: std::future::Future>(future: std::pin::Pin<&mut F>) {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(future.poll(&mut context).is_pending());
+    }
+
+    #[tokio::test]
+    async fn detached_first_write_settles_before_waiting_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        let sink = CsvSink::new(CsvSinkConfig::new(path.to_str().unwrap()));
+        let config = sink.d().config.clone();
+        let guard = Arc::clone(&sink.d().state).lock_owned().await;
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut first = Box::pin(run_blocking(guard, "write", move |state| {
+            started.send(()).unwrap();
+            blocked.recv().unwrap();
+            write_csv_blocking(&config, state, &[json!({"id": 1})])
+        }));
+        assert_pending(first.as_mut());
+        running.await.unwrap();
+        drop(first);
+
+        let cancelled_rows = [json!({"id": 99})];
+        let mut cancelled = Box::pin(sink.write_batch(&cancelled_rows));
+        assert_pending(cancelled.as_mut());
+        drop(cancelled);
+
+        let second_rows = [json!({"id": 2})];
+        let mut second = Box::pin(sink.write_batch(&second_rows));
+        let mut flush = Box::pin(sink.flush());
+        let mut complete = Box::pin(sink.complete_run());
+        assert_pending(second.as_mut());
+        assert_pending(flush.as_mut());
+        assert_pending(complete.as_mut());
+        release.send(()).unwrap();
+        assert_eq!(second.await.unwrap(), 1);
+        flush.await.unwrap();
+        complete.await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "id\n1\n2\n");
+        let outputs = sink.local_outputs().await;
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].path, path);
+        assert!(!outputs[0].pre_existing);
+    }
+
+    #[tokio::test]
+    async fn detached_flush_poisons_the_sink_on_sync_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        let sink = CsvSink::new(CsvSinkConfig::new(path.to_str().unwrap()));
+        sink.write_batch(&[json!({"id": 1})]).await.unwrap();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut first = Box::pin(sink.d().flush_with(move |writer| {
+            finish_writer(writer, |_file| {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                Err(std::io::Error::other("injected sync failure"))
+            })
+        }));
+        assert_pending(first.as_mut());
+        running.await.unwrap();
+        drop(first);
+
+        let mut second = Box::pin(sink.flush());
+        assert_pending(second.as_mut());
+        release.send(()).unwrap();
+        let error = second.await.unwrap_err();
+        assert!(error.to_string().contains("CSV fsync failed"));
+        assert!(sink.write_batch(&[]).await.is_err());
+        assert!(sink.complete_run().await.is_err());
+    }
+
+    #[cfg(feature = "compression")]
+    #[tokio::test]
+    async fn failed_encoder_finalization_poisons_the_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv.gz");
+        let sink = CsvSink::new(CsvSinkConfig::new(path.to_str().unwrap()));
+        sink.flush().await.unwrap();
+        sink.write_batch(&[json!({"id": 1})]).await.unwrap();
+
+        let error = sink
+            .d()
+            .flush_with(|_writer| Err("CSV compression finalise failed: injected error".into()))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("CSV compression finalise failed")
+        );
+        assert!(sink.flush().await.is_err());
+        assert!(sink.write_batch(&[json!({"id": 2})]).await.is_err());
+        assert!(sink.complete_run().await.is_err());
     }
 
     #[tokio::test]
@@ -1178,9 +1215,7 @@ mod tests {
         assert_eq!(count, 1);
         // The one-shot warn flag must have latched (warning path exercised).
         assert!(
-            sink.d()
-                .warned_unknown
-                .load(std::sync::atomic::Ordering::Relaxed),
+            sink.d().state.lock().await.warned_unknown,
             "the unknown-field warning must have fired"
         );
 
@@ -1241,10 +1276,7 @@ mod tests {
         .unwrap();
         sink.flush().await.unwrap();
         assert!(
-            !sink
-                .d()
-                .warned_unknown
-                .load(std::sync::atomic::Ordering::Relaxed),
+            !sink.d().state.lock().await.warned_unknown,
             "first-batch union must not trigger the unknown-field warning"
         );
         // And the email value IS present (it was part of the frozen union).

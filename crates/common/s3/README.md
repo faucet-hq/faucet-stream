@@ -31,10 +31,12 @@ itself. It provides:
 ## How `S3Backend` writes
 
 - A file up to 8 MiB (`PART_BYTES`) is one `PutObject`; a larger one is a
-  multipart upload of 8 MiB parts, completed only after every part landed and
-  aborted on any failure, so an object is either wholly published or not at
-  all. Line formats (JSON Lines, raw text) go up part by part while they are
-  written, so neither memory nor scratch disk grows with the object.
+  multipart upload of 8 MiB parts, completed after every part lands. Line
+  formats (JSON Lines, raw text) go up part by part while they are written,
+  so neither memory nor scratch disk grows with the object. On failure or
+  cancellation, cleanup attempts to abort the specific upload ID. If the
+  completion response is lost, the write fails with an unconfirmed outcome.
+  Cleanup preserves any object the server already published.
 - S3 allows 10,000 parts per upload (`MAX_PARTS`); a streamed object that
   would need more fails with an error naming `max_bytes_per_file`.
 - A move into place (`write_mode: overwrite`) is a server-side copy and a
@@ -47,6 +49,9 @@ itself. It provides:
   round-trip recorder (`put`, `get`, `head`, `list`, `copy`, `delete`).
 - A 429 / 5xx failure (`SlowDown`, `ServiceUnavailable`, …) is a typed
   `FaucetError::HttpStatus`, so the pipeline's resilience policy retries it.
+- A listing fails if a truncated page omits its continuation token or if a
+  continuation token repeats. The writer receives keys only after the listing
+  completes.
 - The preflight probe (`faucet doctor`) is a non-mutating `HeadBucket`.
 
 ```rust,ignore

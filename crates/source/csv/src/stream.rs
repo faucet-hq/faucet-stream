@@ -199,7 +199,15 @@ impl faucet_core::Source for CsvSource {
                     let key = if col_idx < headers.len() {
                         headers[col_idx].clone()
                     } else {
-                        format!("column_{col_idx}")
+                        let key = format!("column_{col_idx}");
+                        if obj.contains_key(&key) {
+                            let line = record.position().map_or(line as u64, |pos| pos.line());
+                            Err(FaucetError::Source(format!(
+                                "CSV extra field at line {line} in '{}' conflicts with header `{key}`",
+                                config.path
+                            )))?;
+                        }
+                        key
                     };
                     let value = if config.null_values.iter().any(|n| n == field) {
                         Value::Null
@@ -593,6 +601,38 @@ mod tests {
         let records = source.fetch_all().await.unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["column_2"], "extra");
+    }
+
+    #[tokio::test]
+    async fn long_flexible_row_cannot_overwrite_a_named_column() {
+        use futures::StreamExt;
+
+        let mut tmp = NamedTempFile::new().unwrap();
+        write!(tmp, "id,column_2\n1,kept\n2,NULL,extra\n").unwrap();
+        tmp.flush().unwrap();
+
+        let mut config = CsvSourceConfig::new(tmp.path().to_str().unwrap())
+            .flexible(true)
+            .with_batch_size(1);
+        config.null_values = vec!["NULL".into()];
+        let source = CsvSource::new(config);
+        let context = std::collections::HashMap::new();
+        let mut pages = source.stream_pages(&context, 1);
+        let first = pages.next().await.unwrap().unwrap();
+        assert_eq!(
+            first.records,
+            vec![serde_json::json!({"id": "1", "column_2": "kept"})]
+        );
+
+        let error = pages.next().await.unwrap().err().expect("collision");
+        assert!(matches!(error, FaucetError::Source(_)));
+        assert!(error.to_string().contains("line 3"));
+        assert!(error.to_string().contains("`column_2`"));
+        assert!(pages.next().await.is_none());
+
+        let error = source.fetch_all().await.unwrap_err();
+        assert!(matches!(error, FaucetError::Source(_)));
+        assert!(error.to_string().contains("`column_2`"));
     }
 
     #[tokio::test]

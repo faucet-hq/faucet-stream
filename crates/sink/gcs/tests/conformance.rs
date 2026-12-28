@@ -137,89 +137,87 @@ async fn visible_records(host: &str, bucket: &str, prefix: &str) -> usize {
 /// storage client's futures are deep, so the body runs on a large stack.
 #[test]
 fn conformance_declared_capabilities() {
-    faucet_conformance::block_on_large_stack(declared_capabilities());
-}
+    faucet_conformance::block_on_large_stack(async {
+        use testcontainers::core::{IntoContainerPort, WaitFor};
+        use testcontainers::{GenericImage, ImageExt};
 
-async fn declared_capabilities() {
-    use testcontainers::core::{IntoContainerPort, WaitFor};
-    use testcontainers::{GenericImage, ImageExt};
-
-    let Some(container) = faucet_conformance::containers::start_or_skip(
-        || {
-            GenericImage::new("fsouza/fake-gcs-server", "1.56.1")
-                .with_exposed_port(4443.tcp())
-                .with_wait_for(WaitFor::message_on_stderr("server started at"))
-                .with_cmd(vec![
-                    "-scheme=http".to_string(),
-                    "-public-host=0.0.0.0:4443".to_string(),
-                ])
-                .with_mount(testcontainers::core::Mount::tmpfs_mount("/storage"))
-        },
-        &faucet_conformance::containers::StartOptions::default().ready(
-            faucet_conformance::containers::ReadyProbe::http(4443, "/storage/v1/b"),
-        ),
-    )
-    .await
-    else {
-        return;
-    };
-    let port = container.get_host_port_ipv4(4443).await.expect("port");
-    let host = format!("http://127.0.0.1:{port}");
-    let bucket = "conformance";
-    reqwest::Client::new()
-        .post(format!("{host}/storage/v1/b"))
-        .json(&serde_json::json!({"name": bucket}))
-        .send()
+        let Some(container) = faucet_conformance::containers::start_or_skip(
+            || {
+                GenericImage::new("fsouza/fake-gcs-server", "1.56.1")
+                    .with_exposed_port(4443.tcp())
+                    .with_wait_for(WaitFor::message_on_stderr("server started at"))
+                    .with_cmd(vec![
+                        "-scheme=http".to_string(),
+                        "-public-host=0.0.0.0:4443".to_string(),
+                    ])
+                    .with_mount(testcontainers::core::Mount::tmpfs_mount("/storage"))
+            },
+            &faucet_conformance::containers::StartOptions::default().ready(
+                faucet_conformance::containers::ReadyProbe::http(4443, "/storage/v1/b"),
+            ),
+        )
         .await
-        .expect("create bucket");
-    let host_ref = host.as_str();
+        else {
+            return;
+        };
+        let port = container.get_host_port_ipv4(4443).await.expect("port");
+        let host = format!("http://127.0.0.1:{port}");
+        let bucket = "conformance";
+        reqwest::Client::new()
+            .post(format!("{host}/storage/v1/b"))
+            .json(&serde_json::json!({"name": bucket}))
+            .send()
+            .await
+            .expect("create bucket");
+        let host_ref = host.as_str();
 
-    let sink = GcsSink::new(
-        GcsSinkConfig::new(bucket)
-            .auth(GcsCredentials::Anonymous)
-            .storage_host(&host)
-            .prefix("cancel/"),
-    )
-    .await
-    .expect("sink");
-    faucet_conformance::assert_cancellation_flushes(&sink, || async move {
-        visible_records(host_ref, bucket, "cancel/").await
-    })
-    .await;
-    // RFC 0014: the sink runs on the object-store family driver.
-    faucet_conformance::assert_driver_declarations_truthful(&sink).await;
-    faucet_conformance::assert_driver_row_paths_agree(&sink).await;
-
-    reqwest::Client::new()
-        .post(format!(
-            "{host}/upload/storage/v1/b/{bucket}/o?uploadType=media&name=ovw%2Fout-00001.jsonl"
-        ))
-        .body("{\"id\":-1}\n{\"id\":-2}\n{\"id\":-3}\n")
-        .send()
+        let sink = GcsSink::new(
+            GcsSinkConfig::new(bucket)
+                .auth(GcsCredentials::Anonymous)
+                .storage_host(&host)
+                .prefix("cancel/"),
+        )
         .await
-        .expect("seed object");
-    let mut cfg = GcsSinkConfig::new(bucket)
-        .auth(GcsCredentials::Anonymous)
-        .storage_host(&host);
-    cfg.path = Some("ovw/out-{part}.jsonl".into());
-    cfg.write_mode = faucet_common_file::write::FileWriteMode::Overwrite;
-    let overwrite = GcsSink::new(cfg).await.expect("overwrite sink");
-    faucet_conformance::assert_overwrite_lifecycle(&overwrite, || async move {
-        visible_records(host_ref, bucket, "ovw/").await
-    })
-    .await;
+        .expect("sink");
+        faucet_conformance::assert_cancellation_flushes(&sink, || async move {
+            visible_records(host_ref, bucket, "cancel/").await
+        })
+        .await;
+        // RFC 0014: the sink runs on the object-store family driver.
+        faucet_conformance::assert_driver_declarations_truthful(&sink).await;
+        faucet_conformance::assert_driver_row_paths_agree(&sink).await;
 
-    let recorded = GcsSink::new(
-        GcsSinkConfig::new(bucket)
+        reqwest::Client::new()
+            .post(format!(
+                "{host}/upload/storage/v1/b/{bucket}/o?uploadType=media&name=ovw%2Fout-00001.jsonl"
+            ))
+            .body("{\"id\":-1}\n{\"id\":-2}\n{\"id\":-3}\n")
+            .send()
+            .await
+            .expect("seed object");
+        let mut cfg = GcsSinkConfig::new(bucket)
             .auth(GcsCredentials::Anonymous)
-            .storage_host(&host)
-            .prefix("rt/"),
-    )
-    .await
-    .expect("sink");
-    faucet_conformance::calls::assert_sink_records_roundtrips(
-        &recorded,
-        &[serde_json::json!({"id": 1})],
-    )
-    .await;
+            .storage_host(&host);
+        cfg.path = Some("ovw/out-{part}.jsonl".into());
+        cfg.write_mode = faucet_common_file::write::FileWriteMode::Overwrite;
+        let overwrite = GcsSink::new(cfg).await.expect("overwrite sink");
+        faucet_conformance::assert_overwrite_lifecycle(&overwrite, || async move {
+            visible_records(host_ref, bucket, "ovw/").await
+        })
+        .await;
+
+        let recorded = GcsSink::new(
+            GcsSinkConfig::new(bucket)
+                .auth(GcsCredentials::Anonymous)
+                .storage_host(&host)
+                .prefix("rt/"),
+        )
+        .await
+        .expect("sink");
+        faucet_conformance::calls::assert_sink_records_roundtrips(
+            &recorded,
+            &[serde_json::json!({"id": 1})],
+        )
+        .await;
+    });
 }

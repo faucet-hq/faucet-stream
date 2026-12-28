@@ -1,8 +1,8 @@
 //! S3 multipart uploads for objects written while they are encoded (#783).
 
-use crate::objects::S3Objects;
+use crate::objects::{AbortOnDrop, S3Objects};
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+use aws_sdk_s3::types::CompletedPart;
 use faucet_common_file::write::{BoxFuture, MultipartClient, MultipartUpload, content_type};
 use faucet_core::CallExt as _;
 use faucet_core::FaucetError;
@@ -40,8 +40,7 @@ impl MultipartClient for S3Parts {
             .to_string();
         Ok(Box::new(S3Upload {
             objects: o.clone(),
-            key: key.to_string(),
-            upload_id,
+            guard: o.multipart_guard(key, upload_id),
             parts: Arc::new(Mutex::new(Vec::new())),
         }))
     }
@@ -66,8 +65,7 @@ fn part_number(number: u32, key: &str) -> Result<i32, FaucetError> {
 
 struct S3Upload {
     objects: Arc<S3Objects>,
-    key: String,
-    upload_id: String,
+    guard: AbortOnDrop,
     parts: Arc<Mutex<Vec<CompletedPart>>>,
 }
 
@@ -75,8 +73,8 @@ impl MultipartUpload for S3Upload {
     fn put_part(&self, number: u32, body: Vec<u8>) -> BoxFuture<Result<(), FaucetError>> {
         let (o, key, id, parts) = (
             self.objects.clone(),
-            self.key.clone(),
-            self.upload_id.clone(),
+            self.guard.key.clone(),
+            self.guard.upload_id.clone(),
             self.parts.clone(),
         );
         Box::pin(async move {
@@ -111,35 +109,18 @@ impl MultipartUpload for S3Upload {
 
     fn complete(self: Box<Self>) -> BoxFuture<Result<(), FaucetError>> {
         Box::pin(async move {
-            let mut parts =
-                std::mem::take(&mut *self.parts.lock().unwrap_or_else(|p| p.into_inner()));
-            parts.sort_by_key(|p| p.part_number());
-            let o = &self.objects;
-            o.roundtrips.record("put");
-            o.client
-                .complete_multipart_upload()
-                .bucket(&o.bucket)
-                .key(&self.key)
-                .upload_id(&self.upload_id)
-                .multipart_upload(
-                    CompletedMultipartUpload::builder()
-                        .set_parts(Some(parts))
-                        .build(),
-                )
-                .send()
-                .within(&o.calls, "put")
-                .await?
-                .map_err(|e| o.sdk_err("complete multipart", &self.key, e))?;
-            Ok(())
+            let Self {
+                objects,
+                guard,
+                parts,
+            } = *self;
+            let parts = std::mem::take(&mut *parts.lock().unwrap_or_else(|p| p.into_inner()));
+            objects.finish_multipart(guard, Ok(parts)).await
         })
     }
 
-    fn abort(self: Box<Self>) -> BoxFuture<Result<(), FaucetError>> {
-        Box::pin(async move {
-            let o = &self.objects;
-            o.roundtrips.record("abort");
-            crate::objects::abort_multipart(&o.client, &o.bucket, &self.key, &self.upload_id).await
-        })
+    fn abort(mut self: Box<Self>) -> BoxFuture<Result<(), FaucetError>> {
+        Box::pin(async move { self.guard.abort().await })
     }
 }
 
