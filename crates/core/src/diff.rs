@@ -182,6 +182,10 @@ impl Normalizer {
         match v {
             None | Some(Value::Null) => "\u{0}null".into(),
             Some(Value::Bool(b)) => (if *b { "t" } else { "f" }).into(),
+            Some(Value::Number(n)) if self.float_tolerance == 0.0 => {
+                crate::fidelity::canonical_decimal(&n.to_string())
+                    .unwrap_or_else(|| format!("n{n}"))
+            }
             Some(Value::Number(n)) => self.canonical_number(n.as_f64(), n.as_i64(), n.as_u64()),
             Some(Value::String(s)) => self.canonical_string(s),
             Some(Value::Array(a)) => {
@@ -217,6 +221,7 @@ impl Normalizer {
     fn for_key(&self) -> Normalizer {
         Normalizer {
             numeric_strings: true,
+            float_tolerance: 0.0,
             ..self.clone()
         }
     }
@@ -286,6 +291,9 @@ impl Normalizer {
         }
         if self.numeric_strings {
             let t = s.trim();
+            if self.float_tolerance == 0.0 {
+                return crate::fidelity::canonical_decimal(t).unwrap_or_else(|| format!("s{s}"));
+            }
             if let Ok(i) = t.parse::<i64>() {
                 return format!("n{i}");
             }
@@ -714,9 +722,9 @@ pub fn diff_rows(
 /// Summary of one verification, serialisable for `--json` and the HTTP API.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VerifyReport {
-    /// Ranges compared by digest (both passes).
+    /// Completed comparisons: matching digests or completed keyed comparisons.
     pub ranges_compared: u64,
-    /// Ranges whose digests disagreed and were bisected/fetched.
+    /// Completed keyed comparisons with differences.
     pub ranges_differing: u64,
     /// Rows the source side produced across the leaf fetches.
     pub rows_fetched_source: u64,
@@ -792,6 +800,45 @@ mod tests {
 
     fn norm() -> Normalizer {
         Normalizer::default()
+    }
+
+    #[test]
+    fn exact_decimal_text_preserves_value_and_key_precision() {
+        let norm = Normalizer {
+            numeric_strings: true,
+            ..Default::default()
+        };
+        let a = json!("1.234567890123456789012");
+        let b = json!("1.234567890123456789013");
+        assert_ne!(norm.canonical(Some(&a)), norm.canonical(Some(&b)));
+        assert_eq!(
+            norm.canonical(Some(&a)),
+            norm.canonical(Some(&json!("1234567890123456789012e-21")))
+        );
+        assert_eq!(
+            norm.canonical(Some(&json!("+001.2500"))),
+            norm.canonical(Some(&json!(1.25)))
+        );
+        assert_eq!(
+            norm.canonical(Some(&json!("-0.00"))),
+            norm.canonical(Some(&json!(0)))
+        );
+
+        let key = ["id".to_owned()];
+        let source = [json!({"id": a.clone(), "amount": a})];
+        let dest = [json!({"id": a.clone(), "amount": b.clone()})];
+        let changes = diff_rows(&source, &dest, &key, None, &[], &norm);
+        assert!(
+            matches!(&changes[..], [Difference { kind: DifferenceKind::Changed { columns }, .. }] if columns == &["amount"])
+        );
+        let tolerant = Normalizer {
+            float_tolerance: 0.01,
+            ..norm
+        };
+        assert_ne!(
+            key_text(&source[0], &key, &tolerant),
+            key_text(&json!({"id": b}), &key, &tolerant)
+        );
     }
 
     #[test]

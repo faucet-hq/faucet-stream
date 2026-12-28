@@ -73,10 +73,11 @@ pub async fn run(args: VerifyArgs) -> CliResult<()> {
 /// covered everything — an incomplete verification is never a pass.
 fn verdict(outcome: &VerifyOutcome) -> CliResult<()> {
     let differences = outcome.differing_keys();
-    if differences > 0 || !outcome.report.equal() {
-        return Err(CliError::VerifyFailed {
-            differences: differences.max(1),
-        });
+    if outcome.report.truncated {
+        return Err(CliError::VerifyIncomplete { differences });
+    }
+    if differences > 0 {
+        return Err(CliError::VerifyFailed { differences });
     }
     Ok(())
 }
@@ -86,7 +87,13 @@ pub fn render_human(outcome: &VerifyOutcome) -> String {
     let r = &outcome.report;
     let mut out = String::new();
     let (missing, extra, changed, dup) = r.tally();
-    let verdict = if r.equal() { "MATCH" } else { "DIFFERENT" };
+    let verdict = if r.truncated {
+        "INCOMPLETE"
+    } else if r.equal() {
+        "MATCH"
+    } else {
+        "DIFFERENT"
+    };
     out.push_str(&format!(
         "verify [{}]: {} — {} vs {} (key {}, {} mode, {} range(s) compared, {} differing)\n",
         outcome.row,
@@ -100,10 +107,10 @@ pub fn render_human(outcome: &VerifyOutcome) -> String {
     ));
     out.push_str(&format!(
         "  digests: {}   rows fetched: {} source / {} destination\n",
-        if r.server_digests {
-            "server-side (matching ranges shipped no rows)"
-        } else {
-            "client-side"
+        match (outcome.strategy, r.server_digests) {
+            ("full", _) => "none (keyed comparison)",
+            (_, true) => "server-side (matching ranges shipped no rows)",
+            _ => "client-side",
         },
         r.rows_fetched_source,
         r.rows_fetched_dest,
@@ -114,7 +121,7 @@ pub fn render_human(outcome: &VerifyOutcome) -> String {
              {changed} changed, {dup} duplicated{}\n",
             r.differing_keys(),
             if r.truncated {
-                " (report truncated)".to_string()
+                " (scan stopped before completing the comparison)".to_string()
             } else if r.differences_found.is_some() {
                 format!(" (counts cover the first {} listed)", r.differences.len())
             } else {
@@ -180,7 +187,7 @@ mod tests {
         };
         assert!(matches!(
             verdict(&outcome(truncated, false)),
-            Err(CliError::VerifyFailed { differences: 1 })
+            Err(CliError::VerifyIncomplete { differences: 0 })
         ));
     }
 
@@ -233,8 +240,8 @@ mod tests {
             },
         ];
         let text = render_human(&outcome(report.clone(), false));
-        assert!(text.contains("DIFFERENT"), "{text}");
-        assert!(text.contains("1 missing in destination, 1 extra in destination, 1 changed, 1 duplicated (report truncated)"), "{text}");
+        assert!(text.contains("INCOMPLETE"), "{text}");
+        assert!(text.contains("1 missing in destination, 1 extra in destination, 1 changed, 1 duplicated (scan stopped before completing the comparison)"), "{text}");
         assert!(text.contains("changed: v"));
         assert!(text.contains("duplicated 2× on the source side"));
         assert!(text.contains("repaired: 2 row(s) upserted, 1 deleted"));

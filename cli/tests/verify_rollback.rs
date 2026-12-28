@@ -1127,6 +1127,178 @@ async fn verify_honours_columns_destination_key_and_limits() {
     assert!(budget.report.truncated, "{budget:?}");
 }
 
+#[tokio::test]
+async fn verify_selects_only_root_rows_with_its_own_diagnostic() {
+    let d = fresh().await;
+    let cfg = load(&config_yaml(
+        &d.src,
+        &d.dst,
+        &d.state,
+        "upsert",
+        "matrix:\n  - { id: root }\n  - { id: child, parent: root, parent_key: id }",
+    ));
+    let err = faucet_cli::verify::verify(
+        &cfg,
+        &VerifySpec::default(),
+        VerifyInputs {
+            row: Some("child".into()),
+            ..inputs()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("verify: row 'child' needs invocation context"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn verify_repair_keeps_rows_whose_transformed_keys_cross_ranges() {
+    let d = fresh().await;
+    exec(&d.src, "DELETE FROM src WHERE id > 2").await;
+    exec(&d.src, "UPDATE src SET id = 100 WHERE id = 2").await;
+    let yaml = config_yaml(&d.src, &d.dst, &d.state, "upsert", "")
+        .replace(
+            "SELECT id, name FROM src ORDER BY id",
+            "SELECT id, name, CASE WHEN id = 1 THEN 100 ELSE 1 END AS mapped_id FROM src ORDER BY id",
+        )
+        .replace(
+            "  state:\n",
+            "  transforms:\n    - { type: select, config: { fields: [mapped_id, name] } }\n    - { type: rename_field, config: { fields: { mapped_id: id } } }\n  state:\n",
+        );
+    let cfg = load(&yaml);
+    assert!(!run(&cfg).await.had_failures());
+    let out = faucet_cli::verify::verify(
+        &cfg,
+        &spec("ranges: 2\nleaf_rows: 1"),
+        VerifyInputs {
+            repair: true,
+            allow_delete: true,
+            ..inputs()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.strategy, "full");
+    assert!(out.report.equal(), "{out:?}");
+    assert_eq!(
+        rows(&d.dst).await,
+        vec![(1, "two".to_owned()), (100, "one".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn verify_checks_full_scan_keys_and_explicit_columns_before_repair() {
+    let d = fresh().await;
+    let yaml = config_yaml(&d.src, &d.dst, &d.state, "upsert", "");
+    let cfg = load(&yaml);
+    assert!(!run(&cfg).await.had_failures());
+
+    for (query, verify_spec, expected) in [
+        (
+            "SELECT id, name FROM src",
+            "columns: [typo]",
+            "comparison column \"typo\" is absent",
+        ),
+        (
+            "SELECT id, name FROM src",
+            "key: [id, missing]",
+            "source record has no usable scalar key in column \"missing\"",
+        ),
+        (
+            "SELECT id, NULL AS name FROM src",
+            "key: [id, name]",
+            "source record has no usable scalar key in column \"name\"",
+        ),
+    ] {
+        let cfg = load(&yaml.replace("SELECT id, name FROM src ORDER BY id", query));
+        let err = faucet_cli::verify::verify(
+            &cfg,
+            &spec(verify_spec),
+            VerifyInputs {
+                repair: true,
+                allow_delete: true,
+                ..inputs()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+    assert_eq!(rows(&d.dst).await.len(), 4);
+}
+
+#[tokio::test]
+async fn verify_reports_the_explicit_readback_dataset() {
+    let d = fresh().await;
+    let cfg = load(&config_yaml(&d.src, &d.dst, &d.state, "upsert", ""));
+    let out = faucet_cli::verify::verify(
+        &cfg,
+        &spec(&format!(
+            "destination: {{ type: sqlite, config: {{ database_url: \"{}\", query: \"SELECT id, name FROM src\" }} }}",
+            d.src
+        )),
+        inputs(),
+    )
+    .await
+    .unwrap();
+    assert!(out.report.equal(), "{out:?}");
+    assert!(out.destination.contains("src.db"), "{out:?}");
+    assert!(!out.destination.contains("dst.db"), "{out:?}");
+}
+
+#[cfg(feature = "contract")]
+#[tokio::test]
+async fn verify_compares_contract_survivors_without_writing_the_dlq() {
+    let d = fresh().await;
+    let dlq = d.state.with_file_name("rejected.jsonl");
+    let yaml = config_yaml(&d.src, &d.dst, &d.state, "upsert", "").replace(
+        "  state:\n",
+        &format!(
+            r#"  contract:
+    version: "1"
+    on_breach: quarantine
+    fields:
+      - {{ name: name, type: string, required: true, min_length: 4 }}
+  dlq:
+    sink: {{ type: jsonl, config: {{ path: "{}" }} }}
+  state:
+"#,
+            dlq.display()
+        ),
+    );
+    let cfg = load(&yaml);
+    assert!(!run(&cfg).await.had_failures());
+    assert_eq!(rows(&d.dst).await.len(), 2);
+    let rejected = std::fs::read(&dlq).unwrap();
+    let out = faucet_cli::verify::verify(&cfg, &VerifySpec::default(), inputs())
+        .await
+        .unwrap();
+    assert!(out.report.equal(), "{out:?}");
+    assert_eq!(out.report.ranges_compared, 1);
+    assert_eq!(std::fs::read(dlq).unwrap(), rejected);
+}
+
+#[tokio::test]
+async fn verify_budget_cut_before_a_full_comparison_counts_no_ranges() {
+    let d = fresh().await;
+    let cfg = load(&config_yaml(&d.src, &d.dst, &d.state, "upsert", ""));
+    assert!(!run(&cfg).await.had_failures());
+    let out = faucet_cli::verify::verify(
+        &cfg,
+        &spec("key: [id, name]\nmax_rows_scanned: 5"),
+        inputs(),
+    )
+    .await
+    .unwrap();
+    assert!(out.report.truncated);
+    assert_eq!(out.report.ranges_compared, 0);
+    assert_eq!(out.report.ranges_differing, 0);
+    assert_eq!(out.report.differing_keys(), 0);
+}
+
 /// Masking is applied to the source side, so a deterministic mask matches
 /// what the pipeline wrote instead of being reported as drift.
 #[tokio::test]

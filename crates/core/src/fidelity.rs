@@ -171,6 +171,23 @@ fn parse_decimal(text: &str) -> Option<(bool, String, i64)> {
     Some((neg, digits, scale))
 }
 
+pub(crate) fn canonical_decimal(text: &str) -> Option<String> {
+    let (negative, digits, scale) = parse_decimal(text)?;
+    if digits.is_empty() {
+        return Some("n0".to_owned());
+    }
+    let significant = digits.trim_end_matches('0');
+    let exponent = (digits.len() - significant.len()) as i128 - i128::from(scale);
+    let sign = if negative { "-" } else { "" };
+    if let Ok(zeros) = usize::try_from(exponent)
+        && zeros.saturating_add(significant.len()) <= 20
+    {
+        Some(format!("n{sign}{significant}{:0<zeros$}", ""))
+    } else {
+        Some(format!("n{sign}{significant}e{exponent}"))
+    }
+}
+
 /// Positional text of `digits × 10^-scale`, keeping the scale's trailing
 /// zeros; `None` when it would be longer than [`MAX_DECIMAL_DIGITS`].
 fn render_decimal(negative: bool, digits: &str, scale: i64) -> Option<String> {
