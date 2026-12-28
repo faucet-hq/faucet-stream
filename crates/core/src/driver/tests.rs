@@ -406,6 +406,43 @@ async fn a_per_row_write_that_loses_rows_fails_the_page() {
     assert!(err.to_string().contains("row 4"), "{err}");
 }
 
+struct DuplicateFailures;
+
+#[async_trait]
+impl SinkDriver for DuplicateFailures {
+    fn connector_name(&self) -> &'static str {
+        "duplicate_failures"
+    }
+
+    async fn write(
+        &self,
+        _: &CallSlot,
+        _: &[Value],
+        _: RowPolicy,
+    ) -> Result<PageWrite, FaucetError> {
+        Ok(PageWrite::accepted(1).with_failures(vec![
+            (1, FaucetError::Sink("row refused".into())),
+            (1, FaucetError::Sink("row refused again".into())),
+        ]))
+    }
+}
+
+#[tokio::test]
+async fn duplicate_failure_indexes_fail_the_page() {
+    let err = DriverSink::new(DuplicateFailures)
+        .write_batch_partial(&[json!(1), json!(2), json!(3)])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FaucetError::Sink(ref message)
+                if message == "sink driver 'duplicate_failures' reported row 1 failed more than once"
+        ),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn the_overwrite_lifecycle_runs_on_the_staging_primitives() {
     let sink = DriverSink::new(Full::overwriting());
