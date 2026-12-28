@@ -3,7 +3,7 @@
 use crate::config::{GcsFileFormat, GcsSourceConfig};
 use async_trait::async_trait;
 use faucet_common_gcs::{build_storage, build_storage_control};
-use faucet_core::file_format::JsonLineError;
+use faucet_core::file_format::{JsonLineError, json_lines};
 use faucet_core::shard::{HashShard, ShardSpec, parse_hash_shard, plan_hash_shards};
 use faucet_core::{FaucetError, Stream, StreamPage};
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -12,6 +12,8 @@ use google_cloud_storage::client::{Storage, StorageControl};
 use serde_json::Value;
 use std::pin::Pin;
 use std::sync::Mutex;
+
+type ObjectReader = Pin<Box<dyn tokio::io::AsyncBufRead + Send + Unpin>>;
 
 /// One object's payload, fetched in the shape its `file_format` decodes from.
 ///
@@ -22,7 +24,7 @@ use std::sync::Mutex;
 /// still streams line-by-line at O(batch) memory — while the whole-object
 /// formats hold at most `concurrency` bodies at once.
 enum Fetched {
-    Lines(Pin<Box<dyn tokio::io::AsyncBufRead + Send + Unpin>>),
+    Lines(ObjectReader),
     RawText(String),
     JsonArray(String),
     /// A Parquet object being read row group at a time over byte ranges — the
@@ -126,6 +128,10 @@ impl GcsSource {
         &self,
         prefix_override: Option<&str>,
     ) -> Result<Vec<String>, FaucetError> {
+        if self.config.max_objects == Some(0) {
+            return Ok(Vec::new());
+        }
+
         if let Some(ref keys) = self.config.object_keys {
             return Ok(self.shard_filter(cap_keys(keys.clone(), self.config.max_objects)));
         }
@@ -175,10 +181,7 @@ impl GcsSource {
     /// Fetch one object in the shape its configured `file_format` needs.
     async fn fetch(&self, key: &str) -> Result<Fetched, FaucetError> {
         Ok(match self.config.file_format {
-            GcsFileFormat::JsonLines if self.config.verify_checksum => Fetched::Lines(Box::pin(
-                std::io::Cursor::new(self.read_object_all(key).await?),
-            )),
-            GcsFileFormat::JsonLines => Fetched::Lines(self.open_object_reader(key).await?),
+            GcsFileFormat::JsonLines => Fetched::Lines(self.open_json_lines_reader(key).await?),
             GcsFileFormat::RawText => Fetched::RawText(self.read_object_text(key).await?),
             GcsFileFormat::JsonArray => Fetched::JsonArray(self.read_object_text(key).await?),
             #[cfg(feature = "arrow")]
@@ -387,14 +390,21 @@ impl GcsSource {
             .await
     }
 
+    async fn open_json_lines_reader(&self, key: &str) -> Result<ObjectReader, FaucetError> {
+        if self.config.verify_checksum {
+            Ok(Box::pin(std::io::Cursor::new(
+                self.read_object_all(key).await?,
+            )))
+        } else {
+            self.open_object_reader(key).await
+        }
+    }
+
     /// Open a GCS object as an `AsyncBufRead` over its body so callers can
     /// decode line-by-line without buffering the entire object.
     ///
     /// Requires the `unstable-stream` feature on `google-cloud-storage`.
-    async fn open_object_reader(
-        &self,
-        key: &str,
-    ) -> Result<std::pin::Pin<Box<dyn tokio::io::AsyncBufRead + Send + Unpin>>, FaucetError> {
+    async fn open_object_reader(&self, key: &str) -> Result<ObjectReader, FaucetError> {
         self.roundtrips.record("get");
         let resume = faucet_common_gcs::BodyResume::new(
             self.config.body_resume_attempts,
@@ -519,14 +529,34 @@ impl GcsSource {
     }
 }
 
-/// The shared-format decoders run at fetch time, not through the text parser.
-#[cfg(any(
-    feature = "file-format-csv",
-    feature = "file-format-xml",
-    feature = "file-format-excel",
-    feature = "file-format-avro",
-    feature = "file-format-orc"
-))]
+async fn collect_json_lines(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    key: &str,
+    max: u64,
+) -> Result<Vec<Value>, FaucetError> {
+    let mut lines = json_lines(reader, max);
+    let mut records = Vec::new();
+    while let Some(value) = lines
+        .next_value()
+        .await
+        .map_err(|e| json_line_error(key, e))?
+    {
+        records.push(value);
+    }
+    Ok(records)
+}
+
+fn json_line_error(key: &str, error: JsonLineError) -> FaucetError {
+    match error {
+        JsonLineError::Parse { line, error } => FaucetError::Source(format!(
+            "GCS JSON parse error in '{key}' at line {line}: {error}"
+        )),
+        JsonLineError::Read(error) => {
+            FaucetError::Source(format!("GCS read body error for key '{key}': {error}"))
+        }
+    }
+}
+
 fn shared_format_via_text(key: &str, format: &str) -> FaucetError {
     FaucetError::Source(format!(
         "GCS {format} object '{key}' reached the text parser (internal error: {format} is \
@@ -545,23 +575,7 @@ pub(crate) fn parse_file_content(
     text: &str,
 ) -> Result<Vec<Value>, FaucetError> {
     match format {
-        GcsFileFormat::JsonLines => {
-            let mut records = Vec::new();
-            for (line_num, line) in text.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let value: Value = faucet_core::fidelity::from_str(trimmed).map_err(|e| {
-                    FaucetError::Source(format!(
-                        "GCS JSON parse error in '{key}' at line {}: {e}",
-                        line_num + 1
-                    ))
-                })?;
-                records.push(value);
-            }
-            Ok(records)
-        }
+        GcsFileFormat::JsonLines => Err(shared_format_via_text(key, "JSON Lines")),
         GcsFileFormat::JsonArray => {
             let value: Value = faucet_core::fidelity::from_str(text).map_err(|e| {
                 FaucetError::Source(format!("GCS JSON parse error in '{key}': {e}"))
@@ -638,85 +652,11 @@ fn decode_parquet_bytes(
     faucet_core::file_format::parquet_io::read_bytes(data, opts, 0, key)
 }
 
-#[async_trait]
-impl faucet_core::Source for GcsSource {
-    fn set_roundtrip_recorder(
-        &self,
-        recorder: std::sync::Arc<faucet_core::observability::RoundtripRecorder>,
-    ) {
-        self.roundtrips.install(recorder.clone());
-        self.calls.install_recorder(recorder);
-    }
-
-    fn set_call_context(&self, ctx: faucet_core::CallContext) {
-        self.calls.install(ctx);
-    }
-    async fn fetch_with_context(
-        &self,
-        context: &std::collections::HashMap<String, Value>,
-    ) -> Result<Vec<Value>, FaucetError> {
-        // CSV, XML and Excel decode in the page stream, and Avro / ORC decode
-        // in listing order against the first object's schema.
-        if self.decodes_in_stream() {
-            let mut out = Vec::new();
-            let mut pages = self.stream_pages(context, 0);
-            while let Some(page) = pages.next().await {
-                out.extend(page?.records);
-            }
-            return Ok(out);
-        }
-        let substituted_prefix: Option<String> = if !context.is_empty() {
-            self.config
-                .prefix
-                .as_ref()
-                .map(|p| faucet_core::util::substitute_context(p, context))
-        } else {
-            None
-        };
-
-        let keys = self
-            .list_object_names(substituted_prefix.as_deref())
-            .await?;
-        tracing::info!(
-            bucket = %self.config.bucket,
-            objects = keys.len(),
-            "Listed GCS objects",
-        );
-
-        let concurrency = self.config.concurrency.max(1);
-        let results: Vec<Vec<Value>> = stream::iter(keys)
-            .map(|key| async move {
-                #[cfg(feature = "arrow")]
-                if matches!(self.config.file_format, GcsFileFormat::Parquet) {
-                    let (_schema, batches) = self.read_object_parquet(&key).await?;
-                    let mut records = Vec::new();
-                    for batch in &batches {
-                        records.extend(faucet_core::columnar::record_batch_to_values(batch)?);
-                    }
-                    tracing::debug!(key = %key, records = records.len(), "Read GCS parquet object");
-                    return Ok::<Vec<Value>, FaucetError>(records);
-                }
-                let text = self.read_object_text(&key).await?;
-                let records = self.parse_content(&key, &text)?;
-                tracing::debug!(key = %key, records = records.len(), "Read GCS object");
-                Ok::<Vec<Value>, FaucetError>(records)
-            })
-            .buffer_unordered(concurrency)
-            .try_collect()
-            .await?;
-
-        let all_records: Vec<Value> = results.into_iter().flatten().collect();
-        tracing::info!(total_records = all_records.len(), "GCS fetch complete");
-        Ok(all_records)
-    }
-
-    /// Stream records from listed GCS objects without buffering the full
-    /// scan. Mirrors `S3Source::stream_pages` — see that implementation
-    /// for the per-format reasoning.
-    fn stream_pages<'a>(
+impl GcsSource {
+    fn pages<'a>(
         &'a self,
         context: &'a std::collections::HashMap<String, Value>,
-        _batch_size: usize,
+        _whole_container: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
         let batch_size = self.config.batch_size;
 
@@ -757,6 +697,8 @@ impl faucet_core::Source for GcsSource {
                 .buffered(concurrency);
             #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
             let mut container = self.container_decoder()?;
+            #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
+            let mut page_budget = faucet_core::file_format::DecodeBudget::new(self.config.decoded_bytes_limit());
 
             while let Some((key, payload)) = fetched.next().await {
                 let key = &key;
@@ -764,9 +706,34 @@ impl faucet_core::Source for GcsSource {
                 #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
                 let payload = match payload {
                     Fetched::Container(bytes) => {
-                        let (d, rows) = container
+                        let decoder = container
                             .take()
-                            .expect("a container object implies a container format")
+                            .expect("a container payload implies a container format");
+                        if !_whole_container && batch_size != 0 {
+                            let mut read = decoder.records_offloaded(
+                                key.to_string(),
+                                faucet_core::FileInput::Bytes(bytes),
+                                batch_size,
+                            );
+                            while let Some(rows) = read.next_chunk().await {
+                                for row in rows {
+                                    page_budget.charge_value(&row, "a container row page")?;
+                                    buffer.push(row);
+                                    if buffer.len() == batch_size {
+                                        let records = std::mem::replace(
+                                            &mut buffer,
+                                            Vec::with_capacity(initial_capacity),
+                                        );
+                                        page_budget.reset();
+                                        total += records.len();
+                                        yield StreamPage { records, bookmark: None };
+                                    }
+                                }
+                            }
+                            container = Some(read.finish().await?);
+                            continue;
+                        }
+                        let (d, rows) = decoder
                             .decode_all_offloaded(key.to_string(), faucet_core::FileInput::Bytes(bytes))
                             .await?;
                         container = Some(d);
@@ -779,15 +746,8 @@ impl faucet_core::Source for GcsSource {
                         // One line is bounded by `max_object_bytes`, so an
                         // object with no newline fails instead of being
                         // buffered whole.
-                        let mut lines = faucet_core::file_format::json_lines(reader, self.config.max_object_bytes);
-                        while let Some(value) = lines.next_value().await.map_err(|e| match e {
-                            JsonLineError::Parse { line: line_num, error: e } => FaucetError::Source(format!(
-                                "GCS JSON parse error in '{key}' at line {line_num}: {e}",
-                            )),
-                            JsonLineError::Read(e) => FaucetError::Source(format!(
-                                "GCS read body error for key '{key}': {e}"
-                            )),
-                        })? {
+                        let mut lines = json_lines(reader, self.config.max_object_bytes);
+                        while let Some(value) = lines.next_value().await.map_err(|e| json_line_error(key, e))? {
                             buffer.push(value);
                             if batch_size != 0 && buffer.len() >= chunk {
                                 let page = std::mem::replace(
@@ -960,6 +920,95 @@ impl faucet_core::Source for GcsSource {
             );
         })
     }
+}
+
+#[async_trait]
+impl faucet_core::Source for GcsSource {
+    fn set_roundtrip_recorder(
+        &self,
+        recorder: std::sync::Arc<faucet_core::observability::RoundtripRecorder>,
+    ) {
+        self.roundtrips.install(recorder.clone());
+        self.calls.install_recorder(recorder);
+    }
+
+    fn set_call_context(&self, ctx: faucet_core::CallContext) {
+        self.calls.install(ctx);
+    }
+    async fn fetch_with_context(
+        &self,
+        context: &std::collections::HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        // CSV, XML and Excel decode in the page stream, and Avro / ORC decode
+        // in listing order against the first object's schema.
+        if self.decodes_in_stream() {
+            let mut out = Vec::new();
+            let mut pages = self.pages(context, true);
+            while let Some(page) = pages.next().await {
+                out.extend(page?.records);
+            }
+            return Ok(out);
+        }
+        let substituted_prefix: Option<String> = if !context.is_empty() {
+            self.config
+                .prefix
+                .as_ref()
+                .map(|p| faucet_core::util::substitute_context(p, context))
+        } else {
+            None
+        };
+
+        let keys = self
+            .list_object_names(substituted_prefix.as_deref())
+            .await?;
+        tracing::info!(
+            bucket = %self.config.bucket,
+            objects = keys.len(),
+            "Listed GCS objects",
+        );
+
+        let concurrency = self.config.concurrency.max(1);
+        let results: Vec<Vec<Value>> = stream::iter(keys)
+            .map(|key| async move {
+                #[cfg(feature = "arrow")]
+                if matches!(self.config.file_format, GcsFileFormat::Parquet) {
+                    let (_schema, batches) = self.read_object_parquet(&key).await?;
+                    let mut records = Vec::new();
+                    for batch in &batches {
+                        records.extend(faucet_core::columnar::record_batch_to_values(batch)?);
+                    }
+                    tracing::debug!(key = %key, records = records.len(), "Read GCS parquet object");
+                    return Ok::<Vec<Value>, FaucetError>(records);
+                }
+                let records = if matches!(self.config.file_format, GcsFileFormat::JsonLines) {
+                    let reader = self.open_json_lines_reader(&key).await?;
+                    collect_json_lines(reader, &key, self.config.max_object_bytes).await?
+                } else {
+                    let text = self.read_object_text(&key).await?;
+                    self.parse_content(&key, &text)?
+                };
+                tracing::debug!(key = %key, records = records.len(), "Read GCS object");
+                Ok::<Vec<Value>, FaucetError>(records)
+            })
+            .buffer_unordered(concurrency)
+            .try_collect()
+            .await?;
+
+        let all_records: Vec<Value> = results.into_iter().flatten().collect();
+        tracing::info!(total_records = all_records.len(), "GCS fetch complete");
+        Ok(all_records)
+    }
+
+    /// Stream records from listed GCS objects without buffering the full
+    /// scan. Mirrors `S3Source::stream_pages` — see that implementation
+    /// for the per-format reasoning.
+    fn stream_pages<'a>(
+        &'a self,
+        context: &'a std::collections::HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
+        self.pages(context, false)
+    }
 
     /// The GCS source advertises the columnar fast path **only** when
     /// configured for the [`Parquet`](GcsFileFormat::Parquet) format — the
@@ -996,7 +1045,7 @@ impl faucet_core::Source for GcsSource {
                 ))?;
             }
             #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
-            let mut container = self.container_decoder()?;
+            let container = self.container_decoder()?;
 
             let substituted_prefix: Option<String> = if !context.is_empty() {
                 self.config
@@ -1013,6 +1062,28 @@ impl faucet_core::Source for GcsSource {
                 objects = keys.len(),
                 "Listed GCS objects (columnar stream)",
             );
+
+            #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
+            if let Some(decoder) = container {
+                let objects = keys.len();
+                let mut pages = faucet_core::file_format::container::columnar_pages(
+                    keys,
+                    self.config.concurrency,
+                    decoder,
+                    self.config.batch_size,
+                    |key| async move { self.read_object_all(&key).await },
+                );
+                let mut total_pages = 0;
+                let mut total_records = 0;
+                while let Some(page) = pages.next().await {
+                    let page = page?;
+                    total_pages += 1;
+                    total_records += page.num_rows();
+                    yield page;
+                }
+                tracing::info!(pages = total_pages, total_records, objects, "GCS source columnar stream complete");
+                return;
+            }
 
             let mut reference: Option<arrow::datatypes::SchemaRef> = None;
             let mut total_records = 0usize;
@@ -1038,20 +1109,6 @@ impl faucet_core::Source for GcsSource {
                     Fetched::Parquet(data) => {
                         let (schema, batches) = Self::decode_parquet(data, key, &self.config.parquet).await?;
                         check_schema(&mut reference, &schema, key)?;
-                        pending = batches;
-                    }
-                    #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
-                    Fetched::Container(bytes) => {
-                        let (d, batches) = container
-                            .take()
-                            .expect("a container object implies a container format")
-                            .decode_batches_offloaded(
-                                key.to_string(),
-                                faucet_core::FileInput::Bytes(bytes),
-                                self.config.batch_size,
-                            )
-                            .await?;
-                        container = Some(d);
                         pending = batches;
                     }
                     _ => Err(FaucetError::Source(format!(
@@ -1276,29 +1333,25 @@ mod tests {
         assert_eq!(value_type_name(&json!({"k": 1})), "object");
     }
 
-    #[test]
-    fn parse_json_lines() {
-        let r =
-            parse_file_content(&GcsFileFormat::JsonLines, "t", "{\"id\":1}\n{\"id\":2}\n").unwrap();
+    #[tokio::test]
+    async fn parse_json_lines() {
+        let body: &[u8] = b"{\"id\":1}\n{\"id\":2}\n";
+        let r = collect_json_lines(body, "t", 64).await.unwrap();
         assert_eq!(r.len(), 2);
         assert_eq!(r[0]["id"], 1);
     }
 
-    #[test]
-    fn parse_json_lines_skips_blanks() {
-        let r = parse_file_content(
-            &GcsFileFormat::JsonLines,
-            "t",
-            "{\"id\":1}\n\n{\"id\":2}\n\n",
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn parse_json_lines_skips_blanks() {
+        let body: &[u8] = b"{\"id\":1}\n\n{\"id\":2}\n\n";
+        let r = collect_json_lines(body, "t", 64).await.unwrap();
         assert_eq!(r.len(), 2);
     }
 
-    #[test]
-    fn parse_json_lines_reports_line_number() {
-        let err = parse_file_content(&GcsFileFormat::JsonLines, "t", "{\"id\":1}\nbad-line\n")
-            .unwrap_err();
+    #[tokio::test]
+    async fn parse_json_lines_reports_line_number() {
+        let body: &[u8] = b"{\"id\":1}\nbad-line\n";
+        let err = collect_json_lines(body, "t", 64).await.unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("line 2"), "unexpected: {msg}");
     }

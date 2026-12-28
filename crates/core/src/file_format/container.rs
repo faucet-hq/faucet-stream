@@ -125,12 +125,50 @@ impl ContainerDecoder {
         name: String,
         input: FileInput,
     ) -> Result<(Self, Vec<Value>), FaucetError> {
+        let counter = crate::fidelity::NonFiniteCounter::current();
         tokio::task::spawn_blocking(move || {
-            let rows = self.decode_all(&name, input)?;
-            Ok((self, rows))
+            crate::fidelity::propagate(&counter, || {
+                let rows = self.decode_all(&name, input)?;
+                Ok((self, rows))
+            })
         })
         .await
         .map_err(|e| FaucetError::Source(format!("container decode task failed: {e}")))?
+    }
+
+    /// Decode one input on a blocking thread with a two-chunk output queue.
+    /// Drain the output and finish the read before decoding the next input.
+    pub fn records_offloaded(
+        self,
+        name: String,
+        input: FileInput,
+        chunk: usize,
+    ) -> ContainerRead<Vec<Value>> {
+        self.spawn_decode(move |decoder, send| decoder.records(&name, input, chunk, send))
+    }
+
+    fn spawn_decode<T: Send + 'static>(
+        mut self,
+        work: impl FnOnce(
+            &mut Self,
+            &mut dyn FnMut(T) -> Result<(), FaucetError>,
+        ) -> Result<(), FaucetError>
+        + Send
+        + 'static,
+    ) -> ContainerRead<T> {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let counter = crate::fidelity::NonFiniteCounter::current();
+        let task = tokio::task::spawn_blocking(move || {
+            crate::fidelity::propagate(&counter, || {
+                work(&mut self, &mut |item| {
+                    tx.blocking_send(item).map_err(|_| {
+                        FaucetError::Source("container decode consumer went away".into())
+                    })
+                })?;
+                Ok(self)
+            })
+        });
+        ContainerRead { rx, task }
     }
 
     /// [`decode_batches`](Self::decode_batches) on a blocking thread.
@@ -255,7 +293,17 @@ impl ContainerDecoder {
                 Ok(arrow.expect("finish_avro succeeded only on Ok"))
             }
             #[cfg(feature = "file-format-orc")]
-            FileFormat::Orc => self.orc_read(name, input, batch_size, f),
+            FileFormat::Orc => {
+                let mut budget = super::DecodeBudget::new(self.max_decoded_bytes);
+                self.orc_read(name, input, batch_size, &mut |batch| {
+                    budget.reset();
+                    budget.charge(
+                        crate::columnar::batch_slice_bytes(&batch),
+                        "an orc Arrow batch",
+                    )?;
+                    f(batch)
+                })
+            }
             _ => unreachable!("rejected in new()"),
         }
     }
@@ -343,6 +391,28 @@ impl ContainerDecoder {
     }
 }
 
+/// Output and completion of a single blocking container decode.
+pub struct ContainerRead<T> {
+    rx: tokio::sync::mpsc::Receiver<T>,
+    task: tokio::task::JoinHandle<Result<ContainerDecoder, FaucetError>>,
+}
+
+impl<T> ContainerRead<T> {
+    /// Read the next chunk. After the channel closes, call [`Self::finish`]
+    /// to check for decode errors and recover the decoder.
+    pub async fn next_chunk(&mut self) -> Option<T> {
+        self.rx.recv().await
+    }
+
+    /// Join the worker and return the decoder on success.
+    pub async fn finish(self) -> Result<ContainerDecoder, FaucetError> {
+        drop(self.rx);
+        self.task
+            .await
+            .map_err(|e| FaucetError::Source(format!("container decode task failed: {e}")))?
+    }
+}
+
 /// The columnar page stream for a list of container objects: fetch each with
 /// an ordered `concurrency`-wide look-ahead, decode in listing order, and
 /// yield one [`ColumnarPage`](crate::columnar::ColumnarPage) per non-empty
@@ -372,13 +442,16 @@ where
             })
             .buffered(concurrency.max(1));
         while let Some((name, body)) = fetched.next().await {
-            let (d, batches) = decoder
-                .decode_batches_offloaded(name, FileInput::Bytes(body?), batch_size)
-                .await?;
-            decoder = d;
-            for batch in batches {
-                yield crate::columnar::ColumnarPage::new(batch, None);
+            let input = FileInput::Bytes(body?);
+            let mut read = decoder.spawn_decode(move |decoder, send| {
+                decoder.batches(&name, input, batch_size, send).map(|_| ())
+            });
+            while let Some(batch) = read.next_chunk().await {
+                if batch.num_rows() != 0 {
+                    yield crate::columnar::ColumnarPage::new(batch, None);
+                }
             }
+            decoder = read.finish().await?;
         }
     })
 }
@@ -555,13 +628,13 @@ mod tests {
         .collect()
         .await;
         assert_eq!(pages.len(), 4);
-        assert_eq!(
-            pages[..3]
-                .iter()
-                .map(|p| p.as_ref().unwrap().num_rows())
-                .sum::<usize>(),
-            3
-        );
+        let rows: Vec<_> = pages[..3]
+            .iter()
+            .flat_map(|page| {
+                crate::columnar::record_batch_to_values(&page.as_ref().unwrap().batch).unwrap()
+            })
+            .collect();
+        assert_eq!(rows, [json!({"id": 1}), json!({"id": 2}), json!({"id": 3})]);
         assert!(pages[3].as_ref().is_err());
     }
 
@@ -587,6 +660,151 @@ mod tests {
             .await
             .expect_err("anchored on a");
         assert!(err.to_string().contains("`z`"), "{err}");
+    }
+
+    #[cfg(feature = "file-format-orc")]
+    #[tokio::test]
+    async fn columnar_orc_zero_batch_size_budgets_natural_batches() {
+        use futures::StreamExt as _;
+        const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/orc/zones.orc");
+        let mut opts = FormatOptions::default();
+        opts.orc.columns = Some(vec!["id".into()]);
+        for limit in [8191, 8192] {
+            let decoder = ContainerDecoder::new(FileFormat::Orc, &opts)
+                .unwrap()
+                .with_max_decoded_bytes(limit);
+            let mut pages = columnar_pages(vec!["zones.orc".into()], 1, decoder, 0, |_| async {
+                Ok(FIXTURE.to_vec())
+            });
+            if limit == 8191 {
+                let err = pages.next().await.unwrap().unwrap_err().to_string();
+                assert!(
+                    err.contains("zones.orc") && err.contains("max_decoded_bytes"),
+                    "{err}"
+                );
+            } else {
+                for _ in 0..2 {
+                    assert_eq!(pages.next().await.unwrap().unwrap().num_rows(), 1024);
+                }
+            }
+            assert!(pages.next().await.is_none());
+        }
+    }
+
+    #[cfg(feature = "file-format-orc")]
+    #[tokio::test]
+    async fn container_worker_delivers_while_decoding_and_stops_on_drop() {
+        const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/orc/zones.orc");
+        let mut opts = FormatOptions::default();
+        opts.orc.columns = Some(vec!["id".into()]);
+        let d = ContainerDecoder::new(FileFormat::Orc, &opts).unwrap();
+        let input = FileInput::Bytes(FIXTURE.to_vec());
+        let (queued, blocked) = tokio::sync::oneshot::channel();
+        let mut read = d.spawn_decode(move |decoder, send| {
+            let mut queued = Some(queued);
+            let mut count = 0;
+            decoder.records("zones.orc", input, 1, &mut |rows| {
+                count += 1;
+                if count == 3 {
+                    queued.take().unwrap().send(()).unwrap();
+                }
+                send(rows)
+            })
+        });
+        let timeout = std::time::Duration::from_secs(10);
+        tokio::time::timeout(timeout, blocked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!read.task.is_finished());
+        assert_eq!(
+            read.next_chunk().await.unwrap(),
+            vec![serde_json::json!({"id": 0})]
+        );
+        let ContainerRead { rx, task } = read;
+        drop(rx);
+        let err = tokio::time::timeout(timeout, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("decode consumer went away"),
+            "{err}"
+        );
+    }
+
+    #[cfg(feature = "file-format-orc")]
+    #[tokio::test]
+    async fn container_worker_reports_a_late_budget_error_and_keeps_whole_object_mode() {
+        const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/orc/people.orc");
+        let input = || FileInput::Bytes(FIXTURE.to_vec());
+        let decoder = |limit| {
+            let mut opts = FormatOptions::default();
+            opts.orc.columns = Some(vec!["name".into()]);
+            ContainerDecoder::new(FileFormat::Orc, &opts)
+                .unwrap()
+                .with_max_decoded_bytes(limit)
+        };
+        let rows = decoder(u64::MAX).decode_all("people.orc", input()).unwrap();
+        let first_size = super::super::budget::decoded_size(&rows[0]);
+        let mut read = decoder(first_size).records_offloaded("people.orc".into(), input(), 1);
+        assert_eq!(read.next_chunk().await.unwrap(), vec![rows[0].clone()]);
+        assert!(read.next_chunk().await.is_none());
+        let err = read.finish().await.unwrap_err().to_string();
+        assert!(
+            err.contains("people.orc") && err.contains("max_decoded_bytes"),
+            "{err}"
+        );
+
+        let max_row = rows
+            .iter()
+            .map(super::super::budget::decoded_size)
+            .max()
+            .unwrap();
+        let (_, whole) = decoder(u64::MAX)
+            .decode_all_offloaded("people.orc".into(), input())
+            .await
+            .unwrap();
+        assert_eq!(whole, rows);
+        let err = decoder(max_row)
+            .decode_all_offloaded("people.orc".into(), input())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("max_decoded_bytes"), "{err}");
+    }
+
+    #[cfg(feature = "file-format-avro")]
+    #[tokio::test]
+    async fn container_worker_counts_non_finite_values_in_the_calling_run() {
+        use apache_avro::{Schema, Writer, types::Value as AvroValue};
+        let schema = Schema::parse_str(
+            r#"{"type":"record","name":"Reading","fields":[{"name":"value","type":"double"}]}"#,
+        )
+        .unwrap();
+        let mut writer = Writer::new(&schema, Vec::new()).unwrap();
+        writer
+            .append_value(AvroValue::Record(vec![(
+                "value".into(),
+                AvroValue::Double(f64::NAN),
+            )]))
+            .unwrap();
+        let input = FileInput::Bytes(writer.into_inner().unwrap());
+        let counter = crate::fidelity::NonFiniteCounter::new();
+        counter
+            .scope(async {
+                let mut read = ContainerDecoder::new(FileFormat::Avro, &FormatOptions::default())
+                    .unwrap()
+                    .records_offloaded("reading.avro".into(), input, 1);
+                assert_eq!(
+                    read.next_chunk().await.unwrap(),
+                    vec![json!({"value": null})]
+                );
+                assert!(read.next_chunk().await.is_none());
+                read.finish().await.unwrap();
+            })
+            .await;
+        assert_eq!(counter.count(), 1);
     }
 
     #[test]

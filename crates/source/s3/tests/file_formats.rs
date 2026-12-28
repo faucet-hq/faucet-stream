@@ -1,6 +1,6 @@
 //! Read the shared file formats out of a real S3-compatible endpoint (#604).
 //!
-//! `fetch_decoded` is the whole-object path: CSV, XML and Excel are read in
+//! `read_object_decoded` is the whole-object path: CSV, XML and Excel are read in
 //! one piece and decoded through `faucet_core::file_format` before the page
 //! loop chunks them. A unit test of the decoder says nothing about whether
 //! the object body reaches it, which is what these cover.
@@ -310,7 +310,7 @@ mod containers {
         cfg.orc = OrcOptions {
             columns: Some(vec!["id".into(), "name".into()]),
         };
-        let src = build_source(&endpoint, cfg).await;
+        let src = build_source(&endpoint, cfg.with_batch_size(1)).await;
         let rows = drain(&src).await;
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2], json!({"id": 3, "name": "grace"}));

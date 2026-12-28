@@ -259,7 +259,9 @@ mod containers {
         cfg.orc = OrcOptions {
             columns: Some(vec!["name".into()]),
         };
-        let src = AzureBlobSource::new(cfg).await.expect("source");
+        let src = AzureBlobSource::new(cfg.with_batch_size(1))
+            .await
+            .expect("source");
         assert_eq!(drain(&src).await[0], json!({"name": "ada"}));
         assert_eq!(columnar_rows(&src).await, Ok(3));
 

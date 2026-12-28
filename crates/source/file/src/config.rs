@@ -109,10 +109,11 @@ pub struct FileSourceConfig {
     /// Default 2 GiB.
     #[serde(default = "default_max_object_bytes")]
     pub max_object_bytes: u64,
-    /// Most bytes one object may decode to in memory where a format can
-    /// expand past its input: an Avro file's records (per batch where the file
-    /// streams), an Excel workbook's parts and shared strings. A file past it
-    /// fails with an error instead of exhausting memory. Default 64 ×
+    /// Decoded-size limit in bytes. Avro and ORC row decoders check each
+    /// decoded chunk, or the whole file with `batch_size: 0`. Avro Arrow checks
+    /// decoded records before conversion. ORC Arrow checks each projected
+    /// batch's buffers, including natural batches at `batch_size: 0`. Excel
+    /// checks workbook parts and shared strings. Default 64 ×
     /// `max_object_bytes`, at most 16 GiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_decoded_bytes: Option<u64>,

@@ -200,7 +200,7 @@ mod containers {
         cfg.orc = OrcOptions {
             columns: Some(vec!["id".into()]),
         };
-        let orc = SftpSource::new(cfg).expect("config");
+        let orc = SftpSource::new(cfg.with_batch_size(1)).expect("config");
         assert_eq!(drain(&orc).await[1], json!({"id": 2}));
         assert_eq!(columnar(&orc).await, Ok(3));
 

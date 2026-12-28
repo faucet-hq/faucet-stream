@@ -1593,7 +1593,7 @@ mod tests {
         let uuid = apache_avro::Uuid::parse_str(uuid_text).unwrap();
         let mut writer = apache_avro::Writer::new(&schema, Vec::new()).unwrap();
         writer
-            .append(Av::Record(vec![
+            .append_value(Av::Record(vec![
                 (
                     "fee".into(),
                     Av::Decimal(apache_avro::Decimal::from(1230_i32.to_be_bytes())),

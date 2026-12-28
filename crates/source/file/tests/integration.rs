@@ -474,6 +474,35 @@ async fn orc_from_a_reference_writer_is_read_with_projection() {
     assert_eq!(n, 3);
 }
 
+#[tokio::test]
+async fn orc_decoded_budget_checks_each_arrow_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "people.orc", ORC);
+    let ctx = HashMap::new();
+    for limit in [7, 8] {
+        let mut cfg = FileSourceConfig::new(path.clone())
+            .format(FileSourceFormat::Orc)
+            .with_batch_size(1);
+        cfg.orc.columns = Some(vec!["id".into()]);
+        cfg.max_decoded_bytes = Some(limit);
+        let source = FileSource::new(cfg).unwrap();
+        let mut pages = source.stream_batches(&ctx, 1);
+        if limit == 7 {
+            let err = pages.next().await.unwrap().unwrap_err().to_string();
+            assert!(
+                err.contains("people.orc") && err.contains("max_decoded_bytes"),
+                "{err}"
+            );
+            assert!(pages.next().await.is_none());
+        } else {
+            for _ in 0..3 {
+                assert_eq!(pages.next().await.unwrap().unwrap().num_rows(), 1);
+            }
+            assert!(pages.next().await.is_none());
+        }
+    }
+}
+
 fn write_parquet(path: &Path, batch: &arrow::array::RecordBatch) {
     let mut writer = parquet::arrow::ArrowWriter::try_new(
         std::fs::File::create(path).unwrap(),

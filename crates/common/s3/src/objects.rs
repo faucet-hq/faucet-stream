@@ -2,8 +2,8 @@
 //!
 //! A file up to [`PART_BYTES`] is one `PutObject`; a larger one is a
 //! multipart upload of `PART_BYTES` parts (up to `concurrency` in flight per
-//! object), completed only after every part landed and aborted on any
-//! failure, so an object is either wholly published or not at all. The
+//! object), completed only after every part lands. On failure, cleanup
+//! attempts to abort the upload ID. The
 //! writer uploads up to `concurrency` objects at once, so at most
 //! `concurrency × concurrency` parts are in flight.
 //!
@@ -25,6 +25,7 @@ use faucet_core::FaucetError;
 use faucet_core::check::{CheckContext, CheckReport, Probe};
 use faucet_core::observability::RoundtripRecorder;
 use futures::stream::{StreamExt, TryStreamExt};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -58,7 +59,7 @@ pub(crate) fn upload_part_size(part: usize, len: usize) -> usize {
 /// Discard a multipart upload under its own short timeout, apart from the
 /// run's context: the run's deadline or cancel has often fired by the time an
 /// upload is discarded. A failure is logged with the upload id and returned.
-pub(crate) async fn abort_multipart(
+async fn abort_multipart(
     client: &Client,
     bucket: &str,
     key: &str,
@@ -73,14 +74,14 @@ pub(crate) async fn abort_multipart(
         .send()
         .within_ctx(&ctx, "abort")
         .await
-        .and_then(|r| {
-            r.map(|_| ()).map_err(|e| {
-                err(
-                    "abort multipart",
-                    key,
-                    aws_sdk_s3::error::DisplayErrorContext(&e),
-                )
-            })
+        .and_then(|r| match r {
+            Ok(_) => Ok(()),
+            Err(e) if e.as_service_error().is_some_and(|e| e.is_no_such_upload()) => Ok(()),
+            Err(e) => Err(err(
+                "abort multipart",
+                key,
+                aws_sdk_s3::error::DisplayErrorContext(&e),
+            )),
         });
     if let Err(e) = &result {
         tracing::warn!(
@@ -95,14 +96,22 @@ pub(crate) async fn abort_multipart(
     result
 }
 
-/// Discards a whole-file multipart upload whose future is dropped before it
-/// completes or aborts.
-struct AbortOnDrop {
+pub(crate) struct AbortOnDrop {
     client: Client,
     bucket: String,
-    key: String,
-    upload_id: String,
+    pub(crate) key: String,
+    pub(crate) upload_id: String,
+    roundtrips: Arc<faucet_core::observability::RecorderSlot>,
     armed: bool,
+}
+
+impl AbortOnDrop {
+    pub(crate) async fn abort(&mut self) -> Result<(), FaucetError> {
+        self.roundtrips.record("abort");
+        let result = abort_multipart(&self.client, &self.bucket, &self.key, &self.upload_id).await;
+        self.armed = false;
+        result
+    }
 }
 
 impl Drop for AbortOnDrop {
@@ -117,7 +126,9 @@ impl Drop for AbortOnDrop {
                 std::mem::take(&mut self.key),
                 std::mem::take(&mut self.upload_id),
             );
+            let roundtrips = self.roundtrips.clone();
             handle.spawn(async move {
+                roundtrips.record("abort");
                 let _ = abort_multipart(&client, &bucket, &key, &id).await;
             });
         }
@@ -155,6 +166,24 @@ pub(crate) struct S3Objects {
 
 fn err(what: &str, key: &str, e: impl std::fmt::Display) -> FaucetError {
     FaucetError::Sink(format!("S3 {what} error for key '{key}': {e}"))
+}
+
+fn list_continuation(
+    prefix: &str,
+    truncated: Option<bool>,
+    next: Option<&str>,
+    seen: &mut HashSet<String>,
+) -> Result<Option<String>, FaucetError> {
+    if truncated != Some(true) {
+        return Ok(None);
+    }
+    let next = next
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| err("list", prefix, "truncated page has no continuation token"))?;
+    if !seen.insert(next.to_owned()) {
+        return Err(err("list", prefix, "repeated continuation token"));
+    }
+    Ok(Some(next.to_owned()))
 }
 
 /// The byte ranges (`start..end`) a multipart copy of `len` bytes copies.
@@ -227,18 +256,12 @@ impl S3Objects {
             .upload_id()
             .ok_or_else(|| err("start multipart", key, "no upload id"))?
             .to_string();
-        let mut guard = AbortOnDrop {
-            client: self.client.clone(),
-            bucket: self.bucket.clone(),
-            key: key.to_string(),
-            upload_id: upload_id.clone(),
-            armed: true,
-        };
+        let guard = self.multipart_guard(key, upload_id);
         let part = upload_part_size(self.part_bytes, len);
-        let parts = self.upload_parts(from, key, &upload_id, len, part).await;
-        let result = self.finish_multipart(key, &upload_id, parts).await;
-        guard.armed = false;
-        result
+        let parts = self
+            .upload_parts(from, key, &guard.upload_id, len, part)
+            .await;
+        self.finish_multipart(guard, parts).await
     }
 
     async fn upload_parts(
@@ -302,7 +325,8 @@ impl ObjectClient for S3Objects {
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
         let mut keys = Vec::new();
-        let mut token: Option<String> = None;
+        let mut token = None;
+        let mut seen = HashSet::new();
         loop {
             self.roundtrips.record("list");
             let page = self
@@ -315,14 +339,19 @@ impl ObjectClient for S3Objects {
                 .within(&self.calls, "list")
                 .await?
                 .map_err(|e| self.sdk_err("list", prefix, e))?;
+            token = list_continuation(
+                prefix,
+                page.is_truncated(),
+                page.next_continuation_token(),
+                &mut seen,
+            )?;
             keys.extend(
                 page.contents()
                     .iter()
                     .filter_map(|o| o.key().map(str::to_string)),
             );
-            match page.next_continuation_token() {
-                Some(t) if page.is_truncated() == Some(true) => token = Some(t.to_string()),
-                _ => return Ok(keys),
+            if token.is_none() {
+                return Ok(keys);
             }
         }
     }
@@ -557,11 +586,12 @@ impl S3Objects {
             .upload_id()
             .ok_or_else(|| err("start multipart copy", to, "no upload id"))?
             .to_string();
+        let guard = self.multipart_guard(to, upload_id);
         let source = copy_source(&self.bucket, from);
         let parts: Result<Vec<CompletedPart>, FaucetError> =
             futures::stream::iter(copy_ranges(len).into_iter().enumerate())
                 .map(|(i, range)| {
-                    let (source, upload_id) = (&source, &upload_id);
+                    let (source, upload_id) = (&source, &guard.upload_id);
                     async move {
                         let _slot = self
                             .part_slots
@@ -596,26 +626,34 @@ impl S3Objects {
                 .buffer_unordered(self.concurrency.max(1))
                 .try_collect()
                 .await;
-        self.finish_multipart(to, &upload_id, parts).await
+        self.finish_multipart(guard, parts).await
     }
 
-    /// Complete a multipart upload with `parts`, or abort it when they
-    /// failed.
-    async fn finish_multipart(
+    pub(crate) fn multipart_guard(&self, key: &str, upload_id: String) -> AbortOnDrop {
+        AbortOnDrop {
+            client: self.client.clone(),
+            bucket: self.bucket.clone(),
+            key: key.to_string(),
+            upload_id,
+            roundtrips: self.roundtrips.clone(),
+            armed: true,
+        }
+    }
+
+    pub(crate) async fn finish_multipart(
         &self,
-        key: &str,
-        upload_id: &str,
+        mut guard: AbortOnDrop,
         parts: Result<Vec<CompletedPart>, FaucetError>,
     ) -> Result<(), FaucetError> {
-        match parts {
+        let result = match parts {
             Ok(mut parts) => {
                 parts.sort_by_key(|p| p.part_number());
                 self.roundtrips.record("put");
                 self.client
                     .complete_multipart_upload()
                     .bucket(&self.bucket)
-                    .key(key)
-                    .upload_id(upload_id)
+                    .key(&guard.key)
+                    .upload_id(&guard.upload_id)
                     .multipart_upload(
                         CompletedMultipartUpload::builder()
                             .set_parts(Some(parts))
@@ -623,16 +661,20 @@ impl S3Objects {
                     )
                     .send()
                     .within(&self.calls, "put")
-                    .await?
-                    .map_err(|e| self.sdk_err("complete multipart", key, e))?;
-                Ok(())
+                    .await
+                    .and_then(|r| {
+                        r.map(|_| ())
+                            .map_err(|e| self.sdk_err("complete multipart", &guard.key, e))
+                    })
             }
-            Err(e) => {
-                self.roundtrips.record("abort");
-                let _ = abort_multipart(&self.client, &self.bucket, key, upload_id).await;
-                Err(e)
-            }
+            Err(e) => Err(e),
+        };
+        if result.is_ok() {
+            guard.armed = false;
+        } else {
+            let _ = guard.abort().await;
         }
+        result
     }
 }
 
@@ -644,6 +686,45 @@ mod tests {
     #[test]
     fn copy_sources_are_percent_encoded() {
         assert_eq!(copy_source("b", "d/a b+c.jsonl"), "b/d/a%20b%2Bc.jsonl");
+    }
+
+    #[test]
+    fn s3_list_continuation_requires_a_token_on_truncated_pages() {
+        let mut seen = HashSet::new();
+        for next in [None, Some("")] {
+            let error = list_continuation("exports/", Some(true), next, &mut seen).unwrap_err();
+            assert!(matches!(&error, FaucetError::Sink(_)));
+            assert!(
+                error
+                    .to_string()
+                    .contains("truncated page has no continuation token")
+            );
+        }
+        assert_eq!(
+            list_continuation("exports/", Some(true), Some("page-2"), &mut seen).unwrap(),
+            Some("page-2".into())
+        );
+        for truncated in [None, Some(false)] {
+            assert_eq!(
+                list_continuation("exports/", truncated, Some("page-2"), &mut seen).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn s3_list_continuation_rejects_adjacent_and_earlier_tokens() {
+        for previous in [&["opaque-a"][..], &["opaque-a", "opaque-b"][..]] {
+            let mut seen = HashSet::new();
+            for token in previous {
+                list_continuation("exports/", Some(true), Some(token), &mut seen).unwrap();
+            }
+            let error = list_continuation("exports/", Some(true), Some("opaque-a"), &mut seen)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("repeated continuation token"), "{error}");
+            assert!(!error.contains("opaque-a"), "{error}");
+        }
     }
 
     fn objects(endpoint: &str) -> S3Objects {
@@ -761,7 +842,8 @@ mod tests {
         o.calls
             .install(faucet_core::io::CallContext::new().with_cancel(token));
         let parts = Err(FaucetError::Sink("a part failed".into()));
-        let e = o.finish_multipart("k", "u1", parts).await.unwrap_err();
+        let guard = o.multipart_guard("k", "u1".into());
+        let e = o.finish_multipart(guard, parts).await.unwrap_err();
         assert!(e.to_string().contains("a part failed"), "{e}");
     }
 
@@ -791,20 +873,10 @@ mod tests {
             .mount(&server)
             .await;
         let o = objects(&server.uri());
-        drop(AbortOnDrop {
-            client: o.client.clone(),
-            bucket: "b".into(),
-            key: "k".into(),
-            upload_id: "u3".into(),
-            armed: true,
-        });
-        drop(AbortOnDrop {
-            client: o.client.clone(),
-            bucket: "b".into(),
-            key: "k".into(),
-            upload_id: "not-sent".into(),
-            armed: false,
-        });
+        drop(o.multipart_guard("k", "u3".into()));
+        let mut completed = o.multipart_guard("k", "not-sent".into());
+        completed.armed = false;
+        drop(completed);
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         server.verify().await;
     }
@@ -827,6 +899,210 @@ mod tests {
         wiremock::ResponseTemplate::new(200)
             .insert_header("content-type", "application/xml")
             .set_body_string(body.to_string())
+    }
+
+    async fn streamed_upload(
+        server: &wiremock::MockServer,
+        objects: Arc<S3Objects>,
+    ) -> Box<dyn faucet_common_file::write::MultipartUpload> {
+        use faucet_common_file::write::MultipartClient as _;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+
+        Mock::given(method("POST"))
+            .and(path("/b/stream"))
+            .and(query_param("uploads", ""))
+            .respond_with(xml(
+                "<InitiateMultipartUploadResult><UploadId>stream-id</UploadId></InitiateMultipartUploadResult>",
+            ))
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/b/stream"))
+            .and(query_param("uploadId", "stream-id"))
+            .and(query_param("partNumber", "1"))
+            .respond_with(ResponseTemplate::new(200).insert_header("etag", "\"part\""))
+            .expect(1)
+            .mount(server)
+            .await;
+        let upload = crate::parts::S3Parts(objects)
+            .start("stream")
+            .await
+            .unwrap();
+        upload.put_part(1, b"new data".to_vec()).await.unwrap();
+        upload
+    }
+
+    #[tokio::test]
+    async fn streamed_completion_rejection_aborts_the_upload_id() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let upload = streamed_upload(&server, Arc::new(objects(&server.uri()))).await;
+        Mock::given(method("POST"))
+            .and(path("/b/stream"))
+            .and(query_param("uploadId", "stream-id"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .insert_header("content-type", "application/xml")
+                    .set_body_string(
+                        "<Error><Code>InvalidPart</Code><Message>Part rejected</Message></Error>",
+                    ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/b/stream"))
+            .and(query_param("uploadId", "stream-id"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let error = upload.complete().await.unwrap_err();
+        assert!(error.to_string().contains("complete multipart"), "{error}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn streamed_completion_with_an_unconfirmed_response_preserves_the_object() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let objects = Arc::new(objects(&server.uri()));
+        let cancel = faucet_core::CancellationToken::new();
+        objects
+            .calls
+            .install(faucet_core::io::CallContext::new().with_cancel(cancel.clone()));
+        let upload = streamed_upload(&server, objects.clone()).await;
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let complete_object = published.clone();
+        let completion = Mock::given(method("POST"))
+            .and(path("/b/stream"))
+            .and(query_param("uploadId", "stream-id"))
+            .respond_with(move |_: &wiremock::Request| {
+                complete_object.store(true, std::sync::atomic::Ordering::SeqCst);
+                xml("<CompleteMultipartUploadResult><Key>stream</Key></CompleteMultipartUploadResult>")
+                    .set_delay(Duration::from_secs(30))
+            })
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/b/stream"))
+            .and(query_param("uploadId", "stream-id"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .insert_header("content-type", "application/xml")
+                    .set_body_string(
+                        "<Error><Code>NoSuchUpload</Code><Message>Upload already ended</Message></Error>",
+                    ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/b/stream"))
+            .respond_with(move |_: &wiremock::Request| {
+                if published.load(std::sync::atomic::Ordering::SeqCst) {
+                    ResponseTemplate::new(200).set_body_string("new data")
+                } else {
+                    ResponseTemplate::new(404)
+                }
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let task = tokio::spawn(upload.complete());
+        tokio::time::timeout(Duration::from_secs(5), completion.wait_until_satisfied())
+            .await
+            .unwrap();
+        cancel.cancel();
+        let error = task.await.unwrap().unwrap_err();
+        assert!(matches!(error, FaucetError::Cancelled { .. }), "{error}");
+        let body = objects
+            .client
+            .get_object()
+            .bucket("b")
+            .key("stream")
+            .send()
+            .await
+            .unwrap()
+            .body
+            .collect()
+            .await
+            .unwrap()
+            .into_bytes();
+        assert_eq!(body.as_ref(), b"new data");
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_streamed_completion_aborts_the_upload_id() {
+        use std::time::Duration;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let upload = streamed_upload(&server, Arc::new(objects(&server.uri()))).await;
+        let completion = Mock::given(method("POST"))
+            .and(path("/b/stream"))
+            .and(query_param("uploadId", "stream-id"))
+            .respond_with(
+                xml("<CompleteMultipartUploadResult/>").set_delay(Duration::from_secs(30)),
+            )
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let abort = Mock::given(method("DELETE"))
+            .and(path("/b/stream"))
+            .and(query_param("uploadId", "stream-id"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+
+        let task = tokio::spawn(upload.complete());
+        tokio::time::timeout(Duration::from_secs(5), completion.wait_until_satisfied())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), abort.wait_until_satisfied())
+            .await
+            .unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn confirmed_streamed_completion_does_not_abort() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let upload = streamed_upload(&server, Arc::new(objects(&server.uri()))).await;
+        Mock::given(method("POST"))
+            .and(path("/b/stream"))
+            .and(query_param("uploadId", "stream-id"))
+            .respond_with(xml(
+                "<CompleteMultipartUploadResult><Key>stream</Key></CompleteMultipartUploadResult>",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/b/stream"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        upload.complete().await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
     }
 
     /// C5 (#783): a promote of an object above 5 GiB — which one `CopyObject`

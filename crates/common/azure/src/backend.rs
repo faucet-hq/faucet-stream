@@ -18,6 +18,7 @@ use futures::StreamExt;
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -61,6 +62,7 @@ impl AzureObjects {
         let raw = (!prefix.is_empty()).then_some(prefix);
         let mut keys = Vec::new();
         let mut token = None;
+        let mut seen = HashSet::new();
         loop {
             self.roundtrips.record("list");
             let opts = PaginatedListOptions {
@@ -72,6 +74,12 @@ impl AzureObjects {
                 .within(&self.calls, "list")
                 .await?
                 .map_err(|e| err("list", prefix, e))?;
+            token = page.page_token.filter(|next| !next.is_empty());
+            if let Some(next) = &token
+                && !seen.insert(next.clone())
+            {
+                return Err(err("list", prefix, "repeated continuation token"));
+            }
             keys.extend(
                 page.result
                     .objects
@@ -79,9 +87,8 @@ impl AzureObjects {
                     .map(|m| m.location.to_string())
                     .filter(|k| k.starts_with(prefix)),
             );
-            match page.page_token {
-                Some(next) if !next.is_empty() => token = Some(next),
-                _ => return Ok(keys),
+            if token.is_none() {
+                return Ok(keys);
             }
         }
     }
@@ -589,22 +596,32 @@ mod tests {
         assert_eq!(report.failed_count(), 0, "{report:?}");
     }
 
-    /// A paginated listing that records the prefixes it was asked for and
-    /// serves two pages.
-    #[derive(Default)]
-    struct TwoPages(Mutex<Vec<(Option<String>, Option<String>)>>);
+    type ListPage = (&'static [&'static str], Option<&'static str>);
+
+    struct ListPages {
+        requests: Mutex<Vec<(Option<String>, Option<String>)>>,
+        pages: &'static [ListPage],
+    }
+
+    impl ListPages {
+        fn new(pages: &'static [ListPage]) -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                pages,
+            }
+        }
+    }
 
     #[async_trait]
-    impl PaginatedListStore for TwoPages {
+    impl PaginatedListStore for ListPages {
         async fn list_paginated(
             &self,
             prefix: Option<&str>,
             opts: PaginatedListOptions,
         ) -> object_store::Result<object_store::list::PaginatedListResult> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((prefix.map(str::to_string), opts.page_token.clone()));
+            let mut requests = self.requests.lock().unwrap();
+            let (keys, next) = self.pages[requests.len()];
+            requests.push((prefix.map(str::to_string), opts.page_token));
             let meta = |k: &str| object_store::ObjectMeta {
                 location: ObjectPath::from(k),
                 last_modified: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
@@ -612,23 +629,22 @@ mod tests {
                 e_tag: None,
                 version: None,
             };
-            let (keys, next) = match opts.page_token.as_deref() {
-                None => (vec!["exports-1.jsonl"], Some("t2".to_string())),
-                _ => (vec!["exports-2.jsonl"], None),
-            };
             Ok(object_store::list::PaginatedListResult {
                 result: object_store::ListResult {
                     common_prefixes: Vec::new(),
-                    objects: keys.into_iter().map(meta).collect(),
+                    objects: keys.iter().copied().map(meta).collect(),
                 },
-                page_token: next,
+                page_token: next.map(str::to_string),
             })
         }
     }
 
     #[tokio::test]
     async fn a_paginated_store_lists_by_the_exact_prefix_page_by_page() {
-        let pages = Arc::new(TwoPages::default());
+        let pages = Arc::new(ListPages::new(&[
+            (&["exports-1.jsonl"], Some("t2")),
+            (&["exports-2.jsonl"], None),
+        ]));
         let objects = AzureObjects {
             store: Arc::new(object_store::memory::InMemory::new()),
             paginated: Some(pages.clone()),
@@ -641,16 +657,60 @@ mod tests {
         let keys = objects.list("exports-").await.unwrap();
         assert_eq!(keys, ["exports-1.jsonl", "exports-2.jsonl"]);
         assert_eq!(
-            *pages.0.lock().unwrap(),
+            *pages.requests.lock().unwrap(),
             [
                 (Some("exports-".to_string()), None),
                 (Some("exports-".to_string()), Some("t2".to_string()))
             ],
             "the root-level prefix goes to the server, not the whole container"
         );
-        pages.0.lock().unwrap().clear();
+        pages.requests.lock().unwrap().clear();
         objects.list("").await.unwrap();
-        assert_eq!(pages.0.lock().unwrap()[0].0, None);
+        assert_eq!(pages.requests.lock().unwrap()[0].0, None);
+    }
+
+    #[tokio::test]
+    async fn explicit_listing_keeps_paging_after_filtering_and_ends_at_an_empty_marker() {
+        let pages = ListPages::new(&[
+            (&["other.jsonl"], Some("next")),
+            (&["exports-1.jsonl"], Some("")),
+        ]);
+        let objects = objects(Arc::new(object_store::memory::InMemory::new()), 4);
+        assert_eq!(
+            objects.list_by_prefix(&pages, "exports-").await.unwrap(),
+            ["exports-1.jsonl"]
+        );
+        let requests = pages.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].1.as_deref(), Some("next"));
+    }
+
+    #[tokio::test]
+    async fn explicit_listing_returns_an_error_instead_of_keys_when_a_marker_repeats() {
+        let adjacent: &[ListPage] = &[
+            (&["exports-1.jsonl"], Some("opaque-a")),
+            (&["exports-2.jsonl"], Some("opaque-a")),
+        ];
+        let earlier: &[ListPage] = &[
+            (&["exports-1.jsonl"], Some("opaque-a")),
+            (&[], Some("opaque-b")),
+            (&["exports-2.jsonl"], Some("opaque-a")),
+        ];
+        let objects = objects(Arc::new(object_store::memory::InMemory::new()), 4);
+        for fixture in [adjacent, earlier] {
+            let pages = ListPages::new(fixture);
+            let error = objects
+                .list_by_prefix(&pages, "exports-")
+                .await
+                .unwrap_err();
+            assert!(matches!(&error, FaucetError::Sink(_)));
+            assert!(
+                error.to_string().contains("repeated continuation token"),
+                "{error}"
+            );
+            assert!(!error.to_string().contains("opaque-a"), "{error}");
+            assert_eq!(pages.requests.lock().unwrap().len(), fixture.len());
+        }
     }
 
     #[test]

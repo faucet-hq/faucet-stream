@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const GENERATION: &str = "7";
+const COLLECTION: &str = "/storage/v1/b/b/o";
 
 #[derive(Debug, Clone)]
 struct Seen {
@@ -37,10 +38,19 @@ struct CuttingServer {
 
 impl CuttingServer {
     async fn start(body: Vec<u8>, cuts: usize, keep: usize) -> Self {
+        Self::start_with_checksum(body, cuts, keep, None).await
+    }
+
+    async fn start_with_checksum(
+        body: Vec<u8>,
+        cuts: usize,
+        keep: usize,
+        crc32c: Option<&'static str>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let state = Arc::new((body, Mutex::new(cuts), keep, seen.clone()));
+        let state = Arc::new((body, Mutex::new(cuts), keep, seen.clone(), crc32c));
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 tokio::spawn(serve(socket, state.clone()));
@@ -66,10 +76,16 @@ impl Drop for CuttingServer {
     }
 }
 
-type State = Arc<(Vec<u8>, Mutex<usize>, usize, Arc<Mutex<Vec<Seen>>>)>;
+type State = Arc<(
+    Vec<u8>,
+    Mutex<usize>,
+    usize,
+    Arc<Mutex<Vec<Seen>>>,
+    Option<&'static str>,
+)>;
 
 async fn serve(mut socket: TcpStream, state: State) {
-    let (body, cuts, keep, seen) = &*state;
+    let (body, cuts, keep, seen, crc32c) = &*state;
     let mut head = Vec::new();
     let mut buf = [0u8; 4096];
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -98,10 +114,22 @@ async fn serve(mut socket: TcpStream, state: State) {
     });
 
     if !target.contains("alt=media") {
-        let json = format!(
-            "{{\"name\":\"o\",\"bucket\":\"b\",\"size\":\"{}\",\"generation\":\"{GENERATION}\"}}",
-            body.len()
-        );
+        let json = if target.split('?').next() == Some(COLLECTION) {
+            let size = body.len().to_string();
+            serde_json::json!({
+                "items": [
+                    {"name": "data/_SUCCESS", "size": "0"},
+                    {"name": "data/a.jsonl", "size": size},
+                    {"name": "data/b.jsonl", "size": size}
+                ]
+            })
+            .to_string()
+        } else {
+            format!(
+                "{{\"name\":\"o\",\"bucket\":\"b\",\"size\":\"{}\",\"generation\":\"{GENERATION}\"}}",
+                body.len()
+            )
+        };
         let response = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
              connection: close\r\n\r\n{json}",
@@ -121,11 +149,14 @@ async fn serve(mut socket: TcpStream, state: State) {
         ),
         None => "200 OK".to_string(),
     };
+    let checksum_header = crc32c.map_or_else(String::new, |hash| {
+        format!("x-goog-hash: crc32c={hash}\r\n")
+    });
     let response = format!(
         "HTTP/1.1 {status}\r\ncontent-type: application/octet-stream\r\n\
          content-length: {}\r\nx-goog-generation: {GENERATION}\r\n\
          x-goog-metageneration: 1\r\nx-goog-stored-content-length: {}\r\n\
-         x-goog-storage-class: STANDARD\r\nconnection: close\r\n\r\n",
+         x-goog-storage-class: STANDARD\r\n{checksum_header}connection: close\r\n\r\n",
         wanted.len(),
         body.len()
     );
@@ -178,6 +209,166 @@ async fn read_all(source: &GcsSource) -> Result<Vec<serde_json::Value>, faucet_c
         out.extend(page?.records);
     }
     Ok(out)
+}
+
+const SHORT_JSON_LINES: &[u8] = b"{\"id\":0}\n\n{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\":4}";
+const SHORT_JSON_LINES_CRC32C: &str = "F+7uNQ==";
+
+async fn capped_json_lines_source(
+    server: &CuttingServer,
+    key: &str,
+    cap: u64,
+    verify_checksum: bool,
+) -> GcsSource {
+    let mut config = GcsSourceConfig::new("b")
+        .auth(GcsCredentials::Anonymous)
+        .storage_host(&server.url)
+        .object_keys(vec![key.into()])
+        .with_batch_size(1)
+        .verify_length(true)
+        .verify_checksum(verify_checksum);
+    config.max_object_bytes = cap;
+    GcsSource::new(config).await.unwrap()
+}
+
+async fn assert_short_json_lines_read(source: &GcsSource) {
+    let expected: Vec<_> = (0..5).map(|id| serde_json::json!({"id": id})).collect();
+    assert_eq!(source.fetch_all().await.unwrap(), expected);
+    assert_eq!(read_all(source).await.unwrap(), expected);
+}
+
+async fn assert_json_lines_read_fails_before_rows(source: &GcsSource, reason: &str) {
+    let buffered = source.fetch_all().await.unwrap_err();
+    let ctx = HashMap::new();
+    let streamed = source
+        .stream_pages(&ctx, 1)
+        .next()
+        .await
+        .expect("a read result")
+        .unwrap_err();
+    for err in [buffered, streamed] {
+        let faucet_core::FaucetError::Source(message) = err else {
+            panic!("expected a source error, got {err}");
+        };
+        assert!(
+            message.contains("a.jsonl") && message.contains(reason),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn buffered_gcs_json_lines_caps_each_line() {
+    faucet_conformance::block_on_large_stack(async {
+        let server = CuttingServer::start(SHORT_JSON_LINES.to_vec(), 0, 0).await;
+        let source = capped_json_lines_source(&server, "a.jsonl", 24, false).await;
+        assert_short_json_lines_read(&source).await;
+    });
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn buffered_gcs_json_lines_caps_each_decompressed_line() {
+    faucet_conformance::block_on_large_stack(async {
+        let body =
+            faucet_core::compress_buf(SHORT_JSON_LINES, faucet_core::Compression::Gzip).unwrap();
+        let server = CuttingServer::start(body, 0, 0).await;
+        let source = capped_json_lines_source(&server, "a.jsonl.gz", 24, false).await;
+        assert_short_json_lines_read(&source).await;
+    });
+}
+
+#[test]
+fn buffered_gcs_json_lines_refuses_an_oversized_line() {
+    faucet_conformance::block_on_large_stack(async {
+        let server = CuttingServer::start(jsonl(1), 0, 0).await;
+        let source = capped_json_lines_source(&server, "a.jsonl", 24, false).await;
+        assert_json_lines_read_fails_before_rows(&source, "max_object_bytes").await;
+    });
+}
+
+#[test]
+fn checksummed_gcs_json_lines_keep_the_whole_object_cap() {
+    faucet_conformance::block_on_large_stack(async {
+        let server = CuttingServer::start_with_checksum(
+            SHORT_JSON_LINES.to_vec(),
+            0,
+            0,
+            Some(SHORT_JSON_LINES_CRC32C),
+        )
+        .await;
+        let capped = capped_json_lines_source(&server, "a.jsonl", 24, true).await;
+        assert_json_lines_read_fails_before_rows(&capped, "max_object_bytes").await;
+        let fits = capped_json_lines_source(&server, "a.jsonl", 64, true).await;
+        assert_short_json_lines_read(&fits).await;
+    });
+}
+
+#[test]
+fn checksummed_gcs_json_lines_fail_before_rows_on_checksum_mismatch() {
+    faucet_conformance::block_on_large_stack(async {
+        let mut body = SHORT_JSON_LINES.to_vec();
+        body[6] = b'5';
+        let server =
+            CuttingServer::start_with_checksum(body, 0, 0, Some(SHORT_JSON_LINES_CRC32C)).await;
+        let source = capped_json_lines_source(&server, "a.jsonl", 64, true).await;
+        assert_json_lines_read_fails_before_rows(&source, "checksum").await;
+    });
+}
+
+#[test]
+fn gcs_object_cap_limits_listing_and_reads() {
+    faucet_conformance::block_on_large_stack(async {
+        let server = CuttingServer::start(b"{\"id\":1}\n".to_vec(), 0, 0).await;
+        let config = GcsSourceConfig::new("b")
+            .auth(GcsCredentials::Anonymous)
+            .storage_host(&server.url);
+        let prefix = config.clone().prefix("data/");
+        let explicit = config.object_keys(vec!["data/a.jsonl".into(), "data/b.jsonl".into()]);
+
+        for config in [&prefix, &explicit] {
+            let zero = config.clone().max_objects(0);
+            let source = GcsSource::new(zero.clone()).await.unwrap();
+            assert!(source.fetch_all().await.unwrap().is_empty());
+            assert!(read_all(&source).await.unwrap().is_empty());
+
+            #[cfg(feature = "arrow")]
+            {
+                let parquet =
+                    GcsSource::new(zero.file_format(faucet_source_gcs::GcsFileFormat::Parquet))
+                        .await
+                        .unwrap();
+                assert!(
+                    parquet
+                        .stream_batches(&HashMap::new(), 1)
+                        .next()
+                        .await
+                        .is_none()
+                );
+            }
+        }
+        assert!(server.seen.lock().unwrap().is_empty());
+
+        for (config, expected_requests) in [(prefix, 2), (explicit, 1)] {
+            let source = GcsSource::new(config.max_objects(1)).await.unwrap();
+            assert_eq!(
+                source.fetch_all().await.unwrap(),
+                vec![serde_json::json!({"id": 1})]
+            );
+            let mut seen = server.seen.lock().unwrap();
+            assert_eq!(seen.len(), expected_requests, "{seen:?}");
+            if expected_requests == 2 {
+                assert_eq!(seen[0].target.split('?').next(), Some(COLLECTION));
+            }
+            let target = &seen.last().unwrap().target;
+            assert!(target.contains("alt=media"), "{target}");
+            assert_eq!(
+                target.split('?').next(),
+                Some("/storage/v1/b/b/o/data%2Fa.jsonl")
+            );
+            seen.clear();
+        }
+    });
 }
 
 #[test]
@@ -312,5 +503,30 @@ fn a_dropped_parquet_range_resumes() {
             Some(&1),
             "{usage:?}"
         );
+    });
+}
+
+#[cfg(all(feature = "file-format-avro", feature = "arrow"))]
+#[test]
+fn invalid_avro_arrow_schema_fails_before_listing() {
+    faucet_conformance::block_on_large_stack(async {
+        let server = CuttingServer::start(Vec::new(), 0, 0).await;
+        let mut cfg = GcsSourceConfig::new("b")
+            .auth(GcsCredentials::Anonymous)
+            .storage_host(&server.url)
+            .prefix("data/")
+            .file_format(faucet_source_gcs::GcsFileFormat::Avro);
+        cfg.avro.schema =
+            Some(serde_json::json!({"type": "record", "name": "Invalid", "fields": 42}));
+        let source = GcsSource::new(cfg).await.unwrap();
+        let context = HashMap::new();
+        let mut pages = source.stream_batches(&context, 1);
+        let err = pages.next().await.unwrap().unwrap_err();
+        assert!(
+            matches!(&err, faucet_core::FaucetError::Config(message) if message.contains("avro.schema")),
+            "{err}"
+        );
+        assert!(pages.next().await.is_none());
+        assert!(server.seen.lock().unwrap().is_empty());
     });
 }

@@ -465,9 +465,15 @@ format and option the file sink does, with the same field names:
 writes new, uniquely named objects (`<run id>-<part><file_extension>`), so
 there is nothing to replace or append to.
 
-**Publishing.** JSON Lines and raw text go up as a multipart upload while they are written — memory holds at most `concurrency` parts, and no scratch file is written — and the object becomes visible when it closes. Every other object is built in a local scratch file and published
-with one upload (multipart past 8 MiB, parts in parallel up to `concurrency`, completed only after every part landed and aborted on failure) when it closes — at `max_records_per_file` /
-`max_bytes_per_file` (encoded bytes) or at `flush` — so a reader never sees a
+**Publishing.** JSON Lines and raw text go up as a multipart upload while
+they are written. Memory holds at most `concurrency` parts, and no scratch
+file is written. Every other object is built in a local scratch file and
+published when it closes, at `max_records_per_file`, `max_bytes_per_file`
+(encoded bytes), or `flush`. Files past 8 MiB use multipart upload with up
+to `concurrency` parts in flight. S3 makes the object visible after
+completion. If S3 does not confirm multipart completion, the sink reports
+a write error and attempts to abort that upload ID. Cleanup preserves
+any object S3 already published. A reader never sees a
 partial object, and a bookmark never advances past records that are not
 there.
 

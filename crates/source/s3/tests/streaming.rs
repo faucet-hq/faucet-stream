@@ -13,8 +13,8 @@ use faucet_core::{DEFAULT_BATCH_SIZE, Source};
 use faucet_source_s3::{S3FileFormat, S3Source, S3SourceConfig};
 use futures::StreamExt;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::minio::MinIO;
@@ -945,19 +945,64 @@ async fn verify_checksum_reads_a_multipart_object_with_a_composite_checksum() {
     assert_eq!(records.len(), part1.lines().count() + part2.lines().count());
 }
 
-/// A one-object S3 stand-in that answers every listing with `key` and every
-/// `GET` with `body` under a wrong (but well-formed) non-multipart ETag, so
-/// the checksum check fails only once the whole body has been read.
-async fn mismatched_etag_server(key: &'static str, body: String) -> String {
+struct ListPage<'a> {
+    request_token: Option<&'a str>,
+    truncated: bool,
+    next_token: Option<&'a str>,
+    keys: &'a [&'a str],
+}
+
+async fn scripted_object_server(
+    pages: &[ListPage<'_>],
+    objects: &[(&str, Vec<u8>)],
+) -> (String, Arc<Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let objects: Arc<HashMap<String, Vec<u8>>> = Arc::new(
+        objects
+            .iter()
+            .map(|(key, body)| (format!("/{TEST_BUCKET}/{key}"), body.clone()))
+            .collect(),
+    );
+    let listings: Arc<HashMap<Option<String>, Vec<u8>>> = Arc::new(
+        pages
+            .iter()
+            .map(|page| {
+                let contents: String = page
+                    .keys
+                    .iter()
+                    .map(|key| {
+                        let size = objects
+                            .get(&format!("/{TEST_BUCKET}/{key}"))
+                            .map_or(0, Vec::len);
+                        format!("<Contents><Key>{key}</Key><Size>{size}</Size></Contents>")
+                    })
+                    .collect();
+                let token = page.next_token.map_or_else(String::new, |token| {
+                    format!("<NextContinuationToken>{token}</NextContinuationToken>")
+                });
+                let listing = format!(
+                    r#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+               <Name>{TEST_BUCKET}</Name><KeyCount>{}</KeyCount>
+               <IsTruncated>{}</IsTruncated>{token}{contents}</ListBucketResult>"#,
+                    page.keys.len(),
+                    page.truncated,
+                );
+                (page.request_token.map(str::to_owned), listing.into_bytes())
+            })
+            .collect(),
+    );
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
-            let body = body.clone();
+            let objects = objects.clone();
+            let listings = listings.clone();
+            let seen = seen.clone();
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -968,43 +1013,238 @@ async fn mismatched_etag_server(key: &'static str, body: String) -> String {
                     }
                 }
                 let head = String::from_utf8_lossy(&request);
-                let (content_type, payload) = if head.contains("list-type=2") {
-                    (
-                        "application/xml",
-                        format!(
-                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-                             <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
-                             <Name>{TEST_BUCKET}</Name><Prefix></Prefix><KeyCount>1</KeyCount>\
-                             <MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>\
-                             <Contents><Key>{key}</Key>\
-                             <LastModified>2026-01-01T00:00:00.000Z</LastModified>\
-                             <ETag>&quot;00000000000000000000000000000000&quot;</ETag>\
-                             <Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>\
-                             </ListBucketResult>",
-                            body.len()
-                        ),
-                    )
+                let target = head.split_whitespace().nth(1).expect("request target");
+                seen.lock().unwrap().push(target.to_string());
+                let (content_type, body) = if target.contains("list-type=2") {
+                    let token = list_request_token(target);
+                    ("application/xml", listings.get(&token.map(str::to_owned)))
                 } else {
-                    ("application/x-ndjson", body)
+                    let path = target.split('?').next().unwrap();
+                    ("application/octet-stream", objects.get(path))
+                };
+                let (status, payload) = match body {
+                    Some(payload) => ("200 OK", payload.as_slice()),
+                    None => ("404 Not Found", &[][..]),
                 };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-                     ETag: \"00000000000000000000000000000000\"\r\nConnection: close\r\n\r\n{payload}",
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                     ETag: \"00000000000000000000000000000000\"\r\nConnection: close\r\n\r\n",
                     payload.len()
                 );
-                let _ = socket.write_all(response.as_bytes()).await;
+                if socket.write_all(response.as_bytes()).await.is_ok() {
+                    let _ = socket.write_all(payload).await;
+                }
                 let _ = socket.shutdown().await;
             });
         }
     });
-    format!("http://127.0.0.1:{port}")
+    (format!("http://127.0.0.1:{port}"), requests)
+}
+
+fn list_request_token(target: &str) -> Option<&str> {
+    target
+        .split_once('?')?
+        .1
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("continuation-token="))
+}
+
+async fn jsonl_server(keys: &[&str], body: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    let objects: Vec<_> = keys
+        .iter()
+        .map(|&key| (key, body.as_bytes().to_vec()))
+        .collect();
+    scripted_object_server(
+        &[ListPage {
+            request_token: None,
+            truncated: false,
+            next_token: None,
+            keys,
+        }],
+        &objects,
+    )
+    .await
+}
+
+fn scripted_source_config(endpoint: String) -> S3SourceConfig {
+    S3SourceConfig::new(TEST_BUCKET)
+        .endpoint_url(endpoint)
+        .region(REGION.to_string())
+        .credentials(faucet_source_s3::S3Credentials::Anonymous)
+        .prefix("data/")
+}
+
+#[tokio::test]
+async fn s3_listing_refuses_missing_repeated_and_stalled_continuations() {
+    let ctx = HashMap::new();
+    for (tokens, expected) in [
+        (&[None][..], "no continuation token"),
+        (&[Some("")][..], "no continuation token"),
+        (&[Some("a"), Some("a")][..], "continuation token repeated"),
+        (
+            &[Some("a"), Some("b"), Some("a")][..],
+            "continuation token repeated",
+        ),
+        (&[Some("a"), Some("b")][..], "no new object keys"),
+    ] {
+        let pages: Vec<_> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &next_token)| ListPage {
+                request_token: i.checked_sub(1).and_then(|prev| tokens[prev]),
+                truncated: true,
+                next_token,
+                keys: if i == 0 || expected == "no new object keys" {
+                    &["data/a.jsonl"]
+                } else {
+                    &["data/b.jsonl"]
+                },
+            })
+            .collect();
+        let (endpoint, requests) = scripted_object_server(&pages, &[]).await;
+        let source = S3Source::new(scripted_source_config(endpoint))
+            .await
+            .unwrap();
+        let mut rows = source.stream_pages(&ctx, 0);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), rows.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains(TEST_BUCKET) && error.contains(expected),
+            "{error}"
+        );
+        assert!(rows.next().await.is_none());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), tokens.len());
+        for (target, page) in requests.iter().zip(pages) {
+            assert!(target.contains("list-type=2"), "{target}");
+            assert_eq!(list_request_token(target), page.request_token);
+        }
+    }
+}
+
+#[tokio::test]
+async fn s3_listing_advances_through_filtered_pages() {
+    let (endpoint, requests) = scripted_object_server(
+        &[
+            ListPage {
+                request_token: None,
+                truncated: true,
+                next_token: Some("a"),
+                keys: &["data/a.jsonl"],
+            },
+            ListPage {
+                request_token: Some("a"),
+                truncated: true,
+                next_token: Some("b"),
+                keys: &["data/_SUCCESS"],
+            },
+            ListPage {
+                request_token: Some("b"),
+                truncated: false,
+                next_token: None,
+                keys: &["data/z.jsonl"],
+            },
+        ],
+        &[
+            ("data/a.jsonl", jsonl_body(1, 1).into_bytes()),
+            ("data/z.jsonl", jsonl_body(2, 2).into_bytes()),
+        ],
+    )
+    .await;
+    let source = S3Source::new(scripted_source_config(endpoint).concurrency(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_all(&source, 1).await,
+        vec![serde_json::json!({"id": 1}), serde_json::json!({"id": 2})]
+    );
+    let requests = requests.lock().unwrap();
+    let tokens: Vec<_> = requests
+        .iter()
+        .filter(|target| target.contains("list-type=2"))
+        .map(|target| list_request_token(target))
+        .collect();
+    assert_eq!(tokens, vec![None, Some("a"), Some("b")]);
+}
+
+#[tokio::test]
+async fn s3_listing_cap_finishes_before_checking_an_unused_token() {
+    let (endpoint, requests) = scripted_object_server(
+        &[ListPage {
+            request_token: None,
+            truncated: true,
+            next_token: None,
+            keys: &["data/_SUCCESS", "data/a.jsonl", "data/b.jsonl"],
+        }],
+        &[("data/a.jsonl", jsonl_body(1, 1).into_bytes())],
+    )
+    .await;
+    let source = S3Source::new(scripted_source_config(endpoint).max_objects(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        source.fetch_all().await.unwrap(),
+        vec![serde_json::json!({"id": 1})]
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].contains("list-type=2"));
+    assert_eq!(requests[1], format!("/{TEST_BUCKET}/data/a.jsonl"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_object_cap_limits_listing_and_reads() {
+    let (endpoint, requests) = jsonl_server(
+        &["data/_SUCCESS", "data/a.jsonl", "data/b.jsonl"],
+        jsonl_body(1, 1),
+    )
+    .await;
+    let config = S3SourceConfig::new(TEST_BUCKET)
+        .endpoint_url(endpoint)
+        .region(REGION.to_string())
+        .credentials(faucet_source_s3::S3Credentials::Anonymous)
+        .prefix("data/")
+        .max_objects(0);
+
+    let source = S3Source::new(config.clone()).await.unwrap();
+    assert!(source.fetch_all().await.unwrap().is_empty());
+    assert!(collect_all(&source, 1).await.is_empty());
+    #[cfg(feature = "arrow")]
+    {
+        let parquet = S3Source::new(config.clone().file_format(S3FileFormat::Parquet))
+            .await
+            .unwrap();
+        assert!(
+            parquet
+                .stream_batches(&HashMap::new(), 1)
+                .next()
+                .await
+                .is_none()
+        );
+    }
+    assert!(requests.lock().unwrap().is_empty());
+
+    let source = S3Source::new(config.max_objects(1)).await.unwrap();
+    assert_eq!(
+        source.fetch_all().await.unwrap(),
+        vec![serde_json::json!({"id": 1})]
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests[0].contains("list-type=2"), "{requests:?}");
+    assert_eq!(requests[1], format!("/{TEST_BUCKET}/data/a.jsonl"));
 }
 
 /// Under `verify_checksum` a JSON Lines object is verified before any of its
 /// records is emitted: a mismatch fails the read with no page delivered.
 #[tokio::test(flavor = "multi_thread")]
 async fn verify_checksum_emits_no_json_lines_record_from_a_mismatched_object() {
-    let endpoint = mismatched_etag_server("rows.jsonl", jsonl_body(1, 5)).await;
+    let (endpoint, _) = jsonl_server(&["rows.jsonl"], jsonl_body(1, 5)).await;
     let config = S3SourceConfig::new(TEST_BUCKET)
         .file_format(S3FileFormat::JsonLines)
         .with_batch_size(2)
@@ -1077,6 +1317,110 @@ async fn a_newline_free_jsonl_object_fails_at_max_object_bytes() {
     assert!(err.to_string().contains("max_object_bytes"), "{err}");
 }
 
+#[cfg(any(
+    feature = "file-format-csv",
+    feature = "file-format-xml",
+    feature = "file-format-excel"
+))]
+fn format_fixture_records() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"id": "1", "name": "ada"}),
+        serde_json::json!({"id": "2", "name": "grace"}),
+    ]
+}
+
+#[cfg(any(
+    feature = "file-format-csv",
+    feature = "file-format-xml",
+    feature = "file-format-excel"
+))]
+async fn format_fixture_endpoint(key: &str, body: Vec<u8>) -> String {
+    scripted_object_server(
+        &[ListPage {
+            request_token: None,
+            truncated: false,
+            next_token: None,
+            keys: &[key],
+        }],
+        &[(key, body)],
+    )
+    .await
+    .0
+}
+
+#[cfg(any(
+    feature = "file-format-csv",
+    feature = "file-format-xml",
+    feature = "file-format-excel"
+))]
+async fn assert_buffered_and_streamed_format(config: S3SourceConfig) {
+    let source = S3Source::new(config).await.unwrap();
+    let expected = format_fixture_records();
+    assert_eq!(source.fetch_all().await.unwrap(), expected);
+    assert_eq!(collect_all(&source, 1).await, expected);
+}
+
+#[cfg(any(feature = "file-format-csv", feature = "file-format-excel"))]
+async fn assert_buffered_and_streamed_format_error(config: S3SourceConfig, message: &str) {
+    let source = S3Source::new(config).await.unwrap();
+    let ctx = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 0);
+    let buffered_error = source.fetch_all().await.unwrap_err().to_string();
+    let streamed_error = pages.next().await.unwrap().err().unwrap().to_string();
+    assert_eq!(buffered_error, streamed_error);
+    assert!(buffered_error.contains(message), "{buffered_error}");
+}
+
+#[cfg(feature = "file-format-csv")]
+#[tokio::test]
+async fn buffered_csv_read_matches_rows() {
+    let endpoint =
+        format_fixture_endpoint("data/rows.csv", b"id;name\n1;ada\n2;grace\n".to_vec()).await;
+    let mut config = scripted_source_config(endpoint).file_format(S3FileFormat::Csv);
+    config.csv.delimiter = ";".into();
+    assert_buffered_and_streamed_format(config.clone()).await;
+    config.max_object_bytes = 8;
+    assert_buffered_and_streamed_format_error(config, "max_object_bytes").await;
+}
+
+#[cfg(feature = "file-format-xml")]
+#[tokio::test]
+async fn buffered_xml_read_matches_rows() {
+    let endpoint = format_fixture_endpoint(
+        "data/rows.xml",
+        b"<rows><person><id>1</id><name>ada</name></person><person><id>2</id><name>grace</name></person></rows>".to_vec(),
+    )
+    .await;
+    let mut config = scripted_source_config(endpoint).file_format(S3FileFormat::Xml);
+    config.xml.record_element = "person".into();
+    assert_buffered_and_streamed_format(config).await;
+}
+
+#[cfg(feature = "file-format-excel")]
+#[tokio::test]
+async fn buffered_xlsx_read_matches_rows() {
+    use faucet_core::file_format::{FileFormat, FormatOptions, encode};
+
+    let bytes = encode(
+        &format_fixture_records(),
+        FileFormat::Xlsx,
+        &FormatOptions::default(),
+    )
+    .unwrap();
+    let endpoint = format_fixture_endpoint("data/rows.xlsx", bytes).await;
+    assert_buffered_and_streamed_format(
+        scripted_source_config(endpoint).file_format(S3FileFormat::Xlsx),
+    )
+    .await;
+
+    let endpoint = format_fixture_endpoint("data/bad.xlsx", b"invalid workbook".to_vec()).await;
+    assert_buffered_and_streamed_format_error(
+        scripted_source_config(endpoint).file_format(S3FileFormat::Xlsx),
+        "S3 'data/bad.xlsx'",
+    )
+    .await;
+}
+
 /// Set the AWS variables every test in this binary shares, once per process:
 /// `setenv` racing another thread's `getenv` is undefined behaviour even when
 /// both sides write the same value.
@@ -1090,4 +1434,117 @@ fn set_test_env() {
         std::env::set_var("AWS_SECRET_ACCESS_KEY", SECRET_KEY);
         std::env::set_var("AWS_DEFAULT_REGION", REGION);
     });
+}
+
+#[cfg(feature = "file-format-orc")]
+#[tokio::test]
+async fn orc_decoded_budget_checks_remote_arrow_batches() {
+    const ORC: &[u8] = include_bytes!("../../../core/tests/fixtures/orc/people.orc");
+    let (endpoint, _) = scripted_object_server(
+        &[ListPage {
+            request_token: None,
+            truncated: false,
+            next_token: None,
+            keys: &["data/a.orc"],
+        }],
+        &[("data/a.orc", ORC.to_vec())],
+    )
+    .await;
+    let mut cfg = scripted_source_config(endpoint)
+        .file_format(S3FileFormat::Orc)
+        .with_batch_size(1);
+    cfg.orc.columns = Some(vec!["id".into()]);
+    cfg.max_decoded_bytes = Some(7);
+    let ctx = HashMap::new();
+    let source = S3Source::new(cfg.clone()).await.unwrap();
+    let mut pages = source.stream_batches(&ctx, 1);
+    let err = pages.next().await.unwrap().unwrap_err().to_string();
+    assert!(
+        err.contains("data/a.orc") && err.contains("max_decoded_bytes"),
+        "{err}"
+    );
+    assert!(pages.next().await.is_none());
+
+    cfg.max_decoded_bytes = Some(8);
+    let source = S3Source::new(cfg).await.unwrap();
+    let mut pages = source.stream_batches(&ctx, 1);
+    for _ in 0..3 {
+        assert_eq!(pages.next().await.unwrap().unwrap().num_rows(), 1);
+    }
+    assert!(pages.next().await.is_none());
+}
+
+#[cfg(feature = "file-format-orc")]
+#[tokio::test]
+async fn orc_remote_rows_keep_cross_object_page_boundaries_and_eager_limits() {
+    const ORC: &[u8] = include_bytes!("../../../core/tests/fixtures/orc/people.orc");
+    let (endpoint, _) = scripted_object_server(
+        &[ListPage {
+            request_token: None,
+            truncated: false,
+            next_token: None,
+            keys: &["data/a.orc", "data/b.orc"],
+        }],
+        &[("data/a.orc", ORC.to_vec()), ("data/b.orc", ORC.to_vec())],
+    )
+    .await;
+    let mut cfg = scripted_source_config(endpoint)
+        .file_format(S3FileFormat::Orc)
+        .with_batch_size(2);
+    cfg.orc.columns = Some(vec!["id".into()]);
+    let row = serde_json::json!({"id": 1});
+    cfg.max_decoded_bytes = Some(2 * faucet_core::file_format::budget::decoded_size(&row));
+    let source = S3Source::new(cfg.clone()).await.unwrap();
+    let ctx = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 0);
+    for ids in [[1, 2], [3, 1], [2, 3]] {
+        let page = pages.next().await.unwrap().unwrap();
+        assert_eq!(page.records, ids.map(|id| serde_json::json!({"id": id})));
+        assert!(page.bookmark.is_none());
+    }
+    assert!(pages.next().await.is_none());
+    assert!(
+        source
+            .fetch_all()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("max_decoded_bytes")
+    );
+
+    let mut crossing = cfg.clone().with_batch_size(4);
+    crossing.max_decoded_bytes = Some(3 * faucet_core::file_format::budget::decoded_size(&row));
+    let crossing = S3Source::new(crossing).await.unwrap();
+    assert_eq!(crossing.fetch_all().await.unwrap().len(), 6);
+    let mut pages = crossing.stream_pages(&ctx, 0);
+    let err = pages.next().await.unwrap().err().unwrap().to_string();
+    assert!(
+        err.contains("a container row page") && err.contains("max_decoded_bytes"),
+        "{err}"
+    );
+    assert!(pages.next().await.is_none());
+
+    let source = S3Source::new(cfg.with_batch_size(0)).await.unwrap();
+    let mut pages = source.stream_pages(&ctx, 2);
+    let err = pages.next().await.unwrap().err().unwrap().to_string();
+    assert!(err.contains("max_decoded_bytes"), "{err}");
+    assert!(pages.next().await.is_none());
+}
+
+#[cfg(all(feature = "file-format-avro", feature = "arrow"))]
+#[tokio::test]
+async fn invalid_avro_arrow_schema_fails_before_listing() {
+    let (endpoint, requests) = scripted_object_server(&[], &[]).await;
+    let mut cfg = scripted_source_config(endpoint).file_format(S3FileFormat::Avro);
+    cfg.avro.schema = Some(serde_json::json!({"type": "record", "name": "Invalid", "fields": 42}));
+    let source = S3Source::new(cfg).await.unwrap();
+    let context = HashMap::new();
+    let mut pages = source.stream_batches(&context, 1);
+    let err = pages.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(&err, faucet_core::FaucetError::Config(message) if message.contains("avro.schema")),
+        "{err}"
+    );
+    assert!(pages.next().await.is_none());
+    assert!(requests.lock().unwrap().is_empty());
 }

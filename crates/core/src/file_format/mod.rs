@@ -446,7 +446,7 @@ pub async fn decode(
 
 /// [`decode`], refusing an object that decodes to more than
 /// `max_decoded_bytes` (see [`DecodeBudget`]) where a format can expand past
-/// its input (Avro, Excel).
+/// its input (Avro, Excel, ORC).
 pub async fn decode_bounded(
     bytes: &[u8],
     format: FileFormat,
@@ -462,7 +462,7 @@ pub async fn decode_bounded(
         FileFormat::Xlsx => decode_xlsx(bytes, opts, max_decoded_bytes),
         FileFormat::Parquet => Err(columnar_refusal("decode")),
         FileFormat::Avro => decode_avro(bytes, opts, max_decoded_bytes),
-        FileFormat::Orc => decode_orc(bytes, opts),
+        FileFormat::Orc => decode_orc(bytes, opts, max_decoded_bytes),
     }
 }
 
@@ -490,7 +490,11 @@ pub async fn decode_owned_bounded(
     let opts = opts.clone();
     tokio::task::spawn_blocking(move || match format {
         #[cfg(feature = "file-format-orc")]
-        FileFormat::Orc => orc::decode_owned(bytes, &opts.orc),
+        FileFormat::Orc => orc::decode_input(
+            orc::OrcInput::Bytes(bytes.into()),
+            &opts.orc,
+            max_decoded_bytes,
+        ),
         other => {
             futures::executor::block_on(decode_bounded(&bytes, other, &opts, max_decoded_bytes))
         }
@@ -846,12 +850,16 @@ fn encode_avro(_: &[Value], _: &FormatOptions) -> Result<Vec<u8>, FaucetError> {
 }
 
 #[cfg(feature = "file-format-orc")]
-fn decode_orc(bytes: &[u8], opts: &FormatOptions) -> Result<Vec<Value>, FaucetError> {
-    orc::decode(bytes, &opts.orc)
+fn decode_orc(bytes: &[u8], opts: &FormatOptions, max: u64) -> Result<Vec<Value>, FaucetError> {
+    orc::decode_input(
+        orc::OrcInput::Bytes(bytes::Bytes::copy_from_slice(bytes)),
+        &opts.orc,
+        max,
+    )
 }
 
 #[cfg(not(feature = "file-format-orc"))]
-fn decode_orc(_: &[u8], _: &FormatOptions) -> Result<Vec<Value>, FaucetError> {
+fn decode_orc(_: &[u8], _: &FormatOptions, _: u64) -> Result<Vec<Value>, FaucetError> {
     Err(missing_feature(FileFormat::Orc, "file-format-orc"))
 }
 
@@ -1102,6 +1110,28 @@ mod tests {
                 .unwrap(),
             decode(FIXTURE, FileFormat::Orc, &opts).await.unwrap()
         );
+    }
+
+    #[cfg(feature = "file-format-orc")]
+    #[tokio::test]
+    async fn orc_bounded_decoders_charge_the_entire_object() {
+        const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/orc/people.orc");
+        let opts = FormatOptions::default();
+        let rows = decode(FIXTURE, FileFormat::Orc, &opts).await.unwrap();
+        let size = rows.iter().map(budget::decoded_size).sum::<u64>();
+        for limit in [size - 1, size] {
+            for result in [
+                decode_bounded(FIXTURE, FileFormat::Orc, &opts, limit).await,
+                decode_owned_bounded(FIXTURE.to_vec(), FileFormat::Orc, &opts, limit).await,
+            ] {
+                if limit == size {
+                    assert_eq!(result.unwrap(), rows);
+                } else {
+                    let err = result.unwrap_err();
+                    assert!(budget::is_exceeded(&err), "{err}");
+                }
+            }
+        }
     }
 
     /// Every variant's extension and wire name, so adding a format without

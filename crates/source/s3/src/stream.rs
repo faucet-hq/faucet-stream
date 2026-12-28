@@ -3,11 +3,18 @@
 use crate::config::{S3FileFormat, S3SourceConfig};
 use async_trait::async_trait;
 use aws_sdk_s3::Client;
+#[cfg(any(
+    feature = "file-format-csv",
+    feature = "file-format-xml",
+    feature = "file-format-excel"
+))]
+use faucet_core::file_format::FileFormat;
 use faucet_core::file_format::JsonLineError;
 use faucet_core::shard::{HashShard, ShardSpec, parse_hash_shard, plan_hash_shards};
 use faucet_core::{FaucetError, Stream, StreamPage};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Mutex;
 
@@ -128,8 +135,14 @@ impl S3Source {
         &self,
         prefix_override: Option<&str>,
     ) -> Result<Vec<String>, FaucetError> {
+        if self.config.max_objects == Some(0) {
+            return Ok(Vec::new());
+        }
+
         let mut keys = Vec::new();
         let mut continuation_token: Option<String> = None;
+        let mut seen_tokens = HashSet::new();
+        let mut listed_keys = HashSet::new();
 
         let effective_prefix = prefix_override.or(self.config.prefix.as_deref());
 
@@ -177,11 +190,36 @@ impl S3Source {
                 }
             }
 
-            if response.is_truncated() == Some(true) {
-                continuation_token = response.next_continuation_token().map(String::from);
-            } else {
+            if response.is_truncated() != Some(true) {
                 break;
             }
+            let listing_error = |reason| {
+                FaucetError::Source(format!(
+                    "S3 list objects error for bucket '{}': {reason}",
+                    self.config.bucket
+                ))
+            };
+            let token = response
+                .next_continuation_token()
+                .filter(|token| !token.is_empty())
+                .ok_or_else(|| listing_error("truncated listing has no continuation token"))?;
+            if !seen_tokens.insert(token.to_owned()) {
+                return Err(listing_error("continuation token repeated"));
+            }
+            let previous_count = listed_keys.len();
+            listed_keys.extend(
+                response
+                    .contents()
+                    .iter()
+                    .filter_map(|object| object.key().filter(|key| !key.is_empty()))
+                    .map(str::to_owned),
+            );
+            if listed_keys.len() == previous_count {
+                return Err(listing_error(
+                    "truncated listing returned no new object keys",
+                ));
+            }
+            continuation_token = Some(token.to_owned());
         }
 
         Ok(self.shard_filter(keys))
@@ -197,6 +235,16 @@ impl S3Source {
                 rows.extend(faucet_core::columnar::record_batch_to_values(batch)?);
             }
             return Ok(rows);
+        }
+        #[cfg(any(
+            feature = "file-format-csv",
+            feature = "file-format-xml",
+            feature = "file-format-excel"
+        ))]
+        if let Some(format @ (FileFormat::Csv | FileFormat::Xml | FileFormat::Xlsx)) =
+            self.config.file_format.shared()
+        {
+            return self.read_object_decoded(key, format).await;
         }
         let text = self.read_object_text(key).await?;
         self.parse_content(key, &text)
@@ -256,11 +304,17 @@ impl S3Source {
                 None => Fetched::Parquet(self.read_object_bytes(key).await?),
             },
             #[cfg(feature = "file-format-csv")]
-            S3FileFormat::Csv => self.fetch_decoded(key).await?,
+            S3FileFormat::Csv => {
+                Fetched::Records(self.read_object_decoded(key, FileFormat::Csv).await?)
+            }
             #[cfg(feature = "file-format-xml")]
-            S3FileFormat::Xml => self.fetch_decoded(key).await?,
+            S3FileFormat::Xml => {
+                Fetched::Records(self.read_object_decoded(key, FileFormat::Xml).await?)
+            }
             #[cfg(feature = "file-format-excel")]
-            S3FileFormat::Xlsx => self.fetch_decoded(key).await?,
+            S3FileFormat::Xlsx => {
+                Fetched::Records(self.read_object_decoded(key, FileFormat::Xlsx).await?)
+            }
             #[cfg(feature = "file-format-avro")]
             S3FileFormat::Avro => Fetched::Container(self.read_object_all(key).await?),
             #[cfg(feature = "file-format-orc")]
@@ -302,22 +356,20 @@ impl S3Source {
         feature = "file-format-xml",
         feature = "file-format-excel"
     ))]
-    async fn fetch_decoded(&self, key: &str) -> Result<Fetched, FaucetError> {
+    async fn read_object_decoded(
+        &self,
+        key: &str,
+        format: FileFormat,
+    ) -> Result<Vec<Value>, FaucetError> {
         let bytes = self.read_object_all(key).await?;
-        let format = self
-            .config
-            .file_format
-            .shared()
-            .ok_or_else(|| FaucetError::Source(format!("S3 '{key}': format has no decoder")))?;
-        let records = faucet_core::file_format::decode_owned_bounded(
+        faucet_core::file_format::decode_owned_bounded(
             bytes,
             format,
             &self.config.format_options(),
             self.config.decoded_bytes_limit(),
         )
         .await
-        .map_err(|e| FaucetError::Source(format!("S3 '{key}': {e}")))?;
-        Ok(Fetched::Records(records))
+        .map_err(|e| FaucetError::Source(format!("S3 '{key}': {e}")))
     }
 
     /// Whether this object can be read row group at a time, and a reader for it
@@ -571,99 +623,11 @@ impl S3Source {
     }
 }
 
-#[async_trait]
-impl faucet_core::Source for S3Source {
-    fn set_roundtrip_recorder(
-        &self,
-        recorder: std::sync::Arc<faucet_core::observability::RoundtripRecorder>,
-    ) {
-        self.roundtrips.install(recorder.clone());
-        self.calls.install_recorder(recorder);
-    }
-
-    fn set_call_context(&self, ctx: faucet_core::CallContext) {
-        self.calls.install(ctx);
-    }
-
-    async fn fetch_with_context(
-        &self,
-        context: &std::collections::HashMap<String, serde_json::Value>,
-    ) -> Result<Vec<Value>, FaucetError> {
-        // Avro / ORC decode in listing order against the first object's
-        // schema, which the ordered page stream already guarantees.
-        if self.is_container() {
-            let mut out = Vec::new();
-            let mut pages = self.stream_pages(context, 0);
-            while let Some(page) = pages.next().await {
-                out.extend(page?.records);
-            }
-            return Ok(out);
-        }
-        // Substitute context into prefix when parent context is provided.
-        let substituted_prefix: Option<String> = if !context.is_empty() {
-            self.config
-                .prefix
-                .as_ref()
-                .map(|p| faucet_core::util::substitute_context(p, context))
-        } else {
-            None
-        };
-
-        let keys = self.list_object_keys(substituted_prefix.as_deref()).await?;
-
-        tracing::info!(
-            bucket = %self.config.bucket,
-            objects = keys.len(),
-            "Listed S3 objects"
-        );
-
-        let concurrency = self.config.concurrency.max(1);
-
-        let results: Vec<Vec<Value>> = stream::iter(keys)
-            .map(|key| async move {
-                let records = self.read_object(&key).await?;
-                tracing::debug!(key = %key, records = records.len(), "Read S3 object");
-                Ok::<Vec<Value>, FaucetError>(records)
-            })
-            .buffer_unordered(concurrency)
-            .try_collect()
-            .await?;
-
-        let all_records: Vec<Value> = results.into_iter().flatten().collect();
-
-        tracing::info!(total_records = all_records.len(), "S3 fetch complete");
-        Ok(all_records)
-    }
-
-    /// Stream records from listed S3 objects without buffering the full
-    /// scan. Each emitted [`StreamPage`] holds up to
-    /// [`S3SourceConfig::batch_size`] records.
-    ///
-    /// The trait-level `batch_size` argument is ignored in favour of the
-    /// config field — the config is the user-facing knob the README
-    /// documents, and routing the pipeline-supplied hint through it would
-    /// silently override an explicit config value.
-    ///
-    /// Behaviour by format:
-    ///
-    /// - `JsonLines` / `RawText`: the object body is decoded line-by-line
-    ///   via [`tokio::io::AsyncBufReadExt::lines`] so client-side memory is
-    ///   bounded at `O(batch_size)` per object. Multi-object scans are
-    ///   flattened — a single page may carry lines drawn from any object.
-    /// - `JsonArray`: each object is buffered fully (the JSON value can
-    ///   only be parsed once the array is complete) and then its records
-    ///   are chunked into pages of `batch_size`. See the README "Streaming
-    ///   and batching" section for the caveat.
-    ///
-    /// `batch_size = 0` is the "no batching" sentinel: one [`StreamPage`]
-    /// is emitted per S3 object (no within-object chunking and no
-    /// cross-object accumulation). The S3 source has no
-    /// incremental-replication mode today, so every emitted page carries
-    /// `bookmark: None`.
-    fn stream_pages<'a>(
+impl S3Source {
+    fn pages<'a>(
         &'a self,
         context: &'a std::collections::HashMap<String, Value>,
-        _batch_size: usize,
+        _whole_container: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
         let batch_size = self.config.batch_size;
 
@@ -705,6 +669,8 @@ impl faucet_core::Source for S3Source {
                 .buffered(concurrency);
             #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
             let mut container = self.container_decoder()?;
+            #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
+            let mut page_budget = faucet_core::file_format::DecodeBudget::new(self.config.decoded_bytes_limit());
 
             while let Some((key, payload)) = fetched.next().await {
                 let key = &key;
@@ -712,9 +678,34 @@ impl faucet_core::Source for S3Source {
                 #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
                 let payload = match payload {
                     Fetched::Container(bytes) => {
-                        let (d, rows) = container
+                        let decoder = container
                             .take()
-                            .expect("a container object implies a container format")
+                            .expect("a container payload implies a container format");
+                        if !_whole_container && batch_size != 0 {
+                            let mut read = decoder.records_offloaded(
+                                key.to_string(),
+                                faucet_core::FileInput::Bytes(bytes),
+                                batch_size,
+                            );
+                            while let Some(rows) = read.next_chunk().await {
+                                for row in rows {
+                                    page_budget.charge_value(&row, "a container row page")?;
+                                    buffer.push(row);
+                                    if buffer.len() == batch_size {
+                                        let records = std::mem::replace(
+                                            &mut buffer,
+                                            Vec::with_capacity(initial_capacity),
+                                        );
+                                        page_budget.reset();
+                                        total += records.len();
+                                        yield StreamPage { records, bookmark: None };
+                                    }
+                                }
+                            }
+                            container = Some(read.finish().await?);
+                            continue;
+                        }
+                        let (d, rows) = decoder
                             .decode_all_offloaded(key.to_string(), faucet_core::FileInput::Bytes(bytes))
                             .await?;
                         container = Some(d);
@@ -924,6 +915,104 @@ impl faucet_core::Source for S3Source {
             );
         })
     }
+}
+
+#[async_trait]
+impl faucet_core::Source for S3Source {
+    fn set_roundtrip_recorder(
+        &self,
+        recorder: std::sync::Arc<faucet_core::observability::RoundtripRecorder>,
+    ) {
+        self.roundtrips.install(recorder.clone());
+        self.calls.install_recorder(recorder);
+    }
+
+    fn set_call_context(&self, ctx: faucet_core::CallContext) {
+        self.calls.install(ctx);
+    }
+
+    async fn fetch_with_context(
+        &self,
+        context: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        // Avro / ORC decode in listing order against the first object's
+        // schema, which the ordered page stream already guarantees.
+        if self.is_container() {
+            let mut out = Vec::new();
+            let mut pages = self.pages(context, true);
+            while let Some(page) = pages.next().await {
+                out.extend(page?.records);
+            }
+            return Ok(out);
+        }
+        // Substitute context into prefix when parent context is provided.
+        let substituted_prefix: Option<String> = if !context.is_empty() {
+            self.config
+                .prefix
+                .as_ref()
+                .map(|p| faucet_core::util::substitute_context(p, context))
+        } else {
+            None
+        };
+
+        let keys = self.list_object_keys(substituted_prefix.as_deref()).await?;
+
+        tracing::info!(
+            bucket = %self.config.bucket,
+            objects = keys.len(),
+            "Listed S3 objects"
+        );
+
+        let concurrency = self.config.concurrency.max(1);
+
+        let results: Vec<Vec<Value>> = stream::iter(keys)
+            .map(|key| async move {
+                let records = self.read_object(&key).await?;
+                tracing::debug!(key = %key, records = records.len(), "Read S3 object");
+                Ok::<Vec<Value>, FaucetError>(records)
+            })
+            .buffer_unordered(concurrency)
+            .try_collect()
+            .await?;
+
+        let all_records: Vec<Value> = results.into_iter().flatten().collect();
+
+        tracing::info!(total_records = all_records.len(), "S3 fetch complete");
+        Ok(all_records)
+    }
+
+    /// Stream records from listed S3 objects without buffering the full
+    /// scan. Each emitted [`StreamPage`] holds up to
+    /// [`S3SourceConfig::batch_size`] records.
+    ///
+    /// The trait-level `batch_size` argument is ignored in favour of the
+    /// config field — the config is the user-facing knob the README
+    /// documents, and routing the pipeline-supplied hint through it would
+    /// silently override an explicit config value.
+    ///
+    /// Behaviour by format:
+    ///
+    /// - `JsonLines` / `RawText`: the object body is decoded line-by-line
+    ///   via [`tokio::io::AsyncBufReadExt::lines`] so client-side memory is
+    ///   bounded at `O(batch_size)` per object. Multi-object scans are
+    ///   flattened — a single page may carry lines drawn from any object.
+    /// - `JsonArray`: each object is buffered fully (the JSON value can
+    ///   only be parsed once the array is complete) and then its records
+    ///   are chunked into pages of `batch_size`. See the README "Streaming
+    ///   and batching" section for the caveat.
+    ///
+    /// `batch_size = 0` is the "no batching" sentinel: one [`StreamPage`]
+    /// is emitted per S3 object (no within-object chunking and no
+    /// cross-object accumulation). The S3 source has no
+    /// incremental-replication mode today, so every emitted page carries
+    /// `bookmark: None`.
+    fn stream_pages<'a>(
+        &'a self,
+        context: &'a std::collections::HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
+        self.pages(context, false)
+    }
 
     /// The S3 source advertises the columnar fast path **only** when configured
     /// for the [`Parquet`](S3FileFormat::Parquet) format — the text formats
@@ -966,7 +1055,7 @@ impl faucet_core::Source for S3Source {
                 ))?;
             }
             #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
-            let mut container = self.container_decoder()?;
+            let container = self.container_decoder()?;
 
             let substituted_prefix: Option<String> = if !context.is_empty() {
                 self.config
@@ -983,6 +1072,28 @@ impl faucet_core::Source for S3Source {
                 objects = keys.len(),
                 "Listed S3 objects (columnar stream)",
             );
+
+            #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
+            if let Some(decoder) = container {
+                let objects = keys.len();
+                let mut pages = faucet_core::file_format::container::columnar_pages(
+                    keys,
+                    self.config.concurrency,
+                    decoder,
+                    self.config.batch_size,
+                    |key| async move { self.read_object_all(&key).await },
+                );
+                let mut total_pages = 0;
+                let mut total_records = 0;
+                while let Some(page) = pages.next().await {
+                    let page = page?;
+                    total_pages += 1;
+                    total_records += page.num_rows();
+                    yield page;
+                }
+                tracing::info!(pages = total_pages, total_records, objects, "S3 source columnar stream complete");
+                return;
+            }
 
             let mut reference: Option<arrow::datatypes::SchemaRef> = None;
             let mut total_records = 0usize;
@@ -1010,20 +1121,6 @@ impl faucet_core::Source for S3Source {
                     Fetched::Parquet(data) => {
                         let (schema, batches) = Self::decode_parquet(data, key, &self.config.parquet).await?;
                         check_schema(&mut reference, &schema, key)?;
-                        pending = batches;
-                    }
-                    #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
-                    Fetched::Container(bytes) => {
-                        let (d, batches) = container
-                            .take()
-                            .expect("a container object implies a container format")
-                            .decode_batches_offloaded(
-                                key.to_string(),
-                                faucet_core::FileInput::Bytes(bytes),
-                                self.config.batch_size,
-                            )
-                            .await?;
-                        container = Some(d);
                         pending = batches;
                     }
                     _ => Err(FaucetError::Source(format!(

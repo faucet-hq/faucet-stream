@@ -90,19 +90,32 @@ pub enum OrcInput {
 
 /// Decode a whole ORC object into records.
 pub fn decode(bytes: &[u8], opts: &OrcOptions) -> Result<Vec<Value>, FaucetError> {
-    decode_input(OrcInput::Bytes(bytes::Bytes::copy_from_slice(bytes)), opts)
+    decode_input(
+        OrcInput::Bytes(bytes::Bytes::copy_from_slice(bytes)),
+        opts,
+        u64::MAX,
+    )
 }
 
 /// [`decode`] taking ownership of the body, so it is read in place rather
 /// than copied (CORE-73).
 pub fn decode_owned(bytes: Vec<u8>, opts: &OrcOptions) -> Result<Vec<Value>, FaucetError> {
-    decode_input(OrcInput::Bytes(bytes::Bytes::from(bytes)), opts)
+    decode_input(OrcInput::Bytes(bytes::Bytes::from(bytes)), opts, u64::MAX)
 }
 
-fn decode_input(input: OrcInput, opts: &OrcOptions) -> Result<Vec<Value>, FaucetError> {
+pub(crate) fn decode_input(
+    input: OrcInput,
+    opts: &OrcOptions,
+    max: u64,
+) -> Result<Vec<Value>, FaucetError> {
     let mut out = Vec::new();
+    let mut budget = super::DecodeBudget::new(max);
     read_batches(input, opts, 0, &mut |b| {
-        out.extend(crate::columnar::record_batch_to_values(&b)?);
+        let rows = crate::columnar::record_batch_to_values(&b)?;
+        for row in &rows {
+            budget.charge_value(row, "an orc object")?;
+        }
+        out.extend(rows);
         Ok(())
     })?;
     Ok(out)

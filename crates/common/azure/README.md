@@ -71,7 +71,9 @@ sink is a `FileSink<AzureBackend>` (RFC 0013, #886). Build it with
 `AzureBackend::builder_for(build_azure(&conn)?, container).concurrency(n).scratch_dir(dir).build(base, &template)`.
 
 - Listing (overwrite commits, rollover cleanup) sends the key prefix to the
-  server and fetches page by page, one `list` round trip per page. A backend
+  server and fetches page by page, one `list` round trip per page. A repeated
+  nonempty continuation marker fails the listing before any keys are returned.
+  An empty or absent marker ends the listing. A backend
   built with `builder(store, …)` over a plain `ObjectStore` walks the
   prefix's directory and filters it instead; `paginated_list(store)` opts it in.
 

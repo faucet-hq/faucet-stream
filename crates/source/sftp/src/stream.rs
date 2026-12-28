@@ -435,37 +435,11 @@ impl SftpSource {
     }
 }
 
-#[async_trait]
-impl faucet_core::Source for SftpSource {
-    async fn fetch_with_context(
-        &self,
-        context: &HashMap<String, Value>,
-    ) -> Result<Vec<Value>, FaucetError> {
-        use futures::StreamExt;
-        let mut all = Vec::new();
-        let mut pages = self.stream_pages(context, self.config.batch_size);
-        while let Some(page) = pages.next().await {
-            all.extend(page?.records);
-        }
-        Ok(all)
-    }
-
-    /// Stream records from the resolved remote files without buffering the full
-    /// scan. Each emitted [`StreamPage`] holds up to
-    /// [`SftpSourceConfig::batch_size`] records.
-    ///
-    /// - `jsonl` / `raw_text`: files are decoded incrementally (line-by-line
-    ///   for JSONL; one record per file for raw text) so client memory is
-    ///   bounded regardless of file size. Multi-file scans flatten — a page
-    ///   may carry records from more than one file.
-    /// - `json_array`: each file is buffered fully, then its records chunked.
-    ///
-    /// `batch_size = 0` emits one page per file. Every page carries
-    /// `bookmark: None` — the SFTP source is not resumable.
-    fn stream_pages<'a>(
+impl SftpSource {
+    fn pages<'a>(
         &'a self,
         context: &'a HashMap<String, Value>,
-        _batch_size: usize,
+        _whole_container: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
         let batch_size = self.config.batch_size;
 
@@ -508,6 +482,8 @@ impl faucet_core::Source for SftpSource {
                 .buffered(concurrency);
             #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
             let mut container = self.container_decoder()?;
+            #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
+            let mut page_budget = faucet_core::file_format::DecodeBudget::new(self.config.decoded_bytes_limit());
 
             while let Some((file, payload)) = fetched.next().await {
                 let file = &file;
@@ -515,9 +491,34 @@ impl faucet_core::Source for SftpSource {
                 #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
                 let payload = match payload {
                     Fetched::Container(bytes) => {
-                        let (d, rows) = container
+                        let decoder = container
                             .take()
-                            .expect("a container file implies a container format")
+                            .expect("a container payload implies a container format");
+                        if !_whole_container && batch_size != 0 {
+                            let mut read = decoder.records_offloaded(
+                                file.to_string(),
+                                faucet_core::FileInput::Bytes(bytes),
+                                batch_size,
+                            );
+                            while let Some(rows) = read.next_chunk().await {
+                                for row in rows {
+                                    page_budget.charge_value(&row, "a container row page")?;
+                                    buffer.push(row);
+                                    if buffer.len() == batch_size {
+                                        let records = std::mem::replace(
+                                            &mut buffer,
+                                            Vec::with_capacity(initial_capacity),
+                                        );
+                                        page_budget.reset();
+                                        total += records.len();
+                                        yield StreamPage { records, bookmark: None };
+                                    }
+                                }
+                            }
+                            container = Some(read.finish().await?);
+                            continue;
+                        }
+                        let (d, rows) = decoder
                             .decode_all_offloaded(file.to_string(), faucet_core::FileInput::Bytes(bytes))
                             .await?;
                         container = Some(d);
@@ -675,6 +676,42 @@ impl faucet_core::Source for SftpSource {
 
             tracing::info!(total_records = total, files = files.len(), "SFTP source stream complete");
         })
+    }
+}
+
+#[async_trait]
+impl faucet_core::Source for SftpSource {
+    async fn fetch_with_context(
+        &self,
+        context: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        use futures::StreamExt;
+        let mut all = Vec::new();
+        let mut pages = self.pages(context, true);
+        while let Some(page) = pages.next().await {
+            all.extend(page?.records);
+        }
+        Ok(all)
+    }
+
+    /// Stream records from the resolved remote files without buffering the full
+    /// scan. Each emitted [`StreamPage`] holds up to
+    /// [`SftpSourceConfig::batch_size`] records.
+    ///
+    /// - `jsonl` / `raw_text`: files are decoded incrementally (line-by-line
+    ///   for JSONL; one record per file for raw text) so client memory is
+    ///   bounded regardless of file size. Multi-file scans flatten — a page
+    ///   may carry records from more than one file.
+    /// - `json_array`: each file is buffered fully, then its records chunked.
+    ///
+    /// `batch_size = 0` emits one page per file. Every page carries
+    /// `bookmark: None` — the SFTP source is not resumable.
+    fn stream_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
+        self.pages(context, false)
     }
 
     fn config_schema(&self) -> Value {

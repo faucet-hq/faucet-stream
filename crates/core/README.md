@@ -1041,6 +1041,10 @@ Defaults: `transform-flatten`, `transform-rename-keys`, `transform-keys-case`.
 
 > Connector authors: enable in your **own** `Cargo.toml` every feature your crate uses — the feature-isolation CI matrix builds each connector alone, so relying on workspace feature unification compiles locally but fails CI.
 
+ORC decoded limits charge Arrow batches by their slice buffer sizes and whole-object
+row decodes by the cumulative size of their JSON values. The reader may allocate
+stripe buffers before the output is checked.
+
 ## Troubleshooting / FAQ
 
 | Symptom | Likely cause & fix |

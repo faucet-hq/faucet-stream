@@ -28,6 +28,7 @@ use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
+use tokio::io::AsyncReadExt;
 
 /// Reads one S3 object's byte ranges on demand.
 pub(crate) struct S3RangeReader {
@@ -151,20 +152,68 @@ impl S3RangeReader {
                     Err(e) if precondition_failed(&e) => return Ok(Err(replaced(&self.key))),
                     Err(e) => return Ok(Err(failed(&self.key, &header, "", e))),
                 };
+                if !matches_content_range(response.content_range(), &range, self.len) {
+                    return Ok(Err(failed(
+                        &self.key,
+                        &header,
+                        "",
+                        format_args!(
+                            "missing or invalid Content-Range (expected bytes {}-{}/{})",
+                            range.start,
+                            range.end - 1,
+                            self.len
+                        ),
+                    )));
+                }
+                let mut bytes = Vec::new();
                 Ok(response
                     .body
-                    .collect()
+                    .into_async_read()
+                    .take(wanted.saturating_add(1))
+                    .read_to_end(&mut bytes)
                     .await
+                    .map(|_| Bytes::from(bytes))
                     .map_err(|e| failed(&self.key, &header, " mid-stream", e)))
             })
             .await
             .map_err(|e| ParquetError::External(Box::new(e)))?;
-        let bytes = fetched?.into_bytes();
-        if bytes.len() as u64 != wanted {
-            return Err(short(&self.key, &header, bytes.len() as u64, wanted));
+        let bytes = fetched?;
+        let received = bytes.len() as u64;
+        if received < wanted {
+            return Err(short(&self.key, &header, received, wanted));
+        }
+        if received > wanted {
+            return Err(failed(
+                &self.key,
+                &header,
+                "",
+                "body exceeds the requested range",
+            ));
         }
         Ok(bytes)
     }
+}
+
+fn matches_content_range(value: Option<&str>, range: &Range<u64>, len: u64) -> bool {
+    let Some((unit, bounds)) = value.and_then(|text| text.trim().split_once(' ')) else {
+        return false;
+    };
+    let Some((interval, total)) = bounds.split_once('/') else {
+        return false;
+    };
+    let Some((first, last)) = interval.split_once('-') else {
+        return false;
+    };
+    let number = |text: &str| {
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
+    };
+    unit.eq_ignore_ascii_case("bytes")
+        && number(first) == Some(range.start)
+        && number(last) == range.end.checked_sub(1)
+        && number(total) == Some(len)
 }
 
 /// The inclusive-on-both-ends HTTP range header for `range`.
@@ -264,6 +313,25 @@ mod tests {
         // fifth byte and shift every subsequent column value.
         assert_eq!(range_header(&(0..4)), "bytes=0-3");
         assert_eq!(range_header(&(1_000..1_001)), "bytes=1000-1000");
+    }
+
+    #[test]
+    fn a_content_range_matches_the_requested_interval_and_object_size() {
+        let range = 8..12;
+        assert!(matches_content_range(Some("bytes 8-11/32"), &range, 32));
+        assert!(matches_content_range(Some("BYTES 08-011/032"), &range, 32));
+        for value in [
+            None,
+            Some("bytes 9-12/32"),
+            Some("bytes 8-10/32"),
+            Some("bytes 8-11/33"),
+            Some("bytes 8-11/*"),
+            Some("bytes +8-11/32"),
+            Some("items 8-11/32"),
+            Some("bytes 8-11/32, bytes 8-11/32"),
+        ] {
+            assert!(!matches_content_range(value, &range, 32), "{value:?}");
+        }
     }
 
     #[test]

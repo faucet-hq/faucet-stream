@@ -149,6 +149,10 @@ impl AzureBlobSource {
         &self,
         prefix_override: Option<&str>,
     ) -> Result<Vec<String>, FaucetError> {
+        if self.config.max_objects == Some(0) {
+            return Ok(Vec::new());
+        }
+
         if let Some(keys) = &self.config.object_keys {
             return Ok(cap_keys(keys.clone(), self.config.max_objects));
         }
@@ -639,69 +643,11 @@ fn account_name(conn: &faucet_common_azure::AzureConnection) -> Option<String> {
 /// The account name of the Azurite storage emulator.
 const EMULATOR_ACCOUNT: &str = "devstoreaccount1";
 
-#[async_trait]
-impl faucet_core::Source for AzureBlobSource {
-    async fn fetch_with_context(
-        &self,
-        context: &HashMap<String, Value>,
-    ) -> Result<Vec<Value>, FaucetError> {
-        // Every format decoded at fetch time (CSV / XML / Excel / Parquet) and
-        // the containers (Avro / ORC, decoded in listing order against the
-        // first blob's schema) go through the ordered page stream; only the
-        // three text formats are parsed here.
-        if !matches!(
-            self.config.file_format,
-            AzureFileFormat::JsonLines | AzureFileFormat::JsonArray | AzureFileFormat::RawText
-        ) {
-            let mut out = Vec::new();
-            let mut pages = self.stream_pages(context, 0);
-            while let Some(page) = pages.next().await {
-                out.extend(page?.records);
-            }
-            return Ok(out);
-        }
-        let substituted_prefix: Option<String> = if !context.is_empty() {
-            self.config
-                .prefix
-                .as_ref()
-                .map(|p| faucet_core::util::substitute_context(p, context))
-        } else {
-            None
-        };
-
-        let keys = self
-            .list_object_names(substituted_prefix.as_deref())
-            .await?;
-        tracing::info!(
-            container = %self.config.container(),
-            objects = keys.len(),
-            "Listed Azure objects",
-        );
-
-        let concurrency = self.config.concurrency.max(1);
-        let results: Vec<Vec<Value>> = stream::iter(keys)
-            .map(|key| async move {
-                let text = self.read_object_text(&key).await?;
-                let records = self.parse_content(&key, &text)?;
-                tracing::debug!(key = %key, records = records.len(), "Read Azure object");
-                Ok::<Vec<Value>, FaucetError>(records)
-            })
-            .buffer_unordered(concurrency)
-            .try_collect()
-            .await?;
-
-        let all_records: Vec<Value> = results.into_iter().flatten().collect();
-        tracing::info!(total_records = all_records.len(), "Azure fetch complete");
-        Ok(all_records)
-    }
-
-    /// Stream records from listed Azure objects without buffering the full
-    /// scan. Mirrors the S3/GCS object sources — see those for the per-format
-    /// reasoning. `batch_size = 0` emits one page per object.
-    fn stream_pages<'a>(
+impl AzureBlobSource {
+    fn pages<'a>(
         &'a self,
         context: &'a HashMap<String, Value>,
-        _batch_size: usize,
+        _whole_container: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
         let batch_size = self.config.batch_size;
 
@@ -742,6 +688,8 @@ impl faucet_core::Source for AzureBlobSource {
                 .buffered(concurrency);
             #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
             let mut container = self.container_decoder()?;
+            #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
+            let mut page_budget = faucet_core::file_format::DecodeBudget::new(self.config.decoded_bytes_limit());
 
             while let Some((key, payload)) = fetched.next().await {
                 let key = &key;
@@ -749,9 +697,34 @@ impl faucet_core::Source for AzureBlobSource {
                 #[cfg(any(feature = "file-format-avro", feature = "file-format-orc"))]
                 let payload = match payload {
                     Fetched::Container(bytes) => {
-                        let (d, rows) = container
+                        let decoder = container
                             .take()
-                            .expect("a container object implies a container format")
+                            .expect("a container payload implies a container format");
+                        if !_whole_container && batch_size != 0 {
+                            let mut read = decoder.records_offloaded(
+                                key.to_string(),
+                                faucet_core::FileInput::Bytes(bytes),
+                                batch_size,
+                            );
+                            while let Some(rows) = read.next_chunk().await {
+                                for row in rows {
+                                    page_budget.charge_value(&row, "a container row page")?;
+                                    buffer.push(row);
+                                    if buffer.len() == batch_size {
+                                        let records = std::mem::replace(
+                                            &mut buffer,
+                                            Vec::with_capacity(initial_capacity),
+                                        );
+                                        page_budget.reset();
+                                        total += records.len();
+                                        yield StreamPage { records, bookmark: None };
+                                    }
+                                }
+                            }
+                            container = Some(read.finish().await?);
+                            continue;
+                        }
+                        let (d, rows) = decoder
                             .decode_all_offloaded(key.to_string(), faucet_core::FileInput::Bytes(bytes))
                             .await?;
                         container = Some(d);
@@ -909,6 +882,74 @@ impl faucet_core::Source for AzureBlobSource {
                 "Azure source stream complete",
             );
         })
+    }
+}
+
+#[async_trait]
+impl faucet_core::Source for AzureBlobSource {
+    async fn fetch_with_context(
+        &self,
+        context: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        // Every format decoded at fetch time (CSV / XML / Excel / Parquet) and
+        // the containers (Avro / ORC, decoded in listing order against the
+        // first blob's schema) go through the ordered page stream; only the
+        // three text formats are parsed here.
+        if !matches!(
+            self.config.file_format,
+            AzureFileFormat::JsonLines | AzureFileFormat::JsonArray | AzureFileFormat::RawText
+        ) {
+            let mut out = Vec::new();
+            let mut pages = self.pages(context, true);
+            while let Some(page) = pages.next().await {
+                out.extend(page?.records);
+            }
+            return Ok(out);
+        }
+        let substituted_prefix: Option<String> = if !context.is_empty() {
+            self.config
+                .prefix
+                .as_ref()
+                .map(|p| faucet_core::util::substitute_context(p, context))
+        } else {
+            None
+        };
+
+        let keys = self
+            .list_object_names(substituted_prefix.as_deref())
+            .await?;
+        tracing::info!(
+            container = %self.config.container(),
+            objects = keys.len(),
+            "Listed Azure objects",
+        );
+
+        let concurrency = self.config.concurrency.max(1);
+        let results: Vec<Vec<Value>> = stream::iter(keys)
+            .map(|key| async move {
+                let text = self.read_object_text(&key).await?;
+                let records = self.parse_content(&key, &text)?;
+                tracing::debug!(key = %key, records = records.len(), "Read Azure object");
+                Ok::<Vec<Value>, FaucetError>(records)
+            })
+            .buffer_unordered(concurrency)
+            .try_collect()
+            .await?;
+
+        let all_records: Vec<Value> = results.into_iter().flatten().collect();
+        tracing::info!(total_records = all_records.len(), "Azure fetch complete");
+        Ok(all_records)
+    }
+
+    /// Stream records from listed Azure objects without buffering the full
+    /// scan. Mirrors the S3/GCS object sources — see those for the per-format
+    /// reasoning. `batch_size = 0` emits one page per object.
+    fn stream_pages<'a>(
+        &'a self,
+        context: &'a HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
+        self.pages(context, false)
     }
 
     fn config_schema(&self) -> Value {

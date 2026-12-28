@@ -94,9 +94,9 @@ finished: scratch objects (`*.faucet-tmp`, `*.faucet-tmp-body`, `-old`,
 | `endpoint_url` | string | *(none)* | Custom endpoint URL for S3-compatible services (MinIO, LocalStack, R2). |
 | `file_format` | enum | `json_lines` | How object bodies are parsed — `json_lines`, `json_array`, `raw_text`, `parquet`, `csv`, `xml`, `xlsx`. See below. |
 | `include` | string | *(unset)* | Glob over the whole object key selecting what to read (e.g. `exports/*.parquet`). Without it, zero-byte folder markers and keys with a `_`- or `.`-prefixed segment below the prefix (`_SUCCESS`, `_temporary/…`, `.crc`) are skipped; with it, exactly the matching keys are read. |
-| `max_objects` | int | *(all)* | Cap on the number of objects read. `None` reads every matching object. |
+| `max_objects` | int | *(all)* | Cap on the number of objects read. `None` reads every matching object. Zero skips listing and reads no objects. |
 | `max_object_bytes` | int | `2147483648` | Largest object, once decompressed, that a whole-object format (JSON array, raw text, CSV, XML, Excel, Avro, ORC, buffered Parquet, and JSON Lines under `verify_checksum`) may reach; a larger one fails the run instead of exhausting memory. It also bounds one line of a streamed JSON Lines object, so an object with no newline fails the same way, and one ranged read of a streamed Parquet object (a footer or a column chunk), refused before it is requested. |
-| `max_decoded_bytes` | int | 64 × `max_object_bytes`, at most 16 GiB | Most bytes one object may decode to in memory where a format can expand past its input: an Avro file's records (per batch where the file streams) and an Excel workbook's parts and shared strings. A file past it fails with an error instead of exhausting memory. |
+| `max_decoded_bytes` | int | 64 × `max_object_bytes`, at most 16 GiB | Decoded-size limit for Avro, ORC and Excel. See [Avro and ORC](#avro-and-orc-719) for the units on row and Arrow paths. Excel checks workbook parts and shared strings. |
 | `concurrency` | int | `10` | Maximum number of objects fetched concurrently. Clamped to `≥ 1` at runtime. |
 | `batch_size` | int | `1000` | Records per emitted `StreamPage`. See [Streaming & batching](#streaming--batching). Rejected above `MAX_BATCH_SIZE` (1,000,000) by `faucet_core::validate_batch_size`. |
 | `compression` | enum | `auto` | *(requires the `compression` feature)* Per-object decompression codec — `none` / `gzip` / `zstd` / `auto`. |
@@ -260,7 +260,7 @@ Behaviour by format:
 
 > **Memory ceiling — `raw_text` / `json_array`.** Both formats hold one whole decoded object in memory at a time (inherent: `raw_text`'s record *is* the file, and a JSON array isn't valid until its closing `]`). Because objects are fetched concurrently, peak memory is roughly **`concurrency` × (largest object's decoded size)**, not `batch_size`. For large `raw_text` / `json_array` objects, lower `concurrency` to cap peak memory, or re-emit the data as `json_lines` upstream so it streams line-by-line.
 
-> **Parquet streams row groups.** A `file_format: parquet` object is read over byte ranges — its footer locates every row group, so peak memory is one Arrow batch (capped at `batch_size`), not the object. Two settings fall back to reading the whole object, because each is a guarantee worth more than the memory saving: `verify_checksum: true` (the checksum covers the whole object, so verifying it means streaming all of it) and a resolved `compression` codec (a compressed member is not randomly addressable). Records are identical either way. Every range read carries the object's ETag as an `If-Match` precondition, as the first metadata read saw it, so an object replaced mid-read fails the run instead of mixing row groups from two versions. Only `s3:GetObject` is needed: pinning by `VersionId` (authorized as `s3:GetObjectVersion`) is used only when the store reports no ETag.
+> **Parquet streams row groups.** A `file_format: parquet` object is read over byte ranges — its footer locates every row group, so peak memory is one Arrow batch (capped at `batch_size`), not the object. Two settings fall back to reading the whole object, because each is a guarantee worth more than the memory saving: `verify_checksum: true` (the checksum covers the whole object, so verifying it means streaming all of it) and a resolved `compression` codec (a compressed member is not randomly addressable). Records are identical either way. Every range read carries the object's ETag as an `If-Match` precondition, as the first metadata read saw it, so an object replaced mid-read fails the run instead of mixing row groups from two versions. Only `s3:GetObject` is needed: pinning by `VersionId` (authorized as `s3:GetObjectVersion`) is used only when the store reports no ETag. A ranged reply must identify the exact interval and object size in `Content-Range` before the source consumes its body.
 
 
 The S3 source has **no incremental-replication mode** today, so every emitted page carries `bookmark: None`. It does not implement resume/state, effectively-once, write modes, or a dead-letter queue (those are sink- or CDC-source-specific capabilities).
@@ -387,7 +387,7 @@ To run a full pipeline, wrap the source with any sink in `faucet_core::Pipeline`
 ## How it works
 
 - **Client reuse** — the `aws-sdk-s3` `Client` is built once in `S3Source::new()` (resolving region and `endpoint_url`) and reused for every list and get. No per-object client construction.
-- **Paginated listing** — `list_objects_v2` follows `next_continuation_token` until the response is no longer truncated, stopping early once `max_objects` is reached.
+- **Paginated listing** — `list_objects_v2` follows `next_continuation_token` until the response is no longer truncated, stopping early once `max_objects` is reached. Each additional page requires a new continuation token and at least one newly listed key. Keys excluded by filters still count toward listing progress. A listing that stalls or cycles fails before object reads.
 - **Parallel reads** — `stream_pages` fetches listed keys through an ordered `futures::stream::buffered(concurrency)` look-ahead, so up to `concurrency` `GetObject` calls are in flight while the current object is being decoded; the eager batch path uses `buffer_unordered(concurrency)`. `concurrency: 0` is clamped to 1.
 - **What the look-ahead holds** — for `json_lines` it is only the open body readers (opening an object does not download it), and for `parquet` only the footer metadata, so peak memory stays `O(batch_size)`; for `json_array` / `raw_text`, and for `json_lines` under `verify_checksum`, it is up to `concurrency` whole object bodies, which is the memory bound the knob advertises.
 - **Streaming decode** — `json_lines` / `raw_text` open each body as an `AsyncBufRead` and decode line-by-line; only `json_array` buffers a full object before parsing.
@@ -450,7 +450,8 @@ cluster coordinator a run reads every object, unchanged.
 
 Beyond JSON Lines, JSON array and raw text, this source reads **CSV**, **XML**
 and **Excel** through `faucet_core::file_format`, so the records it produces
-match what every other file connector produces for the same bytes.
+match what every other file connector produces for the same bytes. Buffered
+and streamed reads apply the same format options and whole-object limits.
 
 ```yaml
 source:
@@ -491,6 +492,18 @@ an exact string on the row path and `Decimal128` on the columnar path, and
 `file_format: orc` reads ORC (read-only; there is no ORC sink), projected by
 `orc.columns`. The whole object is fetched first, because the footer is at the
 end, and then decoded stripe by stripe. Every object must share one schema.
+
+Avro and ORC decode in listing order. The source finishes fetching each object
+before decoding it. A two-slot queue holds decoded chunks during streaming, so
+a decode error can follow previously emitted rows or Arrow batches from the
+same object. Row streams enforce `max_decoded_bytes` on each decoder chunk
+and each assembled page, including pages that span objects. A page that
+crosses the limit fails before it is emitted. Buffered row reads and row
+streams with `batch_size: 0` apply the limit to the whole object. Avro checks
+decoded records before Arrow conversion. ORC checks the projected Arrow
+buffers of each batch. With `batch_size: 0`, Avro Arrow reads use one batch per
+object and ORC Arrow reads use the decoder's natural batches. ORC can
+allocate stripe buffers before checking decoded output.
 
 ```yaml
 file_format: avro
