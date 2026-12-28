@@ -37,6 +37,7 @@ fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with(".faucet-overwrite-"))
         .collect();
     v.sort();
     v
@@ -51,6 +52,12 @@ async fn an_empty_run_removes_the_previous_file() {
     assert!(run(cfg.clone(), rows(0), None).await);
     assert!(names(dir.path()).is_empty());
     assert!(run(cfg, rows(0), None).await);
+    #[cfg(unix)]
+    assert!(
+        dir.path()
+            .join(".faucet-overwrite-out.jsonl.commits/.execution-fence")
+            .is_file()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

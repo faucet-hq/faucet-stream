@@ -74,12 +74,12 @@ async fn a_contended_local_commit_preserves_staging_until_the_owner_releases() {
     let backend = LocalBackend::new(
         dir.path().to_str().unwrap(),
         &NameTemplate {
-            name: "other.jsonl".into(),
+            name: "f-{part}.jsonl".into(),
         },
         false,
     );
     let ExecutionFenceAttempt::Held(holder) = backend.try_execution_fence().await.unwrap() else {
-        panic!("the local directory fence should be available");
+        panic!("the output family fence should be available");
     };
     set_lock_timings(Some(LockTimings {
         poll: Duration::from_millis(5),

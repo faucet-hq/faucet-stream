@@ -1309,6 +1309,12 @@ impl SchemaDriver for IcebergDriver {
             .within(calls, "commit")
             .await?
             .map_err(evolve_schema_err)?;
+        if evolved.metadata().uuid() != table.metadata().uuid() {
+            let error =
+                FaucetError::Sink("iceberg: the table was replaced during schema evolution".into());
+            state.poison(&error);
+            return Err(error);
+        }
         Self::close_writer(calls, &mut state).await?;
         state.keep_committed(evolved, &table);
         Ok(())
