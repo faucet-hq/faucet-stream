@@ -242,7 +242,7 @@ fn build_named_catalog(
 ) -> CliResult<HashMap<String, ConnectorSpec>> {
     // First sweep: find each template's `<NAME>` by spotting
     // `<prefix><NAME>_TYPE`.
-    let mut kinds: BTreeMap<String, String> = BTreeMap::new();
+    let mut selectors: BTreeMap<String, Vec<(&String, &String)>> = BTreeMap::new();
     for (key, value) in env {
         let Some(suffix) = key.strip_prefix(prefix) else {
             continue;
@@ -253,14 +253,19 @@ fn build_named_catalog(
         if name_upper.is_empty() {
             continue;
         }
-        kinds.insert(name_upper.to_ascii_lowercase(), value.clone());
+        selectors
+            .entry(name_upper.to_ascii_lowercase())
+            .or_default()
+            .push((key, value));
     }
     // A `*_TYPE` var nested under another template whose value is no
     // connector kind is that template's field (`PG_SLOT_TYPE=temporary` is
     // `pg`'s `slot_type`), not a template of its own (#789 CLI-138).
-    let candidates: Vec<String> = kinds.keys().cloned().collect();
-    kinds.retain(|name, kind| {
-        known_kinds.contains(&kind.as_str())
+    let candidates: Vec<String> = selectors.keys().cloned().collect();
+    selectors.retain(|name, entries| {
+        entries
+            .iter()
+            .any(|(_, kind)| known_kinds.contains(&kind.as_str()))
             || !candidates
                 .iter()
                 .any(|other| other != name && name.starts_with(&format!("{other}_")))
@@ -270,14 +275,22 @@ fn build_named_catalog(
     // absorb `users_api`'s vars, since `FAUCET_SOURCES_USERS_` is a prefix of
     // `FAUCET_SOURCES_USERS_API_` — the shorter template silently gets the
     // longer one's fields (#146 M17).
-    let scope_prefixes: Vec<String> = kinds
+    let scope_prefixes: Vec<String> = selectors
         .keys()
         .map(|name| format!("{prefix}{}_", name.to_ascii_uppercase()))
         .collect();
 
     // Second sweep: harvest each template's config block.
     let mut out: HashMap<String, ConnectorSpec> = HashMap::new();
-    for (name, kind) in kinds {
+    for (name, mut entries) in selectors {
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        if let [first, second, ..] = entries.as_slice() {
+            return Err(CliError::Config(format!(
+                "conflicting environment variables '{}' and '{}' select named connector template '{name}' — pick one",
+                first.0, second.0
+            )));
+        }
+        let kind = entries[0].1.clone();
         let scope_prefix = format!("{prefix}{}_", name.to_ascii_uppercase());
         // A view of `env` containing only the vars whose longest matching
         // template prefix is THIS template's — i.e. drop any var that also

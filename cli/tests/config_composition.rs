@@ -9,8 +9,14 @@ fn faucet() -> Command {
     Command::cargo_bin("faucet").expect("faucet binary builds")
 }
 
-#[test]
-fn loaded_env_file_profile_matches_preview_and_run() {
+const PROFILE_CASES: [(Option<&str>, &[&str], &str); 4] = [
+    (None, &[], "from-file.jsonl"),
+    (Some("process"), &[], "from-process.jsonl"),
+    (Some("process"), &["--profile", "flag"], "from-flag.jsonl"),
+    (None, &["--no-env-file"], "base.jsonl"),
+];
+
+fn profile_fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("input.jsonl"), "{\"id\":1}\n").unwrap();
     fs::write(dir.path().join(".env"), "FAUCET_PROFILE=file\n").unwrap();
@@ -27,21 +33,23 @@ profiles:
 "#,
     )
     .unwrap();
+    dir
+}
 
-    for (process, flags, expected) in [
-        (None, &[][..], "from-file.jsonl"),
-        (Some("process"), &[], "from-process.jsonl"),
-        (Some("process"), &["--profile", "flag"], "from-flag.jsonl"),
-        (None, &["--no-env-file"], "base.jsonl"),
-    ] {
-        let command = || {
-            let mut cmd = faucet();
-            cmd.current_dir(dir.path()).env_clear();
-            if let Some(profile) = process {
-                cmd.env("FAUCET_PROFILE", profile);
-            }
-            cmd
-        };
+fn profile_command(dir: &tempfile::TempDir, process: Option<&str>) -> Command {
+    let mut cmd = faucet();
+    cmd.current_dir(dir.path()).env_clear();
+    if let Some(profile) = process {
+        cmd.env("FAUCET_PROFILE", profile);
+    }
+    cmd
+}
+
+#[test]
+fn loaded_env_file_profile_matches_preview_and_run() {
+    let dir = profile_fixture();
+    for (process, flags, expected) in PROFILE_CASES {
+        let command = || profile_command(&dir, process);
         command()
             .args(["validate", "app.yaml", "--show-composed"])
             .args(flags)
@@ -62,6 +70,68 @@ profiles:
             fs::read_to_string(dir.path().join(expected)).unwrap(),
             "{\"id\":1}\n"
         );
+    }
+}
+
+#[cfg(all(feature = "policy", feature = "contract"))]
+#[test]
+fn policy_uses_the_loaded_env_file_profile_as_fallback() {
+    let dir = profile_fixture();
+    fs::write(
+        dir.path().join("policy.yaml"),
+        r#"version: 1
+extends: ./app.yaml
+pipeline:
+  contract:
+    version: "1"
+    fields: [{ name: id, type: integer }]
+  sink:
+    attributes: { residency: eu, profile_output: base.jsonl }
+policy:
+  classifications: [{ label: identifier, fields: [id] }]
+  rules:
+    - name: identifier-residency
+      when: { label: identifier }
+      require: { residency: [eu] }
+profiles:
+  file:
+    pipeline:
+      sink:
+        attributes: { residency: us, profile_output: from-file.jsonl }
+  process:
+    pipeline:
+      sink:
+        attributes: { profile_output: from-process.jsonl }
+  flag:
+    pipeline:
+      sink:
+        attributes: { profile_output: from-flag.jsonl }
+"#,
+    )
+    .unwrap();
+
+    for (process, flags, expected) in PROFILE_CASES {
+        let output = profile_command(&dir, process)
+            .args(["policy", "policy.yaml", "--json"])
+            .args(flags)
+            .output()
+            .unwrap();
+        let expected_violations = usize::from(expected == "from-file.jsonl");
+        assert_eq!(
+            output.status.code(),
+            Some(expected_violations as i32),
+            "{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["rows"][0]["attributes"]["profile_output"], expected);
+        assert_eq!(report["violations"], expected_violations);
+        if expected_violations == 1 {
+            assert_eq!(
+                report["rows"][0]["violations"][0]["rule"],
+                "identifier-residency"
+            );
+        }
     }
 }
 

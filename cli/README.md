@@ -1736,6 +1736,8 @@ JSON pipeline documents and JSON objects supplied for connector, state, or trans
 
 Supply each field through one variable in its scope. For example, `FAUCET_SOURCE_REST_AUTH` and `FAUCET_SOURCE_REST_AUTH_JSON` conflict, as do `FAUCET_SOURCE_REST_AUTH_JSON` and `FAUCET_SOURCE_REST_auth_json`. The error shows the variable names and omits their values.
 
+Use one selector per named source or sink template. Template names are lowercased, so `FAUCET_SOURCES_USERS_TYPE` and `FAUCET_SOURCES_users_TYPE` conflict even when both select the same connector.
+
 ### Loading a `.env` file first
 
 Use `--env-file PATH` to load a `.env` file into the process environment before the env walker runs. Existing process-env values always win (12-factor convention). `--env-file` only works together with `--from-env`.

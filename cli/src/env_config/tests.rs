@@ -399,6 +399,62 @@ fn extract_scope_reports_cross_mode_conflicts_before_decoding_values() {
 }
 
 #[test]
+fn named_source_and_sink_selectors_reject_case_collisions() {
+    let e = env(&[
+        ("FAUCET_SOURCES_USERS_TYPE", "source-fixture"),
+        ("FAUCET_SOURCES_Users_TYPE", "source-fixture"),
+        ("FAUCET_SOURCES_users_TYPE", "source-fixture"),
+        ("FAUCET_SINKS_OUTPUT_TYPE", "sink-fixture"),
+        ("FAUCET_SINKS_output_TYPE", "other-sink-fixture"),
+    ]);
+    for (result, first, second, template) in [
+        (
+            build_named_sources(&e),
+            "FAUCET_SOURCES_USERS_TYPE",
+            "FAUCET_SOURCES_Users_TYPE",
+            "users",
+        ),
+        (
+            build_named_sinks(&e),
+            "FAUCET_SINKS_OUTPUT_TYPE",
+            "FAUCET_SINKS_output_TYPE",
+            "output",
+        ),
+    ] {
+        let error = result.unwrap_err();
+        assert!(matches!(error, CliError::Config(_)));
+        let message = error.to_string();
+        assert!(message.contains(&format!("'{first}' and '{second}'")));
+        assert!(message.contains(&format!("template '{template}'")));
+        assert!(!message.contains("fixture"));
+    }
+}
+
+#[test]
+fn a_known_nested_selector_cannot_be_hidden_by_an_unknown_case_variant() {
+    let mut e = env(&[
+        ("FAUCET_SOURCES_Users_TYPE", "rest"),
+        ("FAUCET_SOURCES_USERS_SLOT_TYPE", "temporary"),
+        ("FAUCET_SOURCES_USERS_API_TYPE", "rest"),
+        ("FAUCET_SOURCES_USERS_API_PATH", "/api"),
+    ]);
+    let templates = build_named_catalog(&e, "FAUCET_SOURCES_", &["rest"]).unwrap();
+    assert_eq!(templates["users"].config, json!({"slot_type": "temporary"}));
+    assert_eq!(templates["users_api"].config, json!({"path": "/api"}));
+
+    e.insert(
+        "FAUCET_SOURCES_USERS_Api_TYPE".into(),
+        "unknown-fixture".into(),
+    );
+    let error = build_named_catalog(&e, "FAUCET_SOURCES_", &["rest"])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("'FAUCET_SOURCES_USERS_API_TYPE' and 'FAUCET_SOURCES_USERS_Api_TYPE'"));
+    assert!(error.contains("template 'users_api'"));
+    assert!(!error.contains("unknown-fixture"));
+}
+
+#[test]
 fn named_template_fields_are_checked_in_their_own_scope() {
     let mut e = env(&[
         ("FAUCET_SOURCES_USERS_TYPE", "rest"),
