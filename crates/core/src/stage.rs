@@ -1295,6 +1295,7 @@ mod tests {
         assert!(!json_eq(&json!(1.5), &json!(2.5)));
     }
     use super::*;
+    #[cfg(feature = "transform-keys-case")]
     use crate::transform::KeyCaseMode;
     use serde_json::json;
 
@@ -1395,7 +1396,8 @@ mod tests {
     #[cfg(all(
         feature = "transform-filter",
         feature = "transform-explode",
-        feature = "transform-flatten"
+        feature = "transform-flatten",
+        feature = "transform-keys-case"
     ))]
     #[test]
     fn page_runner_matches_the_per_record_vec_implementation() {
@@ -1507,7 +1509,11 @@ mod tests {
         assert_eq!(out.len(), 10);
     }
 
-    #[cfg(all(feature = "transform-filter", feature = "transform-flatten"))]
+    #[cfg(all(
+        feature = "transform-filter",
+        feature = "transform-flatten",
+        feature = "transform-keys-case"
+    ))]
     #[test]
     fn the_error_is_the_earliest_stage_then_the_earliest_record() {
         let filter = TransformStage::Filter(FilterSpec {
@@ -1551,6 +1557,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "transform-keys-case")]
     #[test]
     fn map_round_trip_with_keys_case() {
         let compiled = compile(&[TransformStage::Map(RecordTransform::KeysCase {
@@ -2225,11 +2232,9 @@ mod tests {
     #[test]
     fn page_fn_only_per_record_path_matches_flat_map() {
         // A page of per-record stages routes identically through both runners.
-        let compiled = compile(&[TransformStage::Map(RecordTransform::KeysCase {
-            mode: KeyCaseMode::Snake,
-            on_collision: Default::default(),
-            suffix_keys: Vec::new(),
-        })]);
+        let compiled = compile(&[TransformStage::Map(RecordTransform::custom(
+            |_| json!({"foo_bar": 1}),
+        ))]);
         let page = vec![json!({"FooBar": 1}), json!({"BazQux": 2})];
         let via_page = apply_stages_to_page(page.clone(), &compiled).unwrap();
         let mut via_record = Vec::new();
@@ -2276,11 +2281,7 @@ mod tests {
         );
         let dbg = format!(
             "{:?}",
-            TransformStage::Map(RecordTransform::KeysCase {
-                mode: KeyCaseMode::Snake,
-                on_collision: Default::default(),
-                suffix_keys: Vec::new(),
-            })
+            TransformStage::Map(RecordTransform::custom(|_| json!({"foo_bar": 1})))
         );
         assert!(dbg.starts_with("Map"), "{dbg}");
 
@@ -2313,11 +2314,9 @@ mod tests {
             format!("{:?}", CompiledStage::PageFn(Arc::new(Ok))),
             "PageFn(<fn>)"
         );
-        let map = compile(&[TransformStage::Map(RecordTransform::KeysCase {
-            mode: KeyCaseMode::Snake,
-            on_collision: Default::default(),
-            suffix_keys: Vec::new(),
-        })]);
+        let map = compile(&[TransformStage::Map(RecordTransform::custom(
+            |_| json!({"foo_bar": 1}),
+        ))]);
         assert_eq!(format!("{:?}", map[0]), "Map(<compiled>)");
 
         #[cfg(feature = "transform-filter")]
@@ -2343,11 +2342,7 @@ mod tests {
             allow(unused_mut)
         )]
         let mut stages: Vec<TransformStage> = vec![
-            TransformStage::Map(RecordTransform::KeysCase {
-                mode: KeyCaseMode::Snake,
-                on_collision: Default::default(),
-                suffix_keys: Vec::new(),
-            }),
+            TransformStage::Map(RecordTransform::custom(|_| json!({"foo_bar": 1}))),
             TransformStage::Custom(Arc::new(|v| vec![v])),
             TransformStage::PageFn(Arc::new(Ok)),
         ];
@@ -2382,11 +2377,7 @@ mod tests {
             allow(unused_mut)
         )]
         let mut specs: Vec<TransformStage> = vec![
-            TransformStage::Map(RecordTransform::KeysCase {
-                mode: KeyCaseMode::Snake,
-                on_collision: Default::default(),
-                suffix_keys: Vec::new(),
-            }),
+            TransformStage::Map(RecordTransform::custom(|_| json!({"foo_bar": 1}))),
             TransformStage::Custom(Arc::new(|v| vec![v])),
             TransformStage::PageFn(Arc::new(Ok)),
         ];

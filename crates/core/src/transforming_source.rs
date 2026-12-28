@@ -25,13 +25,12 @@ use std::pin::Pin;
 /// use faucet_core::{RecordTransform, Source, TransformingSource};
 /// use faucet_core::observability::Labels;
 /// use faucet_core::stage::TransformStage;
-/// use faucet_core::transform::KeyCaseMode;
 ///
 /// # fn build_inner() -> Box<dyn Source> { unimplemented!() }
 /// let inner: Box<dyn Source> = build_inner();
 /// let wrapped = TransformingSource::new(
 ///     inner,
-///     vec![TransformStage::Map(RecordTransform::KeysCase { mode: KeyCaseMode::Snake, on_collision: Default::default(), suffix_keys: Vec::new() })],
+///     vec![TransformStage::Map(RecordTransform::custom(|record| record))],
 ///     Labels::for_named("rest"),
 /// ).unwrap();
 /// ```
@@ -586,7 +585,18 @@ mod tests {
         );
     }
     use crate::stage::TransformStage;
-    use crate::transform::{KeyCaseMode, RecordTransform};
+    use crate::transform::RecordTransform;
+
+    fn rename_fixture_key() -> RecordTransform {
+        RecordTransform::custom(|mut record| {
+            if let Some(fields) = record.as_object_mut()
+                && let Some(value) = fields.remove("FooBar")
+            {
+                fields.insert("foo_bar".into(), value);
+            }
+            record
+        })
+    }
     use serde_json::json;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -608,11 +618,7 @@ mod tests {
         let inner: Box<dyn Source> = Box::new(MockSource(vec![json!({"FooBar": 1})]));
         let wrapped = TransformingSource::new(
             inner,
-            vec![TransformStage::Map(RecordTransform::KeysCase {
-                mode: KeyCaseMode::Snake,
-                on_collision: Default::default(),
-                suffix_keys: Vec::new(),
-            })],
+            vec![TransformStage::Map(rename_fixture_key())],
             Labels::for_named("test"),
         )
         .expect("compile succeeds");
@@ -680,11 +686,7 @@ mod tests {
         });
         let wrapped = TransformingSource::new(
             inner,
-            vec![TransformStage::Map(RecordTransform::KeysCase {
-                mode: KeyCaseMode::Snake,
-                on_collision: Default::default(),
-                suffix_keys: Vec::new(),
-            })],
+            vec![TransformStage::Map(rename_fixture_key())],
             Labels::for_named("test"),
         )
         .unwrap();
@@ -744,11 +746,7 @@ mod tests {
         });
         let wrapped = TransformingSource::new(
             inner,
-            vec![TransformStage::Map(RecordTransform::KeysCase {
-                mode: KeyCaseMode::Snake,
-                on_collision: Default::default(),
-                suffix_keys: Vec::new(),
-            })],
+            vec![TransformStage::Map(rename_fixture_key())],
             Labels::for_named("test"),
         )
         .unwrap();
@@ -785,11 +783,7 @@ mod tests {
         });
         let wrapped = TransformingSource::new(
             inner,
-            vec![TransformStage::Map(RecordTransform::KeysCase {
-                mode: KeyCaseMode::Snake,
-                on_collision: Default::default(),
-                suffix_keys: Vec::new(),
-            })],
+            vec![TransformStage::Map(rename_fixture_key())],
             Labels::for_named("t"),
         )
         .unwrap();
@@ -831,11 +825,7 @@ mod tests {
         }
         let wrapped = TransformingSource::new(
             Box::new(EmptyWithBookmark),
-            vec![TransformStage::Map(RecordTransform::KeysCase {
-                mode: KeyCaseMode::Snake,
-                on_collision: Default::default(),
-                suffix_keys: Vec::new(),
-            })],
+            vec![TransformStage::Map(rename_fixture_key())],
             Labels::for_named("test"),
         )
         .unwrap();
@@ -951,11 +941,7 @@ mod tests {
         };
         let wrapped = TransformingSource::new(
             Box::new(inner),
-            vec![TransformStage::Map(RecordTransform::KeysCase {
-                mode: KeyCaseMode::Snake,
-                on_collision: Default::default(),
-                suffix_keys: Vec::new(),
-            })],
+            vec![TransformStage::Map(rename_fixture_key())],
             Labels::for_named("test"),
         )
         .unwrap();
@@ -978,6 +964,7 @@ mod tests {
         assert_eq!(wrapped.lag().await.unwrap(), None);
     }
 
+    #[cfg(feature = "transform-rename-keys")]
     #[tokio::test]
     async fn new_fails_fast_on_invalid_regex() {
         let inner: Box<dyn Source> = Box::new(MockSource(vec![]));
@@ -1022,11 +1009,7 @@ mod tests {
         let wrapped: Box<dyn Source> = Box::new(
             TransformingSource::new(
                 inner,
-                vec![TransformStage::Map(RecordTransform::KeysCase {
-                    mode: KeyCaseMode::Snake,
-                    on_collision: Default::default(),
-                    suffix_keys: Vec::new(),
-                })],
+                vec![TransformStage::Map(rename_fixture_key())],
                 Labels::for_named("test"),
             )
             .unwrap(),
@@ -1295,11 +1278,7 @@ mod columnar_tests {
         let wrapped = TransformingSource::new(
             inner,
             vec![TransformStage::Map(
-                crate::transform::RecordTransform::KeysCase {
-                    mode: crate::transform::KeyCaseMode::Snake,
-                    on_collision: crate::transform::KeyCollision::Error,
-                    suffix_keys: Vec::new(),
-                },
+                crate::transform::RecordTransform::custom(|record| record),
             )],
             Labels::for_named("t"),
         )
