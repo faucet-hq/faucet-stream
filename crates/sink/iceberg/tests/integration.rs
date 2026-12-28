@@ -142,6 +142,8 @@ async fn write_and_flush_creates_iceberg_snapshots() {
         .await
         .expect("load_table after flush 1");
     let meta1 = table1.metadata();
+    assert!(meta1.default_partition_spec().is_unpartitioned());
+    assert_eq!(meta1.default_partition_spec().spec_id(), 0);
 
     let snap_count_1 = meta1.snapshots().count();
     assert_eq!(
@@ -317,6 +319,12 @@ async fn commit_failure_on_dropped_table_propagates_and_keeps_orphans() {
         !uploaded.is_empty(),
         "the failed commit's data file stays on disk: {after:?}"
     );
+    let retry = writer.flush().await.unwrap_err().to_string();
+    assert!(
+        retry.contains("cannot be reused") && retry.contains("commit"),
+        "{retry}"
+    );
+    assert!(writer.write_batch(&rows).await.is_err());
     for f in uploaded {
         assert!(f.exists(), "{f:?}");
     }
@@ -623,6 +631,79 @@ async fn writes_to_a_partitioned_table_commit() {
     let rows = read_rows(&dir, "parts").await;
     assert_eq!(rows.len(), 6);
     assert_eq!(rows[1]["region"], "us");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_to_an_evolved_unpartitioned_spec() {
+    use iceberg::{MetadataLocation, spec::UnboundPartitionSpec};
+
+    let dir = TempDir::new().unwrap();
+    let cfg = sink_config(&dir, "evolved_spec");
+    let mut partitioned = serde_json::to_value(&cfg).unwrap();
+    partitioned["partition_spec"] = json!([{"source": "region", "transform": "identity"}]);
+    let setup = IcebergSink::new(serde_json::from_value(partitioned).unwrap())
+        .await
+        .unwrap();
+    let first = json!({"id": 1, "region": "eu"});
+    setup
+        .write_batch(std::slice::from_ref(&first))
+        .await
+        .unwrap();
+    setup.flush().await.unwrap();
+
+    let catalog = open_reader_catalog(&dir).await;
+    let tid = TableIdent::new(
+        NamespaceIdent::from_strs(["db"]).unwrap(),
+        "evolved_spec".into(),
+    );
+    let table = catalog.load_table(&tid).await.unwrap();
+    assert_eq!(table.metadata().default_partition_spec().spec_id(), 0);
+    let evolved = table
+        .metadata()
+        .clone()
+        .into_builder(None)
+        .add_partition_spec(UnboundPartitionSpec::builder().build())
+        .unwrap()
+        .set_default_partition_spec(1)
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+    assert!(evolved.default_partition_spec().is_unpartitioned());
+    let metadata_path: MetadataLocation =
+        table.metadata_location_result().unwrap().parse().unwrap();
+    evolved
+        .write_to(table.file_io(), &metadata_path)
+        .await
+        .unwrap();
+
+    let sink = IcebergSink::new(cfg).await.unwrap();
+    let second = json!({"id": 2, "region": "us"});
+    sink.write_batch(std::slice::from_ref(&second))
+        .await
+        .unwrap();
+    sink.flush().await.unwrap();
+
+    let table = catalog.load_table(&tid).await.unwrap();
+    let snapshot = table.metadata().current_snapshot().unwrap();
+    let manifests = table.manifest_list_reader(snapshot).load().await.unwrap();
+    let added: Vec<_> = manifests
+        .entries()
+        .iter()
+        .filter(|entry| entry.added_snapshot_id == snapshot.snapshot_id())
+        .collect();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].partition_spec_id, 1);
+    let manifest = table.manifest_reader().read(added[0]).await.unwrap();
+    assert_eq!(manifest.entries().len(), 1);
+    assert!(
+        manifest.entries()[0]
+            .data_file()
+            .partition()
+            .fields()
+            .is_empty()
+    );
+    assert_eq!(read_rows(&dir, "evolved_spec").await, vec![first, second]);
 }
 
 /// #789 FILE-11: values of a column added by `evolve_schema` mid-run land.

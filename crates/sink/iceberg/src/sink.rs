@@ -95,9 +95,7 @@ struct SinkState {
     /// Set by `write_batch_idempotent` and consumed (cleared) by `commit_pending`.
     pending_commit: Option<(String, String)>,
 
-    /// Set when a write failed after part of it may have reached the open
-    /// writer: everything uncommitted is discarded and every later write and
-    /// flush fails, so nothing partial is ever committed.
+    /// Blocks reuse after a partial write or a consuming operation whose outcome is uncertain.
     poisoned: Option<String>,
 
     /// Record fields the table schema lacks, already warned about once.
@@ -142,12 +140,11 @@ impl SinkState {
         });
     }
 
-    /// Fail when an earlier write poisoned the sink.
     fn check_poisoned(&self) -> Result<(), FaucetError> {
         match &self.poisoned {
             Some(cause) => Err(FaucetError::Sink(format!(
-                "iceberg: an earlier write failed part-way ({cause}); nothing written since the \
-                 last commit is kept, so the run must restart from its last bookmark"
+                "iceberg: this sink cannot be reused after an incomplete operation ({cause}); \
+                 start a fresh sink and resume from durable state"
             ))),
             None => Ok(()),
         }
@@ -653,14 +650,22 @@ impl IcebergDriver {
         Ok(row_count)
     }
 
-    /// Close the open writer (if any) and collect its `DataFile`s into
-    /// `state.pending_files`. Does nothing when no writer is open.
-    async fn close_writer(state: &mut SinkState) -> Result<(), FaucetError> {
-        if let Some(writer) = state.writer.take() {
-            let files = writer.close().await?;
-            state.pending_files.extend(files);
+    async fn close_writer(calls: &CallSlot, state: &mut SinkState) -> Result<(), FaucetError> {
+        let Some(writer) = state.writer.take() else {
+            return Ok(());
+        };
+        state.poisoned = Some("closing the data writer did not complete".into());
+        match calls.call_once("write", writer.close()).await {
+            Ok(files) => {
+                state.pending_files.extend(files);
+                state.poisoned = None;
+                Ok(())
+            }
+            Err(err) => {
+                state.poison(&err);
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     /// Load the table read-only from the catalog, without creating it.
@@ -714,11 +719,6 @@ impl IcebergDriver {
         state: &mut SinkState,
     ) -> Result<(), FaucetError> {
         let files = std::mem::take(&mut state.pending_files);
-
-        if files.is_empty() {
-            // No data files — do not emit an empty snapshot.
-            return Ok(());
-        }
 
         let table = state
             .table
@@ -1103,13 +1103,15 @@ impl SinkDriver for IcebergDriver {
         let mut state = self.state.lock().await;
         state.check_poisoned()?;
 
-        // Step 1: close the open writer and collect its data files.
-        calls
-            .call_once("write", Self::close_writer(&mut state))
-            .await?;
-
-        // Step 2 + 3: commit pending files (or no-op when empty).
-        self.commit_pending(calls, &mut state).await?;
+        Self::close_writer(calls, &mut state).await?;
+        if !state.pending_files.is_empty() {
+            state.poisoned = Some("committing the buffered files did not complete".into());
+            if let Err(err) = self.commit_pending(calls, &mut state).await {
+                state.poison(&err);
+                return Err(err);
+            }
+            state.poisoned = None;
+        }
 
         tracing::debug!(table = %self.config.table, "iceberg: flush complete");
         Ok(())
@@ -1246,6 +1248,7 @@ impl SchemaDriver for IcebergDriver {
         // The table must exist to evolve it; if absent (e.g. a race with table
         // creation), stay inert — the create path lays down the full schema.
         let mut state = self.state.lock().await;
+        state.check_poisoned()?;
         let table = match self.load_table_readonly(calls).await? {
             Some(t) => t,
             None => return Ok(()),
@@ -1263,9 +1266,7 @@ impl SchemaDriver for IcebergDriver {
             .within(calls, "commit")
             .await?
             .map_err(evolve_schema_err)?;
-        calls
-            .call_once("write", Self::close_writer(&mut state))
-            .await?;
+        Self::close_writer(calls, &mut state).await?;
         state.keep_committed(evolved, &table);
         Ok(())
     }

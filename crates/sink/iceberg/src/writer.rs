@@ -16,7 +16,7 @@
 use arrow::record_batch::RecordBatch;
 use faucet_core::FaucetError;
 use iceberg::arrow::RecordBatchPartitionSplitter;
-use iceberg::spec::{DataFile, DataFileFormat};
+use iceberg::spec::{DataFile, DataFileFormat, PartitionKey, Struct};
 use iceberg::table::Table;
 use iceberg::writer::IcebergWriter;
 use iceberg::writer::IcebergWriterBuilder;
@@ -123,8 +123,13 @@ impl TableWriter {
         let builder = DataFileWriterBuilder::new(rolling);
         let spec = table.metadata().default_partition_spec();
         let inner = if spec.is_unpartitioned() {
+            let key = PartitionKey::new(
+                spec.as_ref().clone(),
+                table.metadata().current_schema().clone(),
+                Struct::empty(),
+            );
             let writer = builder
-                .build(None)
+                .build(Some(key))
                 .await
                 .map_err(|e| FaucetError::Sink(format!("iceberg: failed to open writer: {e}")))?;
             Inner::Unpartitioned(Box::new(writer))

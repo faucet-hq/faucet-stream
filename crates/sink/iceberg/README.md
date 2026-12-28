@@ -219,7 +219,7 @@ The pipeline calls `Sink::write_batch` for each `StreamPage`, then `flush()` onc
 
 For high-throughput pipelines, use a large **upstream** `batch_size` (e.g. `100000`) so the snapshot amortises catalog-commit overhead across many rows, and leave the sink's `batch_size` near its default so Arrow batches stay within memory limits.
 
-`flush()` does two things in sequence: (1) closes the Parquet data file (writes the footer, uploads it), then (2) commits the snapshot via `Transaction::fast_append`.
+`flush()` does two things in sequence: (1) closes the Parquet data file (writes the footer, uploads it), then (2) commits the snapshot via `Transaction::fast_append`. A failed or interrupted close or commit leaves that sink instance unusable. Later nonempty writes and all flushes return an error. Start a fresh sink and resume from durable state. Tables whose default partition spec evolved to unpartitioned record the current spec ID in their new data files.
 
 ### Concurrent writers & commit-conflict retry
 
