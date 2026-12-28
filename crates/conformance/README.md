@@ -22,11 +22,11 @@ this crate — a check that cannot fail is worthless.
 | 1 | `assert_config_schema_valid` | `config_schema()` is a valid, round-tripping JSON Schema |
 | 1b | `assert_config_schema_quality` | the schema is usable by tools: every property described, no untyped field without an `x-faucet-opaque` reason, unions told apart by a `const` tag or a verified `x-faucet-union` class, `x-faucet-unit` on duration-like numbers, `x-faucet-resource` or `x-faucet-format` on path, URL and host-like strings |
 | 2 | `assert_bounded_memory` | `stream_pages` hands records over in pages of at most `batch_size` (paging granularity only: a source that buffers then chunks passes — see 22) |
-| 3 | `assert_bookmark_roundtrip` | a resumed run picks up *after* the emitted bookmark; strictly fewer records reappear |
+| 3 | `assert_bookmark_resume_records` | a resumed run returns exactly the expected records, in order |
 | 4 | `assert_idempotent_replay` | atomic-watermark replay (or keyed-upsert) converges to one row per key, no double-writes |
 | 5 | `assert_capabilities_truthful` | advertised `supports_*` capabilities match actual behavior (idempotency, schema evolution) |
 | 6 | `assert_errors_not_panics` | a failing source surfaces a typed `FaucetError` without unwinding |
-| 7 | `assert_write_modes_truthful` | a sink advertising `Upsert`/`Delete` converges by key and removes on delete; missing/null keys are reported as failed |
+| 7 | `assert_write_modes_with_readback` | a sink advertising `Upsert`/`Delete` converges by key and removes on delete; missing/null keys are reported as failed |
 | 8 | `assert_schema_evolution_effective` | an evolvable sink's `evolve_schema` makes the added column appear in a fresh `current_schema()` |
 | 9 | `assert_batch_size_zero_single_page` | a source built with `batch_size = 0` yields the whole result set as one page |
 | 10 | `assert_connector_name_nonempty` | `connector_name()` is non-empty (an empty name becomes the `"unknown"` metric label) |

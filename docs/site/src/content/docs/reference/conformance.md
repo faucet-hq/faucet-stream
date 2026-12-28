@@ -180,7 +180,7 @@ the assertions that prove it:
 |---|---|---|
 | `descriptor` | (every source and sink) | `assert_descriptor_matches_source` / `_sink` |
 | `idempotent_writes` | declares `idempotent_writes` | `assert_idempotent_replay` or `assert_capabilities_truthful` |
-| `keyed_write_modes` | lists `upsert` or `delete` | `assert_write_modes_truthful` |
+| `keyed_write_modes` | lists `upsert` or `delete` | `assert_write_modes_with_readback` |
 | `replay_safe` | declares `keyed_upsert`, or overrides `write_batch_is_replay_safe` | `assert_replay_safe` |
 | `overwrite` | lists `overwrite` | `assert_overwrite_lifecycle` |
 | `schema_evolution` | declares `schema_evolution` | `assert_schema_evolution_effective` |
@@ -195,7 +195,7 @@ the assertions that prove it:
 | `driver_declarations` | is built on a family driver (holds a `DriverSink<`, or implements `SinkDriver`, `SqlDriver`, `MessageDriver` or `HttpDriver`) | `assert_driver_declarations_truthful` |
 | `driver_row_paths` | is built on a family driver | `assert_driver_row_paths_agree` |
 | `call_deadline` | (every source and sink) | `assert_source_call_deadline` / `assert_sink_call_deadline` |
-| `exactly_once` *(source)* | declares `exactly_once` | `assert_bookmark_roundtrip` |
+| `exactly_once` *(source)* | declares `exactly_once` | `assert_bookmark_resume_records` |
 | `discover` *(source)* | declares `discover` | `assert_discover_roundtrips` |
 | `declared_columns` *(source)* | declares `declared_columns` | `assert_declared_columns_truthful` |
 | `streaming` *(source)* | overrides `stream_pages` | `assert_first_page_before_exhaustion` (exempt, with the reason, where the backend exposes no served-record count) |

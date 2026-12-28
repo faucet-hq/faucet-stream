@@ -6,8 +6,9 @@ use faucet_common_feed::{
     ClaimId, DeliveryUid, Epoch, FeedBinding, FeedExecution, FeedUid, Seq, StalledStore, scope,
 };
 use faucet_conformance::{
-    assert_bookmark_roundtrip, assert_config_schema_valid_value, assert_connector_name_nonempty,
-    assert_descriptor_matches_source, assert_errors_not_panics, assert_preflight_check_wellformed,
+    assert_bookmark_resume_records, assert_config_schema_valid_value,
+    assert_connector_name_nonempty, assert_descriptor_matches_source, assert_errors_not_panics,
+    assert_preflight_check_wellformed,
 };
 use faucet_core::Source;
 use faucet_core::check::{CheckContext, ProbeStatus};
@@ -65,7 +66,7 @@ fn conformance_descriptor_matches_built_source() {
 async fn conformance_bookmark_roundtrip() {
     let fx = Fixture::with_events(7).await;
     let source = FeedSource::new(fx.config().page_events(3));
-    assert_bookmark_roundtrip(&source).await;
+    assert_bookmark_resume_records(&source, &[]).await;
     assert_eq!(fx.position().await, (8, 0, None));
 }
 

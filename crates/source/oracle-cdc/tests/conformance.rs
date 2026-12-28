@@ -10,7 +10,7 @@ mod common;
 use std::time::Duration;
 
 use faucet_conformance::{
-    assert_bookmark_roundtrip, assert_bounded_memory, assert_config_schema_valid_value,
+    assert_bookmark_resume_records, assert_bounded_memory, assert_config_schema_valid_value,
     assert_connector_name_nonempty, assert_preflight_check_wellformed,
 };
 use faucet_core::Source;
@@ -55,7 +55,7 @@ async fn conformance_live_battery() {
     source.apply_start_bookmark(anchor.clone()).await.unwrap();
     assert_bounded_memory(&source, 10, TOTAL).await;
     source.apply_start_bookmark(anchor).await.unwrap();
-    assert_bookmark_roundtrip(&source).await;
+    assert_bookmark_resume_records(&source, &[]).await;
 }
 
 /// A quiet database stands in for a hung backend (#880): capture waits

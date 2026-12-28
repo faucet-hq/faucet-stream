@@ -8,7 +8,7 @@ use common::{config, count, start};
 use faucet_conformance::{
     assert_capabilities_truthful, assert_config_schema_valid_value,
     assert_connector_name_nonempty_value, assert_idempotent_replay,
-    assert_sink_preflight_check_wellformed, assert_write_modes_truthful,
+    assert_sink_preflight_check_wellformed, assert_write_modes_with_readback,
 };
 use faucet_core::{DeleteMarker, Sink, WriteMode};
 use faucet_sink_dynamodb::{DynamoDbSink, DynamoDbSinkConfig};
@@ -73,7 +73,32 @@ async fn conformance_keyed_battery() {
     assert_capabilities_truthful(&sink, || count(&client, "caps")).await;
 
     let sink = keyed_sink(&endpoint, "modes").await;
-    assert_write_modes_truthful(&sink, || count(&client, "modes")).await;
+    assert_write_modes_with_readback(
+        &sink,
+        || count(&client, "modes"),
+        |id| {
+            let client = &client;
+            async move {
+                let response = client
+                    .get_item()
+                    .table_name("modes")
+                    .key(
+                        "id",
+                        aws_sdk_dynamodb::types::AttributeValue::N(id.to_string()),
+                    )
+                    .consistent_read(true)
+                    .send()
+                    .await
+                    .expect("readback");
+                response
+                    .item()
+                    .and_then(|item| item.get("v"))
+                    .and_then(|value| value.as_s().ok())
+                    .cloned()
+            }
+        },
+    )
+    .await;
 
     let sink = keyed_sink(&endpoint, "replay").await;
     assert_idempotent_replay(&sink, || count(&client, "replay")).await;

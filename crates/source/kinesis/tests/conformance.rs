@@ -16,7 +16,7 @@ mod support;
 use support::create_stream;
 
 use faucet_conformance::{
-    assert_bookmark_roundtrip, assert_config_schema_valid_value, assert_errors_not_panics,
+    assert_bookmark_resume_records, assert_config_schema_valid_value, assert_errors_not_panics,
 };
 use faucet_source_kinesis::{KinesisCredentials, KinesisSource, KinesisSourceConfig};
 
@@ -150,7 +150,7 @@ async fn conformance_bookmark_roundtrip() {
     support::phase_within(
         "bookmark round trip",
         std::time::Duration::from_secs(120),
-        assert_bookmark_roundtrip(&source),
+        assert_bookmark_resume_records(&source, &[]),
     )
     .await;
     // _container stays alive to here

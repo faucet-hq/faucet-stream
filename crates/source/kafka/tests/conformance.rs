@@ -16,7 +16,7 @@
 
 use faucet_common_kafka::{KafkaAuth, KafkaValueFormat, OnDecodeError};
 use faucet_conformance::{
-    assert_bookmark_roundtrip, assert_config_schema_valid_value, assert_errors_not_panics,
+    assert_bookmark_resume_records, assert_config_schema_valid_value, assert_errors_not_panics,
 };
 use faucet_source_kafka::{KafkaSource, KafkaSourceConfig, OffsetReset};
 use rdkafka::ClientConfig;
@@ -147,7 +147,7 @@ async fn produce_raw(brokers: &str, topic: &str, payload: &[u8], count: usize) {
 /// next_offset` map, and a persisted bookmark applied via `apply_start_bookmark`
 /// seeds the assigned partitions before the next fetch.
 ///
-/// `assert_bookmark_roundtrip` drives the SAME source twice. We produce N
+/// `assert_bookmark_resume_records` drives the SAME source twice. We produce N
 /// messages BEFORE building the source and read from `earliest`, so the first
 /// drain consumes all N and emits an offsets bookmark; the battery applies it
 /// and re-drives. We produce **no new messages** between the drains, so the
@@ -184,7 +184,7 @@ async fn conformance_bookmark_roundtrip() {
 
     // First drain consumes the N messages and emits an offsets bookmark; the
     // battery applies it and re-drives with no new messages, expecting 0.
-    assert_bookmark_roundtrip(&source).await;
+    assert_bookmark_resume_records(&source, &[]).await;
 
     // The battery's second drain reuses a consumer already past every
     // message, so prove the bookmark itself: a fresh consumer in a new group

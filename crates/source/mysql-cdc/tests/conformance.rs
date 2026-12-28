@@ -18,7 +18,7 @@
 #![allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 
 use faucet_conformance::{
-    assert_bookmark_roundtrip, assert_bounded_memory, assert_config_schema_valid_value,
+    assert_bookmark_resume_records, assert_bounded_memory, assert_config_schema_valid_value,
     assert_connector_name_nonempty, assert_errors_not_panics, assert_preflight_check_wellformed,
 };
 use faucet_source_mysql_cdc::{MysqlCdcSource, MysqlCdcSourceConfig};
@@ -135,7 +135,7 @@ async fn conformance_bounded_memory() {
 /// `bookmark = Some(file_pos)`, and a persisted bookmark applied via
 /// `apply_start_bookmark` always overrides the config's `start_position`.
 ///
-/// `assert_bookmark_roundtrip` drives the SAME source twice. Because
+/// `assert_bookmark_resume_records` drives the SAME source twice. Because
 /// `start_position = current`, the source captures from the binlog position at
 /// stream-open — so, exactly as in the bounded-memory check, a concurrent
 /// writer performs the inserts ~2 s after the source is built (i.e. after the
@@ -181,7 +181,7 @@ async fn conformance_bookmark_roundtrip() {
         }
     });
 
-    assert_bookmark_roundtrip(&source).await;
+    assert_bookmark_resume_records(&source, &[]).await;
 
     writer.await.expect("writer task");
 }

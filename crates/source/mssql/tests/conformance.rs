@@ -162,7 +162,7 @@ async fn conformance_bookmark_roundtrip() {
     )
     .await;
 
-    faucet_conformance::assert_bookmark_roundtrip(&source).await;
+    faucet_conformance::assert_bookmark_resume_records(&source, &[]).await;
     // _container stays alive to here
 }
 

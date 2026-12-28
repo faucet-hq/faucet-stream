@@ -163,10 +163,19 @@ async fn conformance_capabilities_truthful() {
     // missing/null keys are reported failed). Needs a clean table because the
     // capabilities check above wrote rows.
     reset_rows(&url).await;
-    faucet_conformance::assert_write_modes_truthful(&sink, || {
-        let url = url.clone();
-        async move { count_rows(&url).await }
-    })
+    let url = url.as_str();
+    faucet_conformance::assert_write_modes_with_readback(
+        &sink,
+        || async { count_rows(url).await },
+        |id| async move {
+            let pool = sqlx::SqlitePool::connect(url).await.expect("readback pool");
+            sqlx::query_scalar::<_, String>("SELECT v FROM t WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .expect("readback")
+        },
+    )
     .await;
 }
 

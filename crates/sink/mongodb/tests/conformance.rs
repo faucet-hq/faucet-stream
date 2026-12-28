@@ -134,10 +134,26 @@ mod idempotent {
     #[tokio::test(flavor = "multi_thread")]
     async fn conformance_write_modes_truthful() {
         let (_container, uri, sink) = keyed_sink().await;
-        faucet_conformance::assert_write_modes_truthful(&sink, || {
-            let uri = uri.clone();
-            async move { count_docs(&uri).await }
-        })
+        faucet_conformance::assert_write_modes_with_readback(
+            &sink,
+            || {
+                let uri = uri.clone();
+                async move { count_docs(&uri).await }
+            },
+            |id| {
+                let uri = uri.clone();
+                async move {
+                    let client = Client::with_uri_str(&uri).await.expect("readback client");
+                    client
+                        .database(DB)
+                        .collection::<Document>(COLLECTION)
+                        .find_one(doc! { "id": id })
+                        .await
+                        .expect("readback")
+                        .and_then(|record| record.get_str("v").ok().map(str::to_owned))
+                }
+            },
+        )
         .await;
     }
 

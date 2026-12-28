@@ -280,6 +280,11 @@ impl TestSink {
         *self.write_calls.lock().unwrap()
     }
 
+    #[cfg(test)]
+    pub(crate) fn records(&self) -> Vec<Value> {
+        self.keyed.lock().unwrap().values().cloned().collect()
+    }
+
     /// Whether `record` is flagged as a delete by this sink's configured marker.
     fn is_delete_marked(&self, record: &Value) -> bool {
         match &self.delete_marker {

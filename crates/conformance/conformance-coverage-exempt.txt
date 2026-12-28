@@ -44,7 +44,7 @@ faucet-sink-redshift atomic_batches: batches are atomic only for write_strategy:
 
 # Proven by #[ignore]d tests that need a SQL Server with CDC enabled; the
 # nightly integration-heavy workflow runs them with --include-ignored.
-faucet-source-mssql-cdc exactly_once: assert_bookmark_roundtrip runs in an #[ignore]d test (needs SQL Server CDC); run nightly by integration-heavy.yml
+faucet-source-mssql-cdc exactly_once: assert_bookmark_resume_records runs in an #[ignore]d test (needs SQL Server CDC); run nightly by integration-heavy.yml
 
 # Check 22 (`streaming`) needs a count of the records the backend has served
 # when the first page arrives. The HTTP-backed sources prove it against a

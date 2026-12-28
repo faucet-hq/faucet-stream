@@ -51,7 +51,7 @@ async fn conformance_bookmark_roundtrip() {
         state_key: Some("singer_conf_bookmark".into()),
         ..SingerSourceConfig::new(fake_tap(), "s")
     });
-    faucet_conformance::assert_bookmark_roundtrip(&source).await;
+    faucet_conformance::assert_bookmark_resume_records(&source, &[]).await;
 }
 
 #[tokio::test]

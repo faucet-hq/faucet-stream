@@ -48,7 +48,16 @@ async fn conformance_bookmark_roundtrip() {
     let source =
         FileSource::new(FileSourceConfig::new(path(&dir)).incremental(IncrementalBy::Name))
             .unwrap();
-    faucet_conformance::assert_bookmark_roundtrip(&source).await;
+    let expected = faucet_core::json!({"id": 10});
+    let next = dir.path().join("zz-tail.jsonl");
+    faucet_conformance::assert_bookmark_resume_records_after(
+        &source,
+        std::slice::from_ref(&expected),
+        || async {
+            std::fs::write(next, format!("{expected}\n")).unwrap();
+        },
+    )
+    .await;
 }
 
 #[tokio::test]

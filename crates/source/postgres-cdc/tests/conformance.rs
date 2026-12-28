@@ -15,7 +15,7 @@
 //!          is the documented per-transaction page granularity, not a leak.)
 
 use faucet_conformance::{
-    assert_bookmark_roundtrip, assert_bounded_memory, assert_config_schema_valid_value,
+    assert_bookmark_resume_records, assert_bounded_memory, assert_config_schema_valid_value,
     assert_connector_name_nonempty, assert_errors_not_panics, assert_preflight_check_wellformed,
 };
 use faucet_core::Source;
@@ -148,7 +148,7 @@ async fn conformance_bounded_memory() {
 /// The postgres-cdc source is resumable via the slot's LSN: each committed
 /// transaction is streamed as its own page carrying `bookmark = Some(commit_lsn)`.
 ///
-/// `assert_bookmark_roundtrip` drives the SAME source twice. We seed a batch of
+/// `assert_bookmark_resume_records` drives the SAME source twice. We seed a batch of
 /// single-row transactions BEFORE the first drain (each autocommit `INSERT` is
 /// its own transaction → its own one-record page with a per-commit LSN
 /// bookmark). The first drain consumes them all and captures the last LSN; the
@@ -202,7 +202,7 @@ async fn conformance_bookmark_roundtrip() {
 
     // First drain consumes the N changes and emits a final LSN bookmark; the
     // battery applies it and re-drives with no new writes, expecting 0 records.
-    assert_bookmark_roundtrip(&source).await;
+    assert_bookmark_resume_records(&source, &[]).await;
 }
 
 // ── Check 6: errors are typed, not panics (offline) ──────────────────────────

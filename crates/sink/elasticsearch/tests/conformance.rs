@@ -2,7 +2,7 @@
 //! Passing this battery in CI is the Tier-1 (supported) criterion.
 //!
 //! - check 1  `assert_config_schema_valid_value` — the config schema is valid.
-//! - check 7  `assert_write_modes_truthful` — an upsert/delete-capable sink
+//! - check 7  `assert_write_modes_with_readback` — an upsert/delete-capable sink
 //!   genuinely converges by key and removes on delete (driven against a
 //!   stateful `_bulk` mock that maintains a `_id`-keyed doc store).
 //! - check 8  `assert_schema_evolution_effective` — `evolve_schema` makes the
@@ -13,14 +13,14 @@
 //! - check 11 `assert_sink_preflight_check_wellformed` — `check()` returns a
 //!   well-formed `Ok(report)` (health + index probes against a mock).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use faucet_conformance::doubles::{DELETE_MARKER_FIELD, DELETE_MARKER_VALUE};
 use faucet_conformance::{
     assert_config_schema_valid_value, assert_connector_name_nonempty_value,
     assert_schema_evolution_effective, assert_sink_preflight_check_wellformed,
-    assert_write_modes_truthful,
+    assert_write_modes_with_readback,
 };
 use faucet_core::check::CheckContext;
 use faucet_core::{DeleteMarker, Sink, WriteMode, WriteSpec};
@@ -57,18 +57,24 @@ fn conformance_connector_name_nonempty() {
 /// distinct-row count reflects real upsert/delete convergence.
 #[derive(Clone)]
 struct BulkDocStore {
-    ids: Arc<Mutex<HashSet<String>>>,
+    ids: Arc<Mutex<HashMap<String, Value>>>,
 }
 
 impl BulkDocStore {
     fn new() -> Self {
         Self {
-            ids: Arc::new(Mutex::new(HashSet::new())),
+            ids: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     fn count(&self) -> usize {
         self.ids.lock().unwrap().len()
+    }
+
+    fn value(&self, id: i64) -> Option<String> {
+        self.ids.lock().unwrap().get(&id.to_string())?["v"]
+            .as_str()
+            .map(str::to_owned)
     }
 }
 
@@ -77,23 +83,17 @@ impl Respond for BulkDocStore {
         let body = std::str::from_utf8(&req.body).unwrap_or("");
         let mut ids = self.ids.lock().unwrap();
         let mut items = 0usize;
-        for line in body.lines().filter(|l| !l.trim().is_empty()) {
-            let v: Value = match serde_json::from_str(line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            if let Some(action) = v.get("index").and_then(|a| a.get("_id")) {
-                if let Some(id) = action.as_str() {
-                    ids.insert(id.to_string());
-                }
-                items += 1;
-            } else if let Some(action) = v.get("delete").and_then(|a| a.get("_id")) {
-                if let Some(id) = action.as_str() {
-                    ids.remove(id);
-                }
-                items += 1;
+        let mut lines = body.lines().filter(|line| !line.trim().is_empty());
+        while let Some(line) = lines.next() {
+            let action: Value = serde_json::from_str(line).expect("bulk action");
+            if let Some(id) = action["index"]["_id"].as_str() {
+                let doc = serde_json::from_str(lines.next().expect("bulk document"))
+                    .expect("bulk document JSON");
+                ids.insert(id.to_owned(), doc);
+            } else if let Some(id) = action["delete"]["_id"].as_str() {
+                ids.remove(id);
             }
-            // Doc lines (no `index`/`delete` action key) are skipped.
+            items += 1;
         }
         let items: Vec<Value> = (0..items)
             .map(|_| json!({ "index": { "status": 200 } }))
@@ -129,10 +129,17 @@ async fn conformance_write_modes_truthful() {
     let sink = ElasticsearchSink::new(config).unwrap();
 
     let store_ref = store.clone();
-    assert_write_modes_truthful(&sink, || {
-        let store = store_ref.clone();
-        async move { store.count() }
-    })
+    assert_write_modes_with_readback(
+        &sink,
+        || {
+            let store = store_ref.clone();
+            async move { store.count() }
+        },
+        |id| {
+            let store = store.clone();
+            async move { store.value(id) }
+        },
+    )
     .await;
 }
 
