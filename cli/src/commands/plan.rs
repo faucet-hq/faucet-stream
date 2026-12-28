@@ -188,17 +188,19 @@ fn read_sample_file(path: &std::path::Path) -> CliResult<Vec<Value>> {
     let text = std::fs::read_to_string(path)?;
     let trimmed = text.trim_start();
     if trimmed.starts_with('[') {
-        serde_json::from_str(trimmed).map_err(|e| {
-            CliError::Config(format!(
-                "invalid --sample JSON array `{}`: {e}",
-                path.display()
-            ))
-        })
+        faucet_core::fidelity::from_str(trimmed)
+            .and_then(serde_json::from_value)
+            .map_err(|e| {
+                CliError::Config(format!(
+                    "invalid --sample JSON array `{}`: {e}",
+                    path.display()
+                ))
+            })
     } else {
         text.lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| {
-                serde_json::from_str(l).map_err(|e| {
+                faucet_core::fidelity::from_str(l).map_err(|e| {
                     CliError::Config(format!(
                         "invalid --sample JSONL line in `{}`: {e}",
                         path.display()
@@ -742,6 +744,21 @@ async fn run_diff(args: PlanArgs) -> CliResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_json_inputs_preserve_unrepresentable_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = r#"{"exact":0.123456789012345678901,"ordinary":2}"#;
+        let expected = vec![serde_json::json!({"exact": "0.123456789012345678901", "ordinary": 2})];
+        for (name, text) in [
+            ("sample.json", format!("  [{record}]")),
+            ("sample.jsonl", format!("\n{record}\n")),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(read_sample_file(&path).unwrap(), expected, "{name}");
+        }
+    }
 
     #[tokio::test]
     async fn plan_reports_resolved_pipeline_and_never_writes() {
