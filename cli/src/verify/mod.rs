@@ -960,6 +960,12 @@ fn repair_target(
         reason: "repair writes correct earlier rows; they must not shift the profile baseline"
             .into(),
     });
+    if write_mode == "delete" {
+        repair.opt_outs.push(faucet_core::OptOut {
+            pass: faucet_core::Pass::Contract,
+            reason: "verify deletes contain only the validated destination key".into(),
+        });
+    }
     if let Value::Object(m) = &mut repair.sink.config {
         m.insert("write_mode".into(), Value::String(write_mode.into()));
         m.insert(

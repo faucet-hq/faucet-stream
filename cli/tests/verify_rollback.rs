@@ -1278,6 +1278,21 @@ async fn verify_compares_contract_survivors_without_writing_the_dlq() {
         .unwrap();
     assert!(out.report.equal(), "{out:?}");
     assert_eq!(out.report.ranges_compared, 1);
+    assert_eq!(std::fs::read(&dlq).unwrap(), rejected);
+
+    exec(&d.dst, "INSERT INTO dst (id, name) VALUES (1, 'one')").await;
+    let mut repair = inputs();
+    repair.repair = true;
+    repair.allow_delete = true;
+    let out = faucet_cli::verify::verify(&cfg, &VerifySpec::default(), repair)
+        .await
+        .unwrap();
+    assert_eq!(out.report.repaired_deletes, Some(1), "{out:?}");
+    assert_eq!(rows(&d.dst).await.len(), 2);
+    assert_eq!(
+        count(&d.dst, "SELECT count(*) FROM dst WHERE id = 1").await,
+        0
+    );
     assert_eq!(std::fs::read(dlq).unwrap(), rejected);
 }
 
