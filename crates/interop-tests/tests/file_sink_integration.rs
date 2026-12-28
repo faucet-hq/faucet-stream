@@ -131,6 +131,7 @@ async fn rollover_by_records_names_parts_by_the_template() {
     let mut names: Vec<String> = std::fs::read_dir(&day)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !name.ends_with(".commits"))
         .collect();
     names.sort();
     assert_eq!(
@@ -205,7 +206,7 @@ impl Source for Stalls {
 }
 
 #[tokio::test]
-async fn a_killed_run_leaves_no_final_file_and_a_resumed_run_completes_it() {
+async fn a_dropped_run_leaves_no_final_file_and_a_resumed_run_completes_it() {
     let dir = tempfile::tempdir().unwrap();
     let out = p(dir.path(), "k.jsonl");
     let s = sink(json!({ "path": out }));
@@ -215,9 +216,10 @@ async fn a_killed_run_leaves_no_final_file_and_a_resumed_run_completes_it() {
         .is_err();
     assert!(timed_out);
     drop(pipeline);
-    // A hard kill never runs destructors.
-    std::mem::forget(s);
-    assert!(!Path::new(&out).exists(), "no final file after a kill");
+    assert!(
+        !Path::new(&out).exists(),
+        "no final file after cancellation"
+    );
     let scratch: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .flatten()
@@ -230,8 +232,10 @@ async fn a_killed_run_leaves_no_final_file_and_a_resumed_run_completes_it() {
         .collect();
     assert!(
         scratch.len() == 1 && scratch[0].exists(),
-        "the killed run's rows stay in its scratch file: {scratch:?}"
+        "the cancelled run's rows stay in its scratch file: {scratch:?}"
     );
+
+    drop(s);
 
     let (_server, src) = rest(3).await;
     Pipeline::new(&src, &sink(json!({ "path": out })))

@@ -65,8 +65,8 @@ pub fn take_run(mut cfg: Value) -> (Value, Option<String>) {
 
 /// Two overwrite runs of one output at once: each run's begin, writer and
 /// commit sinks share its run token, so neither begin drops the other's swap
-/// area and each commit moves in only its own files. A tokened begin also
-/// drops the untokened area and one a run abandoned more than a day ago.
+/// area and each commit moves in only its own files. Uncommitted peer staging
+/// is preserved because the current writer cannot establish its ownership.
 pub async fn assert_concurrent_overwrites<R: Remote>(r: &R) {
     use faucet_core::idempotency::{OVERWRITE_RUN_KEY, new_overwrite_run_token};
     let prefix = "concurrent/";
@@ -85,7 +85,6 @@ pub async fn assert_concurrent_overwrites<R: Remote>(r: &R) {
             sink.flush().await.expect("seed flush");
         }
     };
-    // The tokened one first: a tokened begin drops the untokened area.
     seed(
         &with(&base, OVERWRITE_RUN_KEY, json!("10000000aaaaaa")),
         vec![json!({"stale": "abandoned"})],
@@ -121,13 +120,19 @@ pub async fn assert_concurrent_overwrites<R: Remote>(r: &R) {
         .begin_overwrite()
         .await
         .unwrap();
-    let left = names(r.objects(prefix).await);
-    assert!(
-        !left
-            .iter()
-            .any(|n| n.contains("aaaaaa") || n.ends_with("data.jsonl")),
-        "the legacy and abandoned areas are dropped, no file staged yet: {left:?}"
-    );
+    let staged_files = |objects| {
+        let mut files: Vec<_> = names(objects)
+            .into_iter()
+            .filter(|name| name.ends_with("/data.jsonl"))
+            .collect();
+        files.sort();
+        files
+    };
+    let peer_files = [
+        ".faucet-overwrite-data.jsonl.run-10000000aaaaaa/data.jsonl",
+        ".faucet-overwrite-data.jsonl/data.jsonl",
+    ];
+    assert_eq!(staged_files(r.objects(prefix).await), peer_files);
     for (t, rows) in [
         (
             &a,
@@ -169,7 +174,14 @@ pub async fn assert_concurrent_overwrites<R: Remote>(r: &R) {
         .await
         .unwrap();
     assert_eq!(rows(r.objects(prefix).await), [json!({"run": "b", "i": 3})]);
-    assert_eq!(names(r.objects(prefix).await), ["data.jsonl"]);
+    let remaining = names(r.objects(prefix).await);
+    assert!(remaining.iter().any(|name| name == "data.jsonl"));
+    assert!(
+        !remaining
+            .iter()
+            .any(|name| name.contains(&a) || name.contains(&b))
+    );
+    assert_eq!(staged_files(r.objects(prefix).await), peer_files);
 }
 
 pub const FORMATS: &[(&str, &str)] = &[
