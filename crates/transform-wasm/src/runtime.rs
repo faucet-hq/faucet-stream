@@ -566,9 +566,14 @@ mod tests {
             vec![json!({"a": 1})]
         );
 
-        // Bump mtime and rewrite as a drop module.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(f.path(), wat::parse_str(drop_wat()).unwrap()).unwrap();
+        let replacement = tempfile::NamedTempFile::new_in(f.path().parent().unwrap()).unwrap();
+        std::fs::write(replacement.path(), wat::parse_str(drop_wat()).unwrap()).unwrap();
+        let modified = f.as_file().metadata().unwrap().modified().unwrap();
+        replacement
+            .as_file()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        replacement.persist(f.path()).unwrap();
 
         assert_eq!(
             t.run_page(vec![json!({"a": 1})]).unwrap(),

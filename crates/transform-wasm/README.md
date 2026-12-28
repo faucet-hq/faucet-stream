@@ -42,6 +42,11 @@ a fresh one, so a half-updated heap never shapes later output. `log` forwards at
 most 100 messages of up to 4 KiB per run (shared by every page and every instance
 rebuilt after a trap); the rest are counted and reported once.
 
+With `reload_on_change`, the runtime tracks the file that supplied the
+installed module bytes. An atomic replacement is eligible at the next page.
+A replacement that cannot be read, compiled, or instantiated leaves the
+previous module active.
+
 ## ABI (v1)
 
 The module must export:

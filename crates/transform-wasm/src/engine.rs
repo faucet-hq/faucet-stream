@@ -10,7 +10,9 @@ use crate::instance::WasmInstance;
 use crate::metrics;
 use faucet_core::FaucetError;
 use std::collections::HashMap;
+use std::fs::{File, Metadata};
 use std::hash::{Hash, Hasher};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -62,6 +64,44 @@ pub(crate) const MAX_LOGS_PER_RUN: u32 = 100;
 /// Table-element ceiling, so a module cannot grow a table past the memory cap.
 pub(crate) const MAX_TABLE_ELEMENTS: usize = 100_000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModuleStamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl ModuleStamp {
+    fn from_metadata(metadata: &Metadata) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Ok(Self {
+            modified: metadata.modified()?,
+            len: metadata.len(),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
+}
+
+fn read_module(mut file: File) -> io::Result<(Vec<u8>, ModuleStamp)> {
+    let before = ModuleStamp::from_metadata(&file.metadata()?)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let after = ModuleStamp::from_metadata(&file.metadata()?)?;
+    if before != after {
+        return Err(io::Error::other("module changed while it was being read"));
+    }
+    Ok((bytes, after))
+}
+
 /// A compiled WASM transform: owns the wasmtime engine, the compiled module,
 /// and the import linker. Cheap to build an instance from, per page.
 pub(crate) struct WasmEngine {
@@ -73,7 +113,9 @@ pub(crate) struct WasmEngine {
     pub(crate) fuel_limit: u64,
     pub(crate) module_label: String,
     path: PathBuf,
-    mtime: Option<SystemTime>,
+    stamp: ModuleStamp,
+    #[cfg(not(unix))]
+    installed_bytes: Vec<u8>,
     reload_on_change: bool,
     pub(crate) logs: Arc<LogBudget>,
 }
@@ -99,13 +141,12 @@ impl WasmEngine {
         cfg.validate()?;
         let path = PathBuf::from(&cfg.module);
         let module_label = cfg.module_label();
-        let bytes = std::fs::read(&path).map_err(|e| {
+        let (bytes, stamp) = File::open(&path).and_then(read_module).map_err(|e| {
             FaucetError::Config(format!(
                 "wasm transform: cannot read module '{}': {e}",
                 path.display()
             ))
         })?;
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let (engine, module) = off_worker(|| cached_module(&path, &bytes, &module_label))?;
         let linker = build_linker(&engine)?;
 
@@ -119,7 +160,9 @@ impl WasmEngine {
             fuel_limit: cfg.fuel_limit,
             module_label,
             path,
-            mtime,
+            stamp,
+            #[cfg(not(unix))]
+            installed_bytes: bytes,
             reload_on_change: cfg.reload_on_change,
             logs: Arc::default(),
         };
@@ -131,7 +174,7 @@ impl WasmEngine {
         Ok(engine_wrap)
     }
 
-    /// Re-stat the module file; if its mtime changed, recompile and atomically
+    /// Check the module file; if its stamp changed, recompile and atomically
     /// swap the module in. A failed recompile keeps the last-known-good module
     /// and logs a warning (so a bad hot edit never takes down a running
     /// pipeline). No-op unless `reload_on_change`.
@@ -139,15 +182,24 @@ impl WasmEngine {
         if !self.reload_on_change {
             return;
         }
-        let cur = std::fs::metadata(&self.path)
-            .and_then(|m| m.modified())
-            .ok();
-        if cur == self.mtime {
-            return;
-        }
-        // mtime moved (or became unreadable) — attempt a recompile.
-        match std::fs::read(&self.path) {
-            Ok(bytes) => {
+        let replacement = File::open(&self.path).and_then(|file| {
+            #[cfg(unix)]
+            if ModuleStamp::from_metadata(&file.metadata()?)? == self.stamp {
+                return Ok(None);
+            }
+            let (bytes, stamp) = read_module(file)?;
+            #[cfg(not(unix))]
+            if bytes == self.installed_bytes {
+                if self.stamp != stamp {
+                    self.stamp = stamp;
+                }
+                return Ok(None);
+            }
+            Ok(Some((bytes, stamp)))
+        });
+        match replacement {
+            Ok(None) => {}
+            Ok(Some((bytes, stamp))) => {
                 let start = Instant::now();
                 match off_worker(|| Module::new(&self.engine, &bytes)) {
                     Ok(module) => {
@@ -165,7 +217,11 @@ impl WasmEngine {
                             return;
                         }
                         self.module = module;
-                        self.mtime = cur;
+                        self.stamp = stamp;
+                        #[cfg(not(unix))]
+                        {
+                            self.installed_bytes = bytes;
+                        }
                         tracing::info!(
                             target: "faucet::transform::wasm",
                             module = %self.module_label,
@@ -173,7 +229,7 @@ impl WasmEngine {
                         );
                     }
                     Err(e) => {
-                        // Keep last-known-good; don't advance mtime so we retry
+                        // Keep last-known-good; don't advance the stamp so we retry
                         // once the file is fixed.
                         tracing::warn!(
                             target: "faucet::transform::wasm",
@@ -382,5 +438,34 @@ mod tests {
         let (_, module) = cached_module(std::path::Path::new("r.wasm"), &real, "r").unwrap();
         assert!(module.get_export("real").is_some());
         assert!(module.get_export("other").is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stamp_tests {
+    use super::*;
+
+    #[test]
+    fn an_atomic_replacement_cannot_label_old_bytes_with_the_new_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("module.wasm");
+        let replacement = dir.path().join("replacement.wasm");
+        std::fs::write(&path, b"before").unwrap();
+        let old_file = File::open(&path).unwrap();
+        let modified = old_file.metadata().unwrap().modified().unwrap();
+        std::fs::write(&replacement, b"after!").unwrap();
+        File::open(&replacement)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        let (old_bytes, old_stamp) = read_module(old_file).unwrap();
+        let (new_bytes, new_stamp) = read_module(File::open(path).unwrap()).unwrap();
+        assert_eq!(
+            (old_bytes.as_slice(), new_bytes.as_slice()),
+            (b"before".as_slice(), b"after!".as_slice())
+        );
+        assert_eq!(old_stamp.modified, new_stamp.modified);
+        assert_ne!(old_stamp, new_stamp);
     }
 }
