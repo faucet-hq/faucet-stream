@@ -584,17 +584,18 @@ impl StorageBackend for LocalBackend {
     }
 
     fn scratch_path(&self, area: Area, name: &str) -> PathBuf {
-        match area {
-            Area::Destination => tmp_path(&self.scratch.dir.join(name), TMP_SUFFIX),
-            Area::Swap => tmp_path(&self.path(area, name), TMP_SUFFIX),
+        if area == Area::Swap && self.template.part_of(name).is_none() {
+            return tmp_path(&self.path(area, name), TMP_SUFFIX);
         }
+        tmp_path(&self.scratch.dir.join(name), TMP_SUFFIX)
     }
 
     async fn prepare(&self, area: Area) -> Result<(), FaucetError> {
         let dir = self.area(area).to_path_buf();
         let template = self.template.clone();
         let create = area == Area::Swap || self.create_dirs;
-        let scratch = (area == Area::Destination).then(|| self.scratch.clone());
+        let scratch = self.scratch.clone();
+        let destination = self.dir.clone();
         self.fs(move || {
             faucet_core::path_guard::check(&dir)?;
             if area == Area::Swap {
@@ -603,9 +604,7 @@ impl StorageBackend for LocalBackend {
             if prepare_directory(&dir, create, sync_prepared_directory)? {
                 remove_stale_scratch(&dir, &template);
             }
-            if let Some(scratch) = scratch {
-                scratch.make(&dir, &template)?;
-            }
+            scratch.make(&destination, &template)?;
             Ok(())
         })
         .await

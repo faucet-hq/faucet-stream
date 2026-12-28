@@ -151,6 +151,10 @@ A tokened overwrite leaves other runs' uncommitted staging in place,
 including the untokened area and areas with old tokens. Age alone gives no
 evidence that staging is safe to delete.
 
+Local data files, including overwrite parts, are built in a per-writer
+scratch directory beside the destination. The swap directory holds finished
+parts and commit metadata.
+
 Scratch files are named `<file>.faucet-tmp` plus one of `SCRATCH_ROLES`
 (`-body`, `-old`, `-seal`, `-prev`); `is_scratch_name` and `is_swap_dir_name`
 let a reader skip them. Scratch files are not encrypted while a run is in

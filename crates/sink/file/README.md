@@ -187,7 +187,9 @@ template that the run did not write. An empty overwrite removes all matching
 output files. `if_exists` must be `replace`.
 
 The CLI uses separate begin, write and commit instances with a shared run
-token. Each token has its own staging directory. Library callers without a
+token. Each token has its own staging directory for finished parts and
+commit metadata. Writers keep temporary data, including CSV bodies, in a
+private scratch directory beside the destination. Library callers without a
 token share the untokened staging directory and must serialize their runs.
 
 Recovery checks commit markers, receipts, staging and the numeric last-commit
