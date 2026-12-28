@@ -155,18 +155,21 @@ async fn a_parquet_sink_encodes_batches_before_any_upload() {
     assert!(!sink(1, "/data/p/", json!({})).supports_columnar());
 }
 
-/// #789 FILE-06: an upload a crashed run left under its scratch name is
-/// removed when the next run of the same output starts; a scratch file of
-/// another output is kept, and the published file never carries the name.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_run_removes_stale_upload_scratch_of_its_output() {
+async fn a_new_run_preserves_remote_upload_scratch_it_does_not_own() {
     let Some((_c, port)) = server().await else {
         return;
     };
     let s = session(port).await;
-    let _ = s.create_dir("data/out").await;
-    put(&s, "data/out/x.jsonl.faucet-tmp-upload-dead").await;
-    put(&s, "data/out/other.csv.faucet-tmp-upload-live").await;
+    s.create_dir("data/out").await.unwrap();
+    let scratch = [
+        ".faucet-tmp-upload-sftp-00000000000000000000000000000001",
+        "other.csv.faucet-tmp-upload-live",
+        "x.jsonl.faucet-tmp-upload-dead",
+    ];
+    for name in scratch {
+        put(&s, &format!("data/out/{name}")).await;
+    }
 
     let sk = sink(port, "data/out", json!({"file_name": "x.jsonl"}));
     write_and_flush(&sk, &[json!({"id": 1})]).await.unwrap();
@@ -178,11 +181,11 @@ async fn a_new_run_removes_stale_upload_scratch_of_its_output() {
         .map(|e| e.file_name())
         .collect();
     names.sort();
-    assert_eq!(
-        names,
-        ["other.csv.faucet-tmp-upload-live", "x.jsonl"],
-        "{names:?}"
-    );
+    assert_eq!(names, [scratch[0], scratch[1], "x.jsonl", scratch[2]]);
+    for name in scratch {
+        assert_eq!(s.read(format!("data/out/{name}")).await.unwrap(), b"x\n");
+    }
+    assert_eq!(s.read("data/out/x.jsonl").await.unwrap(), b"{\"id\":1}\n");
 }
 
 /// [`server_inner`], failing instead of skipping when `FAUCET_REQUIRE_BACKENDS`
@@ -327,17 +330,21 @@ async fn a_one_session_server_lists_over_a_second_connection() {
     s.begin_overwrite().await.unwrap();
     write_and_flush(&s, &[json!({"a": 1})]).await.unwrap();
     s.commit_overwrite().await.unwrap();
-    let s = sink(port, "/data/r/", overwrite);
-    s.begin_overwrite().await.unwrap();
-    write_and_flush(&s, &[json!({"a": 2})]).await.unwrap();
-    s.commit_overwrite().await.unwrap();
-
     let s = sink(
         port,
         "/data/r/",
         json!({"if_exists": "append", "file_name": "part-{part}.jsonl"}),
     );
     write_and_flush(&s, &[json!({"a": 3})]).await.unwrap();
+
+    let s = sink(port, "/data/r/", overwrite);
+    s.begin_overwrite().await.unwrap();
+    write_and_flush(&s, &[json!({"a": 2})]).await.unwrap();
+    let e = s.commit_overwrite().await.unwrap_err().to_string();
+    assert!(
+        e.contains("rename into place without POSIX replacement '/data/r/part-00001.jsonl'"),
+        "{e}"
+    );
 
     let admin = session(port).await;
     let mut names: Vec<String> = admin
@@ -350,5 +357,7 @@ async fn a_one_session_server_lists_over_a_second_connection() {
     names.sort();
     assert_eq!(names, ["part-00001.jsonl", "part-00002.jsonl"], "{names:?}");
     let first = admin.read("/data/r/part-00001.jsonl").await.unwrap();
-    assert_eq!(first, b"{\"a\":2}\n");
+    let second = admin.read("/data/r/part-00002.jsonl").await.unwrap();
+    assert_eq!(first, b"{\"a\":1}\n");
+    assert_eq!(second, b"{\"a\":3}\n");
 }
