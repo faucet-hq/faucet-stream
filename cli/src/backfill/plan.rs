@@ -68,10 +68,14 @@ fn substitute_in_str(input: &str, unit: &BackfillUnit) -> CliResult<String> {
     Ok(out)
 }
 
-/// Deterministic 64-bit FNV-1a hash of the range descriptor, hex-encoded.
-/// Keys the progress marker so `--resume` finds the same backfill across
-/// process restarts (std's `DefaultHasher` is randomly seeded — unusable).
+/// Compact state key component for a backfill descriptor. Scoped descriptors
+/// use a versioned digest prefix. Legacy descriptors keep their FNV-1a hash.
 pub fn range_hash(descriptor: &str) -> String {
+    if let Some(digest) = descriptor.strip_prefix("v2|__h:")
+        && let Some(prefix) = digest.get(..16)
+    {
+        return format!("v2-{prefix}");
+    }
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = OFFSET;

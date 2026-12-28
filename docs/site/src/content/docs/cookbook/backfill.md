@@ -119,17 +119,15 @@ records each finished unit's end (`{"status": "done_range", "end": ...}`) and
 a unit counts as done only with the same end. A marker written by an older
 release (`{"status": "done"}`, no end) still counts in UTC, in fixed-offset
 zones and for units outside every period where tzdata 2025b gave the zone
-another offset; any other unit runs again (duplicates, never a gap) with one
-warning naming the zone. An older release refuses a marker this one wrote
-rather than misread it. `POST /v1/backfill` labels each unit run
+another offset when its backfill identity has been verified. Other units run
+again with a warning naming the zone. `POST /v1/backfill` labels each unit run
 `backfill_unit_end` and resubmits a unit whose earlier run covered another
 window under a key that names its end.
 
 :::note
 Changing between `1d` and `24h` changes the unit boundaries, so it also changes
 the progress-marker hash — an in-flight backfill will not resume across that
-switch. Absolute windows keep the hash they had before calendar stepping
-existed, so upgrades do not disturb a running backfill.
+switch.
 :::
 
 ## Progress, resume, restart
@@ -140,8 +138,23 @@ mid-backfill never loses a completed unit. Re-running the same range:
 
 - without a flag → an error telling you the marker exists (`N done, M failed`) —
   pass `--resume` or `--restart`;
-- `--resume` → done units are skipped; failed and pending units re-run;
-- `--restart` → the marker is discarded and everything re-runs.
+- `--resume` → skip completed units and run failed and pending units. This requires matching saved progress;
+- `--restart` → reset progress for the selected configuration and replay the range.
+
+Progress and unit bookmarks are scoped to the row, range, working directory,
+resolved source and sink settings, selected sink after `--into`, and the
+`--bookmark-field` when an upper bookmark is set. Start a fresh backfill when
+one of these changes. Changing credentials embedded in resolved connector
+settings also changes the identity, even when the endpoint stays the same.
+Keep the working directory and resolved settings stable to resume an
+interrupted run. Bookmark-mode resumes reuse the original run clock for
+`${now.*}` substitutions.
+
+Older CLI markers lack evidence of their destination and bookmark field.
+Use `--restart` to replay a range whose progress was recorded by an older
+release. The old marker and unit bookmarks are retained. During rollout,
+finish the old CLI invocation before starting a new backfill over the same
+destination.
 
 Interruption is safe: Ctrl-C / SIGTERM cancels cooperatively (in-flight units
 flush at their next page boundary), interrupted units are *not* marked done, and

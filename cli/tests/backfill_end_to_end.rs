@@ -600,3 +600,297 @@ async fn a_renamed_dependent_row_backfills_without_taking_its_old_bookmark() {
         );
     }
 }
+
+fn bookmark_config(src: &str, dst: &str, state_dir: &Path) -> PipelineConfig {
+    let mut cfg = config(src, dst, state_dir);
+    cfg.pipeline.source.as_mut().unwrap().config["query"] =
+        json!("SELECT id, day, amount FROM events");
+    cfg
+}
+
+fn bounded_bookmark(field: &str) -> BackfillRange {
+    BackfillRange::Bookmark {
+        from: json!(1),
+        to: Some(json!(10)),
+        field: Some(field.into()),
+    }
+}
+
+#[tokio::test]
+async fn a_time_backfill_cannot_resume_into_a_different_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dst_a) = seed(dir.path()).await;
+    let other = tempfile::tempdir().unwrap();
+    let (_, dst_b) = seed(other.path()).await;
+    let mut cfg = config(&src, &dst_a, &dir.path().join("state"));
+    let mut staging = cfg.pipeline.sink.clone().unwrap();
+    staging.config["database_url"] = json!(format!("sqlite://{dst_b}?mode=rwc"));
+    cfg.pipeline.sinks.insert("staging".into(), staging);
+
+    let range = time_range("2026-06-01", "2026-06-02", 1);
+    let first = run_backfill(&cfg, opts(range.clone())).await.unwrap();
+    assert_eq!(first.succeeded, 1);
+    assert_eq!(dst_row_count(&dst_a).await, 2);
+
+    let staging_options = || BackfillOptions {
+        into_sink: Some("staging".into()),
+        ..opts(range.clone())
+    };
+    let error = run_backfill(
+        &cfg,
+        BackfillOptions {
+            resume: true,
+            ..staging_options()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("no saved backfill progress"),
+        "{error}"
+    );
+    assert_eq!(dst_row_count(&dst_b).await, 0);
+
+    let second = run_backfill(&cfg, staging_options()).await.unwrap();
+    assert_eq!((second.succeeded, second.skipped), (1, 0));
+    assert_eq!(dst_row_count(&dst_b).await, 2);
+    assert_ne!(first.descriptor, second.descriptor);
+}
+
+#[tokio::test]
+async fn a_different_bookmark_field_cannot_inherit_an_interrupted_units_cursor() {
+    use faucet_core::StateStore;
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dst) = seed(dir.path()).await;
+    let state_dir = dir.path().join("state");
+    let cfg = bookmark_config(&src, &dst, &state_dir);
+    let store = faucet_core::FileStateStore::new(&state_dir);
+
+    let first = run_backfill(&cfg, opts(bounded_bookmark("id")))
+        .await
+        .unwrap();
+    assert_eq!(first.succeeded, 1);
+    let hash = faucet_cli::backfill::plan::range_hash(&first.descriptor);
+    let old_marker_key = marker_key("bf", &hash);
+    let old_unit_key = unit_state_key("bf", &hash, "bookmark");
+    let mut marker =
+        BackfillState::from_value(store.get(&old_marker_key).await.unwrap().unwrap()).unwrap();
+    marker.mark_failed("bookmark", "interrupted after checkpoint");
+    store
+        .put(&old_marker_key, &marker.to_value().unwrap())
+        .await
+        .unwrap();
+    store.put(&old_unit_key, &json!(500)).await.unwrap();
+
+    let mut changed = opts(bounded_bookmark("amount"));
+    changed.resume = true;
+    let error = run_backfill(&cfg, changed).await.unwrap_err();
+    assert!(
+        error.to_string().contains("no saved backfill progress"),
+        "{error}"
+    );
+
+    let second = run_backfill(&cfg, opts(bounded_bookmark("amount")))
+        .await
+        .unwrap();
+    assert_eq!((second.succeeded, second.skipped), (1, 0));
+    let hash = faucet_cli::backfill::plan::range_hash(&second.descriptor);
+    let new_unit_key = unit_state_key("bf", &hash, "bookmark");
+    assert_ne!(new_unit_key, old_unit_key);
+    assert_eq!(store.get(&new_unit_key).await.unwrap(), Some(json!(1)));
+    assert_eq!(store.get(&old_unit_key).await.unwrap(), Some(json!(500)));
+
+    let mut original = opts(bounded_bookmark("id"));
+    original.resume = true;
+    let resumed = run_backfill(&cfg, original).await.unwrap();
+    assert_eq!(resumed.succeeded, 1);
+    assert_eq!(resumed.units[0].start, first.units[0].start);
+    assert_eq!(store.get(&old_unit_key).await.unwrap(), Some(json!(500)));
+}
+
+#[tokio::test]
+async fn a_completed_bounded_bookmark_resume_does_not_open_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dst) = seed(dir.path()).await;
+    let cfg = bookmark_config(&src, &dst, &dir.path().join("state"));
+    let first = run_backfill(&cfg, opts(bounded_bookmark("id")))
+        .await
+        .unwrap();
+    assert_eq!(first.succeeded, 1);
+    std::fs::rename(&src, dir.path().join("unavailable.db")).unwrap();
+
+    let mut resume = opts(bounded_bookmark("id"));
+    resume.resume = true;
+    let outcome = run_backfill(&cfg, resume).await.unwrap();
+    assert_eq!(
+        (outcome.succeeded, outcome.skipped, outcome.failed),
+        (0, 1, 0)
+    );
+    assert!(!Path::new(&src).exists());
+    assert_eq!(dst_row_count(&dst).await, 6);
+
+    let preview = BackfillOptions {
+        resume: true,
+        dry_run: true,
+        ..opts(bounded_bookmark("id"))
+    };
+    let plan = run_backfill(&cfg, preview).await.unwrap();
+    assert_eq!(plan.units[0].outcome, "skipped");
+    assert_eq!(plan.units[0].start, first.units[0].start);
+    assert_eq!(plan.units[0].end, first.units[0].end);
+}
+
+#[tokio::test]
+async fn legacy_bookmark_progress_requires_restart_and_is_preserved() {
+    use faucet_core::StateStore;
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dst) = seed(dir.path()).await;
+    let state_dir = dir.path().join("state");
+    let cfg = bookmark_config(&src, &dst, &state_dir);
+    let store = faucet_core::FileStateStore::new(&state_dir);
+    let legacy_descriptor = "bookmark|1|10|row-0";
+    let hash = faucet_cli::backfill::plan::range_hash(legacy_descriptor);
+    let marker = marker_key("bf", &hash);
+    let unit = unit_state_key("bf", &hash, "bookmark");
+    let legacy = json!({
+        "descriptor": legacy_descriptor,
+        "units": {"bookmark": {"status": "done_range", "end": "2026-06-01T00:00:00Z"}}
+    });
+    store.put(&marker, &legacy).await.unwrap();
+    store.put(&unit, &json!(500)).await.unwrap();
+
+    let mut resume = opts(bounded_bookmark("id"));
+    resume.resume = true;
+    let error = run_backfill(&cfg, resume).await.unwrap_err();
+    assert!(error.to_string().contains("--restart"), "{error}");
+    assert_eq!(dst_row_count(&dst).await, 0);
+
+    let restart = BackfillOptions {
+        restart: true,
+        ..opts(bounded_bookmark("id"))
+    };
+    let restarted = run_backfill(&cfg, restart).await.unwrap();
+    assert_eq!((restarted.succeeded, restarted.skipped), (1, 0));
+    assert_eq!(dst_row_count(&dst).await, 6);
+    assert_eq!(store.get(&marker).await.unwrap(), Some(legacy));
+    assert_eq!(store.get(&unit).await.unwrap(), Some(json!(500)));
+}
+
+#[cfg(feature = "sink-http")]
+#[tokio::test]
+async fn changed_resolved_sink_credentials_require_fresh_backfill_progress() {
+    use faucet_core::StateStore;
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dst) = seed(dir.path()).await;
+    let state_dir = dir.path().join("state");
+    let mut cfg = config(&src, &dst, &state_dir);
+    let sink = cfg.pipeline.sink.as_mut().unwrap();
+    sink.kind = "http".into();
+    sink.config = json!({
+        "url": "https://destination.invalid/records",
+        "auth": {"type": "bearer", "config": {"token": "fixture-before-rotation"}}
+    });
+    let range = time_range("2026-06-01", "2026-06-02", 1);
+    let preview = BackfillOptions {
+        dry_run: true,
+        ..opts(range.clone())
+    };
+    let first = run_backfill(&cfg, preview).await.unwrap();
+    assert!(!first.descriptor.contains("fixture-before-rotation"));
+    let store = faucet_core::FileStateStore::new(&state_dir);
+    let hash = faucet_cli::backfill::plan::range_hash(&first.descriptor);
+    let mut marker = BackfillState::new(first.descriptor);
+    marker.mark_done(&first.units[0].unit);
+    store
+        .put(&marker_key("bf", &hash), &marker.to_value().unwrap())
+        .await
+        .unwrap();
+    cfg.pipeline.sink.as_mut().unwrap().config["auth"]["config"]["token"] =
+        json!("fixture-after-rotation");
+
+    let resume = BackfillOptions {
+        resume: true,
+        ..opts(range)
+    };
+    let error = run_backfill(&cfg, resume).await.unwrap_err().to_string();
+    assert!(error.contains("no saved backfill progress"), "{error}");
+    assert!(!error.contains("fixture-after-rotation"));
+}
+
+#[tokio::test]
+async fn a_held_progress_lease_blocks_restart_but_allows_preview() {
+    use faucet_cli::pipeline_state::lease::try_acquire;
+    use faucet_core::StateStore;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dst) = seed(dir.path()).await;
+    let state_dir = dir.path().join("state");
+    let cfg = bookmark_config(&src, &dst, &state_dir);
+    let preview = || BackfillOptions {
+        dry_run: true,
+        ..opts(bounded_bookmark("id"))
+    };
+
+    let store = Arc::new(faucet_core::FileStateStore::new(&state_dir));
+    let plan = run_backfill(&cfg, preview()).await.unwrap();
+    let hash = faucet_cli::backfill::plan::range_hash(&plan.descriptor);
+    let marker = marker_key("bf", &hash);
+    let unit = unit_state_key("bf", &hash, "bookmark");
+    store.put(&unit, &json!(500)).await.unwrap();
+    let guard = try_acquire(store.clone(), &marker, "other-backfill", false)
+        .await
+        .unwrap()
+        .unwrap();
+    let restart = BackfillOptions {
+        restart: true,
+        ..opts(bounded_bookmark("id"))
+    };
+    let error = run_backfill(&cfg, restart).await.unwrap_err();
+    assert!(matches!(error, faucet_cli::error::CliError::LeaseHeld(_)));
+    let held_plan = run_backfill(&cfg, preview()).await.unwrap();
+    assert_eq!(held_plan.descriptor, plan.descriptor);
+    assert_eq!(held_plan.units[0].outcome, "pending");
+    assert_eq!(store.get(&marker).await.unwrap(), None);
+    assert_eq!(store.get(&unit).await.unwrap(), Some(json!(500)));
+    assert_eq!(dst_row_count(&dst).await, 0);
+    guard.release().await;
+}
+
+#[tokio::test]
+async fn restart_refuses_a_marker_with_a_mismatched_identity_or_missing_clock() {
+    use faucet_core::StateStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (src, dst) = seed(dir.path()).await;
+    let state_dir = dir.path().join("state");
+    let cfg = bookmark_config(&src, &dst, &state_dir);
+    let range = bounded_bookmark("id");
+    let preview = BackfillOptions {
+        dry_run: true,
+        ..opts(range.clone())
+    };
+    let plan = run_backfill(&cfg, preview).await.unwrap();
+    let hash = faucet_cli::backfill::plan::range_hash(&plan.descriptor);
+    let marker = marker_key("bf", &hash);
+    let unit = unit_state_key("bf", &hash, "bookmark");
+    let store = faucet_core::FileStateStore::new(&state_dir);
+    store.put(&unit, &json!(500)).await.unwrap();
+
+    for (descriptor, expected) in [
+        ("another-backfill", "different identity"),
+        (&plan.descriptor, "missing its bookmark clock"),
+    ] {
+        let stored = BackfillState::new(descriptor).to_value().unwrap();
+        store.put(&marker, &stored).await.unwrap();
+        let restart = BackfillOptions {
+            restart: true,
+            ..opts(range.clone())
+        };
+        let error = run_backfill(&cfg, restart).await.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(store.get(&marker).await.unwrap(), Some(stored));
+        assert_eq!(store.get(&unit).await.unwrap(), Some(json!(500)));
+    }
+    assert_eq!(dst_row_count(&dst).await, 0);
+}

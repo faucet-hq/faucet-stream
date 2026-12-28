@@ -1421,9 +1421,10 @@ Replays a bounded historical window: chunks `[from, to)` into contiguous
 half-open window units, runs each through the normal pipeline path with its
 `${backfill.*}` tokens substituted and the `${now.*}` clock set to the window
 start, and records durable, resumable progress in the config's `state:` store.
-Unit state keys are namespaced (`{name}::backfill::{unit}`) so the forward-sync
-bookmark is never touched; delivery is forced to at-least-once (pair with
-`write_mode: upsert`). Exits non-zero with the failed-unit count.
+Each unit has a scoped state key (`{name}::backfill::{range_hash}::{unit}`) that
+keeps its bookmark separate from the forward-sync bookmark. Delivery is
+at-least-once. Pair it with `write_mode: upsert`. The exit code is the
+failed-unit count when units fail.
 
 | Flag | Purpose |
 |------|---------|
@@ -1436,7 +1437,7 @@ bookmark is never touched; delivery is forced to at-least-once (pair with
 | `--row <id>` | Which root row to backfill (required when the config has several). |
 | `--into <sink>` | Redirect writes to a named `pipeline.sinks` template (staging-first). |
 | `--dry-run` | Print the planned units without executing. |
-| `--resume` / `--restart` | Continue a prior backfill of the same range / discard its marker and start over. |
+| `--resume` / `--restart` | Continue from matching saved progress / reset progress for this configuration and replay the range. |
 | `--json` | Machine-readable plan/report. |
 | `--profile` / `--env-file` / `--no-env-file` | Same semantics as `run` / `validate`. |
 

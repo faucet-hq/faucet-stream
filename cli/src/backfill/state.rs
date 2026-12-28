@@ -31,9 +31,10 @@ pub enum UnitOutcome {
 /// The durable backfill marker.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BackfillState {
-    /// Human-readable range descriptor (also the hash input) — lets an
-    /// operator identify the backfill when inspecting the state store.
+    /// Identity of the backfill, used to validate the progress marker key.
     pub descriptor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bookmark_clock: Option<DateTime<FixedOffset>>,
     /// Unit id → terminal outcome. Pending units are absent.
     #[serde(default)]
     pub units: BTreeMap<String, UnitOutcome>,
@@ -43,6 +44,7 @@ impl BackfillState {
     pub fn new(descriptor: impl Into<String>) -> Self {
         Self {
             descriptor: descriptor.into(),
+            bookmark_clock: None,
             units: BTreeMap::new(),
         }
     }
