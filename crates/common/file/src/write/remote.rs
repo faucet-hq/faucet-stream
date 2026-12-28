@@ -88,10 +88,9 @@ pub trait ObjectClient: Send + Sync {
         }
         Ok(())
     }
-    /// Whether [`upload`](Self::upload) writes a temporary object named by
-    /// [`upload_scratch_key`](super::upload_scratch_key) and renames it into
-    /// place, so a crash can leave one behind for the next run to remove.
-    /// Default `false` (an atomic put leaves nothing).
+    /// Enable the first-publish sweep of template-matching upload scratch.
+    /// Opt in only when the backend guarantees no active upload can match.
+    /// Clients that manage their own scratch use the default `false`.
     fn leaves_upload_scratch(&self) -> bool {
         false
     }

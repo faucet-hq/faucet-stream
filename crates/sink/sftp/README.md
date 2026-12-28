@@ -204,6 +204,14 @@ with one upload to a hidden temporary name followed by a rename into place when 
 partial file, and a bookmark never advances past records that are not
 there.
 
+SFTP reserves the basename prefix `.faucet-tmp-upload-sftp-` for uploads.
+Each upload exclusively creates its own temporary file and attempts to remove
+only that file if the upload fails after creation. A crash, cancellation or
+failed cleanup can leave a temporary file. Directory readers skip both the new
+and legacy upload names. Remove leftovers offline once all writers for that
+destination and their in-flight operations have stopped. Upgrade all writers
+sharing a destination to protect their uploads during concurrent publication.
+
 Files land under `path`. Replacing an existing file with `if_exists: replace` or
 `write_mode: overwrite` requires the server's POSIX rename extension. Standard
 SFTP rename publishes new names.

@@ -33,6 +33,7 @@ use tokio::sync::Mutex;
 /// `max_write_len` (the protocol default packet is 256 KiB), so each `WRITE`
 /// carries a full packet instead of an 8 KiB slice.
 const COPY_BUF: usize = 1024 * 1024;
+const UPLOAD_SCRATCH_PREFIX: &str = ".faucet-tmp-upload-sftp-";
 
 struct SftpObjects {
     connection: SftpConnectionConfig,
@@ -88,6 +89,20 @@ fn parent(path: &str) -> Option<&str> {
     path.rfind('/')
         .map(|i| &path[..i])
         .filter(|p| !p.is_empty())
+}
+
+fn upload_scratch(key: &str, id: uuid::Uuid) -> String {
+    let dir = key.rfind('/').map_or("", |i| &key[..=i]);
+    format!("{dir}{UPLOAD_SCRATCH_PREFIX}{}", id.simple())
+}
+
+fn check_upload_destination(name: &str) -> Result<(), FaucetError> {
+    if name.starts_with(UPLOAD_SCRATCH_PREFIX) {
+        return Err(FaucetError::Config(format!(
+            "SFTP output names beginning with '{UPLOAD_SCRATCH_PREFIX}' are reserved for uploads"
+        )));
+    }
+    Ok(())
 }
 
 /// Every ancestor of `dir`, outermost first, ending with `dir` itself.
@@ -276,10 +291,6 @@ impl ObjectClient for SftpObjects {
         )
     }
 
-    fn leaves_upload_scratch(&self) -> bool {
-        true
-    }
-
     async fn list(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
         self.calls
             .call_once("list", self.guarded(self.list_now(prefix)))
@@ -314,7 +325,10 @@ impl ObjectClient for SftpObjects {
 
     async fn upload(&self, from: &Path, key: &str) -> Result<(), FaucetError> {
         self.calls
-            .call_once("put", self.guarded(self.upload_now(from, key)))
+            .call_once(
+                "put",
+                self.guarded(self.upload_now(from, key, uuid::Uuid::new_v4())),
+            )
             .await
     }
 
@@ -411,28 +425,28 @@ impl SftpObjects {
         local.flush().await.map_err(|e| err("download", key, e))
     }
 
-    async fn upload_now(&self, from: &Path, key: &str) -> Result<(), FaucetError> {
+    async fn upload_now(&self, from: &Path, key: &str, id: uuid::Uuid) -> Result<(), FaucetError> {
+        let name = key.rsplit('/').next().unwrap_or(key);
+        check_upload_destination(name)?;
+        let local = tokio::fs::File::open(from)
+            .await
+            .map_err(|e| err("open local file for", key, e))?;
+        let mut local = tokio::io::BufReader::with_capacity(COPY_BUF, local);
         let conn = self.connection().await?;
         if let Some(dir) = parent(key) {
             self.create_dirs(&conn, dir).await?;
         }
-        let tmp = faucet_common_file::write::upload_scratch_key(
-            key,
-            &uuid::Uuid::new_v4().simple().to_string(),
-        );
+        let tmp = upload_scratch(key, id);
         let sftp = conn.session();
+        let remote = sftp
+            .open_with_flags(
+                tmp.as_str(),
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            )
+            .await
+            .map_err(|e| err("open for write", &tmp, e))?;
         let result = async {
-            let local = tokio::fs::File::open(from)
-                .await
-                .map_err(|e| err("open local file for", key, e))?;
-            let mut local = tokio::io::BufReader::with_capacity(COPY_BUF, local);
-            let mut remote = sftp
-                .open_with_flags(
-                    tmp.as_str(),
-                    OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
-                )
-                .await
-                .map_err(|e| err("open for write", &tmp, e))?;
+            let mut remote = remote;
             tokio::io::copy_buf(&mut local, &mut remote)
                 .await
                 .map_err(|e| err("write", &tmp, e))?;
@@ -610,6 +624,7 @@ impl SftpBackendBuilder {
         base: impl Into<String>,
         template: &NameTemplate,
     ) -> Result<SftpBackend, FaucetError> {
+        check_upload_destination(&template.name)?;
         let mut objects = SftpObjects::new(self.connection);
         objects.max_listed_entries = self.max_listed_entries;
         let objects = Arc::new(objects);

@@ -38,6 +38,14 @@ it opens no connection until the first operation.
   run's round-trip recorder; the preflight probe opens the SSH session (host,
   host key, credentials) and writes nothing.
 
+SFTP reserves the basename prefix `.faucet-tmp-upload-sftp-` for uploads.
+Each upload exclusively creates its own temporary file and attempts to remove
+only that file if the upload fails after creation. A crash, cancellation or
+failed cleanup can leave a temporary file. Directory readers skip both the new
+and legacy upload names. Remove leftovers offline once all writers for that
+destination and their in-flight operations have stopped. Upgrade all writers
+sharing a destination to protect their uploads during concurrent publication.
+
 ## Host-key verification
 
 Man-in-the-middle protection is on by default. The policy is selected via the
