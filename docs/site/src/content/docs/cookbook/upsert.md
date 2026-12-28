@@ -434,15 +434,13 @@ earlier release left.
 
 File sinks preserve other runs' uncommitted staging, including the untokened
 area. An old token alone gives no evidence that its staging is safe to delete.
-A move into place that another run's commit recorded and stopped
-half-way is finished first, so the output never stays part old, part new — at
-once when that commit failed, or once its marker is an hour old when its process
-was killed mid-move; only the newest such move is finished, and the last
-finished commit is recorded in a hidden `.faucet-overwrite-….commits` entry
-beside the destination. Until
-then, `faucet status --probe` reports the leftover staging as `present`. You may
-drop a leftover `<table>__faucet_ovw_<token>` yourself once you know its run is
-gone. Library callers that drive the lifecycle without a token keep the single
+Recovery can finish a recorded move when every manifest entry is still staged
+and the commit ledger permits replay. A stopped peer becomes eligible after
+it releases its marker or the marker's one-hour lease expires. Missing or
+extra staged files, corrupt metadata and ambiguous order stop recovery and
+leave both staging and destination files available for reconciliation.
+`faucet status --probe` reports leftover staging as `present`. Quiesce older
+file writers before upgrading a shared destination. Library callers that drive the lifecycle without a token keep the single
 `<table>__faucet_ovw` name and its old behaviour: concurrent runs share it.
 
 ### Supported sinks & mechanism

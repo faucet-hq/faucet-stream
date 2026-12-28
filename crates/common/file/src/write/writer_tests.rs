@@ -696,53 +696,45 @@ async fn discarding_an_appender_releases_its_hold() {
     .unwrap();
 }
 
-/// #783 C5: a move into place that stopped half-way is finished by the next
-/// run instead of being thrown away with the swap area.
-#[tokio::test]
-async fn an_interrupted_move_into_place_is_finished_by_the_next_run() {
-    let mem = Arc::new(Mem::default());
-    for n in [1, 2, 3] {
-        mem.objects.lock().unwrap().insert(
-            format!("pre/d/part-0000{n}.jsonl"),
-            b"{\"old\":1}\n".to_vec(),
-        );
-    }
-    let w = overwrite_remote(&mem);
-    w.begin_overwrite().await.unwrap();
-    w.write_rows(&rows(2)).await.unwrap();
-    w.flush().await.unwrap();
-    let swap = format!("pre/d/{}/part-00002.jsonl", w.template().swap_dir_name());
-    *mem.fail_rename_key.lock().unwrap() = Some(swap);
-    assert!(w.commit_overwrite().await.is_err());
-    *mem.fail_rename_key.lock().unwrap() = None;
-
-    overwrite_remote(&mem).begin_overwrite().await.unwrap();
-    let keys: Vec<String> = mem
-        .keys()
-        .into_iter()
-        .filter(|k| !k.contains(".faucet-"))
-        .collect();
-    assert_eq!(keys, ["pre/d/part-00001.jsonl", "pre/d/part-00002.jsonl"]);
-    assert_eq!(mem.text("pre/d/part-00002.jsonl"), "{\"i\":1}\n");
+fn recovery_evidence(mem: &Mem) -> std::collections::BTreeMap<String, Vec<u8>> {
+    mem.objects
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| !name.contains(".commits/lock-"))
+        .map(|(name, bytes)| (name.clone(), bytes.clone()))
+        .collect()
 }
 
 #[tokio::test]
-async fn an_abort_after_the_move_started_finishes_it() {
+async fn partial_overwrite_refuses_begin_abort_and_commit_without_mutation() {
     let mem = Arc::new(Mem::default());
     let w = overwrite_remote(&mem);
     w.begin_overwrite().await.unwrap();
     w.write_rows(&rows(2)).await.unwrap();
     w.flush().await.unwrap();
-    let swap = format!("pre/d/{}/part-00002.jsonl", w.template().swap_dir_name());
-    *mem.fail_rename_key.lock().unwrap() = Some(swap);
+    let tag = w.template().swap_dir_name();
+    let swap = format!("pre/d/{tag}/part-00002.jsonl");
+    *mem.fail_rename_key.lock().unwrap() = Some(swap.clone());
     assert!(w.commit_overwrite().await.is_err());
     *mem.fail_rename_key.lock().unwrap() = None;
-    overwrite_remote(&mem).abort_overwrite().await.unwrap();
-    assert_eq!(
-        output_keys(&mem),
-        ["pre/d/part-00001.jsonl", "pre/d/part-00002.jsonl"]
-    );
-    overwrite_remote(&mem).commit_overwrite().await.unwrap_err();
+    mem.objects
+        .lock()
+        .unwrap()
+        .insert("pre/d/part-00002.jsonl".into(), b"old2".to_vec());
+    let before = recovery_evidence(&mem);
+    assert_eq!(before["pre/d/part-00001.jsonl"], b"{\"i\":0}\n");
+    assert!(before.contains_key(&swap));
+    for action in ["begin", "abort", "commit"] {
+        let retry = overwrite_remote(&mem);
+        let result = match action {
+            "begin" => retry.begin_overwrite().await,
+            "abort" => retry.abort_overwrite().await,
+            _ => retry.commit_overwrite().await,
+        };
+        assert!(matches!(result, Err(FaucetError::Sink(e)) if e.contains("does not match")));
+        assert_eq!(recovery_evidence(&mem), before, "{action}");
+    }
 }
 
 #[tokio::test]
@@ -756,7 +748,7 @@ async fn an_abort_discards_the_swap_area_and_what_was_in_flight() {
     w.begin_overwrite().await.unwrap();
     w.write_rows(&rows(4)).await.unwrap();
     w.abort_overwrite().await.unwrap();
-    assert_eq!(mem.keys(), ["pre/d/part-00001.jsonl"]);
+    assert_eq!(output_keys(&mem), ["pre/d/part-00001.jsonl"]);
     assert_eq!(mem.text("pre/d/part-00001.jsonl"), "keep\n");
 }
 
@@ -1798,8 +1790,10 @@ mod in_place {
     }
 }
 
+#[cfg(feature = "file-format-csv")]
 struct NoIdentity;
 
+#[cfg(feature = "file-format-csv")]
 #[faucet_core::async_trait]
 impl crate::write::SinkIdentity for NoIdentity {
     fn connector_name(&self) -> &'static str {
@@ -1972,10 +1966,7 @@ async fn tokened_begin_and_abort_preserve_other_runs_uncommitted_staging() {
     assert_eq!(output_keys(&mem), ["pre/d/part-00001.jsonl"]);
 }
 
-/// A run's commit that stopped half-way through its move (its commit
-/// marker still in its own area) is finished by the next tokened begin —
-/// another run's area, live or not, and the untokened one an earlier release
-/// left — rather than leaving the destination part old, part new (#934).
+/// A tokened begin can recover a legacy manifest whose staging is intact.
 #[tokio::test]
 async fn a_tokened_begin_finishes_other_runs_interrupted_moves() {
     use faucet_core::idempotency::new_overwrite_run_token;
@@ -1988,14 +1979,19 @@ async fn a_tokened_begin_finishes_other_runs_interrupted_moves() {
         };
         {
             let mut o = mem.objects.lock().unwrap();
-            // part 1 not yet moved, part 2 moved, old part 3 not yet removed.
             o.insert(format!("{area}/part-00001.jsonl"), b"new1\n".to_vec());
+            o.insert(format!("{area}/part-00002.jsonl"), b"new2\n".to_vec());
+            let marker = if crashed.is_some() {
+                "#faucet-commit 25 0\npart-00001.jsonl\npart-00002.jsonl"
+            } else {
+                "part-00001.jsonl\npart-00002.jsonl"
+            };
             o.insert(
                 format!("{area}/{COMMIT_MARKER}"),
-                b"part-00001.jsonl\npart-00002.jsonl".to_vec(),
+                marker.as_bytes().to_vec(),
             );
             o.insert("pre/d/part-00001.jsonl".into(), b"old1\n".to_vec());
-            o.insert("pre/d/part-00002.jsonl".into(), b"new2\n".to_vec());
+            o.insert("pre/d/part-00002.jsonl".into(), b"old2\n".to_vec());
             o.insert("pre/d/part-00003.jsonl".into(), b"old3\n".to_vec());
         }
         let w = overwrite_remote(&mem);
@@ -2078,14 +2074,9 @@ async fn concurrent_local_overwrite_runs_keep_their_own_files() {
     assert!(open().swap_area_exists().await.unwrap());
 }
 
-/// A commit marker as a run writes it, `age_secs` old.
 fn marker_text(seq: u128, age_secs: u64, names: &[&str]) -> String {
-    CommitMarker {
-        seq,
-        written: Some(unix_secs() - age_secs),
-        names: names.iter().map(|n| n.to_string()).collect(),
-    }
-    .render()
+    let written = unix_secs() - age_secs;
+    format!("{COMMIT_HEADER}{seq} {written}\n{}", names.join("\n"))
 }
 
 fn overwrite_local(dir: &Path) -> impl Fn(Option<&str>) -> FileWriter + '_ {
@@ -2229,59 +2220,277 @@ async fn a_begin_finishes_only_the_newest_gone_commit_and_never_a_live_one() {
     assert!(!az.exists());
 }
 
-/// An owner still moving its files after another run took its commit over
-/// (past the lease) finishes without error: a file already moved is fine.
-#[tokio::test]
-async fn an_owner_finishes_a_commit_another_run_took_over() {
-    use faucet_core::idempotency::new_overwrite_run_token;
-    let dir = tempfile::tempdir().unwrap();
-    let open = overwrite_local(dir.path());
-    let out = dir.path().join("out");
-    let a = new_overwrite_run_token();
-    open(Some(&a)).begin_overwrite().await.unwrap();
-    let w = open(Some(&a));
-    w.write_rows(&rows(2)).await.unwrap();
-    w.flush().await.unwrap();
-    w.write_rows(&rows(1)).await.unwrap();
-    w.flush().await.unwrap();
-    let tag = open(None).template().swap_dir_name();
-    let area = out.join(format!("{tag}.run-{a}"));
-    let names = vec![
-        "data-00001.jsonl".to_string(),
-        "data-00002.jsonl".to_string(),
-    ];
-    // The other run already moved part 1.
-    std::fs::rename(area.join(&names[0]), out.join(&names[0])).unwrap();
-    let owner = open(Some(&a));
-    // The move it had listed finds the file already in place.
-    owner.promote_own(&names[0]).await.unwrap();
-    owner.move_into_place(5, names.clone(), None).await.unwrap();
-    assert!(out.join(&names[0]).exists() && out.join(&names[1]).exists());
-    // Every file already moved and the area gone: still no error.
-    owner.move_into_place(5, names, None).await.unwrap();
-    // A file missing from both places is still an error.
-    std::fs::create_dir_all(&area).unwrap();
-    std::fs::write(area.join("data-00003.jsonl"), "x\n").unwrap();
-    assert!(owner.promote_own("data-00004.jsonl").await.is_err());
-}
-
 #[test]
-fn commit_markers_parse_render_and_keep_earlier_releases_readable() {
+fn overwrite_metadata_decodes_only_supported_complete_records() {
     let m = CommitMarker {
         seq: 42,
         written: Some(7),
-        names: vec!["a".into(), "b".into()],
+        names: vec!["line\nbreak".into(), "tab\tname".into()],
     };
-    assert_eq!(CommitMarker::parse(&m.render()), m);
-    let legacy = CommitMarker::parse("a\n\nb");
+    let text = m.render(Some("67000000abcdef"), "part-{part}").unwrap();
+    assert_eq!(
+        CommitMarker::parse(&text, Some("67000000abcdef"), "part-{part}").unwrap(),
+        m
+    );
+    assert!(CommitMarker::parse(&text, None, "part-{part}").is_err());
+    assert!(CommitMarker::parse(&text, Some("67000000abcdef"), "other").is_err());
+    assert!(CommitMarker::parse(text.trim_end(), Some("67000000abcdef"), "part-{part}").is_err());
+    assert!(
+        CommitMarker::parse(
+            &text.replace("\"count\":2", "\"count\":3"),
+            Some("67000000abcdef"),
+            "part-{part}"
+        )
+        .is_err()
+    );
+    for malformed in [
+        "",
+        "a\n\nb",
+        "#faucet-commit",
+        "#faucet-commit x y\nc",
+        "#faucet-commit 1 2 3\nc",
+        "#faucet-commit 1 2\n",
+        "#faucet-commit-v2\na",
+        "#faucet-commit-v1\n{}\n",
+    ] {
+        assert!(
+            CommitMarker::parse(malformed, None, "part-{part}").is_err(),
+            "{malformed:?}"
+        );
+    }
+    let legacy = CommitMarker::parse("a\nb", None, "part-{part}").unwrap();
     assert_eq!((legacy.seq, legacy.written), (0, None));
     assert_eq!(legacy.names, ["a", "b"]);
     assert!(!legacy.owner_alive(100));
+    assert!(
+        !CommitMarker::parse("#faucet-commit 1 0\na", None, "part-{part}")
+            .unwrap()
+            .owner_alive(1)
+    );
     assert!(m.owner_alive(7 + COMMIT_LEASE.as_secs() - 1));
     assert!(!m.owner_alive(7 + COMMIT_LEASE.as_secs()));
-    assert!(m.owner_alive(1), "a marker from a fast clock is live");
-    let junk = CommitMarker::parse("#faucet-commit x y\nc");
-    assert_eq!((junk.seq, junk.written, junk.names.len()), (0, None, 1));
+    assert!(m.owner_alive(1));
+    for malformed in ["", "+31", "-31", "031", " 31", "31\n", "31 32"] {
+        assert!(parse_ledger(malformed).is_err(), "{malformed:?}");
+    }
+    assert_eq!(parse_ledger("0").unwrap(), 0);
+    assert_eq!(parse_ledger(&u128::MAX.to_string()).unwrap(), u128::MAX);
+}
+
+#[tokio::test]
+async fn invalid_recovery_census_blocks_all_file_mutations() {
+    let own = "67000000abcdef";
+    let peer = "67000000fedcba";
+    let pending = "#faucet-commit 10 0\npart-00001.jsonl";
+    let exhausted = u128::MAX.to_string();
+    for (own_marker, peer_marker, ledger, extra, diagnostic) in [
+        (
+            Some(pending),
+            Some("#faucet-commit junk\npart-00001.jsonl"),
+            None,
+            None,
+            "invalid commit marker",
+        ),
+        (
+            Some(pending),
+            Some(pending),
+            None,
+            None,
+            "conflicting commit sequence",
+        ),
+        (
+            Some(pending),
+            None,
+            Some("10"),
+            None,
+            "conflicting commit sequence",
+        ),
+        (None, None, Some("junk"), None, "invalid commit ledger"),
+        (
+            None,
+            None,
+            Some(exhausted.as_str()),
+            None,
+            "commit sequence exhausted",
+        ),
+        (
+            Some(pending),
+            Some("#faucet-commit 5 0\npart-00001.jsonl\npart-00002.jsonl"),
+            None,
+            None,
+            "does not match",
+        ),
+        (
+            Some(pending),
+            Some("#faucet-commit 5 0\npart-00001.jsonl"),
+            None,
+            Some("part-00002.jsonl"),
+            "does not match",
+        ),
+        (
+            Some(pending),
+            Some("#faucet-commit 5 0\npart-00001.jsonl\npart-00001.jsonl"),
+            None,
+            None,
+            "invalid or duplicate",
+        ),
+        (
+            Some(pending),
+            Some("#faucet-commit 5 0\nother.jsonl"),
+            None,
+            None,
+            "invalid or duplicate",
+        ),
+        (
+            Some(pending),
+            Some("#faucet-commit 5 0\npart-00001.jsonl"),
+            None,
+            Some("nested/part-00002.jsonl"),
+            "invalid entry",
+        ),
+    ] {
+        let mem = Arc::new(Mem::default());
+        let w = overwrite_remote(&mem);
+        w.join_overwrite_run(own).unwrap();
+        let t = w.template();
+        let base = "pre/d";
+        let mut objects = mem.objects.lock().unwrap();
+        objects.insert(format!("{base}/part-00002.jsonl"), b"old2".to_vec());
+        for (run, marker) in [(own, own_marker), (peer, peer_marker)] {
+            let area = t.swap_run_dir_name(Some(run));
+            objects.insert(
+                format!("{base}/{area}/part-00001.jsonl"),
+                b"staged".to_vec(),
+            );
+            objects.insert(format!("{base}/{area}/{SWAP_MARKER}"), Vec::new());
+            if let Some(marker) = marker {
+                objects.insert(
+                    format!("{base}/{area}/{COMMIT_MARKER}"),
+                    marker.as_bytes().to_vec(),
+                );
+            }
+            if run == peer
+                && let Some(extra) = extra
+            {
+                objects.insert(format!("{base}/{area}/{extra}"), b"extra".to_vec());
+            }
+        }
+        if let Some(ledger) = ledger {
+            objects.insert(
+                format!("{base}/{}/last", t.commit_ledger_dir_name()),
+                ledger.as_bytes().to_vec(),
+            );
+        }
+        drop(objects);
+        let before = recovery_evidence(&mem);
+        let err = w.commit_overwrite().await.unwrap_err();
+        assert!(
+            matches!(err, FaucetError::Sink(e) if e.contains(diagnostic)),
+            "{diagnostic}"
+        );
+        assert_eq!(recovery_evidence(&mem), before, "{diagnostic}");
+    }
+}
+
+#[tokio::test]
+async fn overwrite_recovery_accepts_explicit_empty_and_escaped_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = jsonl();
+    settings.write_mode = FileWriteMode::Overwrite;
+    let name = "data\nline.jsonl";
+    let open = || local(dir.path(), name, settings.clone());
+    let area = dir.path().join(open().template().swap_dir_name());
+    std::fs::create_dir(&area).unwrap();
+    std::fs::write(dir.path().join(name), "old").unwrap();
+    let mut marker = CommitMarker {
+        seq: 12,
+        written: Some(0),
+        names: vec![name.into()],
+    };
+    let manifest = marker.render(None, name).unwrap();
+    std::fs::write(area.join(COMMIT_MARKER), &manifest).unwrap();
+    let err = open().begin_overwrite().await.unwrap_err();
+    assert!(matches!(err, FaucetError::Sink(e) if e.contains("does not match")));
+    assert_eq!(
+        std::fs::read_to_string(area.join(COMMIT_MARKER)).unwrap(),
+        manifest
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(name)).unwrap(),
+        "old"
+    );
+
+    std::fs::write(area.join(name), "new").unwrap();
+    open().begin_overwrite().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(name)).unwrap(),
+        "new"
+    );
+    assert!(!area.join(COMMIT_MARKER).exists());
+    marker.seq += 1;
+    marker.names.clear();
+    std::fs::write(area.join(COMMIT_MARKER), marker.render(None, name).unwrap()).unwrap();
+    open().commit_overwrite().await.unwrap();
+    assert!(!dir.path().join(name).exists());
+    assert!(!area.exists());
+}
+
+#[tokio::test]
+async fn unreadable_peer_marker_blocks_own_recovery() {
+    let mem = Arc::new(Mem::default());
+    let w = overwrite_remote(&mem);
+    let own = w.template().swap_dir_name();
+    let peer = w.template().swap_run_dir_name(Some("67000000abcdef"));
+    let peer_marker = format!("pre/d/{peer}/{COMMIT_MARKER}");
+    {
+        let mut objects = mem.objects.lock().unwrap();
+        objects.insert(
+            format!("pre/d/{own}/{COMMIT_MARKER}"),
+            b"part-00001.jsonl".to_vec(),
+        );
+        objects.insert(format!("pre/d/{own}/part-00001.jsonl"), b"new".to_vec());
+        objects.insert(peer_marker.clone(), b"part-00001.jsonl".to_vec());
+    }
+    *mem.fail_download_key.lock().unwrap() = Some(peer_marker);
+    let before = recovery_evidence(&mem);
+    let err = w.begin_overwrite().await.unwrap_err();
+    assert!(matches!(err, FaucetError::Sink(e) if e.contains("download refused")));
+    assert_eq!(recovery_evidence(&mem), before);
+}
+
+#[tokio::test]
+async fn damaged_local_discovery_preserves_own_recovery_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = overwrite_local(dir.path());
+    let w = open(None);
+    let out = dir.path().join("out");
+    let own = out.join(w.template().swap_run_dir_name(None));
+    let peer = out.join(w.template().swap_run_dir_name(Some("67000000abcdef")));
+    let side = out.join(w.template().commit_ledger_dir_name());
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::create_dir(&side).unwrap();
+    std::fs::write(own.join(COMMIT_MARKER), "data-00001.jsonl").unwrap();
+    std::fs::write(own.join("data-00001.jsonl"), "staged").unwrap();
+    std::fs::write(out.join("data-00001.jsonl"), "live").unwrap();
+    std::fs::write(&peer, "not a directory").unwrap();
+    let err = w.begin_overwrite().await.unwrap_err();
+    assert!(matches!(err, FaucetError::Sink(e) if e.contains("invalid overwrite swap area")));
+    std::fs::remove_file(peer).unwrap();
+    std::fs::create_dir(side.join("last")).unwrap();
+    let err = w.begin_overwrite().await.unwrap_err();
+    assert!(matches!(err, FaucetError::Sink(e) if e.contains("overwrite commit ledger")));
+    assert_eq!(
+        std::fs::read_to_string(own.join(COMMIT_MARKER)).unwrap(),
+        "data-00001.jsonl"
+    );
+    assert_eq!(
+        std::fs::read_to_string(own.join("data-00001.jsonl")).unwrap(),
+        "staged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out.join("data-00001.jsonl")).unwrap(),
+        "live"
+    );
 }
 
 /// The same ordering on a remote store: the ledger lives beside the swap
@@ -2409,10 +2618,8 @@ async fn concurrent_local_overwrite_commits_never_blend() {
     assert!(a_set || b_set, "never a blend: {names:?} {bodies:?}");
 }
 
-/// A commit whose lock cannot be renewed stops before moving more files
-/// and keeps its marker, so a later run finishes or drops the move.
 #[tokio::test]
-async fn a_commit_that_loses_its_lock_stops_and_keeps_its_marker() {
+async fn a_commit_that_loses_its_lock_stops_with_recovery_evidence() {
     let mem = Arc::new(Mem::default());
     let w = overwrite_remote(&mem).with_lock_timings(crate::write::lock::timings());
     w.begin_overwrite().await.unwrap();
@@ -2424,19 +2631,21 @@ async fn a_commit_that_loses_its_lock_stops_and_keeps_its_marker() {
     assert!(e.contains("lost its hold"), "{e}");
     mem.delay_ms.store(0, SeqCst);
     mem.fail_side_writes.store(false, SeqCst);
+    let w = w.with_lock_timings(crate::write::LockTimings::default());
     let tag = w.template().swap_dir_name();
-    assert!(
-        mem.keys()
-            .iter()
-            .any(|k| k.ends_with(&format!("{tag}/{COMMIT_MARKER}"))),
-        "the marker is kept for recovery"
-    );
-    w.commit_overwrite().await.unwrap();
-    assert_eq!(
-        output_keys(&mem).len(),
-        20,
-        "a later commit finishes the move"
-    );
+    let before = recovery_evidence(&mem);
+    if output_keys(&mem)
+        .iter()
+        .any(|key| !key.contains(".faucet-overwrite-"))
+    {
+        assert!(before.contains_key(&format!("pre/d/{tag}/{COMMIT_MARKER}")));
+        let err = w.commit_overwrite().await.unwrap_err();
+        assert!(matches!(err, FaucetError::Sink(e) if e.contains("does not match")));
+        assert_eq!(recovery_evidence(&mem), before);
+    } else {
+        w.commit_overwrite().await.unwrap();
+        assert_eq!(output_keys(&mem).len(), 20);
+    }
 }
 
 /// Two runs appending numbered parts to one output at once get distinct

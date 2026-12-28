@@ -74,10 +74,8 @@ async fn an_xlsx_part_with_a_trailing_blank_row_is_never_published() {
     }
 }
 
-/// C5: when moving the overwritten files into place stops half-way, the
-/// next run finishes the move instead of discarding the rest.
 #[tokio::test]
-async fn an_interrupted_overwrite_is_finished_by_the_next_run() {
+async fn a_partial_overwrite_preserves_its_evidence_on_begin() {
     let dir = tempfile::tempdir().unwrap();
     for n in 1..=3 {
         std::fs::write(dir.path().join(format!("o-0000{n}.jsonl")), "{\"old\":1}\n").unwrap();
@@ -99,10 +97,19 @@ async fn an_interrupted_overwrite_is_finished_by_the_next_run() {
     assert!(sink(cfg.clone()).commit_overwrite().await.is_err());
     std::fs::remove_dir_all(&blocker).unwrap();
 
-    sink(cfg.clone()).begin_overwrite().await.unwrap();
+    let area = dir.path().join(".faucet-overwrite-o-_part_.jsonl");
+    let marker = area.join(".faucet-commit");
+    let before = std::fs::read(&marker).unwrap();
+    let error = sink(cfg.clone()).begin_overwrite().await.unwrap_err();
+    assert!(matches!(error, faucet_core::FaucetError::Sink(e) if e.contains("does not match")));
+    assert_eq!(std::fs::read(marker).unwrap(), before);
+    assert_eq!(lines(&area.join("o-00002.jsonl")), rows(1, 1));
     assert_eq!(lines(&dir.path().join("o-00001.jsonl")), rows(0, 1));
-    assert_eq!(lines(&dir.path().join("o-00002.jsonl")), rows(1, 1));
-    assert!(!dir.path().join("o-00003.jsonl").exists());
+    assert!(!dir.path().join("o-00002.jsonl").exists());
+    assert_eq!(
+        lines(&dir.path().join("o-00003.jsonl")),
+        vec![json!({"old":1})]
+    );
 }
 
 /// Under the CLI every overwrite run stages in an area of its own, so the
@@ -129,12 +136,16 @@ async fn another_runs_interrupted_overwrite_is_finished_by_the_next_run() {
         let w = open(&crashed);
         w.write_batch(&rows(0, 2)).await.unwrap();
         w.flush().await.unwrap();
-        let blocker = dir.path().join("o-00002.jsonl");
-        std::fs::remove_file(&blocker).unwrap();
-        std::fs::create_dir(&blocker).unwrap();
-        std::fs::write(blocker.join("x"), b"").unwrap();
-        assert!(open(&crashed).commit_overwrite().await.is_err());
-        std::fs::remove_dir_all(&blocker).unwrap();
+        let area_name = ".faucet-overwrite-o-_part_.jsonl";
+        let area = match &crashed {
+            Some(token) => dir.path().join(format!("{area_name}.run-{token}")),
+            None => dir.path().join(area_name),
+        };
+        std::fs::write(
+            area.join(".faucet-commit"),
+            "#faucet-commit 7 0\no-00001.jsonl\no-00002.jsonl",
+        )
+        .unwrap();
 
         // The next run, with a token of its own.
         let next = Some(new_overwrite_run_token());
@@ -167,10 +178,8 @@ async fn another_runs_interrupted_overwrite_is_finished_by_the_next_run() {
     }
 }
 
-/// C5: an abort after the move started finishes it rather than leaving the
-/// destination half old, half new.
 #[tokio::test]
-async fn an_abort_after_the_move_started_finishes_it() {
+async fn abort_refuses_a_partial_overwrite_and_preserves_staging() {
     let dir = tempfile::tempdir().unwrap();
     for n in 1..=3 {
         std::fs::write(dir.path().join(format!("o-0000{n}.jsonl")), "{\"old\":1}\n").unwrap();
@@ -191,9 +200,18 @@ async fn an_abort_after_the_move_started_finishes_it() {
     assert!(sink(cfg.clone()).commit_overwrite().await.is_err());
     std::fs::remove_dir_all(&blocker).unwrap();
 
-    sink(cfg.clone()).abort_overwrite().await.unwrap();
-    assert_eq!(lines(&dir.path().join("o-00002.jsonl")), rows(1, 1));
-    assert!(!dir.path().join("o-00003.jsonl").exists());
+    let area = dir.path().join(".faucet-overwrite-o-_part_.jsonl");
+    let marker = area.join(".faucet-commit");
+    let before = std::fs::read(&marker).unwrap();
+    let error = sink(cfg.clone()).abort_overwrite().await.unwrap_err();
+    assert!(matches!(error, faucet_core::FaucetError::Sink(e) if e.contains("does not match")));
+    assert_eq!(std::fs::read(marker).unwrap(), before);
+    assert_eq!(lines(&area.join("o-00002.jsonl")), rows(1, 1));
+    assert!(!dir.path().join("o-00002.jsonl").exists());
+    assert_eq!(
+        lines(&dir.path().join("o-00003.jsonl")),
+        vec![json!({"old":1})]
+    );
 }
 
 /// H2: a write stuck in storage I/O (here: reading a FIFO nobody writes)

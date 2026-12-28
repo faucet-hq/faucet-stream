@@ -82,6 +82,12 @@ pub trait StorageBackend: Send + Sync {
         None
     }
 
+    /// Try once to acquire a local execution fence. A supporting backend must
+    /// retain it inside dispatched filesystem work, even after the caller is dropped.
+    async fn try_execution_fence(&self) -> Result<super::ExecutionFenceAttempt, FaucetError> {
+        Ok(super::ExecutionFenceAttempt::Unsupported)
+    }
+
     /// A local path where the writer may build `name` before
     /// [`publish`](Self::publish). The writer also creates siblings of it by
     /// appending one of [`SCRATCH_ROLES`](super::SCRATCH_ROLES). A local
@@ -224,9 +230,8 @@ pub trait StorageBackend: Send + Sync {
     }
 
     /// Move `name` from overwrite run `run`'s swap area into the destination
-    /// (see [`promote`](Self::promote)). A file already moved (missing from
-    /// the area, present in the destination) is not an error. Default:
-    /// refused.
+    /// (see [`promote`](Self::promote)). Propagate movement failures so recovery
+    /// can preserve the remaining staged files and commit evidence. Default: refused.
     async fn promote_from_swap_run(
         &self,
         run: Option<&str>,
@@ -321,6 +326,14 @@ macro_rules! delegate_storage_backend {
                 name: &str,
             ) -> ::std::option::Option<::std::path::PathBuf> {
                 $crate::write::StorageBackend::local_path(&self.$field, area, name)
+            }
+            async fn try_execution_fence(
+                &self,
+            ) -> ::std::result::Result<
+                $crate::write::ExecutionFenceAttempt,
+                $crate::__private::FaucetError,
+            > {
+                $crate::write::StorageBackend::try_execution_fence(&self.$field).await
             }
             fn scratch_path(&self, area: $crate::write::Area, name: &str) -> ::std::path::PathBuf {
                 $crate::write::StorageBackend::scratch_path(&self.$field, area, name)

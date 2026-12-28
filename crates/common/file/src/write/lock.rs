@@ -19,6 +19,8 @@ use super::backend::{SideCreate, StorageBackend};
 use faucet_core::io::CallContext;
 use faucet_core::{CancellationToken, FaucetError};
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -95,6 +97,115 @@ pub(crate) enum Acquired {
     Unsupported,
     /// Another writer held it for the whole wait.
     Busy,
+}
+
+/// The result of a single attempt to take a backend execution fence.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ExecutionFenceAttempt {
+    /// The destination directory is locked.
+    Held(ExecutionFence),
+    /// Another owner holds the directory.
+    Busy,
+    /// The backend does not provide a local execution fence.
+    Unsupported,
+}
+
+/// An owned advisory lock on a local destination directory.
+#[derive(Debug, Clone)]
+pub struct ExecutionFence {
+    file: Arc<std::fs::File>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+tokio::task_local! {
+    static EXECUTION_FENCE: ExecutionFence;
+}
+
+impl ExecutionFence {
+    #[cfg(unix)]
+    pub(crate) fn from_locked_directory(file: std::fs::File) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = file.metadata()?;
+        Ok(Self {
+            file: Arc::new(file),
+            identity: (meta.dev(), meta.ino()),
+        })
+    }
+
+    /// Wait for a local fence using the supplied polling interval and call context.
+    /// Returns `None` when the backend does not provide one.
+    pub async fn acquire(
+        backend: &dyn StorageBackend,
+        label: &str,
+        wait: Duration,
+        poll: Duration,
+        ctx: &CallContext,
+    ) -> Result<Option<Self>, FaucetError> {
+        if Self::current().is_some() {
+            return Err(FaucetError::Sink(format!(
+                "file sink: cannot acquire a fence for '{label}' inside an active execution fence"
+            )));
+        }
+        let ctx = ctx.clone().with_roundtrip_metering(false);
+        tokio::time::timeout(wait, async {
+            let poll = poll.max(Duration::from_millis(1));
+            loop {
+                match ctx
+                    .call_once("local execution fence", backend.try_execution_fence())
+                    .await?
+                {
+                    ExecutionFenceAttempt::Held(fence) => return Ok(Some(fence)),
+                    ExecutionFenceAttempt::Unsupported => return Ok(None),
+                    ExecutionFenceAttempt::Busy => ctx.wait(poll).await?,
+                }
+            }
+        })
+        .await
+        .map_err(|_| FaucetError::Timeout {
+            operation: format!("acquiring the local execution fence for '{label}'"),
+            after: wait,
+        })?
+    }
+
+    /// Enter the fence for backend calls on this task. A spawned task must enter
+    /// its own scope with a clone. Dispatched local jobs retain their own clone.
+    pub async fn scope<T>(
+        &self,
+        work: impl Future<Output = Result<T, FaucetError>>,
+    ) -> Result<T, FaucetError> {
+        if let Some(active) = Self::current() {
+            if !Arc::ptr_eq(&active.file, &self.file) {
+                return Err(FaucetError::Sink(
+                    "file sink: cannot enter a different local execution fence within an active fence"
+                        .into(),
+                ));
+            }
+            return work.await;
+        }
+        EXECUTION_FENCE.scope(self.clone(), work).await
+    }
+
+    pub(crate) fn current() -> Option<Self> {
+        EXECUTION_FENCE.try_with(Clone::clone).ok()
+    }
+
+    /// Confirm a destination path still refers to this fence's directory.
+    /// Call from blocking code before direct filesystem mutations.
+    #[cfg(unix)]
+    pub fn check_directory(&self, dir: &Path) -> Result<(), FaucetError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(dir)
+            .map_err(|e| super::layout::io_err("checking the fenced directory", dir, e))?;
+        if meta.is_dir() && (meta.dev(), meta.ino()) == self.identity {
+            return Ok(());
+        }
+        Err(FaucetError::Sink(format!(
+            "file sink: the fenced directory '{}' has changed",
+            dir.display()
+        )))
+    }
 }
 
 fn epoch_of(name: &str) -> Option<u64> {

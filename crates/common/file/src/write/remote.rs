@@ -452,6 +452,22 @@ impl RemoteBackend {
     }
 
     /// Download `key` into a private scratch file and read it as text.
+    async fn list_staged(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
+        let mut names = Vec::new();
+        for key in self.client.list(prefix).await? {
+            match key.strip_prefix(prefix) {
+                Some("") => {}
+                Some(name) if !name.contains('/') => names.push(name.to_owned()),
+                _ => {
+                    return Err(FaucetError::Sink(
+                        "remote file sink: invalid entry in overwrite swap area".into(),
+                    ));
+                }
+            }
+        }
+        Ok(names)
+    }
+
     async fn read_text(&self, key: &str, what: &str) -> Result<Option<String>, FaucetError> {
         if !self.client.exists(key).await? {
             return Ok(None);
@@ -516,9 +532,12 @@ impl StorageBackend for RemoteBackend {
     }
 
     async fn list(&self, area: Area) -> Result<Vec<String>, FaucetError> {
-        let prefix = self.prefix(area).to_string();
-        let keys = self.client.list(&prefix).await?;
-        Ok(direct_children(&prefix, keys))
+        let prefix = self.prefix(area);
+        if area == Area::Swap {
+            return self.list_staged(prefix).await;
+        }
+        let keys = self.client.list(prefix).await?;
+        Ok(direct_children(prefix, keys))
     }
 
     async fn exists(&self, area: Area, name: &str) -> Result<bool, FaucetError> {
@@ -640,9 +659,7 @@ impl StorageBackend for RemoteBackend {
     }
 
     async fn list_swap_run(&self, run: Option<&str>) -> Result<Vec<String>, FaucetError> {
-        let prefix = self.run_prefix(run);
-        let keys = self.client.list(&prefix).await?;
-        Ok(direct_children(&prefix, keys))
+        self.list_staged(&self.run_prefix(run)).await
     }
 
     async fn promote_from_swap_run(
@@ -651,13 +668,9 @@ impl StorageBackend for RemoteBackend {
         name: &str,
     ) -> Result<(), FaucetError> {
         let from = format!("{}{name}", self.run_prefix(run));
-        let to = self.key(Area::Destination, name);
-        match self.client.rename(&from, &to).await {
-            Ok(()) => Ok(()),
-            // Another begin finished this move first.
-            Err(_) if !self.client.exists(&from).await? && self.client.exists(&to).await? => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.client
+            .rename(&from, &self.key(Area::Destination, name))
+            .await
     }
 
     async fn read_commit_record(&self) -> Result<Option<String>, FaucetError> {

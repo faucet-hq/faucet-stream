@@ -111,7 +111,7 @@ waiting.
 | `promote(name)` | move a file from the overwrite swap area into place |
 | `join_overwrite_run(token)` | (defaulted: refused) make the swap area this overwrite run's own, `.faucet-overwrite-<tag>.run-<token>`, so concurrent runs never share one; `LocalBackend` and `RemoteBackend` support it |
 | `swap_runs()` / `drop_swap_run(run)` | (defaulted: none / no-op) list tokened swap areas and delete a selected area (`None` selects the untokened area) during commit recovery |
-| `read_swap_run_marker(run, name)` / `list_swap_run(run)` / `promote_from_swap_run(run, name)` | (defaulted: none / none / refused) read a marker in, list, and move a file out of another run's swap area — how a tokened `begin` or `abort` finishes a commit another run (or the untokened area) recorded and stopped half-way; `LocalBackend` and `RemoteBackend` support them |
+| `read_swap_run_marker(run, name)` / `list_swap_run(run)` / `promote_from_swap_run(run, name)` | (defaulted: none / none / refused) read a marker in, list, and move a file out of another run's swap area — how recovery inspects and finishes a commit with intact staging; `LocalBackend` and `RemoteBackend` support them |
 | `prepare(area)` | create the directory, remove this output's crash leftovers |
 | `part_size()` / `open_stream(area, name)` | upload a line format in parts while it is written |
 | `describe`, `local_path` | messages, local-output previews |
@@ -133,9 +133,15 @@ uploads and reports the first failure. Cancellation waits for outstanding
 uploads and attempts cleanup of confirmed swap writes from that settlement.
 
 The overwrite swap writes a `.faucet-swap` marker when it starts and a
-`.faucet-commit` marker listing the files before the first one moves, so a move
-that stops half-way is finished by the next commit, abort or run. Readers can
-see the per-file move in progress: the set is not replaced atomically.
+versioned `.faucet-commit` manifest before moving files. The manifest records
+the run and exact filenames, including line breaks and an explicit zero-file
+commit. Recovery checks the ledger, markers and eligible staged sets before
+moving or pruning files. Both legacy marker formats are readable when their
+names unambiguously describe intact staging. If any required staged file is
+missing, recovery returns a sink error and preserves the remaining files
+and metadata for reconciliation. Readers can see individual files move
+during publication. Quiesce old writers before using the new format on a
+shared destination.
 
 A tokened overwrite leaves other runs' uncommitted staging in place,
 including the untokened area and areas with old tokens. Age alone gives no

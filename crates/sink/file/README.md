@@ -179,38 +179,22 @@ CSV's plaintext side file is removed at each publish.
 
 ## Write modes
 
-`write_mode: overwrite` replaces the output set: the run writes into a hidden
-`.faucet-overwrite-<name>` swap directory beside the destination, and only when
-it succeeds are the files moved into place and files of an earlier run that
-match the path template (and were not rewritten) removed. A failed or
-cancelled run removes the swap directory and leaves the previous output
-untouched. Before the first file moves, the list of files is recorded in the
-swap directory, so a move that stops half-way (a crash, a full disk) is
-finished by the next commit, abort or run rather than thrown away. Each file is
-replaced atomically, but not the set: a reader listing the directory while the
-move runs can see new parts next to old ones. A run that produces no records
-leaves the destination empty. `if_exists` must be `replace`.
+`write_mode: overwrite` stages the output beside the destination and records
+its manifest before moving any files. Each file is replaced atomically.
+Readers that list the directory during publication can see old and new parts.
+Once all moves succeed, the sink removes prior output files matching the
+template that the run did not write. An empty overwrite removes all matching
+output files. `if_exists` must be `replace`.
 
-The begin, write and commit steps may run on different sink instances (the CLI
-does that), so all state lives on the filesystem.
+The CLI uses separate begin, write and commit instances with a shared run
+token. Each token has its own staging directory. Library callers without a
+token share the untokened staging directory and must serialize their runs.
 
-**Concurrent runs.** Under the CLI each overwrite run gets its own token, shared
-by its begin, writer and commit instances, and stages in its own
-`.faucet-overwrite-<name>.run-<token>` directory: two overwrite runs of one output
-at once never drop or move in each other's files, and the last commit wins. A
-tokened begin drops the untokened `.faucet-overwrite-<name>` directory, and
-another run's directory only once that run's token is more than 7 days old (a
-crashed run's). A move into place that another run's commit (or the untokened
-directory) recorded and stopped half-way is finished first, by the next begin
-or abort, so the output never stays part old, part new: at once when that
-commit failed, or once its marker is an hour old when its process was killed
-mid-move (it may still be moving files until then). Only the newest such move
-is finished; an older one, or one a later commit has replaced since, is dropped
-without moving its files. The last finished commit is recorded in a hidden
-`.faucet-overwrite-<name>.commits/` directory beside the destination, which
-stays. A
-library caller without a token keeps the single untokened directory, so two such
-runs of one output must not overlap.
+Recovery checks commit markers, staging and the last-commit ledger before
+moving or pruning files. A recorded commit can be replayed when its staged
+files are intact. A partially consumed staging area or a corrupt marker or
+ledger returns a sink error. Preserve the destination and staging for
+reconciliation. Quiesce older writers before upgrading a shared output.
 
 ## Other behaviour
 

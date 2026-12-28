@@ -31,11 +31,6 @@ async fn a_crashed_holders_lock_is_taken_over_after_its_lease() {
     let dir = tempfile::tempdir().unwrap();
     let side = dir.path().join(".faucet-overwrite-o-_part_.jsonl.commits");
     std::fs::create_dir_all(&side).unwrap();
-    std::fs::write(
-        side.join(format!("lock-{:020}", 7)),
-        "owner=crashed beat=9 wall=1 purpose=commit",
-    )
-    .unwrap();
     let cfg = json!({
         "path": dir.path().join("o-{part}.jsonl").to_string_lossy(),
         "write_mode": "overwrite",
@@ -46,6 +41,11 @@ async fn a_crashed_holders_lock_is_taken_over_after_its_lease() {
     let w = sink();
     w.write_batch(&[json!({"n": 1})]).await.unwrap();
     w.flush().await.unwrap();
+    std::fs::write(
+        side.join(format!("lock-{:020}", 7)),
+        "owner=crashed beat=9 wall=1 purpose=commit",
+    )
+    .unwrap();
     let started = Instant::now();
     sink().commit_overwrite().await.unwrap();
     assert!(
@@ -67,7 +67,7 @@ async fn a_crashed_holders_lock_is_taken_over_after_its_lease() {
 }
 
 #[tokio::test]
-async fn a_commit_past_its_fence_stops_and_is_finished_by_a_later_commit() {
+async fn a_commit_past_its_fence_stops_and_requires_intact_staging_to_resume() {
     let _serial = TIMINGS_GUARD.lock().await;
     let _reset = ResetTimings;
     let dir = tempfile::tempdir().unwrap();
@@ -94,8 +94,16 @@ async fn a_commit_past_its_fence_stops_and_is_finished_by_a_later_commit() {
     assert!(err.contains("lost its hold"), "{err}");
 
     set_lock_timings(None);
-    sink().commit_overwrite().await.unwrap();
-    for i in 1..=30 {
-        assert!(dir.path().join(format!("f-{i:05}.jsonl")).exists());
+    match sink().commit_overwrite().await {
+        Ok(()) => {
+            for i in 1..=30 {
+                assert!(dir.path().join(format!("f-{i:05}.jsonl")).exists());
+            }
+        }
+        Err(error) => {
+            assert!(error.to_string().contains("does not match"), "{error}");
+            let area = dir.path().join(".faucet-overwrite-f-_part_.jsonl");
+            assert!(area.join(".faucet-commit").is_file());
+        }
     }
 }
