@@ -626,6 +626,8 @@ the sink committed its token and before the bookmark is persisted, so the next
 run resumes from the sink's watermark and the run is never reported green.
 `Pipeline::with_row_accounts(Arc<RowAccounts>)` exposes the counts, including
 `non_finite` — values with no JSON rendering a source wrote as `null`.
+The pipeline refuses malformed stored watermarks before skipping or writing a
+page. Existing sequence-only watermarks remain readable.
 
 ## Value fidelity
 

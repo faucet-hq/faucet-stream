@@ -1812,7 +1812,7 @@ async fn compute_resume(
             && sink.supports_idempotent_writes()
             && src.replay_guarantee() == crate::idempotency::ReplayGuarantee::Deterministic
             && let Some(token) = sink.last_committed_token(&key).await?
-            && let Some((token_seq, Some(token_bm))) = crate::idempotency::parse_token_parts(&token)
+            && let (token_seq, Some(token_bm)) = crate::idempotency::read_watermark(&key, &token)?
             && token_seq > seq
         {
             bm = Some(token_bm);

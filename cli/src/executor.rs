@@ -2151,21 +2151,33 @@ async fn run_unit(
     // Run lease + run-outcome marker (#732 / #735): what `faucet status`
     // reports and what `faucet state` refuses to change under a live run.
     let cancel_seen = cancel.clone();
-    let (markers, refused) = match crate::pipeline_state::markers::RunMarkers::begin(
-        markers_store(node, opts).await,
-        &unit.state_key,
-        &run_id,
-        true,
-        opts.force_lease,
-    )
-    .await
-    {
-        Ok(m) => (m, None),
-        Err(e) => (Default::default(), Some(e)),
+    let markers = match markers_store(node, opts, !unit.legacy_state_keys.is_empty()).await {
+        Ok(store) => {
+            crate::pipeline_state::markers::RunMarkers::begin(
+                store,
+                &unit.state_key,
+                &run_id,
+                true,
+                opts.force_lease,
+            )
+            .await
+        }
+        Err(error) => Err(error),
     };
-    if let (Some(store), None) = (markers.store.as_ref(), refused.as_ref()) {
-        adopt_legacy_state(store.as_ref(), &unit.state_key, &unit.legacy_state_keys).await;
-    }
+    let (markers, refused) = match markers {
+        Ok(markers) => {
+            let refusal = match markers.store.as_ref() {
+                Some(store) => {
+                    adopt_legacy_state(store.as_ref(), &unit.state_key, &unit.legacy_state_keys)
+                        .await
+                        .err()
+                }
+                None => None,
+            };
+            (markers, refusal)
+        }
+        Err(error) => (Default::default(), Some(error)),
+    };
     let lease_lost = markers.lease_lost();
     let result = match refused {
         Some(e) => Err(e),
@@ -2440,29 +2452,28 @@ impl From<&str> for StateKeyBase {
     }
 }
 
-/// Move a bookmark an earlier key scheme or a renamed row left behind to `key`,
-/// when `key` holds none (#882). A failure leaves both keys as they were.
-async fn adopt_legacy_state(store: &dyn StateStore, key: &str, legacy: &[String]) {
-    if let Err(e) = faucet_core::migrate_state_key(store, key, legacy).await {
-        tracing::warn!(key, error = %e, "state key migration skipped");
-    }
+async fn adopt_legacy_state(store: &dyn StateStore, key: &str, legacy: &[String]) -> CliResult<()> {
+    faucet_core::migrate_state_key(store, key, legacy).await?;
+    Ok(())
 }
 
 fn markers_store<'a>(
     node: &'a ExpandedNode,
     opts: &'a ExecuteOptions,
-) -> futures::future::BoxFuture<'a, Option<Arc<dyn StateStore>>> {
+    needs_legacy_state: bool,
+) -> futures::future::BoxFuture<'a, CliResult<Option<Arc<dyn StateStore>>>> {
     Box::pin(async move {
         let durable = opts.state_path_override.is_some()
             || node.state.as_ref().is_some_and(|s| s.kind != "memory");
         if !durable || opts.dry_run || opts.limit.is_some() || opts.shard.is_some() {
-            return None;
+            return Ok(None);
         }
         match build_state_for_node(node, opts.state_path_override.as_deref()).await {
-            Ok(store) => store,
-            Err(e) => {
-                tracing::warn!(row = %node.id, error = %e, "run markers skipped: state store unavailable");
-                None
+            Ok(store) => Ok(store),
+            Err(error) if needs_legacy_state => Err(error),
+            Err(error) => {
+                tracing::warn!(row = %node.id, %error, "run markers skipped: state store unavailable");
+                Ok(None)
             }
         }
     })
@@ -8938,13 +8949,17 @@ matrix:
     #[tokio::test]
     async fn adopt_legacy_state_moves_only_into_an_empty_key() {
         let store = faucet_core::MemoryStateStore::new();
-        adopt_legacy_state(&store, "p::a", &[]).await;
+        adopt_legacy_state(&store, "p::a", &[]).await.unwrap();
         store.put("p::old", &json!(1)).await.unwrap();
-        adopt_legacy_state(&store, "p::a", &["p::none".into(), "p::old".into()]).await;
+        adopt_legacy_state(&store, "p::a", &["p::none".into(), "p::old".into()])
+            .await
+            .unwrap();
         assert_eq!(store.get("p::a").await.unwrap(), Some(json!(1)));
         assert_eq!(store.get("p::old").await.unwrap(), None);
         store.put("p::old", &json!(2)).await.unwrap();
-        adopt_legacy_state(&store, "p::a", &["p::old".into()]).await;
+        adopt_legacy_state(&store, "p::a", &["p::old".into()])
+            .await
+            .unwrap();
         assert_eq!(
             store.get("p::a").await.unwrap(),
             Some(json!(1)),

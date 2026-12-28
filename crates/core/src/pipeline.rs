@@ -914,7 +914,7 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                     == crate::idempotency::ReplayGuarantee::Deterministic
                 && let Some(key) = state_key.as_ref()
                 && let Some(token) = wrapped_sink.last_committed_token(key).await?
-                && let Some((sink_seq, Some(bm))) = crate::idempotency::parse_token_parts(&token)
+                && let (sink_seq, Some(bm)) = crate::idempotency::read_watermark(key, &token)?
                 && sink_seq > start_seq
             {
                 wrapped_source.apply_start_bookmark(bm).await?;
@@ -2005,8 +2005,9 @@ where
     let committed_seq = if exactly_once {
         sink.last_committed_token(&scope)
             .await?
-            .and_then(|t| crate::idempotency::parse_token(&t))
-            .unwrap_or(0)
+            .map(|token| crate::idempotency::read_watermark(&scope, &token))
+            .transpose()?
+            .map_or(0, |(seq, _)| seq)
     } else {
         0
     };
@@ -2873,6 +2874,9 @@ async fn eo_write_once<Si: Sink + ?Sized>(
     } else {
         None
     };
+    if let Some(stored) = committed.as_deref() {
+        crate::idempotency::read_watermark(scope, stored)?;
+    }
     match crate::idempotency::check_watermark(committed.as_deref(), token) {
         crate::idempotency::WatermarkCheck::Committed => {
             Ok(crate::accounting::WriteReport::accepted(page.len()))
@@ -3818,6 +3822,35 @@ mod tests {
         let (bm, seq) =
             crate::idempotency::unwrap_state(&store.get("anchor_key").await.unwrap().unwrap());
         assert_eq!((bm, seq), (Some(json!("after")), 6));
+    }
+
+    #[tokio::test]
+    async fn pipeline_refuses_a_damaged_watermark_without_advancing_state() {
+        let source = AnchorRecordingSource {
+            applied: std::sync::Mutex::new(Vec::new()),
+        };
+        let sink = IdempotentMockSink::new();
+        sink.tokens.lock().unwrap().insert(
+            "anchor_key".to_string(),
+            format!("{}#damaged-bookmark", crate::idempotency::format_token(5)),
+        );
+        let store: Arc<dyn StateStore> = Arc::new(crate::state::MemoryStateStore::new());
+        let prior = crate::idempotency::wrap_state(Some(&json!("state-pos")), 4);
+        store.put("anchor_key", &prior).await.unwrap();
+
+        let Err(error) = Pipeline::new(&source, &sink)
+            .with_state_store(Arc::clone(&store))
+            .with_delivery(crate::idempotency::DeliveryMode::ExactlyOnce)
+            .run()
+            .await
+        else {
+            panic!("damaged watermark should fail the run");
+        };
+
+        let message = error.to_string();
+        assert!(message.contains("watermark") && message.contains("malformed"));
+        assert!(!message.contains("damaged-bookmark"));
+        assert_eq!(store.get("anchor_key").await.unwrap(), Some(prior));
     }
 
     #[tokio::test]

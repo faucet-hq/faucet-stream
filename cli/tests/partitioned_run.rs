@@ -503,6 +503,16 @@ matrix:
     let nodes = expand(&cfg).expect("expand");
     assert_eq!(nodes[0].legacy_state_ids, vec!["public_orders".to_string()]);
     let store = faucet_core::FileStateStore::new(&state_dir);
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(store.path_for("p::public_orders"), "{").unwrap();
+    let summary = run_expanded(nodes.clone(), opts("p", None)).await.unwrap();
+    assert!(summary.had_failures());
+    assert!(
+        !out.exists(),
+        "a failed state adoption must not start the sink"
+    );
+    assert_eq!(store.get("p::public_orders-1a2b3c4d").await.unwrap(), None);
+
     store
         .put("p::public_orders", &serde_json::json!({"parked": true}))
         .await

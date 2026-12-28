@@ -493,6 +493,11 @@ a restart for the resume-and-skip logic to work — an in-memory store loses it 
 process exit, so a crash would silently re-deliver an already-committed page. Use
 `file`, `redis`, or `postgres` (see [State stores](#state-stores)).
 
+A malformed destination watermark stops an atomic-watermark run before any
+page can be skipped or written. Older sequence-only watermarks remain
+readable. If adopting a legacy state key fails, the invocation stops before
+reading the source so a retry can resume from the stored bookmark.
+
 A DLQ (`dlq:` block) is incompatible with `exactly_once` in this version.
 
 Switching a pipeline back to `delivery: at_least_once` (for example to add a
