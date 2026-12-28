@@ -766,7 +766,6 @@ mod tests {
         let g = spawn_guard(
             Arc::clone(&store),
             "p::r::__lease__".into(),
-            "r",
             lease,
             value,
             Duration::from_millis(2),

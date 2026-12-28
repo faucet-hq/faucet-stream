@@ -415,7 +415,7 @@ fn render_discovered_config(
         doc.push_str("# NOTE: the input config's `matrix:` block was replaced.\n");
     }
     doc.push_str("matrix:\n");
-    for (d, id) in datasets.iter().zip(&row_ids) {
+    for (i, (d, id)) in datasets.iter().zip(&row_ids).enumerate() {
         let est = d
             .estimated_rows
             .map(|n| format!(", ~{n} rows"))
