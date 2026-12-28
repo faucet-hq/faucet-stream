@@ -150,6 +150,10 @@ Both refuse while a run holds the row — its lease is live, or the config's
 never moved under a running pipeline. `--force` overrides it when that run is
 known to be gone.
 
+During a rolling CLI upgrade with a shared file state store, wait until every
+writer is upgraded before using `--force` to take a run lease. Older versions
+can replace the lease without taking the file lock used by newer releases.
+
 A `faucet mirror` config has two rows, `cdc` and `snapshot`. A multi-table
 mirror (`mirror.tables`) has one row per table it has discovered, named by the
 table's id (`public.orders`), so `--row public.orders` shows, sets or resets

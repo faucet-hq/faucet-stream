@@ -261,21 +261,23 @@ impl PipelineTarget {
             .map(|row| row.id.as_str())
             .filter(|id| id.contains("::partition::"))
             .collect();
+        let namespace = faucet_core::state::namespace_prefix(&self.pipeline);
         move |key| {
-            let mut classified = classify(&self.pipeline, key)?;
-            if let (Some(row), Some(sub)) = (&classified.row, &classified.sub)
-                && let Some(partition) = sub.strip_prefix("partition::")
+            if let Some(tail) = key.strip_prefix(&namespace)
+                && let Some((row, rest)) = tail.split_once("::partition::")
+                && !row.contains("::")
             {
-                let (chunk, suffix) = partition
-                    .split_once("::")
-                    .map_or((partition, None), |(chunk, suffix)| (chunk, Some(suffix)));
-                let id = format!("{row}::partition::{chunk}");
-                if partitions.contains(id.as_str()) {
-                    classified.row = Some(id);
-                    classified.sub = suffix.map(str::to_owned);
+                let chunk = rest.split("::").next().unwrap_or_default();
+                let id = &tail[..row.len() + "::partition::".len() + chunk.len()];
+                if partitions.contains(id) {
+                    // Parse from the chunk so pipeline markers cannot shadow configured rows.
+                    let chunk_namespace = &key[..namespace.len() + row.len() + "::partition".len()];
+                    let mut classified = classify(chunk_namespace, key)?;
+                    classified.row = Some(id.to_owned());
+                    return Some(classified);
                 }
             }
-            Some(classified)
+            classify(&self.pipeline, key)
         }
     }
 

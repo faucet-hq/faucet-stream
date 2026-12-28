@@ -58,6 +58,42 @@ fn file_state(dir: &Path) -> String {
 }
 
 #[tokio::test]
+async fn run_and_reset_preserve_the_replication_marker_when_an_alias_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), &file_state(dir.path()), "");
+    let text = std::fs::read_to_string(&cfg).unwrap().replace(
+        "  - id: a\n",
+        "  - id: a\n    legacy_state_ids: [__replication__]\n",
+    );
+    std::fs::write(&cfg, text).unwrap();
+    let store = FileStateStore::new(dir.path().join("state"));
+    let key = faucet_cli::replication::state::marker_key("orders");
+    let marker = json!({"phase": "cdc", "snapshot_done": true});
+    store.put(&key, &marker).await.unwrap();
+    let cfg = s(&cfg);
+    for args in [
+        vec!["run", &cfg, "--no-env-file"],
+        vec![
+            "state",
+            "reset",
+            &cfg,
+            "--row",
+            "a",
+            "--yes",
+            "--no-env-file",
+        ],
+    ] {
+        let error = run(&args).await.unwrap_err().to_string();
+        assert!(
+            error.contains("legacy_state_ids") && error.contains("pipeline marker"),
+            "{error}"
+        );
+        assert_eq!(store.get(&key).await.unwrap().as_ref(), Some(&marker));
+        assert!(store.get("orders::a").await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn verbs_round_trip_on_a_file_store() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = write_config(dir.path(), &file_state(dir.path()), "");
@@ -70,12 +106,8 @@ async fn verbs_round_trip_on_a_file_store() {
     assert!(!summary.had_failures(), "{summary:?}");
     assert!(store.get("orders::a::__status__").await.unwrap().is_some());
     assert!(
-        store
-            .get("orders::a::__lease__")
-            .await
-            .unwrap()
-            .is_none_or(|v| v.is_null()),
-        "a released lease is absent or null"
+        store.get("orders::a::__lease__").await.unwrap().is_none(),
+        "a completed run removes its lease key"
     );
 
     store.put("orders::a", &json!({"id": 2})).await.unwrap();

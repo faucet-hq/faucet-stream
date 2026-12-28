@@ -479,6 +479,9 @@ bookmark from the first of them that holds one (a partition chunk looks under
 `old_id::partition::<chunk>`). Before declaring an alias, verify that the old
 bookmark belongs to the same source and state store. A current row ID cannot
 be claimed by another row, and an alias has one owner across the pipeline.
+An alias must resolve to a bookmark key for the row's layout. On an
+unpartitioned row, `__replication__` resolves to the pipeline's replication
+marker and is refused.
 Review aliases saved by older releases of
 [Discover](/faucet-stream/cookbook/discover/).
 

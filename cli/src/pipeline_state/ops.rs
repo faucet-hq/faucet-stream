@@ -1157,45 +1157,77 @@ matrix:
 
     #[tokio::test]
     async fn partition_state_is_routed_to_the_configured_chunk_store() {
-        let mut t = target("");
-        t.rows[0].id = "a::partition::3".into();
-        t.rows[0].state = Some(StateStoreSpec {
-            kind: "memory".into(),
-            config: json!({}),
-        });
-        t.state = Some(StateStoreSpec {
-            kind: "memory".into(),
-            config: Value::Null,
-        });
-        let s = Stores::build(&t, None).await.unwrap();
-        let current = "orders::a::partition::3";
-        let legacy = "orders::a::partition::03";
-        let current_store = s.for_row("a::partition::3").unwrap();
-        assert!(!Arc::ptr_eq(current_store, &s.stores[s.pipeline.unwrap()]));
-        let mut export = StateExport::new("orders");
-        export.keys.insert(current.into(), json!(3));
-        export.keys.insert(legacy.into(), json!(2));
-        import(
-            &t,
-            &s,
-            &ImportRequest {
-                export,
-                overwrite: false,
-                dry_run: false,
-                force: false,
-            },
-            now(),
-        )
-        .await
-        .unwrap();
-        let report = show(&t, &s, None, now()).await.unwrap();
-        assert_eq!(report.rows[0].bookmark, Some(json!(3)));
-        assert_eq!(report.orphans[0].key.key, legacy);
-        assert_eq!(current_store.get(current).await.unwrap(), Some(json!(3)));
-        assert!(current_store.get(legacy).await.unwrap().is_none());
-        let classified = t.key_classifier()("orders::a::partition::3::7::__lease__").unwrap();
-        assert_eq!(classified.row.as_deref(), Some("a::partition::3"));
-        assert_eq!(classified.sub.as_deref(), Some("7"));
+        for row in ["a", "__backfill__", "__serve_backfill__"] {
+            let text = format!(
+                r#"version: 1
+name: orders
+pipeline:
+  source: {{ type: csv, config: {{ path: "in-${{partition.id}}.csv" }} }}
+  sink: {{ type: stdout, config: {{}} }}
+  state: {{ type: memory, config: {{}} }}
+matrix:
+  - id: {row}
+    partition: {{ kind: integer, from: 0, to: 1, chunk_size: 1, bounds: inclusive }}
+"#,
+            );
+            let cfg = PipelineConfig::from_text(&text, Path::new("t.yaml")).unwrap();
+            let mut t = PipelineTarget::resolve(&cfg, "orders").unwrap();
+            let id = format!("{row}::partition::0");
+            let current = t.base_key(&id);
+            let unconfigured = t.base_key(&format!("{row}::partition::00"));
+            let marker = crate::backfill::state::marker_key(&t.pipeline, "range");
+            t.state.as_mut().unwrap().config = Value::Null;
+            let s = Stores::build(&t, None).await.unwrap();
+            let current_store = s.for_row(&id).unwrap();
+            let pipeline_store = &s.stores[s.pipeline.unwrap()];
+            assert!(!Arc::ptr_eq(current_store, pipeline_store));
+            let mut export = StateExport::new("orders");
+            export.keys.insert(current.clone(), json!(3));
+            export.keys.insert(unconfigured.clone(), json!(2));
+            export.keys.insert(marker.clone(), json!(1));
+            import(
+                &t,
+                &s,
+                &ImportRequest {
+                    export,
+                    overwrite: false,
+                    dry_run: false,
+                    force: false,
+                },
+                now(),
+            )
+            .await
+            .unwrap();
+            let report = show(&t, &s, Some(&id), now()).await.unwrap();
+            assert_eq!(report.rows[0].bookmark, Some(json!(3)));
+            assert_eq!(current_store.get(&current).await.unwrap(), Some(json!(3)));
+            assert!(pipeline_store.get(&current).await.unwrap().is_none());
+            assert_eq!(pipeline_store.get(&marker).await.unwrap(), Some(json!(1)));
+            assert_eq!(
+                pipeline_store.get(&unconfigured).await.unwrap(),
+                Some(json!(2))
+            );
+            let lease_key = crate::pipeline_state::keys::lease_key(&format!("{current}::7"));
+            let classified = t.key_classifier()(&lease_key).unwrap();
+            assert_eq!(classified.row.as_deref(), Some(id.as_str()));
+            assert_eq!(classified.sub.as_deref(), Some("7"));
+            assert_eq!(classified.kind, KeyKind::Lease);
+            let request = ResetRequest {
+                row: id,
+                ..Default::default()
+            };
+            let reset = reset(&t, &s, &AuthCatalog::new(), &request, now())
+                .await
+                .unwrap();
+            assert_eq!(reset.changes.len(), 1);
+            assert_eq!(reset.changes[0].key, current);
+            assert!(current_store.get(&current).await.unwrap().is_none());
+            assert_eq!(pipeline_store.get(&marker).await.unwrap(), Some(json!(1)));
+            assert_eq!(
+                pipeline_store.get(&unconfigured).await.unwrap(),
+                Some(json!(2))
+            );
+        }
     }
 
     #[tokio::test]

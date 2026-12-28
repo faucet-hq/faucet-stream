@@ -1750,6 +1750,9 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
         };
 
         if chunks.is_empty() {
+            for old in &base.legacy_state_ids {
+                validate_legacy_bookmark_alias(&base.id, old, old)?;
+            }
             out.push(base);
         } else {
             // One node per chunk. The id carries the chunk suffix so state keys
@@ -1762,12 +1765,12 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
                 n.id = format!("{}::partition::{}", base.id, chunk.id);
                 n.legacy_state_ids = legacy_partition_id(&base.id, &chunk.id, width)
                     .into_iter()
-                    .chain(
-                        base.legacy_state_ids
-                            .iter()
-                            .map(|old| format!("{old}::partition::{}", chunk.id)),
-                    )
                     .collect();
+                for old in &base.legacy_state_ids {
+                    let candidate = format!("{old}::partition::{}", chunk.id);
+                    validate_legacy_bookmark_alias(&base.id, old, &candidate)?;
+                    n.legacy_state_ids.push(candidate);
+                }
                 crate::partition::substitute(&mut n.source.config, chunk)
                     .map_err(|e| CliError::Config(format!("row '{}': {e}", ids[i])))?;
                 crate::partition::substitute(&mut n.sink.config, chunk)
@@ -2165,6 +2168,19 @@ fn check_sharded_file_sinks(nodes: &[ExpandedNode]) -> CliResult<()> {
         }
     }
     Ok(())
+}
+
+fn validate_legacy_bookmark_alias(row: &str, alias: &str, candidate: &str) -> CliResult<()> {
+    const NAMESPACE: &str = "pipeline";
+    let key = faucet_core::StateKey::invocation(NAMESPACE, candidate).render();
+    if faucet_core::StateKey::parse(None, NAMESPACE, &key)
+        .is_some_and(|key| key.row() == Some(alias) && key.suffix().is_none())
+    {
+        return Ok(());
+    }
+    Err(CliError::Config(format!(
+        "matrix row '{row}': legacy_state_ids entry '{alias}' resolves to a pipeline marker or reserved state key"
+    )))
 }
 
 /// The id a partition chunk had before #840 zero-padded chunk ids to the
@@ -6115,6 +6131,28 @@ mod partition_tests {
             let error = expand(&cfg(&format!("{base}\nmatrix:\n{rows}"))).unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn partition_bookmark_aliases_cannot_use_reserved_key_prefixes() {
+        for alias in ["backfill", "__backfill__", "__serve_backfill__"] {
+            let rows = format!(
+                "matrix:\n  - id: a\n    legacy_state_ids: [{alias}]\n    partition: {{ kind: integer, from: 0, to: 1, chunk_size: 1, bounds: inclusive }}\n"
+            );
+            let err = expand(&cfg(&doc(&rows, SCOPED_SOURCE))).unwrap_err();
+            let err = err.to_string();
+            assert!(
+                err.contains(alias) && err.contains("resolves to a pipeline marker"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_partition_alias_can_resolve_below_the_bare_replication_marker() {
+        let rows = "matrix:\n  - id: a\n    legacy_state_ids: [__replication__]\n    partition: { kind: integer, from: 0, to: 1, chunk_size: 1, bounds: inclusive }\n";
+        let nodes = expand(&cfg(&doc(rows, SCOPED_SOURCE))).unwrap();
+        assert_eq!(nodes[0].legacy_state_ids, ["__replication__::partition::0"]);
     }
 
     #[test]
