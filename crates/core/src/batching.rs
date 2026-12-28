@@ -295,6 +295,23 @@ impl ConcurrencyLimit {
     }
 }
 
+pub(crate) fn check_output_limit(
+    budget: &str,
+    emitted: usize,
+    additional: usize,
+    limit: usize,
+) -> Result<(), crate::FaucetError> {
+    let actual = emitted.saturating_add(additional);
+    if actual > limit {
+        return Err(crate::FaucetError::BudgetExceeded {
+            budget: budget.into(),
+            limit: limit as u64,
+            actual: actual as u64,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

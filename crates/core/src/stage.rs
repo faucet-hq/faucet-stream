@@ -617,11 +617,27 @@ impl CompiledExplode {
         })
     }
 
+    #[cfg(test)]
     fn apply(&self, rec: Value) -> Result<Vec<Value>, FaucetError> {
-        // Resolve the value at `path`. If it's a non-empty array, fan out.
-        // Otherwise, route through `on_missing`.
-        let non_empty = matches!(self.path.resolve(&rec)?, Some(Value::Array(a)) if !a.is_empty());
-        if !non_empty {
+        self.apply_with_limit(rec, 0, crate::MAX_BATCH_SIZE)
+    }
+
+    fn apply_with_limit(
+        &self,
+        rec: Value,
+        produced: usize,
+        limit: usize,
+    ) -> Result<Vec<Value>, FaucetError> {
+        let elements_count = match self.path.resolve(&rec)? {
+            Some(Value::Array(elements)) if !elements.is_empty() => Some(elements.len()),
+            _ => None,
+        };
+        let additional = elements_count.unwrap_or(usize::from(matches!(
+            self.on_missing,
+            OnMissing::Passthrough
+        )));
+        crate::batching::check_output_limit("explode output rows", produced, additional, limit)?;
+        if elements_count.is_none() {
             return self.handle_missing(rec);
         }
         let (parent_segments, leaf) = self.path.parent_and_leaf();
@@ -1199,6 +1215,36 @@ pub(crate) fn run_blocking<T>(heavy: bool, f: impl FnOnce() -> T) -> T {
     }
 }
 
+pub(crate) async fn run_page_job<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, FaucetError> + Send + 'static,
+) -> Result<T, FaucetError> {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return job();
+    };
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let slots = SLOTS.get_or_init(|| {
+        let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
+        tokio::sync::Semaphore::new(parallelism)
+    });
+    let permit = slots
+        .acquire()
+        .await
+        .expect("the page job semaphore is never closed");
+    let span = tracing::Span::current();
+    let fidelity = crate::fidelity::NonFiniteCounter::current();
+    let work = crate::http::inherit_reference_policy(async move {
+        let _permit = permit;
+        span.in_scope(|| crate::fidelity::propagate(&fidelity, job))
+    });
+    match tokio::task::spawn_blocking(move || runtime.block_on(work)).await {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => Err(FaucetError::Transform(format!(
+            "page transform task: {error}"
+        ))),
+    }
+}
+
 /// [`apply_stages_to_page`] for async callers: when a stage is page-level
 /// (SQL, WASM, a custom page fn — any may run for seconds), the page runs
 /// without pinning the runtime worker, so other tasks on it keep running.
@@ -1258,7 +1304,14 @@ fn apply_stage_to_records(
             Ok(records)
         }
         #[cfg(feature = "transform-explode")]
-        CompiledStage::Explode(e) => fan_out(records, |rec| e.apply(rec)),
+        CompiledStage::Explode(e) => {
+            let limit = records.len().max(crate::MAX_BATCH_SIZE);
+            let mut out = Vec::new();
+            for record in records {
+                out.extend(e.apply_with_limit(record, out.len(), limit)?);
+            }
+            Ok(out)
+        }
         #[cfg(feature = "transform-cdc-unwrap")]
         CompiledStage::CdcUnwrap(c) => fan_out(records, |rec| c.apply(rec)),
         CompiledStage::Custom(f) => fan_out(records, |rec| Ok(f(rec))),
@@ -2006,6 +2059,29 @@ mod tests {
                 json!({"id": 1, "tags": "etl"}),
             ]
         );
+    }
+
+    #[cfg(feature = "transform-explode")]
+    #[test]
+    fn explode_checks_the_remaining_output_limit_before_expanding() {
+        let compiled = CompiledExplode::compile(&ExplodeSpec {
+            path: "items".into(),
+            prefix: None,
+            separator: "_".into(),
+            on_missing: OnMissing::Passthrough,
+        })
+        .unwrap();
+        let record = json!({"items": [{"x": 1}, {"x": 2}]});
+        let error = compiled.apply_with_limit(record.clone(), 2, 3).unwrap_err();
+        assert!(matches!(
+            error,
+            FaucetError::BudgetExceeded {
+                limit: 3,
+                actual: 4,
+                ..
+            }
+        ));
+        assert_eq!(compiled.apply_with_limit(record, 1, 3).unwrap().len(), 2);
     }
 
     #[cfg(feature = "transform-explode")]

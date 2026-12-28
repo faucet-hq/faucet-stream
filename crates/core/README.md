@@ -197,6 +197,11 @@ let result = Pipeline::new(&source, &sink)
 
 `Pipeline::with_cancel(CancellationToken)` (and `RunStreamOptions::with_cancel`) attach a cancel token. When cancelled mid-run, the page loop stops at the next page boundary, **flushes the sinks** (so a buffered Parquet/S3 sink writes its footer instead of orphaning the file), and returns `Ok` with the partial result. `CancellationToken` is re-exported from `faucet-core`, so callers need not add `tokio-util`.
 
+Under Tokio, the source and topology await whole-page transforms on the
+blocking pool, with concurrency bounded by host parallelism. When the caller
+cancels that wait, the unfinished page cannot reach the sink. An already
+running synchronous transform can continue until its engine or closure returns.
+
 ## Transforms
 
 Transform records as they flow through the pipeline. `RecordTransform` covers per-record (1→1) operations; stage-level variants add filter, explode, and CDC-unwrap.

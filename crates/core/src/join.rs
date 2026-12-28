@@ -251,7 +251,16 @@ impl HashJoin {
     /// the enriched output records (0..N per input record depending on mode
     /// and duplicate policy).
     pub fn probe_page(&mut self, records: Vec<Value>) -> Result<Vec<Value>, FaucetError> {
-        let mut out = Vec::with_capacity(records.len());
+        let limit = records.len().max(crate::MAX_BATCH_SIZE);
+        self.probe_page_with_limit(records, limit)
+    }
+
+    fn probe_page_with_limit(
+        &mut self,
+        records: Vec<Value>,
+        limit: usize,
+    ) -> Result<Vec<Value>, FaucetError> {
+        let mut out = Vec::with_capacity(records.len().min(limit));
         for left in records {
             self.stats.probe_records += 1;
             let key = get_path(&left, &self.config.probe_key).filter(|v| !v.is_null());
@@ -273,6 +282,12 @@ impl HashJoin {
                         OnDuplicate::First => &bucket[..1],
                         OnDuplicate::Cartesian => &bucket[..],
                     };
+                    crate::batching::check_output_limit(
+                        "join output rows",
+                        out.len(),
+                        take.len(),
+                        limit,
+                    )?;
                     let (last, rest) = take.split_last().expect("bucket is not empty");
                     for right in rest {
                         let mut enriched = left.clone();
@@ -286,6 +301,12 @@ impl HashJoin {
                 _ => {
                     stats.misses += 1;
                     if config.mode == JoinMode::Left {
+                        crate::batching::check_output_limit(
+                            "join output rows",
+                            out.len(),
+                            1,
+                            limit,
+                        )?;
                         let mut enriched = left;
                         apply_projection(config, stats, &mut enriched, None)?;
                         out.push(enriched);
@@ -597,6 +618,29 @@ mod tests {
         assert_eq!(out[0]["customer_tier"], json!("gold"));
         assert_eq!(out[1]["customer_tier"], json!("platinum"));
         assert_eq!(j.stats().matches, 1);
+    }
+
+    #[test]
+    fn cartesian_join_checks_page_growth_before_cloning_matches() {
+        let mut config = cfg();
+        config.on_duplicate = OnDuplicate::Cartesian;
+        let mut join = HashJoin::new(config);
+        join.add_build_page(vec![
+            json!({"id": 1, "tier": "gold"}),
+            json!({"id": 1, "tier": "silver"}),
+        ])
+        .unwrap();
+        let error = join
+            .probe_page_with_limit(vec![json!({"customer_id": 1}); 2], 3)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            FaucetError::BudgetExceeded {
+                limit: 3,
+                actual: 4,
+                ..
+            }
+        ));
     }
 
     // ── null keys ───────────────────────────────────────────────────────────────

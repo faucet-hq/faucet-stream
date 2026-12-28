@@ -49,6 +49,24 @@ pub fn instrumented_apply_stages(
     Ok(out)
 }
 
+pub(crate) async fn apply_stages_async(
+    records: Vec<Value>,
+    stages: &std::sync::Arc<[CompiledStage]>,
+    labels: &Labels,
+) -> Result<Vec<Value>, crate::FaucetError> {
+    if stages
+        .iter()
+        .any(|stage| matches!(stage, CompiledStage::PageFn(_)))
+    {
+        let stages = stages.clone();
+        let labels = labels.clone();
+        crate::stage::run_page_job(move || instrumented_apply_stages(records, &stages, &labels))
+            .await
+    } else {
+        instrumented_apply_stages(records, stages, labels)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
