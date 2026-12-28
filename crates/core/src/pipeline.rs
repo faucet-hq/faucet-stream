@@ -1293,6 +1293,9 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                 match &run_result {
                     Ok(_) if !cancelled => {
                         wrapped_sink.commit_overwrite().await?;
+                        if let Some(accounts) = self.row_accounts.as_deref() {
+                            accounts.confirm();
+                        }
 
                         // The swap succeeded, so the run's data is finally
                         // visible — only now may its bookmark become durable.
@@ -1463,6 +1466,14 @@ where
     };
     let src_labels = labels(source_name);
     let sink_labels = labels(sink.connector_name());
+    let dlq_labels = dlq.as_ref().map(|cfg| {
+        let mut labels = sink_labels.clone();
+        labels.push(Label::new(
+            "dlq_connector",
+            cfg.sink.connector_name().to_owned(),
+        ));
+        labels
+    });
     let ck = crate::checkpoint::Checkpointer::new(
         sink,
         dlq.as_ref().map(|d| &d.sink),
@@ -1532,13 +1543,15 @@ where
                 }
 
                 if !gov.envelopes.is_empty() {
-                    let dlq_cfg = dlq.as_ref().ok_or_else(|| {
-                        // Unreachable: a quarantining policy without a DLQ is
-                        // rejected at run start. Fail loudly rather than drop rows.
-                        FaucetError::Config(
-                            "governance quarantined records but no DLQ sink is configured".into(),
-                        )
-                    })?;
+                    let (dlq_cfg, metric_labels) =
+                        dlq.as_ref().zip(dlq_labels.as_ref()).ok_or_else(|| {
+                            // Unreachable: a quarantining policy without a DLQ is
+                            // rejected at run start. Fail loudly rather than drop rows.
+                            FaucetError::Config(
+                                "governance quarantined records but no DLQ sink is configured"
+                                    .into(),
+                            )
+                        })?;
                     let page_failures = gov.envelopes.len();
                     // Budgets are shared across the run, exactly as on the `Value`
                     // path; the overshoot is written rather than dropped, because
@@ -1547,6 +1560,9 @@ where
                         && let Some(limit) = dlq_cfg.max_failures_per_page
                         && page_failures > limit
                     {
+                        let mut labels = sink_labels.clone();
+                        labels.push(Label::new("scope", "per_page"));
+                        counter!("faucet_sink_dlq_budget_exceeded_total", labels).increment(1);
                         deferred = Some(FaucetError::Sink(format!(
                             "DLQ per-page budget exceeded: {page_failures} > {limit}"
                         )));
@@ -1556,13 +1572,36 @@ where
                         && let Some(limit) = dlq_cfg.max_failures_total
                         && new_total > limit
                     {
+                        let mut labels = sink_labels.clone();
+                        labels.push(Label::new("scope", "total"));
+                        counter!("faucet_sink_dlq_budget_exceeded_total", labels).increment(1);
                         deferred = Some(FaucetError::Sink(format!(
                             "DLQ total budget exceeded: {new_total} > {limit}"
                         )));
                     }
+                    let _timer = crate::observability::DurationGuard::new(
+                        "faucet_sink_dlq_write_duration_seconds",
+                        metric_labels.clone(),
+                    );
                     gate::dlq(dlq_cfg.sink.as_ref(), &gov.envelopes)
                         .await
-                        .map_err(|e| dlq_write_error("DLQ write failed", e))?;
+                        .map_err(|e| {
+                            let mut labels = metric_labels.clone();
+                            labels.push(Label::new(
+                                "kind",
+                                crate::observability::decorator::error_kind(&e),
+                            ));
+                            counter!("faucet_sink_dlq_errors_total", labels).increment(1);
+                            dlq_write_error("DLQ write failed", e)
+                        })?;
+                    counter!("faucet_sink_dlq_records_total", metric_labels.clone())
+                        .increment(page_failures as u64);
+                    let mut page_labels = metric_labels.clone();
+                    page_labels.push(Label::new(
+                        "reason",
+                        dominant_governance_reason(gov.envelopes.envelopes()).as_str(),
+                    ));
+                    counter!("faucet_sink_dlq_pages_total", page_labels).increment(1);
                     account.quarantined += page_failures;
                     dlq_stats.records_dlq += page_failures;
                     dlq_stats.pages_with_failures += 1;
@@ -1803,6 +1842,9 @@ where
     // the partial batch is at-least-once-safe). For overwrite this is the
     // single point where the destination becomes visible.
     ck.finish(cancelled).await?;
+    if overwrite && let Some(accounts) = row_accounts.as_deref() {
+        accounts.confirm();
+    }
     if let Some(bm) = pending_bookmark {
         ck.persist(&bm).await?;
         last_bookmark = Some(bm);
@@ -2359,6 +2401,7 @@ where
                             // against). Inert when `poison` is `None`.
                             if let Some(pp) = poison
                                 && !chunk_synthesized
+                                && sink.write_batch_is_replay_safe()
                             {
                                 let mut attempt = 1u32; // first attempt already done
                                 while attempt < pp.max_row_attempts {
@@ -3122,8 +3165,14 @@ mod tests {
     async fn overwrite_lifecycle_begins_then_commits_on_success() {
         let source = MockSource(vec![json!({"id": 1}), json!({"id": 2})]);
         let (sink, events) = OverwriteRecordingSink::new(true, false);
-        let result = Pipeline::new(&source, &sink).run().await;
-        assert!(result.is_ok());
+        let accounts = Arc::new(crate::RowAccounts::default());
+        Pipeline::new(&source, &sink)
+            .with_row_accounts(Arc::clone(&accounts))
+            .run()
+            .await
+            .unwrap();
+        let rows = accounts.snapshot();
+        assert_eq!((rows.accepted, rows.confirmed), (2, 2));
         let log = events.lock().unwrap().clone();
         assert_eq!(log.first().map(String::as_str), Some("begin"));
         assert_eq!(
@@ -3317,11 +3366,15 @@ mod tests {
         // owns those once per fan-out group.
         let source = MockSource(vec![json!({"id": 1}), json!({"id": 2})]);
         let (sink, events) = OverwriteRecordingSink::new(true, false);
-        let result = Pipeline::new(&source, &sink)
+        let accounts = Arc::new(crate::RowAccounts::default());
+        Pipeline::new(&source, &sink)
             .with_suppress_overwrite(true)
+            .with_row_accounts(Arc::clone(&accounts))
             .run()
-            .await;
-        assert!(result.is_ok());
+            .await
+            .unwrap();
+        let rows = accounts.snapshot();
+        assert_eq!((rows.accepted, rows.confirmed), (2, 0));
         let log = events.lock().unwrap().clone();
         assert!(
             log.contains(&"write:2".to_string()),
@@ -6843,7 +6896,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resilience_poison_retries_then_dlqs_failing_row() {
+    async fn resilience_poison_retries_only_replay_safe_rows() {
         use crate::dlq::DlqConfig;
         use crate::resilience::{
             BackoffKind, PoisonAction, PoisonPolicy, ResiliencePolicy, RetryPolicy,
@@ -6855,9 +6908,14 @@ mod tests {
         // on the bad row.
         struct PickySink {
             bad_attempts: Arc<Mutex<u32>>,
+            replay_safe: bool,
         }
         #[async_trait]
         impl Sink for PickySink {
+            fn write_batch_is_replay_safe(&self) -> bool {
+                self.replay_safe
+            }
+
             async fn write_batch(&self, r: &[Value]) -> Result<usize, FaucetError> {
                 Ok(r.len())
             }
@@ -6897,49 +6955,52 @@ mod tests {
             }
         }
 
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let bad_attempts = Arc::new(Mutex::new(0u32));
-        let sink = PickySink {
-            bad_attempts: bad_attempts.clone(),
-        };
-        let pages = futures::stream::iter(vec![Ok(StreamPage {
-            records: vec![json!({"ok": 1}), json!({"bad": true})],
-            bookmark: None,
-        })]);
-        let policy = ResiliencePolicy {
-            retry: RetryPolicy {
-                max_attempts: 1,
-                backoff: BackoffKind::None,
-                base: Duration::ZERO,
-                max: Duration::ZERO,
-                jitter: false,
-                ..RetryPolicy::default()
-            },
-            circuit_breaker: None,
-            poison: Some(PoisonPolicy {
-                max_row_attempts: 3,
-                action: PoisonAction::Dlq,
-            }),
-        };
-        let res = run_stream(
-            pages,
-            &sink,
-            RunStreamOptions::new()
-                .with_dlq(DlqConfig::new(Arc::new(CaptureSink(captured.clone()))))
-                .with_resilience(policy),
-        )
-        .await
-        .unwrap();
+        for (replay_safe, expected_attempts) in [(false, 1), (true, 3)] {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let bad_attempts = Arc::new(Mutex::new(0u32));
+            let sink = PickySink {
+                bad_attempts: bad_attempts.clone(),
+                replay_safe,
+            };
+            let pages = futures::stream::iter(vec![Ok(StreamPage {
+                records: vec![json!({"ok": 1}), json!({"bad": true})],
+                bookmark: None,
+            })]);
+            let policy = ResiliencePolicy {
+                retry: RetryPolicy {
+                    max_attempts: 1,
+                    backoff: BackoffKind::None,
+                    base: Duration::ZERO,
+                    max: Duration::ZERO,
+                    jitter: false,
+                    ..RetryPolicy::default()
+                },
+                circuit_breaker: None,
+                poison: Some(PoisonPolicy {
+                    max_row_attempts: 3,
+                    action: PoisonAction::Dlq,
+                }),
+            };
+            let res = run_stream(
+                pages,
+                &sink,
+                RunStreamOptions::new()
+                    .with_dlq(DlqConfig::new(Arc::new(CaptureSink(captured.clone()))))
+                    .with_resilience(policy),
+            )
+            .await
+            .unwrap();
 
-        assert_eq!(
-            *bad_attempts.lock().unwrap(),
-            3,
-            "bad row tried max_row_attempts times"
-        );
-        assert_eq!(res.records_written, 1, "the ok row");
-        let dlq = captured.lock().unwrap();
-        assert_eq!(dlq.len(), 1, "one row to DLQ");
-        assert_eq!(dlq[0]["payload"]["bad"], json!(true));
+            assert_eq!(
+                *bad_attempts.lock().unwrap(),
+                expected_attempts,
+                "replay_safe={replay_safe}"
+            );
+            assert_eq!(res.records_written, 1, "the ok row");
+            let dlq = captured.lock().unwrap();
+            assert_eq!(dlq.len(), 1, "one row to DLQ");
+            assert_eq!(dlq[0]["payload"]["bad"], json!(true));
+        }
     }
 
     #[tokio::test]
@@ -6997,9 +7058,7 @@ mod tests {
             async fn flush(&self) -> Result<(), FaucetError> {
                 Ok(())
             }
-            // Idempotent so `with_retry_write!` WOULD retry if it were used here —
-            // this is exactly the condition the fix guards against.
-            fn supports_idempotent_writes(&self) -> bool {
+            fn write_batch_is_replay_safe(&self) -> bool {
                 true
             }
         }
@@ -9093,7 +9152,14 @@ mod cleanup_tests {
         let modes = sink.modes.clone();
         let loads = sink.loads.clone();
         let events = sink.events.clone();
-        Pipeline::new(&source, &sink).run().await.unwrap();
+        let accounts = Arc::new(crate::RowAccounts::default());
+        Pipeline::new(&source, &sink)
+            .with_row_accounts(Arc::clone(&accounts))
+            .run()
+            .await
+            .unwrap();
+        let rows = accounts.snapshot();
+        assert_eq!((rows.accepted, rows.confirmed), (2, 2));
         // Every load saw write_mode=Overwrite; the sink keys truncate off
         // first_batch (true then false).
         assert_eq!(
@@ -9193,13 +9259,17 @@ mod cleanup_tests {
         let sink = NativeRecordingSink::new(true);
         let store: Arc<dyn StateStore> = Arc::new(crate::state::MemoryStateStore::new());
 
+        let accounts = Arc::new(crate::RowAccounts::default());
         let result = Pipeline::new(&source, &sink)
+            .with_row_accounts(Arc::clone(&accounts))
             .with_state_store(Arc::clone(&store))
             .with_cancel(token.clone())
             .run()
             .await
             .unwrap();
 
+        let rows = accounts.snapshot();
+        assert_eq!((rows.accepted, rows.confirmed), (1, 0));
         assert!(token.is_cancelled());
         assert_eq!(result.records_written, 1);
         assert_eq!(result.bookmark, None);

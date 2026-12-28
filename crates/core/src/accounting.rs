@@ -147,8 +147,8 @@ pub struct RowAccountsSnapshot {
     /// Values with no JSON rendering (`NaN`, `±Infinity`) the source wrote as
     /// `null` (#885). A value count, not a row count.
     pub non_finite: u64,
-    /// Rows the sink wrote in pages whose checkpoint completed (sink flush,
-    /// then the state write). A failed run committed at least these rows.
+    /// Rows backed by a completed checkpoint or terminal flush in a regular run,
+    /// or by publication in an overwrite. A failed run committed at least these rows.
     pub confirmed: u64,
 }
 

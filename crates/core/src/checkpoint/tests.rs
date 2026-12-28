@@ -190,7 +190,7 @@ fn quick_retry() -> RetryPolicy {
 }
 
 #[tokio::test]
-async fn a_page_retries_a_transient_flush_but_finish_and_unwind_do_not() {
+async fn normal_page_and_terminal_flushes_retry_but_cancel_and_unwind_do_not() {
     let log: Log = Arc::default();
     let policy = quick_retry();
     let sink = Flushing::new("sink", &log).failing(1, transient);
@@ -202,12 +202,52 @@ async fn a_page_retries_a_transient_flush_but_finish_and_unwind_do_not() {
     assert_eq!(events(&log), ["sink flush", "sink flush"]);
 
     *sink.failures.lock().unwrap() = 1;
-    assert!(ck.finish(false).await.is_err());
+    ck.finish(false).await.unwrap();
+    assert_eq!(events(&log), ["sink flush", "sink flush"]);
+
+    *sink.failures.lock().unwrap() = 1;
+    assert!(ck.finish(true).await.is_err());
     assert_eq!(events(&log), ["sink flush"]);
 
     *sink.failures.lock().unwrap() = 1;
     ck.unwind(FaucetError::Source("o".into())).await;
     assert_eq!(events(&log), ["sink flush"]);
+}
+
+#[tokio::test]
+async fn terminal_overwrite_flush_is_attempted_once() {
+    let (log, _, _, _) = fixture();
+    let sink = Flushing::new("sink", &log).failing(1, transient);
+    let policy = quick_retry();
+    let ck = Checkpointer::new(&sink, None, None, Hold::Overwrite, IDS).with_retry(Some(Retry {
+        policy: &policy,
+        cancel: None,
+    }));
+    assert!(matches!(
+        ck.finish(false).await,
+        Err(FaucetError::Timeout { .. })
+    ));
+    assert_eq!(events(&log), ["sink flush"]);
+}
+
+#[tokio::test]
+async fn terminal_dlq_flush_retries_before_touching_the_main_sink() {
+    let (log, sink, _, _) = fixture();
+    let policy = quick_retry();
+    for (failures, expected) in [
+        (1, vec!["dlq flush", "dlq flush", "sink flush"]),
+        (3, vec!["dlq flush", "dlq flush", "dlq flush"]),
+    ] {
+        let dlq: Arc<dyn Sink> = Arc::new(Flushing::new("dlq", &log).failing(failures, transient));
+        let ck =
+            Checkpointer::new(&sink, Some(&dlq), None, Hold::None, IDS).with_retry(Some(Retry {
+                policy: &policy,
+                cancel: None,
+            }));
+        let result = ck.finish(false).await;
+        assert_eq!(result.is_ok(), failures == 1);
+        assert_eq!(events(&log), expected);
+    }
 }
 
 /// A state store whose writes take a while.

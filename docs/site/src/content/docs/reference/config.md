@@ -1129,9 +1129,9 @@ resilience:
 - **`circuit_breaker`** — `consecutive_failures` consecutive fully-failed pages
   open the breaker and fail the run with a `CircuitOpen` error;
   `cooldown_secs` is advisory for `faucet schedule` (delays the next cron tick).
-- **`poison`** — per-row DLQ-path handling: `max_row_attempts` re-submits a
-  still-failing retriable row before the terminal `action` — `dlq` (requires a
-  `dlq:` block), `drop`, or `fail`.
+- **`poison`** — per-row DLQ-path handling. `max_row_attempts` applies to
+  retriable row failures on sinks that declare replay-safe writes. The terminal
+  `action` is `dlq` (requires a `dlq:` block), `drop`, or `fail`.
 
 The `rest` source's legacy `max_retries` / `retry_backoff` fields win when set
 explicitly; otherwise the injected policy's `max_attempts` + `base` apply (its

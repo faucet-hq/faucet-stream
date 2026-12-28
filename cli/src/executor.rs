@@ -1535,6 +1535,7 @@ async fn run_expanded_unredacted(
         // members are reported failed below, since the destination still holds
         // the previous data (#789 CLI-55/CLI-80).
         let mut unswapped: HashMap<usize, String> = HashMap::new();
+        let mut published = HashSet::new();
         for (gi, group) in overwrite_groups.iter().enumerate() {
             // `--limit` writes a sample: committing it would replace the whole
             // destination with N rows (#789 CLI-05), so the staged sample is
@@ -1600,15 +1601,22 @@ async fn run_expanded_unredacted(
                         group.dest
                     ),
                 );
+            } else {
+                published.insert(gi);
             }
         }
-        if !unswapped.is_empty() {
+        if !published.is_empty() || !unswapped.is_empty() {
             for outcome in outcomes.iter_mut().filter(|o| o.error.is_none()) {
                 let key = (outcome.row_id.clone(), outcome.parent_record_key.clone());
-                let Some(msg) = overwrite_task_group
-                    .get(&key)
-                    .and_then(|gi| unswapped.get(gi))
-                else {
+                let Some(gi) = overwrite_task_group.get(&key) else {
+                    continue;
+                };
+                if published.contains(gi)
+                    && let Some(rows) = outcome.metrics.as_mut().and_then(|m| m.rows.as_mut())
+                {
+                    rows.confirmed = rows.accepted;
+                }
+                let Some(msg) = unswapped.get(gi) else {
                     continue;
                 };
                 outcome.error = Some(msg.clone());
@@ -6159,6 +6167,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn child_fanout_overwrite_confirms_rows_after_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite:{}", dir.path().join("ow.db").display());
+        seed_table(&db_url).await;
+        std::fs::write(dir.path().join("parents.csv"), "id\n1\n").unwrap();
+        std::fs::write(dir.path().join("child_1.csv"), "id,v\n1,A\n").unwrap();
+
+        let yaml = overwrite_fanout_yaml(dir.path(), &db_url);
+        let summary = run_yaml(&yaml, &dir.path().join("ow.yaml")).await;
+        assert!(!summary.had_failures(), "{summary:?}");
+        let child = summary
+            .invocations
+            .iter()
+            .find(|o| o.row_id == "c")
+            .unwrap();
+        let rows = child.metrics.as_ref().unwrap().rows.unwrap();
+        assert_eq!((rows.accepted, rows.confirmed), (1, 1));
+        assert_eq!(read_table_vs(&db_url).await, ["A"]);
+    }
+
+    #[tokio::test]
     async fn child_fanout_overwrite_aborts_on_failure_leaving_destination_intact() {
         let dir = tempfile::tempdir().unwrap();
         let db_url = format!("sqlite:{}", dir.path().join("ow.db").display());
@@ -6183,6 +6212,12 @@ mod tests {
             .collect();
         assert_eq!(children.len(), 2, "{summary:?}");
         assert!(children.iter().all(|o| o.error.is_some()), "{children:?}");
+        let staged = children
+            .iter()
+            .filter_map(|o| o.metrics.as_ref()?.rows)
+            .find(|rows| rows.accepted > 0)
+            .unwrap();
+        assert_eq!((staged.accepted, staged.confirmed), (1, 0));
         assert!(
             children.iter().any(|o| o
                 .error

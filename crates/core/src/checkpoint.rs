@@ -114,7 +114,7 @@ impl<'a, Si: Sink + ?Sized> Checkpointer<'a, Si> {
         }
     }
 
-    /// Retry the per-page flushes and state writes under `retry`.
+    /// Retry page checkpoints and normal terminal flushes under `retry`.
     pub(crate) fn with_retry(mut self, retry: Option<Retry<'a>>) -> Self {
         self.retry = retry;
         self
@@ -209,12 +209,21 @@ impl<'a, Si: Sink + ?Sized> Checkpointer<'a, Si> {
                 "faucet_sink_dlq_flush_duration_seconds",
                 self.dlq_labels.clone(),
             );
-            dlq.flush().await.map_err(|e| self.dlq_flush_error(e))?;
+            let flushed = if cancelled {
+                dlq.flush().await
+            } else {
+                self.retried("flush", || dlq.flush()).await
+            };
+            flushed.map_err(|e| self.dlq_flush_error(e))?;
         }
         if cancelled && self.hold == Hold::Overwrite {
             return Ok(());
         }
-        self.sink.flush().await?;
+        if cancelled || self.hold == Hold::Overwrite {
+            self.sink.flush().await?;
+        } else {
+            self.retried("flush", || self.sink.flush()).await?;
+        }
         self.confirm();
         Ok(())
     }

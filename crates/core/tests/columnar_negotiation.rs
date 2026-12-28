@@ -706,6 +706,101 @@ async fn the_dlq_budget_aborts_on_the_columnar_path_after_writing_the_envelopes(
     );
 }
 
+#[cfg(feature = "quality")]
+#[tokio::test]
+async fn columnar_dlq_metrics_track_success_budget_and_refused_writes() {
+    use faucet_core::dlq::DlqConfig;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    struct Dlq(bool);
+    #[async_trait]
+    impl Sink for Dlq {
+        async fn write_batch(&self, rows: &[Value]) -> Result<usize, FaucetError> {
+            if self.0 {
+                Err(FaucetError::Sink("DLQ rejected batch".into()))
+            } else {
+                Ok(rows.len())
+            }
+        }
+
+        fn connector_name(&self) -> &'static str {
+            "telemetry-dlq"
+        }
+    }
+
+    for (scope, refused) in [
+        (None, false),
+        (Some("per_page"), false),
+        (Some("total"), false),
+        (None, true),
+    ] {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let source = ColumnarOnlySource {
+            rows: vec![json!({"email": null}), json!({"email": "a@x"})],
+        };
+        let sink = FlushCountingSink::default();
+        let mut dlq = DlqConfig::new(Arc::new(Dlq(refused)));
+        if scope == Some("per_page") {
+            dlq.max_failures_per_page = Some(0);
+        } else if scope == Some("total") {
+            dlq.max_failures_total = Some(0);
+        }
+        let result = Pipeline::new(&source, &sink)
+            .with_name("columnar_metrics")
+            .with_row("r1")
+            .with_quality(quarantine_null_email())
+            .with_dlq(dlq)
+            .run()
+            .await;
+        assert_eq!(result.is_err(), scope.is_some() || refused, "{result:?}");
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let metric = |name: &str, label: (&str, &str)| {
+            snapshot.iter().find_map(|(key, _, _, value)| {
+                let key = key.key();
+                (key.name() == name
+                    && key
+                        .labels()
+                        .any(|l| l.key() == "pipeline" && l.value() == "columnar_metrics")
+                    && key.labels().any(|l| l.key() == "row" && l.value() == "r1")
+                    && key
+                        .labels()
+                        .any(|l| l.key() == label.0 && l.value() == label.1))
+                .then_some(value)
+            })
+        };
+        assert!(matches!(
+            metric("faucet_sink_dlq_write_duration_seconds", ("dlq_connector", "telemetry-dlq")),
+            Some(DebugValue::Histogram(values)) if values.len() == 1
+        ));
+        let records = metric(
+            "faucet_sink_dlq_records_total",
+            ("dlq_connector", "telemetry-dlq"),
+        );
+        let pages = metric("faucet_sink_dlq_pages_total", ("reason", "quality"));
+        let errors = metric(
+            "faucet_sink_dlq_errors_total",
+            ("dlq_connector", "telemetry-dlq"),
+        );
+        if refused {
+            assert!(records.is_none() && pages.is_none());
+            assert_eq!(errors, Some(&DebugValue::Counter(1)));
+        } else {
+            assert_eq!(records, Some(&DebugValue::Counter(1)));
+            assert_eq!(pages, Some(&DebugValue::Counter(1)));
+            assert!(errors.is_none());
+        }
+        if let Some(scope) = scope {
+            assert_eq!(
+                metric("faucet_sink_dlq_budget_exceeded_total", ("scope", scope)),
+                Some(&DebugValue::Counter(1))
+            );
+        }
+    }
+}
+
 /// The governance result must be identical whichever path ran it. Same records,
 /// same masking policy, through the columnar mocks and through `Value`-capable
 /// ones — the outputs must match exactly.

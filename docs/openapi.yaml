@@ -4597,9 +4597,9 @@ components:
         `transform_in` / `transform_out` count the transform chain's input and
         output. `non_finite` counts values (not rows) with no JSON rendering —
         `NaN`, `±Infinity` — the source wrote as `null` (#885). `confirmed`
-        counts the accepted rows of pages whose checkpoint completed (sink
-        flush, then the state write): a failed invocation committed at least
-        these rows, while its `records_written` stays 0.
+        counts accepted rows backed by a completed checkpoint or final flush,
+        or by successful publication in an overwrite. A failed invocation
+        committed at least these rows, while its `records_written` stays 0.
       properties:
         transform_in: { type: integer }
         transform_out: { type: integer }
