@@ -29,6 +29,60 @@ fn lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(feature = "file-format-parquet")]
+#[tokio::test]
+async fn parquet_checkpoint_continuation_preserves_rows_and_bookmark() {
+    use faucet_conformance::scripted::PagedSource;
+    use faucet_core::{MemoryStateStore, Pipeline, StateStore, state_version::peel_versioned};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use std::sync::Arc;
+
+    for (name, compression) in [("out.parquet", "none"), ("out.parquet.gz", "gzip")] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let sink = sink(json!({
+            "path": path,
+            "compression": compression,
+            "parquet": {"row_group_size": 2}
+        }));
+        let source = PagedSource::new(8, 3);
+        let store = Arc::new(MemoryStateStore::new());
+        let result = Pipeline::new(&source, &sink)
+            .with_state_store(store.clone())
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(result.records_written, 24);
+        assert_eq!(result.bookmark, Some(json!({"page": 7})));
+        let stored = store.get("scripted:paged").await.unwrap().unwrap();
+        assert_eq!(peel_versioned(&stored), json!({"page": 7}));
+
+        let plain = if compression == "gzip" {
+            let plain = dir.path().join("decoded.parquet");
+            let file = std::fs::File::open(&path).unwrap();
+            std::io::copy(
+                &mut flate2::read::MultiGzDecoder::new(file),
+                &mut std::fs::File::create(&plain).unwrap(),
+            )
+            .unwrap();
+            plain
+        } else {
+            path
+        };
+        let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(plain).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let records: Vec<_> = reader
+            .flat_map(|batch| {
+                faucet_core::columnar::record_batch_to_values(&batch.unwrap()).unwrap()
+            })
+            .collect();
+        let expected: Vec<_> = (0..24).map(|n| json!({"n": n, "page": n / 3})).collect();
+        assert_eq!(records, expected);
+    }
+}
+
 /// C1: a rollover that fails to publish its file loses the records earlier
 /// pages put in it. The run must not go on to succeed without them.
 #[tokio::test]

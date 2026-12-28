@@ -37,6 +37,11 @@ rest, `{part}` rollover by records or bytes, `if_exists: replace | append |
 error`, the `write_mode: overwrite` swap, CSV headers written when a file is
 published, and Parquet schema inference, widening or an explicit schema.
 Parquet integer columns refuse fractional floats and decimals on both write paths.
+An explicit float column refuses an integer it cannot represent exactly. Scalar
+projection refuses mixed active Arrow union tags and duplicate column names.
+After a checkpoint flush, Parquet continuation copies existing row groups from
+a file handle. Outer compression uses streaming codecs and local scratch.
+Whole-file encryption still authenticates the complete stored body.
 CSV output is published after the writer accepts rows for that part. If a
 write is rejected before it accepts any rows, the cleanup flush leaves any
 existing file at that path intact.

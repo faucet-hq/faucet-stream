@@ -186,6 +186,10 @@ impl PostgresSource {
 
         Box::pin(async_stream::try_stream! {
             let (query_str, bind_values, mut tracker) = self.plan_fetch(context).await?;
+            let cursor_column = match &self.config.replication {
+                PostgresReplication::Incremental { column, .. } => Some(column.as_str()),
+                _ => None,
+            };
             let query = bind_params(
                 sqlx::query(&query_str),
                 &self.config.params,
@@ -230,6 +234,18 @@ impl PostgresSource {
                     }
                 }
                 let record = decode_row(&mut plan, &row, &json)?;
+                if let Some(column) = cursor_column
+                    && record.get(column).is_some_and(Value::is_null)
+                {
+                    let raw = row.try_get_raw(column).map_err(|e| {
+                        FaucetError::Source(format!("postgres: reading incremental cursor {column:?}: {e}"))
+                    })?;
+                    if !raw.is_null() && matches!(raw.type_info().name(), "FLOAT4" | "FLOAT8") {
+                        return Err(FaucetError::Source(format!(
+                            "postgres: incremental cursor column {column:?} contains a non-finite float"
+                        )))?;
+                    }
+                }
                 if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
                     buffer.push(record);
                 }

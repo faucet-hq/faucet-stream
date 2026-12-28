@@ -1351,14 +1351,6 @@ fn unsupported_types_take_the_json_hop() {
         true,
         vec![0, 1, 2, 3, 4],
     );
-    let duplicate_fields = StructArray::new(
-        Fields::from(vec![
-            Field::new("a", DataType::Int32, true),
-            Field::new("a", DataType::Int32, true),
-        ]),
-        vec![ints.clone(), ints.clone()],
-        None,
-    );
     let unsupported: Vec<ArrayRef> = vec![
         durations.clone(),
         Arc::new(IntervalYearMonthArray::from(vec![1, 2, 3, 4])),
@@ -1372,7 +1364,6 @@ fn unsupported_types_take_the_json_hop() {
         Arc::new(bad_zone),
         Arc::new(integer_keys),
         Arc::new(null_keys),
-        Arc::new(duplicate_fields),
         struct_of(vec![("a", ints.clone()), ("d", durations.clone())]),
         list_of(&durations),
         large_list_of(&durations),
@@ -1386,10 +1377,27 @@ fn unsupported_types_take_the_json_hop() {
 }
 
 #[test]
-fn duplicate_root_columns_take_the_json_hop() {
+fn duplicate_arrow_fields_fail_before_the_json_hop() {
     let ints: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
     let other: ArrayRef = Arc::new(Int32Array::from(vec![3, 4]));
-    assert_falls_back(&batch_of(vec![("a", ints), ("a", other)]));
+    let nested = StructArray::new(
+        Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]),
+        vec![ints.clone(), other.clone()],
+        None,
+    );
+    for batch in [
+        batch_of(vec![("a", ints), ("a", other)]),
+        batch_of(vec![("nested", Arc::new(nested))]),
+    ] {
+        let error = super::super::record_batch_to_values(&batch).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate field name 'a'"),
+            "{error}"
+        );
+    }
 }
 
 #[test]

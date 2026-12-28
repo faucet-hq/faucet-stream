@@ -229,6 +229,10 @@ The fingerprint covers the whole row, so no key column is needed. When more than
 
 **Limits.** Rows whose cursor is `NULL` are never read — use a `NOT NULL` column or `COALESCE` it in the query. A row that commits with a cursor value *below* the stored bookmark (a long transaction that stamped `updated_at` before it committed) is not seen; use a cursor the database sets at commit, or the CDC source, when that matters. The cursor column must be orderable by the server; client-side, rows provably before the bookmark (numbers, decimal strings, timestamps, dates) are dropped as a backstop, while other strings are left to the server's collation. Incremental replication works with [sharding](#sharded-execution-cluster-mode-b) (each shard keeps its own bookmark), and [range digests](#range-digests-faucet-verify-701) cover every row from `initial_value` on.
 
+An incremental float cursor must be finite. If the query returns a cursor
+containing NaN or infinity, the affected page fails before its bookmark advances.
+Use a finite cursor or filter non-finite cursor values in the query.
+
 > **Note** — Postgres' wire protocol sends rows from a simple `SELECT` in a single response (no server-side cursor by default). The streaming implementation bounds *client-side* memory at `O(batch_size)` and lets the sink begin writing as soon as the first batch is parsed off the wire.
 
 ## Supported column types

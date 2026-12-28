@@ -1534,6 +1534,10 @@ where
             let batch = if clearance.is_none() && rows > 0 {
                 let records = crate::columnar::record_batch_to_values(&page.batch)?;
                 let schema = page.batch.schema();
+                #[cfg(feature = "masking")]
+                if let Some(m) = specs.masking {
+                    widened.extend(crate::columnar::masked_string_columns(&schema, &records, m));
+                }
                 let gov = apply_governance(records, &specs, &mut gov_state, sink).await?;
                 if let Some(e) = gov.deferred_abort {
                     if let Some(dlq_cfg) = dlq.as_ref() {
@@ -1611,14 +1615,6 @@ where
                 // removes rows cannot silently re-type a column via inference —
                 // except the columns masking rewrote into strings, which are
                 // widened to Utf8.
-                #[cfg(feature = "masking")]
-                if let Some(m) = specs.masking {
-                    widened.extend(crate::columnar::masked_string_columns(
-                        &schema,
-                        gov.records.records(),
-                        |name| m.rewrites_name(name),
-                    ));
-                }
                 let schema = crate::columnar::widen_to_utf8(&schema, &widened);
                 crate::governance::GovernedBatch::encode(&gov.records, schema)?
             } else {

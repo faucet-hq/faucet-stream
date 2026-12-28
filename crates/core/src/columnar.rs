@@ -243,27 +243,25 @@ fn refine_wide_integers(schema: &Schema, records: &[Value]) -> Result<Schema, Fa
     Ok(Schema::new(fields).with_metadata(schema.metadata().clone()))
 }
 
-/// Top-level numeric, boolean or temporal columns of `schema` that a masking
-/// pass re-types into strings: a name-based rule covers them (`rewrites`), or
-/// a numeric/boolean column now holds a string in some record (temporal
-/// columns always read back as strings, so only a name rule widens them).
 #[cfg(feature = "masking")]
 pub(crate) fn masked_string_columns(
     schema: &Schema,
     records: &[Value],
-    rewrites: impl Fn(&str) -> bool,
+    masking: &crate::masking::CompiledMasking,
 ) -> Vec<String> {
+    let checks_values = masking.checks_values();
     schema
         .fields()
         .iter()
         .filter(|f| {
             let t = f.data_type();
-            let scalar = t.is_numeric() || *t == DataType::Boolean;
-            (rewrites(f.name()) && (scalar || t.is_temporal()))
-                || (scalar
-                    && records
-                        .iter()
-                        .any(|r| r.get(f.name()).is_some_and(Value::is_string)))
+            (t.is_numeric() || t.is_temporal() || *t == DataType::Boolean)
+                && (masking.rewrites_name(f.name())
+                    || (checks_values
+                        && records.iter().any(|r| {
+                            r.get(f.name())
+                                .is_some_and(|v| masking.matches_string_rewrite(f.name(), v))
+                        })))
         })
         .map(|f| f.name().clone())
         .collect()
@@ -499,7 +497,7 @@ pub fn binary_values_for_arrow_json(
 }
 
 /// Refuse a fractional JSON number bound for an integer column of `schema`,
-/// at any depth (struct fields, list items).
+/// at any depth (struct fields, list items, map values).
 ///
 /// arrow-json converts a float into an integer column by truncating it
 /// (`3.7` → `3`), so any JSON → Arrow decode against a declared or inferred
@@ -507,12 +505,20 @@ pub fn binary_values_for_arrow_json(
 pub fn check_integral(records: &[Value], schema: &Schema) -> Result<(), FaucetError> {
     use arrow::datatypes::DataType;
 
+    fn map_value(entries: &Field) -> Option<&DataType> {
+        match entries.data_type() {
+            DataType::Struct(fields) => fields.get(1).map(|f| f.data_type()),
+            _ => None,
+        }
+    }
+
     fn holds_integer(dt: &DataType) -> bool {
         match dt {
             DataType::Struct(fields) => fields.iter().any(|f| holds_integer(f.data_type())),
             DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
                 holds_integer(f.data_type())
             }
+            DataType::Map(entries, _) => map_value(entries).is_some_and(holds_integer),
             other => other.is_integer(),
         }
     }
@@ -545,6 +551,14 @@ pub fn check_integral(records: &[Value], schema: &Schema) -> Result<(), FaucetEr
             ) => {
                 for item in items {
                     walk(item, f.data_type(), FieldPath::Item(&path))?;
+                }
+                Ok(())
+            }
+            (Value::Object(map), DataType::Map(entries, _)) => {
+                if let Some(dt) = map_value(entries).filter(|dt| holds_integer(dt)) {
+                    for (key, child) in map {
+                        walk(child, dt, FieldPath::Child(&path, key))?;
+                    }
                 }
                 Ok(())
             }
@@ -596,9 +610,9 @@ pub fn values_to_record_batch_inferred(records: &[Value]) -> Result<RecordBatch,
 /// dictionaries of `Utf8` / `LargeUtf8` values. A null dictionary value (key
 /// or value) renders `null` on both paths, for every value type.
 /// `Float32` and `Float16` values render through [`crate::fidelity::float32`]
-/// on both paths. A batch holding anything else (or a duplicate field
-/// name, or nesting deeper than 32 levels) is converted whole by writing it
-/// as JSON text with `arrow-json` (explicit nulls on) and parsing that text. The choice is made before any
+/// on both paths. A batch holding anything else, or nesting deeper than 32
+/// levels, is converted whole through `arrow-json` with explicit nulls.
+/// Duplicate field names in a JSON object schema are rejected. The choice is made before any
 /// value is rendered, so a batch is never converted by both, and the two
 /// produce the same values, key order, non-finite count and errors.
 pub fn record_batch_to_values(batch: &RecordBatch) -> Result<Vec<Value>, FaucetError> {
@@ -608,7 +622,43 @@ pub fn record_batch_to_values(batch: &RecordBatch) -> Result<Vec<Value>, FaucetE
     }
 }
 
+fn check_json_field_names(fields: &arrow::datatypes::Fields) -> Result<(), FaucetError> {
+    let mut seen = std::collections::HashSet::with_capacity(fields.len());
+    for field in fields {
+        if !seen.insert(field.name()) {
+            return Err(FaucetError::Transform(format!(
+                "Arrow: duplicate field name '{}'",
+                field.name()
+            )));
+        }
+        check_json_child_names(field.data_type())?;
+    }
+    Ok(())
+}
+
+fn check_json_child_names(dt: &DataType) -> Result<(), FaucetError> {
+    match dt {
+        DataType::Struct(fields) => check_json_field_names(fields),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _)
+        | DataType::RunEndEncoded(_, field) => check_json_child_names(field.data_type()),
+        DataType::Dictionary(_, values) => check_json_child_names(values),
+        DataType::Union(fields, _) => {
+            for (_, field) in fields.iter() {
+                check_json_child_names(field.data_type())?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn record_batch_to_values_json(batch: &RecordBatch) -> Result<Vec<Value>, FaucetError> {
+    check_json_field_names(batch.schema_ref().fields())?;
     let mut buf = Vec::with_capacity(batch.get_array_memory_size().min(JSON_HOP_PRESIZE_CAP));
     {
         let mut writer = arrow_json::writer::WriterBuilder::new()
@@ -961,6 +1011,40 @@ mod tests {
         }
         let floats = Schema::new(vec![Field::new("f", DataType::Float64, true)]);
         check_integral(&[json!({"f": 0.5})], &floats).unwrap();
+    }
+
+    #[test]
+    fn arrow_map_integer_values_must_be_whole() {
+        use arrow::datatypes::Fields;
+        let entries = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", DataType::Int64, true),
+            ])),
+            false,
+        ));
+        let map = Field::new("m", DataType::Map(entries, false), true);
+        let schema = Arc::new(Schema::new(vec![
+            map.clone(),
+            Field::new("s", DataType::Struct(Fields::from(vec![map])), true),
+        ]));
+        for (bad, path) in [
+            (json!({"m": {"key": 3.7}}), "m.key"),
+            (json!({"s": {"m": {"key": 3.7}}}), "s.m.key"),
+        ] {
+            let error = values_to_record_batch(&[bad], schema.clone()).unwrap_err();
+            assert!(error.to_string().contains(path), "{error}");
+        }
+        let batch = values_to_record_batch(
+            &[json!({"m": {"key": 3.0}, "s": {"m": {"key": null}}})],
+            schema,
+        )
+        .unwrap();
+        assert_eq!(
+            record_batch_to_values(&batch).unwrap(),
+            vec![json!({"m": {"key": 3}, "s": {"m": {"key": null}}})]
+        );
     }
 
     #[test]

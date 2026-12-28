@@ -229,6 +229,10 @@ sink:
 - **Fractional numbers** — the local JSON write path refuses a chunk if a fractional number targets a locked integer column, including inside structs and lists. The error gives the chunk row and field path.
 - **Explicit schema** — reserved; currently returns a `Config` error.
 
+Direct Arrow writes to a legacy local Parquet file must keep the same column
+names, order, and types for the life of that file, including after a checkpoint
+flush. A mismatched batch is refused before it can write data.
+
 > For a destination-managed, declarative response to a widening source schema (evolve / quarantine / fail policies), see the workspace **schema-drift** feature. The Parquet sink is schemaless from that feature's perspective (it reports no live destination schema), so a `schema:` policy is inert against it — the per-file re-inference described here is the Parquet-native mechanism.
 
 ## Rollover

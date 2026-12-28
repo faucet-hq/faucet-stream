@@ -49,6 +49,21 @@ pub struct MaskingOutcome {
     pub hits: Vec<MaskHit>,
 }
 
+#[cfg(feature = "arrow")]
+impl CompiledMasking {
+    pub(crate) fn checks_values(&self) -> bool {
+        self.rules.iter().any(|rule| rule.value_detector.is_some())
+    }
+
+    pub(crate) fn matches_string_rewrite(&self, name: &str, value: &Value) -> bool {
+        !value.is_null()
+            && first_match(value, name, self).is_some_and(|(rule, _)| match &rule.action {
+                MaskAction::Redact { mask } => mask.is_string(),
+                _ => true,
+            })
+    }
+}
+
 /// Apply the masking policy to one page. Pure: no metrics, no I/O, infallible.
 ///
 /// Each record is walked depth-first; for every field (including nested object
