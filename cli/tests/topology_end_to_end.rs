@@ -1129,8 +1129,14 @@ pipeline:
   nodes:
     s: {{ kind: source, ref: o }}
     w: {{ kind: sink, ref: out }}
+    stamp:
+      kind: transform
+      transforms:
+        - type: set
+          config: {{ values: {{ stamp: "${{now.date}}" }} }}
   edges:
-    - {{ from: s, to: w }}
+    - {{ from: s, to: stamp }}
+    - {{ from: stamp, to: w }}
 "#,
             csv = csv.display(),
             base = dir.path().display()
@@ -1150,10 +1156,47 @@ pipeline:
         dir.path().join("dt=2026-03-04/part.jsonl").exists(),
         "the clock must be substituted into the sink path"
     );
+    let output = fs::read_to_string(dir.path().join("dt=2026-03-04/part.jsonl")).unwrap();
+    let stamps: Vec<_> = output
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["stamp"].clone())
+        .collect();
+    assert!(!stamps.is_empty());
+    assert!(stamps.iter().all(|stamp| stamp == "2026-03-04"));
     assert!(
         !out_dir.exists(),
         "the literal `${{now.date}}` token must never reach the connector"
     );
+
+    let matrix_path = dir.path().join("matrix.yaml");
+    let matrix_output = dir.path().join("matrix.jsonl");
+    write(
+        &matrix_path,
+        &format!(
+            r#"version: 1
+pipeline:
+  source: {{ type: csv, config: {{ path: "{csv}" }} }}
+  sink: {{ type: jsonl, config: {{ path: "{output}" }} }}
+  transforms:
+    - type: set
+      config: {{ values: {{ stamp: "${{now.date}}" }} }}
+"#,
+            csv = csv.display(),
+            output = matrix_output.display()
+        ),
+    );
+    Command::cargo_bin("faucet")
+        .unwrap()
+        .args([
+            "run",
+            matrix_path.to_str().unwrap(),
+            "--clock",
+            "2026-03-04T00:00:00Z",
+        ])
+        .assert()
+        .success();
+    let matrix = fs::read_to_string(matrix_output).unwrap();
+    assert_eq!(output, matrix);
 }
 
 /// #456 M2 + #459: `validate` must never print a clean bill of health for a

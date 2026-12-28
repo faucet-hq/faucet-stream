@@ -224,8 +224,8 @@ matrix row, a topology node, a `vars:` value, or a block such as `masking:`,
 
 `${now.*}` tokens inject the current wall time into **source and sink config
 values** — and into a **`set` transform's values**, so a run can stamp a column
-with the run date (`set: { values: { run_date: "${now.date}" } }`, #568). Each
-invocation evaluates them once at run time:
+with the run date (`set: { values: { run_date: "${now.date}" } }`, #568). Matrix
+invocations and topology nodes use their configured run clock:
 
 | Token | Example output | Notes |
 |-------|---------------|-------|

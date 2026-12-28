@@ -1210,10 +1210,12 @@ async fn build_topology_inner(
                 NodeKind::Sink(sink)
             }
             NodeSpec::Transform { transforms } => {
-                for t in transforms {
+                let mut transforms = transforms.clone();
+                for t in &mut transforms {
+                    crate::executor::resolve_now_inplace(&mut t.config, clock)?;
                     crate::executor::reject_unresolved_backfill_tokens(&t.config, "transform")?;
                 }
-                let stages = compile_transforms(transforms)?;
+                let stages = compile_transforms(&transforms)?;
                 let compiled = stages
                     .iter()
                     .map(compile_stage)
