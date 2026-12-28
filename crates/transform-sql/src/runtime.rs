@@ -23,6 +23,7 @@ struct State {
     query: String,
     reloadables: Vec<Reloadable>,
     cached_schema: Option<SchemaRef>,
+    preserve_absence: bool,
     pages_seen: u64,
     aggregates: Option<bool>,
     warned: bool,
@@ -56,6 +57,7 @@ impl SqlTransform {
                 query: cfg.query.clone(),
                 reloadables,
                 cached_schema: None,
+                preserve_absence: preserves_absence(&cfg.query),
                 pages_seen: 0,
                 aggregates: None,
                 warned: false,
@@ -103,6 +105,7 @@ fn run_query_batches(st: &mut State, batch: RecordBatch) -> Result<Vec<RecordBat
     // more rows than that aborts the process (#372). `register_batch_chunked`
     // slices to <=2048 rows into one `batch` relation, so query semantics are
     // unchanged.
+    let limit = batch.num_rows().max(faucet_core::MAX_BATCH_SIZE);
     register_batch_chunked(st, batch)?;
 
     // First-page aggregation detection (now that `batch` exists).
@@ -123,11 +126,42 @@ fn run_query_batches(st: &mut State, batch: RecordBatch) -> Result<Vec<RecordBat
         .conn
         .prepare(&st.query)
         .map_err(|e| FaucetError::Transform(format!("sql transform: prepare: {e}")))?;
-    let batches: Vec<RecordBatch> = stmt
-        .query_arrow([])
-        .map_err(|e| FaucetError::Transform(format!("sql transform: execute: {e}")))?
-        .collect();
-    Ok(batches)
+    collect_output(
+        stmt.query_arrow([])
+            .map_err(|e| FaucetError::Transform(format!("sql transform: execute: {e}")))?,
+        limit,
+    )
+}
+
+fn collect_output(
+    batches: impl IntoIterator<Item = RecordBatch>,
+    limit: usize,
+) -> Result<Vec<RecordBatch>, FaucetError> {
+    let mut rows = 0usize;
+    let mut output = Vec::new();
+    for batch in batches {
+        rows = rows.saturating_add(batch.num_rows());
+        if rows > limit {
+            return Err(FaucetError::BudgetExceeded {
+                budget: "sql transform output rows".into(),
+                limit: limit as u64,
+                actual: rows as u64,
+            });
+        }
+        output.push(batch);
+    }
+    Ok(output)
+}
+
+fn preserves_absence(query: &str) -> bool {
+    let equality_keywords = ["distinct", "group", "union", "intersect", "except", "pivot"];
+    !query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|word| {
+            equality_keywords
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        })
 }
 
 fn execute_page(st: &mut State, mut records: Vec<Value>) -> Result<Vec<Value>, FaucetError> {
@@ -140,7 +174,7 @@ fn execute_page(st: &mut State, mut records: Vec<Value>) -> Result<Vec<Value>, F
     refuse_case_collisions(&inferred)?;
     let mut fresh = encode_empty_structs(inferred);
     let unmarked = fresh.clone();
-    let marked = mark_absent_fields(&mut records, &fresh);
+    let marked = st.preserve_absence && mark_absent_fields(&mut records, &fresh);
     if marked {
         let mut fields: Vec<_> = fresh.fields().iter().cloned().collect();
         fields.push(Arc::new(Field::new(ABSENT_MARKER, DataType::Utf8, true)));
@@ -159,6 +193,7 @@ fn execute_page(st: &mut State, mut records: Vec<Value>) -> Result<Vec<Value>, F
         Ok(b) => b,
         // The marker column changes `batch`'s shape, which a set operation
         // against another relation refuses: run the page without it (#862 M-013).
+        Err(e @ FaucetError::BudgetExceeded { .. }) => return Err(e),
         Err(_) if marked => {
             unmark_absent_fields(&mut records);
             marked = false;
@@ -308,6 +343,21 @@ mod tests {
     use crate::config::SqlTransformConfig;
     use faucet_core::stage::{apply_stages_to_page, compile_stage};
     use serde_json::json;
+
+    #[test]
+    fn result_collection_bounds_rows_across_batches() {
+        let input = [json!({"id": 1}), json!({"id": 2})];
+        let batch = json_to_record_batch(&input, infer_schema(&input).unwrap()).unwrap();
+        let error = collect_output([batch.clone(), batch], 3).unwrap_err();
+        assert!(matches!(
+            error,
+            FaucetError::BudgetExceeded {
+                limit: 3,
+                actual: 4,
+                ..
+            }
+        ));
+    }
 
     fn run(query: &str, rows: Vec<Value>) -> Vec<Value> {
         let cfg = SqlTransformConfig {

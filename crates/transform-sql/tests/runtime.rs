@@ -691,6 +691,24 @@ fn absent_keys_stay_absent_and_explicit_nulls_stay_null() {
     assert_eq!(out[1], json!({"id": 2, "tag": "x"}));
 }
 
+#[test]
+fn wildcard_grouping_and_distinct_ignore_sparse_row_provenance() {
+    let sparse = vec![json!({"v": null}), json!({}), json!({"v": 1})];
+    let grouped = run(
+        "SELECT *, COUNT(*) AS n FROM batch GROUP BY ALL ORDER BY v NULLS FIRST",
+        sparse.clone(),
+    );
+    assert_eq!(
+        grouped,
+        [json!({"v": null, "n": 2}), json!({"v": 1, "n": 1})]
+    );
+    let distinct = run(
+        "SELECT DISTINCT * FROM batch ORDER BY v NULLS FIRST",
+        sparse,
+    );
+    assert_eq!(distinct, [json!({"v": null}), json!({"v": 1})]);
+}
+
 /// #862 M-013: the absence marker never fails a set operation, leaks into a
 /// nested row, or overwrites a record's own key of that name.
 #[test]
