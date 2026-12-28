@@ -20,6 +20,7 @@ pub const SWAP_MARKER: &str = ".faucet-swap";
 pub const COMMIT_MARKER: &str = ".faucet-commit";
 const COMMIT_HEADER: &str = "#faucet-commit ";
 const MANIFEST_HEADER: &str = "#faucet-commit-v1";
+const COMPLETION_RECEIPT: &str = "overwrite-receipt";
 /// How long a peer's commit marker is treated as live.
 pub const COMMIT_LEASE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// Files moved or deleted at once when an overwrite run's files are moved
@@ -1418,6 +1419,10 @@ impl FileWriter {
 
     async fn begin_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
         let census = self.commit_census().await?;
+        if census.completed_token(self.overwrite_run.get().map(String::as_str)) {
+            self.cleanup_completed(&census, g).await?;
+            return Err(overwrite_metadata("this overwrite run already completed"));
+        }
         self.recover(census, g).await?;
         verify(g).await?;
         fenced(g, self.clear_swap()).await?;
@@ -1457,6 +1462,18 @@ impl FileWriter {
 
     async fn commit_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
         let census = self.commit_census().await?;
+        if census.completed.as_ref().is_some_and(|entry| entry.own) {
+            return self.cleanup_completed(&census, g).await;
+        }
+        let run = self.overwrite_run.get().map(String::as_str);
+        if census.completed_token(run) {
+            if self.backend.exists(Area::Swap, SWAP_MARKER).await? {
+                return Err(overwrite_metadata(
+                    "completed run has an unexpected swap marker",
+                ));
+            }
+            return Ok(());
+        }
         if census.markers.iter().any(|entry| entry.own) {
             return match self.recover(census, g).await? {
                 OwnMove::Finished => Ok(()),
@@ -1480,21 +1497,18 @@ impl FileWriter {
             written: Some(unix_secs()),
             names,
         };
-        let run = self.overwrite_run.get().map(String::as_str);
+        self.cleanup_completed(&census, g).await?;
         verify(g).await?;
         fenced(
             g,
             self.put_marker(COMMIT_MARKER, &marker.render(run, &self.template.name)?),
         )
         .await?;
-        let keep_ledger = census.ledger.is_some() || !census.markers.is_empty();
-        let result = self
-            .move_into_place(run, true, &marker, keep_ledger, g)
-            .await;
-        if result.is_err() {
+        if let Err(error) = self.publish_and_record(run, true, &marker, g).await {
             self.release_marker(marker, g).await;
+            return Err(error);
         }
-        result
+        self.drop_commit_area(run, true, g).await
     }
 
     async fn release_marker(&self, mut marker: CommitMarker, g: Option<&LockGuard>) {
@@ -1644,6 +1658,14 @@ impl FileWriter {
             .as_deref()
             .map(parse_ledger)
             .transpose()?;
+        let receipt = self
+            .backend
+            .read_side_file(COMPLETION_RECEIPT)
+            .await?
+            .as_deref()
+            .map(|text| CommitReceipt::parse(text, &self.template))
+            .transpose()?
+            .filter(|receipt| ledger.is_none_or(|seq| receipt.seq >= seq));
         let own = self.overwrite_run.get().map(String::as_str);
         let mut runs = vec![None];
         let mut tokens = HashSet::new();
@@ -1665,7 +1687,7 @@ impl FileWriter {
         let now = unix_secs();
         let mut markers = Vec::new();
         let mut sequences = HashSet::new();
-        sequences.extend(ledger);
+        let mut completed = None;
         for run in runs {
             let is_own = run.as_deref() == own;
             let text = if is_own {
@@ -1681,8 +1703,26 @@ impl FileWriter {
             if !sequences.insert(marker.seq) {
                 return Err(overwrite_metadata("conflicting commit sequence"));
             }
-            let live = !is_own && marker.owner_alive(now);
             marker.names.sort_unstable();
+            let run_identity = run.as_deref().unwrap_or("");
+            if let Some(receipt) = &receipt
+                && (receipt.seq == marker.seq || (run.is_some() && receipt.run == run_identity))
+            {
+                if receipt.run != run_identity
+                    || receipt.seq != marker.seq
+                    || receipt.names != marker.names
+                {
+                    return Err(overwrite_metadata(
+                        "completion receipt does not match commit marker",
+                    ));
+                }
+                completed = Some(CompletedCommit { run, own: is_own });
+                continue;
+            }
+            if ledger == Some(marker.seq) {
+                return Err(overwrite_metadata("conflicting commit sequence"));
+            }
+            let live = !is_own && marker.owner_alive(now);
             if !live && self.staged_names(run.as_deref(), is_own).await? != marker.names {
                 return Err(overwrite_metadata("manifest does not match staged files"));
             }
@@ -1694,7 +1734,30 @@ impl FileWriter {
             });
         }
         markers.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.marker.seq));
-        Ok(CommitCensus { ledger, markers })
+        if completed.is_none() && receipt.as_ref().is_some_and(|r| Some(r.seq) != ledger) {
+            return Err(overwrite_metadata(
+                "completion receipt has no matching commit marker",
+            ));
+        }
+        Ok(CommitCensus {
+            ledger: receipt.as_ref().map(|r| r.seq).or(ledger),
+            receipt,
+            completed,
+            markers,
+        })
+    }
+
+    async fn cleanup_completed(
+        &self,
+        census: &CommitCensus,
+        g: Option<&LockGuard>,
+    ) -> Result<(), FaucetError> {
+        if let Some((entry, receipt)) = census.completed.as_ref().zip(census.receipt.as_ref()) {
+            self.record_completion(receipt, g).await?;
+            self.drop_commit_area(entry.run.as_deref(), entry.own, g)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn recover(
@@ -1702,8 +1765,13 @@ impl FileWriter {
         census: CommitCensus,
         g: Option<&LockGuard>,
     ) -> Result<OwnMove, FaucetError> {
+        self.cleanup_completed(&census, g).await?;
         let mut last = census.ledger;
-        let mut own = OwnMove::None;
+        let mut own = if census.completed.as_ref().is_some_and(|entry| entry.own) {
+            OwnMove::Finished
+        } else {
+            OwnMove::None
+        };
         let blocked_by_live = census.markers.first().is_some_and(|entry| entry.live);
         for entry in census.markers {
             if entry.live {
@@ -1721,8 +1789,9 @@ impl FileWriter {
                     return Err(overwrite_metadata("a newer overwrite is still pending"));
                 }
             } else {
-                self.move_into_place(run, entry.own, &entry.marker, true, g)
+                self.publish_and_record(run, entry.own, &entry.marker, g)
                     .await?;
+                self.drop_commit_area(run, entry.own, g).await?;
                 last = Some(seq);
                 if entry.own {
                     own = OwnMove::Finished;
@@ -1732,12 +1801,11 @@ impl FileWriter {
         Ok(own)
     }
 
-    async fn move_into_place(
+    async fn publish_and_record(
         &self,
         run: Option<&str>,
         own: bool,
         marker: &CommitMarker,
-        keep_ledger: bool,
         g: Option<&LockGuard>,
     ) -> Result<(), FaucetError> {
         let stale = self.unlisted_destination(&marker.names).await?;
@@ -1759,11 +1827,31 @@ impl FileWriter {
         fenced(g, self.delete_all(Area::Destination, stale)).await?;
         verify(g).await?;
         fenced(g, self.backend.sync_destination()).await?;
-        if keep_ledger {
-            verify(g).await?;
-            fenced(g, self.backend.write_commit_record(&marker.seq.to_string())).await?;
-        }
-        self.drop_commit_area(run, own, g).await
+        let receipt = CommitReceipt {
+            version: 1,
+            seq: marker.seq,
+            run: run.unwrap_or("").to_owned(),
+            template: self.template.name.clone(),
+            names: marker.names.clone(),
+        };
+        self.record_completion(&receipt, g).await
+    }
+
+    async fn record_completion(
+        &self,
+        receipt: &CommitReceipt,
+        g: Option<&LockGuard>,
+    ) -> Result<(), FaucetError> {
+        let text = serde_json::to_string(receipt)
+            .map_err(|_| overwrite_metadata("could not encode completion receipt"))?;
+        verify(g).await?;
+        fenced(g, self.backend.write_side_file(COMPLETION_RECEIPT, &text)).await?;
+        verify(g).await?;
+        fenced(
+            g,
+            self.backend.write_commit_record(&receipt.seq.to_string()),
+        )
+        .await
     }
 
     async fn drop_commit_area(
@@ -1856,12 +1944,56 @@ struct PendingCommit {
     live: bool,
 }
 
+struct CompletedCommit {
+    run: Option<String>,
+    own: bool,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct CommitReceipt {
+    version: u8,
+    seq: u128,
+    run: String,
+    template: String,
+    names: Vec<String>,
+}
+
+impl CommitReceipt {
+    fn parse(text: &str, template: &NameTemplate) -> Result<Self, FaucetError> {
+        let receipt: Self = serde_json::from_str(text)
+            .map_err(|_| overwrite_metadata("invalid completion receipt"))?;
+        if receipt.version != 1
+            || receipt.template != template.name
+            || (!receipt.run.is_empty()
+                && !faucet_core::idempotency::is_overwrite_run_token(&receipt.run))
+        {
+            return Err(overwrite_metadata("invalid completion receipt"));
+        }
+        validate_names(template, &receipt.names)?;
+        if !receipt.names.is_sorted() {
+            return Err(overwrite_metadata("unsorted completion receipt manifest"));
+        }
+        Ok(receipt)
+    }
+}
+
 struct CommitCensus {
     ledger: Option<u128>,
+    receipt: Option<CommitReceipt>,
+    completed: Option<CompletedCommit>,
     markers: Vec<PendingCommit>,
 }
 
 impl CommitCensus {
+    fn completed_token(&self, run: Option<&str>) -> bool {
+        run.is_some()
+            && self
+                .receipt
+                .as_ref()
+                .is_some_and(|r| Some(r.run.as_str()) == run)
+    }
+
     fn next_seq(&self) -> Result<u128, FaucetError> {
         let floor = self
             .markers

@@ -2677,6 +2677,166 @@ async fn invalid_recovery_census_blocks_all_file_mutations() {
 }
 
 #[tokio::test]
+async fn overwrite_receipt_recovers_interrupted_cleanup() {
+    for recover_by_peer in [false, true] {
+        let mem = Arc::new(Mem::default());
+        let run = |token: &str| {
+            let writer = overwrite_remote(&mem);
+            writer.join_overwrite_run(token).unwrap();
+            writer
+        };
+        let token = "67000000abcdef";
+        let next_token = "67000000fedcba";
+        let writer = run(token);
+        let template = writer.template();
+        let area = format!("pre/d/{}", template.swap_run_dir_name(Some(token)));
+        let marker = format!("{area}/{COMMIT_MARKER}");
+        let ledger_dir = template.commit_ledger_dir_name();
+        let ledger = format!("pre/d/{ledger_dir}/last");
+        let receipt_key = format!("pre/d/{ledger_dir}/{COMPLETION_RECEIPT}");
+        writer.begin_overwrite().await.unwrap();
+        writer.write_rows(&rows(1)).await.unwrap();
+        writer.flush().await.unwrap();
+
+        *mem.fail_delete_key.lock().unwrap() = Some(marker.clone());
+        let err = run(token).commit_overwrite().await.unwrap_err();
+        assert!(matches!(err, FaucetError::Sink(e) if e.contains("delete")));
+        let receipt = CommitReceipt::parse(&mem.text(&receipt_key), template).unwrap();
+        assert_eq!(parse_ledger(&mem.text(&ledger)).unwrap(), receipt.seq);
+        assert_eq!(receipt.run, token);
+        assert_eq!(receipt.names, ["part-00001.jsonl"]);
+        assert!(mem.keys().contains(&marker));
+        assert!(!mem.keys().contains(&format!("{area}/{SWAP_MARKER}")));
+
+        let before = recovery_evidence(&mem);
+        assert_eq!(before["pre/d/part-00001.jsonl"], b"{\"i\":0}\n");
+        let next = run(next_token);
+        let err = next.begin_overwrite().await.unwrap_err();
+        assert!(matches!(err, FaucetError::Sink(e) if e.contains("delete")));
+        assert_eq!(recovery_evidence(&mem), before);
+        *mem.fail_delete_key.lock().unwrap() = None;
+
+        if recover_by_peer {
+            next.begin_overwrite().await.unwrap();
+        }
+        run(token).commit_overwrite().await.unwrap();
+        run(token).commit_overwrite().await.unwrap();
+        let err = run(token).begin_overwrite().await.unwrap_err();
+        assert!(matches!(err, FaucetError::Sink(e) if e.contains("already completed")));
+        assert!(!mem.keys().contains(&marker));
+        assert_eq!(mem.renames.load(SeqCst), 1);
+        assert_eq!(mem.text("pre/d/part-00001.jsonl"), "{\"i\":0}\n");
+        assert_eq!(mem.text(&ledger).as_bytes(), before[&ledger]);
+
+        if !recover_by_peer {
+            next.begin_overwrite().await.unwrap();
+        }
+        next.write_rows(&[json!({"next": true})]).await.unwrap();
+        next.flush().await.unwrap();
+        next.commit_overwrite().await.unwrap();
+        assert_eq!(mem.text("pre/d/part-00001.jsonl"), "{\"next\":true}\n");
+        assert!(parse_ledger(&mem.text(&ledger)).unwrap() > receipt.seq);
+        assert!(run(token).commit_overwrite().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn overwrite_receipt_is_confirmed_before_peer_cleanup() {
+    let mem = Arc::new(Mem::default());
+    let first = overwrite_remote(&mem);
+    let peer = overwrite_remote(&mem);
+    peer.join_overwrite_run("67000000fedcba").unwrap();
+    let template = first.template();
+    let area = format!("pre/d/{}", template.swap_dir_name());
+    let swap = format!("{area}/{SWAP_MARKER}");
+    let marker = format!("{area}/{COMMIT_MARKER}");
+    let ledger_dir = template.commit_ledger_dir_name();
+    let ledger = format!("pre/d/{ledger_dir}/last");
+    let receipt = format!("pre/d/{ledger_dir}/{COMPLETION_RECEIPT}");
+
+    first.begin_overwrite().await.unwrap();
+    first.write_rows(&rows(1)).await.unwrap();
+    first.flush().await.unwrap();
+    *mem.fail_after_upload_key.lock().unwrap() = Some(receipt.clone());
+    let err = first.commit_overwrite().await.unwrap_err();
+    assert!(matches!(err, FaucetError::Sink(e) if e.contains("not acknowledged")));
+    let before = recovery_evidence(&mem);
+    assert!(before.contains_key(&receipt));
+    assert!(before.contains_key(&marker));
+    assert!(before.contains_key(&swap));
+    assert!(!before.contains_key(&ledger));
+    assert!(peer.begin_overwrite().await.is_err());
+    assert_eq!(recovery_evidence(&mem), before);
+
+    *mem.fail_after_upload_key.lock().unwrap() = None;
+    *mem.fail_delete_key.lock().unwrap() = Some(marker.clone());
+    assert!(peer.begin_overwrite().await.is_err());
+    let after = recovery_evidence(&mem);
+    assert!(after.contains_key(&ledger));
+    assert!(after.contains_key(&marker));
+    assert!(!after.contains_key(&swap));
+    assert_eq!(after[&receipt], before[&receipt]);
+
+    *mem.fail_delete_key.lock().unwrap() = None;
+    peer.begin_overwrite().await.unwrap();
+    assert!(!mem.keys().contains(&marker));
+    assert!(first.commit_overwrite().await.is_err());
+    assert_eq!(mem.renames.load(SeqCst), 1);
+    assert_eq!(mem.text("pre/d/part-00001.jsonl"), "{\"i\":0}\n");
+}
+
+#[tokio::test]
+async fn overwrite_receipt_ahead_of_numeric_ledger_is_reconciled_before_next_commit() {
+    let mem = Arc::new(Mem::default());
+    let open = |token: &str| {
+        let writer = overwrite_remote(&mem);
+        writer.join_overwrite_run(token).unwrap();
+        writer
+    };
+    let first = open("67000000abcdef");
+    let next = open("67000000fedcba");
+    let ledger_dir = first.template().commit_ledger_dir_name();
+    let ledger = format!("pre/d/{ledger_dir}/last");
+    let receipt_key = format!("pre/d/{ledger_dir}/{COMPLETION_RECEIPT}");
+    let marker = format!(
+        "pre/d/{}/{COMMIT_MARKER}",
+        first.template().swap_run_dir_name(Some("67000000abcdef"))
+    );
+    first.begin_overwrite().await.unwrap();
+    next.begin_overwrite().await.unwrap();
+    first.write_rows(&rows(1)).await.unwrap();
+    first.flush().await.unwrap();
+    next.write_rows(&[json!({"next": true})]).await.unwrap();
+    next.flush().await.unwrap();
+    mem.objects
+        .lock()
+        .unwrap()
+        .insert(ledger.clone(), b"10".to_vec());
+    *mem.fail_key.lock().unwrap() = Some(ledger.clone());
+    assert!(first.commit_overwrite().await.is_err());
+    assert_eq!(mem.text(&ledger), "10");
+    let receipt = CommitReceipt::parse(&mem.text(&receipt_key), first.template()).unwrap();
+    assert!(receipt.seq > 10);
+    assert!(mem.keys().contains(&marker));
+    assert_eq!(mem.text("pre/d/part-00001.jsonl"), "{\"i\":0}\n");
+
+    *mem.fail_key.lock().unwrap() = None;
+    next.commit_overwrite().await.unwrap();
+    assert!(!mem.keys().contains(&marker));
+    assert_eq!(mem.renames.load(SeqCst), 2);
+    assert_eq!(mem.text("pre/d/part-00001.jsonl"), "{\"next\":true}\n");
+    assert!(parse_ledger(&mem.text(&ledger)).unwrap() > receipt.seq);
+
+    mem.objects
+        .lock()
+        .unwrap()
+        .insert(receipt_key, serde_json::to_vec(&receipt).unwrap());
+    assert!(first.commit_overwrite().await.is_err());
+    first.begin_overwrite().await.unwrap();
+    assert_eq!(mem.text("pre/d/part-00001.jsonl"), "{\"next\":true}\n");
+}
+
+#[tokio::test]
 async fn overwrite_recovery_accepts_explicit_empty_and_escaped_names() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = jsonl();

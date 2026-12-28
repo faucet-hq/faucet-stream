@@ -190,11 +190,14 @@ The CLI uses separate begin, write and commit instances with a shared run
 token. Each token has its own staging directory. Library callers without a
 token share the untokened staging directory and must serialize their runs.
 
-Recovery checks commit markers, staging and the last-commit ledger before
-moving or pruning files. A recorded commit can be replayed when its staged
-files are intact. A partially consumed staging area or a corrupt marker or
-ledger returns a sink error. Preserve the destination and staging for
-reconciliation. Quiesce older writers before upgrading a shared output.
+Recovery checks commit markers, receipts, staging and the numeric last-commit
+ledger before moving or pruning files. Once the destination is synced, a
+completion receipt lets recovery finish cleanup without repeating the moves.
+The latest tokened commit can be retried after cleanup. Missing staged files
+without a matching receipt, corrupt metadata and ambiguous commit order
+return a sink error. Preserve the destination and staging for reconciliation.
+Use upgraded writers to recover interrupted commits during a mixed-version
+rollout.
 
 ## Other behaviour
 

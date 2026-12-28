@@ -169,7 +169,22 @@ async fn another_runs_interrupted_overwrite_is_finished_by_the_next_run() {
             .collect();
         let mut kept = kept;
         kept.sort();
-        assert_eq!(kept, [".execution-fence", "last"]);
+        assert_eq!(kept, [".execution-fence", "last", "overwrite-receipt"]);
+        assert_eq!(std::fs::read_to_string(ledger.join("last")).unwrap(), "7");
+        let receipt: faucet_core::Value = faucet_core::serde_json::from_slice(
+            &std::fs::read(ledger.join("overwrite-receipt")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            receipt,
+            json!({
+                "version": 1,
+                "seq": 7,
+                "run": crashed.as_deref().unwrap_or(""),
+                "template": "o-{part}.jsonl",
+                "names": ["o-00001.jsonl", "o-00002.jsonl"],
+            })
+        );
     }
 }
 

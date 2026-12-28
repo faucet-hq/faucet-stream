@@ -436,11 +436,15 @@ File sinks preserve other runs' uncommitted staging, including the untokened
 area. An old token alone gives no evidence that its staging is safe to delete.
 Recovery can finish a recorded move when every manifest entry is still staged
 and the commit ledger permits replay. A stopped peer becomes eligible after
-it releases its marker or the marker's one-hour lease expires. Missing or
-extra staged files, corrupt metadata and ambiguous order stop recovery and
-leave both staging and destination files available for reconciliation.
-`faucet status --probe` reports leftover staging as `present`. Quiesce older
-file writers before upgrading a shared destination. Library callers that drive the lifecycle without a token keep the single
+it releases its marker or the marker's one-hour lease expires. After syncing
+the destination, the writer saves a completion receipt before updating the
+numeric commit ledger. A matching receipt lets recovery finish cleanup
+without republishing. The latest tokened commit can be retried after cleanup.
+Missing or extra staged files without a matching receipt, corrupt metadata
+and ambiguous order stop recovery and preserve the remaining evidence.
+`faucet status --probe` reports leftover staging as `present`. Use upgraded
+writers to recover interrupted commits during a mixed-version rollout.
+Library callers that drive the lifecycle without a token keep the single
 `<table>__faucet_ovw` name and its old behaviour: concurrent runs share it.
 
 ### Supported sinks & mechanism

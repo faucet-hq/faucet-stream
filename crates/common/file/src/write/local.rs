@@ -738,6 +738,20 @@ impl StorageBackend for LocalBackend {
         let dir = self.swap_run_dir(run)?;
         self.fs(move || {
             check_swap_directory(&dir)?;
+            match std::fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {
+                    remove_durable_file(&dir.join(super::SWAP_MARKER), sync_existing_ancestor)?;
+                }
+                Ok(_) => {
+                    return Err(io_err(
+                        "removing an overwrite swap area",
+                        &dir,
+                        std::io::ErrorKind::NotADirectory.into(),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err("reading an overwrite swap area", &dir, e)),
+            }
             remove_swap_directory(&dir, sync_directory)
         })
         .await

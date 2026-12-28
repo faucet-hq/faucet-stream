@@ -626,10 +626,13 @@ impl StorageBackend for RemoteBackend {
 
     async fn drop_swap_run(&self, run: Option<&str>) -> Result<(), FaucetError> {
         let prefix = self.run_prefix(run);
-        let keys = self.client.list(&prefix).await?;
+        let marker = format!("{prefix}{}", super::COMMIT_MARKER);
+        let mut keys = self.client.list(&prefix).await?;
+        keys.retain(|key| key != &marker);
         if !keys.is_empty() {
             self.client.delete_many(&keys).await?;
         }
+        self.client.delete(&marker).await?;
         self.client
             .remove_empty_dir(prefix.trim_end_matches('/'))
             .await
@@ -971,7 +974,9 @@ pub(crate) mod tests {
         pub objects: Mutex<BTreeMap<String, Vec<u8>>>,
         pub fail_upload: AtomicBool,
         pub fail_download_key: Mutex<Option<String>>,
+        pub fail_delete_key: Mutex<Option<String>>,
         pub fail_key: Mutex<Option<String>>,
+        pub fail_after_upload_key: Mutex<Option<String>>,
         pub fail_rename_key: Mutex<Option<String>>,
         pub panic_key: Mutex<Option<String>>,
         pub delay_ms: std::sync::atomic::AtomicU64,
@@ -1064,9 +1069,17 @@ pub(crate) mod tests {
             self.slow(key).await?;
             let body = std::fs::read(from).map_err(io)?;
             self.objects.lock().unwrap().insert(key.to_string(), body);
+            if self.fail_after_upload_key.lock().unwrap().as_deref() == Some(key) {
+                return Err(FaucetError::Sink(format!(
+                    "upload of {key} was not acknowledged"
+                )));
+            }
             Ok(())
         }
         async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+            if self.fail_delete_key.lock().unwrap().as_deref() == Some(key) {
+                return Err(FaucetError::Sink(format!("delete of {key} refused")));
+            }
             self.objects.lock().unwrap().remove(key);
             Ok(())
         }

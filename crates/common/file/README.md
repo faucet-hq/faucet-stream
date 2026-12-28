@@ -137,11 +137,15 @@ versioned `.faucet-commit` manifest before moving files. The manifest records
 the run and exact filenames, including line breaks and an explicit zero-file
 commit. Recovery checks the ledger, markers and eligible staged sets before
 moving or pruning files. Both legacy marker formats are readable when their
-names unambiguously describe intact staging. If any required staged file is
-missing, recovery returns a sink error and preserves the remaining files
-and metadata for reconciliation. Readers can see individual files move
-during publication. Quiesce old writers before using the new format on a
-shared destination.
+names unambiguously describe intact staging. After the destination is synced,
+the backend writes a completion receipt followed by the numeric ledger entry.
+A matching receipt lets recovery finish staging cleanup even if promotion
+consumed staged files. The latest tokened commit can also be retried after
+cleanup. Without a matching receipt, missing staged files stop recovery and
+preserve the remaining evidence. Backends with default side-file hooks
+retain numeric-ledger recovery. Readers can see individual files move during
+publication. During a mixed-version rollout, use receipt-aware writers to
+recover interrupted commits.
 
 A tokened overwrite leaves other runs' uncommitted staging in place,
 including the untokened area and areas with old tokens. Age alone gives no
