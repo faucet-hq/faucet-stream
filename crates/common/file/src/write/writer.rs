@@ -1413,18 +1413,13 @@ impl FileWriter {
         result
     }
 
-    fn begin_locked<'a>(
-        &'a self,
-        g: Option<&'a LockGuard>,
-    ) -> impl Future<Output = Result<(), FaucetError>> + Send + 'a {
-        async move {
-            let census = self.commit_census().await?;
-            self.recover(census, g).await?;
-            verify(g).await?;
-            fenced(g, self.clear_swap()).await?;
-            fenced(g, self.backend.prepare(Area::Swap)).await?;
-            fenced(g, self.put_marker(SWAP_MARKER, "")).await
-        }
+    async fn begin_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
+        let census = self.commit_census().await?;
+        self.recover(census, g).await?;
+        verify(g).await?;
+        fenced(g, self.clear_swap()).await?;
+        fenced(g, self.backend.prepare(Area::Swap)).await?;
+        fenced(g, self.put_marker(SWAP_MARKER, "")).await
     }
 
     /// Publish the validated staged files, then remove stale output and staging.
@@ -1457,51 +1452,46 @@ impl FileWriter {
         result
     }
 
-    fn commit_locked<'a>(
-        &'a self,
-        g: Option<&'a LockGuard>,
-    ) -> impl Future<Output = Result<(), FaucetError>> + Send + 'a {
-        async move {
-            let census = self.commit_census().await?;
-            if census.markers.iter().any(|entry| entry.own) {
-                return match self.recover(census, g).await? {
-                    OwnMove::Finished => Ok(()),
-                    OwnMove::Superseded => Err(overwrite_metadata(
-                        "a later overwrite finished; this run's staged files were discarded",
-                    )),
-                    OwnMove::None => Err(overwrite_metadata("this run's commit is still pending")),
-                };
-            }
-            if !self.backend.exists(Area::Swap, SWAP_MARKER).await? {
-                return Err(FaucetError::Sink(format!(
-                    "file sink: overwrite swap area '{}' is missing, so there is nothing to move \
-                 into place; the destination is unchanged",
-                    self.backend.describe(Area::Swap, "")
-                )));
-            }
-            let names = self.staged_names(None, true).await?;
-            let seq = census.next_seq()?;
-            let marker = CommitMarker {
-                seq,
-                written: Some(unix_secs()),
-                names,
+    async fn commit_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
+        let census = self.commit_census().await?;
+        if census.markers.iter().any(|entry| entry.own) {
+            return match self.recover(census, g).await? {
+                OwnMove::Finished => Ok(()),
+                OwnMove::Superseded => Err(overwrite_metadata(
+                    "a later overwrite finished; this run's staged files were discarded",
+                )),
+                OwnMove::None => Err(overwrite_metadata("this run's commit is still pending")),
             };
-            let run = self.overwrite_run.get().map(String::as_str);
-            verify(g).await?;
-            fenced(
-                g,
-                self.put_marker(COMMIT_MARKER, &marker.render(run, &self.template.name)?),
-            )
-            .await?;
-            let keep_ledger = census.ledger.is_some() || !census.markers.is_empty();
-            let result = self
-                .move_into_place(run, true, &marker, keep_ledger, g)
-                .await;
-            if result.is_err() {
-                self.release_marker(marker, g).await;
-            }
-            result
         }
+        if !self.backend.exists(Area::Swap, SWAP_MARKER).await? {
+            return Err(FaucetError::Sink(format!(
+                "file sink: overwrite swap area '{}' is missing, so there is nothing to move \
+             into place; the destination is unchanged",
+                self.backend.describe(Area::Swap, "")
+            )));
+        }
+        let names = self.staged_names(None, true).await?;
+        let seq = census.next_seq()?;
+        let marker = CommitMarker {
+            seq,
+            written: Some(unix_secs()),
+            names,
+        };
+        let run = self.overwrite_run.get().map(String::as_str);
+        verify(g).await?;
+        fenced(
+            g,
+            self.put_marker(COMMIT_MARKER, &marker.render(run, &self.template.name)?),
+        )
+        .await?;
+        let keep_ledger = census.ledger.is_some() || !census.markers.is_empty();
+        let result = self
+            .move_into_place(run, true, &marker, keep_ledger, g)
+            .await;
+        if result.is_err() {
+            self.release_marker(marker, g).await;
+        }
+        result
     }
 
     async fn release_marker(&self, mut marker: CommitMarker, g: Option<&LockGuard>) {
@@ -1548,22 +1538,17 @@ impl FileWriter {
         result
     }
 
-    fn abort_locked<'a>(
-        &'a self,
-        g: Option<&'a LockGuard>,
-    ) -> impl Future<Output = Result<(), FaucetError>> + Send + 'a {
-        async move {
-            let census = self.commit_census().await?;
-            if self.recover(census, g).await? == OwnMove::None {
-                verify(g).await?;
-                fenced(g, async {
-                    self.backend.cancel().await;
-                    self.clear_swap().await
-                })
-                .await?;
-            }
-            Ok(())
+    async fn abort_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
+        let census = self.commit_census().await?;
+        if self.recover(census, g).await? == OwnMove::None {
+            verify(g).await?;
+            fenced(g, async {
+                self.backend.cancel().await;
+                self.clear_swap().await
+            })
+            .await?;
         }
+        Ok(())
     }
 
     /// Whether an overwrite swap area exists right now: this run's own; or,

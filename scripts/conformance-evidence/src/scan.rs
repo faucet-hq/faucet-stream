@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Block, Expr, Item, Lit, Meta, Pat, Path, Stmt, Token, UseTree};
+use syn::{Attribute, Block, Expr, Item, Lit, Pat, Path, Stmt, Token, UseTree};
+use syn::{Meta as AttributeMeta, MetaList as AttributeList};
 
 const SDK: &str = "faucet_conformance";
 
@@ -32,7 +33,7 @@ pub fn calls(
     }
 }
 
-fn arguments(list: &syn::MetaList) -> syn::Result<Punctuated<Meta, Token![,]>> {
+fn arguments(list: &AttributeList) -> syn::Result<Punctuated<AttributeMeta, Token![,]>> {
     Punctuated::parse_terminated.parse2(list.tokens.clone())
 }
 
@@ -52,21 +53,21 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    fn predicate(&self, meta: &Meta) -> syn::Result<bool> {
+    fn predicate(&self, meta: &AttributeMeta) -> syn::Result<bool> {
         match meta {
-            Meta::Path(path) if path.is_ident("true") => return Ok(true),
-            Meta::Path(path) if path.is_ident("false") => return Ok(false),
-            Meta::Path(path) if path.is_ident("unix") || path.is_ident("windows") => {
+            AttributeMeta::Path(path) if path.is_ident("true") => return Ok(true),
+            AttributeMeta::Path(path) if path.is_ident("false") => return Ok(false),
+            AttributeMeta::Path(path) if path.is_ident("unix") || path.is_ident("windows") => {
                 return Ok(self.cfg.contains_key(&path.segments[0].ident.to_string()));
             }
-            Meta::Path(path) => {
+            AttributeMeta::Path(path) => {
                 if let Some(key) = path.get_ident()
                     && self.cfg.contains_key(&key.to_string())
                 {
                     return Ok(true);
                 }
             }
-            Meta::NameValue(pair) => {
+            AttributeMeta::NameValue(pair) => {
                 if let Expr::Lit(expr) = &pair.value
                     && let Lit::Str(value) = &expr.lit
                     && let Some(key) = pair.path.get_ident()
@@ -79,7 +80,7 @@ impl Scan<'_> {
                     }
                 }
             }
-            Meta::List(list) => {
+            AttributeMeta::List(list) => {
                 let args = arguments(list)?;
                 if list.path.is_ident("not") && args.len() == 1 {
                     return self.predicate(&args[0]).map(|result| !result);
@@ -104,8 +105,8 @@ impl Scan<'_> {
         ))
     }
 
-    fn attribute(&self, meta: &Meta, result: &mut Attributes) -> syn::Result<()> {
-        if let Meta::List(list) = meta {
+    fn attribute(&self, meta: &AttributeMeta, result: &mut Attributes) -> syn::Result<()> {
+        if let AttributeMeta::List(list) = meta {
             if list.path.is_ident("cfg") {
                 result.enabled &= self.predicate(&syn::parse2(list.tokens.clone())?)?;
             } else if list.path.is_ident("cfg_attr") {

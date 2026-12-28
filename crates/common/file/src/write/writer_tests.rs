@@ -1852,7 +1852,13 @@ mod in_place {
         let compact = (FileFormat::JsonLines, false);
         let pretty = (FileFormat::JsonLines, true);
         let raw = (FileFormat::RawText, false);
-        let cases: &[(_, &[u8], Option<&[u8]>, &[u8])] = &[
+        type AppendCase = (
+            (FileFormat, bool),
+            &'static [u8],
+            Option<&'static [u8]>,
+            &'static [u8],
+        );
+        let cases: &[AppendCase] = &[
             (compact, b"", Some(b""), b"42\n"),
             (compact, b"7\n42", Some(b"7\n42\n"), b"42\n"),
             (
@@ -2545,34 +2551,35 @@ async fn invalid_recovery_census_blocks_all_file_mutations() {
         w.join_overwrite_run(own).unwrap();
         let t = w.template();
         let base = "pre/d";
-        let mut objects = mem.objects.lock().unwrap();
-        objects.insert(format!("{base}/part-00002.jsonl"), b"old2".to_vec());
-        for (run, marker) in [(own, own_marker), (peer, peer_marker)] {
-            let area = t.swap_run_dir_name(Some(run));
-            objects.insert(
-                format!("{base}/{area}/part-00001.jsonl"),
-                b"staged".to_vec(),
-            );
-            objects.insert(format!("{base}/{area}/{SWAP_MARKER}"), Vec::new());
-            if let Some(marker) = marker {
+        {
+            let mut objects = mem.objects.lock().unwrap();
+            objects.insert(format!("{base}/part-00002.jsonl"), b"old2".to_vec());
+            for (run, marker) in [(own, own_marker), (peer, peer_marker)] {
+                let area = t.swap_run_dir_name(Some(run));
                 objects.insert(
-                    format!("{base}/{area}/{COMMIT_MARKER}"),
-                    marker.as_bytes().to_vec(),
+                    format!("{base}/{area}/part-00001.jsonl"),
+                    b"staged".to_vec(),
+                );
+                objects.insert(format!("{base}/{area}/{SWAP_MARKER}"), Vec::new());
+                if let Some(marker) = marker {
+                    objects.insert(
+                        format!("{base}/{area}/{COMMIT_MARKER}"),
+                        marker.as_bytes().to_vec(),
+                    );
+                }
+                if run == peer
+                    && let Some(extra) = extra
+                {
+                    objects.insert(format!("{base}/{area}/{extra}"), b"extra".to_vec());
+                }
+            }
+            if let Some(ledger) = ledger {
+                objects.insert(
+                    format!("{base}/{}/last", t.commit_ledger_dir_name()),
+                    ledger.as_bytes().to_vec(),
                 );
             }
-            if run == peer
-                && let Some(extra) = extra
-            {
-                objects.insert(format!("{base}/{area}/{extra}"), b"extra".to_vec());
-            }
         }
-        if let Some(ledger) = ledger {
-            objects.insert(
-                format!("{base}/{}/last", t.commit_ledger_dir_name()),
-                ledger.as_bytes().to_vec(),
-            );
-        }
-        drop(objects);
         let before = recovery_evidence(&mem);
         let err = w.commit_overwrite().await.unwrap_err();
         assert!(
