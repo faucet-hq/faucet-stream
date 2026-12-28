@@ -744,11 +744,17 @@ mod tests {
             let eng = t.engine.lock().unwrap();
             let mut inst = eng.new_page_instance().unwrap();
             let r = inst.run(br#"{"a":1}"#).unwrap();
-            assert!(matches!(r.outcome, Outcome::Emit(_)));
+            assert!(matches!(r.outcome, Outcome::Error(ref msg) if msg.contains("free failed")));
             assert!(inst.trapped(), "a trap in free marks the instance");
         }
-        let out = t.run_page(vec![json!({"a": 1}), json!({"b": 2})]).unwrap();
-        assert_eq!(out, vec![json!({"a": 1}), json!({"b": 2})]);
+        let err = t.run_page(vec![json!({"a": 1})]).unwrap_err();
+        assert!(err.to_string().contains("free failed"), "{err}");
+        let (t, _f) = build(&free_traps, |cfg| cfg.on_error = WasmOnError::Skip);
+        assert!(
+            t.run_page(vec![json!({"a": 1}), json!({"b": 2})])
+                .unwrap()
+                .is_empty()
+        );
 
         let error_ptr_traps = format!(
             r#"(module {PREAMBLE}
@@ -760,8 +766,33 @@ mod tests {
         let eng = t.engine.lock().unwrap();
         let mut inst = eng.new_page_instance().unwrap();
         let r = inst.run(br#"{"a":1}"#).unwrap();
-        assert!(matches!(r.outcome, Outcome::Error(_)));
+        assert!(matches!(r.outcome, Outcome::Error(ref msg) if msg.contains("error_ptr failed")));
         assert!(inst.trapped(), "a trap in error_ptr marks the instance");
+    }
+
+    #[test]
+    fn in_place_output_releases_the_original_allocation_once() {
+        let wat = format!(
+            r#"(module {PREAMBLE}
+            (global $frees (mut i32) (i32.const 0))
+            (func (export "free") (param i32) (param $len i32)
+                (if (i32.ne (local.get $len) (i32.const 7)) (then unreachable))
+                (global.set $frees (i32.add (global.get $frees) (i32.const 1))))
+            (func (export "transform") (param $ptr i32) (param i32) (result i64)
+                (if (i32.ne
+                    (global.get $frees)
+                    (i32.div_u (i32.sub (local.get $ptr) (i32.const 1024)) (i32.const 7)))
+                    (then unreachable))
+                (i32.store16 (local.get $ptr) (i32.const 0x7d7b))
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.const 2))))"#
+        );
+        let (transform, _file) = build(&wat, |_| {});
+        let output = transform
+            .run_page(vec![json!({"a": 1}), json!({"b": 2})])
+            .unwrap();
+        assert_eq!(output, vec![json!({}), json!({})]);
     }
 
     #[test]

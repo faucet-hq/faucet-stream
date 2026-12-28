@@ -57,6 +57,11 @@ The module must export:
 
 Optional: `free(ptr: i32, len: i32)`, `error_ptr() -> i32`, `error_len() -> i32`.
 
+The host copies output bytes before calling `free`. When the output pointer equals
+the input pointer, it frees the original allocation once using the original input
+length. With distinct allocations, it frees the output before the input. A trap
+in a helper export follows `on_error` and retires the instance.
+
 See the [WASM transform cookbook](https://faucet-hq.github.io/faucet-stream/cookbook/wasm-transforms/)
 for the full ABI, host imports, reference modules, and metrics.
 
