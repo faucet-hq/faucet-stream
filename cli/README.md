@@ -918,6 +918,11 @@ pipeline:
 
 Add a `matrix:` block to run multiple invocations from the same base. Each row is **deep-merged** into `pipeline:` (objects merge recursively, arrays replace wholesale, scalars replace). Rows with `parent:` become children that fan out one invocation per record produced by the parent row. Rows with `depends_on:` wait for other rows to finish before starting (pure ordering, no record hand-off). Rows with `discover:` / `for_each:` fan out over the **cartesian product** of value-sets enumerated at run time (see below).
 
+A parent sink must report enough information to identify each record that can
+feed its children. A mixed aggregate count with no row identities fails the
+parent invocation. A Kafka parent with a `key_path` must use
+`on_key_error: fail` for fan-out.
+
 ```yaml
 version: 1
 name: api_to_warehouse

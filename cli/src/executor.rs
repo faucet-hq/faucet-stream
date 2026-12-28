@@ -3411,6 +3411,16 @@ async fn run_one_invocation(
             ctx: sql_binds,
         })
     };
+    if capture.is_some()
+        && !opts.dry_run
+        && node.sink.kind == "kafka"
+        && sink_cfg.get("key_path").is_some_and(|path| !path.is_null())
+        && sink_cfg.get("on_key_error").and_then(Value::as_str) == Some("skip")
+    {
+        return Err(CliError::Config(
+            "fan-out parent Kafka sink cannot use on_key_error: skip with key_path; use fail so child row identities stay known".into(),
+        ));
+    }
     let raw_sink: Box<dyn Sink> = if opts.dry_run {
         Box::new(CountingSink::new())
     } else {
@@ -5043,21 +5053,28 @@ impl CapturingSink {
             .map_or(len, |left| left.load(Ordering::Relaxed).min(len))
     }
 
-    /// Record the leading rows of the page the sink reports as landed
-    /// (accepted or coalesced), within the cap. Rows a sink declined by its
-    /// config (`max_records`, `on_key_error: skip`) never reached the
-    /// destination, so no child fans out over them.
-    async fn capture(&self, records: &[Value], take: usize, report: &faucet_core::WriteReport) {
-        let n = take
-            .min(report.accepted + report.coalesced)
-            .min(records.len());
-        let mut buf = self.captured.lock().await;
-        buf.extend(
+    async fn capture(
+        &self,
+        records: &[Value],
+        take: usize,
+        represented: usize,
+    ) -> Result<(), FaucetError> {
+        if represented == 0 {
+            return Ok(());
+        }
+        if represented < take {
+            return Err(FaucetError::Sink(format!(
+                "fan-out parent sink '{}' reported {represented} of {take} rows without identifying them",
+                self.inner.connector_name()
+            )));
+        }
+        self.captured.lock().await.extend(
             records
                 .iter()
-                .take(n)
-                .map(|r| project_record(r, &self.projection)),
+                .take(take)
+                .map(|record| project_record(record, &self.projection)),
         );
+        Ok(())
     }
 
     fn wrap(
@@ -5097,7 +5114,12 @@ impl Sink for CapturingSink {
         let take = self.within_cap(records.len());
         self.admit(take).await?;
         let report = self.inner.write_batch_reported(records).await?;
-        self.capture(records, take, &report).await;
+        self.capture(
+            records,
+            take,
+            report.accepted.saturating_add(report.coalesced),
+        )
+        .await?;
         Ok(report)
     }
 
@@ -5108,23 +5130,20 @@ impl Sink for CapturingSink {
         let take = self.within_cap(page.len());
         self.admit(take).await?;
         let report = self.inner.write_governed(page).await?;
-        self.capture(page.records(), take, &report).await;
+        self.capture(
+            page.records(),
+            take,
+            report.accepted.saturating_add(report.coalesced),
+        )
+        .await?;
         Ok(report)
     }
 
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
-        self.admit(self.within_cap(records.len())).await?;
+        let take = self.within_cap(records.len());
+        self.admit(take).await?;
         let written = self.inner.write_batch(records).await?;
-        // Capture only what actually landed (LimitedSink may have dropped some),
-        // projected to the fields children reference (#160).
-        let n = written.min(records.len());
-        let mut buf = self.captured.lock().await;
-        buf.extend(
-            records
-                .iter()
-                .take(n)
-                .map(|r| project_record(r, &self.projection)),
-        );
+        self.capture(records, take, written).await?;
         Ok(written)
     }
     // The per-row path: only rows the inner sink accepted are captured for
@@ -5154,19 +5173,13 @@ impl Sink for CapturingSink {
         scope: &str,
         token: &str,
     ) -> Result<usize, FaucetError> {
-        self.admit(self.within_cap(records.len())).await?;
+        let take = self.within_cap(records.len());
+        self.admit(take).await?;
         let written = self
             .inner
             .write_batch_idempotent(records, scope, token)
             .await?;
-        let n = written.min(records.len());
-        let mut buf = self.captured.lock().await;
-        buf.extend(
-            records
-                .iter()
-                .take(n)
-                .map(|r| project_record(r, &self.projection)),
-        );
+        self.capture(records, take, written).await?;
         Ok(written)
     }
     #[allow(deprecated)] // drives the 1.x lifecycle hook until faucet-core 2.0 (RFC 0014)
@@ -5182,7 +5195,12 @@ impl Sink for CapturingSink {
             .inner
             .write_batch_idempotent_reported(records, scope, token)
             .await?;
-        self.capture(records, take, &report).await;
+        self.capture(
+            records,
+            take,
+            report.accepted.saturating_add(report.coalesced),
+        )
+        .await?;
         Ok(report)
     }
 }
@@ -8685,6 +8703,44 @@ matrix:
             .unwrap();
         assert_eq!(n, 1);
         assert_eq!(*captured.lock().await, vec![json!({"id": 7})]);
+    }
+
+    #[tokio::test]
+    async fn fan_out_refuses_ambiguous_mixed_skips_without_capturing_a_prefix() {
+        struct Skipping;
+        #[async_trait]
+        impl Sink for Skipping {
+            async fn write_batch(&self, _: &[Value]) -> Result<usize, FaucetError> {
+                Ok(1)
+            }
+            async fn write_batch_reported(
+                &self,
+                _: &[Value],
+            ) -> Result<faucet_core::WriteReport, FaucetError> {
+                Ok(faucet_core::WriteReport::accepted(1).with_skipped(1))
+            }
+        }
+
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let sink = CapturingSink::wrap(
+            Box::new(Skipping),
+            Arc::clone(&held),
+            Arc::new(Projection::Full),
+        );
+        let page = [json!({"id": "skipped"}), json!({"id": "written"})];
+        let error = sink.write_batch_reported(&page).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("reported 1 of 2 rows without identifying them"),
+            "{error}"
+        );
+        let governed = faucet_core::Governance::default()
+            .govern(page.to_vec(), &sink)
+            .await
+            .unwrap();
+        assert!(sink.write_governed(&governed.page).await.is_err());
+        assert!(held.lock().await.is_empty());
     }
 
     #[tokio::test]
