@@ -2733,6 +2733,13 @@ fn check_cleanup_completeness(
             source.kind
         )));
     }
+    if crate::registry::sql_incremental(&source.config) {
+        return Err(CliError::Config(format!(
+            "row '{row_id}': `complete_for.on_missing: delete` needs a complete fetch every run, \
+             but source '{}' can omit rows below its initial replication cursor",
+            source.kind
+        )));
+    }
     if has_state && crate::registry::source_resumes_from_bookmark(&source.kind, &source.config) {
         return Err(CliError::Config(format!(
             "row '{row_id}': `complete_for.on_missing: delete` needs a complete fetch every run, \
