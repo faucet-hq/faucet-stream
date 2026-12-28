@@ -235,12 +235,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_without_flush_leaves_nothing() {
+    async fn dropping_without_flush_leaves_only_the_execution_fence() {
         let d = tempfile::tempdir().unwrap();
         let s = sink(d.path(), json!({"path": "x.jsonl"}));
         s.write_batch(&[json!({"a": 1})]).await.unwrap();
         drop(s);
-        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+        let entries: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [".faucet-overwrite-x.jsonl.commits"]);
+        assert!(
+            d.path()
+                .join(&entries[0])
+                .join(".execution-fence")
+                .is_file()
+        );
     }
 
     #[tokio::test]

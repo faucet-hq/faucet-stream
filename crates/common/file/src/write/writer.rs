@@ -424,17 +424,11 @@ impl FileWriter {
         .await
     }
 
-    fn local_output(&self) -> bool {
-        self.backend
-            .local_path(Area::Destination, &self.template.name)
-            .is_some()
-    }
-
     async fn acquire_execution(
         &self,
         wait: std::time::Duration,
     ) -> Result<Option<ExecutionFence>, FaucetError> {
-        if !self.local_output() {
+        if !self.backend.requires_execution_fence() {
             return Ok(None);
         }
         let ctx = self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -747,7 +741,7 @@ impl FileWriter {
     }
 
     async fn release_local_name_claim(&self, claim: NameClaim) -> Result<(), FaucetError> {
-        if !self.local_output() || ExecutionFence::current().is_none() {
+        if !self.backend.requires_execution_fence() || ExecutionFence::current().is_none() {
             return Err(FaucetError::Sink(
                 "file sink: releasing a name reservation requires the local execution fence".into(),
             ));
@@ -1267,6 +1261,15 @@ impl FileWriter {
     /// writer: everything unpublished was already reported as written.
     pub async fn flush(&self) -> Result<(), FaucetError> {
         let mut st = self.state.lock().await;
+        if st.completed
+            && !st.pending_at_risk
+            && !st
+                .current
+                .as_ref()
+                .is_some_and(|f| f.has_accepted_rows && !f.published)
+        {
+            return Ok(());
+        }
         st.check()?;
         let has_output = st.current.is_some();
         let owner = self.writer_execution(&mut st, has_output).await?;
@@ -1320,7 +1323,7 @@ impl FileWriter {
                 "file sink: flush the reserved output before completing the writer".into(),
             ));
         }
-        if error_mode || (self.local_output() && !self.overwriting()) {
+        if error_mode || (self.backend.requires_execution_fence() && !self.overwriting()) {
             let needs_prune =
                 self.settings.if_exists != IfExists::Replace || self.settings.prune_stale;
             let owner = match st.execution.take() {
@@ -1514,7 +1517,7 @@ impl FileWriter {
     /// Discard this run's staging or recover a commit with intact staging.
     pub async fn abort_overwrite(&self) -> Result<(), FaucetError> {
         let wait = self.lock_timings().abort_wait;
-        if self.local_output() {
+        if self.backend.requires_execution_fence() {
             let mut st = self.state.lock().await;
             let owner = self.acquire_execution(wait).await?;
             return execution_scope(owner.as_ref(), async {

@@ -51,6 +51,92 @@ fn remote(mem: &Arc<Mem>, path: Option<&str>, s: WriteSettings, uploads: usize) 
         .with_lock_timings(hold_timings())
 }
 
+struct PreviewBackend(LocalBackend);
+
+#[faucet_core::async_trait]
+impl StorageBackend for PreviewBackend {
+    fn describe(&self, area: Area, name: &str) -> String {
+        self.0.describe(area, name)
+    }
+
+    fn local_path(&self, area: Area, name: &str) -> Option<PathBuf> {
+        self.0.local_path(area, name)
+    }
+
+    fn scratch_path(&self, area: Area, name: &str) -> PathBuf {
+        self.0.scratch_path(area, name)
+    }
+
+    async fn prepare(&self, area: Area) -> Result<(), FaucetError> {
+        self.0.prepare(area).await
+    }
+
+    async fn list(&self, area: Area) -> Result<Vec<String>, FaucetError> {
+        self.0.list(area).await
+    }
+
+    async fn exists(&self, area: Area, name: &str) -> Result<bool, FaucetError> {
+        self.0.exists(area, name).await
+    }
+
+    async fn fetch(&self, area: Area, name: &str, to: &Path) -> Result<(), FaucetError> {
+        self.0.fetch(area, name, to).await
+    }
+
+    async fn publish(&self, scratch: &Path, area: Area, name: &str) -> Result<(), FaucetError> {
+        self.0.publish(scratch, area, name).await
+    }
+
+    async fn delete(&self, area: Area, name: &str) -> Result<(), FaucetError> {
+        self.0.delete(area, name).await
+    }
+
+    async fn promote(&self, name: &str) -> Result<(), FaucetError> {
+        self.0.promote(name).await
+    }
+}
+
+#[tokio::test]
+async fn preview_paths_do_not_require_native_fencing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preview.jsonl");
+    let settings = jsonl();
+    let (parent, template) = NameTemplate::from_path(
+        path.to_str().unwrap(),
+        settings.format,
+        settings.codec,
+        false,
+    )
+    .unwrap();
+    let backend = LocalBackend::new(&parent, &template, true);
+    assert!(backend.requires_execution_fence());
+    let preview = PreviewBackend(backend);
+    assert_eq!(
+        preview.local_path(Area::Destination, &template.name),
+        Some(path.clone())
+    );
+    let writer = FileWriter::new(settings, template, Arc::new(preview)).unwrap();
+    assert_eq!(writer.write_rows(&rows(1)).await.unwrap(), 1);
+    writer.flush().await.unwrap();
+    writer.complete().await.unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "{\"i\":0}\n");
+}
+
+#[tokio::test]
+async fn flush_after_completion_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = local(dir.path(), "output.jsonl", jsonl());
+    writer.write_rows(&rows(1)).await.unwrap();
+    writer.flush().await.unwrap();
+    writer.complete().await.unwrap();
+    writer.flush().await.unwrap();
+    assert!(writer.write_rows(&rows(1)).await.is_err());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("output.jsonl")).unwrap(),
+        "{\"i\":0}\n"
+    );
+}
+
 /// The output's keys, without its side files (lock, claims, ledger).
 fn output_keys(mem: &Mem) -> Vec<String> {
     mem.keys()

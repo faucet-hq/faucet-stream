@@ -510,6 +510,10 @@ impl StorageBackend for LocalBackend {
         Some(self.path(area, name))
     }
 
+    fn requires_execution_fence(&self) -> bool {
+        true
+    }
+
     async fn try_execution_fence(&self) -> Result<ExecutionFenceAttempt, FaucetError> {
         #[cfg(unix)]
         {
@@ -526,6 +530,12 @@ impl StorageBackend for LocalBackend {
                         std::fs::create_dir_all(&dir)
                             .map_err(|e| io_err("creating the fenced directory", &dir, e))?;
                         std::fs::File::open(&dir)
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(FaucetError::Sink(format!(
+                            "file sink: directory '{}' is missing (create_dirs is false)",
+                            dir.display()
+                        )));
                     }
                     other => other,
                 }

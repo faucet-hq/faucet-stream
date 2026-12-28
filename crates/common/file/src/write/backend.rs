@@ -82,6 +82,11 @@ pub trait StorageBackend: Send + Sync {
         None
     }
 
+    /// Whether the writer must acquire a native execution fence for mutations.
+    fn requires_execution_fence(&self) -> bool {
+        false
+    }
+
     /// Try once to acquire a local execution fence. A supporting backend must
     /// retain it inside dispatched filesystem work, even after the caller is dropped.
     async fn try_execution_fence(&self) -> Result<super::ExecutionFenceAttempt, FaucetError> {
@@ -337,6 +342,9 @@ macro_rules! delegate_storage_backend {
                 name: &str,
             ) -> ::std::option::Option<::std::path::PathBuf> {
                 $crate::write::StorageBackend::local_path(&self.$field, area, name)
+            }
+            fn requires_execution_fence(&self) -> bool {
+                $crate::write::StorageBackend::requires_execution_fence(&self.$field)
             }
             async fn try_execution_fence(
                 &self,

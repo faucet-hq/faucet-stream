@@ -37,9 +37,6 @@ async fn conformance_bounded_memory() {
 
 #[tokio::test]
 async fn conformance_bookmark_roundtrip() {
-    // The fake tap emits a final STATE {"last_id": total} on clean completion,
-    // and on resume re-emits only the boundary record — so a round-trip through
-    // apply_start_bookmark yields strictly fewer records the second time.
     let total = 6;
     let source = SingerSource::new(SingerSourceConfig {
         args: vec![
@@ -51,7 +48,8 @@ async fn conformance_bookmark_roundtrip() {
         state_key: Some("singer_conf_bookmark".into()),
         ..SingerSourceConfig::new(fake_tap(), "s")
     });
-    faucet_conformance::assert_bookmark_resume_records(&source, &[]).await;
+    let boundary_record = serde_json::json!({"id": total, "name": format!("row-{total}")});
+    faucet_conformance::assert_bookmark_resume_records(&source, &[boundary_record]).await;
 }
 
 #[tokio::test]

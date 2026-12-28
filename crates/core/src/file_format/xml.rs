@@ -327,7 +327,8 @@ fn xml_text(bytes: &[u8]) -> Result<(Cow<'_, str>, Option<&'static str>), Faucet
     if bytes.starts_with(&[0, 0, 0xFE, 0xFF]) || bytes.starts_with(&[0xFF, 0xFE, 0, 0]) {
         return Err(encoding_error("UTF-32 is unsupported"));
     }
-    let (payload, read_unit, encoding): (&[u8], fn([u8; 2]) -> u16, _) = match bytes {
+    type ReadUnit = fn([u8; 2]) -> u16;
+    let (payload, read_unit, encoding): (&[u8], ReadUnit, _) = match bytes {
         [0xFF, 0xFE, payload @ ..] => (payload, u16::from_le_bytes, "UTF-16LE"),
         [0xFE, 0xFF, payload @ ..] => (payload, u16::from_be_bytes, "UTF-16BE"),
         _ => {

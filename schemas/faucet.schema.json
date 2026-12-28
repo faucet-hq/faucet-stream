@@ -42125,7 +42125,7 @@
                           ]
                         },
                         "batch_size": {
-                          "description": "Arrow `RecordBatch` size used as the per-page hint when streaming.\n\nPassed verbatim to\n`ParquetRecordBatchStreamBuilder::with_batch_size`, which is itself\nonly a hint — Arrow may emit smaller batches at row-group boundaries,\nso a single emitted [`faucet_core::StreamPage`] can hold fewer rows\nthan this number. Larger values improve throughput at the cost of\nmemory.\n\n`batch_size = 0` is the \"no batching\" sentinel: the call to\n`with_batch_size` is skipped and the underlying file's native\nrow-group size drives the page cadence (one page per row-group).\nUseful for sinks like SQL `COPY` / BigQuery load jobs that prefer one\nlarge request to many small ones.\n\nDefaults to [`DEFAULT_BATCH_SIZE`].",
+                          "description": "Arrow `RecordBatch` size used as the per-page hint when streaming.\n\nPassed verbatim to\n`ParquetRecordBatchStreamBuilder::with_batch_size`, which is itself\nonly a hint — Arrow may emit smaller batches at row-group boundaries,\nso a single emitted [`faucet_core::StreamPage`] can hold fewer rows\nthan this number. Larger values improve throughput at the cost of\nmemory.\n\n`batch_size = 0` emits one batch per nonempty native Parquet row group.\nThe largest row group in the file determines the reader's batch limit.\n\nDefaults to [`DEFAULT_BATCH_SIZE`].",
                           "default": 1000,
                           "anyOf": [
                             {
@@ -59006,7 +59006,7 @@
                               ]
                             },
                             "batch_size": {
-                              "description": "Arrow `RecordBatch` size used as the per-page hint when streaming.\n\nPassed verbatim to\n`ParquetRecordBatchStreamBuilder::with_batch_size`, which is itself\nonly a hint — Arrow may emit smaller batches at row-group boundaries,\nso a single emitted [`faucet_core::StreamPage`] can hold fewer rows\nthan this number. Larger values improve throughput at the cost of\nmemory.\n\n`batch_size = 0` is the \"no batching\" sentinel: the call to\n`with_batch_size` is skipped and the underlying file's native\nrow-group size drives the page cadence (one page per row-group).\nUseful for sinks like SQL `COPY` / BigQuery load jobs that prefer one\nlarge request to many small ones.\n\nDefaults to [`DEFAULT_BATCH_SIZE`].",
+                              "description": "Arrow `RecordBatch` size used as the per-page hint when streaming.\n\nPassed verbatim to\n`ParquetRecordBatchStreamBuilder::with_batch_size`, which is itself\nonly a hint — Arrow may emit smaller batches at row-group boundaries,\nso a single emitted [`faucet_core::StreamPage`] can hold fewer rows\nthan this number. Larger values improve throughput at the cost of\nmemory.\n\n`batch_size = 0` emits one batch per nonempty native Parquet row group.\nThe largest row group in the file determines the reader's batch limit.\n\nDefaults to [`DEFAULT_BATCH_SIZE`].",
                               "default": 1000,
                               "anyOf": [
                                 {

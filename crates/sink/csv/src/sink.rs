@@ -73,7 +73,7 @@ struct WriterState {
     note = "use faucet-sink-file: FileSinkConfig with `format: csv`, CSV options under `csv:`"
 )]
 pub struct CsvSink {
-    inner: DriverSink<CsvDriver>,
+    inner: std::panic::AssertUnwindSafe<DriverSink<CsvDriver>>,
 }
 
 /// The connector's I/O primitives (RFC 0014).
@@ -105,7 +105,7 @@ impl CsvSink {
     /// Create a new CSV sink. The file is opened on the first `write_batch` call.
     pub fn new(config: CsvSinkConfig) -> Self {
         Self {
-            inner: DriverSink::new(CsvDriver::new(config)),
+            inner: std::panic::AssertUnwindSafe(DriverSink::new(CsvDriver::new(config))),
         }
     }
 

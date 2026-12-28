@@ -360,7 +360,7 @@ mod tests {
         }
 
         let rows = [json!({"a": "1", "b": "2"})];
-        for byte in [b'\r', b'\n'] {
+        for byte in *b"\r\n" {
             assert_config_error(encode(&rows, byte, true).unwrap_err(), "delimiter");
             assert_config_error(
                 decode(b"a,b\n1,2\n", byte, true).await.unwrap_err(),
