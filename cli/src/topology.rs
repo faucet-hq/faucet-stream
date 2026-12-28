@@ -1600,6 +1600,33 @@ pub async fn run_topology(
                     return Err(e);
                 }
             };
+            let fence = async {
+                let store = m.store.as_ref().ok_or_else(|| {
+                    CliError::StateBusy(format!(
+                        "rollback admission: no durable store for '{base}'"
+                    ))
+                })?;
+                let lost = m.lease_lost().ok_or_else(|| {
+                    CliError::StateBusy(format!("rollback admission: could not lease '{base}'"))
+                })?;
+                crate::rollback::refuse_pending(store.as_ref(), &base, None).await?;
+                if lost.is_cancelled() {
+                    return Err(
+                        crate::pipeline_state::markers::RunMarkers::lease_lost_error(&base),
+                    );
+                }
+                Ok::<(), CliError>(())
+            }
+            .await;
+            if let Err(error) = fence {
+                m.finish(base, run_id.clone(), Ok(0), 0, false, Default::default())
+                    .await;
+                for (_, base, m) in markers {
+                    m.finish(base, run_id.clone(), Ok(0), 0, false, Default::default())
+                        .await;
+                }
+                return Err(error);
+            }
             markers.push((id, base, m));
         }
     }

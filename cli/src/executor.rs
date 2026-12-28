@@ -1234,8 +1234,31 @@ async fn run_expanded_unredacted(
         };
         // A group whose begin fails does not run; the error becomes its
         // members' outcome rather than aborting the whole run (#789 CLI-80).
+        let mut overwrite_scopes = Vec::new();
+        overwrite_scopes.resize_with(overwrite_groups.len(), Vec::new);
+        for unit in &units {
+            if matches!(unit.node.role, NodeRole::Root)
+                && let Some(&group) = overwrite_task_group
+                    .get(&(unit.node.id.clone(), unit.parent_record_key.clone()))
+            {
+                overwrite_scopes[group].push(OverwriteScope {
+                    node: Arc::clone(&unit.node),
+                    base: unit.state_key.clone(),
+                    legacy: unit.legacy_state_keys.clone(),
+                });
+            }
+        }
         let mut begin_failed: HashMap<usize, String> = HashMap::new();
+        let mut admission_failed = HashSet::new();
         for (gi, group) in overwrite_groups.iter().enumerate() {
+            let leases = match lease_overwrite_scopes(&overwrite_scopes[gi], &opts).await {
+                Ok(leases) => leases,
+                Err(error) => {
+                    begin_failed.insert(gi, error.to_string());
+                    admission_failed.insert(gi);
+                    continue;
+                }
+            };
             // Build a short-lived sink just for begin, then drop it (closing its
             // pool) before the invocations run — so it never contends with the
             // per-invocation sinks on a single-writer backend.
@@ -1245,6 +1268,7 @@ async fn run_expanded_unredacted(
                 Ok(sink) => sink.begin_overwrite().await.map_err(CliError::from),
                 Err(e) => Err(e),
             };
+            release_overwrite_leases(leases).await;
             if let Err(e) = begun {
                 begin_failed.insert(
                     gi,
@@ -1537,6 +1561,9 @@ async fn run_expanded_unredacted(
         let mut unswapped: HashMap<usize, String> = HashMap::new();
         let mut published = HashSet::new();
         for (gi, group) in overwrite_groups.iter().enumerate() {
+            if admission_failed.contains(&gi) {
+                continue;
+            }
             // `--limit` writes a sample: committing it would replace the whole
             // destination with N rows (#789 CLI-05), so the staged sample is
             // always discarded.
@@ -1547,8 +1574,20 @@ async fn run_expanded_unredacted(
                      and the destination is left unchanged"
                 );
             }
-            let must_abort =
+            let mut must_abort =
                 level_cancelled || failed_overwrite_groups.contains(&gi) || opts.limit.is_some();
+            let leases = if must_abort {
+                Vec::new()
+            } else {
+                match lease_overwrite_scopes(&overwrite_scopes[gi], &opts).await {
+                    Ok(leases) => leases,
+                    Err(error) => {
+                        must_abort = true;
+                        unswapped.insert(gi, error.to_string());
+                        Vec::new()
+                    }
+                }
+            };
             let mut cfg = group.cfg.clone();
             mark_overwrite_staging(&group.kind, &mut cfg, group.members > 1);
             let sink = match build_sink(&group.kind, cfg, &opts.auth).await {
@@ -1559,10 +1598,19 @@ async fn run_expanded_unredacted(
                         gi,
                         format!("overwrite: finishing destination '{}': {e}", group.dest),
                     );
+                    release_overwrite_leases(leases).await;
                     continue;
                 }
             };
+            if leases.iter().any(|lease| lease.lost().is_cancelled()) {
+                must_abort = true;
+                unswapped.insert(
+                    gi,
+                    "rollback admission: overwrite publication lease was lost".into(),
+                );
+            }
             if must_abort {
+                release_overwrite_leases(leases).await;
                 if let Err(e) = sink.abort_overwrite().await {
                     tracing::warn!(
                         error = %e, dest = %group.dest,
@@ -1592,7 +1640,11 @@ async fn run_expanded_unredacted(
                         ),
                     );
                 }
-            } else if let Err(e) = sink.commit_overwrite().await {
+            } else if let Err(e) = {
+                let result = sink.commit_overwrite().await;
+                release_overwrite_leases(leases).await;
+                result
+            } {
                 tracing::error!(error = %e, dest = %group.dest, "overwrite: commit failed");
                 unswapped.insert(
                     gi,
@@ -1794,6 +1846,51 @@ struct OverwriteGroup {
     /// every member's sink config, so the begin, writer and commit instances
     /// of this run share one staging target that no concurrent run touches.
     run_token: String,
+}
+
+struct OverwriteScope {
+    node: Arc<ExpandedNode>,
+    base: String,
+    legacy: Vec<String>,
+}
+
+async fn lease_overwrite_scopes(
+    scopes: &[OverwriteScope],
+    opts: &ExecuteOptions,
+) -> CliResult<Vec<crate::pipeline_state::lease::LeaseGuard>> {
+    let mut leases = Vec::new();
+    let owner = uuid::Uuid::now_v7().to_string();
+    for scope in scopes {
+        let Some(store) = durable_run_store(&scope.node, opts).await? else {
+            continue;
+        };
+        let lease = crate::pipeline_state::lease::try_acquire(
+            Arc::clone(&store),
+            &scope.base,
+            &owner,
+            false,
+        )
+        .await
+        .map_err(|held| CliError::LeaseHeld(held.message(&scope.base)))?
+        .ok_or_else(|| {
+            CliError::StateBusy(format!(
+                "rollback admission: could not lease '{}'",
+                scope.base
+            ))
+        })?;
+        check_rollback_scopes(store.as_ref(), &scope.base, &scope.legacy).await?;
+        if lease.lost().is_cancelled() {
+            return Err(crate::pipeline_state::markers::RunMarkers::lease_lost_error(&scope.base));
+        }
+        leases.push(lease);
+    }
+    Ok(leases)
+}
+
+async fn release_overwrite_leases(leases: Vec<crate::pipeline_state::lease::LeaseGuard>) {
+    for lease in leases {
+        lease.release().await;
+    }
 }
 
 /// Join a sink config to an overwrite run (see [`OverwriteGroup::run_token`]).
@@ -2159,29 +2256,89 @@ async fn run_unit(
     // Run lease + run-outcome marker (#732 / #735): what `faucet status`
     // reports and what `faucet state` refuses to change under a live run.
     let cancel_seen = cancel.clone();
-    let markers = match markers_store(node, opts, !unit.legacy_state_keys.is_empty()).await {
+    let fence_rollback = matches!(node.role, NodeRole::Root);
+    let markers = match markers_store(
+        node,
+        opts,
+        fence_rollback || !unit.legacy_state_keys.is_empty(),
+    )
+    .await
+    {
         Ok(store) => {
-            crate::pipeline_state::markers::RunMarkers::begin(
-                store,
-                &unit.state_key,
-                &run_id,
-                true,
-                opts.force_lease,
-            )
+            async {
+                if opts.force_lease
+                    && fence_rollback
+                    && let Some(store) = store.as_ref()
+                {
+                    if let Some(lease) =
+                        crate::pipeline_state::lease::read(store.as_ref(), &unit.state_key).await?
+                        && lease.run_id.starts_with("rollback-")
+                        && lease.is_live(chrono::Utc::now())
+                    {
+                        return Err(CliError::LeaseHeld(
+                            crate::pipeline_state::lease::LeaseHeld(lease).message(&unit.state_key),
+                        ));
+                    }
+                    check_rollback_scopes(store.as_ref(), &unit.state_key, &unit.legacy_state_keys)
+                        .await?;
+                }
+                crate::pipeline_state::markers::RunMarkers::begin(
+                    store,
+                    &unit.state_key,
+                    &run_id,
+                    true,
+                    opts.force_lease,
+                )
+                .await
+            }
             .await
         }
         Err(error) => Err(error),
     };
     let (markers, refused) = match markers {
         Ok(markers) => {
-            let refusal = match markers.store.as_ref() {
-                Some(store) => {
-                    adopt_legacy_state(store.as_ref(), &unit.state_key, &unit.legacy_state_keys)
-                        .await
-                        .err()
+            let refusal = async {
+                if let Some(store) = markers.store.as_ref() {
+                    if fence_rollback {
+                        let lost = markers.lease_lost().ok_or_else(|| {
+                            CliError::StateBusy(format!(
+                                "rollback admission: could not lease '{}'",
+                                unit.state_key
+                            ))
+                        })?;
+                        check_rollback_scopes(
+                            store.as_ref(),
+                            &unit.state_key,
+                            &unit.legacy_state_keys,
+                        )
+                        .await?;
+                        if lost.is_cancelled() {
+                            return Err(
+                                crate::pipeline_state::markers::RunMarkers::lease_lost_error(
+                                    &unit.state_key,
+                                ),
+                            );
+                        }
+                    }
+                    if opts.limit.is_none() {
+                        adopt_legacy_state(
+                            store.as_ref(),
+                            &unit.state_key,
+                            &unit.legacy_state_keys,
+                        )
+                        .await?;
+                    }
+                } else if fence_rollback
+                    && !opts.dry_run
+                    && let Some(store) = durable_run_store(node, opts).await?
+                {
+                    check_rollback_scopes(store.as_ref(), &unit.state_key, &unit.legacy_state_keys)
+                        .await?;
                 }
-                None => None,
-            };
+                Ok::<(), CliError>(())
+            }
+            .await
+            .err();
             (markers, refusal)
         }
         Err(error) => (Default::default(), Some(error)),
@@ -2225,7 +2382,7 @@ async fn run_unit(
                 Err(e) => Err((crate::pipeline_state::markers::error_kind(e), e.to_string())),
             },
             duration_ms,
-            !cancel_seen.is_cancelled(),
+            !cancel_seen.is_cancelled() && opts.limit.is_none(),
             crate::pipeline_state::markers::OutcomeExtras {
                 batches: observers.batch_outcomes(),
                 lag: observers.lag.last(),
@@ -2465,20 +2622,52 @@ async fn adopt_legacy_state(store: &dyn StateStore, key: &str, legacy: &[String]
     Ok(())
 }
 
+async fn check_rollback_scopes(
+    store: &dyn StateStore,
+    scope: &str,
+    legacy: &[String],
+) -> CliResult<()> {
+    crate::rollback::refuse_pending(store, scope, None).await?;
+    for alias in legacy.iter().filter(|key| *key != scope) {
+        crate::rollback::refuse_pending(store, alias, None).await?;
+    }
+    Ok(())
+}
+
+async fn durable_run_store(
+    node: &ExpandedNode,
+    opts: &ExecuteOptions,
+) -> CliResult<Option<Arc<dyn StateStore>>> {
+    if opts.state_path_override.is_some()
+        || node
+            .state
+            .as_ref()
+            .is_some_and(|spec| spec.kind != "memory")
+    {
+        build_state_for_node(node, opts.state_path_override.as_deref()).await
+    } else {
+        Ok(None)
+    }
+}
+
 fn markers_store<'a>(
     node: &'a ExpandedNode,
     opts: &'a ExecuteOptions,
-    needs_legacy_state: bool,
+    require_state: bool,
 ) -> futures::future::BoxFuture<'a, CliResult<Option<Arc<dyn StateStore>>>> {
     Box::pin(async move {
         let durable = opts.state_path_override.is_some()
             || node.state.as_ref().is_some_and(|s| s.kind != "memory");
-        if !durable || opts.dry_run || opts.limit.is_some() || opts.shard.is_some() {
+        if !durable
+            || opts.dry_run
+            || (opts.limit.is_some() && !matches!(node.role, NodeRole::Root))
+            || opts.shard.is_some()
+        {
             return Ok(None);
         }
         match build_state_for_node(node, opts.state_path_override.as_deref()).await {
             Ok(store) => Ok(store),
-            Err(error) if needs_legacy_state => Err(error),
+            Err(error) if require_state => Err(error),
             Err(error) => {
                 tracing::warn!(row = %node.id, %error, "run markers skipped: state store unavailable");
                 Ok(None)

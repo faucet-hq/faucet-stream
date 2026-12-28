@@ -260,6 +260,58 @@ pub async fn rollback(cfg: &PipelineConfig, inputs: RollbackInputs) -> CliResult
     rollback_node(&node, store, marker, &inputs).await
 }
 
+pub(crate) async fn refuse_pending(
+    store: &dyn StateStore,
+    scope: &str,
+    retry: Option<&str>,
+) -> CliResult<()> {
+    let index_key = state::index_key(scope);
+    let prefix = faucet_core::StateKey::from_rendered(&index_key).children_prefix();
+    let mut keys: std::collections::BTreeSet<_> = store.list(&prefix).await?.into_iter().collect();
+    let index = read_index(store, &index_key).await?;
+    keys.extend(
+        index
+            .runs
+            .iter()
+            .chain(&index.forget)
+            .map(|id| state::marker_key(scope, id)),
+    );
+    for key in keys {
+        let Some(value) = store.get(&key).await? else {
+            continue;
+        };
+        let marker = read_marker(scope, &key, value)?;
+        if marker.undo.is_some() && retry != Some(marker.run_id.as_str()) {
+            return Err(CliError::Config(format!(
+                "rollback: scope '{scope}' has an interrupted undo of run '{}'; retry that rollback before writing",
+                marker.run_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn read_index(store: &dyn StateStore, key: &str) -> CliResult<RunIndex> {
+    store
+        .get(key)
+        .await?
+        .map_or(Ok(RunIndex::default()), |value| {
+            serde_json::from_value(value)
+                .map_err(|_| CliError::Config(format!("rollback: malformed index at '{key}'")))
+        })
+}
+
+fn read_marker(scope: &str, key: &str, value: Value) -> CliResult<RunMarker> {
+    let marker: RunMarker = serde_json::from_value(value)
+        .map_err(|_| CliError::Config(format!("rollback: malformed marker at '{key}'")))?;
+    if marker.state_key != scope || state::marker_key(scope, &marker.run_id) != key {
+        return Err(CliError::Config(format!(
+            "rollback: marker identity does not match '{key}'"
+        )));
+    }
+    Ok(marker)
+}
+
 /// Undo a run against an already-expanded node, given its marker.
 ///
 /// A real rollback holds the row's run lease while it runs, as a run does:
@@ -272,23 +324,53 @@ pub async fn rollback_node(
     marker: RunMarker,
     inputs: &RollbackInputs,
 ) -> CliResult<RollbackReport> {
-    let lease = if inputs.dry_run {
-        None
-    } else {
-        crate::pipeline_state::lease::try_acquire(
-            Arc::clone(&store),
-            &marker.state_key,
-            &format!("rollback-{}", marker.run_id),
-            false,
-        )
-        .await
-        .map_err(|held| CliError::LeaseHeld(held.message(&marker.state_key)))?
-    };
-    let result = rollback_node_leased(node, store, marker, inputs).await;
-    if let Some(lease) = lease {
-        lease.release().await;
+    if inputs.dry_run {
+        return rollback_node_leased(node, store, marker, inputs, None).await;
     }
+    let lease_id = format!("rollback-{}", uuid::Uuid::now_v7());
+    let lease = crate::pipeline_state::lease::try_acquire(
+        Arc::clone(&store),
+        &marker.state_key,
+        &lease_id,
+        false,
+    )
+    .await
+    .map_err(|held| CliError::LeaseHeld(held.message(&marker.state_key)))?
+    .ok_or_else(|| {
+        CliError::StateBusy(format!("rollback: could not lease '{}'", marker.state_key))
+    })?;
+    let lost = lease.lost();
+    let result = async {
+        let key = state::marker_key(&marker.state_key, &marker.run_id);
+        let value = store.get(&key).await?.ok_or_else(|| {
+            CliError::Config(format!(
+                "rollback: run '{}' is no longer undoable",
+                marker.run_id
+            ))
+        })?;
+        let current = read_marker(&marker.state_key, &key, value)?;
+        refuse_pending(store.as_ref(), &marker.state_key, Some(&marker.run_id)).await?;
+        rollback_node_leased(node, store, current, inputs, Some((&lease_id, &lost))).await
+    }
+    .await;
+    lease.release().await;
     result
+}
+
+async fn check_lease(
+    store: &dyn StateStore,
+    scope: &str,
+    lease: Option<(&str, &faucet_core::CancellationToken)>,
+) -> CliResult<()> {
+    if let Some((owner, lost)) = lease
+        && (lost.is_cancelled()
+            || !crate::pipeline_state::lease::read(store, scope)
+                .await?
+                .is_some_and(|current| current.run_id == owner && current.is_live(Utc::now())))
+    {
+        return Err(crate::pipeline_state::markers::RunMarkers::lease_lost_error(scope));
+    }
+    Ok(())
 }
 
 async fn rollback_node_leased(
@@ -296,6 +378,7 @@ async fn rollback_node_leased(
     store: Arc<dyn StateStore>,
     marker: RunMarker,
     inputs: &RollbackInputs,
+    lease: Option<(&str, &faucet_core::CancellationToken)>,
 ) -> CliResult<RollbackReport> {
     let mut sink_cfg = node.sink.config.clone();
     crate::executor::resolve_now_inplace(&mut sink_cfg, marker.clock)?;
@@ -303,7 +386,7 @@ async fn rollback_node_leased(
         m.remove("rollback");
     }
     let sink = build_sink(&node.sink.kind, sink_cfg, &inputs.auth).await?;
-    rollback_with_sink(node, store, marker, inputs, sink.as_ref()).await
+    rollback_with_sink(node, store, marker, inputs, lease, sink.as_ref()).await
 }
 
 /// [`rollback_node_leased`] once the sink is built.
@@ -312,6 +395,7 @@ async fn rollback_with_sink(
     store: Arc<dyn StateStore>,
     marker: RunMarker,
     inputs: &RollbackInputs,
+    lease: Option<(&str, &faucet_core::CancellationToken)>,
     sink: &dyn Sink,
 ) -> CliResult<RollbackReport> {
     if !sink.supports_rollback() {
@@ -330,7 +414,15 @@ async fn rollback_with_sink(
         )));
     }
     let ik = state::index_key(&marker.state_key);
-    let later_runs = RunIndex::decode(store.get(&ik).await?.as_ref()).later(&marker.run_id);
+    let index = read_index(store.as_ref(), &ik).await?;
+    let orphan = !index.runs.contains(&marker.run_id) && !index.runs.is_empty();
+    if orphan && marker.undo.is_some_and(|p| p.rewind.is_none()) {
+        return Err(CliError::Config(format!(
+            "rollback: interrupted undo '{}' is outside the retained index for '{}'; reconcile its bookmark and watermark before clearing the marker",
+            marker.run_id, marker.state_key
+        )));
+    }
+    let later_runs = index.later(&marker.run_id);
     let base = |outcome: RollbackOutcome, blocked: bool| RollbackReport {
         run_id: marker.run_id.clone(),
         row: node.id.clone(),
@@ -344,18 +436,39 @@ async fn rollback_with_sink(
         token_rewound: false,
         later_runs: later_runs.clone(),
     };
-    let refuse = !later_runs.is_empty() && !inputs.force;
+    let rewind = marker
+        .undo
+        .and_then(|progress| progress.rewind)
+        .unwrap_or(!orphan && later_runs.is_empty());
+    if !later_runs.is_empty()
+        && marker
+            .undo
+            .is_some_and(|progress| progress.rewind != Some(false))
+    {
+        return Err(CliError::Config(format!(
+            "rollback: newer runs followed the interrupted undo of '{}'; reconcile progress before retrying",
+            marker.run_id
+        )));
+    }
+    let force = inputs.force;
+    let settled_destination = marker.undo.is_some_and(|progress| progress.applied);
+    let refuse = (orphan || !later_runs.is_empty()) && !force && (!settled_destination || rewind);
     let opts = RollbackOptions {
         run_id_column: marker.run_id_column.clone(),
         mode: marker.mode,
-        force: inputs.force,
+        force,
         dry_run: inputs.dry_run || refuse,
-        later_runs: !later_runs.is_empty(),
+        later_runs: orphan || !later_runs.is_empty(),
     };
     if refuse {
         let mut outcome = sink.rollback_run(&marker.run_id, &opts).await?;
         outcome.applied = false;
-        outcome.note = Some(later_runs_note(&later_runs));
+        outcome.note = Some(if orphan {
+            "the run is outside the retained index; --force can undo it without rewinding progress"
+                .into()
+        } else {
+            later_runs_note(&later_runs)
+        });
         return Ok(base(outcome, true));
     }
     let marker_k = state::marker_key(&marker.state_key, &marker.run_id);
@@ -382,39 +495,47 @@ async fn rollback_with_sink(
         }
         _ => {
             if !inputs.dry_run {
+                check_lease(store.as_ref(), &marker.state_key, lease).await?;
+                if earlier.is_none() {
+                    let probe = RollbackOptions {
+                        dry_run: true,
+                        ..opts.clone()
+                    };
+                    let mut preview = sink.rollback_run(&marker.run_id, &probe).await?;
+                    if (preview.applied && nothing_undone(&preview))
+                        || (preview.conflicts > 0 && !force)
+                    {
+                        preview.applied = false;
+                        let blocked = preview.conflicts > 0 && !force;
+                        if !blocked {
+                            preview.note = Some(format!(
+                                "nothing of this run was found in {}; progress was left unchanged ({})",
+                                marker.sink_uri,
+                                preview
+                                    .note
+                                    .as_deref()
+                                    .unwrap_or("no rows, journal or previous table")
+                            ));
+                        }
+                        return Ok(base(preview, blocked));
+                    }
+                    check_lease(store.as_ref(), &marker.state_key, lease).await?;
+                }
                 // Recorded before the undo, so a failure after the sink
                 // commits is recognisable on retry.
                 let mut pending = marker.clone();
-                pending.undo = Some(earlier.unwrap_or_default());
+                pending.undo = Some(UndoProgress {
+                    rewind: Some(rewind),
+                    ..earlier.unwrap_or_default()
+                });
                 store.put(&marker_k, &marker_value(&pending)?).await?;
             }
-            match sink.rollback_run(&marker.run_id, &opts).await {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    // A failed undo may still have changed the destination
-                    // (auto-committing DDL, a commit whose acknowledgement was
-                    // lost), so the pending record stays unless a re-read
-                    // shows the run is still all there: only then a retry
-                    // that finds nothing cannot be this attempt's doing.
-                    if !inputs.dry_run && earlier.is_none() {
-                        let probe = RollbackOptions {
-                            dry_run: true,
-                            ..opts.clone()
-                        };
-                        let untouched = matches!(
-                            sink.rollback_run(&marker.run_id, &probe).await,
-                            Ok(o) if !nothing_undone(&o)
-                        );
-                        if untouched {
-                            store.put(&marker_k, &marker_value(&marker)?).await?;
-                        }
-                    }
-                    return Err(e.into());
-                }
-            }
+            check_lease(store.as_ref(), &marker.state_key, lease).await?;
+            sink.rollback_run(&marker.run_id, &opts).await?
         }
     };
-    let blocked = outcome.conflicts > 0 && !inputs.force;
+    check_lease(store.as_ref(), &marker.state_key, lease).await?;
+    let blocked = outcome.conflicts > 0 && !force;
     let resumed = earlier.is_some_and(|p| p.applied);
     if outcome.applied && !inputs.dry_run && !resumed && nothing_undone(&outcome) {
         if earlier.is_some() {
@@ -446,6 +567,7 @@ async fn rollback_with_sink(
     if outcome.applied && !inputs.dry_run && !resumed {
         let mut done = marker.clone();
         done.undo = Some(UndoProgress {
+            rewind: Some(rewind),
             applied: true,
             deleted: outcome.deleted,
             restored: outcome.restored,
@@ -461,23 +583,26 @@ async fn rollback_with_sink(
     // A forced undo of a run that later runs followed leaves both alone:
     // rewinding them would make the next run re-read and re-append the later
     // runs' data.
-    if later_runs.is_empty() {
+    if rewind {
         match &marker.bookmark_before {
             Some(b) => store.put(&marker.state_key, b).await?,
             None => store.delete(&marker.state_key).await?,
         }
         report.bookmark_rewound = true;
         if marker.delivery == DeliveryMode::ExactlyOnce {
+            check_lease(store.as_ref(), &marker.state_key, lease).await?;
             sink.rewind_commit_token(&marker.state_key, marker.token_before.as_deref())
                 .await?;
             report.token_rewound = true;
         }
     }
+    check_lease(store.as_ref(), &marker.state_key, lease).await?;
     if let Err(e) = sink.forget_run(&marker.run_id).await {
         tracing::warn!(run_id = %marker.run_id, error = %e, "could not drop the run's journal");
     }
+    check_lease(store.as_ref(), &marker.state_key, lease).await?;
     store.delete(&marker_k).await?;
-    let mut index = RunIndex::decode(store.get(&ik).await?.as_ref());
+    let mut index = read_index(store.as_ref(), &ik).await?;
     index.remove(&marker.run_id);
     store
         .put(
@@ -544,10 +669,9 @@ pub async fn locate(
         };
         let store = build_state_store(spec).await?;
         let state_key = crate::executor::build_state_key(pipeline_name, &node.id, None);
-        if let Some(v) = store.get(&state::marker_key(&state_key, run_id)).await? {
-            let marker: RunMarker = serde_json::from_value(v).map_err(|e| {
-                CliError::Config(format!("rollback: malformed marker for run {run_id}: {e}"))
-            })?;
+        let key = state::marker_key(&state_key, run_id);
+        if let Some(value) = store.get(&key).await? {
+            let marker = read_marker(&state_key, &key, value)?;
             return Ok((node.clone(), store, marker));
         }
         searched.push(node.id.clone());
@@ -835,12 +959,12 @@ mod tests {
             fail: 1.into(),
         };
         let (node, marker, inputs) = flaky_case();
-        rollback_with_sink(&node, store.clone(), marker, &inputs, &sink)
+        rollback_with_sink(&node, store.clone(), marker, &inputs, None, &sink)
             .await
             .expect_err("the commit acknowledgement was lost");
         let pending = stored_marker(store.as_ref()).await;
         assert!(pending.undo.is_some(), "{pending:?}");
-        let report = rollback_with_sink(&node, store.clone(), pending, &inputs, &sink)
+        let report = rollback_with_sink(&node, store.clone(), pending, &inputs, None, &sink)
             .await
             .unwrap();
         assert!(report.outcome.applied, "{report:?}");
@@ -848,11 +972,9 @@ mod tests {
         assert_eq!(store.get("p::row").await.unwrap(), Some(json!({"seen": 1})));
     }
 
-    /// An undo that failed with the run still all in the destination drops
-    /// the pending record: a later retry that finds nothing is not taken for
-    /// this attempt's commit.
+    /// A failed undo keeps its admission fence until a retry settles it.
     #[tokio::test]
-    async fn an_undo_that_left_the_run_in_place_drops_the_pending_record() {
+    async fn an_undo_that_reports_an_error_retains_its_pending_record() {
         let store: Arc<dyn StateStore> = Arc::new(faucet_core::MemoryStateStore::new());
         let sink = FlakyUndo {
             commits: false,
@@ -867,10 +989,10 @@ mod tests {
             )
             .await
             .unwrap();
-        rollback_with_sink(&node, store.clone(), marker, &inputs, &sink)
+        rollback_with_sink(&node, store.clone(), marker, &inputs, None, &sink)
             .await
             .expect_err("the undo failed");
-        assert!(stored_marker(store.as_ref()).await.undo.is_none());
+        assert!(stored_marker(store.as_ref()).await.undo.is_some());
     }
 
     #[tokio::test]

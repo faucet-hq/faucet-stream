@@ -1393,6 +1393,23 @@ impl faucet_core::StateStore for FailRewindOnce {
         self.fail(key)?;
         self.inner.delete(key).await
     }
+    fn supports_list(&self) -> bool {
+        true
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, faucet_core::FaucetError> {
+        self.inner.list(prefix).await
+    }
+    fn supports_compare_and_put(&self) -> bool {
+        true
+    }
+    async fn compare_and_put(
+        &self,
+        key: &str,
+        expected: Option<&serde_json::Value>,
+        value: &serde_json::Value,
+    ) -> Result<bool, faucet_core::FaucetError> {
+        self.inner.compare_and_put(key, expected, value).await
+    }
 }
 
 impl FailRewindOnce {
@@ -1460,6 +1477,23 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
         "the bookmark was not rewound"
     );
 
+    let unjournaled = config_yaml(&d.src, &d.dst, &d.state, "append", "");
+    let unavailable_source = unjournaled.replace("FROM src ORDER BY id", "FROM absent_src");
+    let refused = faucet_cli::run_from_yaml_str(&unavailable_source)
+        .await
+        .unwrap();
+    assert!(refused.had_failures(), "{refused:?}");
+    let error = refused.invocations[0].error.as_deref().unwrap();
+    assert!(
+        error.contains("interrupted undo") && error.contains(&run_id),
+        "{error}"
+    );
+    assert!(rows(&d.dst).await.is_empty());
+    assert_eq!(
+        file.get(&marker.state_key).await.unwrap(),
+        Some(serde_json::json!({"seen": 4}))
+    );
+
     // A dry run says what remains without changing anything.
     let mut dry = inputs();
     dry.dry_run = true;
@@ -1481,6 +1515,135 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
             .is_empty(),
         "the marker is gone once the rewind finished"
     );
+    let after = faucet_cli::run_from_yaml_str(&unjournaled).await.unwrap();
+    assert_eq!(after.invocations[0].records_written, 4);
+    assert_eq!(rows(&d.dst).await.len(), 4);
+}
+
+#[tokio::test]
+async fn an_interrupted_watermark_rewind_fences_runs_even_without_an_index() {
+    use faucet_core::StateStore;
+    let d = fresh().await;
+    let cfg = load(&config_yaml(
+        &d.src,
+        &d.dst,
+        &d.state,
+        "append",
+        "rollback: {}",
+    ));
+    let first = run(&cfg).await;
+    assert!(!first.had_failures(), "{first:?}");
+    let run_id = first.invocations[0].run_id.clone().unwrap();
+    let mut marker = faucet_cli::rollback::list(&cfg, "mirror", None)
+        .await
+        .unwrap()
+        .remove(0);
+    let file = faucet_core::FileStateStore::new(&d.state);
+    let scope = marker.state_key.clone();
+    let key = faucet_cli::rollback::state::marker_key(&scope, &run_id);
+    marker.bookmark_before = Some(serde_json::json!({"id": 2}));
+    marker.delivery = faucet_core::DeliveryMode::ExactlyOnce;
+    marker.token_before = Some(faucet_core::idempotency::format_token(1));
+    file.put(&key, &serde_json::to_value(&marker).unwrap())
+        .await
+        .unwrap();
+    exec(
+        &d.dst,
+        "CREATE TABLE _faucet_commit_token (scope TEXT PRIMARY KEY, token TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    )
+    .await;
+    exec(&d.dst, "CREATE TRIGGER hold_token BEFORE INSERT ON _faucet_commit_token BEGIN SELECT RAISE(ABORT, 'watermark is paused'); END").await;
+
+    let inputs = || RollbackInputs {
+        run_id: run_id.clone(),
+        row: None,
+        dry_run: false,
+        force: false,
+        pipeline_name: "mirror".into(),
+        auth: Default::default(),
+    };
+    let error = faucet_cli::rollback::rollback(&cfg, inputs())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("watermark is paused"), "{error}");
+    assert_eq!(file.get(&scope).await.unwrap(), marker.bookmark_before);
+    assert!(rows(&d.dst).await.is_empty());
+    let mut legacy = file.get(&key).await.unwrap().unwrap();
+    let progress = legacy["undo"].as_object_mut().unwrap();
+    assert_eq!(progress.remove("rewind"), Some(serde_json::json!(true)));
+    file.put(&key, &legacy).await.unwrap();
+    file.delete(&faucet_cli::rollback::state::index_key(&scope))
+        .await
+        .unwrap();
+
+    let mut other = marker.clone();
+    other.run_id = "other".into();
+    let other_key = faucet_cli::rollback::state::marker_key(&scope, &other.run_id);
+    file.put(&other_key, &serde_json::to_value(&other).unwrap())
+        .await
+        .unwrap();
+    let error = faucet_cli::rollback::rollback(
+        &cfg,
+        RollbackInputs {
+            run_id: other.run_id,
+            force: true,
+            ..inputs()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains(&run_id), "{error}");
+
+    let unjournaled = load(&config_yaml(&d.src, &d.dst, &d.state, "append", ""));
+    let rejected = run(&unjournaled).await;
+    assert!(
+        rejected.invocations[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains(&run_id)
+    );
+    assert!(rows(&d.dst).await.is_empty());
+    assert_eq!(file.get(&scope).await.unwrap(), marker.bookmark_before);
+
+    let overwrite = load(&config_yaml(&d.src, &d.dst, &d.state, "overwrite", ""));
+    let refused_overwrite = run(&overwrite).await;
+    assert!(
+        refused_overwrite.invocations[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains(&run_id)
+    );
+    assert_eq!(
+        count(
+            &d.dst,
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'dst__faucet_ovw%'"
+        )
+        .await,
+        0
+    );
+
+    exec(&d.dst, "DROP TRIGGER hold_token").await;
+    let report = faucet_cli::rollback::rollback(&cfg, inputs())
+        .await
+        .unwrap();
+    assert!(
+        report.bookmark_rewound && report.token_rewound,
+        "{report:?}"
+    );
+    assert!(file.get(&key).await.unwrap().is_none());
+    assert_eq!(
+        count(
+            &d.dst,
+            "SELECT count(*) FROM _faucet_commit_token WHERE token = '00000000000000000001'"
+        )
+        .await,
+        1
+    );
+    let next = run(&unjournaled).await;
+    assert!(!next.had_failures(), "{next:?}");
+    assert_eq!(rows(&d.dst).await.len(), 4);
 }
 
 /// The process died after recording the pending undo and the sink's commit,
@@ -1543,11 +1706,9 @@ async fn a_pending_undo_that_finds_nothing_finishes_the_rewind() {
     );
 }
 
-/// An attempt whose sink undo fails with the run still all in the
-/// destination leaves no pending record, so a retry that finds nothing of the
-/// run still leaves the bookmark alone.
+/// A failed sink undo keeps the fence while the destination still holds the run.
 #[tokio::test]
-async fn a_failed_undo_attempt_does_not_count_as_committed() {
+async fn a_failed_undo_attempt_blocks_runs_until_it_is_retried() {
     let d = fresh().await;
     exec(&d.dst, "DROP TABLE dst").await;
     exec(
@@ -1579,32 +1740,29 @@ async fn a_failed_undo_attempt_does_not_count_as_committed() {
     faucet_cli::rollback::rollback(&cfg, inputs())
         .await
         .expect_err("the undo fails before it commits");
-    exec(&d.dst, "DROP TABLE dst").await;
     let marker = faucet_cli::rollback::list(&cfg, "mirror", None)
         .await
         .unwrap()
         .remove(0);
-    assert!(marker.undo.is_none(), "{marker:?}");
+    assert!(
+        marker.undo.is_some_and(|progress| !progress.applied),
+        "{marker:?}"
+    );
+    let refused = run_expanded(expand(&cfg).unwrap(), opts("mirror", &cfg))
+        .await
+        .unwrap();
+    assert!(refused.had_failures(), "{refused:?}");
+    assert_eq!(rows(&d.dst).await.len(), 4);
 
-    exec(
-        &d.dst,
-        "CREATE TABLE dst (id INTEGER, name TEXT, _faucet_run_id TEXT)",
-    )
-    .await;
+    exec(&d.dst, "DROP TRIGGER hold").await;
     let report = faucet_cli::rollback::rollback(&cfg, inputs())
         .await
         .unwrap();
-    assert!(!report.outcome.applied, "{report:?}");
-    assert!(!report.bookmark_rewound, "{report:?}");
     assert!(
-        report
-            .outcome
-            .note
-            .as_deref()
-            .unwrap()
-            .contains("nothing of this run was found"),
+        report.outcome.applied && report.bookmark_rewound,
         "{report:?}"
     );
+    assert_eq!(report.outcome.deleted, 4);
 }
 
 /// A run's scoped cleanup deletes are journaled in its transaction, so a

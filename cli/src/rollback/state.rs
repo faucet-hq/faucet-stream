@@ -61,6 +61,8 @@ pub struct RunMarker {
 /// How far a rollback of a run got (see [`RunMarker::undo`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind: Option<bool>,
     /// The destination undo committed; only the state rewind remains.
     #[serde(default)]
     pub applied: bool,

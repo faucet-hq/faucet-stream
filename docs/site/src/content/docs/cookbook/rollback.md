@@ -75,6 +75,14 @@ Undo is per dataset and **all-or-nothing per dataset**: a matrix run that
 wrote several tables is undone one row at a time (`--row`), each in one
 transaction where the backend allows it.
 
+A pending undo blocks subsequent runs of the same invocation in its configured
+state store, even if those runs disable `rollback:`. Retry the rollback named
+in the refusal. The block remains until both the bookmark and any sink
+watermark are settled. Upgrade all writers that share this scope before
+relying on the block. Older releases can continue past a pending undo.
+During recovery, keep the invocation ID and state store fixed, and quiesce
+older writers and administrative state edits.
+
 ## The conflict guard
 
 A key that a *later* run changed since (its `_faucet_run_id` no longer matches)
