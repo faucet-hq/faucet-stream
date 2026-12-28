@@ -1885,3 +1885,84 @@ pipeline:
         .collect();
     assert_eq!(kinds, vec!["\"START\"", "\"ABORT\""], "{kinds:?}");
 }
+
+#[tokio::test]
+async fn topology_with_pending_undo_refuses_both_normal_and_limited_writes() {
+    use faucet_cli::topology::{TopologyRunOptions, run_topology};
+    use faucet_core::StateStore;
+
+    let dir = TempDir::new().unwrap();
+    let csv = orders_csv(dir.path());
+    let out = dir.path().join("out.jsonl");
+    let state = dir.path().join("state");
+    let cfg = parse(&format!(
+        r#"version: 1
+name: linear
+pipeline:
+  state: {{ type: file, config: {{ path: {state} }} }}
+  sources:
+    o: {{ type: csv, config: {{ path: {csv} }} }}
+  sinks:
+    out: {{ type: jsonl, config: {{ path: {out} }} }}
+  nodes:
+    s: {{ kind: source, ref: o }}
+    w: {{ kind: sink, ref: out }}
+  edges:
+    - {{ from: s, to: w }}
+"#,
+        state = state.display(),
+        csv = csv.display(),
+        out = out.display(),
+    ));
+    let store = faucet_core::FileStateStore::new(&state);
+    let marker_key = faucet_cli::rollback::state::marker_key("linear::w", "run-one");
+    store
+        .put(
+            &marker_key,
+            &serde_json::json!({
+                "run_id": "run-one",
+                "pipeline": "linear",
+                "row": "w",
+                "state_key": "linear::w",
+                "started_at": "2026-01-01T00:00:00Z",
+                "clock": "2026-01-01T00:00:00Z",
+                "sink_kind": "sqlite",
+                "sink_uri": "sqlite:test",
+                "mode": "append",
+                "delivery": "at_least_once",
+                "run_id_column": "_faucet_run_id",
+                "undo": {"applied": true}
+            }),
+        )
+        .await
+        .unwrap();
+    let auth = build_auth_catalog(None).unwrap();
+    for limit in [None, Some(1)] {
+        let Err(error) = run_topology(
+            &cfg,
+            &auth,
+            TopologyRunOptions {
+                limit,
+                ..Default::default()
+            },
+        )
+        .await
+        else {
+            panic!("a pending undo should refuse the write");
+        };
+        assert!(error.to_string().contains("interrupted undo"), "{error}");
+        assert!(!out.exists());
+    }
+    let summary = run_topology(
+        &cfg,
+        &auth,
+        TopologyRunOptions {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!summary.had_failures());
+    assert!(!out.exists());
+}
