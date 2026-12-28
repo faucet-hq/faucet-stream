@@ -93,7 +93,7 @@ faucet run pipeline.yaml
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `batch_size` | int | `10000` | Records buffered in memory before each Arrow write pass. **`0` = no limit** (the entire upstream page is written in one batch). Validated against `MAX_BATCH_SIZE` (1,000,000). |
-| `cleanup_orphans_on_failure` | bool | `false` | Delete the data files a flush already uploaded when the snapshot commit **definitively** fails, so they don't accumulate as orphans. Ambiguous failures are never cleaned up. See [Concurrent writers & orphaned files](#concurrent-writers--commit-conflict-retry). |
+| `cleanup_orphans_on_failure` | bool | `false` | Delete the data files a flush already uploaded when commit submission can be ruled out. See [Concurrent writers & orphaned files](#concurrent-writers--commit-conflict-retry). |
 
 ### Catalog config
 
@@ -243,7 +243,7 @@ By default the sink leaves orphans in place — reclaim them with Iceberg's stan
 cleanup_orphans_on_failure: true   # default false
 ```
 
-Cleanup runs **only** on a *definitive* loss (an exhausted commit conflict, or a catalog-rejected commit). An **ambiguous** failure — e.g. a network error on the catalog update where the commit may have landed server-side — is **never** cleaned up regardless of this flag, because deleting then could remove files a successful-but-unacknowledged commit references. The data files this sink writes have unique (UUID-based) names, so cleanup can never remove a file a concurrent writer references.
+The sink reclaims only its own newly written files after confirming there was no submission. A submitted conflict, interruption, or change of table identity leaves the files for Iceberg maintenance.
 
 ## Write mode (append-only)
 
@@ -251,10 +251,10 @@ Cleanup runs **only** on a *definitive* loss (an exhausted commit conflict, or a
 
 ## Effectively-once delivery
 
-`IcebergSink` implements `Sink::supports_idempotent_writes()` (returns `true`) and the two companion hooks:
+REST and SQL catalogs support idempotent writes. Each retry checks the table identity and scope watermark on the catalog snapshot used to build the commit. The catalog must enforce the UUID and main snapshot preconditions atomically. Glue and Hive Metastore support ordinary appends.
 
 - `write_batch_idempotent(records, scope, token)` — writes `records` and stashes the `(scope, token)` so it lands in the snapshot summary as `faucet.commit-scope` / `faucet.commit-token` inside the same atomic `fast_append`. Records and token commit together or not at all.
-- `last_committed_token(scope)` — scans snapshot history newest-first for a matching `faucet.commit-scope`, letting the pipeline skip already-committed pages on resume.
+- `last_committed_token(scope)` resolves the highest page sequence and requires matching evidence on the retained ancestry of the current main snapshot.
 
 To enable it, set `delivery: exactly_once` and pair this sink with a CDC source (`postgres-cdc`, `mysql-cdc`, `mongodb-cdc`) plus a `state:` block. A DLQ is **not** permitted in effectively-once mode. All four requirements are validated at config-load time (`faucet validate`) before any run starts.
 
@@ -379,7 +379,7 @@ In the CLI/umbrella, the corresponding feature is `sink-iceberg` (REST), with `s
 | `unknown variant 'overwrite'` / `write_mode … rejected` | Only `append` is supported. `upsert`/`delete` parse but are rejected at `new()`; `overwrite` is not a variant. See [Write mode](#write-mode-append-only). |
 | Catalog type fails at startup despite a valid config | The catalog's Cargo feature isn't compiled in. Rebuild with `--features catalog-glue` (or `-sql` / `-hms`) — `catalog-rest` is the only one in the default build. |
 | `faucet doctor` catalog probe times out / fails | Verify the catalog URI, credentials, and network reachability. The probe calls `table_exists` and is bounded by `--timeout-secs`. |
-| Data files exist in object storage but no snapshot references them | A commit failed *definitively* after the Parquet file was uploaded (orphaned files). Re-run to write fresh files. Reclaim orphans with Iceberg's `remove_orphan_files` maintenance, or set `cleanup_orphans_on_failure: true` to delete them automatically on a definitive failure (ambiguous failures are never auto-deleted). |
+| Data files exist in object storage but no snapshot references them | A commit failed *definitively* after the Parquet file was uploaded (orphaned files). Re-run to write fresh files. Reclaim orphans with Iceberg's `remove_orphan_files` maintenance, or set `cleanup_orphans_on_failure: true` to delete them automatically when no commit was submitted. |
 | `partition_spec[…].transform … is not a recognised Iceberg transform` | Use one of `identity`/`year`/`month`/`day`/`hour`/`void` or `bucket[N]`/`truncate[N]` with a positive `N`. |
 | `target_file_size_mb must be > 0` | `0` would roll a tiny file per batch. Use a positive MB target (default `256`). |
 | Partition spec seems ignored | `partition_spec` only applies when **creating** a new table (`create_if_missing: true`). An existing table keeps its own spec. |
@@ -470,7 +470,7 @@ pipeline's `CallContext` (#880): each is made once (iceberg-rust's own commit
 retry is unchanged), any caller deadline ends it, and each is metered as a round
 trip (`catalog`, `write`, `commit`, and `probe` for the storage check). A commit the deadline cut short is treated
 as ambiguous: its data files are never cleaned up, whatever
-`cleanup_orphans_on_failure` says. The orphan-file deletes of a definitive loss
+`cleanup_orphans_on_failure` says. The orphan-file deletes on a known pre-submission failure
 run under the context too; one the deadline or a cancel cuts short is counted
 as failed and its file is left for `remove_orphan_files`.
 

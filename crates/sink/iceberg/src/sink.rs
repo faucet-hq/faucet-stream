@@ -30,12 +30,9 @@
 //! the orphans remain until you run Iceberg's standard `remove_orphan_files`
 //! maintenance (e.g. via Spark / pyiceberg).
 //!
-//! Set [`IcebergSinkConfig::cleanup_orphans_on_failure`] to delete those
-//! orphans automatically. Cleanup runs **only** on a definitive loss
-//! (`CatalogCommitConflicts` / `DataInvalid`); an *ambiguous* failure
-//! (`Unexpected` / transport error, where the commit may have landed
-//! server-side) is never cleaned up, because deleting then could remove files a
-//! successful-but-unacknowledged commit references.
+//! Set [`IcebergSinkConfig::cleanup_orphans_on_failure`] to reclaim newly
+//! uploaded files when the sink can confirm no commit was submitted. Once a
+//! submission is attempted, the files remain available for catalog recovery.
 //!
 //! ## Schema management
 //!
@@ -62,10 +59,11 @@ use iceberg::io::FileIO;
 use iceberg::spec::{DataFile, Transform, UnboundPartitionSpec};
 use iceberg::table::Table;
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
-use iceberg::{Catalog, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
+use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::commit_guard::{CommitFailure, CommitGuard, CommitOutcome, Watermark};
 use crate::config::{IcebergSinkConfig, PartitionField};
 use crate::schema::{
     arrow_to_iceberg_schema, arrow_to_json_schema, iceberg_to_arrow_schema, infer_arrow_schema,
@@ -150,6 +148,15 @@ impl SinkState {
         }
     }
 
+    fn check_untracked_write(&self) -> Result<(), FaucetError> {
+        if self.pending_commit.is_some() {
+            return Err(FaucetError::Sink(
+                "iceberg: flush the pending tokened page before writing more rows".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Discard everything uncommitted and refuse further writes.
     fn poison(&mut self, cause: &FaucetError) {
         self.writer = None;
@@ -171,8 +178,8 @@ impl SinkState {
     }
 }
 
-/// The table property that carries `scope`'s last committed token, so the
-/// watermark outlives the expiry of the snapshot that recorded it. A long
+/// The table property that retains evidence of `scope`'s most recent commit
+/// after its snapshot expires. A long
 /// scope is shortened to a digest form, since catalogs cap property keys
 /// (Glue at 255 bytes); shorter scopes keep their verbatim key.
 pub(crate) fn token_property(scope: &str) -> String {
@@ -709,7 +716,7 @@ impl IcebergDriver {
     ///
     /// On a commit failure the data files this flush uploaded are orphaned. When
     /// [`IcebergSinkConfig::cleanup_orphans_on_failure`] is set and the failure
-    /// is a *definitive* loss (see [`commit_failure_is_definite_loss`]) those
+    /// is known to precede submission those
     /// files are deleted before the error propagates; an ambiguous failure is
     /// never cleaned up. Either way the original error is returned so the run
     /// aborts without advancing the bookmark.
@@ -760,10 +767,10 @@ impl IcebergDriver {
 
         // Building the transaction fails locally, so its data files were
         // uploaded but definitively never committed.
-        let prepared = match carried {
+        let prepared = match carried.as_ref() {
             Some((scope, token)) => tx
                 .update_table_properties()
-                .set(token_property(&scope), token)
+                .set(token_property(scope), token.clone())
                 .apply(tx)
                 .map_err(|e| format!("recording the commit token as a table property failed: {e}")),
             None => Ok(tx),
@@ -773,27 +780,73 @@ impl IcebergDriver {
                 .apply(tx)
                 .map_err(|e| format!("fast_append apply failed: {e}"))
         });
-        let outcome = match prepared {
-            Ok(tx) => commit_outcome(
-                tx.commit(self.catalog.as_ref())
-                    .within(calls, "commit")
-                    .await,
-            ),
-            Err(e) => Err((FaucetError::Sink(format!("iceberg: {e}")), true)),
-        };
-        let updated_table = match outcome {
-            Ok(updated_table) => updated_table,
-            Err((err, definite_loss)) => {
+        let updated_table = match prepared {
+            Err(error) => {
                 maybe_cleanup_orphans(
                     calls,
                     table.file_io(),
                     &self.config.table,
                     self.config.cleanup_orphans_on_failure,
-                    definite_loss,
+                    true,
                     &file_paths,
                 )
                 .await;
-                return Err(err);
+                return Err(FaucetError::Sink(format!("iceberg: {error}")));
+            }
+            Ok(tx) => {
+                let watermark = carried.as_ref().map(|(scope, token)| Watermark {
+                    scope,
+                    token,
+                    read: &table_watermark,
+                });
+                let guard = CommitGuard::new(
+                    self.catalog.as_ref(),
+                    &self.config.catalog,
+                    &table,
+                    watermark,
+                )?;
+                let result = tx.commit(&guard).within(calls, "commit").await;
+                let resolution = guard.resolve(result);
+                match resolution.outcome {
+                    Ok(CommitOutcome::Published(updated)) => updated,
+                    Ok(CommitOutcome::AlreadyCommitted(updated)) => {
+                        if resolution.never_submitted && self.config.cleanup_orphans_on_failure {
+                            delete_data_files(calls, table.file_io(), &file_paths).await;
+                        }
+                        updated
+                    }
+                    Err(failure) => {
+                        let identity_lost =
+                            matches!(failure, CommitFailure::Missing | CommitFailure::Replaced);
+                        let may_delete = resolution.never_submitted && !identity_lost;
+                        let error = match failure {
+                            CommitFailure::Missing => FaucetError::Sink(
+                                "iceberg: commit stopped because the table disappeared after buffering".into(),
+                            ),
+                            CommitFailure::Replaced => FaucetError::Sink(
+                                "iceberg: commit stopped because the table was replaced after buffering".into(),
+                            ),
+                            CommitFailure::Ahead => {
+                                let (scope, token) = carried.as_ref().expect("watermark guard set");
+                                faucet_core::idempotency::watermark_ahead_error(scope, token)
+                            }
+                            CommitFailure::Watermark(error) | CommitFailure::Interrupted(error) => error,
+                            CommitFailure::Catalog(error) => FaucetError::Sink(format!(
+                                "iceberg: transaction commit failed ({}): {error}", error.kind(),
+                            )),
+                        };
+                        maybe_cleanup_orphans(
+                            calls,
+                            table.file_io(),
+                            &self.config.table,
+                            self.config.cleanup_orphans_on_failure,
+                            may_delete,
+                            &file_paths,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                }
             }
         };
 
@@ -801,25 +854,6 @@ impl IcebergDriver {
         // data files were written through.
         state.keep_committed(updated_table, &table);
         Ok(())
-    }
-}
-
-/// A commit attempt's result, or the error to return with whether its data
-/// files are definitely orphaned. A spent call context is never a definite
-/// loss: the commit may have landed.
-fn commit_outcome<T>(
-    committed: Result<Result<T, iceberg::Error>, FaucetError>,
-) -> Result<T, (FaucetError, bool)> {
-    match committed {
-        Ok(Ok(table)) => Ok(table),
-        Err(spent) => Err((spent, false)),
-        Ok(Err(e)) => Err((
-            FaucetError::Sink(format!(
-                "iceberg: transaction commit failed ({}): {e}",
-                e.kind()
-            )),
-            commit_failure_is_definite_loss(e.kind()),
-        )),
     }
 }
 
@@ -868,23 +902,6 @@ pub(crate) async fn maybe_cleanup_orphans(
         failed,
         "iceberg: cleaned up orphaned data files after a definitive commit failure"
     );
-}
-
-/// Classify whether a commit failure of `kind` means the commit *definitively*
-/// did not land — so the data files we uploaded are safe to delete — versus an
-/// *ambiguous* outcome where the commit may have succeeded server-side.
-///
-/// `CatalogCommitConflicts` (a competing writer won, after iceberg-rust's
-/// internal retries are exhausted) and `DataInvalid` (the catalog rejected the
-/// commit request) both mean our commit did not apply, so our uploaded files
-/// are safely orphaned. Every other kind — notably `Unexpected` (transport / IO
-/// failure on the catalog update) — is treated as ambiguous and is never
-/// cleaned up.
-pub(crate) fn commit_failure_is_definite_loss(kind: ErrorKind) -> bool {
-    matches!(
-        kind,
-        ErrorKind::CatalogCommitConflicts | ErrorKind::DataInvalid
-    )
 }
 
 /// Map an iceberg error from the schema-evolution transaction (`update_schema`
@@ -1166,7 +1183,10 @@ impl SinkDriver for IcebergDriver {
     }
 
     fn commit_tokens(&self) -> Option<&dyn CommitTokenDriver> {
-        Some(self)
+        self.config
+            .catalog
+            .supports_guarded_tokens()
+            .then_some(self)
     }
 
     fn schema(&self) -> Option<&dyn SchemaDriver> {
@@ -1267,6 +1287,16 @@ impl SchemaDriver for IcebergDriver {
             None => return Ok(()),
         };
 
+        if let Some(buffered) = &state.table
+            && (state.writer.is_some() || !state.pending_files.is_empty())
+            && buffered.metadata().uuid() != table.metadata().uuid()
+        {
+            return Err(FaucetError::Sink(
+                "iceberg: the table was replaced while buffered data awaited schema evolution"
+                    .into(),
+            ));
+        }
+
         let tx = Transaction::new(&table);
         let mut action = tx.update_schema();
         for add in &evolution.additions {
@@ -1300,6 +1330,7 @@ impl IcebergDriver {
         }
 
         let mut state = self.state.lock().await;
+        state.check_untracked_write()?;
         let total = self
             .write_page(calls, &mut state, records, self.config.batch_size)
             .await?;
@@ -1337,6 +1368,7 @@ impl IcebergDriver {
         }
 
         let mut state = self.state.lock().await;
+        state.check_untracked_write()?;
         state.check_poisoned()?;
 
         // Resolve table (and potentially create it) from the full record set so
@@ -1384,20 +1416,30 @@ impl IcebergDriver {
         token: &str,
     ) -> Result<usize, FaucetError> {
         let mut state = self.state.lock().await;
-        match self
-            .write_page(calls, &mut state, records, self.config.batch_size)
-            .await
-        {
-            Ok(n) => {
-                state.pending_commit = Some((scope.to_string(), token.to_string()));
-                Ok(n)
-            }
-            // A failure before anything reached the writer (table resolution,
-            // a record that does not fit) leaves no uncommitted rows of this
-            // page, so the sink stays usable; a writer failure part-way has
-            // already poisoned it in `write_page`.
-            Err(e) => Err(e),
+        state.check_poisoned()?;
+        if records.is_empty() {
+            return Ok(0);
         }
+        if state.pending_commit.is_some()
+            || state.writer.is_some()
+            || !state.pending_files.is_empty()
+        {
+            return Err(FaucetError::Sink(
+                "iceberg: flush the pending rows before writing a tokened page".into(),
+            ));
+        }
+        if faucet_core::idempotency::parse_token(token).is_none() {
+            return Err(FaucetError::Sink(
+                "iceberg: invalid page commit token".into(),
+            ));
+        }
+        let written = self
+            .write_page(calls, &mut state, records, self.config.batch_size)
+            .await?;
+        if written != 0 {
+            state.pending_commit = Some((scope.to_string(), token.to_string()));
+        }
+        Ok(written)
     }
 }
 
@@ -1546,55 +1588,7 @@ mod tests {
 
     // ── Orphan cleanup (#193) ───────────────────────────────────────────────
 
-    use iceberg::ErrorKind;
     use iceberg::io::FileIO;
-
-    // Only a definitive loss (our commit certainly did not land) is safe to
-    // clean up; an ambiguous outcome must never delete files.
-    #[test]
-    fn definite_loss_classification() {
-        assert!(
-            commit_failure_is_definite_loss(ErrorKind::CatalogCommitConflicts),
-            "an exhausted commit conflict means our commit definitively lost"
-        );
-        assert!(
-            commit_failure_is_definite_loss(ErrorKind::DataInvalid),
-            "a catalog-rejected commit definitively did not apply"
-        );
-        // Ambiguous / not-our-loss kinds must NOT be treated as definite.
-        assert!(
-            !commit_failure_is_definite_loss(ErrorKind::Unexpected),
-            "a transport error is ambiguous — the commit may have landed"
-        );
-        assert!(!commit_failure_is_definite_loss(
-            ErrorKind::PreconditionFailed
-        ));
-        assert!(!commit_failure_is_definite_loss(
-            ErrorKind::FeatureUnsupported
-        ));
-    }
-
-    #[test]
-    fn commit_outcome_classifies_each_result() {
-        assert_eq!(commit_outcome::<u8>(Ok(Ok(7))).ok(), Some(7));
-        let (err, definite) = commit_outcome::<u8>(Err(FaucetError::Timeout {
-            operation: "commit call (deadline)".into(),
-            after: std::time::Duration::from_secs(1),
-        }))
-        .unwrap_err();
-        assert!(matches!(err, FaucetError::Timeout { .. }), "{err:?}");
-        assert!(!definite, "a spent context may have landed the commit");
-        let (err, definite) = commit_outcome::<u8>(Ok(Err(iceberg::Error::new(
-            ErrorKind::CatalogCommitConflicts,
-            "lost the race",
-        ))))
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("transaction commit failed"),
-            "{err}"
-        );
-        assert!(definite);
-    }
 
     /// Write `n` files via `io` under `dir`, returning their `file://` paths.
     async fn seed_files(io: &FileIO, dir: &std::path::Path, n: usize) -> Vec<String> {

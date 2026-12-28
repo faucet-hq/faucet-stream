@@ -897,6 +897,119 @@ async fn a_detached_watermark_refuses_resume_even_after_its_snapshot_expires() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tokened_page_owns_its_flush() {
+    use faucet_core::idempotency::format_token;
+
+    let dir = TempDir::new().unwrap();
+    let sink = IcebergSink::new(sink_config(&dir, "tokened_page"))
+        .await
+        .unwrap();
+    let row = json!({"id": 1});
+    let token = format_token(1);
+    assert_eq!(
+        sink.write_batch_idempotent(&[], "orders", &token)
+            .await
+            .unwrap(),
+        0
+    );
+    sink.write_batch(std::slice::from_ref(&row)).await.unwrap();
+    let next = json!({"id": 2});
+    let err = sink
+        .write_batch_idempotent(std::slice::from_ref(&next), "orders", &token)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("pending rows"), "{err}");
+    sink.flush().await.unwrap();
+    assert_eq!(sink.last_committed_token("orders").await.unwrap(), None);
+
+    let err = sink
+        .write_batch_idempotent(std::slice::from_ref(&next), "orders", "invalid")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("invalid page commit token"),
+        "{err}"
+    );
+    sink.write_batch_idempotent(std::slice::from_ref(&next), "orders", &token)
+        .await
+        .unwrap();
+    let err = sink.write_batch(&[json!({"id": 3})]).await.unwrap_err();
+    assert!(err.to_string().contains("pending tokened page"), "{err}");
+    let err = sink
+        .write_batch_idempotent(&[json!({"id": 3})], "orders", &format_token(2))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("pending rows"), "{err}");
+    sink.flush().await.unwrap();
+    assert_eq!(
+        sink.last_committed_token("orders").await.unwrap(),
+        Some(token)
+    );
+    assert_eq!(read_rows(&dir, "tokened_page").await, vec![row, next]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recreated_table_never_receives_old_buffered_files() {
+    let dir = TempDir::new().unwrap();
+    let cfg = sink_config(&dir, "recreated");
+    let old = IcebergSink::new(cfg.clone()).await.unwrap();
+    old.write_batch(&[json!({"id": 1})]).await.unwrap();
+    old.flush().await.unwrap();
+    old.write_batch(&[json!({"id": 2})]).await.unwrap();
+
+    let reader = open_reader_catalog(&dir).await;
+    let tid = TableIdent::new(
+        NamespaceIdent::from_strs(["db"]).unwrap(),
+        "recreated".into(),
+    );
+    let original = reader.load_table(&tid).await.unwrap().metadata().uuid();
+    reader.drop_table(&tid).await.unwrap();
+    let new = IcebergSink::new(cfg).await.unwrap();
+    let replacement_row = json!({"id": 3});
+    new.write_batch(std::slice::from_ref(&replacement_row))
+        .await
+        .unwrap();
+    new.flush().await.unwrap();
+    assert_ne!(
+        original,
+        reader.load_table(&tid).await.unwrap().metadata().uuid()
+    );
+
+    let err = old.flush().await.unwrap_err();
+    assert!(err.to_string().contains("table was replaced"), "{err}");
+    assert_eq!(read_rows(&dir, "recreated").await, vec![replacement_row]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_same_scope_appends_publish_one_logical_page() {
+    use faucet_core::idempotency::format_token_with_bookmark;
+    let dir = TempDir::new().unwrap();
+    let cfg = sink_config(&dir, "same_scope");
+    let initial = IcebergSink::new(cfg.clone()).await.unwrap();
+    initial.write_batch(&[json!({"id": 1})]).await.unwrap();
+    initial.flush().await.unwrap();
+
+    let a = IcebergSink::new(cfg.clone()).await.unwrap();
+    let b = IcebergSink::new(cfg).await.unwrap();
+    let token = format_token_with_bookmark(1, Some(&json!({"position": 2})));
+    let records = [json!({"id": 2})];
+    a.write_batch_idempotent(&records, "orders", &token)
+        .await
+        .unwrap();
+    b.write_batch_idempotent(&records, "orders", &token)
+        .await
+        .unwrap();
+    let (a_result, b_result) = tokio::join!(a.flush(), b.flush());
+    a_result.unwrap();
+    b_result.unwrap();
+    assert_eq!(a.last_committed_token("orders").await.unwrap(), Some(token));
+    assert_eq!(
+        read_rows(&dir, "same_scope").await,
+        vec![json!({"id": 1}), records[0].clone()]
+    );
+}
+
 /// The per-row write path runs its data-file write through the call
 /// context: it is metered, and a spent deadline stops it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -379,7 +379,7 @@ async fn dropping_a_pending_commit_leaves_the_sink_unusable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn orphans_are_deleted_with_working_credentials() {
+async fn a_submitted_commit_conflict_keeps_the_data_files() {
     let fakes = Fakes::start(Vend::Always).await;
     let sink = IcebergSink::new(config_with(
         fakes.catalog(json!({})),
@@ -402,19 +402,8 @@ async fn orphans_are_deleted_with_working_credentials() {
     );
     assert!(sink.write_batch(&page(3)).await.is_err());
     assert_eq!(fakes.snapshots(TABLE), 1);
-    assert_eq!(fakes.object_count("/data/"), 1, "the orphan was deleted");
-    let deletes: Vec<_> = fakes
-        .s3_calls()
-        .into_iter()
-        .filter(|c| c.method == "DELETE")
-        .collect();
-    assert!(!deletes.is_empty());
-    assert!(
-        deletes
-            .iter()
-            .all(|c| c.generation.is_some() && c.status < 300),
-        "{deletes:?}"
-    );
+    assert_eq!(fakes.object_count("/data/"), 2);
+    assert!(fakes.s3_calls().iter().all(|call| call.method != "DELETE"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
