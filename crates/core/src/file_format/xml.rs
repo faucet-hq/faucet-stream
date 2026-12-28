@@ -20,13 +20,14 @@ use std::collections::HashSet;
 /// Parse XML bytes into records.
 ///
 /// A custom `record_element` selects the outermost matching descendants of
-/// the document root in document order. A missing match is an error for a
-/// non-empty root. The default name (`record`) uses direct children or a chain
-/// of single wrappers, then falls back to the root's children if they all have
-/// one name.
+/// the document root in document order. If none match, a matching root is one
+/// record. A missing match is an error for a non-empty root. The default name
+/// (`record`) uses direct children or a chain of single wrappers, then falls
+/// back to the root's children if they all have one name.
 pub fn decode(bytes: &[u8], record_element: &str) -> Result<Vec<Value>, FaucetError> {
     if record_element != super::default_record_element() {
-        return parse(bytes, Some(record_element)).map(|(_, records)| records);
+        let (text, encoding) = xml_text(bytes)?;
+        return parse(&text, encoding, Some(record_element)).map(|(_, records)| records);
     }
 
     let doc = to_json(bytes)?;
@@ -368,15 +369,16 @@ fn check_encoding(
 
 /// Compact XML → JSON.
 pub fn to_json(bytes: &[u8]) -> Result<Value, FaucetError> {
-    parse(bytes, None).map(|(root, _)| Value::Object(root))
+    let (text, encoding) = xml_text(bytes)?;
+    parse(&text, encoding, None).map(|(root, _)| Value::Object(root))
 }
 
 fn parse(
-    bytes: &[u8],
+    text: &str,
+    encoding: Option<&str>,
     selector: Option<&str>,
 ) -> Result<(Map<String, Value>, Vec<Value>), FaucetError> {
-    let (text, encoding) = xml_text(bytes)?;
-    let mut reader = quick_xml::Reader::from_str(&text);
+    let mut reader = quick_xml::Reader::from_str(text);
     reader.config_mut().expand_empty_elements = true;
     let mut stack = vec![Some((Map::new(), String::new()))];
     let mut names = Vec::new();
@@ -384,6 +386,7 @@ fn parse(
     let mut selected_depth = None;
     let mut root_has_children = false;
     let mut root_nonempty = None;
+    let mut root_matches = false;
 
     loop {
         match reader
@@ -441,6 +444,7 @@ fn parse(
                     .ok_or_else(|| unbalanced("unmatched closing tag"))?;
                 if let Some((obj, text)) = frame {
                     if depth == 1 && selector.is_some() {
+                        root_matches = selector == Some(name.as_str());
                         root_nonempty = Some(
                             root_has_children
                                 || !obj.is_empty()
@@ -484,7 +488,10 @@ fn parse(
                 "xml: text outside the document element".into(),
             ));
         }
-        if nonempty && records.is_empty() {
+        if records.is_empty() && root_matches {
+            let (document, _) = parse(text, encoding, None)?;
+            records.extend(document.into_values());
+        } else if records.is_empty() && nonempty {
             return Err(FaucetError::Source(format!(
                 "xml: no <{selector}> descendants of the document root — check `xml.record_element`"
             )));
@@ -641,11 +648,34 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_selector_uses_a_matching_root_without_matching_descendants() {
+        for (xml, expected) in [
+            (
+                r#"<p:row xmlns:p="urn:rows" id="7"><p:field>a</p:field><field>b</field> text </p:row>"#,
+                json!({"@p": "urn:rows", "@id": "7", "field": ["a", "b"], "#text": "text"}),
+            ),
+            ("<row> some text </row>", json!("some text")),
+            ("<row/>", json!("")),
+            ("<row> \r\n\t </row>", json!("")),
+        ] {
+            assert_eq!(
+                decode(xml.as_bytes(), "row").expect("decode"),
+                vec![expected]
+            );
+        }
+
+        let xml = utf16("<row><id>1</id></row>", true);
+        assert_eq!(
+            decode(&xml, "row").expect("decode"),
+            vec![json!({"id": "1"})]
+        );
+    }
+
+    #[test]
     fn a_custom_selector_miss_requires_an_empty_root() {
         for xml in [
             "<rows><summary>empty export</summary></rows>",
             "<rows><summary/><totals/></rows>",
-            "<row><id>1</id></row>",
             "<rows count='0'/>",
             "<rows>text</rows>",
             "<rows>&#160;</rows>",
@@ -654,7 +684,7 @@ mod tests {
             assert!(matches!(err, FaucetError::Source(_)));
             assert!(err.to_string().contains("no <row> descendants"), "{err}");
         }
-        for xml in ["<rows/>", "<row/>", "<rows> \r\n\t </rows>"] {
+        for xml in ["<rows/>", "<rows> \r\n\t </rows>"] {
             assert!(
                 decode(xml.as_bytes(), "row")
                     .expect("empty root")
@@ -672,6 +702,9 @@ mod tests {
             "<rows><row id='1'/><summary>&unknown;</summary></rows>",
             "<rows><row id='1'/></rows><summary/>",
             "<rows><row id='1'/></rows>trailing text",
+            "<row><id>1</id>",
+            "<row><id>1</id></row><summary/>",
+            "<row/>trailing text",
         ] {
             let err = decode(xml.as_bytes(), "row").expect_err("malformed document");
             assert!(matches!(err, FaucetError::Source(_)), "{err}");

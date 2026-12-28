@@ -1017,7 +1017,9 @@ fixed Avro types retain their decimal precision and scale or UUID type.
 
 The shared XML codec accepts UTF-8 and BOM-marked UTF-16. A custom
 `xml.record_element` selects the outermost matching descendants in document
-order and fails on a non-empty document with no match. XML writes require
+order. If no descendant matches and the root matches, the root becomes one
+record, including an empty string for an empty matching root. A non-empty
+document with no match fails. XML writes require
 unprefixed framing names and reject collisions after field-name sanitization.
 
 Defaults: `transform-flatten`, `transform-rename-keys`, `transform-keys-case`.
