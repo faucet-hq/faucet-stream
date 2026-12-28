@@ -68,6 +68,7 @@ deploy/                       — container + Kubernetes assets
   otel/                       — log-shipping recipes (Alloy → Loki, OTel Collector → S3/GCS/Azure)
 supply-chain/                 — cargo-vet audits, imports and exemptions (checked by `cargo vet --locked` in CI)
 scripts/                      — helper and CI-check scripts (try-local.sh, build-image.sh, chaos/run.sh, …)
+│   ├── conformance-evidence/  # Rust AST evidence for the conformance coverage gate
   schema-breaking.py          — classifies schema snapshot changes against the newest release tag (test_schema_breaking.py)
   schema-quality-allow.txt    — ledger of reasoned exceptions to the config schema quality gate
 docs/site/                    — Astro Starlight documentation site (pages under docs/site/src/content/docs, generated reference pages under docs/site/generated)

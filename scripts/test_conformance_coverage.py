@@ -36,16 +36,14 @@ REQUIREMENTS = [
      "assertions": ["assert_discover_roundtrips"], "summary": "discover"},
 ]
 
-ALL_SINK_CALLS = """
-conf::assert_descriptor_matches_sink(&d, "x", &cfg, &sink);
-assert_sink_call_deadline(|| make(), &rows).await;
-"""
+ALL_SINK_CALLS = ("assert_descriptor_matches_sink", "assert_sink_call_deadline")
 
 
 class Repo:
     def __init__(self, sinks=None, sources=None):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        self.evidence = {}
         snap = {"requirements": REQUIREMENTS, "sources": sources or {}, "sinks": sinks or {}}
         self.write("crates/conformance/declared-capabilities.json", json.dumps(snap))
 
@@ -59,10 +57,13 @@ class Repo:
         self.write(f"{base}/Cargo.toml", f'[package]\nname = "faucet-{role}-{kind}"\n')
         self.write(f"{base}/src/lib.rs", src)
         if test is not None:
-            self.write(f"{base}/tests/conformance.rs", test)
+            self.evidence[f"{base}/tests/conformance.rs"] = test
 
     def check(self):
-        return cc.check(str(self.root))
+        return cc.check(self.root, self.extract)
+
+    def extract(self, root, paths):
+        return {path: self.evidence[path] for path in paths & self.evidence.keys()}
 
     def close(self):
         self.tmp.cleanup()
@@ -120,24 +121,8 @@ class CoverageTest(unittest.TestCase):
         r = self.repo(sinks={"x": sink_caps(idempotent_writes=True)})
         r.crate("sink", "x", "", ALL_SINK_CALLS)
         self.assertIn("idempotent_writes", r.check()[0])
-        r.crate("sink", "x", "", ALL_SINK_CALLS + "conf::assert_capabilities_truthful(&s, c).await;")
+        r.crate("sink", "x", "", ALL_SINK_CALLS + ("assert_capabilities_truthful",))
         self.assertEqual(r.check(), [])
-
-    def test_commented_out_call_does_not_count(self):
-        r = self.repo(sinks={"x": sink_caps(idempotent_writes=True)})
-        r.crate("sink", "x", "", ALL_SINK_CALLS + "// assert_idempotent_replay(&s, c).await;")
-        self.assertEqual(len(r.check()), 1)
-
-    def test_ignored_test_call_does_not_count(self):
-        r = self.repo(sinks={"x": sink_caps(idempotent_writes=True)})
-        r.crate(
-            "sink",
-            "x",
-            "",
-            ALL_SINK_CALLS
-            + '#[tokio::test]\n#[ignore = "needs a backend"]\nasync fn eo() { if true { assert_idempotent_replay(&s, c).await; } }',
-        )
-        self.assertEqual(len(r.check()), 1)
 
     def test_override_after_a_comment_opener_inside_a_string_is_seen(self):
         r = self.repo(sinks={"x": sink_caps()})
@@ -148,12 +133,7 @@ class CoverageTest(unittest.TestCase):
         r = self.repo(sinks={"x-y": sink_caps(idempotent_writes=True)})
         r.crate("sink", "x-y", "", ALL_SINK_CALLS)
         self.assertEqual(len(r.check()), 1)
-        r.write("crates/interop-tests/tests/x_y_sink_conformance.rs", "assert_idempotent_replay(&s, c).await;")
-        self.assertEqual(r.check(), [])
-
-    def test_turbofish_call_counts(self):
-        r = self.repo(sinks={"x": sink_caps(idempotent_writes=True)})
-        r.crate("sink", "x", "", ALL_SINK_CALLS + "assert_idempotent_replay::<X, _, _>(&s, c).await;")
+        r.evidence["crates/interop-tests/tests/x_y_sink_conformance.rs"] = ["assert_idempotent_replay"]
         self.assertEqual(r.check(), [])
 
     def test_write_mode_trigger(self):
@@ -204,7 +184,7 @@ class CoverageTest(unittest.TestCase):
         r.crate("sink", "x", "", ALL_SINK_CALLS)
         r.write(cc.EXEMPT, "# comment\nfaucet-sink-x idempotent_writes: backend not in CI\n")
         self.assertEqual(r.check(), [])
-        r.crate("sink", "x", "", ALL_SINK_CALLS + "assert_idempotent_replay(&s, c).await;")
+        r.crate("sink", "x", "", ALL_SINK_CALLS + ("assert_idempotent_replay",))
         self.assertIn("remove the exemption", r.check()[0])
 
     def test_exemption_for_a_requirement_that_does_not_apply_fails(self):
@@ -224,7 +204,7 @@ class CoverageTest(unittest.TestCase):
 
     def test_call_deadline_file_exempts_the_call_deadline(self):
         r = self.repo(sinks={"x": sink_caps()})
-        r.crate("sink", "x", "", "conf::assert_descriptor_matches_sink(&d, k, &c, &s);")
+        r.crate("sink", "x", "", ("assert_descriptor_matches_sink",))
         r.write(cc.CALL_EXEMPT, "faucet-sink-x: local file writes only\n")
         self.assertEqual(r.check(), [])
 
@@ -253,6 +233,48 @@ class CoverageTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             cc.applies({"kind": "nope"}, {}, "")
 
+    def test_target_features_are_package_local_and_required(self):
+        root = Path("/repo")
+        package = {
+            "id": "example",
+            "features": {"default": ["available"], "available": []},
+            "targets": [
+                {"src_path": "/repo/tests/conformance.rs", "kind": ["test"],
+                 "required-features": ["available"]},
+                {"src_path": "/repo/tests/other.rs", "kind": ["test"],
+                 "required-features": ["unavailable"]},
+                {"src_path": "/repo/src/lib.rs", "kind": ["lib"]},
+            ],
+        }
+        other = {"id": "other", "features": {"unavailable": []}, "targets": []}
+        dependency = {"id": "dep", "features": {}, "targets": [
+            {"src_path": "/external/tests/conformance.rs", "kind": ["test"]},
+        ]}
+        metadata = {"workspace_members": ["example", "other"],
+                    "packages": [package, other, dependency]}
+        self.assertEqual(cc.coverage_targets(root, metadata),
+                         {"tests/conformance.rs": ["available", "default"]})
+
+    def test_evidence_collection_failure_fails_gate(self):
+        import contextlib
+        import io
+
+        def unavailable(_root, _paths):
+            raise ValueError("unknown conformance cfg condition")
+
+        r = self.repo()
+        import os
+
+        cwd = os.getcwd()
+        try:
+            os.chdir(r.root)
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(cc.main(unavailable), 1)
+            self.assertIn("unknown conformance cfg condition", stderr.getvalue())
+            self.assertIn(cc.PROFILE, stderr.getvalue())
+        finally:
+            os.chdir(cwd)
+
     def test_main_exit_codes(self):
         r = self.repo(sinks={"x": sink_caps()})
         r.crate("sink", "x", "", ALL_SINK_CALLS)
@@ -264,9 +286,9 @@ class CoverageTest(unittest.TestCase):
         try:
             os.chdir(r.root)
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(cc.main(), 0)
-                r.crate("sink", "x", "", "")
-                self.assertEqual(cc.main(), 1)
+                self.assertEqual(cc.main(r.extract), 0)
+                r.crate("sink", "x", "", ())
+                self.assertEqual(cc.main(r.extract), 1)
         finally:
             os.chdir(cwd)
 

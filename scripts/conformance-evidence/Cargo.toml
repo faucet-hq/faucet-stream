@@ -1,0 +1,12 @@
+[package]
+name = "faucet-conformance-evidence"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.157"
+syn = { version = "=3.0.6", default-features = false, features = ["full", "parsing", "printing", "visit"] }
