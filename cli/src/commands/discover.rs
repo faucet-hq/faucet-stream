@@ -257,49 +257,6 @@ pub(crate) fn unique_row_ids(datasets: &[DatasetDescriptor]) -> Vec<String> {
         .collect()
 }
 
-/// The ids releases before #862 L-040 assigned, for each dataset whose id
-/// changed: a sanitized name stayed plain unless another dataset shared it.
-pub(crate) fn legacy_row_ids(datasets: &[DatasetDescriptor]) -> Vec<Option<String>> {
-    use std::collections::{HashMap, HashSet};
-    let bases: Vec<String> = datasets.iter().map(|d| sanitize_row_id(&d.name)).collect();
-    let mut base_count: HashMap<&str, usize> = HashMap::new();
-    let mut name_count: HashMap<&str, usize> = HashMap::new();
-    for (d, b) in datasets.iter().zip(&bases) {
-        *base_count.entry(b.as_str()).or_default() += 1;
-        *name_count.entry(d.name.as_str()).or_default() += 1;
-    }
-    let current = unique_row_ids(datasets);
-    let mut seen: HashSet<String> = HashSet::new();
-    datasets
-        .iter()
-        .zip(&bases)
-        .zip(current)
-        .map(|((d, base), now)| {
-            let reserved = crate::expand::RESERVED_IDS.contains(&base.as_str())
-                || d.name.chars().all(|c| !c.is_ascii_alphanumeric());
-            let exact = d.name == *base && name_count[d.name.as_str()] == 1;
-            let plain = !reserved && (base_count[base.as_str()] == 1 || exact);
-            let mut id = if plain {
-                base.clone()
-            } else {
-                let mut material = d.name.clone();
-                if name_count[d.name.as_str()] > 1 {
-                    material.push('\0');
-                    material.push_str(&d.config_patch.to_string());
-                }
-                format!("{base}-{:08x}", fnv1a(&material) as u32)
-            };
-            let stem = id.clone();
-            let mut n = 1;
-            while !seen.insert(id.clone()) {
-                n += 1;
-                id = format!("{stem}-{n}");
-            }
-            (id != now).then_some(id)
-        })
-        .collect()
-}
-
 fn fnv1a(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
@@ -435,7 +392,6 @@ fn render_discovered_config(
         .map_err(|e| CliError::Internal(format!("yaml render: {e}")))?;
 
     let row_ids = unique_row_ids(datasets);
-    let legacy_ids = legacy_row_ids(datasets);
     let shared_sink = shared_sink_spec(&root, sink_template);
     let destinations: Vec<Option<String>> = datasets
         .iter()
@@ -459,7 +415,7 @@ fn render_discovered_config(
         doc.push_str("# NOTE: the input config's `matrix:` block was replaced.\n");
     }
     doc.push_str("matrix:\n");
-    for (i, (d, id)) in datasets.iter().zip(&row_ids).enumerate() {
+    for (d, id) in datasets.iter().zip(&row_ids) {
         let est = d
             .estimated_rows
             .map(|n| format!(", ~{n} rows"))
@@ -475,9 +431,6 @@ fn render_discovered_config(
         }
         let mut row =
             json!({ "id": id, "source": { "config": inert_directives(d.config_patch.clone()) } });
-        if let Some(old) = &legacy_ids[i] {
-            row["legacy_state_ids"] = json!([old]);
-        }
         // Cost hint for `execution.schedule: lpt` (#644). Discovery is the one
         // place that knows both halves, so it is where the estimate belongs —
         // the executor just ranks by it.
@@ -798,8 +751,7 @@ mod tests {
     }
 
     /// #862 L-040: a dataset's id depends on it alone, so a newly discovered
-    /// dataset that sanitizes alike never renames an existing row; the id an
-    /// earlier release used is reported so its state can be moved.
+    /// dataset that sanitizes alike never renames an existing row.
     #[test]
     fn a_new_look_alike_dataset_leaves_existing_ids_alone() {
         let before = [ds("public.orders", "table", json!({"q": 1}))];
@@ -808,16 +760,6 @@ mod tests {
             ds("public/orders", "table", json!({"q": 2})),
         ];
         assert_eq!(unique_row_ids(&before)[0], unique_row_ids(&after)[0]);
-        assert_eq!(
-            legacy_row_ids(&before),
-            vec![Some("public_orders".to_string())]
-        );
-        assert_eq!(
-            legacy_row_ids(&[ds("orders", "table", json!({}))]),
-            vec![None]
-        );
-        let legacy_after = legacy_row_ids(&after);
-        assert!(legacy_after.iter().all(Option::is_none), "{legacy_after:?}");
         let rendered = render_discovered_config(
             "version: 1\nname: d\npipeline:\n  source: { type: sqlite, config: { path: x.db } }\n  sink: { type: stdout, config: {} }\n",
             "default",
@@ -826,7 +768,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            rendered.contains("legacy_state_ids") && rendered.contains("public_orders"),
+            !rendered.contains("legacy_state_ids") && rendered.contains("public_orders-"),
             "{rendered}"
         );
     }
@@ -947,7 +889,7 @@ pipeline:
         let nodes = crate::expand::expand(&cfg).unwrap();
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].id, "public_orders-1f58f903");
-        assert_eq!(nodes[0].legacy_state_ids, vec!["public_orders".to_string()]);
+        assert!(nodes[0].legacy_state_ids.is_empty());
         assert_eq!(
             nodes[0].source.config["query"], "SELECT * FROM \"public\".\"orders\"",
             "row patch deep-merged over the connection config"

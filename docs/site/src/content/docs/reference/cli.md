@@ -1041,8 +1041,10 @@ namespace `{name}::…` in the `state:` store(s):
   (`--skip-watermark-check` skips reading the watermark — the command refuses
   when it cannot be read).
 - **`reset`** — forget one row's bookmark(s) so its next run re-syncs from the
-  start; `--include-markers` also forgets its SLA / profiling baselines, run
-  outcomes and rollback markers. An exactly-once row keeps its envelope with a
+  start. The reset plan includes retained bookmark aliases, and applying it
+  clears those aliases before the current bookmark. Stop concurrent writers
+  before resetting. `--include-markers` also forgets its SLA / profiling
+  baselines, run outcomes and rollback markers. An exactly-once row keeps its envelope with a
   null bookmark at the sink-safe sequence; `--rewind-token` instead deletes
   the sink's commit token too (sinks that support it: postgres / sqlite /
   mysql).

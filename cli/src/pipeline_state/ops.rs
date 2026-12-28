@@ -7,7 +7,7 @@
 //! raised to the sink's watermark when that is ahead, so a moved or reset
 //! bookmark is honoured instead of being re-anchored to the sink's position.
 
-use super::keys::{ClassifiedKey, KeyKind, classify};
+use super::keys::{ClassifiedKey, KeyKind};
 use super::lease::{self, RunLease};
 use super::target::{PipelineTarget, RowRole, RowTarget};
 use crate::auth_catalog::AuthCatalog;
@@ -129,6 +129,7 @@ pub struct KeyEntry {
 /// enumerate, derived from the config otherwise.
 pub async fn collect_keys(target: &PipelineTarget, stores: &Stores) -> CliResult<Vec<KeyEntry>> {
     let prefix = namespace_prefix(&target.pipeline);
+    let classify = target.key_classifier();
     let mut keys: BTreeMap<String, ClassifiedKey> = BTreeMap::new();
     for (_, store) in stores.all() {
         let listed = if store.supports_list() {
@@ -137,7 +138,7 @@ pub async fn collect_keys(target: &PipelineTarget, stores: &Stores) -> CliResult
             derived_keys(target, store.as_ref()).await?
         };
         for k in listed {
-            if let Some(c) = classify(&target.pipeline, &k) {
+            if let Some(c) = classify(&k) {
                 keys.insert(k, c);
             }
         }
@@ -343,8 +344,8 @@ pub async fn show(
                 (KeyKind::Bookmark, Some(_)) => state.sub_bookmarks.push(e.clone()),
                 (KeyKind::Lease, None) if e.value.is_null() => {}
                 (KeyKind::Lease, None) => {
-                    state.running =
-                        RunLease::from_value(e.value.clone()).filter(|l| l.is_live(now));
+                    state.running = RunLease::from_value(e.value.clone())
+                        .filter(|l| lease::is_active(&base, l, now));
                     state.markers.push(e.clone());
                 }
                 _ => state.markers.push(e.clone()),
@@ -423,7 +424,7 @@ async fn live_leases(
     let mut out = Vec::new();
     for base in bases {
         if let Some(l) = lease::read(store, &base).await?
-            && l.is_live(now)
+            && lease::is_active(&base, &l, now)
         {
             out.push((base, l));
         }
@@ -455,7 +456,7 @@ pub(crate) async fn refuse_if_running(
     for base in bases {
         if !held.iter().any(|(b, _)| b == base)
             && let Some(l) = lease::read(store, base).await?
-            && l.is_live(now)
+            && lease::is_active(base, &l, now)
         {
             held.push((base.clone(), l));
         }
@@ -789,6 +790,23 @@ pub async fn reset(
     let targets: Vec<&KeyEntry> = entries.iter().filter(|e| wanted(e)).collect();
     let mut bases: Vec<String> = vec![base.clone()];
     bases.extend(targets.iter().filter_map(|e| e.key.base(&target.pipeline)));
+    let mut aliases = Vec::new();
+    if req.parent_key.is_none() {
+        for old in &row.legacy_state_ids {
+            let key = target.base_key(old);
+            if bases.contains(&key) {
+                continue;
+            }
+            bases.push(key.clone());
+            if let Some(value) = store.get(&key).await? {
+                aliases.push(KeyChange {
+                    key,
+                    before: value,
+                    after: None,
+                });
+            }
+        }
+    }
     bases.dedup();
     let mut warnings = refuse_if_running(
         store.as_ref(),
@@ -800,7 +818,8 @@ pub async fn reset(
     )
     .await?;
 
-    let mut changes = Vec::new();
+    let alias_count = aliases.len();
+    let mut changes = aliases;
     let mut exactly_once = None;
     let mut rewind: Vec<String> = Vec::new();
     for e in targets {
@@ -842,13 +861,16 @@ pub async fn reset(
     }
     let mut token_rewound = false;
     if !req.dry_run {
+        for alias in &changes[..alias_count] {
+            store.delete(&alias.key).await?;
+        }
         // Tokens go first: the state keys still name them if a rewind fails,
         // so running the reset again finishes it.
         if !rewind.is_empty() {
             let sink = build_row_sink(row, auth).await?;
             token_rewound = rewind_tokens(sink.as_ref(), &rewind).await?;
         }
-        for c in &changes {
+        for c in &changes[alias_count..] {
             match &c.after {
                 Some(v) => store.put(&c.key, v).await?,
                 None => store.delete(&c.key).await?,
@@ -987,8 +1009,9 @@ pub async fn import(
 
     // Route each key to the store its row uses.
     let mut groups: Vec<StoreGroup> = Vec::new();
+    let classify = target.key_classifier();
     for (key, value) in &req.export.keys {
-        let Some(c) = classify(&target.pipeline, key) else {
+        let Some(c) = classify(key) else {
             continue;
         };
         if c.kind == KeyKind::Lease {
@@ -1130,6 +1153,124 @@ matrix:
 
     fn now() -> DateTime<Utc> {
         Utc::now()
+    }
+
+    #[tokio::test]
+    async fn partition_state_is_routed_to_the_configured_chunk_store() {
+        let mut t = target("");
+        t.rows[0].id = "a::partition::3".into();
+        t.rows[0].state = Some(StateStoreSpec {
+            kind: "memory".into(),
+            config: json!({}),
+        });
+        t.state = Some(StateStoreSpec {
+            kind: "memory".into(),
+            config: Value::Null,
+        });
+        let s = Stores::build(&t, None).await.unwrap();
+        let current = "orders::a::partition::3";
+        let legacy = "orders::a::partition::03";
+        let current_store = s.for_row("a::partition::3").unwrap();
+        assert!(!Arc::ptr_eq(current_store, &s.stores[s.pipeline.unwrap()]));
+        let mut export = StateExport::new("orders");
+        export.keys.insert(current.into(), json!(3));
+        export.keys.insert(legacy.into(), json!(2));
+        import(
+            &t,
+            &s,
+            &ImportRequest {
+                export,
+                overwrite: false,
+                dry_run: false,
+                force: false,
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+        let report = show(&t, &s, None, now()).await.unwrap();
+        assert_eq!(report.rows[0].bookmark, Some(json!(3)));
+        assert_eq!(report.orphans[0].key.key, legacy);
+        assert_eq!(current_store.get(current).await.unwrap(), Some(json!(3)));
+        assert!(current_store.get(legacy).await.unwrap().is_none());
+        let classified = t.key_classifier()("orders::a::partition::3::7::__lease__").unwrap();
+        assert_eq!(classified.row.as_deref(), Some("a::partition::3"));
+        assert_eq!(classified.sub.as_deref(), Some("7"));
+    }
+
+    #[tokio::test]
+    async fn reset_plans_and_clears_retained_aliases_before_the_current_bookmark() {
+        let t = target("  - id: renamed\n    legacy_state_ids: [retired]\n");
+        let (s, store) = stores(&t).await;
+        let auth = AuthCatalog::new();
+        let mut request = ResetRequest {
+            row: "renamed".into(),
+            dry_run: true,
+            ..Default::default()
+        };
+        store.put("orders::retired", &json!(1)).await.unwrap();
+        let alias_only = reset(&t, &s, &auth, &request, now()).await.unwrap();
+        assert_eq!(alias_only.changes.len(), 1);
+        assert_eq!(alias_only.changes[0].key, "orders::retired");
+        assert_eq!(store.get("orders::retired").await.unwrap(), Some(json!(1)));
+
+        store.put("orders::renamed", &json!(2)).await.unwrap();
+        let guard = lease::acquire(Arc::clone(&store), "orders::retired", "alias-holder")
+            .await
+            .unwrap();
+        assert!(
+            reset(&t, &s, &auth, &request, now())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("alias-holder")
+        );
+        guard.release().await;
+
+        request.dry_run = false;
+        let result = reset(&t, &s, &auth, &request, now()).await.unwrap();
+        let keys: Vec<_> = result.changes.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["orders::retired", "orders::renamed"]);
+        for key in keys {
+            assert!(store.get(key).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_alias_deletion_leaves_the_current_bookmark_available() {
+        struct RetainedAlias(MemoryStateStore);
+        #[faucet_core::async_trait]
+        impl StateStore for RetainedAlias {
+            async fn get(&self, key: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
+                self.0.get(key).await
+            }
+            async fn put(&self, key: &str, value: &Value) -> Result<(), faucet_core::FaucetError> {
+                self.0.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), faucet_core::FaucetError> {
+                if key == "orders::retired" {
+                    return Err(faucet_core::FaucetError::State(
+                        "alias deletion failed".into(),
+                    ));
+                }
+                self.0.delete(key).await
+            }
+        }
+
+        let t = target("  - id: renamed\n    legacy_state_ids: [retired]\n");
+        let store: Arc<dyn StateStore> = Arc::new(RetainedAlias(MemoryStateStore::new()));
+        let s = Stores::build(&t, Some(Arc::clone(&store))).await.unwrap();
+        store.put("orders::retired", &json!(1)).await.unwrap();
+        store.put("orders::renamed", &json!(2)).await.unwrap();
+        let request = ResetRequest {
+            row: "renamed".into(),
+            ..Default::default()
+        };
+        let error = reset(&t, &s, &AuthCatalog::new(), &request, now())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("alias deletion failed"));
+        assert_eq!(store.get("orders::renamed").await.unwrap(), Some(json!(2)));
     }
 
     #[tokio::test]

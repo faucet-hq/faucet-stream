@@ -167,6 +167,23 @@ impl StateStore for InstrumentedStateStore {
         Ok(written)
     }
 
+    fn supports_compare_and_delete(&self) -> bool {
+        self.inner.supports_compare_and_delete()
+    }
+
+    async fn compare_and_delete(&self, key: &str, expected: &Value) -> Result<bool, FaucetError> {
+        let base = self.base_labels();
+        let _timer = DurationGuard::new("faucet_state_delete_duration_seconds", base.clone());
+        let deleted = self.count_error(
+            "compare_and_delete",
+            self.inner.compare_and_delete(key, expected).await,
+        )?;
+        if deleted {
+            counter!("faucet_state_delete_total", base).increment(1);
+        }
+        Ok(deleted)
+    }
+
     fn supports_atomic_batch(&self) -> bool {
         self.inner.supports_atomic_batch()
     }
@@ -321,6 +338,10 @@ mod tests {
         let wrapped = InstrumentedStateStore::new(Arc::clone(&inner), labels());
         assert!(wrapped.compare_and_put("k", None, &json!(1)).await.unwrap());
         assert!(!wrapped.compare_and_put("k", None, &json!(2)).await.unwrap());
+        assert!(wrapped.supports_compare_and_delete());
+        assert!(!wrapped.compare_and_delete("k", &json!(2)).await.unwrap());
+        assert!(wrapped.compare_and_delete("k", &json!(1)).await.unwrap());
+        assert!(inner.get("k").await.unwrap().is_none());
         wrapped
             .put_batch(&[("a".into(), json!(1)), ("b".into(), json!(2))])
             .await

@@ -7,6 +7,7 @@ use crate::cli::{StateArgs, StateCommand, StateLoadArgs, StateMutateArgs};
 use crate::config::PipelineConfig;
 use crate::error::{CliError, CliResult};
 use crate::pipeline_state::keys::KeyKind;
+use crate::pipeline_state::lease::{self, RunLease};
 use crate::pipeline_state::ops::{self, KeyEntry, Stores};
 use crate::pipeline_state::{PipelineTarget, cli_pipeline_name};
 use chrono::Utc;
@@ -313,9 +314,11 @@ fn marker_summary(e: &KeyEntry) -> String {
                 fmt(&o.last_failure)
             )
         }
-        KeyKind::Lease => match crate::pipeline_state::lease::RunLease::from_value(v.clone()) {
-            Some(l) if l.is_live(Utc::now()) => format!("run {} in flight", l.run_id),
-            Some(l) => format!("expired lease of run {}", l.run_id),
+        KeyKind::Lease => match RunLease::from_value(v.clone()) {
+            Some(l) if lease::is_active_key(&e.key.key, &l, Utc::now()) => {
+                format!("run {} in flight", l.run_id)
+            }
+            Some(l) => format!("stale lease of run {}", l.run_id),
             None => "unreadable".into(),
         },
         _ => compact(v),
@@ -521,7 +524,7 @@ mod tests {
         let live = json!({"run_id": "r", "pid": 1, "acquired_at": Utc::now(), "expires_at": Utc::now() + chrono::Duration::seconds(60)});
         assert!(marker_summary(&entry("p::r::__lease__", live)).contains("in flight"));
         let dead = json!({"run_id": "r", "pid": 1, "acquired_at": Utc::now(), "expires_at": Utc::now() - chrono::Duration::seconds(60)});
-        assert!(marker_summary(&entry("p::r::__lease__", dead)).contains("expired"));
+        assert!(marker_summary(&entry("p::r::__lease__", dead)).contains("stale lease"));
         assert!(marker_summary(&entry("p::r::__lease__", json!(1))).contains("unreadable"));
         assert!(marker_summary(&entry("p::__replication__", json!({"a": 1}))).contains("\"a\""));
         assert_eq!(compact(&json!("x".repeat(300))).chars().count(), 200);

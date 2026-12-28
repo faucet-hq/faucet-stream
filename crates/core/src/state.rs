@@ -95,6 +95,19 @@ pub trait StateStore: Send + Sync {
         Ok(true)
     }
 
+    /// Whether this store implements atomic conditional deletion.
+    fn supports_compare_and_delete(&self) -> bool {
+        false
+    }
+
+    /// Remove `key` only if its stored value equals `expected`.
+    /// Returns false if the key is absent or the value differs.
+    async fn compare_and_delete(&self, _key: &str, _expected: &Value) -> Result<bool, FaucetError> {
+        Err(FaucetError::State(
+            "this state store does not support atomic conditional deletion".into(),
+        ))
+    }
+
     /// Whether [`put_batch`](Self::put_batch) commits all-or-nothing.
     fn supports_atomic_batch(&self) -> bool {
         false
@@ -507,6 +520,20 @@ impl StateStore for MemoryStateStore {
         Ok(true)
     }
 
+    fn supports_compare_and_delete(&self) -> bool {
+        true
+    }
+
+    async fn compare_and_delete(&self, key: &str, expected: &Value) -> Result<bool, FaucetError> {
+        validate_state_key(key)?;
+        let mut map = self.inner.lock().await;
+        if map.get(key) != Some(expected) {
+            return Ok(false);
+        }
+        map.remove(key);
+        Ok(true)
+    }
+
     fn supports_atomic_batch(&self) -> bool {
         true
     }
@@ -846,7 +873,12 @@ impl FileStateStore {
         std::sync::Arc::clone(&self.write_locks[slot])
     }
 
-    async fn put_locked(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+    async fn put_locked(
+        &self,
+        key: &str,
+        value: &Value,
+        os_lock: Option<LockFile>,
+    ) -> Result<(), FaucetError> {
         let held = self.write_lock(key).lock_owned().await;
         if !self.migrated.initialized() {
             self.ensure_root().await?;
@@ -873,7 +905,7 @@ impl FileStateStore {
         let final_path = write.final_path.clone();
         // The lock moves into the write, so no later put of this key overtakes it.
         tokio::task::spawn_blocking(move || {
-            let _held = held;
+            let _held = (held, os_lock);
             write.run()
         })
         .await
@@ -885,6 +917,43 @@ impl FileStateStore {
             "state file written"
         );
         Ok(())
+    }
+
+    async fn delete_locked(
+        &self,
+        key: &str,
+        lock_path: PathBuf,
+        held: Option<LockFile>,
+    ) -> Result<(), FaucetError> {
+        let entry = self.entry_path(key);
+        let sidecar = self.key_sidecar(key);
+        let root = self.root.clone();
+        let write_lock = self.write_lock(key).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _write_lock = write_lock;
+            let mut removed = false;
+            for path in std::iter::once(entry).chain(sidecar) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => removed = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(FaucetError::State(format!(
+                            "failed to delete state file {}: {e}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            if removed {
+                sync_dir_blocking(&root)?;
+            }
+            if let Some(held) = held {
+                held.remove(&lock_path)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| FaucetError::State(format!("state delete task failed: {e}")))?
     }
 
     /// Returns the root directory this store writes into.
@@ -1030,7 +1099,7 @@ impl EntryWrite {
     }
 }
 
-/// [`sync_dir`] for a blocking context.
+/// Make a directory update durable from a blocking context.
 fn sync_dir_blocking(dir: &Path) -> Result<(), FaucetError> {
     #[cfg(unix)]
     {
@@ -1066,6 +1135,7 @@ async fn write_synced(path: &std::path::Path, bytes: &[u8]) -> Result<(), Faucet
 
 /// Make a rename or removal in `dir` durable. Directory fsync is a POSIX
 /// concept; elsewhere it is skipped.
+#[cfg(test)]
 async fn sync_dir(dir: &std::path::Path) -> Result<(), FaucetError> {
     #[cfg(unix)]
     {
@@ -1095,7 +1165,7 @@ impl StateStore for FileStateStore {
 
     async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
         validate_state_key(key)?;
-        self.put_locked(key, value).await
+        self.put_locked(key, value, None).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), FaucetError> {
@@ -1107,28 +1177,7 @@ impl StateStore for FileStateStore {
         } else {
             None
         };
-        let mut paths = vec![self.entry_path(key)];
-        paths.extend(self.key_sidecar(key));
-        let mut removed = false;
-        for path in paths {
-            match tokio::fs::remove_file(&path).await {
-                Ok(()) => removed = true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(FaucetError::State(format!(
-                        "failed to delete state file {}: {e}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-        if removed {
-            sync_dir(&self.root).await?;
-        }
-        if let Some(held) = held {
-            held.remove(&lock_path)?;
-        }
-        Ok(())
+        self.delete_locked(key, lock_path, held).await
     }
 
     fn supports_compare_and_put(&self) -> bool {
@@ -1137,10 +1186,9 @@ impl StateStore for FileStateStore {
 
     /// Atomic across processes sharing the directory: the read-compare-write
     /// runs while holding an exclusive OS lock on `<key>.json.lock`, which the
-    /// OS releases if the writer dies. The lock serializes compare-and-puts
-    /// only: a plain [`put`](StateStore::put) or [`delete`](StateStore::delete)
-    /// of the same key does not take it, so a key managed by compare-and-put
-    /// must not also be written with them.
+    /// OS releases if the writer dies. Use conditional writes for keys
+    /// shared by concurrent holders because plain [`put`](StateStore::put)
+    /// takes only an in-process lock.
     async fn compare_and_put(
         &self,
         key: &str,
@@ -1149,11 +1197,27 @@ impl StateStore for FileStateStore {
     ) -> Result<bool, FaucetError> {
         validate_state_key(key)?;
         self.ensure_root().await?;
-        let _held = acquire_lock_file(&self.lock_path(key)).await?;
+        let held = acquire_lock_file(&self.lock_path(key)).await?;
         if self.get(key).await?.as_ref() != expected {
             return Ok(false);
         }
-        self.put(key, value).await?;
+        self.put_locked(key, value, Some(held)).await?;
+        Ok(true)
+    }
+
+    fn supports_compare_and_delete(&self) -> bool {
+        true
+    }
+
+    async fn compare_and_delete(&self, key: &str, expected: &Value) -> Result<bool, FaucetError> {
+        validate_state_key(key)?;
+        self.ensure_root().await?;
+        let lock_path = self.lock_path(key);
+        let held = acquire_lock_file(&lock_path).await?;
+        if self.get(key).await?.as_ref() != Some(expected) {
+            return Ok(false);
+        }
+        self.delete_locked(key, lock_path, Some(held)).await?;
         Ok(true)
     }
 
@@ -1410,6 +1474,39 @@ mod tests {
         assert!(!file.compare_and_put("k", Some(&b), &b).await.unwrap());
         assert!(file.compare_and_put("k", Some(&a), &b).await.unwrap());
         assert_eq!(file.get("k").await.unwrap(), Some(b));
+    }
+
+    #[tokio::test]
+    async fn conditional_delete_preserves_a_replacement_and_removes_a_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = FileStateStore::new(dir.path());
+        let peer = FileStateStore::new(dir.path());
+        let memory = MemoryStateStore::new();
+        let key = format!("p::{}", "long-name".repeat(22));
+        let old = json!({"holder": "old"});
+        let next = json!({"holder": "next"});
+        for (first, second) in [
+            (&file as &dyn StateStore, &peer as &dyn StateStore),
+            (&memory, &memory),
+        ] {
+            assert!(first.supports_compare_and_delete());
+            assert!(!first.compare_and_delete(&key, &old).await.unwrap());
+            first.put(&key, &old).await.unwrap();
+            let (deleted, replaced) = tokio::join!(
+                first.compare_and_delete(&key, &old),
+                second.compare_and_put(&key, Some(&old), &next),
+            );
+            let (deleted, replaced) = (deleted.unwrap(), replaced.unwrap());
+            assert_ne!(deleted, replaced);
+            if replaced {
+                assert!(!first.compare_and_delete(&key, &old).await.unwrap());
+                assert_eq!(first.get(&key).await.unwrap(), Some(next.clone()));
+                assert!(first.compare_and_delete(&key, &next).await.unwrap());
+            }
+            assert!(first.get(&key).await.unwrap().is_none());
+            assert!(first.list("p::").await.unwrap().is_empty());
+        }
+        assert!(!file.key_sidecar(&key).unwrap().exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -310,8 +310,13 @@ async fn compare_and_put_mismatch_leaves_the_value() {
     assert_eq!(store.get("k").await.unwrap(), Some(a.clone()));
 
     assert!(store.compare_and_put("k", Some(&a), &b).await.unwrap());
-    assert_eq!(store.get("k").await.unwrap(), Some(b));
+    assert_eq!(store.get("k").await.unwrap(), Some(b.clone()));
     assert!(store.compare_and_put("bad key!", None, &a).await.is_err());
+    assert!(store.supports_compare_and_delete());
+    assert!(!store.compare_and_delete("k", &a).await.unwrap());
+    assert!(store.compare_and_delete("k", &b).await.unwrap());
+    assert!(!store.compare_and_delete("k", &b).await.unwrap());
+    assert!(store.get("k").await.unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

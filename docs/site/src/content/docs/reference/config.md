@@ -476,8 +476,11 @@ A row's id is part of its state key, so renaming a row would start it from
 scratch. `legacy_state_ids: [old_id, …]` lists ids the row's state was stored
 under before; while the row has no state of its own, its first run moves the
 bookmark from the first of them that holds one (a partition chunk looks under
-`old_id::partition::<chunk>`). `faucet discover` and runtime fan-out write it
-when a dataset's id changed (see [Discover](/faucet-stream/cookbook/discover/)).
+`old_id::partition::<chunk>`). Before declaring an alias, verify that the old
+bookmark belongs to the same source and state store. A current row ID cannot
+be claimed by another row, and an alias has one owner across the pipeline.
+Review aliases saved by older releases of
+[Discover](/faucet-stream/cookbook/discover/).
 
 ### `fan_out:` / `for_each:` — discovery-driven fan-out (#501)
 

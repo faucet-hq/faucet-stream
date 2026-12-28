@@ -2,6 +2,7 @@
 //! operate on: matrix rows (roots, children, products) or, in topology mode,
 //! sink nodes — each with its state store spec and the facts about its sink.
 
+use super::keys::{ClassifiedKey, classify};
 use crate::config::{DlqSpec, PipelineConfig, StateStoreSpec};
 use crate::error::{CliError, CliResult};
 use crate::expand::{NodeRole, expand};
@@ -41,6 +42,7 @@ pub struct RowTarget {
     /// atomic-watermark exactly-once mechanism).
     pub atomic_watermark: bool,
     pub overwrite: bool,
+    pub(crate) legacy_state_ids: Vec<String>,
 }
 
 impl RowTarget {
@@ -84,6 +86,7 @@ impl PipelineTarget {
                     overwrite: is_overwrite(&config),
                     id,
                     role: RowRole::TopologySink,
+                    legacy_state_ids: Vec::new(),
                     parent: None,
                     state: cfg.pipeline.state.clone(),
                     sink_kind: kind,
@@ -119,6 +122,11 @@ impl PipelineTarget {
                 sla: node.sla.clone().or_else(|| cfg.sla.clone()),
                 profiling: node.profiling.is_some(),
                 id: node.id,
+                legacy_state_ids: if role == RowRole::Root {
+                    node.legacy_state_ids
+                } else {
+                    Vec::new()
+                },
                 role,
                 parent,
                 state: node.state,
@@ -133,6 +141,7 @@ impl PipelineTarget {
             && let Some(root) = rows.iter_mut().find(|r| r.role == RowRole::Root)
         {
             root.id = "cdc".to_string();
+            root.legacy_state_ids.clear();
             let mut snapshot = root.clone();
             snapshot.id = "snapshot".to_string();
             snapshot.atomic_watermark = false;
@@ -242,6 +251,31 @@ impl PipelineTarget {
         match row {
             Some(id) => Ok(vec![self.row(id)?]),
             None => Ok(self.rows.iter().collect()),
+        }
+    }
+
+    pub(crate) fn key_classifier(&self) -> impl Fn(&str) -> Option<ClassifiedKey> {
+        let partitions: std::collections::HashSet<&str> = self
+            .rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .filter(|id| id.contains("::partition::"))
+            .collect();
+        move |key| {
+            let mut classified = classify(&self.pipeline, key)?;
+            if let (Some(row), Some(sub)) = (&classified.row, &classified.sub)
+                && let Some(partition) = sub.strip_prefix("partition::")
+            {
+                let (chunk, suffix) = partition
+                    .split_once("::")
+                    .map_or((partition, None), |(chunk, suffix)| (chunk, Some(suffix)));
+                let id = format!("{row}::partition::{chunk}");
+                if partitions.contains(id.as_str()) {
+                    classified.row = Some(id);
+                    classified.sub = suffix.map(str::to_owned);
+                }
+            }
+            Some(classified)
         }
     }
 

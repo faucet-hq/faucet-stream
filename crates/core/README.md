@@ -477,6 +477,12 @@ let result = Pipeline::new(&source, &sink)
 
 State keys are validated via `state::validate_state_key`.
 
+The built-in stores support `compare_and_delete(key, expected)` to clear a
+key only while it holds the expected value. Standalone runs use it to remove
+their lease while preserving a successor's lease. Custom stores can advertise
+atomic deletion through `supports_compare_and_delete`. A store without it
+uses the CLI's conditional null marker on release.
+
 Runtimes that drive many pipelines build their keys with `StateKey` (#882): a
 typed key from its components (tenant, pipeline, row, parent key, shard, a
 `KeySuffix` marker) with one rendering,

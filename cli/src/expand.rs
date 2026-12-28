@@ -414,6 +414,23 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
         }
         ids.push(id);
     }
+    let mut alias_owners = HashMap::new();
+    for (row, id) in rows.iter().zip(&ids) {
+        for old in &row.legacy_state_ids {
+            if old != id && seen.contains(old) {
+                return Err(CliError::Config(format!(
+                    "matrix row '{id}': legacy_state_ids entry '{old}' is another current row"
+                )));
+            }
+            if let Some(owner) = alias_owners.insert(old, id)
+                && owner != id
+            {
+                return Err(CliError::Config(format!(
+                    "matrix rows '{owner}' and '{id}' both claim legacy_state_ids entry '{old}'"
+                )));
+            }
+        }
+    }
     // Flow-auth capture names (#567) are runtime-resolved deferred tokens: a
     // source body/header may reference `${session_id}` where `session_id` is
     // captured by a `type: flow` provider's login step and substituted per
@@ -6079,6 +6096,25 @@ mod partition_tests {
         format!(
             "version: 1\nname: p\npipeline:\n  source:{source}\n  sink:\n    type: jsonl\n    config:\n      path: ./out-${{partition.index}}.jsonl\n{partition}"
         )
+    }
+
+    #[test]
+    fn legacy_aliases_have_one_owner_across_current_rows() {
+        let base = doc("", "\n    type: csv\n    config: { path: in.csv }")
+            .replace("${partition.index}", "fixed");
+        for (rows, expected) in [
+            (
+                "  - id: a\n    legacy_state_ids: [b]\n  - id: b\n",
+                "another current row",
+            ),
+            (
+                "  - id: a\n    legacy_state_ids: [old]\n  - id: b\n    legacy_state_ids: [old]\n",
+                "both claim",
+            ),
+        ] {
+            let error = expand(&cfg(&format!("{base}\nmatrix:\n{rows}"))).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 
     #[test]

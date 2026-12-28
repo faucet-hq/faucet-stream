@@ -39,6 +39,7 @@ struct Statements {
     upsert: String,
     delete: String,
     compare_update: String,
+    compare_delete: String,
     insert_absent: String,
 }
 
@@ -49,6 +50,7 @@ impl Statements {
             upsert: upsert_sql(table),
             delete: delete_sql(table),
             compare_update: compare_update_sql(table),
+            compare_delete: compare_delete_sql(table),
             insert_absent: insert_absent_sql(table),
         }
     }
@@ -175,6 +177,13 @@ pub(crate) fn insert_absent_sql(table: &str) -> String {
     format!(
         "INSERT INTO {} (key, value, updated_at) VALUES ($1, $2, NOW()) \
          ON CONFLICT (key) DO NOTHING",
+        quote_ident(table)
+    )
+}
+
+fn compare_delete_sql(table: &str) -> String {
+    format!(
+        "DELETE FROM {} WHERE key = $1 AND value = $2",
         quote_ident(table)
     )
 }
@@ -333,6 +342,26 @@ impl StateStore for PostgresStateStore {
                 "Postgres compare-and-put for key '{key}' failed: {e}"
             ))
         })?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    fn supports_compare_and_delete(&self) -> bool {
+        true
+    }
+
+    async fn compare_and_delete(&self, key: &str, expected: &Value) -> Result<bool, FaucetError> {
+        validate_state_key(key)?;
+        let old = wrap_nul(expected)?;
+        let done = sqlx::query(&self.sql.compare_delete)
+            .bind(key)
+            .bind(old.as_ref())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                FaucetError::State(format!(
+                    "Postgres compare-and-delete for key '{key}' failed: {e}"
+                ))
+            })?;
         Ok(done.rows_affected() == 1)
     }
 
@@ -535,6 +564,14 @@ mod tests {
         assert!(sql.contains("ON CONFLICT (key) DO UPDATE"));
         assert!(sql.contains("value = EXCLUDED.value"));
         assert!(sql.contains("updated_at = NOW()"));
+    }
+
+    #[test]
+    fn compare_and_delete_sql_checks_the_value_and_quotes_the_table() {
+        assert_eq!(
+            Statements::of("state-store").compare_delete,
+            r#"DELETE FROM "state-store" WHERE key = $1 AND value = $2"#
+        );
     }
 
     #[test]

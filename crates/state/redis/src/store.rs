@@ -144,6 +144,57 @@ impl RedisStateStore {
     pub fn redis_key(&self, key: &str) -> String {
         build_redis_key(&self.namespace, key)
     }
+
+    async fn compare_and_mutate(
+        &self,
+        key: &str,
+        expected: Option<&Value>,
+        replacement: Option<&str>,
+    ) -> Result<bool, FaucetError> {
+        let redis_key = self.redis_key(key);
+        let script = redis::Script::new(COMPARE_AND_SET_LUA);
+        let mut conn = self.conn.0.clone();
+        for _ in 0..CAS_ATTEMPTS {
+            let raw: Option<String> = with_retry(&self.conn.0, |mut c| {
+                let rkey = redis_key.clone();
+                async move { c.get(rkey).await }
+            })
+            .await
+            .map_err(|e| FaucetError::State(format!("Redis GET for key '{key}' failed: {e}")))?;
+            let current = raw
+                .as_deref()
+                .map(|s| {
+                    serde_json::from_str::<Value>(s).map_err(|e| {
+                        FaucetError::State(format!(
+                            "stored value for key '{key}' is not valid JSON: {e}"
+                        ))
+                    })
+                })
+                .transpose()?;
+            if current.as_ref() != expected {
+                return Ok(false);
+            }
+            let mut call = script.key(&redis_key);
+            match &raw {
+                Some(guard) => call.arg("1").arg(guard),
+                None => call.arg("0").arg(""),
+            };
+            // Not retried: a lost reply after a successful swap would read
+            // back as a mismatch.
+            if let Some(value) = replacement {
+                call.arg(value);
+            }
+            let swapped: i64 = call.invoke_async(&mut conn).await.map_err(|e| {
+                FaucetError::State(format!(
+                    "Redis conditional state update for key '{key}' failed: {e}"
+                ))
+            })?;
+            if swapped == 1 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Keys asked of each `SCAN` page.
@@ -156,8 +207,8 @@ pub(crate) fn build_redis_key(namespace: &str, key: &str) -> String {
     format!("{namespace}:{key}")
 }
 
-/// Sets `KEYS[1]` to `ARGV[3]` when it holds exactly `ARGV[2]` (`ARGV[1]` =
-/// `1`) or is absent (`ARGV[1]` = `0`); returns 1 when it wrote.
+/// Sets `KEYS[1]` to `ARGV[3]` or deletes it when that argument is omitted,
+/// guarded by the raw expected value in `ARGV[2]` or absence (`ARGV[1]` = `0`).
 pub(crate) const COMPARE_AND_SET_LUA: &str = r"
 local cur = redis.call('GET', KEYS[1])
 if ARGV[1] == '0' then
@@ -165,7 +216,11 @@ if ARGV[1] == '0' then
 elseif cur ~= ARGV[2] then
   return 0
 end
-redis.call('SET', KEYS[1], ARGV[3])
+if ARGV[3] then
+  redis.call('SET', KEYS[1], ARGV[3])
+else
+  return redis.call('DEL', KEYS[1])
+end
 return 1
 ";
 
@@ -312,48 +367,17 @@ impl StateStore for RedisStateStore {
         let serialized = serde_json::to_string(value).map_err(|e| {
             FaucetError::State(format!("failed to serialize state for key '{key}': {e}"))
         })?;
-        let redis_key = self.redis_key(key);
-        let script = redis::Script::new(COMPARE_AND_SET_LUA);
-        let mut conn = self.conn.0.clone();
-        for _ in 0..CAS_ATTEMPTS {
-            let raw: Option<String> = with_retry(&self.conn.0, |mut c| {
-                let rkey = redis_key.clone();
-                async move { c.get(rkey).await }
-            })
+        self.compare_and_mutate(key, expected, Some(&serialized))
             .await
-            .map_err(|e| FaucetError::State(format!("Redis GET for key '{key}' failed: {e}")))?;
-            let current = raw
-                .as_deref()
-                .map(|s| {
-                    serde_json::from_str::<Value>(s).map_err(|e| {
-                        FaucetError::State(format!(
-                            "stored value for key '{key}' is not valid JSON: {e}"
-                        ))
-                    })
-                })
-                .transpose()?;
-            if current.as_ref() != expected {
-                return Ok(false);
-            }
-            let mut call = script.key(&redis_key);
-            match &raw {
-                Some(guard) => call.arg("1").arg(guard),
-                None => call.arg("0").arg(""),
-            };
-            // Not retried: a lost reply after a successful swap would read
-            // back as a mismatch.
-            let swapped: i64 = call
-                .arg(&serialized)
-                .invoke_async(&mut conn)
-                .await
-                .map_err(|e| {
-                    FaucetError::State(format!("Redis compare-and-set for key '{key}' failed: {e}"))
-                })?;
-            if swapped == 1 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    }
+
+    fn supports_compare_and_delete(&self) -> bool {
+        true
+    }
+
+    async fn compare_and_delete(&self, key: &str, expected: &Value) -> Result<bool, FaucetError> {
+        validate_state_key(key)?;
+        self.compare_and_mutate(key, Some(expected), None).await
     }
 
     fn supports_atomic_batch(&self) -> bool {

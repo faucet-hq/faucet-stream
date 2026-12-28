@@ -81,9 +81,8 @@ What each row reports:
   shows `unknown` labelled *unverified*.
 - **children** — a child row's per-parent invocations fold under their parent
   as a bookmark count, failed invocations and the worst health.
-- **running** — a live run lease (pid / host / since). An *expired* lease
-  means a run stopped without releasing it — it most likely crashed — and the
-  row is degraded until the next run.
+- **running** — a live run lease (pid / host / since). Status marks a
+  retained lease as stale if it has expired or the local holder is gone.
 - **lag** — how far the source is behind its head
   ([#733](https://github.com/faucet-hq/faucet-stream/issues/733)): unread
   Postgres WAL or MySQL binlog, unconsumed Kafka messages, the age of the oldest

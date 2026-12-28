@@ -171,6 +171,14 @@ fn classify_holder(key: &str, lease: &RunLease) -> Holder {
     )
 }
 
+pub(crate) fn is_active_key(key: &str, lease: &RunLease, now: DateTime<Utc>) -> bool {
+    lease.is_live(now) && classify_holder(key, lease) != Holder::Gone
+}
+
+pub(crate) fn is_active(base: &str, lease: &RunLease, now: DateTime<Utc>) -> bool {
+    is_active_key(&lease_key(base), lease, now)
+}
+
 fn classify(
     same_host: bool,
     same_pid: bool,
@@ -217,7 +225,7 @@ pub async fn read(
 pub struct LeaseGuard {
     store: Arc<dyn StateStore>,
     key: String,
-    run_id: String,
+    lease: RunLease,
     renew: Option<tokio::task::JoinHandle<()>>,
     stop: tokio_util::sync::CancellationToken,
     lost: tokio_util::sync::CancellationToken,
@@ -322,13 +330,13 @@ async fn try_acquire_every(
     let lease = RunLease::new(run_id, Utc::now());
     let value = serde_json::to_value(&lease).unwrap_or(Value::Null);
     let mark = HeldMark::new(&key, run_id);
-    if force {
+    if force && !store.supports_compare_and_put() {
         if let Err(e) = store.put(&key, &value).await {
             tracing::warn!(key, error = %e, "run lease could not be written; continuing unleased");
             return Ok(None);
         }
         mark.keep();
-        return Ok(Some(spawn_guard(store, key, run_id, lease, value, every)));
+        return Ok(Some(spawn_guard(store, key, lease, value, every)));
     }
     for _ in 0..TAKE_ATTEMPTS {
         let current = match store.get(&key).await {
@@ -338,7 +346,8 @@ async fn try_acquire_every(
                 return Ok(None);
             }
         };
-        if let Some(held) = current.clone().and_then(RunLease::from_value)
+        if !force
+            && let Some(held) = current.clone().and_then(RunLease::from_value)
             && held.run_id != run_id
             && held.is_live(Utc::now())
             && !holder_gone(&key, &held).await
@@ -348,7 +357,7 @@ async fn try_acquire_every(
         match store.compare_and_put(&key, current.as_ref(), &value).await {
             Ok(true) => {
                 mark.keep();
-                return Ok(Some(spawn_guard(store, key, run_id, lease, value, every)));
+                return Ok(Some(spawn_guard(store, key, lease, value, every)));
             }
             Ok(false) => continue,
             Err(e) => {
@@ -359,9 +368,7 @@ async fn try_acquire_every(
     }
     match read(store.as_ref(), base).await {
         Ok(Some(held))
-            if held.run_id != run_id
-                && held.is_live(Utc::now())
-                && classify_holder(&key, &held) != Holder::Gone =>
+            if !force && held.run_id != run_id && is_active_key(&key, &held, Utc::now()) =>
         {
             Err(LeaseHeld(held))
         }
@@ -401,7 +408,6 @@ async fn holder_gone(key: &str, held: &RunLease) -> bool {
 fn spawn_guard(
     store: Arc<dyn StateStore>,
     key: String,
-    run_id: &str,
     lease: RunLease,
     value: Value,
     every: Duration,
@@ -412,8 +418,8 @@ fn spawn_guard(
         let store = Arc::clone(&store);
         let key = key.clone();
         let (stop, lost) = (stop.clone(), lost.clone());
+        let mut lease = lease.clone();
         tokio::spawn(async move {
-            let mut lease = lease;
             let mut last = value;
             let mut held_until = lease.expires_at;
             loop {
@@ -455,7 +461,7 @@ fn spawn_guard(
     LeaseGuard {
         store,
         key,
-        run_id: run_id.to_string(),
+        lease,
         renew: Some(renew),
         stop,
         lost,
@@ -463,9 +469,7 @@ fn spawn_guard(
     }
 }
 
-/// Expire our lease at `key` with a conditional write, so a run that took the
-/// lease in the meantime keeps it.
-async fn expire_lease(store: &dyn StateStore, key: &str, run_id: &str) {
+async fn release_lease(store: &dyn StateStore, key: &str, acquired: &RunLease) {
     let current = match store.get(key).await {
         Ok(Some(v)) => v,
         Ok(None) => return,
@@ -474,36 +478,21 @@ async fn expire_lease(store: &dyn StateStore, key: &str, run_id: &str) {
             return;
         }
     };
-    let Some(mut lease) = RunLease::from_value(current.clone()).filter(|l| l.run_id == run_id)
-    else {
+    let Some(mut lease) = RunLease::from_value(current.clone()) else {
         return;
     };
-    lease.expires_at = Utc::now() - chrono::Duration::seconds(1);
-    let expired = serde_json::to_value(&lease).unwrap_or(Value::Null);
-    if let Err(e) = store.compare_and_put(key, Some(&current), &expired).await {
-        tracing::warn!(key, error = %e, "run lease could not be released");
-    }
-}
-
-/// Remove the lease at `key` unless another run has taken it: a conditional
-/// write of `null`, which [`read`] and a take treat as no lease, so a run that
-/// took the lease between the read and the write keeps it.
-async fn release_lease(store: &dyn StateStore, key: &str, run_id: &str) {
-    let current = match store.get(key).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return,
-        Err(e) => {
-            tracing::warn!(key, error = %e, "run lease unreadable at release");
-            return;
-        }
-    };
-    if RunLease::from_value(current.clone()).is_some_and(|l| l.run_id != run_id) {
+    lease.expires_at = acquired.expires_at;
+    if &lease != acquired {
         return;
     }
-    if let Err(e) = store
-        .compare_and_put(key, Some(&current), &Value::Null)
-        .await
-    {
+    let result = if store.supports_compare_and_delete() {
+        store.compare_and_delete(key, &current).await
+    } else {
+        store
+            .compare_and_put(key, Some(&current), &Value::Null)
+            .await
+    };
+    if let Err(e) = result {
         tracing::warn!(key, error = %e, "run lease could not be removed");
     }
 }
@@ -520,10 +509,11 @@ impl LeaseGuard {
     /// in-flight renewal can never re-create the lease after it is removed.
     pub async fn release(mut self) {
         self.stop.cancel();
-        if let Some(renew) = self.renew.take() {
+        if let Some(renew) = &mut self.renew {
             let _ = renew.await;
         }
-        release_lease(self.store.as_ref(), &self.key, &self.run_id).await;
+        self.renew = None;
+        release_lease(self.store.as_ref(), &self.key, &self.lease).await;
         self.released = true;
     }
 }
@@ -534,7 +524,7 @@ impl LeaseGuard {
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
         self.stop.cancel();
-        set_held_here(&self.key, &self.run_id, false);
+        set_held_here(&self.key, &self.lease.run_id, false);
         let renew = self.renew.take();
         if self.released {
             return;
@@ -543,12 +533,12 @@ impl Drop for LeaseGuard {
             Ok(rt) => {
                 let store = Arc::clone(&self.store);
                 let key = std::mem::take(&mut self.key);
-                let run_id = std::mem::take(&mut self.run_id);
+                let lease = self.lease.clone();
                 rt.spawn(async move {
                     if let Some(renew) = renew {
                         let _ = renew.await;
                     }
-                    expire_lease(store.as_ref(), &key, &run_id).await;
+                    release_lease(store.as_ref(), &key, &lease).await;
                 });
             }
             Err(_) => {
@@ -623,27 +613,25 @@ mod tests {
         let racing = Racing {
             inner: MemoryStateStore::new(),
         };
-        let lease = serde_json::to_value(RunLease::new("run-1", Utc::now())).unwrap();
+        let acquired = RunLease::new("run-1", Utc::now());
+        let lease = serde_json::to_value(&acquired).unwrap();
         racing.put("p::r::__lease__", &lease).await.unwrap();
-        release_lease(&racing, "p::r::__lease__", "run-1").await;
+        release_lease(&racing, "p::r::__lease__", &acquired).await;
         let held = read(&racing, "p::r").await.unwrap().unwrap();
         assert_eq!(held.run_id, "run-2");
 
         let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
-        release_lease(store.as_ref(), "p::r::__lease__", "run-1").await;
+        release_lease(store.as_ref(), "p::r::__lease__", &acquired).await;
         assert!(store.get("p::r::__lease__").await.unwrap().is_none());
         release_lease(
             flaky(false, true, false).as_ref(),
             "p::r::__lease__",
-            "run-1",
+            &acquired,
         )
         .await;
         let guard = acquire(Arc::clone(&store), "p::r", "run-1").await.unwrap();
         guard.release().await;
-        assert_eq!(
-            store.get("p::r::__lease__").await.unwrap(),
-            Some(Value::Null)
-        );
+        assert!(store.get("p::r::__lease__").await.unwrap().is_none());
         let next = acquire(Arc::clone(&store), "p::r", "run-3").await.unwrap();
         assert_eq!(
             read(store.as_ref(), "p::r").await.unwrap().unwrap().run_id,
@@ -1057,7 +1045,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_background_release_expires_only_its_own_lease() {
+    async fn background_release_removes_the_stored_lease() {
         let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
         let g = try_acquire(Arc::clone(&store), "p::r", "a", false)
             .await
@@ -1065,37 +1053,23 @@ mod tests {
             .unwrap();
         drop(g);
         for _ in 0..100 {
-            if read(store.as_ref(), "p::r")
-                .await
-                .unwrap()
-                .is_some_and(|l| !l.is_live(Utc::now()))
-            {
-                break;
+            if store.get(&lease_key("p::r")).await.unwrap().is_none() {
+                return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let expired = read(store.as_ref(), "p::r").await.unwrap().unwrap();
-        assert_eq!(expired.run_id, "a");
-        assert!(
-            !expired.is_live(Utc::now()),
-            "dropped guard expires its lease"
-        );
+        panic!("dropped guard left a stored lease");
+    }
 
-        expire_lease(store.as_ref(), "p::r", "someone-else").await;
-        let mut other = RunLease::new("b", Utc::now());
-        other.pid = live_foreign_pid();
-        plant(store.as_ref(), "p::r", &other).await;
-        expire_lease(store.as_ref(), "p::r", "a").await;
-        assert!(
-            read(store.as_ref(), "p::r")
-                .await
-                .unwrap()
-                .unwrap()
-                .is_live(Utc::now()),
-            "another run's lease is left alone"
-        );
-        expire_lease(store.as_ref(), "absent", "a").await;
-        expire_lease(flaky(false, true, false).as_ref(), "p::r", "a").await;
+    #[tokio::test]
+    async fn release_leaves_a_new_acquisition_of_the_same_run() {
+        let store = MemoryStateStore::new();
+        let now = Utc::now();
+        let original = RunLease::new("a", now);
+        let successor = RunLease::new("a", now + chrono::Duration::milliseconds(1));
+        plant(&store, "p::r", &successor).await;
+        release_lease(&store, &lease_key("p::r"), &original).await;
+        assert_eq!(read(&store, "p::r").await.unwrap(), Some(successor));
     }
 
     #[tokio::test]
@@ -1104,6 +1078,7 @@ mod tests {
         let mut dead = RunLease::new("dead", Utc::now());
         dead.pid = dead_pid();
         plant(store.as_ref(), "p::r", &dead).await;
+        assert!(!is_active("p::r", &dead, Utc::now()));
         let g = try_acquire(Arc::clone(&store), "p::r", "next", false)
             .await
             .expect("a dead holder on this host is stale")
@@ -1126,6 +1101,7 @@ mod tests {
         remote.host = Some("some-other-host.invalid".into());
         remote.pid = dead_pid();
         plant(store.as_ref(), "p::r", &remote).await;
+        assert!(is_active("p::r", &remote, Utc::now()));
         assert!(
             try_acquire(Arc::clone(&store), "p::r", "next", false)
                 .await
