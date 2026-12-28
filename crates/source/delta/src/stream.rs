@@ -836,10 +836,22 @@ fn partition_decimal(raw: &str, scale: i8) -> Option<Value> {
 
 /// A Delta binary partition value (each char one byte) as base64.
 fn partition_binary(raw: &str) -> Option<Value> {
-    let bytes = raw
-        .chars()
-        .map(|c| u8::try_from(u32::from(c)).ok())
-        .collect::<Option<Vec<u8>>>()?;
+    let bytes = if raw.starts_with(r"\u00") {
+        raw.as_bytes()
+            .chunks(6)
+            .map(|escape| {
+                let digits = std::str::from_utf8(escape.strip_prefix(br"\u00")?).ok()?;
+                if digits.len() != 2 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return None;
+                }
+                u8::from_str_radix(digits, 16).ok()
+            })
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        raw.chars()
+            .map(|c| u8::try_from(u32::from(c)).ok())
+            .collect::<Option<Vec<_>>>()?
+    };
     Some(faucet_core::fidelity::binary(&bytes))
 }
 
@@ -861,6 +873,19 @@ mod tests {
 
     /// A file column whose physical type cannot become the table's is
     /// refused, naming the column, the file and both types.
+    #[test]
+    fn binary_partitions_decode_complete_byte_escape_sequences() {
+        assert_eq!(
+            partition_binary(r"\u0000\u0001\u0041\u00ff"),
+            Some(json!("AAFB/w=="))
+        );
+        assert_eq!(partition_binary(r"\u00FF"), Some(json!("/w==")));
+        assert_eq!(partition_binary(r"\u0001trailing"), None);
+        assert_eq!(partition_binary(r"\u000g"), None);
+        assert_eq!(partition_binary(r"\u001"), None);
+        assert_eq!(partition_binary("abc"), Some(json!("YWJj")));
+    }
+
     #[test]
     fn a_file_column_that_cannot_cast_to_the_table_type_is_refused() {
         use arrow::array::{ArrayRef, Int64Array, RecordBatch, StructArray};

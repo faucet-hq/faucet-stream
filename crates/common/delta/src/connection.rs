@@ -282,11 +282,69 @@ impl DeltaConnection {
             })?
             .with_timezone(&chrono::Utc);
         let mut table = self.open().await?;
+        let head = table.version().ok_or_else(|| {
+            FaucetError::Source("delta: cannot resolve a timestamp without a table version".into())
+        })?;
         table
             .load_with_datetime(ts)
             .await
             .map_err(|e| self.map_open_error(e))?;
+        let selected = table.version().ok_or_else(|| {
+            FaucetError::Source("delta: timestamp selection returned no version".into())
+        })?;
+        if selected > head {
+            return Err(FaucetError::Source(
+                "delta: the table advanced during timestamp selection; retry the read".into(),
+            ));
+        }
+        let target = ts.timestamp_millis();
+        let selected_mtime = self.commit_mtime(&table, selected).await?;
+        if selected_mtime > target {
+            return Err(FaucetError::Source(format!(
+                "delta: no eligible commit in the retained Delta history of '{}'",
+                self.redacted_uri()
+            )));
+        }
+        if selected_mtime == target && selected < head {
+            let mut lower = selected;
+            let mut upper = head;
+            while lower < upper {
+                let distance = upper - lower;
+                let pivot = lower + distance / 2 + distance % 2;
+                if self.commit_mtime(&table, pivot).await? <= target {
+                    lower = pivot;
+                } else {
+                    upper = pivot - 1;
+                }
+            }
+            if lower != selected {
+                table
+                    .load_version(lower)
+                    .await
+                    .map_err(|e| self.map_open_error(e))?;
+                if table.version() != Some(lower) {
+                    return Err(FaucetError::Source(format!(
+                        "delta: could not reopen selected version {lower}"
+                    )));
+                }
+            }
+        }
         Ok(table)
+    }
+
+    async fn commit_mtime(
+        &self,
+        table: &deltalake::DeltaTable,
+        version: u64,
+    ) -> Result<i64, FaucetError> {
+        use deltalake::logstore::object_store::ObjectStoreExt;
+        let location = deltalake::logstore::commit_uri_from_version(Some(version));
+        table
+            .object_store()
+            .head(&location)
+            .await
+            .map(|metadata| metadata.last_modified.timestamp_millis())
+            .map_err(|e| self.map_open_error(e.into()))
     }
 
     fn map_open_error(&self, e: deltalake::DeltaTableError) -> FaucetError {

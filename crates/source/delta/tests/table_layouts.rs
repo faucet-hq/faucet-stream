@@ -74,6 +74,76 @@ fn source(dir: &std::path::Path) -> DeltaSourceConfig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timestamp_reads_refuse_before_history_and_take_the_last_tied_version() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let fields = json!([{"name": "id", "type": "long", "nullable": true, "metadata": {}}]);
+    write_parquet(&root.join("v0.parquet"), &ids(1), 100);
+    write_log(
+        root,
+        fields,
+        &[],
+        json!({}),
+        &[("v0.parquet".into(), json!({}))],
+        plain_protocol(),
+    );
+    for version in 0..=4 {
+        let log = root.join(format!("_delta_log/{version:020}.json"));
+        if version > 0 {
+            let path = format!("v{version}.parquet");
+            write_parquet(&root.join(&path), &ids(1), 100);
+            let size = std::fs::metadata(root.join(&path)).unwrap().len();
+            std::fs::write(
+                &log,
+                format!(
+                    "{}\n",
+                    json!({"add": {
+                        "path": path, "partitionValues": {}, "size": size,
+                        "modificationTime": 0, "dataChange": true
+                    }})
+                ),
+            )
+            .unwrap();
+        }
+        let seconds = [1, 2, 2, 2, 3][version];
+        File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+            .unwrap();
+    }
+
+    for (timestamp, expected_rows) in [
+        ("1970-01-01T00:00:01Z", 1),
+        ("1970-01-01T00:00:02Z", 4),
+        ("1970-01-01T00:00:02.500Z", 4),
+        ("1970-01-01T00:00:03Z", 5),
+        ("1970-01-01T00:00:04Z", 5),
+    ] {
+        let mut cfg = source(root);
+        cfg.timestamp = Some(timestamp.into());
+        let src = DeltaSource::new(cfg).await.unwrap();
+        assert_eq!(
+            src.fetch_all().await.unwrap().len(),
+            expected_rows,
+            "{timestamp}"
+        );
+    }
+    let mut cfg = source(root);
+    cfg.timestamp = Some("1970-01-01T00:00:00Z".into());
+    let src = DeltaSource::new(cfg).await.unwrap();
+    let error = src.fetch_all().await.unwrap_err();
+    assert!(
+        error.to_string().contains("retained Delta history"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partition_values_come_from_the_add_action_not_the_path() {
     let dir = tempfile::tempdir().unwrap();
     write_parquet(&dir.path().join("ab/random-prefix.parquet"), &ids(2), 1_000);
@@ -766,7 +836,7 @@ async fn row_and_columnar_paths_render_every_partition_type_alike() {
                 "a.parquet".into(),
                 json!({"s": "eu", "i": "7", "l": "9000000000", "f": "1.5", "b": "true",
                        "d": "2026-01-02", "ts": "2026-01-01 10:00:00", "amount": "1.50",
-                       "tag": "\u{1}\u{2}"}),
+                       "tag": r"\u0000\u0001\u0041\u00ff"}),
             ),
             (
                 "b.parquet".into(),
@@ -788,5 +858,6 @@ async fn row_and_columnar_paths_render_every_partition_type_alike() {
     assert_eq!(rows, columnar);
     assert_eq!(rows[0]["i"], json!(7));
     assert_eq!(rows[0]["b"], json!(true));
+    assert_eq!(rows[0]["tag"], json!("AAFB/w=="));
     assert_eq!(rows[2]["s"], Value::Null);
 }

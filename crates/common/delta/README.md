@@ -11,7 +11,7 @@ Provides:
   `azure` / `gcp`), each mapping to the `storage_options` keys delta-rs expects.
 - **`DeltaConnection`** — the shared `table_uri` / `credentials` /
   `storage_options` block (flattened into both connector configs) plus the
-  open-table, time-travel, storage-option, and handler-registration helpers.
+  open-table, time-travel, storage-option, and handler-registration helpers. Timestamp reads validate the selected commit's modification time against the request and resolve ties to the highest version on ordered commit histories.
   Under a reference policy with path roots (`faucet serve` running a config
   it did not load itself), the table is read through a store that refuses
   every key outside `table_uri`, so a file the Delta log names elsewhere (a
