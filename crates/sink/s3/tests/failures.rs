@@ -8,6 +8,7 @@ use faucet_core::check::{CheckContext, ProbeStatus};
 use faucet_sink_s3::{S3Sink, S3SinkConfig};
 use serde_json::{Value, json};
 use std::time::Duration;
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const BUCKET: &str = "b";
@@ -274,24 +275,69 @@ fn overwrite() -> Value {
     json!({"path": "d/", "if_exists": "replace", "write_mode": "overwrite"})
 }
 
+const SWAP_DIR: &str = "d/.faucet-overwrite-part-_part_.jsonl";
+
+fn list_prefix(prefix: String) -> impl Fn(&Request) -> bool {
+    move |r| {
+        is("GET")(r)
+            && query(r, "list-type").as_deref() == Some("2")
+            && query(r, "prefix").as_deref() == Some(prefix.as_str())
+    }
+}
+
+async fn mount_overwrite_lock_and_discovery(server: &MockServer) {
+    SideFiles::mount(server).await;
+    mount(
+        server,
+        list_prefix(format!("{SWAP_DIR}.run-")),
+        listing(&[]),
+    )
+    .await;
+}
+
+async fn mount_swap_cleanup(server: &MockServer) {
+    mount_overwrite_lock_and_discovery(server).await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/{BUCKET}/{SWAP_DIR}/.faucet-commit")))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(2)
+        .mount(server)
+        .await;
+    Mock::given(list_prefix(format!("{SWAP_DIR}/")))
+        .respond_with(listing(&[format!("{SWAP_DIR}/.faucet-swap")]))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_listing_fails_the_overwrite_start() {
+async fn a_refused_commit_marker_read_fails_the_overwrite_start() {
     let server = MockServer::start().await;
-    mount(&server, |_: &Request| true, denied()).await;
+    mount_overwrite_lock_and_discovery(&server).await;
+    Mock::given(method("HEAD"))
+        .and(path(format!("/{BUCKET}/{SWAP_DIR}/.faucet-commit")))
+        .respond_with(denied())
+        .expect(1)
+        .mount(&server)
+        .await;
     let s = sink(&server, overwrite()).await;
     assert!(s.is_overwrite());
     let e = s.begin_overwrite().await.unwrap_err().to_string();
     assert!(
-        e.contains("S3 head object error for key 'd/.faucet-overwrite-"),
+        e.contains(&format!(
+            "S3 head object error for key '{SWAP_DIR}/.faucet-commit'"
+        )),
         "{e}"
     );
+    server.verify().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn aborting_an_overwrite_clears_the_staging_marker() {
     let server = MockServer::start().await;
-    mount(&server, is("GET"), listing(&[])).await;
-    Mock::given(is("DELETE"))
+    mount_swap_cleanup(&server).await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/{BUCKET}/{SWAP_DIR}/.faucet-swap")))
         .respond_with(ResponseTemplate::new(204))
         .expect(1)
         .mount(&server)
@@ -304,12 +350,22 @@ async fn aborting_an_overwrite_clears_the_staging_marker() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_delete_fails_the_overwrite_abort() {
     let server = MockServer::start().await;
-    mount(&server, is("GET"), listing(&[])).await;
-    mount(&server, is("DELETE"), denied()).await;
+    mount_swap_cleanup(&server).await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/{BUCKET}/{SWAP_DIR}/.faucet-swap")))
+        .respond_with(denied())
+        .expect(1)
+        .mount(&server)
+        .await;
     let s = sink(&server, overwrite()).await;
     let e = s.abort_overwrite().await.unwrap_err().to_string();
-    assert!(e.contains("S3 delete object error for key"), "{e}");
-    assert!(e.contains(".faucet-swap"), "{e}");
+    assert!(
+        e.contains(&format!(
+            "S3 delete object error for key '{SWAP_DIR}/.faucet-swap'"
+        )),
+        "{e}"
+    );
+    server.verify().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

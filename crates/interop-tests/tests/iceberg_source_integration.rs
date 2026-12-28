@@ -363,12 +363,15 @@ async fn check_probes_table_columns_and_filter() {
     ));
 
     for (extra, needle) in [
-        (json!({ "columns": ["nope"] }), "columns"),
+        (json!({ "columns": ["nope"] }), "Column nope not found"),
         (json!({ "filter": "name > 1" }), "cannot be compared"),
     ] {
         let s = lake.source("chk", extra).await;
         match status(s.check(&ctx).await.unwrap()) {
-            ProbeStatus::Fail { reason } => assert!(reason.contains(needle), "{reason}"),
+            ProbeStatus::Fail { reason } => {
+                assert!(reason.contains(needle), "{reason}");
+                assert_eq!(pages(&s).await.unwrap_err().to_string(), reason);
+            }
             other => panic!("expected fail, got {other:?}"),
         }
     }
