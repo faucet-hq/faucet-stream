@@ -1,0 +1,12 @@
+version: 1
+name: rest_files_readback
+
+pipeline:
+  source:
+    type: file
+    config:
+      path: "./out/posts/${now.date}/posts-*.jsonl"
+  sink:
+    type: file
+    config:
+      path: ./out/posts-readback.jsonl

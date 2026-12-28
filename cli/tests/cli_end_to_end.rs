@@ -1535,3 +1535,175 @@ fn validate_json_emits_summary() {
     assert_eq!(rows[0]["sink"], "jsonl");
     assert_eq!(rows[0]["role"], "root");
 }
+
+#[cfg(all(
+    feature = "source-file",
+    feature = "sink-file",
+    feature = "sink-stdout",
+    feature = "transforms"
+))]
+#[test]
+fn cookbook_examples_use_the_shipped_data_from_the_examples_directory() {
+    let work = TempDir::new().unwrap();
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    fs::create_dir(work.path().join("data")).unwrap();
+    for name in [
+        "orders.csv",
+        "countries.csv",
+        "metadata_demo.csv",
+        "users.jsonl",
+    ] {
+        fs::copy(
+            examples.join("data").join(name),
+            work.path().join("data").join(name),
+        )
+        .unwrap();
+    }
+    let run = |example: &str| {
+        Command::cargo_bin("faucet")
+            .unwrap()
+            .current_dir(work.path())
+            .args(["run", "--no-env-file", "--clock", "2026-01-01"])
+            .arg(examples.join(example))
+            .assert()
+            .success()
+    };
+
+    run("topology_join_orders_countries.yaml");
+    let joined = fs::read_to_string(work.path().join("out/orders_enriched.jsonl")).unwrap();
+    assert_eq!(joined.lines().count(), 4);
+    for country in ["United States", "India", "Germany"] {
+        assert!(joined.contains(country), "{joined}");
+    }
+
+    run("metadata_columns.yaml");
+    let metadata = fs::read_to_string(work.path().join("out/metadata_demo.jsonl")).unwrap();
+    assert_eq!(metadata.lines().count(), 2);
+    assert!(metadata.contains("_faucet_"), "{metadata}");
+
+    let parts = work.path().join("out/posts/2026-01-01");
+    fs::create_dir_all(&parts).unwrap();
+    for (name, row) in [
+        ("posts-00001.jsonl", "{\"id\":1}\n"),
+        ("posts-00002.jsonl", "{\"id\":2}\n"),
+    ] {
+        fs::write(parts.join(name), row).unwrap();
+    }
+    run("rest_files_readback.yaml");
+    let readback = fs::read_to_string(work.path().join("out/posts-readback.jsonl")).unwrap();
+    assert_eq!(
+        readback.lines().collect::<Vec<_>>(),
+        [r#"{"id":1}"#, r#"{"id":2}"#]
+    );
+
+    let output = run("project_users_to_stdout.yaml");
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout);
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert_eq!(
+        records,
+        vec![serde_json::json!({
+            "id": "1",
+            "name": "Ada",
+            "email": "ada@example.test",
+            "phone": "[redacted]",
+            "city": "London",
+            "company": "Example",
+            "_source": "users_fixture",
+            "_ingested_at": "2026-01-01T00:00:00Z",
+        })]
+    );
+}
+
+#[cfg(all(feature = "catalog", feature = "source-file", feature = "sink-file"))]
+#[test]
+fn cookbook_catalog_and_usage_examples_read_the_shipped_files() {
+    let work = TempDir::new().unwrap();
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    fs::create_dir(work.path().join("data")).unwrap();
+    fs::create_dir(work.path().join("out")).unwrap();
+    for name in ["metadata_demo.csv", "countries.csv"] {
+        fs::copy(
+            examples.join("data").join(name),
+            work.path().join("data").join(name),
+        )
+        .unwrap();
+    }
+    let faucet = || {
+        let mut command = Command::cargo_bin("faucet").unwrap();
+        command.current_dir(work.path());
+        command
+    };
+
+    let catalog = examples.join("csv_to_jsonl_with_catalog.yaml");
+    faucet()
+        .args(["run", "--no-env-file"])
+        .arg(&catalog)
+        .assert()
+        .success();
+    let datasets = faucet()
+        .args([
+            "catalog",
+            "datasets",
+            "--no-env-file",
+            "--json",
+            "--kind",
+            "file",
+            "--q",
+            "metadata_demo",
+            "--config",
+        ])
+        .arg(catalog)
+        .assert()
+        .success();
+    let page: serde_json::Value = serde_json::from_slice(&datasets.get_output().stdout).unwrap();
+    let datasets = page["datasets"].as_array().unwrap();
+    assert_eq!(datasets.len(), 1, "{page}");
+    assert_eq!(datasets[0]["kind"], "file");
+    assert_eq!(datasets[0]["last_records"], 2);
+
+    let usage = examples.join("csv_to_jsonl_with_usage_budget.yaml");
+    faucet()
+        .args(["run", "--no-env-file"])
+        .arg(&usage)
+        .assert()
+        .success();
+    let report = faucet()
+        .args([
+            "usage",
+            "--no-env-file",
+            "--json",
+            "--by",
+            "day",
+            "--config",
+        ])
+        .arg(usage)
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&report.get_output().stdout).unwrap();
+    assert_eq!(report["records"], 1, "{report}");
+    let written = fs::read_to_string(work.path().join("out/countries_with_usage.jsonl")).unwrap();
+    assert_eq!(written.lines().count(), 3);
+}
+
+#[cfg(all(feature = "source-postgres", feature = "sink-postgres"))]
+#[test]
+fn conformance_kind_selects_one_postgres_scorecard_and_badge() {
+    let assert = Command::cargo_bin("faucet")
+        .unwrap()
+        .args(["conformance", "postgres", "--kind", "source"])
+        .assert()
+        .success()
+        .stdout(contains("postgres (source)"));
+    let stdout = String::from_utf8_lossy(&assert.get_output().stdout);
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.contains("  badge: "))
+            .count(),
+        1
+    );
+    assert!(!stdout.contains("postgres (sink)"));
+}

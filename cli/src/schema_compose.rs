@@ -24,6 +24,7 @@
 
 use crate::registry::{sink_kinds, sink_schema, source_kinds, source_schema};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 
 /// Build the composed top-level config schema.
 pub fn config_schema() -> Value {
@@ -103,7 +104,273 @@ fn config_schema_for(sources: &[&str], sinks: &[&str]) -> Value {
         retarget_property(props, "sinks", &format!("{ref_prefix}SinkConnector"), true);
     }
 
+    add_editor_grammar(&mut root, defs_key, &spec_props);
     root
+}
+
+fn add_editor_grammar(root: &mut Value, defs_key: &str, spec_props: &Map<String, Value>) {
+    let mut defs = root[defs_key].take();
+    let defs = defs.as_object_mut().expect("config definitions");
+    let ref_prefix = format!("#/{defs_key}/");
+    let mut properties = root["properties"].take();
+    let properties = properties.as_object_mut().expect("config properties");
+    let version = properties.get_mut("version").expect("config version");
+    version["const"] = version["default"].clone();
+
+    let mut literal_definitions = BTreeSet::new();
+    for key in ["params", "requires_faucet", "kind"] {
+        if let Some(schema) = properties.get(key) {
+            literal_refs(schema, &ref_prefix, defs, &mut literal_definitions);
+        }
+    }
+
+    let mut partials = Map::new();
+    for (role, def) in [("source", "SourceConnector"), ("sink", "SinkConnector")] {
+        let mut fields = spec_props.clone();
+        if role == "sink" {
+            fields.remove("transforms");
+            fields.remove("inherit_transforms");
+        }
+        let inherited = json!({
+            "type": "object",
+            "properties": fields,
+            "additionalProperties": false
+        });
+        let mut inherited = partial_overlay(inherited, defs, &ref_prefix, &mut partials);
+        inherited["properties"]["config"] = json!(true);
+        partials.insert(
+            format!("Partial_{def}"),
+            json!({"anyOf": [
+                {"$ref": format!("{ref_prefix}{def}")},
+                inherited
+            ]}),
+        );
+    }
+    let partial_properties: Map<String, Value> = properties
+        .iter()
+        .map(|(key, schema)| {
+            (
+                key.clone(),
+                partial_overlay(schema.clone(), defs, &ref_prefix, &mut partials),
+            )
+        })
+        .collect();
+    defs.append(&mut partials);
+    let mut partial_properties = partial_properties;
+    let token_ref = format!("{ref_prefix}WholeParameter");
+    for props in [&mut *properties, &mut partial_properties] {
+        for (key, schema) in props.iter_mut() {
+            if !matches!(key.as_str(), "params" | "requires_faucet" | "kind") {
+                allow_parameter(schema, &token_ref, true);
+            }
+        }
+    }
+    for (name, schema) in defs.iter_mut() {
+        let declaration = name.strip_prefix("Partial_").unwrap_or(name);
+        if !literal_definitions.contains(declaration)
+            && !name.starts_with("source_")
+            && !name.starts_with("sink_")
+        {
+            allow_parameter(schema, &token_ref, false);
+        }
+    }
+    defs.insert(
+        "WholeParameter".into(),
+        json!({
+            "type": "string",
+            "pattern": r"^\$\{param\.[A-Za-z_][A-Za-z0-9_]*\}(?![\s\S])"
+        }),
+    );
+    defs.insert(
+        "CompositionOverlay".into(),
+        json!({
+            "type": "object",
+            "properties": partial_properties,
+            "additionalProperties": false
+        }),
+    );
+
+    let extends = json!({
+        "description": "Path to a base config, or a list of base paths in merge order.",
+        "anyOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"type": "string"}}
+        ]
+    });
+    let profiles = json!({
+        "description": "Named config overlays, applied after inheritance.",
+        "type": "object",
+        "additionalProperties": {"$ref": format!("{ref_prefix}CompositionOverlay")}
+    });
+    let mut editor_properties = properties.clone();
+    editor_properties.extend([("extends".into(), extends), ("profiles".into(), profiles)]);
+    let overlay = &defs["CompositionOverlay"]["properties"];
+    for (key, schema) in overlay.as_object().expect("overlay properties") {
+        editor_properties.insert(key.clone(), schema.clone());
+    }
+
+    let required = root["required"].take();
+    root.as_object_mut()
+        .expect("editor config schema")
+        .remove("required");
+    root["properties"] = Value::Object(editor_properties);
+    root["if"] = json!({
+        "required": ["extends"],
+        "properties": {"extends": {"anyOf": [
+            {"type": "string"},
+            {"type": "array", "minItems": 1}
+        ]}}
+    });
+    root["else"] = json!({
+        "properties": std::mem::take(properties),
+        "required": required
+    });
+    root[defs_key] = Value::Object(std::mem::take(defs));
+}
+
+fn partial_overlay(
+    mut schema: Value,
+    defs: &Map<String, Value>,
+    ref_prefix: &str,
+    partials: &mut Map<String, Value>,
+) -> Value {
+    let Some(node) = schema.as_object_mut() else {
+        return schema;
+    };
+    if let Some(name) = node
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix(ref_prefix))
+        && let Some(original) = defs.get(name)
+    {
+        let partial = format!("Partial_{name}");
+        if !partials.contains_key(&partial) {
+            partials.insert(partial.clone(), Value::Null);
+            let overlay = partial_overlay(original.clone(), defs, ref_prefix, partials);
+            partials.insert(partial.clone(), overlay);
+        }
+        node.insert("$ref".into(), json!(format!("{ref_prefix}{partial}")));
+    }
+    node.remove("required");
+    if let Some(properties) = node.get_mut("properties").and_then(Value::as_object_mut) {
+        for value in properties.values_mut() {
+            *value = partial_overlay(value.take(), defs, ref_prefix, partials);
+        }
+    }
+    if let Some(value) = node.get_mut("additionalProperties") {
+        *value = partial_overlay(value.take(), defs, ref_prefix, partials);
+    }
+    if let Some(branches) = node.remove("oneOf") {
+        node.insert("anyOf".into(), branches);
+    }
+    for keyword in ["anyOf", "allOf"] {
+        if let Some(branches) = node.get_mut(keyword).and_then(Value::as_array_mut) {
+            for branch in branches {
+                *branch = partial_overlay(branch.take(), defs, ref_prefix, partials);
+            }
+        }
+    }
+    schema
+}
+
+fn literal_refs(
+    schema: &Value,
+    ref_prefix: &str,
+    defs: &Map<String, Value>,
+    seen: &mut BTreeSet<String>,
+) {
+    match schema {
+        Value::Object(node) => {
+            if let Some(name) = node
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix(ref_prefix))
+                && seen.insert(name.into())
+                && let Some(def) = defs.get(name)
+            {
+                literal_refs(def, ref_prefix, defs, seen);
+            }
+            for child in node.values() {
+                literal_refs(child, ref_prefix, defs, seen);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                literal_refs(child, ref_prefix, defs, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn allow_parameter(schema: &mut Value, token_ref: &str, at_value: bool) {
+    let Some(node) = schema.as_object_mut() else {
+        return;
+    };
+    if let Some(properties) = node.get_mut("properties").and_then(Value::as_object_mut) {
+        for value in properties.values_mut() {
+            allow_parameter(value, token_ref, true);
+        }
+    }
+    for key in ["additionalProperties", "items"] {
+        if let Some(value) = node.get_mut(key) {
+            allow_parameter(value, token_ref, true);
+        }
+    }
+    for key in ["oneOf", "anyOf", "allOf", "prefixItems"] {
+        if let Some(branches) = node.get_mut(key).and_then(Value::as_array_mut) {
+            for branch in &mut *branches {
+                allow_parameter(branch, token_ref, key == "prefixItems");
+            }
+            if key == "oneOf"
+                && let Some(discriminator) = union_discriminator(branches)
+            {
+                let dynamic: Vec<_> = branches
+                    .iter()
+                    .map(|branch| {
+                        let mut branch = branch.clone();
+                        branch["properties"][discriminator.as_str()] = json!({"$ref": token_ref});
+                        branch
+                    })
+                    .collect();
+                branches.push(json!({"anyOf": dynamic}));
+            }
+        }
+    }
+    if at_value
+        && !node.get("const").is_some_and(Value::is_string)
+        && ["type", "$ref", "oneOf", "anyOf", "allOf", "enum", "const"]
+            .iter()
+            .any(|key| node.contains_key(*key))
+    {
+        let mut wrapper = Map::new();
+        for key in ["title", "description", "default", "examples", "deprecated"] {
+            if let Some(annotation) = node.remove(key) {
+                wrapper.insert(key.into(), annotation);
+            }
+        }
+        wrapper.insert("anyOf".into(), json!([schema.take(), {"$ref": token_ref}]));
+        *schema = Value::Object(wrapper);
+    }
+}
+
+fn union_discriminator(branches: &[Value]) -> Option<String> {
+    let properties = branches.first()?.get("properties")?.as_object()?;
+    properties
+        .keys()
+        .find(|key| {
+            let mut values = BTreeSet::new();
+            branches.iter().all(|branch| {
+                branch["required"].as_array().is_some_and(|fields| {
+                    fields
+                        .iter()
+                        .any(|field| field.as_str() == Some(key.as_str()))
+                }) && branch["properties"][*key]["const"]
+                    .as_str()
+                    .is_some_and(|tag| values.insert(tag))
+            })
+        })
+        .cloned()
 }
 
 /// Replace a `PipelineSpec` property that references `ConnectorSpec` with one

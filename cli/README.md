@@ -842,7 +842,7 @@ read (**before** any `${...}` interpolation):
 | Mechanism | Form | Effect |
 |-----------|------|--------|
 | `extends:` | `extends: ./base.yaml` (or a list) | Inherit one or more base files; the child deep-merges on top. |
-| `profiles:` | `profiles: { dev: {…}, prod: {…} }` | Named overlays, selected with `--profile NAME` / `FAUCET_PROFILE` (flag wins). |
+| `profiles:` | `profiles: { dev: {…}, prod: {…} }` | Named overlays, selected with `--profile NAME` / `FAUCET_PROFILE` (flag, process environment, then loaded env file). |
 | `!include` | `key: !include ./frag.yaml` | Substitute a YAML fragment at any node (**YAML only**). |
 
 ```yaml
@@ -1707,7 +1707,7 @@ faucet run --from-env
 | `FAUCET_SINK_<KIND>_<FIELD>` | Scalar sink-config fields. |
 | `FAUCET_STATE` | Optional. State store kind (`file`, `memory`, `redis`, `postgres`). |
 | `FAUCET_STATE_<KIND>_<FIELD>` | State-store config. |
-| `FAUCET_TRANSFORM_<N>` | Optional. Indexed transforms — `FAUCET_TRANSFORM_1=keys_case`, `FAUCET_TRANSFORM_2=flatten`. Indices must be contiguous starting at 1. |
+| `FAUCET_TRANSFORM_<N>` | Optional. Indexed transforms — `FAUCET_TRANSFORM_1=keys_case`, `FAUCET_TRANSFORM_2=flatten`. Indices must be contiguous starting at 1. Each numeric index has one selector. Zero-padded spellings refer to the same index. |
 | `FAUCET_TRANSFORM_<N>_<FIELD>` | Per-transform config (e.g. `FAUCET_TRANSFORM_2_SEPARATOR=__`). |
 | `FAUCET_NAME` | Optional pipeline name (used in log messages). |
 

@@ -60,6 +60,12 @@
           "description": "Matrix row id to test when the referenced config expands to more than\none invocation. Defaults to the sole invocation; an error names the\navailable ids when the config has several and `row` is omitted.",
           "default": null
         },
+        "params": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Values to bind to the referenced pipeline's declared run parameters.",
+          "x-faucet-opaque": "fixture parameter value of any JSON type"
+        },
         "input": {
           "$ref": "#/$defs/InputSpec",
           "description": "Fixture input: an inline array of JSON records, or a path (string) to\na `.jsonl` / `.json` / `.yaml` fixture file (relative to the spec\nfile's directory).",

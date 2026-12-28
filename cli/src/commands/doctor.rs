@@ -75,6 +75,7 @@ pub async fn run(args: DoctorArgs) -> CliResult<()> {
     let env_path =
         crate::env_loader::resolve_env_file(args.env_file.as_deref(), args.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(args.profile.as_deref());
     let path = match args.config {
         Some(p) => p,
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
@@ -96,9 +97,9 @@ pub async fn run(args: DoctorArgs) -> CliResult<()> {
     // `--offline` is credential-free: secret directives stay unresolved.
     #[cfg_attr(not(feature = "policy"), allow(unused_mut))]
     let mut cfg = if args.offline {
-        PipelineConfig::from_path_tolerating_secrets_with(&path, args.profile.as_deref(), &inputs)?
+        PipelineConfig::from_path_tolerating_secrets_with(&path, profile.as_deref(), &inputs)?
     } else {
-        PipelineConfig::from_path_async_with(&path, args.profile.as_deref(), &inputs).await?
+        PipelineConfig::from_path_async_with(&path, profile.as_deref(), &inputs).await?
     };
     #[cfg(feature = "policy")]
     crate::policy::apply_to_config(&mut cfg, args.policy.as_deref())?;
@@ -118,7 +119,7 @@ pub async fn run(args: DoctorArgs) -> CliResult<()> {
     // reference in an `extends:` / `!include` file counts.
     if args.offline {
         let nodes = expand(&crate::partition::offline(&cfg))?;
-        let raw = crate::compose::compose(&path, args.profile.as_deref())
+        let raw = crate::compose::compose(&path, profile.as_deref())
             .or_else(|_| std::fs::read_to_string(&path))
             .unwrap_or_default();
         let findings = lint_config(&cfg, &nodes, &raw);

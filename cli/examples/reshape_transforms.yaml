@@ -4,8 +4,9 @@
 #   • unpivot     — pivot monthly columns into one row per month (wide → long)
 #   • json_encode — land a nested field as a flat JSON string column
 #
-#   faucet validate cli/examples/reshape_transforms.yaml
-#   faucet run      cli/examples/reshape_transforms.yaml
+#   cd cli/examples
+#   faucet validate reshape_transforms.yaml
+#   faucet run      reshape_transforms.yaml
 version: 1
 name: reshape_transforms
 

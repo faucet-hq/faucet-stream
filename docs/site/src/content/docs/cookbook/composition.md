@@ -126,9 +126,10 @@ faucet run app.yaml --profile prod          # explicit flag
 FAUCET_PROFILE=prod faucet run app.yaml      # via environment
 ```
 
-**The flag overrides the environment variable.** `--profile prod` with
-`FAUCET_PROFILE=dev` set selects `prod`. Selecting a name that isn't declared
-is a clear load-time error (`unknown profile '<name>'`).
+Profile selection checks `--profile`, then `FAUCET_PROFILE` in the process
+environment, then `FAUCET_PROFILE` in the loaded env file. Use `--no-env-file`
+to disable the file lookup. Selecting a name that isn't declared gives an
+`unknown profile` error.
 
 `profiles:` and `extends:` compose freely: a base can declare the profiles and
 the child can select one at run time, as in the worked example above.

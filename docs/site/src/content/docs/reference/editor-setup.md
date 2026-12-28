@@ -59,9 +59,12 @@ Add a mapping from `faucet.schema.json` to your config file(s) or a glob.
 - **Connector discrimination** — the `source:` / `sink:` `type:` field
   autocompletes to the connector kinds your binary knows, and picking one
   narrows the `config:` block to that connector's fields.
-- **Interpolation-tolerant** — a `${env:…}` / `${vars:…}` / `${now.*}`
-  placeholder is accepted anywhere a typed value is expected, so an interpolated
-  config never shows spurious type errors.
+- **Composition** — validate `extends` and `profiles`, including partial
+  connector config overrides. The editor checks the document's shape. Use
+  `faucet validate` to resolve inherited values and YAML `!include` tags.
+- **Interpolation** — a whole `${param.NAME}` token can stand in for a typed
+  value. The CLI checks that the parameter exists and that its bound value fits.
+  Connector config schemas also tolerate interpolation in their field hints.
 
 :::note
 The schema is regenerated and diff-checked in CI, so it never drifts from the

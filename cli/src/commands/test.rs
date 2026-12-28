@@ -7,7 +7,7 @@
 //! failed-case count) when any case fails, so CI can gate on it.
 
 use crate::cli::TestArgs;
-use crate::config::PipelineConfig;
+use crate::config::{PipelineConfig, RunInputs};
 use crate::error::{CliError, CliResult};
 use crate::expand::expand;
 use crate::pipeline_test::report::{CaseOutcome, TestReport};
@@ -18,11 +18,12 @@ use chrono::{DateTime, FixedOffset};
 use std::path::Path;
 
 /// Execute the `test` subcommand.
-pub async fn run(args: TestArgs) -> CliResult<()> {
+pub async fn run(mut args: TestArgs) -> CliResult<()> {
     let cwd = std::env::current_dir()?;
     let env_path =
         crate::env_loader::resolve_env_file(args.env_file.as_deref(), args.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    args.profile = crate::env_loader::effective_profile(args.profile.as_deref());
 
     let default_clock = crate::commands::run::resolve_run_clock(args.clock.as_deref())?;
 
@@ -36,9 +37,13 @@ pub async fn run(args: TestArgs) -> CliResult<()> {
             {
                 continue;
             }
-            let resolved = resolve_case(case, spec_path, spec_dir, default_clock, &args).await?;
-            let run = run_case(&resolved).await?;
-            let failures = diff::evaluate(&case.expect, &run);
+            let failures = evaluate_case(case, spec_path, spec_dir, default_clock, &args)
+                .await
+                .unwrap_or_else(|error| vec![format!("case setup: {error}")]);
+            let failures = failures
+                .iter()
+                .map(|failure| crate::secrets::registry::redact_message(failure))
+                .collect();
             outcomes.push(CaseOutcome::new(
                 case.name.clone(),
                 spec_path.display().to_string(),
@@ -66,6 +71,18 @@ pub async fn run(args: TestArgs) -> CliResult<()> {
         });
     }
     Ok(())
+}
+
+async fn evaluate_case(
+    case: &TestCase,
+    spec_path: &Path,
+    spec_dir: &Path,
+    clock: DateTime<FixedOffset>,
+    args: &TestArgs,
+) -> CliResult<Vec<String>> {
+    let resolved = resolve_case(case, spec_path, spec_dir, clock, args).await?;
+    let run = run_case(&resolved).await?;
+    Ok(diff::evaluate(&case.expect, &run))
 }
 
 /// Resolve a case's pipeline logic + fixtures into the runner's input.
@@ -98,10 +115,12 @@ async fn resolve_case(
             // replaced by fixtures anyway. `--resolve-secrets` opts into the
             // real (network) resolution for the rare secret inside a
             // transform/quality/contract block.
+            let inputs = RunInputs::with_params(case.params.clone());
+            let profile = args.profile.as_deref();
             let cfg = if args.resolve_secrets {
-                PipelineConfig::from_path_async(&config_path, args.profile.as_deref()).await?
+                PipelineConfig::from_path_async_with(&config_path, profile, &inputs).await?
             } else {
-                PipelineConfig::from_path_tolerating_secrets(&config_path, args.profile.as_deref())?
+                PipelineConfig::from_path_tolerating_secrets_with(&config_path, profile, &inputs)?
             };
             let nodes = expand(&crate::partition::offline(&cfg))?;
             let node = match &case.row {

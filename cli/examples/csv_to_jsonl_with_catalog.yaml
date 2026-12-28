@@ -2,10 +2,11 @@
 # the datasets it touched (identity, schema timeline, volume/freshness) and
 # the source→sink lineage edge into a local SQLite store. Browse it with:
 #
-#   faucet run cli/examples/csv_to_jsonl_with_catalog.yaml
-#   faucet catalog datasets --config cli/examples/csv_to_jsonl_with_catalog.yaml
-#   faucet catalog show <id> --config cli/examples/csv_to_jsonl_with_catalog.yaml
-#   faucet catalog lineage  --config cli/examples/csv_to_jsonl_with_catalog.yaml
+#   cd cli/examples
+#   faucet run csv_to_jsonl_with_catalog.yaml
+#   faucet catalog datasets --config csv_to_jsonl_with_catalog.yaml
+#   faucet catalog show <id> --config csv_to_jsonl_with_catalog.yaml
+#   faucet catalog lineage  --config csv_to_jsonl_with_catalog.yaml
 #
 # Or point `faucet serve --history sqlite:./faucet-catalog.db` at the same
 # file and open the web console's Datasets / Lineage views.
@@ -38,7 +39,7 @@ pipeline:
   source:
     type: file
     config:
-      path: ./data/input.csv
+      path: ./data/metadata_demo.csv
 
   sink:
     type: file

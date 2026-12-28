@@ -1544,51 +1544,74 @@ impl RunInputs {
     }
 }
 
-fn resolve_document(text: &str, path: &Path, inputs: &RunInputs) -> CliResult<String> {
-    use crate::interpolate::interpolate_value_with_env;
+fn resolve_document(text: &str, path: &Path, inputs: &RunInputs) -> CliResult<PipelineConfig> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    // Shared per-scalar resolution: env/file/secret first (so a param `default:
-    // "${env:X}"` resolves), then `${param.*}` binding. Deliberately in that
-    // order — a *supplied* param value must never be re-scanned for directives
-    // (see `params::bind`).
-    let resolve = |value: &mut serde_json::Value| -> CliResult<()> {
-        interpolate_value_with_env(value, &inputs.env)?;
-        crate::params::bind_document(value, &inputs.params, inputs.mode)?;
-        Ok(())
+    let raw_error = |message: String| CliError::ParseConfig {
+        path: path.to_path_buf(),
+        message: friendly_parse_error(&message),
     };
-    match ext.as_deref() {
+    let mut value: Value = match ext.as_deref() {
         Some("yaml" | "yml") => {
-            let mut value: serde_json::Value =
-                crate::yaml::from_str(text).map_err(|e| CliError::ParseConfig {
-                    path: path.to_path_buf(),
-                    message: friendly_parse_error(&e.to_string()),
-                })?;
-            crate::requires::check_document(&value, "pipeline")?;
-            resolve(&mut value)?;
-            crate::yaml::to_string(&value).map_err(|e| CliError::ParseConfig {
-                path: path.to_path_buf(),
-                message: e.to_string(),
-            })
+            crate::yaml::from_str(text).map_err(|e| raw_error(e.to_string()))?
         }
-        Some("json") => {
-            let mut value: serde_json::Value =
-                serde_json::from_str(text).map_err(|e| CliError::ParseConfig {
-                    path: path.to_path_buf(),
-                    message: friendly_parse_error(&e.to_string()),
-                })?;
-            crate::requires::check_document(&value, "pipeline")?;
-            resolve(&mut value)?;
-            serde_json::to_string(&value).map_err(|e| CliError::ParseConfig {
+        Some("json") => serde_json::from_str(text).map_err(|e| raw_error(e.to_string()))?,
+        _ => {
+            return Err(CliError::UnknownExtension {
                 path: path.to_path_buf(),
-                message: e.to_string(),
-            })
+            });
         }
-        _ => Err(CliError::UnknownExtension {
-            path: path.to_path_buf(),
-        }),
+    };
+    crate::requires::check_document(&value, "pipeline")?;
+    // Resolve directives before binding so supplied params are never re-scanned.
+    crate::interpolate::interpolate_value_with_env(&mut value, &inputs.env)?;
+    crate::params::bind_document(&mut value, &inputs.params, inputs.mode)?;
+    crate::requires::check_document(&value, "pipeline")?;
+    crate::vocabulary::warn_deprecated(&value);
+
+    let resolved_error = |message: String| CliError::ParseConfig {
+        path: path.to_path_buf(),
+        message: crate::secrets::registry::redact_message(&friendly_parse_error(&message)),
+    };
+    let (cfg, rendered): (PipelineConfig, String) = if ext.as_deref() == Some("json") {
+        let rendered = serde_json::to_string(&value).map_err(|e| resolved_error(e.to_string()))?;
+        let mut deserializer = serde_json::Deserializer::from_str(&rendered);
+        let cfg = serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {
+            let inner = error.inner();
+            let message = inner.to_string();
+            let suffix = format!(" at line {} column {}", inner.line(), inner.column());
+            resolved_error(field_error(
+                error.path(),
+                message.strip_suffix(&suffix).unwrap_or(&message),
+            ))
+        })?;
+        (cfg, rendered)
+    } else {
+        // YAML text deserialization accepts scalar spellings for string fields.
+        let rendered = crate::yaml::to_string(&value).map_err(|e| resolved_error(e.to_string()))?;
+        let cfg =
+            crate::yaml::from_str(&rendered).map_err(|e| resolved_error(e.without_location()))?;
+        (cfg, rendered)
+    };
+
+    let cfg = if rendered.contains("$${") {
+        crate::interpolate::unescape_document(&mut value);
+        serde_path_to_error::deserialize(value).map_err(|error| {
+            resolved_error(field_error(error.path(), &error.inner().to_string()))
+        })?
+    } else {
+        cfg
+    };
+    PipelineConfig::finish(cfg, path)
+}
+
+fn field_error(field: &serde_path_to_error::Path, message: &str) -> String {
+    if field.iter().next().is_none() {
+        message.to_owned()
+    } else {
+        format!("{field}: {message}")
     }
 }
 
@@ -1618,8 +1641,7 @@ impl PipelineConfig {
     ) -> CliResult<Self> {
         let path = path.as_ref();
         let composed = crate::compose::compose(path, profile)?;
-        let interpolated = resolve_document(&composed, path, inputs)?;
-        let mut cfg = Self::from_text(&interpolated, path)?;
+        let mut cfg = resolve_document(&composed, path, inputs)?;
         // Secret directives need the async resolver path; never let them survive
         // into a connector config as literal `${vault:…}` text.
         crate::secrets::ensure_no_secret_directives(&cfg)?;
@@ -1645,8 +1667,7 @@ impl PipelineConfig {
     ) -> CliResult<Self> {
         let path = path.as_ref();
         let composed = crate::compose::compose(path, profile)?;
-        let interpolated = resolve_document(&composed, path, inputs)?;
-        Self::from_text(&interpolated, path)
+        resolve_document(&composed, path, inputs)
     }
 
     /// Async load path: like [`Self::from_path`] but resolves secret-manager
@@ -1665,8 +1686,7 @@ impl PipelineConfig {
     ) -> CliResult<Self> {
         let path = path.as_ref();
         let composed = crate::compose::compose(path, profile)?;
-        let interpolated = resolve_document(&composed, path, inputs)?;
-        let mut cfg = Self::from_text(&interpolated, path)?;
+        let mut cfg = resolve_document(&composed, path, inputs)?;
         crate::secrets::resolve_secrets(&mut cfg).await?;
         Ok(cfg)
     }
@@ -1676,8 +1696,7 @@ impl PipelineConfig {
     /// rejecting unresolved secret directives. For documents that never lived
     /// on disk (a hub composition); `path` picks the parser and labels errors.
     pub fn from_text_with(text: &str, path: &Path, inputs: &RunInputs) -> CliResult<Self> {
-        let interpolated = resolve_document(text, path, inputs)?;
-        let mut cfg = Self::from_text(&interpolated, path)?;
+        let mut cfg = resolve_document(text, path, inputs)?;
         crate::secrets::ensure_no_secret_directives(&cfg)?;
         crate::secrets::unescape_typed_blocks(&mut cfg)?;
         Ok(cfg)
@@ -1690,8 +1709,7 @@ impl PipelineConfig {
         path: &Path,
         inputs: &RunInputs,
     ) -> CliResult<Self> {
-        let interpolated = resolve_document(text, path, inputs)?;
-        let mut cfg = Self::from_text(&interpolated, path)?;
+        let mut cfg = resolve_document(text, path, inputs)?;
         crate::secrets::resolve_secrets(&mut cfg).await?;
         Ok(cfg)
     }
@@ -1774,11 +1792,12 @@ impl PipelineConfig {
 
     /// Shared post-parse tail: version gate + structural `${...}` ref resolution.
     fn finish(mut cfg: PipelineConfig, path: &Path) -> CliResult<Self> {
-        if cfg.version != 1 {
+        let supported_version = default_version();
+        if cfg.version != supported_version {
             return Err(CliError::ParseConfig {
                 path: path.to_path_buf(),
                 message: format!(
-                    "unsupported pipeline version {}, only version 1 is recognised",
+                    "unsupported pipeline version {}, only version {supported_version} is recognised",
                     cfg.version
                 ),
             });
@@ -1828,6 +1847,93 @@ pub fn parse_with_extension(text: &str, ext: &str) -> CliResult<PipelineConfig> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn resolved_json_type_errors_name_the_origin_and_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indented.json");
+        let text = r#"{
+            "version": 1,
+
+            "pipeline": {},
+            "execution": { "max_concurrent": [] }
+        }"#;
+        std::fs::write(&path, text).unwrap();
+        let inputs = RunInputs::default();
+
+        for error in [
+            PipelineConfig::from_path(&path, None).unwrap_err(),
+            PipelineConfig::from_path_tolerating_secrets(&path, None).unwrap_err(),
+            PipelineConfig::from_path_async(&path, None)
+                .await
+                .unwrap_err(),
+            PipelineConfig::from_text_with(text, &path, &inputs).unwrap_err(),
+            PipelineConfig::from_text_async_with(text, &path, &inputs)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, CliError::ParseConfig {
+                path: origin, message
+            } if origin == path && message.contains("execution.max_concurrent")
+                && message.contains("invalid type") && !message.contains(" at line ")));
+        }
+        let direct = PipelineConfig::from_text(text, &path).unwrap_err();
+        assert!(direct.to_string().contains("line 5 column"));
+    }
+
+    #[test]
+    fn resolved_type_errors_redact_interpolated_fixture_values() {
+        let path = Path::new("fixture.json");
+        let value = "invalid-execution-mode-fixture";
+        let inputs = RunInputs {
+            env: [("FIXTURE_EXECUTION_MODE".to_owned(), value.to_owned())]
+                .into_iter()
+                .collect(),
+            ..RunInputs::default()
+        };
+        let error = PipelineConfig::from_text_with(
+            r#"{"pipeline":{},"execution":{"on_error":"${env:FIXTURE_EXECUTION_MODE}"}}"#,
+            path,
+            &inputs,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("execution.on_error"), "{error}");
+        assert!(!error.contains(value));
+    }
+
+    #[test]
+    fn resolved_yaml_errors_name_the_field_and_keep_include_syntax_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("entry.yaml");
+        let fragment = dir.path().join("execution.yaml");
+        std::fs::write(&entry, "pipeline: {}\nexecution: !include execution.yaml\n").unwrap();
+        std::fs::write(&fragment, "\n\nmax_concurrent: []\n").unwrap();
+        let error = PipelineConfig::from_path(&entry, None).unwrap_err();
+        assert!(matches!(error, CliError::ParseConfig {
+            path, message
+        } if path == entry && message.contains("execution.max_concurrent")
+            && !message.contains(" at line ")));
+
+        std::fs::write(&fragment, "\n\nmax_concurrent: [1, }\n").unwrap();
+        let error = PipelineConfig::from_path(&entry, None).unwrap_err();
+        assert!(matches!(error, CliError::ParseConfig {
+            path, message
+        } if path == fragment && message.contains("line 3 column")));
+    }
+
+    #[test]
+    fn resolved_yaml_preserves_scalar_string_and_escape_semantics() {
+        let path = Path::new("fixture.yaml");
+        let inputs = RunInputs::default();
+        let cfg =
+            PipelineConfig::from_text_with("name: 42\npipeline: {}\n", path, &inputs).unwrap();
+        assert_eq!(cfg.name.as_deref(), Some("42"));
+        let cfg =
+            PipelineConfig::from_text_with("name: '$${literal}'\npipeline: {}\n", path, &inputs)
+                .unwrap();
+        assert_eq!(cfg.name.as_deref(), Some("${literal}"));
+    }
 
     #[test]
     fn attribute_trust_covers_a_destination_subtree() {

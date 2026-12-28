@@ -10,6 +10,62 @@ fn faucet() -> Command {
 }
 
 #[test]
+fn loaded_env_file_profile_matches_preview_and_run() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("input.jsonl"), "{\"id\":1}\n").unwrap();
+    fs::write(dir.path().join(".env"), "FAUCET_PROFILE=file\n").unwrap();
+    fs::write(
+        dir.path().join("app.yaml"),
+        r#"version: 1
+pipeline:
+  source: { type: file, config: { path: input.jsonl } }
+  sink: { type: file, config: { path: base.jsonl } }
+profiles:
+  file: { pipeline: { sink: { config: { path: from-file.jsonl } } } }
+  process: { pipeline: { sink: { config: { path: from-process.jsonl } } } }
+  flag: { pipeline: { sink: { config: { path: from-flag.jsonl } } } }
+"#,
+    )
+    .unwrap();
+
+    for (process, flags, expected) in [
+        (None, &[][..], "from-file.jsonl"),
+        (Some("process"), &[], "from-process.jsonl"),
+        (Some("process"), &["--profile", "flag"], "from-flag.jsonl"),
+        (None, &["--no-env-file"], "base.jsonl"),
+    ] {
+        let command = || {
+            let mut cmd = faucet();
+            cmd.current_dir(dir.path()).env_clear();
+            if let Some(profile) = process {
+                cmd.env("FAUCET_PROFILE", profile);
+            }
+            cmd
+        };
+        command()
+            .args(["validate", "app.yaml", "--show-composed"])
+            .args(flags)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("path: {expected}")));
+        command()
+            .args(["validate", "app.yaml"])
+            .args(flags)
+            .assert()
+            .success();
+        command()
+            .args(["run", "app.yaml"])
+            .args(flags)
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(expected)).unwrap(),
+            "{\"id\":1}\n"
+        );
+    }
+}
+
+#[test]
 fn run_with_profile_selects_overlay_sink() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("in.csv");

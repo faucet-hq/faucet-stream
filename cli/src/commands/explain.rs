@@ -49,6 +49,7 @@ pub async fn run(args: ExplainArgs) -> CliResult<()> {
     let env_path =
         crate::env_loader::resolve_env_file(args.env_file.as_deref(), args.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(args.profile.as_deref());
 
     let path = match args.config {
         Some(p) => p,
@@ -58,7 +59,7 @@ pub async fn run(args: ExplainArgs) -> CliResult<()> {
     // Offline: tolerate (do not fetch) secret-manager directives — `explain`
     // never touches the network. `${env:…}` is resolved at load time, so the
     // narration only ever surfaces the safe allowlist below, never raw config.
-    let cfg = PipelineConfig::from_path_tolerating_secrets(&path, args.profile.as_deref())?;
+    let cfg = PipelineConfig::from_path_tolerating_secrets(&path, profile.as_deref())?;
     let nodes = expand(&crate::partition::offline(&cfg))?;
     let report = build_report(&cfg, &nodes);
 

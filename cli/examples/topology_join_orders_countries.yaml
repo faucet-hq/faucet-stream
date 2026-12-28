@@ -5,8 +5,9 @@
 # `countries` — into an in-memory hash index, then streams the probe (left)
 # side — `orders` — enriching each record with the projected fields.
 #
-#   faucet validate cli/examples/topology_join_orders_countries.yaml
-#   faucet run      cli/examples/topology_join_orders_countries.yaml
+#   cd cli/examples
+#   faucet validate topology_join_orders_countries.yaml
+#   faucet run      topology_join_orders_countries.yaml
 #
 # The join's two incoming edges carry `as:` labels that match its
 # `build.edge` / `probe.edge` names.

@@ -617,7 +617,7 @@ capability badges (exactly-once, discover, upsert, schema-evolution).
 faucet conformance                     # score every connector, highest first
 faucet conformance --all               # same; explicit form for CI
 faucet conformance --kind sink         # sinks only
-faucet conformance postgres            # a detailed scorecard (+ badge URL) for one connector
+faucet conformance postgres --kind source # one source scorecard and badge URL
 faucet conformance --json              # machine-readable scorecards
 faucet conformance --min-tier stable   # CI gate: non-zero exit if any connector is below Stable
 ```
@@ -1076,7 +1076,8 @@ holds a lease.
 
 ```bash
 faucet catalog datasets --config pipeline.yaml                 # list catalogued datasets
-faucet catalog datasets --config pipeline.yaml --kind csv --q users --json
+# From cli/examples, after running the catalog example:
+faucet catalog datasets --config csv_to_jsonl_with_catalog.yaml --kind file --q metadata_demo --json
 faucet catalog show 3f2a9c1e0b7d4a55 --config pipeline.yaml    # detail (id prefix ok)
 faucet catalog lineage --config pipeline.yaml --root 3f2a9c1e0b7d4a55 --depth 3
 faucet catalog annotate 3f2a9c1e0b7d4a55 --config pipeline.yaml \
@@ -1084,7 +1085,7 @@ faucet catalog annotate 3f2a9c1e0b7d4a55 --config pipeline.yaml \
 ```
 
 Browses the [Data Movement Catalog](/faucet-stream/cookbook/catalog/) named by the
-config's `catalog:` block: the dataset list (newest activity first, `--kind` /
+config's `catalog:` block: the dataset list (newest activity first, `--kind` matches the connector type /
 `--q` filters), one dataset's detail (schema timeline with diffs, recent
 volume, upstream/downstream edges, declared owners / consumers, and the
 column profiles recorded by a `profiling:` pipeline), and the lineage graph.

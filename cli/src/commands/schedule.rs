@@ -209,12 +209,13 @@ pub async fn run(args: ScheduleArgs) -> CliResult<()> {
     let env_path =
         crate::env_loader::resolve_env_file(args.env_file.as_deref(), args.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(args.profile.as_deref());
     let path = match args.config {
         Some(p) => p,
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
 
-    let cfg = PipelineConfig::from_path_async(&path, args.profile.as_deref()).await?;
+    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
     let spec = cfg.schedule.as_ref().ok_or_else(|| {
         CliError::Config(
             "no `schedule:` block in config — use `faucet run` for a one-shot run, or add a `schedule:` block"
@@ -311,7 +312,7 @@ pub async fn run(args: ScheduleArgs) -> CliResult<()> {
         usage,
         cfg.budget.clone(),
         path,
-        args.profile,
+        profile,
         #[cfg(feature = "lineage")]
         lineage,
         #[cfg(feature = "lineage")]

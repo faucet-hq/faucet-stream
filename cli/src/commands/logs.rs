@@ -58,12 +58,13 @@ async fn ship(args: LogsShipArgs) -> CliResult<()> {
     let env_path =
         crate::env_loader::resolve_env_file(args.env_file.as_deref(), args.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(args.profile.as_deref());
     let path = args
         .config
         .clone()
         .or_else(|| crate::env_loader::discover_config_path(&cwd));
     let cfg = match &path {
-        Some(p) => Some(PipelineConfig::from_path_async(p, args.profile.as_deref()).await?),
+        Some(p) => Some(PipelineConfig::from_path_async(p, profile.as_deref()).await?),
         None => None,
     };
     let (otel, spec) = resolve(

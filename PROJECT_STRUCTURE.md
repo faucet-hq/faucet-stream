@@ -33,6 +33,8 @@ cli/                          — faucet-cli: `faucet` binary, YAML/JSON pipelin
   src/serve/feeds/            — feeds for `faucet serve`: ingest, the delivery scheduler, the stores and the management rules (`src/commands/feed.rs` is the `faucet feed` command)
   examples/                   — ready-to-run pipeline YAMLs
   tests/schema_quality.rs     — the schema quality gate over every `faucet schema` target, and the snapshot checks
+  examples/project_users_to_stdout.yaml — projection cookbook example over data/users.jsonl
+  examples/rest_files_readback.yaml — reads the dated JSON Lines parts from rest_to_file.yaml
   examples/postgres_to_parquet.yaml — opt-in PostgreSQL scalar batches to Parquet
   examples/feeds/             — a feeds file for `faucet serve --feeds` and its delivery pipeline
   tests/                      — assert_cmd + wiremock + testcontainers integration tests

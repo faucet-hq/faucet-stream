@@ -57,20 +57,24 @@ record.
 
 ## A full example
 
-The runnable file is at `cli/examples/rest_to_stdout_transforms.yaml`:
+The shipped `cli/examples/project_users_to_stdout.yaml` projects one local
+fixture record to stdout.
 
 ```yaml
+version: 1
+name: project_users
+
 pipeline:
   source:
-    type: rest
-    config: { ... }
+    type: file
+    config: { path: ./data/users.jsonl }
 
   transforms:
     - type: flatten
       config: { separator: "__" }
     - type: select
       config:
-        fields: [id, name, email, address__city, company__name]
+        fields: [id, name, email, phone, address__city, company__name]
     - type: rename_field
       config:
         fields:
@@ -91,7 +95,7 @@ pipeline:
     - type: set
       config:
         values:
-          _source: jsonplaceholder
+          _source: users_fixture
           _ingested_at: "2026-01-01T00:00:00Z"
 
   sink:
@@ -99,16 +103,33 @@ pipeline:
     config: { format: json_lines }
 ```
 
-Run it:
-
 ```bash
-faucet run cli/examples/rest_to_stdout_transforms.yaml | jq .
+cd cli/examples
+faucet run project_users_to_stdout.yaml | jq .
 ```
 
-The order matters: `flatten` runs first so that `select` can reference
-`address__city`; `rename_field` runs after `select` so it only has to
-rename keys that survived; `cast` runs before `set` so the stamped
-`_source` field is left untouched.
+The output keeps the selected fields, casts `id` to a string and masks the
+phone value:
+
+```json
+{
+  "id": "1",
+  "name": "Ada",
+  "email": "ada@example.test",
+  "phone": "[redacted]",
+  "city": "London",
+  "company": "Example",
+  "_source": "users_fixture",
+  "_ingested_at": "2026-01-01T00:00:00Z"
+}
+```
+
+`flatten` exposes the nested keys before `select` projects them.
+Keeping `phone` in the projection lets `redact` mask its value. The later
+`set` adds provenance fields to the projected record.
+
+The separate `cli/examples/rest_to_stdout_transforms.yaml` demonstrates
+pipeline-, source- and matrix-row transform layers over a REST source.
 
 ## Declaration layers
 

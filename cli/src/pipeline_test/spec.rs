@@ -9,6 +9,7 @@ use crate::config::TransformSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Top-level shape of a `faucet test` spec file (YAML or JSON).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -44,6 +45,11 @@ pub struct TestCase {
     /// available ids when the config has several and `row` is omitted.
     #[serde(default)]
     pub row: Option<String>,
+
+    /// Values to bind to the referenced pipeline's declared run parameters.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("x-faucet-opaque" = "fixture parameter value of any JSON type"))]
+    pub params: BTreeMap<String, Value>,
 
     /// Fixture input: an inline array of JSON records, or a path (string) to
     /// a `.jsonl` / `.json` / `.yaml` fixture file (relative to the spec
@@ -213,6 +219,11 @@ impl TestSpecFile {
                     )));
                 }
                 _ => {}
+            }
+            if !case.params.is_empty() && case.config.is_none() {
+                return Err(at(format!(
+                    "test '{name}': `params` supplies run parameters and requires `config`"
+                )));
             }
             if case.row.is_some() && case.config.is_none() {
                 return Err(at(format!(

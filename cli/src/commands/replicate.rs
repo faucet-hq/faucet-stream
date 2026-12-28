@@ -16,11 +16,12 @@ async fn load(
     let cwd = std::env::current_dir()?;
     let env_path = crate::env_loader::resolve_env_file(env_file, no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(profile);
     let path = match config {
         Some(p) => p,
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
-    let cfg = PipelineConfig::from_path_async(&path, profile).await?;
+    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
     Ok((cfg, path))
 }
 

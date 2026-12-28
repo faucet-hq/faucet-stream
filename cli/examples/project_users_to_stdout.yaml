@@ -1,0 +1,40 @@
+version: 1
+name: project_users
+
+pipeline:
+  source:
+    type: file
+    config: { path: ./data/users.jsonl }
+
+  transforms:
+    - type: flatten
+      config: { separator: "__" }
+    - type: select
+      config:
+        fields: [id, name, email, phone, address__city, company__name]
+    - type: rename_field
+      config:
+        fields:
+          address__city: city
+          company__name: company
+    - type: value_case
+      config:
+        fields: [email]
+        mode: lower
+    - type: cast
+      config:
+        fields: { id: string }
+        on_error: error
+    - type: redact
+      config:
+        fields: [phone]
+        mask: "[redacted]"
+    - type: set
+      config:
+        values:
+          _source: users_fixture
+          _ingested_at: "2026-01-01T00:00:00Z"
+
+  sink:
+    type: stdout
+    config: { format: json_lines }

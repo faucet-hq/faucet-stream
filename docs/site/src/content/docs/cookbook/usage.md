@@ -202,4 +202,12 @@ budget as a per-row cap — three streams of 1 M rows under
 total. `faucet validate` and `faucet run` warn once when a budgeted config
 has more than one row, a fan-out or a topology.
 
-Example: [`cli/examples/csv_to_jsonl_with_usage_budget.yaml`](https://github.com/faucet-hq/faucet-stream/blob/main/cli/examples/csv_to_jsonl_with_usage_budget.yaml).
+Run the shipped example from `cli/examples` so its relative data, output and
+catalog paths resolve:
+
+```bash
+cd cli/examples
+mkdir -p out
+faucet run csv_to_jsonl_with_usage_budget.yaml
+faucet usage --config csv_to_jsonl_with_usage_budget.yaml --by day
+```

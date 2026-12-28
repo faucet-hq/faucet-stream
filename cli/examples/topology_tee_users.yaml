@@ -3,8 +3,9 @@
 # One CSV source is fetched ONCE, keys are snake-cased, and the same records
 # are routed to three sinks in the same process — no refetch, no divergence.
 #
-#   faucet validate cli/examples/topology_tee_users.yaml
-#   faucet run      cli/examples/topology_tee_users.yaml
+#   cd cli/examples
+#   faucet validate topology_tee_users.yaml
+#   faucet run      topology_tee_users.yaml
 #
 # `pipeline.nodes` + `edges` replace the matrix: each node is typed by `kind`
 # and edges connect producers to consumers. A `tee` node clones every page to

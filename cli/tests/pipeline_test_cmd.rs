@@ -258,9 +258,9 @@ tests:
         .arg(&no_row)
         .assert()
         .code(1)
-        .stderr(contains("set `row` to one of"))
-        .stderr(contains("plain"))
-        .stderr(contains("shaped"));
+        .stdout(contains("set `row` to one of"))
+        .stdout(contains("plain"))
+        .stdout(contains("shaped"));
 
     let with_row = write(
         dir.path(),
@@ -281,13 +281,13 @@ tests:
     expect: { records_written: 1 }
 "#,
     );
-    // The unknown-row case is a setup error (not a test failure) — the whole
-    // command errors out before reporting.
     faucet()
         .arg(&with_row)
         .assert()
         .code(1)
-        .stderr(contains("row 'nope' not found"));
+        .stdout(contains("row 'nope' not found"))
+        .stdout(contains("✓ shaped row applies row transforms"))
+        .stdout(contains("2 tests, 1 passed, 1 failed"));
 
     faucet()
         .arg(&with_row)
@@ -482,4 +482,197 @@ tests:
         .arg("--resolve-secrets")
         .assert()
         .success();
+}
+
+#[test]
+fn setup_failures_are_reported_between_passing_cases() {
+    let dir = TempDir::new().unwrap();
+    let spec = write(
+        dir.path(),
+        "spec.yaml",
+        r#"
+version: 1
+tests:
+  - name: first
+    pipeline: {}
+    input: []
+    expect: { records_written: 0 }
+  - name: missing fixture
+    pipeline: {}
+    input: absent.jsonl
+    expect: { records_written: 0 }
+  - name: invalid transform
+    pipeline:
+      transforms: [ { type: invalid-transform-fixture } ]
+    input: []
+    expect: { records_written: 0 }
+  - name: last
+    pipeline: {}
+    input: []
+    expect: { records_written: 0 }
+"#,
+    );
+    let output = faucet().arg(&spec).arg("--json").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["total"], 4);
+    assert_eq!(report["failed"], 2);
+    for (i, (name, status)) in [
+        ("first", "pass"),
+        ("missing fixture", "fail"),
+        ("invalid transform", "fail"),
+        ("last", "pass"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(report["tests"][i]["name"], name);
+        assert_eq!(report["tests"][i]["status"], status);
+    }
+    for i in [1, 2] {
+        assert!(
+            report["tests"][i]["failures"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("case setup:")
+        );
+    }
+}
+
+#[test]
+fn referenced_cases_bind_typed_params_and_the_case_clock() {
+    let dir = TempDir::new().unwrap();
+    write(
+        dir.path(),
+        "pipeline.yaml",
+        r#"
+version: 1
+params:
+  count: { type: int, required: true }
+  marker: { type: string, required: true, secret: true }
+pipeline:
+  source: { type: csv, config: { path: ./never-read.csv } }
+  sink: { type: stdout, config: {} }
+  transforms:
+    - type: set
+      config: { values: { count: "${param.count}", day: "${now.date}", marker: "${param.marker}" } }
+"#,
+    );
+    let spec = write(
+        dir.path(),
+        "spec.yaml",
+        r#"
+version: 1
+tests:
+  - name: typed values and clock
+    config: pipeline.yaml
+    clock: 2026-02-01
+    params: { count: 3, marker: private-fixture-marker }
+    input: [ {} ]
+    expect:
+      records: [ { count: 3, day: "2026-02-01", marker: private-fixture-marker } ]
+  - name: missing value
+    config: pipeline.yaml
+    params: { marker: private-fixture-marker }
+    input: []
+    expect: { records_written: 0 }
+  - name: unknown value
+    config: pipeline.yaml
+    params: { typo: 3 }
+    input: []
+    expect: { records_written: 0 }
+  - name: redacted mismatch
+    config: pipeline.yaml
+    params: { count: 3, marker: private-fixture-marker }
+    input: [ {} ]
+    expect:
+      match: subset
+      records: [ { marker: wrong } ]
+"#,
+    );
+    for flags in [&[][..], &["--resolve-secrets"][..]] {
+        let output = faucet()
+            .arg(&spec)
+            .arg("--json")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains("private-fixture-marker"));
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(report["tests"][0]["status"], "pass");
+        for (i, expected) in [(1, "count"), (2, "typo"), (3, "***")] {
+            assert!(
+                report["tests"][i]["failures"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_cases_cannot_supply_run_params() {
+    let dir = TempDir::new().unwrap();
+    let spec = write(
+        dir.path(), "spec.yaml",
+        "version: 1
+tests: [ { name: inline, pipeline: {}, params: { a: 1 }, input: [], expect: { records_written: 0 } } ]
+",
+    );
+    faucet()
+        .arg(spec)
+        .assert()
+        .code(1)
+        .stderr(contains("requires `config`"));
+}
+
+#[cfg(feature = "quality")]
+#[test]
+fn inline_quarantine_uses_capture_and_file_cases_require_a_dlq() {
+    let dir = TempDir::new().unwrap();
+    let rules = "  quality:
+    record:
+      - { type: not_null, field: id, on_failure: quarantine }
+";
+    write(
+        dir.path(),
+        "pipeline.yaml",
+        &format!(
+            "version: 1
+pipeline:
+  source: {{ type: csv, config: {{ path: ./never-read.csv }} }}
+  sink: {{ type: stdout, config: {{}} }}
+{rules}"
+        ),
+    );
+    let spec = write(
+        dir.path(),
+        "spec.yaml",
+        r#"
+version: 1
+tests:
+  - name: file needs dlq
+    config: pipeline.yaml
+    input: [ { id: null } ]
+    expect: { dlq_count: 1 }
+  - name: inline has capture
+    pipeline:
+      quality:
+        record:
+          - { type: not_null, field: id, on_failure: quarantine }
+    input: [ { id: null } ]
+    expect: { dlq: [ { id: null } ] }
+"#,
+    );
+    faucet()
+        .arg(spec)
+        .assert()
+        .code(1)
+        .stdout(contains("✗ file needs dlq"))
+        .stdout(contains("dlq:"))
+        .stdout(contains("✓ inline has capture"));
 }

@@ -68,6 +68,7 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
     let env_path =
         crate::env_loader::resolve_env_file(args.env_file.as_deref(), args.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(args.profile.as_deref());
 
     // Template Hub (#571): `--source X --sink Y` composes two hub templates
     // into a config document and runs it through the identical path a file
@@ -129,7 +130,7 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
         // to the run future.
         Box::pin(crate::hub::load_composed_async(&composition, &inputs)).await?
     } else if args.from_env {
-        if args.profile.is_some() {
+        if profile.is_some() {
             tracing::warn!(
                 "--profile / FAUCET_PROFILE has no effect in --from-env mode (no config file to compose); ignoring"
             );
@@ -161,7 +162,7 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
         if let Some(msg) = crate::hub::misplaced_document(path, "run") {
             return Err(CliError::Config(msg));
         }
-        PipelineConfig::from_path_async_with(path, args.profile.as_deref(), &inputs).await?
+        PipelineConfig::from_path_async_with(path, profile.as_deref(), &inputs).await?
     };
 
     // Boxed so `run`'s (and `run_command`'s) future stays small; see

@@ -4,8 +4,9 @@
 # connector cost signals) and priced against the `usage:` table below; the
 # `catalog:` store keeps the records so `faucet usage` can aggregate them:
 #
-#   faucet run   cli/examples/csv_to_jsonl_with_usage_budget.yaml
-#   faucet usage --config cli/examples/csv_to_jsonl_with_usage_budget.yaml --by day
+#   cd cli/examples
+#   faucet run   csv_to_jsonl_with_usage_budget.yaml
+#   faucet usage --config csv_to_jsonl_with_usage_budget.yaml --by day
 #
 # The `budget:` block refuses the page that would take the run past
 # `max_records` (nothing of it lands; the bookmark stays put) and cancels a run
@@ -35,4 +36,4 @@ usage:
 budget:
   max_records: 100000
   max_duration_secs: 600
-  allowed_sinks: [jsonl]
+  allowed_sinks: [file]

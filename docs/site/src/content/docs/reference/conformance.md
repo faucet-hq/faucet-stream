@@ -60,8 +60,9 @@ no schema) drops to `Experimental` / `Beta`.
 
 ## A badge for your crate README
 
-`faucet conformance <name>` prints a shields.io badge URL you can drop into a
-third-party `faucet-source-*` / `faucet-sink-*` crate README:
+`faucet conformance <name> --kind source` prints one source scorecard and a
+shields.io badge URL for the crate README. Use `--kind sink` for a sink.
+Omitting `--kind` shows both scorecards when the name is available in both roles:
 
 ```markdown
 ![faucet](https://img.shields.io/badge/faucet-stable-brightgreen)

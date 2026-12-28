@@ -15,13 +15,16 @@ use std::collections::{BTreeMap, HashMap};
 /// interpreting a trailing `_JSON` as the encoding for its value. A field
 /// supplied by more than one variable is ambiguous and is rejected.
 pub fn extract_scope(env: &HashMap<String, String>, prefix: &str) -> CliResult<Value> {
-    let mut scoped: Vec<_> = env
-        .iter()
-        .filter_map(|(key, value)| {
-            let suffix = key.strip_prefix(prefix)?;
-            (!suffix.is_empty()).then_some((key, suffix, value))
-        })
-        .collect();
+    config_fields(env.iter().filter_map(|(key, value)| {
+        let suffix = key.strip_prefix(prefix)?;
+        (!suffix.is_empty()).then_some((key, suffix, value))
+    }))
+}
+
+fn config_fields<'a>(
+    fields: impl IntoIterator<Item = (&'a String, &'a str, &'a String)>,
+) -> CliResult<Value> {
+    let mut scoped: Vec<_> = fields.into_iter().collect();
     scoped.sort_unstable_by(|a, b| a.0.cmp(b.0));
 
     let mut fields: BTreeMap<String, (&String, &String, bool)> = BTreeMap::new();
@@ -148,38 +151,69 @@ pub fn build_state(env: &HashMap<String, String>) -> CliResult<Option<StateStore
 /// Construct an ordered `Vec<TransformSpec>` from `FAUCET_TRANSFORM_<N>` selectors
 /// and `FAUCET_TRANSFORM_<N>_<FIELD>` config fields. Indices must be contiguous
 /// starting at 1; any gap is an error so a misnumbered var never silently drops
-/// a transform.
+/// a transform. A padded index refers to the same transform as its unpadded
+/// spelling. Each index must name one selector and each field one value.
 pub fn build_transforms(env: &HashMap<String, String>) -> CliResult<Vec<TransformSpec>> {
-    // Collect the kind selectors first — keys that are exactly
-    // `FAUCET_TRANSFORM_<digits>` (no trailing field name).
-    let mut kinds: BTreeMap<u32, String> = BTreeMap::new();
-    for (key, value) in env {
-        let Some(rest) = key.strip_prefix("FAUCET_TRANSFORM_") else {
-            continue;
+    const PREFIX: &str = "FAUCET_TRANSFORM_";
+    #[derive(Default)]
+    struct TransformEnv<'a> {
+        selector: Option<(&'a String, &'a String)>,
+        settings: Vec<(&'a String, &'a str, &'a String)>,
+    }
+
+    let mut vars: Vec<_> = env
+        .iter()
+        .filter_map(|(key, value)| Some((key, key.strip_prefix(PREFIX)?, value)))
+        .collect();
+    vars.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    let mut transforms = BTreeMap::<u32, TransformEnv<'_>>::new();
+    for (key, suffix, value) in vars {
+        let (index_text, field) = match suffix.split_once('_') {
+            Some((_, "")) => continue,
+            Some((index, field)) => (index, Some(field)),
+            None => (suffix, None),
         };
-        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+        if index_text.is_empty() || !index_text.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let Ok(idx) = rest.parse::<u32>() else {
-            continue;
-        };
-        kinds.insert(idx, value.clone());
+        let index = index_text
+            .parse::<u32>()
+            .ok()
+            .filter(|index| *index > 0)
+            .ok_or_else(|| {
+                CliError::Config(format!(
+                    "invalid transform index in '{key}'; expected 1 through {}",
+                    u32::MAX
+                ))
+            })?;
+        let entry = transforms.entry(index).or_default();
+        if let Some(field) = field {
+            entry.settings.push((key, field, value));
+        } else if let Some((other, _)) = entry.selector {
+            return Err(CliError::Config(format!(
+                "conflicting transform selectors '{other}' and '{key}' specify index {index}"
+            )));
+        } else {
+            entry.selector = Some((key, value));
+        }
     }
-    if kinds.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Indices must be 1, 2, 3, …
-    for (expected, actual) in (1u32..).zip(kinds.keys().copied()) {
-        if expected != actual {
+
+    let mut out = Vec::with_capacity(transforms.len());
+    for (expected, (index, entry)) in (1..).zip(transforms) {
+        let (_, kind) = entry.selector.ok_or_else(|| {
+            CliError::Config(format!(
+                "environment variable '{}' requires transform selector '{PREFIX}{index}'",
+                entry.settings[0].0
+            ))
+        })?;
+        if index != expected {
             return Err(CliError::TransformIndexGap { missing: expected });
         }
-    }
-    // Harvest per-transform config blocks.
-    let mut out = Vec::with_capacity(kinds.len());
-    for (idx, kind) in kinds {
-        let prefix = format!("FAUCET_TRANSFORM_{idx}_");
-        let config = extract_scope(env, &prefix)?;
-        out.push(TransformSpec { kind, config });
+        out.push(TransformSpec {
+            kind: kind.clone(),
+            config: config_fields(entry.settings)?,
+        });
     }
     Ok(out)
 }

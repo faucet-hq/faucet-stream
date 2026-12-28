@@ -20,12 +20,13 @@ pub async fn run(args: ContractArgs) -> CliResult<()> {
     let env_path =
         crate::env_loader::resolve_env_file(args.env_file.as_deref(), args.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(args.profile.as_deref());
 
     let path = match args.config {
         Some(p) => p,
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
-    let cfg = PipelineConfig::from_path_tolerating_secrets(&path, args.profile.as_deref())?;
+    let cfg = PipelineConfig::from_path_tolerating_secrets(&path, profile.as_deref())?;
     let spec = cfg.pipeline.contract.as_ref().ok_or_else(|| {
         CliError::Config(
             "no `pipeline.contract:` block in this config — add one, or run \

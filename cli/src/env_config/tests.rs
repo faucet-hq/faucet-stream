@@ -586,13 +586,66 @@ fn build_transforms_must_start_at_one() {
 }
 
 #[test]
-fn build_transforms_ignores_field_vars_when_indexing_kinds() {
-    // FAUCET_TRANSFORM_1_SEPARATOR should NOT be mistaken for a kind at index 1.
-    let e = env(&[("FAUCET_TRANSFORM_1_SEPARATOR", "__")]);
-    // No FAUCET_TRANSFORM_1 selector means no transforms at all (not a gap error,
-    // because the indices set is empty).
-    let t = build_transforms(&e).unwrap();
-    assert!(t.is_empty());
+fn build_transforms_rejects_orphan_fields() {
+    for pairs in [
+        &[("FAUCET_TRANSFORM_1_SEPARATOR", "__")][..],
+        &[("FAUCET_TRANSFORM_2_SEPARATOR", "__")][..],
+        &[
+            ("FAUCET_TRANSFORM_2_SEPARATOR", "__"),
+            ("FAUCET_TRANSFORM_1", "keys_case"),
+        ][..],
+    ] {
+        let error = build_transforms(&env(pairs)).unwrap_err().to_string();
+        assert!(error.contains(pairs[0].0), "{error}");
+        assert!(error.contains("requires transform selector"), "{error}");
+        assert!(!error.contains("__"), "{error}");
+    }
+}
+
+#[test]
+fn build_transforms_normalizes_padded_indices_for_selectors_and_fields() {
+    let e = env(&[
+        ("FAUCET_TRANSFORM_01", "set"),
+        ("FAUCET_TRANSFORM_01_values_JSON", r#"{"enabled":true}"#),
+        ("FAUCET_TRANSFORM_1_OTHER", "false"),
+    ]);
+    let transforms = build_transforms(&e).unwrap();
+    assert_eq!(transforms[0].kind, "set");
+    assert_eq!(
+        transforms[0].config,
+        json!({"values": {"enabled": true}, "other": false})
+    );
+}
+
+#[test]
+fn build_transforms_rejects_duplicate_selectors_and_fields() {
+    let mut e = env(&[
+        ("FAUCET_TRANSFORM_01", "set"),
+        ("FAUCET_TRANSFORM_1", "flatten"),
+    ]);
+    let error = build_transforms(&e).unwrap_err().to_string();
+    assert!(error.contains("'FAUCET_TRANSFORM_01' and 'FAUCET_TRANSFORM_1'"));
+    e.remove("FAUCET_TRANSFORM_1");
+    e.insert("FAUCET_TRANSFORM_01_VALUES_JSON".into(), "{}".into());
+    e.insert("FAUCET_TRANSFORM_1_values_Json".into(), "{}".into());
+    let error = build_transforms(&e).unwrap_err().to_string();
+    assert!(
+        error.contains("'FAUCET_TRANSFORM_01_VALUES_JSON' and 'FAUCET_TRANSFORM_1_values_Json'")
+    );
+}
+
+#[test]
+fn build_transforms_rejects_zero_and_overflowing_indices() {
+    for var in [
+        "FAUCET_TRANSFORM_0",
+        "FAUCET_TRANSFORM_4294967296_VALUES_JSON",
+    ] {
+        let error = build_transforms(&env(&[(var, "fixture")]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(var));
+        assert!(error.contains("invalid transform index"));
+    }
 }
 
 #[test]

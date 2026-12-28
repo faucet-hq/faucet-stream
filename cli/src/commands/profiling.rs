@@ -43,11 +43,12 @@ async fn load(common: &ProfilingConfigArgs) -> CliResult<(PipelineConfig, String
     let env_path =
         crate::env_loader::resolve_env_file(common.env_file.as_deref(), common.no_env_file, &cwd)?;
     crate::env_loader::load_env_file_if_present(env_path.as_deref())?;
+    let profile = crate::env_loader::effective_profile(common.profile.as_deref());
     let path = match &common.config {
         Some(p) => p.clone(),
         None => crate::env_loader::discover_config_path(&cwd).ok_or(CliError::NoConfigOrFromEnv)?,
     };
-    let cfg = PipelineConfig::from_path_async(&path, common.profile.as_deref()).await?;
+    let cfg = PipelineConfig::from_path_async(&path, profile.as_deref()).await?;
     if cfg.profiling.is_none() && !cfg.matrix.iter().any(|r| r.profiling.is_some()) {
         return Err(CliError::Config(
             "this config has no `profiling:` block — add one (see `faucet schema profiling`) \

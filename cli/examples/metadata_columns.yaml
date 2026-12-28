@@ -1,7 +1,8 @@
 # Opt-in `_faucet_*` run/lineage metadata columns (#510) — stamped onto every
 # row by a connector-agnostic sink decorator (works for any sink).
 #
-#   faucet run cli/examples/metadata_columns.yaml
+#   cd cli/examples
+#   faucet run metadata_columns.yaml
 version: 1
 name: metadata_demo
 

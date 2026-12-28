@@ -4,8 +4,9 @@
 # single JSONL sink. A `merge` node forwards pages from all of its inputs in
 # arrival order (N in, 1 out).
 #
-#   faucet validate cli/examples/topology_merge_files.yaml
-#   faucet run      cli/examples/topology_merge_files.yaml
+#   cd cli/examples
+#   faucet validate topology_merge_files.yaml
+#   faucet run      topology_merge_files.yaml
 version: 1
 name: topology_merge_files
 
