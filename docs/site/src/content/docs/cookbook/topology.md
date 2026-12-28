@@ -359,7 +359,7 @@ acting on a synthetic row built from the `default` templates.
 
 ## Runnable examples
 
-- `cli/examples/topology_tee_users.yaml` — fan-out to two sinks.
+- `cli/examples/topology_tee_users.yaml` — fan-out to three sinks.
 - `cli/examples/topology_merge_files.yaml` — fan-in of two CSV sources.
 - `cli/examples/topology_join_orders_countries.yaml` — left-join enrichment.
 
