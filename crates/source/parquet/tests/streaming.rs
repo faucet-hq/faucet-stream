@@ -44,41 +44,6 @@ fn write_single_row_group(path: &Path, batch: &RecordBatch) {
     writer.close().expect("close writer");
 }
 
-/// Write a parquet file with N row-groups by capping
-/// `max_row_group_row_count` at `row_group_size` and feeding the writer
-/// `row_group_count * row_group_size` rows of `(id, name)` data.
-fn write_multi_row_group(
-    path: &Path,
-    row_group_size: usize,
-    row_group_count: usize,
-) -> (usize, Arc<Schema>) {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, false),
-    ]));
-    let total = row_group_size * row_group_count;
-    let ids: Vec<i64> = (0..total as i64).collect();
-    let names: Vec<String> = (0..total).map(|i| format!("row-{i}")).collect();
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int64Array::from(ids)),
-            Arc::new(StringArray::from(names)),
-        ],
-    )
-    .unwrap();
-
-    let props = WriterProperties::builder()
-        .set_max_row_group_row_count(Some(row_group_size))
-        .build();
-    let file = File::create(path).expect("create file");
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props)).expect("arrow writer");
-    writer.write(&batch).expect("write batch");
-    writer.close().expect("close writer");
-
-    (total, schema)
-}
-
 /// Build an (id, name) batch with `total` rows.
 fn small_batch(total: usize) -> (RecordBatch, Arc<Schema>) {
     let schema = Arc::new(Schema::new(vec![

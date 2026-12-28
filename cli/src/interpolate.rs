@@ -1415,9 +1415,9 @@ mod tests {
 
             let mut traced = original;
             let carried = crate::params::CallerFields::default();
-            let err = interpolate_value_traced(&mut traced, &overlay, &carried)
-                .err()
-                .expect("traced interpolation must reject the duplicate key");
+            let Err(err) = interpolate_value_traced(&mut traced, &overlay, &carried) else {
+                panic!("traced interpolation must reject the duplicate key");
+            };
             assert!(matches!(err, CliError::Config(message) if message == expected));
         }
     }

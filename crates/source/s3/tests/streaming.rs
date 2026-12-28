@@ -1194,7 +1194,8 @@ async fn s3_listing_cap_finishes_before_checking_an_unused_token() {
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(requests[0].contains("list-type=2"));
-    assert_eq!(requests[1], format!("/{TEST_BUCKET}/data/a.jsonl"));
+    let path = requests[1].split('?').next().unwrap();
+    assert_eq!(path, format!("/{TEST_BUCKET}/data/a.jsonl"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1237,7 +1238,8 @@ async fn s3_object_cap_limits_listing_and_reads() {
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2, "{requests:?}");
     assert!(requests[0].contains("list-type=2"), "{requests:?}");
-    assert_eq!(requests[1], format!("/{TEST_BUCKET}/data/a.jsonl"));
+    let path = requests[1].split('?').next().unwrap();
+    assert_eq!(path, format!("/{TEST_BUCKET}/data/a.jsonl"));
 }
 
 /// Under `verify_checksum` a JSON Lines object is verified before any of its

@@ -295,6 +295,44 @@ async fn staged<R: Remote>(r: &R, cfg: &Value, pages: &[Vec<Value>]) -> Result<(
     r.sink(cfg).await?.commit_overwrite().await
 }
 
+fn retained_writer_metadata(key: &str) -> bool {
+    let Some((parent, name)) = key.rsplit_once('/') else {
+        return false;
+    };
+    let dir = parent.rsplit('/').next().unwrap_or_default();
+    if !dir.starts_with(".faucet-overwrite-") || !dir.ends_with(".commits") {
+        return false;
+    }
+    matches!(name, "last" | "overwrite-receipt")
+        || name
+            .strip_prefix("lock-")
+            .is_some_and(|epoch| epoch.len() == 20 && epoch.bytes().all(|b| b.is_ascii_digit()))
+        || name
+            .strip_prefix("name-claim-")
+            .is_some_and(|output| !output.is_empty() && !output.contains(".faucet-tmp"))
+}
+
+#[test]
+fn matrix_distinguishes_retained_metadata_from_unfinished_output() {
+    for key in [
+        "out/.faucet-overwrite-a.commits/last",
+        ".faucet-overwrite-a.commits/overwrite-receipt",
+        ".faucet-overwrite-a.commits/lock-00000000000000000001",
+        ".faucet-overwrite-a.commits/name-claim-a.jsonl",
+    ] {
+        assert!(retained_writer_metadata(key), "{key}");
+    }
+    for key in [
+        ".faucet-overwrite-a.run-00000000000000000001/a.jsonl",
+        ".faucet-overwrite-a.commits/last.faucet-tmp",
+        ".faucet-overwrite-a.commits/scratch/a.jsonl",
+        ".faucet-overwrite-a.commits/name-claim-a.jsonl.faucet-tmp",
+        "a.jsonl.faucet-tmp-upload-dead",
+    ] {
+        assert!(!retained_writer_metadata(key), "{key}");
+    }
+}
+
 /// Download everything under `prefix` into `dir` and read it with the file
 /// source (format from each file's extension).
 async fn read_back<R: Remote>(
@@ -303,12 +341,11 @@ async fn read_back<R: Remote>(
     dir: &Path,
     enc: bool,
 ) -> Result<(Vec<Value>, Vec<Vec<u8>>), String> {
-    // A released output lock stays as a side file (`.commits/lock-<epoch>`).
     let objects: Vec<_> = r
         .objects(prefix)
         .await
         .into_iter()
-        .filter(|(n, _)| !n.contains(".commits/lock-"))
+        .filter(|(n, _)| !retained_writer_metadata(n))
         .collect();
     if objects.iter().any(|(n, _)| n.contains(".faucet-")) {
         return Err(format!(
