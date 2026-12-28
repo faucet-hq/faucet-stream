@@ -168,16 +168,15 @@ fn require_root(node: &ExpandedNode) -> CliResult<()> {
 }
 
 /// [`verify_node`] behind a heap allocation, built in its own never-inlined
-/// frame — what the executor awaits from inside `run_one_invocation`, so the
-/// verifier's (large) state machine never lands in that future's frame.
+/// frame. The executor calls this while holding the original invocation's lease.
 #[inline(never)]
-pub fn verify_node_boxed<'a>(
+pub(crate) fn verify_node_boxed<'a>(
     node: &'a ExpandedNode,
     spec: &'a VerifySpec,
     inputs: &'a VerifyInputs,
     guards: &'a RunGuards,
 ) -> futures::future::BoxFuture<'a, CliResult<VerifyOutcome>> {
-    Box::pin(verify_node_guarded(node, spec, inputs, guards))
+    Box::pin(compare_and_repair(node, spec, inputs, guards))
 }
 
 /// Verify an already-expanded root node. Shared by the command and the
@@ -244,6 +243,32 @@ pub fn refuse_unrepeatable_read(
 
 /// [`verify_node`] whose repair runs under `guards` (#871).
 pub async fn verify_node_guarded(
+    node: &ExpandedNode,
+    spec: &VerifySpec,
+    inputs: &VerifyInputs,
+    guards: &RunGuards,
+) -> CliResult<VerifyOutcome> {
+    let admission = if !inputs.dry_run && (inputs.repair || spec.repair) {
+        crate::sub_run::WriteAdmission::open(node, &inputs.pipeline_name).await?
+    } else {
+        None
+    };
+    let Some(admission) = admission else {
+        return compare_and_repair(node, spec, inputs, guards).await;
+    };
+
+    let mut guards = guards.clone();
+    let cancel = guards
+        .cancel
+        .as_ref()
+        .map_or_else(Default::default, |t| t.child_token());
+    let _watch = admission.stop_on_loss(&cancel);
+    guards.cancel = Some(cancel);
+    let result = compare_and_repair(node, spec, inputs, &guards).await;
+    admission.finish(result).await
+}
+
+async fn compare_and_repair(
     node: &ExpandedNode,
     spec: &VerifySpec,
     inputs: &VerifyInputs,

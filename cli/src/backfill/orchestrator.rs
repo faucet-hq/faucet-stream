@@ -486,12 +486,31 @@ pub async fn run_backfill(
                 })?;
         Some(guard)
     };
-    let lease_lost = lease
-        .as_ref()
-        .map_or_else(CancellationToken::new, |guard| guard.lost());
-    let outcome = run_plan(
-        root, opts, units, store, descriptor, rhash, marker_k, lease_lost,
-    )
+    let outcome = async {
+        let admission = if !opts.dry_run && root.state.as_ref().is_some_and(|s| s.kind != "memory")
+        {
+            Some(
+                crate::sub_run::WriteAdmission::acquire(&root, &opts.pipeline_name, store.clone())
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let lease_lost = lease
+            .as_ref()
+            .map_or_else(CancellationToken::new, |guard| guard.lost().child_token());
+        let _watch = admission
+            .as_ref()
+            .map(|admission| admission.stop_on_loss(&lease_lost));
+        let outcome = run_plan(
+            root, opts, units, store, descriptor, rhash, marker_k, lease_lost,
+        )
+        .await;
+        match admission {
+            Some(admission) => admission.finish(outcome).await,
+            None => outcome,
+        }
+    }
     .await;
     if let Some(guard) = lease {
         guard.release().await;

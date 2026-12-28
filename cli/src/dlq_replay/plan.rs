@@ -204,6 +204,21 @@ pub fn build_replay_node(
     decryptor: DlqDecryptor,
     all_rows: bool,
 ) -> CliResult<ExpandedNode> {
+    let selected = select_replay_node(expand(cfg)?, row)?;
+    build_replay_for_node(
+        cfg, from_files, reason, failed_dlq, &selected, decryptor, all_rows,
+    )
+}
+
+pub(super) fn build_replay_for_node(
+    cfg: &PipelineConfig,
+    from_files: Vec<PathBuf>,
+    reason: Option<String>,
+    failed_dlq: &Path,
+    selected: &ExpandedNode,
+    decryptor: DlqDecryptor,
+    all_rows: bool,
+) -> CliResult<ExpandedNode> {
     // Loop guard: the fresh DLQ must not be one of the source files.
     if from_files.iter().any(|f| same_file(f, failed_dlq)) {
         return Err(CliError::Config(format!(
@@ -213,9 +228,8 @@ pub fn build_replay_node(
         )));
     }
 
-    let selected = select_replay_node(expand(cfg)?, row)?;
     let mut node = crate::sub_run::derive(
-        &selected,
+        selected,
         crate::sub_run::SubRun::DlqReplay,
         selected.id.clone(),
     );

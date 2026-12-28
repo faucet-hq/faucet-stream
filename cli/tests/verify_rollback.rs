@@ -1620,7 +1620,7 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
     exec(&d.dst, "DROP TABLE dst").await;
     exec(
         &d.dst,
-        "CREATE TABLE dst (id INTEGER, name TEXT, _faucet_run_id TEXT)",
+        "CREATE TABLE dst (id INTEGER PRIMARY KEY, name TEXT, _faucet_run_id TEXT)",
     )
     .await;
     let cfg = load(&config_yaml(
@@ -1639,7 +1639,7 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
     file.put(&marker.state_key, &serde_json::json!({"seen": 4}))
         .await
         .unwrap();
-    let inputs = || RollbackInputs {
+    let undo = || RollbackInputs {
         run_id: run_id.clone(),
         row: None,
         dry_run: false,
@@ -1653,7 +1653,7 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
         key: marker.state_key.clone(),
         failed: Default::default(),
     });
-    let err = faucet_cli::rollback::rollback_node(&node, flaky, marker.clone(), &inputs())
+    let err = faucet_cli::rollback::rollback_node(&node, flaky, marker.clone(), &undo())
         .await
         .expect_err("the rewind fails");
     assert!(err.to_string().contains("timed out"), "{err}");
@@ -1681,16 +1681,110 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
         Some(serde_json::json!({"seen": 4}))
     );
 
+    let repair_cfg = load(&config_yaml(&d.src, &d.dst, &d.state, "upsert", ""));
+    let verify = || VerifyInputs {
+        repair: true,
+        ..inputs()
+    };
+    let comparison = faucet_cli::verify::verify(
+        &repair_cfg,
+        &VerifySpec::default(),
+        VerifyInputs {
+            dry_run: true,
+            ..verify()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(comparison.differing_keys(), 4);
+    let error = faucet_cli::verify::verify(&repair_cfg, &VerifySpec::default(), verify())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("interrupted undo"), "{error}");
+
+    let dlq = d.state.with_file_name("replay.jsonl");
+    let envelope = faucet_core::build_envelope(
+        &serde_json::json!({"id": 1, "name": "one"}),
+        &faucet_core::FaucetError::Sink("test fixture".into()),
+        faucet_core::DlqReason::Partial,
+        "sqlite",
+        "mirror",
+        &node.id,
+        0,
+    );
+    std::fs::write(&dlq, format!("{envelope}\n")).unwrap();
+    let replay = |dry_run| faucet_cli::dlq_replay::ReplayInputs {
+        reason: None,
+        failed_dlq: None,
+        row: None,
+        all_rows: false,
+        dry_run,
+        pipeline_name: "mirror".into(),
+        execution: None,
+        auth: Default::default(),
+        clock: chrono::Utc::now().fixed_offset(),
+        decryptor: Default::default(),
+        budget: None,
+        cancel: None,
+    };
+    let location = dlq.to_str().unwrap();
+    let preview = faucet_cli::dlq_replay::replay(&repair_cfg, location, replay(true))
+        .await
+        .unwrap();
+    assert_eq!(preview.candidates, 1);
+    let error = faucet_cli::dlq_replay::replay(&repair_cfg, location, replay(false))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("interrupted undo"), "{error}");
+
+    let backfill_cfg = load(
+        &config_yaml(&d.src, &d.dst, &d.state, "upsert", "").replace(
+            "FROM src ORDER BY id",
+            "FROM src WHERE '${backfill.start}' <> '' ORDER BY id",
+        ),
+    );
+    let backfill = || {
+        let tz = "UTC".parse().unwrap();
+        faucet_cli::backfill::BackfillOptions {
+            pipeline_name: "mirror".into(),
+            execution: None,
+            auth: Default::default(),
+            resilience: None,
+            usage: Default::default(),
+            range: faucet_cli::backfill::BackfillRange::Time {
+                from: faucet_cli::backfill::plan::parse_boundary("2026-06-01", tz).unwrap(),
+                to: faucet_cli::backfill::plan::parse_boundary("2026-06-02", tz).unwrap(),
+                window: None,
+                tz,
+            },
+            concurrency: 1,
+            row: None,
+            into_sink: None,
+            dry_run: false,
+            resume: false,
+            restart: false,
+            cancel: Some(Default::default()),
+        }
+    };
+    let error = faucet_cli::backfill::run_backfill(&backfill_cfg, backfill())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("interrupted undo"), "{error}");
+    assert!(file.list("mirror::__backfill__").await.unwrap().is_empty());
+    assert!(rows(&d.dst).await.is_empty());
+    assert_eq!(
+        file.get(&marker.state_key).await.unwrap(),
+        Some(serde_json::json!({"seen": 4}))
+    );
+
     // A dry run says what remains without changing anything.
-    let mut dry = inputs();
+    let mut dry = undo();
     dry.dry_run = true;
     let report = faucet_cli::rollback::rollback(&cfg, dry).await.unwrap();
     assert!(!report.outcome.applied);
     assert!(!report.bookmark_rewound);
 
-    let report = faucet_cli::rollback::rollback(&cfg, inputs())
-        .await
-        .unwrap();
+    let report = faucet_cli::rollback::rollback(&cfg, undo()).await.unwrap();
     assert!(report.outcome.applied, "{report:?}");
     assert!(report.bookmark_rewound, "{report:?}");
     assert_eq!(report.outcome.deleted, 4);
@@ -1702,6 +1796,42 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
             .is_empty(),
         "the marker is gone once the rewind finished"
     );
+    let held = faucet_cli::pipeline_state::lease::try_acquire(
+        std::sync::Arc::new(faucet_core::FileStateStore::new(&d.state)),
+        &marker.state_key,
+        "active-run",
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let error = faucet_cli::verify::verify(&repair_cfg, &VerifySpec::default(), verify())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, faucet_cli::error::CliError::LeaseHeld(_)),
+        "{error}"
+    );
+    held.release().await;
+
+    let replayed = faucet_cli::dlq_replay::replay(&repair_cfg, location, replay(false))
+        .await
+        .unwrap();
+    assert_eq!(replayed.records_written, 1);
+    let backfilled = faucet_cli::backfill::run_backfill(&backfill_cfg, backfill())
+        .await
+        .unwrap();
+    assert_eq!(backfilled.succeeded, 1, "{backfilled:?}");
+    assert_eq!(rows(&d.dst).await.len(), 4);
+    exec(&d.dst, "DELETE FROM dst").await;
+
+    let repaired = faucet_cli::verify::verify(&repair_cfg, &VerifySpec::default(), verify())
+        .await
+        .unwrap();
+    assert_eq!(repaired.report.repaired_upserts, Some(4));
+    assert!(file.get(&marker.state_key).await.unwrap().is_none());
+    assert_eq!(rows(&d.dst).await.len(), 4);
+    exec(&d.dst, "DELETE FROM dst").await;
     let after = faucet_cli::run_from_yaml_str(&unjournaled).await.unwrap();
     assert_eq!(after.invocations[0].records_written, 4);
     assert_eq!(rows(&d.dst).await.len(), 4);
