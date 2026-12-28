@@ -12,7 +12,7 @@ Reach for it when you need to filter, reshape, aggregate, or join your in-flight
 ## Feature highlights
 
 - **Full DuckDB SQL** — `SELECT`, `WHERE`, `GROUP BY`, window functions, CTEs, `json_extract`, casts, string/date functions — the page is just a table named `batch`.
-- **Reference relations** — pre-load static lookup data from CSV, JSONL, inline `values`, or a small REST endpoint (`http`) and `JOIN` against it by name. Optional `reload_on_change` re-reads a file when its mtime changes; `http` is fetched once and cached for the whole run.
+- **Reference relations** — pre-load static lookup data from CSV, JSONL, inline `values`, or a small REST endpoint (`http`) and `JOIN` against it by name. Optional `reload_on_change` re-reads a file when its metadata changes; `http` is fetched once and cached for the whole run.
 - **Vectorized JSON ↔ Arrow shovel** — records are moved into and out of DuckDB through Arrow batches (`arrow` / `arrow-json`), not row-by-row, so throughput stays high.
 - **Compile-time query validation** — the query is parse/bind-checked inside DuckDB and missing relation files are caught at `faucet validate` / start of `faucet run`, never mid-stream.
 - **Embedded engine** — DuckDB is bundled (`bundled` feature), so there are no system dependencies and the connection is built once per transform and reused for every page.
@@ -72,7 +72,7 @@ Wire shape: `{ type: sql, config: { query, relations?, memory_limit?, threads? }
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `query` | string | — *(required)* | The SQL statement. The page's records are the relation `batch`. Must produce a result set; each result row becomes one output record. |
+| `query` | string | — *(required)* | Exactly one SQL statement. The page's records are the relation `batch`. Must produce a result set; each result row becomes one output record. |
 | `relations` | list of [`RelationSpec`](#reference-relations) | `[]` | Reference relations loaded once at compile time and joinable by name. |
 | `memory_limit` | string | *(DuckDB's own)* | DuckDB `memory_limit` pragma (e.g. `"1GB"`). In a config `faucet serve` loads from a request, unset means `1GB`. |
 | `threads` | integer | *(DuckDB's own)* | DuckDB `threads` pragma. Set to `1`–`2` in high-fan-out matrices to avoid CPU over-subscription across rows. In a config `faucet serve` loads from a request, unset means the machine's parallelism, at most `4`. |
@@ -83,7 +83,7 @@ Wire shape: `{ type: sql, config: { query, relations?, memory_limit?, threads? }
 |---|---|---|---|
 | `name` | string | — *(required)* | Relation name as referenced in the query. Must be a safe SQL identifier and must not be `batch` (reserved for the page). |
 | `source` | [`RelationSource`](#relation-source-types) | — *(required)* | Where the relation's data comes from. |
-| `reload_on_change` | bool | `false` | Re-stat the file's mtime before each page; rebuild and atomically swap the relation if it changed. Ignored for `values` and `http` (both loaded once for the whole run). |
+| `reload_on_change` | bool | `false` | Check file metadata before each page and atomically replace the relation when the file changes. Ignored for `values` and `http` (both loaded once for the whole run). |
 
 ### Relation source types (`source.type`)
 
@@ -151,20 +151,18 @@ relations:
     source:
       type: csv
       path: data/prices.csv
-    reload_on_change: true   # re-read when the file's mtime changes
+    reload_on_change: true
 ```
 
-When `true`, faucet stats the file before each page and rebuilds the relation atomically if the mtime changed. Defaults to `false`. Ignored for `values` and `http` (both loaded once for the whole run).
+When `true`, Faucet checks the file's modification time and size before each page. On Unix it also checks the file identity and change time. Defaults to `false`. Inline and HTTP relations are loaded once for the whole run.
 
-A file modified less than a second ago is stat'ed twice, 100 ms apart, and is
-reloaded only when its mtime and size match — otherwise the old table stays
-for this page and the reload is retried on the next one. Replace reference
-files atomically (write a temp file, then rename it over the old one) so a
-reload never sees a half-written file.
+Faucet checks recently modified files twice, 100 ms apart, and rechecks every refreshed file before committing the new relation. If the metadata changes during either check, the current page uses the previous relation and the next page checks again. A failed stat or load fails the page. Publish complete reference files by renaming a prepared file into place.
 
-The name `batch` is reserved for the page relation. Using it as a relation name is a compile-time error.
+Relation names must be unique regardless of ASCII letter case. The name `batch` is reserved for the page relation.
 
 ## Output types
+
+Empty objects in inferred page columns stay JSON objects through projections and aliases. DuckDB exposes them as empty maps.
 
 - **Decimals are exact.** A `DECIMAL` with precision up to 15 stays a JSON
   number; an integral `DECIMAL` or `HUGEINT` value (e.g. `SUM` of integers)
@@ -397,10 +395,10 @@ To wrap a whole source, hand the same stage to `faucet_core::TransformingSource:
 
 ## How it works
 
-1. `SqlTransform::compile(&cfg)` opens an in-memory DuckDB connection, applies the `memory_limit` / `threads` pragmas, materializes every reference relation, and parse/bind-checks the query — all once.
+1. `SqlTransform::compile(&cfg)` uses DuckDB to parse exactly one statement and checks relation names before loading lookups. It then opens the transform connection, applies the resource settings, loads the lookups, and binds the query against a placeholder page.
 2. For each page, the records are converted to an Arrow batch and registered as the `batch` relation (a vectorized JSON ↔ Arrow shovel, not row-by-row).
 3. The query runs; the result set is converted back from Arrow to JSON records, which replace the page.
-4. With `reload_on_change`, a relation's file mtime is checked before each page and the relation is rebuilt and atomically swapped if it changed.
+4. With `reload_on_change`, a relation is rebuilt inside a transaction once the metadata check detects a file change.
 
 The DuckDB connection and all relations are owned by the compiled `SqlTransform` and reused for every page — there is no per-page connection setup.
 
