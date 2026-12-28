@@ -112,6 +112,10 @@ println!("Wrote {} records", result.records_written);
 
 `Sink: Send + Sync`. Implement at least `write_batch`.
 
+For native overwrite, `NativeLoadContext::first_batch` stays true through empty
+loads. The terminal flush publishes the replacement on success, including when
+the source yields zero rows. The pipeline then persists the final bookmark.
+
 | Method | Purpose | Default |
 |--------|---------|---------|
 | `write_batch(records)` | **Required.** Write a batch; return count written. | — |

@@ -1743,7 +1743,7 @@ where
             let offered = batch.records;
             let batch = crate::governance::GovernedNative::passthrough(batch, &clearance);
             let n = outcomes.observe(gate::native(sink, batch, &scope, load_ctx).await)?;
-            first_batch = false;
+            first_batch = first_batch && overwrite && n == 0;
             // Every batch folds into the run's row accounts like the other paths;
             // a batch with no source count is credited as offered = loaded.
             let mut page = crate::accounting::PageAccount::new(offered.map_or(n, |o| o as usize));
@@ -1789,7 +1789,7 @@ where
     if let Err(e) = body {
         return Err(ck.unwind(e).await);
     }
-    if cancelled && overwrite {
+    if overwrite && (cancelled || cancel.as_ref().is_some_and(|token| token.is_cancelled())) {
         // Nothing was finalized — the prior destination is untouched (the
         // native analogue of the value path's `abort_overwrite`). Report the
         // partial count with no bookmark; the caller classifies the run.
@@ -8642,6 +8642,8 @@ mod cleanup_tests {
         key: Option<&'static str>,
         /// Fail the stream instead of yielding this batch.
         fail_at: Option<usize>,
+        empty_first: bool,
+        cancel_at_eof: Option<crate::CancellationToken>,
     }
 
     impl NativeCsvSource {
@@ -8651,6 +8653,8 @@ mod cleanup_tests {
                 bookmark_every: false,
                 key: None,
                 fail_at: None,
+                empty_first: false,
+                cancel_at_eof: None,
             }
         }
     }
@@ -8680,7 +8684,13 @@ mod cleanup_tests {
             let n = self.batches;
             let every = self.bookmark_every;
             let fail_at = self.fail_at;
+            let empty_first = self.empty_first;
+            let cancel_at_eof = self.cancel_at_eof.clone();
             Box::pin(async_stream::stream! {
+                if empty_first {
+                    yield Ok(crate::native::NativeBatch::bytes(format, Vec::new())
+                        .with_records(Some(0)));
+                }
                 for i in 0..n {
                     if fail_at == Some(i) {
                         yield Err(FaucetError::Source("connection lost".into()));
@@ -8692,6 +8702,9 @@ mod cleanup_tests {
                     yield Ok(crate::native::NativeBatch::bytes(
                         crate::native::NativeFormat::Csv, bytes,
                     ).with_records(Some(1)).with_bookmark(bm));
+                }
+                if let Some(token) = cancel_at_eof {
+                    token.cancel();
                 }
             })
         }
@@ -8755,7 +8768,7 @@ mod cleanup_tests {
             // Drain the payload to prove the sink consumes bytes, not `Value`.
             let rows = match batch.payload {
                 crate::native::NativePayload::Bytes(b) => {
-                    assert!(!b.is_empty());
+                    assert_eq!(b.is_empty(), batch.records == Some(0));
                     batch.records.unwrap_or(0) as usize
                 }
                 crate::native::NativePayload::Stream(mut s) => {
@@ -9066,6 +9079,24 @@ mod cleanup_tests {
     }
 
     #[tokio::test]
+    async fn native_empty_load_preserves_the_first_overwrite_batch() {
+        let source = NativeCsvSource {
+            empty_first: true,
+            ..NativeCsvSource::new(2)
+        };
+        for overwrite in [true, false] {
+            let sink = NativeRecordingSink::new(overwrite);
+            let result = Pipeline::new(&source, &sink).run().await.unwrap();
+
+            assert_eq!(result.records_written, 2);
+            assert_eq!(
+                *sink.loads.lock().unwrap(),
+                vec![(0, true), (1, overwrite), (1, false)]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn native_overwrite_flushes_exactly_once_despite_midrun_bookmarks() {
         // A checkpointing source under overwrite must NOT trigger a mid-run
         // flush — that would finalize the truncate-load and turn the full
@@ -9116,6 +9147,31 @@ mod cleanup_tests {
         assert_eq!(flush_count(&events), 0, "no flush on cancel: {events:?}");
         assert_eq!(result.records_written, 0);
         assert_eq!(result.bookmark, None);
+    }
+
+    #[tokio::test]
+    async fn native_overwrite_cancelled_by_eof_holds_output_and_bookmark() {
+        let token = crate::CancellationToken::new();
+        let source = NativeCsvSource {
+            key: Some("native-cancel-at-eof"),
+            cancel_at_eof: Some(token.clone()),
+            ..NativeCsvSource::new(1)
+        };
+        let sink = NativeRecordingSink::new(true);
+        let store: Arc<dyn StateStore> = Arc::new(crate::state::MemoryStateStore::new());
+
+        let result = Pipeline::new(&source, &sink)
+            .with_state_store(Arc::clone(&store))
+            .with_cancel(token.clone())
+            .run()
+            .await
+            .unwrap();
+
+        assert!(token.is_cancelled());
+        assert_eq!(result.records_written, 1);
+        assert_eq!(result.bookmark, None);
+        assert_eq!(flush_count(&sink.events), 0);
+        assert_eq!(store.get("native-cancel-at-eof").await.unwrap(), None);
     }
 
     #[tokio::test]

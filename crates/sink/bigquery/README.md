@@ -216,7 +216,7 @@ This is the default because the alternative is job-latency bound rather than vol
 
 **Native byte loads** (a source handing the sink raw NDJSON/CSV bytes) are typed by the sink's `schema` when set, else by the existing table's own schema, else as all-`STRING` columns from the payload (a CSV load's schema follows its header order). With `create_table: false` every load job is `CREATE_NEVER`, so a load cannot create the table the config says must already exist.
 
-A native byte load always replaces the whole table, so it is offered for `overwrite` only when the overwrite is neither scoped (`scope`) nor shared by fan-out rows; those overwrites take the row path, whose staged commit replaces only the scoped rows.
+Native NDJSON overwrite is available for a whole-table overwrite with `media_load: true` and a single writer. The first batch with rows opens one resumable replacement, published at the terminal flush. If the successful run produces zero rows, the flush truncates an existing target. Scoped overwrites, grouped writers and `media_load: false` use staged row writes.
 
 A flush succeeds only once the load job is confirmed `DONE` without an error. If confirming fails (a job poll times out, or the job reports an error), the next flush polls the same job again instead of reporting success, and no new rows are accepted until it is confirmed; a failed job keeps failing every flush. A terminating upload that failed is re-sent unchanged.
 

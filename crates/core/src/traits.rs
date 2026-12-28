@@ -785,9 +785,9 @@ pub trait Sink: Send + Sync {
     /// `Ok(0)` — sources emit a trailing empty batch to carry the final
     /// bookmark, and an error here would break bookmark persistence. Under
     /// `Overwrite`, nothing may become visible in the destination until the
-    /// terminal [`flush`](Self::flush) — the pipeline flushes exactly once, on
-    /// success only, so a mechanism that commits per batch must omit
-    /// `Overwrite` from its capability's `write_modes`.
+    /// terminal [`flush`](Self::flush). A successful terminal flush publishes
+    /// the replacement even when the source yields no rows. A mechanism that
+    /// commits per batch must omit `Overwrite` from its capability's `write_modes`.
     async fn load_native(
         &self,
         batch: crate::native::NativeBatch,

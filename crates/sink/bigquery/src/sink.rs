@@ -3220,15 +3220,14 @@ impl BigQueryDriver {
         // commit, so a scoped overwrite (replace only the rows in `scope`) or
         // a grouped one (several writers into one staging table) must take the
         // row path, whose commit honours them.
-        let ndjson_modes: &'static [faucet_core::WriteMode] =
-            if self.config.scope.is_some() || self.config.overwrite_staging {
-                &[faucet_core::WriteMode::Append]
-            } else {
-                &[
-                    faucet_core::WriteMode::Append,
-                    faucet_core::WriteMode::Overwrite,
-                ]
-            };
+        let ndjson_modes: &'static [faucet_core::WriteMode] = if self.direct_overwrite() {
+            &[
+                faucet_core::WriteMode::Append,
+                faucet_core::WriteMode::Overwrite,
+            ]
+        } else {
+            &[faucet_core::WriteMode::Append]
+        };
         vec![
             // NDJSON feeds one resumable session finalized only by the terminal
             // `flush`, so it satisfies the all-or-nothing overwrite contract:
@@ -3258,7 +3257,6 @@ impl BigQueryDriver {
         ctx: faucet_core::NativeLoadContext,
     ) -> Result<usize, FaucetError> {
         let _ = scope; // v1: no per-scope isolation on the native load path.
-        self.note_rows(1);
         if ctx.write_mode == faucet_core::WriteMode::Overwrite
             && (self.config.scope.is_some() || self.config.overwrite_staging)
         {
@@ -3337,10 +3335,10 @@ impl BigQueryDriver {
                 if self.streams_native_appends(write_disposition) {
                     return self.append_rows(calls, &parse_ndjson(&raw)?).await;
                 }
-                let rows = batch
-                    .records
-                    .map(|r| r as usize)
-                    .unwrap_or_else(|| raw.iter().filter(|&&b| b == b'\n').count());
+                let rows = batch.records.map(|r| r as usize).unwrap_or_else(|| {
+                    raw.iter().filter(|&&b| b == b'\n').count()
+                        + usize::from(ends_with_open_line(&raw, false))
+                });
                 let inferred = || {
                     native_batch_columns(&raw, faucet_core::NativeFormat::NdJson, b',')
                         .and_then(all_string_schema)
@@ -3381,6 +3379,7 @@ impl BigQueryDriver {
                     ))
                     .to_string();
                 let loaded = self.load_media(calls, &job_json, &media).await?;
+                self.note_rows(1);
                 Ok(match batch.records {
                     Some(r) if loaded == 0 => r as usize,
                     _ => loaded as usize,
