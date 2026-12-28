@@ -817,6 +817,86 @@ async fn a_failed_idempotent_page_commits_nothing_and_tokens_are_carried() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detached_watermark_refuses_resume_even_after_its_snapshot_expires() {
+    use faucet_core::idempotency::format_token;
+    use iceberg::{
+        MetadataLocation,
+        spec::{SnapshotReference, SnapshotRetention},
+    };
+
+    let dir = TempDir::new().unwrap();
+    let cfg = sink_config(&dir, "rolled_back");
+    let sink = IcebergSink::new(cfg.clone()).await.unwrap();
+    let catalog = open_reader_catalog(&dir).await;
+    let tid = TableIdent::new(
+        NamespaceIdent::from_strs(["db"]).unwrap(),
+        "rolled_back".into(),
+    );
+
+    sink.write_batch_idempotent(&[json!({"id": 1})], "orders", &format_token(1))
+        .await
+        .unwrap();
+    sink.flush().await.unwrap();
+    let first = catalog
+        .load_table(&tid)
+        .await
+        .unwrap()
+        .metadata()
+        .current_snapshot_id()
+        .unwrap();
+
+    sink.write_batch_idempotent(&[json!({"id": 2})], "orders", &format_token(2))
+        .await
+        .unwrap();
+    sink.flush().await.unwrap();
+    let table = catalog.load_table(&tid).await.unwrap();
+    let detached = table.metadata().current_snapshot_id().unwrap();
+    let metadata_path: MetadataLocation =
+        table.metadata_location_result().unwrap().parse().unwrap();
+    let rolled_back = table
+        .metadata()
+        .clone()
+        .into_builder(None)
+        .set_ref(
+            "main",
+            SnapshotReference {
+                snapshot_id: first,
+                retention: SnapshotRetention::Branch {
+                    min_snapshots_to_keep: None,
+                    max_snapshot_age_ms: None,
+                    max_ref_age_ms: None,
+                },
+            },
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+    let expired = rolled_back
+        .clone()
+        .into_builder(None)
+        .remove_snapshots(&[detached])
+        .build()
+        .unwrap()
+        .metadata;
+
+    for metadata in [rolled_back, expired] {
+        metadata
+            .write_to(table.file_io(), &metadata_path)
+            .await
+            .unwrap();
+        assert_eq!(read_rows(&dir, "rolled_back").await, vec![json!({"id": 1})]);
+        let fresh = IcebergSink::new(cfg.clone()).await.unwrap();
+        let err = fresh.last_committed_token("orders").await.unwrap_err();
+        assert!(
+            err.to_string().contains("outside retained main ancestry"),
+            "{err}"
+        );
+        assert_eq!(fresh.last_committed_token("unrelated").await.unwrap(), None);
+    }
+}
+
 /// The per-row write path runs its data-file write through the call
 /// context: it is metered, and a spent deadline stops it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

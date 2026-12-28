@@ -897,32 +897,80 @@ fn evolve_schema_err(e: iceberg::Error) -> FaucetError {
     ))
 }
 
-/// Select the highest commit token recorded for `scope` from a sequence of
-/// snapshot summary `(scope, token)` property pairs.
-///
-/// The authoritative "which page was last committed" ordering is the **token
-/// value** (a monotonic per-page sequence rendered by
-/// [`faucet_core::idempotency::format_token`]), not the snapshot wall-clock
-/// timestamp. This iterates every snapshot, keeps only those whose scope
-/// property equals `scope`, parses each token via
-/// [`faucet_core::idempotency::parse_token`], and returns the original
-/// (formatted) token string for the maximum parsed sequence. Tokens that fail
-/// to parse are ignored. Returns `None` when no snapshot matches the scope (or
-/// every matching snapshot lacks a parseable token).
-pub(crate) fn max_token_for_scope<'a, I>(snapshots: I, scope: &str) -> Option<String>
-where
-    I: IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
-{
-    snapshots
-        .into_iter()
-        .filter(|(snap_scope, _)| *snap_scope == Some(scope))
-        .filter_map(|(_, token)| {
-            let token = token?;
-            let seq = faucet_core::idempotency::parse_token(token)?;
-            Some((seq, token.to_string()))
+fn watermark_recovery_error(scope: &str, reason: &str) -> FaucetError {
+    FaucetError::Sink(format!(
+        "iceberg: cannot verify the commit watermark for scope {scope:?} ({reason}); \
+         reconcile the destination and the saved source position before resuming"
+    ))
+}
+
+fn active_watermark<'a>(
+    scope: &str,
+    tokens: impl IntoIterator<Item = (bool, Option<&'a str>)>,
+) -> Result<Option<String>, FaucetError> {
+    let mut highest = None;
+    let mut active = false;
+    let mut conflicting = false;
+    for (on_main, token) in tokens {
+        let token = token.ok_or_else(|| watermark_recovery_error(scope, "missing token"))?;
+        let seq = faucet_core::idempotency::parse_token(token)
+            .ok_or_else(|| watermark_recovery_error(scope, "invalid token"))?;
+        match highest {
+            Some((previous, _)) if seq < previous => {}
+            Some((previous, value)) if seq == previous => {
+                active |= on_main;
+                conflicting |= token != value;
+            }
+            _ => {
+                highest = Some((seq, token));
+                active = on_main;
+                conflicting = false;
+            }
+        }
+    }
+    match highest {
+        None => Ok(None),
+        Some((_, value)) if active && !conflicting => Ok(Some(value.to_owned())),
+        Some(_) if conflicting => Err(watermark_recovery_error(scope, "conflicting tokens")),
+        Some(_) => Err(watermark_recovery_error(
+            scope,
+            "token outside retained main ancestry",
+        )),
+    }
+}
+
+fn table_watermark(
+    meta: &iceberg::spec::TableMetadata,
+    scope: &str,
+) -> Result<Option<String>, FaucetError> {
+    let mut ancestry = std::collections::HashSet::new();
+    let mut next = meta.current_snapshot_id();
+    if next.is_some_and(|id| meta.snapshot_by_id(id).is_none()) {
+        return Err(watermark_recovery_error(scope, "missing main snapshot"));
+    }
+    while let Some(snapshot) = next.and_then(|id| meta.snapshot_by_id(id)) {
+        if !ancestry.insert(snapshot.snapshot_id()) {
+            return Err(watermark_recovery_error(scope, "cyclic main ancestry"));
+        }
+        next = snapshot.parent_snapshot_id();
+    }
+
+    let snapshots = meta.snapshots().filter_map(|snapshot| {
+        let props = &snapshot.summary().additional_properties;
+        (props.get(faucet_core::idempotency::ICEBERG_SCOPE_PROP)? == scope).then(|| {
+            (
+                ancestry.contains(&snapshot.snapshot_id()),
+                props
+                    .get(faucet_core::idempotency::ICEBERG_TOKEN_PROP)
+                    .map(String::as_str),
+            )
         })
-        .max_by_key(|(seq, _)| *seq)
-        .map(|(_, token)| token)
+    });
+    let carried = [token_property(scope), legacy_token_property(scope)]
+        .into_iter()
+        .filter_map(|key| meta.properties().get(&key))
+        .map(|token| (false, Some(token.as_str())));
+    active_watermark(scope, snapshots.chain(carried))
 }
 
 /// Delete each path in `paths` via `file_io`, returning `(deleted, failed)`.
@@ -1128,19 +1176,6 @@ impl SinkDriver for IcebergDriver {
 
 #[async_trait]
 impl CommitTokenDriver for IcebergDriver {
-    /// Return the last commit token recorded for `scope` in this table's
-    /// snapshot history, or `None` if no token has been committed yet.
-    ///
-    /// All snapshots whose `faucet.commit-scope` property matches `scope` are
-    /// scanned and the **maximum commit token** is returned. Ordering by the
-    /// token value — not by snapshot wall-clock timestamp — is authoritative:
-    /// the commit token is a monotonic per-page sequence
-    /// ([`faucet_core::idempotency::format_token`]), and snapshots can share a
-    /// `timestamp_ms` or be reordered relative to token issuance. Picking the
-    /// newest-timestamp snapshot could return a token smaller than the true
-    /// committed max, causing the pipeline to re-write already-committed pages
-    /// on resume (duplicate rows, silently breaking exactly-once). If the table
-    /// does not yet exist `Ok(None)` is returned immediately.
     async fn last_token(
         &self,
         calls: &CallSlot,
@@ -1151,29 +1186,7 @@ impl CommitTokenDriver for IcebergDriver {
             None => return Ok(None),
         };
 
-        let meta = table.metadata();
-        let carried = meta
-            .properties()
-            .get(&token_property(scope))
-            .or_else(|| meta.properties().get(&legacy_token_property(scope)));
-        let props = meta.snapshots().map(|s| {
-            let summary = s.summary();
-            (
-                summary
-                    .additional_properties
-                    .get(faucet_core::idempotency::ICEBERG_SCOPE_PROP)
-                    .map(String::as_str),
-                summary
-                    .additional_properties
-                    .get(faucet_core::idempotency::ICEBERG_TOKEN_PROP)
-                    .map(String::as_str),
-            )
-        });
-
-        Ok(max_token_for_scope(
-            props.chain(carried.map(|t| (Some(scope), Some(t.as_str())))),
-            scope,
-        ))
+        table_watermark(table.metadata(), scope)
     }
 
     async fn write_with_token(
@@ -1878,100 +1891,61 @@ mod tests {
         assert!(err.contains("could not reload table 'ns.t'"), "{err}");
     }
 
-    // ── max_token_for_scope (exactly-once watermark resolution) ─────────────
+    use faucet_core::idempotency::{format_token, format_token_with_bookmark};
 
-    use faucet_core::idempotency::format_token;
-
-    // The bug (F6): resolving by snapshot timestamp could return a token
-    // SMALLER than the true committed max. This asserts the MAX token wins
-    // regardless of the order snapshots are scanned — i.e. a snapshot that
-    // would be "newest" by timestamp but carries a smaller token must NOT win.
     #[test]
-    fn max_token_for_scope_returns_largest_token_ignoring_order() {
-        let t1 = format_token(1);
-        let t5 = format_token(5);
-        let t10 = format_token(10);
-        // Out of token order on purpose: a smaller token appears last (as if it
-        // were the newest-timestamp snapshot under the old buggy sort).
-        let snaps = vec![
-            (Some("scopeA"), Some(t10.as_str())),
-            (Some("scopeA"), Some(t1.as_str())),
-            (Some("scopeA"), Some(t5.as_str())),
+    fn active_watermark_uses_largest_live_sequence_in_any_order() {
+        let earlier = format_token(1);
+        let current = format_token(10);
+        let evidence = [
+            (false, Some(current.as_str())),
+            (true, Some(current.as_str())),
+            (true, Some(earlier.as_str())),
         ];
-        assert_eq!(
-            max_token_for_scope(snaps, "scopeA"),
-            Some(t10.clone()),
-            "must return the maximum token, not the last/newest-timestamp one"
-        );
-    }
-
-    // The exact duplicate-rows scenario: a newer-timestamp snapshot carrying a
-    // smaller token must lose to the older-timestamp snapshot with the larger
-    // token. `max_token_for_scope` has no timestamp input, so ordering by token
-    // is structurally guaranteed — this documents the intent.
-    #[test]
-    fn max_token_for_scope_smaller_late_token_does_not_win() {
-        let big = format_token(99);
-        let small = format_token(3);
-        let snaps = vec![
-            (Some("s"), Some(big.as_str())),   // committed earlier, larger token
-            (Some("s"), Some(small.as_str())), // committed later, smaller token
-        ];
-        assert_eq!(max_token_for_scope(snaps, "s"), Some(big));
+        assert_eq!(active_watermark("a", evidence).unwrap(), Some(current));
+        assert_eq!(active_watermark("b", []).unwrap(), None);
     }
 
     #[test]
-    fn max_token_for_scope_isolates_per_scope() {
-        let a_hi = format_token(7);
-        let a_lo = format_token(2);
-        let b_hi = format_token(100);
-        let snaps = vec![
-            (Some("a"), Some(a_lo.as_str())),
-            (Some("b"), Some(b_hi.as_str())),
-            (Some("a"), Some(a_hi.as_str())),
-        ];
-        assert_eq!(max_token_for_scope(snaps.clone(), "a"), Some(a_hi.clone()));
-        assert_eq!(max_token_for_scope(snaps, "b"), Some(b_hi.clone()));
+    fn active_watermark_refuses_detached_or_expired_highest_token() {
+        let earlier = format_token(1);
+        let detached = format_token(10);
+        for evidence in [
+            vec![
+                (true, Some(earlier.as_str())),
+                (false, Some(detached.as_str())),
+            ],
+            vec![(false, Some(detached.as_str()))],
+        ] {
+            let err = active_watermark("orders", evidence)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("outside retained main ancestry"), "{err}");
+            assert!(err.contains("orders"), "{err}");
+            assert!(!err.contains(&detached), "{err}");
+        }
     }
 
     #[test]
-    fn max_token_for_scope_no_match_returns_none() {
-        let t = format_token(5);
-        let snaps = vec![(Some("other"), Some(t.as_str()))];
-        assert_eq!(max_token_for_scope(snaps, "missing"), None);
-    }
-
-    #[test]
-    fn max_token_for_scope_single_match() {
-        let t = format_token(42);
-        let snaps = vec![(Some("only"), Some(t.as_str()))];
-        assert_eq!(max_token_for_scope(snaps, "only"), Some(t));
-    }
-
-    #[test]
-    fn max_token_for_scope_empty_returns_none() {
-        let snaps: Vec<(Option<&str>, Option<&str>)> = vec![];
-        assert_eq!(max_token_for_scope(snaps, "any"), None);
-    }
-
-    // Snapshots whose scope matches but token is missing or unparseable are
-    // skipped; a matching, parseable token still wins.
-    #[test]
-    fn max_token_for_scope_skips_missing_and_garbage_tokens() {
-        let good = format_token(8);
-        let snaps = vec![
-            (Some("s"), None),            // matching scope, no token property
-            (Some("s"), Some("garbage")), // matching scope, unparseable token
-            (Some("s"), Some(good.as_str())),
-        ];
-        assert_eq!(max_token_for_scope(snaps, "s"), Some(good));
-    }
-
-    // A scope match whose only tokens are unparseable yields None (no fallback
-    // to a wrong token).
-    #[test]
-    fn max_token_for_scope_all_unparseable_returns_none() {
-        let snaps = vec![(Some("s"), Some("xyz")), (Some("s"), None)];
-        assert_eq!(max_token_for_scope(snaps, "s"), None);
+    fn active_watermark_refuses_conflicting_or_damaged_evidence() {
+        let current = format_token_with_bookmark(8, Some(&serde_json::json!(42)));
+        let conflict = format_token_with_bookmark(8, Some(&serde_json::json!(43)));
+        let err = active_watermark(
+            "a",
+            [
+                (true, Some(current.as_str())),
+                (false, Some(conflict.as_str())),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("conflicting tokens"));
+        for invalid in [None, Some("garbage")] {
+            let err = active_watermark("a", [(true, Some(current.as_str())), (false, invalid)])
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("cannot verify the commit watermark")
+            );
+        }
     }
 }
