@@ -62,18 +62,14 @@ fn row_json_expr(columns: &[String]) -> String {
     format!("json_object({})", parts.join(", "))
 }
 
-/// Restore every journaled before-image of one run straight from the journal:
-/// each column is read back with `json_extract` (exact for 17-digit REALs) and
-/// a BLOB marker is decoded with `unhex`, so no value passes through `f64`
-/// text or JSON strings. Binds, in order: two JSON paths per column, then the
-/// run id and the table name.
+/// Restore journaled before-images directly in SQLite to preserve REAL and BLOB values.
 fn restore_from_journal_sql(table_ref: &str, columns: &[String], key: &[String]) -> String {
     let exprs: Vec<String> = (1..=columns.len())
         .map(|p| {
             format!(
-                "CASE WHEN json_type(j.before_json, ?{p}) = 'object' \
-                 THEN unhex(json_extract(j.before_json, ?{p} || '.{BLOB_HEX_KEY}')) \
-                 ELSE json_extract(j.before_json, ?{p}) END"
+                "(SELECT CASE WHEN field.type = 'object' \
+                 THEN unhex(json_extract(field.value, '$.{BLOB_HEX_KEY}')) \
+                 ELSE field.value END FROM json_each(j.before_json) AS field WHERE field.key = ?{p})"
             )
         })
         .collect();
@@ -87,11 +83,6 @@ fn restore_from_journal_sql(table_ref: &str, columns: &[String], key: &[String])
         t = columns.len() + 2,
     );
     format!("{insert} {}", crate::sink::on_conflict_clause(key, columns))
-}
-
-/// The JSON path of a top-level column in a before-image.
-fn column_path(column: &str) -> String {
-    format!("$.\"{column}\"")
 }
 
 impl SqliteDriver {
@@ -492,6 +483,19 @@ impl SqliteDriver {
                 "no journal rows for this run (was `rollback.journal` enabled when it ran?)",
             ));
         }
+        let key = &self.config.write.key;
+        if entries.iter().any(|entry| {
+            entry.key.len() != key.len()
+                || key
+                    .iter()
+                    .any(|column| entry.key.get(column).is_none_or(Value::is_null))
+        }) {
+            return Err(FaucetError::Sink(
+                "sqlite rollback: configured key columns differ from the run journal; \
+                 use the key configuration that wrote the original run"
+                    .into(),
+            ));
+        }
         let mut conflicts = self
             .count_conflicts(tx, &entries, run_id, &opts.run_id_column)
             .await?;
@@ -646,7 +650,7 @@ impl SqliteDriver {
         );
         let mut q = sqlx::query(&sql);
         for c in &columns {
-            q = q.bind(column_path(c));
+            q = q.bind(c);
         }
         let res = q
             .bind(run_id)
@@ -927,16 +931,15 @@ mod tests {
     fn restore_sql_reads_each_column_from_the_journal() {
         let sql = restore_from_journal_sql("`t`", &["id".into(), "b".into()], &["id".into()]);
         assert!(
-            sql.starts_with("INSERT INTO `t` (`id`, `b`) SELECT CASE"),
+            sql.starts_with("INSERT INTO `t` (`id`, `b`) SELECT (SELECT CASE"),
             "{sql}"
         );
-        assert!(sql.contains("unhex(json_extract(j.before_json, ?2 || '.__faucet_blob_hex'))"));
+        assert!(sql.contains("unhex(json_extract(field.value, '$.__faucet_blob_hex'))"));
         assert!(sql.contains("j.run_id = ?3 AND j.table_name = ?4"), "{sql}");
         assert!(
             sql.ends_with("ON CONFLICT(`id`) DO UPDATE SET `b` = excluded.`b`"),
             "{sql}"
         );
-        assert_eq!(column_path("a b"), "$.\"a b\"");
     }
 
     #[test]

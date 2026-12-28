@@ -502,6 +502,7 @@ have stored them in (the text, the number it spells, `1` / `0` for `true` /
 `rewind_commit_token`, `readback_source` (the `sqlite` source config
 `faucet verify` reads the destination back with). See the [rollback
 cookbook](https://faucet-hq.github.io/faucet-stream/cookbook/rollback/).
+Before-image lookup preserves quoted column names.
 
 Before-images are exact: REAL values are journaled with 17 significant digits
 and BLOBs as hex, and the restore reads them back from the journal in SQL, so
