@@ -188,13 +188,41 @@ Unsupported}` —, `read_side_file`, `write_side_file`, `delete_side_file`,
 `list_side_files(prefix)`) over `.faucet-overwrite-<name>.commits/`, and
 `ObjectClient` has `create_new` / `supports_create_new`. `LocalBackend`
 (exclusive create) and `RemoteBackend` implement them, and
-`delegate_storage_backend!` forwards them. The writer builds two things on
+`delegate_storage_backend!` forwards them. The remote writer builds two things on
 them: an output lock (`lock-<epoch>`, renewed by its holder, taken over by a
 waiter that sees it unchanged for its lease; the holder stops itself once
 it cannot renew, and every call it makes under the lock is cut off at that
 instant) that serialises overwrite commits and appends to one shared file,
-and part claims (`claim-<file name>`) for numbered appends and
-`if_exists: error`. A backend without them keeps today's behaviour and the
-writer warns once per output that concurrent writers are not coordinated.
+and part claims (`append-claim-<file name>`) for numbered appends. A backend
+without atomic side-file creation can still use the existing uncoordinated
+append and overwrite paths.
+
+`if_exists: error` requires atomic creation of a separate
+`name-claim-<file name>` reservation. Each reservation covers publication,
+settlement and later flushes. Local writers release their own reservations
+under the directory execution fence after successful completion or a refusal
+before writing the output. Remote writers retain reservations after completion,
+failure or refusal. Deleting a remote output does not make its name available.
+Before manually clearing a reservation, quiesce all writers and confirm that
+outstanding requests to the destination and reservation are resolved. Preserve
+destination data when clearing a claim.
+
+Numbered append cleanup sweeps only `append-claim-` files. Legacy `claim-`
+files deny reuse of the same name, including old or malformed claims. Quiesce
+writers and settle outstanding requests before upgrading or rolling back. On
+remote storage, give cooperating writers one output template and mode per
+object namespace. The store must honor atomic creation of the reservation.
+The reservation does not condition the final data write on its object revision.
+Local writers use a persistent advisory fence in the output family’s hidden
+commit directory. Aliases of the same output family share the fence. Distinct
+families can write concurrently and must use disjoint output names.
+A blocking filesystem job retains ownership even if the caller stops waiting.
+Replace holds ownership through publication, settlement and pruning. Local
+overwrite holds the fence across recovery, promotion and cleanup. Local
+line appenders can still interleave their flushes. Fixed-file in-place
+continuation uses the file published by that writer and fails if the path
+no longer names it. Local fencing requires a Unix filesystem with coherent
+advisory locks and a coordinated upgrade of all writers to that directory.
+
 `LocalBackend` builds files in a per-writer scratch directory
 (`scratch_dir()`), removed when the writer goes.

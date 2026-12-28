@@ -99,6 +99,7 @@ async fn a_rejected_first_csv_page_preserves_existing_output_on_unwind() {
     let error = Pipeline::new(&source, &sink).run().await.unwrap_err();
     assert!(error.to_string().contains("is not an object"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), b"id\nold\n");
+    drop(sink);
 
     assert!(run(cfg, rows(0), None).await);
     assert!(!path.exists());

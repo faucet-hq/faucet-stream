@@ -169,12 +169,7 @@ async fn another_runs_interrupted_overwrite_is_finished_by_the_next_run() {
             .collect();
         let mut kept = kept;
         kept.sort();
-        assert_eq!(kept.len(), 2, "{kept:?}");
-        assert_eq!(kept[0], "last", "the commit ledger stays");
-        assert!(
-            kept[1].starts_with("lock-"),
-            "and the released output lock: {kept:?}"
-        );
+        assert_eq!(kept, [".execution-fence", "last"]);
     }
 }
 
@@ -216,7 +211,7 @@ async fn abort_refuses_a_partial_overwrite_and_preserves_staging() {
 
 /// H2: a write stuck in storage I/O (here: reading a FIFO nobody writes)
 /// does not stop the caller's timeout from firing.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "encryption"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stuck_storage_io_does_not_block_a_timeout() {
     let dir = tempfile::tempdir().unwrap();
@@ -231,7 +226,12 @@ async fn stuck_storage_io_does_not_block_a_timeout() {
         let fifo = fifo.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(3));
-            drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+            drop(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&fifo),
+            );
         })
     };
     let started = std::time::Instant::now();
@@ -242,7 +242,7 @@ async fn stuck_storage_io_does_not_block_a_timeout() {
     .await;
     let waited = started.elapsed();
     unblock.join().unwrap();
-    assert!(r.is_err(), "the write is still waiting on the FIFO");
+    assert!(r.is_err(), "the write is still waiting on the FIFO: {r:?}");
     assert!(
         waited < std::time::Duration::from_secs(2),
         "the timeout fired on time, not after the I/O: {waited:?}"

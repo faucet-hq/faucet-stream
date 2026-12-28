@@ -150,6 +150,12 @@ pub trait StorageBackend: Send + Sync {
             .map(|_| ())
     }
 
+    /// Make destination directory changes durable after pruning, including a
+    /// retry that finds the deletes already visible. The default is a no-op.
+    async fn sync_destination(&self) -> Result<(), FaucetError> {
+        Ok(())
+    }
+
     /// Move `name` from the swap area to the destination, replacing any file
     /// of that name.
     async fn promote(&self, name: &str) -> Result<(), FaucetError>;
@@ -271,6 +277,11 @@ pub trait StorageBackend: Send + Sync {
     async fn create_side_file(&self, name: &str, text: &str) -> Result<SideCreate, FaucetError> {
         let _ = (name, text);
         Ok(SideCreate::Unsupported)
+    }
+
+    /// Whether reading back the owner can settle an uncertain side-file create.
+    fn can_confirm_side_create_error(&self) -> bool {
+        true
     }
 
     /// The text of side file `name`, or `None` when it is not there.
@@ -396,6 +407,11 @@ macro_rules! delegate_storage_backend {
             ) -> ::std::result::Result<(), $crate::__private::FaucetError> {
                 $crate::write::StorageBackend::delete_many(&self.$field, area, names).await
             }
+            async fn sync_destination(
+                &self,
+            ) -> ::std::result::Result<(), $crate::__private::FaucetError> {
+                $crate::write::StorageBackend::sync_destination(&self.$field).await
+            }
             async fn promote(
                 &self,
                 name: &str,
@@ -491,6 +507,9 @@ macro_rules! delegate_storage_backend {
             ) -> ::std::result::Result<$crate::write::SideCreate, $crate::__private::FaucetError>
             {
                 $crate::write::StorageBackend::create_side_file(&self.$field, name, text).await
+            }
+            fn can_confirm_side_create_error(&self) -> bool {
+                $crate::write::StorageBackend::can_confirm_side_create_error(&self.$field)
             }
             async fn read_side_file(
                 &self,

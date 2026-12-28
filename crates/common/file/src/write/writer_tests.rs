@@ -400,6 +400,191 @@ async fn replace_removes_parts_of_a_longer_earlier_run() {
     assert_eq!(mem.keys(), ["pre/o/part-00001.jsonl"]);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn r152_numbered_replace_excludes_other_writers_until_pruning_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut settings = jsonl();
+    settings.max_records_per_file = Some(1);
+    let name = "part-{part}.jsonl";
+    let first = local(root, name, settings.clone());
+    first.write_rows(&rows(3)).await.unwrap();
+    first.flush().await.unwrap();
+
+    let contender = local(root, name, settings.clone()).with_lock_timings(timeout_timings());
+    let batch = [json!({ "owner": "contender" })];
+    let result = match contender.write_rows(&batch).await {
+        Ok(_) => contender.flush().await,
+        Err(e) => Err(e),
+    };
+    assert!(
+        result.is_err(),
+        "a peer published before success or release"
+    );
+    drop(contender);
+    for n in 1..=3 {
+        assert_eq!(
+            std::fs::read_to_string(root.join(format!("part-{n:05}.jsonl"))).unwrap(),
+            format!("{{\"i\":{}}}\n", n - 1),
+        );
+    }
+    first.complete().await.unwrap();
+
+    let next = local(root, name, settings);
+    next.write_rows(&batch).await.unwrap();
+    next.flush().await.unwrap();
+    next.complete().await.unwrap();
+    assert_eq!(visible(root), ["part-00001.jsonl"]);
+    assert_eq!(
+        std::fs::read_to_string(root.join("part-00001.jsonl")).unwrap(),
+        "{\"owner\":\"contender\"}\n",
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r152_empty_replace_cannot_prune_an_active_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let name = "part-{part}.jsonl";
+    let owner = local(root, name, jsonl());
+    owner.write_rows(&rows(1)).await.unwrap();
+    owner.flush().await.unwrap();
+    let contender = local(root, name, jsonl()).with_lock_timings(timeout_timings());
+
+    assert!(contender.complete().await.is_err());
+    drop(contender);
+    assert_eq!(
+        std::fs::read_to_string(root.join("part-00001.jsonl")).unwrap(),
+        "{\"i\":0}\n",
+    );
+    owner.complete().await.unwrap();
+
+    let empty = local(root, name, jsonl());
+    empty.complete().await.unwrap();
+    assert!(visible(root).is_empty());
+
+    let successor = local(root, name, jsonl());
+    successor.write_rows(&rows(1)).await.unwrap();
+    successor.flush().await.unwrap();
+    successor.complete().await.unwrap();
+
+    let _ = empty.complete().await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("part-00001.jsonl")).unwrap(),
+        "{\"i\":0}\n",
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r374_fixed_replace_excludes_a_second_writer_between_flushes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let owner = local(root, "out.jsonl", jsonl());
+    owner.write_rows(&rows(1)).await.unwrap();
+    owner.flush().await.unwrap();
+    let contender = local(root, "out.jsonl", jsonl()).with_lock_timings(timeout_timings());
+    let replacement = [json!({ "owner": "contender" })];
+
+    let result = match contender.write_rows(&replacement).await {
+        Ok(_) => contender.flush().await,
+        Err(e) => Err(e),
+    };
+    assert!(
+        result.is_err(),
+        "a peer published before success or release"
+    );
+    drop(contender);
+    owner.write_rows(&[json!({ "i": 1 })]).await.unwrap();
+    owner.flush().await.unwrap();
+    owner.complete().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("out.jsonl")).unwrap(),
+        "{\"i\":0}\n{\"i\":1}\n",
+    );
+    let next = local(root, "out.jsonl", jsonl());
+    next.write_rows(&replacement).await.unwrap();
+    next.flush().await.unwrap();
+    next.complete().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("out.jsonl")).unwrap(),
+        "{\"owner\":\"contender\"}\n",
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r374_fixed_replace_refuses_to_continue_after_path_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let live = root.join("out.jsonl");
+    let earlier = root.join("earlier.jsonl");
+    let owner = local(root, "out.jsonl", jsonl());
+    owner.write_rows(&rows(1)).await.unwrap();
+    owner.flush().await.unwrap();
+    std::fs::rename(&live, &earlier).unwrap();
+    std::fs::write(&live, "{\"new\":true}\n").unwrap();
+
+    let result = match owner.write_rows(&[json!({ "i": 1 })]).await {
+        Ok(_) => owner.flush().await,
+        Err(e) => Err(e),
+    };
+    assert!(matches!(result, Err(FaucetError::Sink(_))), "{result:?}");
+    assert_eq!(std::fs::read_to_string(&live).unwrap(), "{\"new\":true}\n");
+    assert_eq!(std::fs::read_to_string(&earlier).unwrap(), "{\"i\":0}\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r372_local_overwrite_lifecycle_contends_with_ordinary_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let name = "out.jsonl";
+    let mut settings = jsonl();
+    settings.write_mode = FileWriteMode::Overwrite;
+    let overwrite = local(root, name, settings.clone()).with_lock_timings(timeout_timings());
+    overwrite.begin_overwrite().await.unwrap();
+    overwrite
+        .write_rows(&[json!({"source": "overwrite"})])
+        .await
+        .unwrap();
+    overwrite.flush().await.unwrap();
+
+    let ordinary = local(root, name, jsonl());
+    ordinary
+        .write_rows(&[json!({"source": "ordinary"})])
+        .await
+        .unwrap();
+    ordinary.flush().await.unwrap();
+    let other = local(root, name, settings).with_lock_timings(timeout_timings());
+    for result in [
+        other.begin_overwrite().await,
+        overwrite.commit_overwrite().await,
+        overwrite.abort_overwrite().await,
+    ] {
+        assert!(
+            matches!(result, Err(FaucetError::Timeout { .. })),
+            "{result:?}"
+        );
+    }
+    assert!(overwrite.swap_area_exists().await.unwrap());
+    let output = root.join(name);
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        "{\"source\":\"ordinary\"}\n",
+    );
+
+    ordinary.complete().await.unwrap();
+    overwrite.commit_overwrite().await.unwrap();
+    assert!(!overwrite.swap_area_exists().await.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&output).unwrap(),
+        "{\"source\":\"overwrite\"}\n",
+    );
+}
+
 #[tokio::test]
 async fn a_numbered_template_publishes_one_object_per_flush() {
     let mem = Arc::new(Mem::default());
@@ -878,6 +1063,7 @@ async fn a_float_widening_that_would_round_integers_is_refused() {
     let bytes = std::fs::read(dir.path().join("big.parquet")).unwrap();
     assert_eq!(parquet_shape(bytes), (2, 1));
 
+    drop(w);
     let w = local(
         dir.path(),
         "late.parquet",
@@ -894,6 +1080,7 @@ async fn a_float_widening_that_would_round_integers_is_refused() {
         "an incoming big integer is not rounded either: {e}"
     );
 
+    drop(w);
     let w = local(
         dir.path(),
         "small.parquet",
@@ -1224,6 +1411,7 @@ async fn error_if_exists_and_append_numbering() {
     let w = local(dir.path(), "e.jsonl", s);
     let e = w.write_rows(&rows(1)).await.unwrap_err().to_string();
     assert!(e.contains("`if_exists` is `error`"), "{e}");
+    drop(w);
     std::fs::write(dir.path().join("p-00004.jsonl"), "{}\n").unwrap();
     let mut s = jsonl();
     s.if_exists = IfExists::Append;
@@ -1450,7 +1638,10 @@ mod in_place {
         w.write_rows(&rows(1)).await.unwrap();
         std::fs::remove_file(&out).unwrap();
         let e = w.flush().await.unwrap_err().to_string();
-        assert!(e.contains("is gone"), "{e}");
+        assert!(
+            e.contains("no longer names the file published by this run"),
+            "{e}"
+        );
     }
 
     #[tokio::test]
@@ -2631,7 +2822,10 @@ async fn a_commit_that_loses_its_lock_stops_with_recovery_evidence() {
     assert!(e.contains("lost its hold"), "{e}");
     mem.delay_ms.store(0, SeqCst);
     mem.fail_side_writes.store(false, SeqCst);
-    let w = w.with_lock_timings(crate::write::LockTimings::default());
+    let w = w.with_lock_timings(crate::write::LockTimings {
+        lease: std::time::Duration::from_secs(1),
+        ..crate::write::lock::timings()
+    });
     let tag = w.template().swap_dir_name();
     let before = recovery_evidence(&mem);
     if output_keys(&mem)
@@ -2680,24 +2874,35 @@ async fn concurrent_numbered_appends_claim_distinct_parts() {
     let claims: Vec<String> = mem
         .keys()
         .into_iter()
-        .filter(|k| k.contains(".commits/claim-"))
+        .filter(|k| k.contains(".commits/append-claim-"))
         .collect();
     assert_eq!(claims.len(), 8);
-    let orphan = "pre/n/.faucet-overwrite-part-_part_.jsonl.commits/claim-part-00099.jsonl";
+    let orphan = "pre/n/.faucet-overwrite-part-_part_.jsonl.commits/append-claim-part-00099.jsonl";
     mem.objects.lock().unwrap().insert(
         orphan.into(),
         format!("owner=x wall={}", unix_secs()).into_bytes(),
     );
-    let old = "pre/n/.faucet-overwrite-part-_part_.jsonl.commits/claim-part-00098.jsonl";
+    let old = "pre/n/.faucet-overwrite-part-_part_.jsonl.commits/append-claim-part-00098.jsonl";
     mem.objects
         .lock()
         .unwrap()
         .insert(old.into(), b"owner=x wall=1".to_vec());
+    let legacy = "pre/n/.faucet-overwrite-part-_part_.jsonl.commits/claim-part-00001.jsonl";
+    let reservation =
+        "pre/n/.faucet-overwrite-part-_part_.jsonl.commits/name-claim-part-00001.jsonl";
+    for key in [legacy, reservation] {
+        mem.objects
+            .lock()
+            .unwrap()
+            .insert(key.into(), b"retained".to_vec());
+    }
     done[0].complete().await.unwrap();
+    assert_eq!(mem.text(legacy), "retained");
+    assert_eq!(mem.text(reservation), "retained");
     let left: Vec<String> = mem
         .keys()
         .into_iter()
-        .filter(|k| k.contains(".commits/claim-"))
+        .filter(|k| k.contains(".commits/append-claim-"))
         .collect();
     assert_eq!(
         left,
@@ -2841,65 +3046,238 @@ async fn an_appender_that_waits_too_long_gives_up() {
     let first = local(dir.path(), "busy.csv", s.clone()).with_lock_timings(timeout_timings());
     first.write_rows(&[json!({"a": 1})]).await.unwrap();
     let path = dir.path().to_path_buf();
-    let e = tokio::spawn(async move {
+    let error = tokio::spawn(async move {
         let second = local(&path, "busy.csv", s).with_lock_timings(timeout_timings());
-        second
-            .write_rows(&[json!({"a": 2})])
-            .await
-            .unwrap_err()
-            .to_string()
+        second.write_rows(&[json!({"a": 2})]).await.unwrap_err()
     })
     .await
     .unwrap();
-    assert!(
-        e.contains("another run held") && e.contains("nothing was written"),
-        "{e}"
-    );
+    assert!(matches!(
+        error,
+        FaucetError::Timeout { operation, .. } if operation.contains("execution fence")
+    ));
+    assert!(!dir.path().join("busy.csv").exists());
     first.complete().await.unwrap();
 }
 
-/// Of two `if_exists: error` runs that both find a name absent, only one
-/// writes it.
+const ERROR_CLAIM: &str = "pre/.faucet-overwrite-e.jsonl.commits/name-claim-e.jsonl";
+const LEGACY_ERROR_CLAIM: &str = "pre/.faucet-overwrite-e.jsonl.commits/claim-e.jsonl";
+
 #[tokio::test]
-async fn error_mode_claims_the_name_before_writing() {
+async fn r150_error_mode_holds_one_reservation_through_flush_and_completion() {
     let mem = Arc::new(Mem::default());
     let mut s = jsonl();
     s.if_exists = IfExists::Error;
     let a = remote(&mem, Some("e.jsonl"), s.clone(), 1);
     let b = remote(&mem, Some("e.jsonl"), s.clone(), 1);
-    a.write_rows(&rows(1)).await.unwrap();
-    let e = b.write_rows(&rows(1)).await.unwrap_err().to_string();
-    assert!(e.contains("being written by another run"), "{e}");
-    a.flush().await.unwrap();
-    a.complete().await.unwrap();
-    let c = remote(&mem, Some("e.jsonl"), s, 1);
-    let e = c.write_rows(&rows(1)).await.unwrap_err().to_string();
-    assert!(e.contains("already exists"), "{e}");
-    let claims: Vec<String> = mem
-        .keys()
-        .into_iter()
-        .filter(|k| k.contains(".commits/claim-"))
-        .collect();
+    let first = [json!({"id": 1})];
+    let second = [json!({"id": 2})];
+    let (a_result, b_result) = tokio::join!(a.write_rows(&first), b.write_rows(&second));
+    let (winner, loser, id, conflict) = if a_result.is_ok() {
+        (a, b, 1, b_result.unwrap_err())
+    } else {
+        (b, a, 2, a_result.unwrap_err())
+    };
+    assert!(conflict.to_string().contains("reserved by another run"));
+    let owner = mem.text(ERROR_CLAIM);
+    winner.flush().await.unwrap();
+    assert_eq!(mem.text(ERROR_CLAIM), owner);
+    assert_eq!(mem.text("pre/e.jsonl"), format!("{{\"id\":{id}}}\n"));
+    loser.complete().await.unwrap();
+    assert_eq!(mem.text(ERROR_CLAIM), owner);
+
+    winner.write_rows(&[json!({"id": 3})]).await.unwrap();
     assert!(
-        claims.is_empty(),
-        "a refused run drops its claim: {claims:?}"
+        winner
+            .complete()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("flush")
+    );
+    assert_eq!(mem.text(ERROR_CLAIM), owner);
+    winner.flush().await.unwrap();
+    winner.complete().await.unwrap();
+    assert_eq!(
+        mem.text("pre/e.jsonl"),
+        format!("{{\"id\":{id}}}\n{{\"id\":3}}\n")
+    );
+    assert_eq!(mem.text(ERROR_CLAIM), owner);
+    assert!(winner.write_rows(&first).await.is_err());
+
+    mem.objects.lock().unwrap().remove("pre/e.jsonl");
+    let successor = remote(&mem, Some("e.jsonl"), s, 1);
+    let err = successor.write_rows(&first).await.unwrap_err().to_string();
+    assert!(err.contains("reserved by another run"), "{err}");
+    assert_eq!(mem.text(ERROR_CLAIM), owner);
+    assert!(output_keys(&mem).is_empty());
+}
+
+#[tokio::test]
+async fn r150_concurrent_writers_preserve_old_malformed_and_unreadable_legacy_claims() {
+    for claim in [b"owner=x wall=1".as_slice(), b"unparseable", b"\xff"] {
+        let mem = Arc::new(Mem::default());
+        mem.objects
+            .lock()
+            .unwrap()
+            .insert(LEGACY_ERROR_CLAIM.into(), claim.to_vec());
+        if claim == b"unparseable" {
+            mem.objects
+                .lock()
+                .unwrap()
+                .insert("pre/e.jsonl".into(), b"{\"existing\":true}\n".to_vec());
+        }
+        let before = mem.objects.lock().unwrap().clone();
+        let mut s = jsonl();
+        s.if_exists = IfExists::Error;
+        let a = remote(&mem, Some("e.jsonl"), s.clone(), 1);
+        let b = remote(&mem, Some("e.jsonl"), s, 1);
+        let first = rows(1);
+        let (a_result, b_result) = tokio::join!(a.write_rows(&first), b.write_rows(&first));
+        for result in [a_result, b_result] {
+            assert!(matches!(result, Err(FaucetError::Sink(_))));
+        }
+        assert_eq!(*mem.objects.lock().unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn r150_error_mode_refuses_unsupported_atomic_reservations() {
+    let mem = Arc::new(Mem::default());
+    mem.no_create_new.store(true, SeqCst);
+    let mut s = jsonl();
+    s.if_exists = IfExists::Error;
+    let writer = remote(&mem, Some("e.jsonl"), s, 1);
+    let err = writer.write_rows(&rows(1)).await.unwrap_err().to_string();
+    assert!(err.contains("requires atomic name reservation"), "{err}");
+    assert!(mem.keys().is_empty());
+}
+
+#[cfg(feature = "file-format-csv")]
+#[tokio::test]
+async fn r150_remote_encoding_refusal_keeps_its_reservation() {
+    let mem = Arc::new(Mem::default());
+    let mut s = WriteSettings::new(FileFormat::Csv, Compression::None);
+    s.if_exists = IfExists::Error;
+    let writer = remote(&mem, Some("e.csv"), s.clone(), 1);
+    assert!(writer.write_rows(&[json!(42)]).await.is_err());
+    let claim = "pre/.faucet-overwrite-e.csv.commits/name-claim-e.csv";
+    let owner = mem.text(claim);
+    writer.complete().await.unwrap();
+    let next = remote(&mem, Some("e.csv"), s, 1);
+    let err = next.write_rows(&[json!({"id": 1})]).await.unwrap_err();
+    assert!(err.to_string().contains("reserved by another run"));
+    assert_eq!(mem.text(claim), owner);
+    assert!(output_keys(&mem).is_empty());
+}
+
+#[tokio::test]
+async fn r150_failed_publication_retains_the_reservation() {
+    let mem = Arc::new(Mem::default());
+    let mut s = jsonl();
+    s.if_exists = IfExists::Error;
+    let writer = remote(&mem, Some("e.jsonl"), s.clone(), 1);
+    writer.write_rows(&rows(1)).await.unwrap();
+    let owner = mem.text(ERROR_CLAIM);
+    mem.fail_upload.store(true, SeqCst);
+    assert!(writer.flush().await.is_err());
+    assert!(writer.complete().await.is_err());
+    mem.fail_upload.store(false, SeqCst);
+    let next = remote(&mem, Some("e.jsonl"), s, 1);
+    assert!(next.write_rows(&rows(1)).await.is_err());
+    assert!(output_keys(&mem).is_empty());
+    assert_eq!(mem.text(ERROR_CLAIM), owner);
+}
+
+#[tokio::test]
+async fn r150_interrupted_flush_keeps_the_reservation() {
+    let mem = Arc::new(Mem::default());
+    let mut s = jsonl();
+    s.if_exists = IfExists::Error;
+    let writer = remote(&mem, Some("e.jsonl"), s.clone(), 1);
+    writer.write_rows(&rows(1)).await.unwrap();
+    let owner = mem.text(ERROR_CLAIM);
+    mem.delay_ms.store(60_000, SeqCst);
+    {
+        let mut flush = std::pin::pin!(writer.flush());
+        assert!(futures::poll!(&mut flush).is_pending());
+    }
+    assert!(
+        writer
+            .complete()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted")
+    );
+    mem.delay_ms.store(0, SeqCst);
+    let next = remote(&mem, Some("e.jsonl"), s, 1);
+    assert!(next.write_rows(&rows(1)).await.is_err());
+    assert_eq!(mem.text(ERROR_CLAIM), owner);
+}
+
+#[tokio::test]
+async fn r150_remote_existing_output_refusal_keeps_its_reservation() {
+    let mem = Arc::new(Mem::default());
+    mem.objects
+        .lock()
+        .unwrap()
+        .insert("pre/e.jsonl".into(), b"{}\n".to_vec());
+    let mut s = jsonl();
+    s.if_exists = IfExists::Error;
+    let writer = remote(&mem, Some("e.jsonl"), s, 1);
+    let err = writer.write_rows(&rows(1)).await.unwrap_err().to_string();
+    assert!(err.contains("already exists"), "{err}");
+    let owner = mem.text(ERROR_CLAIM);
+    *mem.fail_download_key.lock().unwrap() = Some(ERROR_CLAIM.into());
+    writer.complete().await.unwrap();
+    assert_eq!(mem.text(ERROR_CLAIM), owner);
+    assert_eq!(mem.text("pre/e.jsonl"), "{}\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r150_local_completed_output_releases_its_reservation_for_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = jsonl();
+    s.if_exists = IfExists::Error;
+    let writer = local(dir.path(), "e.jsonl", s.clone());
+    writer.write_rows(&rows(1)).await.unwrap();
+    writer.flush().await.unwrap();
+    let claim = dir
+        .path()
+        .join(".faucet-overwrite-e.jsonl.commits/name-claim-e.jsonl");
+    assert!(claim.exists());
+    writer.complete().await.unwrap();
+    assert!(!claim.exists());
+
+    std::fs::remove_file(dir.path().join("e.jsonl")).unwrap();
+    let next = local(dir.path(), "e.jsonl", s);
+    next.write_rows(&[json!({"id": 2})]).await.unwrap();
+    next.flush().await.unwrap();
+    next.complete().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("e.jsonl")).unwrap(),
+        "{\"id\":2}\n"
     );
 }
 
-/// A claim left by a run that died long ago does not block the name.
+#[cfg(unix)]
 #[tokio::test]
-async fn an_abandoned_error_mode_claim_is_taken_over() {
-    let mem = Arc::new(Mem::default());
-    mem.objects.lock().unwrap().insert(
-        "pre/.faucet-overwrite-e.jsonl.commits/claim-e.jsonl".into(),
-        b"owner=x wall=1".to_vec(),
-    );
+async fn r150_local_completion_preserves_a_foreign_reservation() {
+    let dir = tempfile::tempdir().unwrap();
     let mut s = jsonl();
     s.if_exists = IfExists::Error;
-    let w = remote(&mem, Some("e.jsonl"), s, 1);
-    w.write_rows(&rows(1)).await.unwrap();
-    w.flush().await.unwrap();
-    assert!(output_keys(&mem).contains(&"pre/e.jsonl".to_string()));
+    let writer = local(dir.path(), "e.jsonl", s);
+    writer.write_rows(&rows(1)).await.unwrap();
+    writer.flush().await.unwrap();
+    let claim = dir
+        .path()
+        .join(".faucet-overwrite-e.jsonl.commits/name-claim-e.jsonl");
+    std::fs::write(&claim, "foreign").unwrap();
+    let err = writer.complete().await.unwrap_err().to_string();
+    assert!(err.contains("no longer belongs"), "{err}");
+    assert_eq!(std::fs::read_to_string(claim).unwrap(), "foreign");
 }
 
 /// Each local writer builds its files in a scratch directory of its own,
@@ -2908,27 +3286,28 @@ async fn an_abandoned_error_mode_claim_is_taken_over() {
 #[tokio::test]
 async fn local_writers_keep_their_scratch_apart() {
     let dir = tempfile::tempdir().unwrap();
-    let mut s = jsonl();
-    s.if_exists = IfExists::Replace;
-    let a = local(dir.path(), "x.jsonl", s.clone());
-    let b = local(dir.path(), "x.jsonl", s.clone());
-    a.write_rows(&rows(1)).await.unwrap();
-    b.write_rows(&rows(2)).await.unwrap();
-    let sa = a.backend().scratch_path(Area::Destination, "x.jsonl");
-    let sb = b.backend().scratch_path(Area::Destination, "x.jsonl");
+    let template = NameTemplate {
+        name: "x.jsonl".into(),
+    };
+    let backend = || LocalBackend::new(dir.path().to_str().unwrap(), &template, true);
+    let a = backend();
+    let b = backend();
+    a.prepare(Area::Destination).await.unwrap();
+    let sa = a.scratch_path(Area::Destination, "x.jsonl");
+    std::fs::write(&sa, b"first").unwrap();
+    b.prepare(Area::Destination).await.unwrap();
+    let sb = b.scratch_path(Area::Destination, "x.jsonl");
+    std::fs::write(&sb, b"second").unwrap();
     assert_ne!(sa.parent(), sb.parent());
-    assert!(
-        sa.exists() && sb.exists(),
-        "neither removed the other's scratch"
-    );
+    assert!(sa.exists() && sb.exists());
     let dead = dir.path().join(".faucet-overwrite-x.jsonl.scratch-dead");
     std::fs::create_dir(&dead).unwrap();
     std::fs::write(dead.join(super::super::scratch::OWNER_FILE), b"").unwrap();
-    let c = local(dir.path(), "x.jsonl", s);
-    c.write_rows(&rows(1)).await.unwrap();
+    let c = backend();
+    c.prepare(Area::Destination).await.unwrap();
     assert!(!dead.exists(), "a gone writer's scratch is removed");
     assert!(sa.exists() && sb.exists(), "live writers' scratch is kept");
-    a.flush().await.unwrap();
+    a.publish(&sa, Area::Destination, "x.jsonl").await.unwrap();
     let a_dir = sa.parent().unwrap().to_path_buf();
     drop(a);
     assert!(!a_dir.exists(), "a writer's scratch goes with it");

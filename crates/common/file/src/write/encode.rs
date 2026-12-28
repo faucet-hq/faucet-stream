@@ -524,7 +524,7 @@ pub(crate) struct OpenFile {
     /// The published local file this one is extended in place: after its
     /// first publish an appendable line file gets only each flush's new
     /// lines appended, instead of a copy of the whole file renamed over it.
-    pub delta: Option<PathBuf>,
+    pub delta: Option<PublishedFile>,
     /// Whether rewriting the whole file to continue it was warned about.
     pub rewrite_warned: bool,
     /// Whether the scratch file holds only what this writer has not yet
@@ -1020,6 +1020,67 @@ fn incomplete_json_record(
     }
 }
 
+pub(crate) enum PublishedFile {
+    Path(PathBuf),
+    Owned { path: PathBuf, file: File },
+}
+
+impl PublishedFile {
+    pub(crate) fn pin(scratch: &Path, path: PathBuf) -> Result<Self, FaucetError> {
+        faucet_core::path_guard::check(&path)?;
+        let file = OpenOptions::new()
+            .append(true)
+            .open(scratch)
+            .map_err(|e| io_err("opening the file to publish", scratch, e))?;
+        Ok(Self::Owned { path, file })
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), FaucetError> {
+        let Self::Owned { path, file } = self else {
+            return Ok(());
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let pinned = file
+                .metadata()
+                .map_err(|e| io_err("checking the published handle", path, e))?;
+            match std::fs::symlink_metadata(path) {
+                Ok(actual)
+                    if actual.is_file()
+                        && actual.dev() == pinned.dev()
+                        && actual.ino() == pinned.ino() =>
+                {
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err("checking the published file", path, e)),
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = file;
+        Err(FaucetError::Sink(format!(
+            "file sink: '{}' no longer names the file published by this run",
+            path.display()
+        )))
+    }
+
+    pub(crate) fn append(&mut self, scratch: &Path, label: &str) -> Result<(), FaucetError> {
+        self.verify()?;
+        match self {
+            Self::Path(path) => return append_published(scratch, path, label),
+            Self::Owned { path, file } => {
+                faucet_core::path_guard::check(path)?;
+                append_delta(scratch, path, file)?;
+            }
+        }
+        self.verify()?;
+        let _ = std::fs::remove_file(scratch);
+        Ok(())
+    }
+}
+
 /// Append the finished scratch file `delta` to the published file `dest`
 /// and make it durable; the scratch file is removed.
 pub(crate) fn append_published(delta: &Path, dest: &Path, label: &str) -> Result<(), FaucetError> {
@@ -1033,11 +1094,15 @@ pub(crate) fn append_published(delta: &Path, dest: &Path, label: &str) -> Result
         }
         Err(e) => return Err(io_err("opening", dest, e)),
     };
-    let mut src = File::open(delta).map_err(|e| io_err("opening", delta, e))?;
-    std::io::copy(&mut src, &mut out).map_err(|e| io_err("appending to", dest, e))?;
-    out.sync_all().map_err(|e| io_err("syncing", dest, e))?;
+    append_delta(delta, dest, &mut out)?;
     let _ = std::fs::remove_file(delta);
     Ok(())
+}
+
+fn append_delta(delta: &Path, dest: &Path, out: &mut File) -> Result<(), FaucetError> {
+    let mut src = File::open(delta).map_err(|e| io_err("opening", delta, e))?;
+    std::io::copy(&mut src, out).map_err(|e| io_err("appending to", dest, e))?;
+    out.sync_all().map_err(|e| io_err("syncing", dest, e))
 }
 
 /// Make `to` a copy of `from`: a rename when `from` is a fetched copy, a

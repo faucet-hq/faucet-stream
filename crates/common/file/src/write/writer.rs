@@ -2,9 +2,9 @@
 //! depend on where files are stored.
 
 use super::backend::{Area, SideCreate, StorageBackend};
-use super::encode::{Closed, Ctx, Failure, OpenFile, remove_fetched};
+use super::encode::{Closed, Ctx, Failure, OpenFile, PublishedFile, remove_fetched};
 use super::layout::{NameTemplate, OLD_ROLE, tmp_path};
-use super::lock::{Acquired, LockGuard, Purpose};
+use super::lock::{Acquired, ExecutionFence, LockGuard, Purpose};
 use super::options::{FileWriteMode, IfExists, JsonLinesOptions, ParquetCodec, ParquetOptions};
 use faucet_core::{Compression, FaucetError, FileFormat, FormatOptions};
 use futures::stream::{self, StreamExt};
@@ -25,8 +25,9 @@ pub const COMMIT_LEASE: std::time::Duration = std::time::Duration::from_secs(60 
 /// Files moved or deleted at once when an overwrite run's files are moved
 /// into place.
 const SWAP_CONCURRENCY: usize = 8;
-/// The side-file name prefix of a part claim: `claim-<file name>`.
-const CLAIM_PREFIX: &str = "claim-";
+const LEGACY_CLAIM_PREFIX: &str = "claim-";
+const APPEND_CLAIM_PREFIX: &str = "append-claim-";
+const NAME_CLAIM_PREFIX: &str = "name-claim-";
 /// Part numbers a numbered append tries before it gives up.
 const MAX_CLAIM_TRIES: u32 = 10_000;
 /// Age past which a claim whose part was never published (its writer
@@ -272,6 +273,11 @@ fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+struct NameClaim {
+    key: String,
+    owner: String,
+}
+
 #[derive(Default)]
 struct State {
     current: Option<OpenFile>,
@@ -287,6 +293,9 @@ struct State {
     /// The output lock an append that cannot add to the stored object per
     /// flush holds until the writer is done.
     append_hold: Option<LockGuard>,
+    execution: Option<ExecutionFence>,
+    local_name_claims: Vec<NameClaim>,
+    completed: bool,
 }
 
 impl State {
@@ -294,6 +303,11 @@ impl State {
         if self.interrupted {
             return Err(FaucetError::Sink(
                 "file sink: a write or flush was interrupted; this writer cannot continue".into(),
+            ));
+        }
+        if self.completed {
+            return Err(FaucetError::Sink(
+                "file sink: this writer already completed".into(),
             ));
         }
         match &self.poisoned {
@@ -410,6 +424,69 @@ impl FileWriter {
         .await
     }
 
+    fn local_output(&self) -> bool {
+        self.backend
+            .local_path(Area::Destination, &self.template.name)
+            .is_some()
+    }
+
+    async fn acquire_execution(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<Option<ExecutionFence>, FaucetError> {
+        if !self.local_output() {
+            return Ok(None);
+        }
+        let ctx = self.calls.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let poll = self
+            .lock_timings()
+            .poll
+            .min(std::time::Duration::from_millis(50));
+        let owner = ExecutionFence::acquire(&*self.backend, &self.lock_label(), wait, poll, &ctx)
+            .await?
+            .ok_or_else(|| {
+                FaucetError::Sink(format!(
+                    "file sink: local execution fencing is unavailable for '{}'",
+                    self.lock_label()
+                ))
+            })?;
+        Ok(Some(owner))
+    }
+
+    async fn writer_execution(
+        &self,
+        st: &mut State,
+        needed: bool,
+    ) -> Result<Option<ExecutionFence>, FaucetError> {
+        if let Some(owner) = &st.execution {
+            return Ok(Some(owner.clone()));
+        }
+        if !needed {
+            return Ok(None);
+        }
+        let owner = self.acquire_execution(self.lock_timings().wait_max).await?;
+        if !self.overwriting() && !self.rebases() {
+            st.execution = owner.clone();
+        }
+        Ok(owner)
+    }
+
+    fn verify_execution(&self) -> Result<(), FaucetError> {
+        #[cfg(unix)]
+        if let Some(owner) = ExecutionFence::current()
+            && let Some(path) = self
+                .backend
+                .local_path(Area::Destination, &self.template.name)
+        {
+            return owner.check_directory(
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new(".")),
+            );
+        }
+        Ok(())
+    }
+
     /// Whether an append adds to one shared line file per flush: the scratch
     /// file holds only this writer's new lines, and each publish appends them
     /// to the stored object under the output lock, so concurrent appenders
@@ -514,10 +591,18 @@ impl FileWriter {
         }
         let name = self.template.file_name(st.next_part);
         if self.settings.if_exists == IfExists::Error {
-            self.claim_name(area, &name).await?;
+            let claim = self.claim_name(area, &name).await?;
+            if st.execution.is_some() {
+                st.local_name_claims.push(claim);
+            }
         }
         let rebase = self.rebases();
-        if append && !self.template.numbered() && !rebase && st.append_hold.is_none() {
+        if append
+            && !self.template.numbered()
+            && !rebase
+            && st.append_hold.is_none()
+            && ExecutionFence::current().is_none()
+        {
             let wait = self.lock_timings().wait_max;
             match self.lock(Purpose::Append, wait).await? {
                 Acquired::Held(g) => st.append_hold = Some(g),
@@ -543,13 +628,7 @@ impl FileWriter {
             IfExists::Append | IfExists::Error => self.backend.exists(area, &name).await?,
         };
         if exists && self.settings.if_exists == IfExists::Error {
-            if let Err(e) = self
-                .backend
-                .delete_side_file(&format!("{CLAIM_PREFIX}{name}"))
-                .await
-            {
-                tracing::warn!(error = %e, "file sink: could not drop the claim of a refused file; a later run prunes it");
-            }
+            self.release_pristine_local_claim(st).await?;
             return Err(FaucetError::Sink(format!(
                 "file sink: '{}' already exists and `if_exists` is `error`",
                 self.backend.describe(area, &name)
@@ -579,7 +658,15 @@ impl FileWriter {
         if let Some(p) = &existing {
             remove_fetched(p);
         }
-        let mut file = opened?;
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(e) => {
+                if self.settings.if_exists == IfExists::Error {
+                    self.release_pristine_local_claim(st).await?;
+                }
+                return Err(e);
+            }
+        };
         file.first_call = call;
         file.rebase = rebase;
         st.current = Some(file);
@@ -609,9 +696,13 @@ impl FileWriter {
     async fn claim_part(&self, st: &mut State, area: Area) -> Result<(), FaucetError> {
         for _ in 0..MAX_CLAIM_TRIES {
             let name = self.template.file_name(st.next_part);
+            if self.has_legacy_claim(&name).await? {
+                st.next_part += 1;
+                continue;
+            }
             match self
                 .backend
-                .create_side_file(&format!("{CLAIM_PREFIX}{name}"), &Self::claim_body())
+                .create_side_file(&format!("{APPEND_CLAIM_PREFIX}{name}"), &Self::claim_body())
                 .await?
             {
                 SideCreate::Unsupported => return Ok(()),
@@ -625,41 +716,68 @@ impl FileWriter {
         )))
     }
 
-    /// `if_exists: error`: claim `name`, so of two runs that both find it
-    /// absent only one writes it. A claim older than [`COMMIT_LEASE`] whose
-    /// file never landed was left by a run that is gone, and is taken over.
-    async fn claim_name(&self, area: Area, name: &str) -> Result<(), FaucetError> {
-        let claim = format!("{CLAIM_PREFIX}{name}");
-        if self
+    async fn has_legacy_claim(&self, name: &str) -> Result<bool, FaucetError> {
+        Ok(self
             .backend
-            .create_side_file(&claim, &Self::claim_body())
+            .read_side_file(&format!("{LEGACY_CLAIM_PREFIX}{name}"))
             .await?
-            != SideCreate::Exists
-        {
+            .is_some())
+    }
+
+    async fn claim_name(&self, area: Area, name: &str) -> Result<NameClaim, FaucetError> {
+        if self.has_legacy_claim(name).await? {
+            return Err(FaucetError::Sink(format!(
+                "file sink: '{}' has a legacy name claim; quiesce writers before clearing it",
+                self.backend.describe(area, name)
+            )));
+        }
+        let key = format!("{NAME_CLAIM_PREFIX}{name}");
+        let owner = uuid::Uuid::new_v4().to_string();
+        match self.backend.create_side_file(&key, &owner).await? {
+            SideCreate::Created => Ok(NameClaim { key, owner }),
+            SideCreate::Exists => Err(FaucetError::Sink(format!(
+                "file sink: '{}' is reserved by another run and `if_exists` is `error`; quiesce writers before clearing an abandoned reservation",
+                self.backend.describe(area, name)
+            ))),
+            SideCreate::Unsupported => Err(FaucetError::Sink(format!(
+                "file sink: '{}' requires atomic name reservation with `if_exists: error`",
+                self.backend.describe(area, name)
+            ))),
+        }
+    }
+
+    async fn release_local_name_claim(&self, claim: NameClaim) -> Result<(), FaucetError> {
+        if !self.local_output() || ExecutionFence::current().is_none() {
+            return Err(FaucetError::Sink(
+                "file sink: releasing a name reservation requires the local execution fence".into(),
+            ));
+        }
+        if self.backend.read_side_file(&claim.key).await?.as_deref() != Some(claim.owner.as_str()) {
+            return Err(FaucetError::Sink(format!(
+                "file sink: name reservation '{}' no longer belongs to this writer",
+                claim.key
+            )));
+        }
+        self.backend.delete_side_file(&claim.key).await
+    }
+
+    async fn release_pristine_local_claim(&self, st: &mut State) -> Result<(), FaucetError> {
+        let Some(claim) = st.local_name_claims.pop() else {
             return Ok(());
+        };
+        let result = self.release_local_name_claim(claim).await;
+        if let Err(e) = &result {
+            st.poisoned.get_or_insert_with(|| {
+                format!("file sink: a name reservation could not be released: {e}")
+            });
         }
-        let stale = self
-            .backend
-            .read_side_file(&claim)
-            .await?
-            .and_then(|b| claim_wall(&b))
-            .is_none_or(|w| unix_secs().saturating_sub(w) >= COMMIT_LEASE.as_secs());
-        if stale && !self.backend.exists(area, name).await? {
-            return self
-                .backend
-                .write_side_file(&claim, &Self::claim_body())
-                .await;
-        }
-        Err(FaucetError::Sink(format!(
-            "file sink: '{}' is being written by another run and `if_exists` is `error`",
-            self.backend.describe(area, name)
-        )))
+        result
     }
 
     /// Delete the part claims whose files landed, and those older than
     /// [`CLAIM_MAX_AGE`] (left by runs that crashed). Best effort.
-    async fn prune_claims(&self) -> Result<(), FaucetError> {
-        let claims = self.backend.list_side_files(CLAIM_PREFIX).await?;
+    async fn prune_append_claims(&self) -> Result<(), FaucetError> {
+        let claims = self.backend.list_side_files(APPEND_CLAIM_PREFIX).await?;
         if claims.is_empty() {
             return Ok(());
         }
@@ -671,7 +789,9 @@ impl FileWriter {
             .collect();
         let now = unix_secs();
         for claim in claims {
-            let name = claim.strip_prefix(CLAIM_PREFIX).unwrap_or_default();
+            let Some(name) = claim.strip_prefix(APPEND_CLAIM_PREFIX) else {
+                continue;
+            };
             let gone = landed.contains(name)
                 || self
                     .backend
@@ -689,6 +809,16 @@ impl FileWriter {
     /// Publish a [`rebases`](Self::rebases) file: under the output lock, add
     /// this writer's new lines to the stored object (or create it).
     async fn publish_rebased(&self, f: &mut OpenFile) -> Result<(), FaucetError> {
+        let target = Rebase {
+            area: f.area,
+            name: f.name.clone(),
+            tmp: f.tmp.clone(),
+            label: f.label.clone(),
+            old: f.fetch_path(),
+        };
+        if ExecutionFence::current().is_some() {
+            return self.add_to_stored(target).await;
+        }
         let wait = self.lock_timings().wait_max;
         let guard = match self.lock(Purpose::Append, wait).await? {
             Acquired::Held(g) => Some(g),
@@ -696,13 +826,6 @@ impl FileWriter {
             Acquired::Busy => {
                 return Err(self.busy_error(wait, "nothing of this flush was published"));
             }
-        };
-        let target = Rebase {
-            area: f.area,
-            name: f.name.clone(),
-            tmp: f.tmp.clone(),
-            label: f.label.clone(),
-            old: f.fetch_path(),
         };
         let result = fenced(guard.as_ref(), self.add_to_stored(target)).await;
         if let Some(g) = guard {
@@ -727,9 +850,11 @@ impl FileWriter {
         {
             if dest.exists() {
                 return blocking(|| {
+                    self.verify_execution()?;
                     super::encode::refuse_encrypted(&dest, &label, plain)?;
                     super::encode::prepare_plain_append(&dest, &label, format, pretty)?;
-                    super::encode::append_published(&tmp, &dest, &label)
+                    super::encode::append_published(&tmp, &dest, &label)?;
+                    self.verify_execution()
                 });
             }
             return self.backend.publish(&tmp, area, &name).await;
@@ -840,7 +965,16 @@ impl FileWriter {
         }
         match result {
             Ok(()) => cur.has_accepted_rows = true,
-            Err(Failure::Clean(e)) => return Err(e),
+            Err(Failure::Clean(e)) => {
+                if !st.local_name_claims.is_empty() && !cur.has_accepted_rows {
+                    st.current
+                        .take()
+                        .expect("a pristine file is open")
+                        .discard();
+                    self.release_pristine_local_claim(st).await?;
+                }
+                return Err(e);
+            }
             Err(Failure::Dirty(e)) => return Err(self.lose(st, call, e).await),
         }
         let parts = cur.take_parts();
@@ -871,21 +1005,42 @@ impl FileWriter {
         }
         let ctx = self.ctx();
         match blocking(|| f.close(&ctx))? {
-            Closed::Nothing => {}
-            Closed::File if f.rebase => self.publish_rebased(f).await?,
-            Closed::File => match f.delta.clone() {
-                Some(dest) => {
-                    let (tmp, label) = (f.tmp.clone(), f.label.clone());
-                    blocking(|| super::encode::append_published(&tmp, &dest, &label))?;
+            Closed::Nothing => {
+                if let Some(target) = &f.delta {
+                    blocking(|| target.verify())?;
                 }
+            }
+            Closed::File if f.rebase => self.publish_rebased(f).await?,
+            Closed::File => match &mut f.delta {
+                Some(dest) => blocking(|| {
+                    self.verify_execution()?;
+                    dest.append(&f.tmp, &f.label)?;
+                    self.verify_execution()
+                })?,
                 None => {
                     if keep {
                         f.keep_copy();
                     }
+                    let target = if ctx.appends_in_place() {
+                        self.backend.local_path(f.area, &f.name)
+                    } else {
+                        None
+                    };
+                    let published = match target {
+                        Some(path)
+                            if f.area == Area::Destination
+                                && ExecutionFence::current().is_some() =>
+                        {
+                            Some(blocking(|| PublishedFile::pin(&f.tmp, path))?)
+                        }
+                        Some(path) => Some(PublishedFile::Path(path)),
+                        None => None,
+                    };
                     self.backend.publish(&f.tmp, f.area, &f.name).await?;
-                    if ctx.appends_in_place() {
-                        f.delta = self.backend.local_path(f.area, &f.name);
+                    if let Some(target) = &published {
+                        blocking(|| target.verify())?;
                     }
+                    f.delta = published;
                 }
             },
             Closed::Parts(parts) if f.stream.is_none() && parts.len() <= 1 => {
@@ -906,8 +1061,15 @@ impl FileWriter {
     /// loses data a caller was already told was written.
     async fn lose(&self, st: &mut State, call: u64, e: FaucetError) -> FaucetError {
         if let Some(mut f) = st.current.take() {
-            if f.at_risk(call) {
+            if f.at_risk(call) || super::local::rename_outcome_uncertain(&e) {
                 st.poison(&f.label, &e);
+            } else if self.settings.if_exists == IfExists::Error {
+                st.poisoned.get_or_insert_with(|| {
+                    format!(
+                        "file sink: a write to reserved output '{}' failed: {e}",
+                        f.label
+                    )
+                });
             }
             if let Some(s) = f.stream.take() {
                 s.abort().await;
@@ -956,7 +1118,8 @@ impl FileWriter {
     pub async fn write_rows(&self, rows: &[Value]) -> Result<usize, FaucetError> {
         let mut st = self.state.lock().await;
         st.check()?;
-        let result = self.write_rows_inner(&mut st, rows).await;
+        let owner = self.writer_execution(&mut st, !rows.is_empty()).await?;
+        let result = execution_scope(owner.as_ref(), self.write_rows_inner(&mut st, rows)).await;
         st.interrupted = false;
         result
     }
@@ -1014,7 +1177,10 @@ impl FileWriter {
     ) -> Result<usize, FaucetError> {
         let mut st = self.state.lock().await;
         st.check()?;
-        let result = self.write_batch_inner(&mut st, batch).await;
+        let owner = self
+            .writer_execution(&mut st, batch.num_rows() != 0)
+            .await?;
+        let result = execution_scope(owner.as_ref(), self.write_batch_inner(&mut st, batch)).await;
         st.interrupted = false;
         result
     }
@@ -1086,6 +1252,10 @@ impl FileWriter {
         if let Err(e) = settled {
             if at_risk {
                 st.poison("an upload", &e);
+            } else if self.settings.if_exists == IfExists::Error {
+                st.poisoned.get_or_insert_with(|| {
+                    format!("file sink: settling a reserved output failed: {e}")
+                });
             }
             return Err(e);
         }
@@ -1098,8 +1268,10 @@ impl FileWriter {
     pub async fn flush(&self) -> Result<(), FaucetError> {
         let mut st = self.state.lock().await;
         st.check()?;
+        let has_output = st.current.is_some();
+        let owner = self.writer_execution(&mut st, has_output).await?;
         st.interrupted = true;
-        let result = self.flush_inner(&mut st).await;
+        let result = execution_scope(owner.as_ref(), self.flush_inner(&mut st)).await;
         st.interrupted = false;
         result
     }
@@ -1125,40 +1297,84 @@ impl FileWriter {
             st.poison("an upload", &e);
             return Err(e);
         }
-        Ok(())
+        blocking(|| self.verify_execution())
     }
 
     /// End of a successful run: with `if_exists: replace`, delete this
     /// template's files the run did not write (parts left by a longer
     /// earlier run). Skipped when the template's names are unique to the run.
     pub async fn complete(&self) -> Result<(), FaucetError> {
-        let hold = {
-            let mut st = self.state.lock().await;
-            st.check()?;
-            st.append_hold.take()
-        };
-        if let Some(g) = hold {
+        let mut st = self.state.lock().await;
+        if st.completed {
+            return Ok(());
+        }
+        st.check()?;
+        let error_mode = self.settings.if_exists == IfExists::Error;
+        if error_mode
+            && st
+                .current
+                .as_ref()
+                .is_some_and(|f| f.has_accepted_rows && !f.published)
+        {
+            return Err(FaucetError::Sink(
+                "file sink: flush the reserved output before completing the writer".into(),
+            ));
+        }
+        if error_mode || (self.local_output() && !self.overwriting()) {
+            let needs_prune =
+                self.settings.if_exists != IfExists::Replace || self.settings.prune_stale;
+            let owner = match st.execution.take() {
+                Some(owner) => Some(owner),
+                None if needs_prune => self.acquire_execution(self.lock_timings().wait_max).await?,
+                None => None,
+            };
+            st.interrupted = true;
+            let result = execution_scope(owner.as_ref(), self.complete_inner(&mut st)).await;
+            if result.is_ok() {
+                st.completed = true;
+                st.interrupted = false;
+            }
+            return result;
+        }
+        self.complete_inner(&mut st).await
+    }
+
+    async fn complete_inner(&self, st: &mut State) -> Result<(), FaucetError> {
+        if let Some(g) = st.append_hold.take() {
             g.release().await;
         }
-        if self.settings.if_exists != IfExists::Replace {
-            self.backend.settle().await?;
-            if let Err(e) = self.prune_claims().await {
-                tracing::warn!(error = %e, "file sink: could not prune part claims; they are pruned by a later run");
+        match self.settings.if_exists {
+            IfExists::Error => {
+                self.backend.settle().await?;
+                while let Some(claim) = st.local_name_claims.pop() {
+                    self.release_local_name_claim(claim).await?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            IfExists::Append => {
+                self.backend.settle().await?;
+                if self.template.numbered()
+                    && let Err(e) = self.prune_append_claims().await
+                {
+                    tracing::warn!(error = %e, "file sink: could not prune part claims; they are pruned by a later run");
+                }
+                return Ok(());
+            }
+            IfExists::Replace => {}
         }
         if self.overwriting() || !self.settings.prune_stale {
             return Ok(());
         }
-        let st = self.state.lock().await;
         let has_current_output = st.current.as_ref().is_some_and(|f| f.has_accepted_rows);
         let first_unwritten = match (st.next_part, has_current_output) {
             (0, _) => 1,
             (n, true) => n + 1,
             (n, false) => n,
         };
-        drop(st);
         self.backend.settle().await?;
+        if let Some(target) = st.current.as_ref().and_then(|file| file.delta.as_ref()) {
+            blocking(|| target.verify())?;
+        }
         let stale: Vec<String> = self
             .existing(Area::Destination)
             .await?
@@ -1166,14 +1382,23 @@ impl FileWriter {
             .filter(|(n, _)| *n >= first_unwritten)
             .map(|(_, name)| name)
             .collect();
-        self.delete_all(Area::Destination, stale).await
+        self.delete_all(Area::Destination, stale).await?;
+        self.backend.sync_destination().await
     }
 
     /// `write_mode: overwrite`: finish an interrupted move of an earlier run,
     /// then start with an empty swap area.
     pub async fn begin_overwrite(&self) -> Result<(), FaucetError> {
-        self.backend.prepare(Area::Destination).await?;
         let wait = self.lock_timings().wait_max;
+        if let Some(owner) = self.acquire_execution(wait).await? {
+            return owner
+                .scope(async {
+                    self.backend.prepare(Area::Destination).await?;
+                    self.begin_locked(None).await
+                })
+                .await;
+        }
+        self.backend.prepare(Area::Destination).await?;
         let guard = match self.lock(Purpose::Commit, wait).await? {
             Acquired::Held(g) => Some(g),
             Acquired::Unsupported => None,
@@ -1205,8 +1430,16 @@ impl FileWriter {
     /// Publish the validated staged files, then remove stale output and staging.
     pub async fn commit_overwrite(&self) -> Result<(), FaucetError> {
         self.state.lock().await.check()?;
-        self.backend.settle().await?;
         let wait = self.lock_timings().wait_max;
+        if let Some(owner) = self.acquire_execution(wait).await? {
+            return owner
+                .scope(async {
+                    self.backend.settle().await?;
+                    self.commit_locked(None).await
+                })
+                .await;
+        }
+        self.backend.settle().await?;
         let guard = match self.lock(Purpose::Commit, wait).await? {
             Acquired::Held(g) => Some(g),
             Acquired::Unsupported => None,
@@ -1290,8 +1523,17 @@ impl FileWriter {
 
     /// Discard this run's staging or recover a commit with intact staging.
     pub async fn abort_overwrite(&self) -> Result<(), FaucetError> {
-        self.discard().await;
         let wait = self.lock_timings().abort_wait;
+        if self.local_output() {
+            let mut st = self.state.lock().await;
+            let owner = self.acquire_execution(wait).await?;
+            return execution_scope(owner.as_ref(), async {
+                self.discard_inner(&mut st).await;
+                self.abort_locked(None).await
+            })
+            .await;
+        }
+        self.discard().await;
         let guard = match self.lock(Purpose::Commit, wait).await? {
             Acquired::Held(g) => Some(g),
             Acquired::Unsupported => None,
@@ -1339,6 +1581,10 @@ impl FileWriter {
     /// Drop the open file's scratch files without publishing it.
     pub async fn discard(&self) {
         let mut st = self.state.lock().await;
+        self.discard_inner(&mut st).await;
+    }
+
+    async fn discard_inner(&self, st: &mut State) {
         if let Some(mut f) = st.current.take() {
             if let Some(s) = f.stream.take() {
                 s.abort().await;
@@ -1348,9 +1594,13 @@ impl FileWriter {
         if let Some(g) = st.append_hold.take() {
             g.release().await;
         }
+        if st.execution.take().is_some() {
+            st.interrupted = true;
+        }
     }
 
     async fn put_marker(&self, name: &str, body: &str) -> Result<(), FaucetError> {
+        self.verify_execution()?;
         let scratch = self.backend.scratch_path(Area::Swap, name);
         faucet_core::path_guard::check(&scratch)?;
         super::local::write_fresh(&scratch, body.as_bytes()).map_err(|e| {
@@ -1519,6 +1769,8 @@ impl FileWriter {
         moves.into_iter().collect::<Result<Vec<()>, _>>()?;
         verify(g).await?;
         fenced(g, self.delete_all(Area::Destination, stale)).await?;
+        verify(g).await?;
+        fenced(g, self.backend.sync_destination()).await?;
         if keep_ledger {
             verify(g).await?;
             fenced(g, self.backend.write_commit_record(&marker.seq.to_string())).await?;
@@ -1797,6 +2049,16 @@ async fn fenced<T>(
 }
 
 /// [`LockGuard::verify`] before a destructive phase; nothing without a lock.
+async fn execution_scope<T>(
+    owner: Option<&ExecutionFence>,
+    work: impl Future<Output = Result<T, FaucetError>>,
+) -> Result<T, FaucetError> {
+    match owner {
+        Some(owner) => owner.scope(work).await,
+        None => work.await,
+    }
+}
+
 async fn verify(g: Option<&LockGuard>) -> Result<(), FaucetError> {
     match g {
         Some(g) => g.verify().await,
