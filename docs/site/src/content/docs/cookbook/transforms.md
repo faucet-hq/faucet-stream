@@ -670,7 +670,7 @@ both name each fail the page, with the group and row named.
     keep_parent: true    # carry the record's non-array scalars onto every row
     on_empty: skip       # skip (CROSS JOIN) | one_row (LEFT JOIN … ON true)
     drop_arrays: true    # remove the source array fields after expansion
-    max_product: 10000   # fail loudly if a record's product exceeds this
+    max_product: 10000   # maximum output rows per input record and per page
 ```
 
 Expands one record into the **cartesian product of two or more of its sibling
@@ -684,8 +684,9 @@ that is present but not an array fails the record. This is a different shape fro
 (one array → N rows) and `unpivot` (wide → long), and the last per-record
 reshape that otherwise forced a connector (e.g. `ukg_pro`) onto the DuckDB SQL
 transform. An empty crossed array yields zero rows (`skip`) or a null-filled row
-(`one_row`); a record whose product would exceed `max_product` fails the run
-rather than risking OOM. Column-lineage is opaque (structure-changing). Needs the
+(`one_row`). `max_product` caps the output rows for both a single record and
+the entire input page. A page that would cross the cap fails before reaching the
+sink. Reduce the source batch size or increase the cap for larger pages. Column-lineage is opaque (structure-changing). Needs the
 `transform-cross-join` feature.
 
 ## Ordering rules of thumb

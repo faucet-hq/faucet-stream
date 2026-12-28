@@ -2,6 +2,7 @@
 //! `Ok(())` on pass or `Err(message)` on fail; the message is surfaced in the
 //! DLQ envelope or the abort error.
 
+use crate::fidelity::cmp_numbers;
 use crate::quality::compile::{CompiledRecordCheck, CompiledRecordKind};
 use crate::quality::config::{CompareOp, JsonType};
 use serde_json::Value;
@@ -103,35 +104,6 @@ pub fn evaluate_record_check(c: &CompiledRecordCheck, rec: &Value) -> Result<(),
             }
         }
     }
-}
-
-/// Order two JSON numbers without lossy `f64` conversion when both are
-/// integers. `serde_json::Number` may hold an `i64`, a `u64` (for magnitudes
-/// above `i64::MAX`), or an `f64`; converting an integer above 2^53 to `f64`
-/// rounds it, so a naive `as_f64()` comparison can decide the wrong ordering
-/// for large 64-bit integers. We compare integer operands exactly (handling
-/// the mixed signed/unsigned case) and only fall back to `f64` when at least
-/// one operand is genuinely a floating-point value. Returns `None` only when a
-/// float operand is non-finite (not representable for JSON numbers).
-fn cmp_numbers(a: &serde_json::Number, b: &serde_json::Number) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
-    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
-        return Some(x.cmp(&y));
-    }
-    if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
-        return Some(x.cmp(&y));
-    }
-    // Mixed integer signedness: an `i64`-only operand is negative (so it does
-    // not fit `u64`) while a `u64`-only operand exceeds `i64::MAX` — the
-    // negative is always the smaller of the two.
-    if a.as_i64().is_some() && b.as_u64().is_some() {
-        return Some(Ordering::Less);
-    }
-    if a.as_u64().is_some() && b.as_i64().is_some() {
-        return Some(Ordering::Greater);
-    }
-    // At least one operand is a float: lossy comparison is unavoidable here.
-    a.as_f64()?.partial_cmp(&b.as_f64()?)
 }
 
 /// JSON equality used by `compare` `eq`/`ne`. For two JSON numbers this is
@@ -289,6 +261,19 @@ fn json_type_matches(v: &Value, expected: JsonType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_numeric_ordering_and_membership_keep_integer_precision() {
+        let float = serde_json::json!(9007199254740992.0);
+        let integer = serde_json::json!(9007199254740993u64);
+        assert!(evaluate_compare(CompareOp::Gt, &integer, &float).is_ok());
+        assert!(evaluate_compare(CompareOp::Lt, &float, &integer).is_ok());
+        assert!(evaluate_compare(CompareOp::Ne, &integer, &float).is_ok());
+        let index = ValueSetIndex::new(&[float, serde_json::json!(-1.0)]);
+        assert!(!index.contains(&integer));
+        assert!(index.contains(&serde_json::json!(-1)));
+    }
+
     use crate::quality::compile::CompiledQuality;
     use crate::quality::config::{CompareOp, JsonType, OnFailure, QualitySpec, RecordCheck};
     use serde_json::json;

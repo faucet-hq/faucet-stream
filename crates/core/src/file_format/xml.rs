@@ -387,8 +387,11 @@ fn parse(
     let mut root_has_children = false;
     let mut root_nonempty = None;
     let mut root_matches = false;
+    let mut root_seen = false;
+    let mut doctype_seen = false;
 
     loop {
+        let position = reader.buffer_position();
         match reader
             .read_event()
             .map_err(|e| FaucetError::Source(format!("xml: {e}")))?
@@ -402,12 +405,12 @@ fn parse(
                 }
                 let name = local(e.name().as_ref());
                 let depth = names.len() + 1;
+                if depth == 1 && std::mem::replace(&mut root_seen, true) {
+                    return Err(FaucetError::Source(
+                        "xml: multiple document elements".into(),
+                    ));
+                }
                 if selector.is_some() {
-                    if depth == 1 && root_nonempty.is_some() {
-                        return Err(FaucetError::Source(
-                            "xml: multiple document elements".into(),
-                        ));
-                    }
                     root_has_children |= depth == 2;
                     if depth > 1 && selected_depth.is_none() && selector == Some(name.as_str()) {
                         selected_depth = Some(depth);
@@ -419,16 +422,33 @@ fn parse(
                 names.push(name);
             }
             Event::Text(t) => {
-                if let Some((_, text)) = top(&mut stack)? {
-                    text.push_str(&t.xml10_content());
+                let content = t.xml10_content();
+                if names.is_empty() {
+                    if !content.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
+                        return Err(FaucetError::Source(
+                            "xml: text outside the document element".into(),
+                        ));
+                    }
+                } else if let Some((_, text)) = top(&mut stack)? {
+                    text.push_str(&content);
                 }
             }
             Event::CData(t) => {
+                if names.is_empty() {
+                    return Err(FaucetError::Source(
+                        "xml: content outside the document element".into(),
+                    ));
+                }
                 if let Some((_, text)) = top(&mut stack)? {
                     text.push_str(&t.xml10_content());
                 }
             }
             Event::GeneralRef(r) => {
+                if names.is_empty() {
+                    return Err(FaucetError::Source(
+                        "xml: content outside the document element".into(),
+                    ));
+                }
                 let value = reference(&r)?;
                 if let Some((_, text)) = top(&mut stack)? {
                     text.push_str(&value);
@@ -462,8 +482,20 @@ fn parse(
                 }
             }
             Event::Decl(decl) => {
+                if position != 0 {
+                    return Err(FaucetError::Source(
+                        "xml: declaration must be at the start of the document".into(),
+                    ));
+                }
                 if let Some(encoding) = encoding {
                     check_encoding(&decl, encoding)?;
+                }
+            }
+            Event::DocType(_) => {
+                if root_seen || std::mem::replace(&mut doctype_seen, true) {
+                    return Err(FaucetError::Source(
+                        "xml: document type must occur once before the document element".into(),
+                    ));
                 }
             }
             _ => {}
@@ -474,20 +506,14 @@ fn parse(
             "xml: document ended inside <{open}> — the input is truncated or not closed"
         )));
     }
-    let Some(Some((root, outside_text))) = stack.pop() else {
+    if !root_seen {
+        return Err(FaucetError::Source("xml: missing document element".into()));
+    }
+    let Some(Some((root, _))) = stack.pop() else {
         return Err(unbalanced("document root closed twice"));
     };
     if let Some(selector) = selector {
-        let nonempty = root_nonempty
-            .ok_or_else(|| FaucetError::Source("xml: missing document element".into()))?;
-        if !outside_text
-            .trim_matches([' ', '\t', '\r', '\n'])
-            .is_empty()
-        {
-            return Err(FaucetError::Source(
-                "xml: text outside the document element".into(),
-            ));
-        }
+        let nonempty = root_nonempty.unwrap_or_default();
         if records.is_empty() && root_matches {
             let (document, _) = parse(text, encoding, None)?;
             records.extend(document.into_values());
@@ -668,6 +694,35 @@ mod tests {
         assert_eq!(
             decode(&xml, "row").expect("decode"),
             vec![json!({"id": "1"})]
+        );
+    }
+
+    #[test]
+    fn both_record_selectors_require_one_complete_document() {
+        for selector in ["record", "row"] {
+            for invalid in [
+                "<a><record/></a><b><row/></b>",
+                "outside<a/>",
+                "<a/>outside",
+                "<a/><![CDATA[ ]]>",
+                "<a/><!DOCTYPE a>",
+                "<!-- only -->",
+                "<a/><?xml version='1.0'?>",
+            ] {
+                assert!(
+                    decode(invalid.as_bytes(), selector).is_err(),
+                    "{selector}: {invalid}"
+                );
+            }
+            assert!(
+                decode(b"<!-- before --><a/> \n<!-- after -->", selector)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            decode(b"<a><wrapper><row><id>7</id></row></wrapper></a>", "row").unwrap(),
+            [json!({"id": "7"})]
         );
     }
 

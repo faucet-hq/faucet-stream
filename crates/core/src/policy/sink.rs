@@ -39,6 +39,7 @@ pub struct PolicySink {
     /// both rewrite, since its action is the one that reached the sink.
     later_masking: Option<Arc<CompiledMasking>>,
     dlq: Option<SinkFacts>,
+    dlq_masking: Option<Arc<CompiledMasking>>,
     /// The wrapped sink is a DLQ: records are envelopes, the payload is
     /// classified, and any violation fails the write (#870).
     envelopes: bool,
@@ -59,6 +60,7 @@ impl PolicySink {
             masking: None,
             later_masking: None,
             dlq: None,
+            dlq_masking: None,
             envelopes: false,
         }
     }
@@ -85,6 +87,11 @@ impl PolicySink {
     /// the run instead.
     pub fn with_dlq_destination(mut self, dlq: SinkFacts) -> Self {
         self.dlq = Some(dlq);
+        self
+    }
+
+    pub(crate) fn with_dlq_masking(mut self, masking: Arc<CompiledMasking>) -> Self {
+        self.dlq_masking = Some(masking);
         self
     }
 
@@ -153,7 +160,7 @@ impl PolicySink {
 
     /// Screen an exactly-once page, which commits whole: any violation fails it.
     fn screen_idempotent(&self, records: &[Value]) -> Result<(), FaucetError> {
-        match self.screen(records)?.first() {
+        match self.screen(records, false)?.first() {
             Some((_, v)) => Err(violation_error(
                 v,
                 format!("{v} (exactly-once pages cannot be partially quarantined)"),
@@ -164,7 +171,11 @@ impl PolicySink {
 
     /// Screen a page: `Ok(offending indexes with their first violation)` when
     /// every violated rule quarantines, `Err` when any asks to fail the run.
-    fn screen(&self, records: &[Value]) -> Result<Vec<(usize, Violation)>, FaucetError> {
+    fn screen(
+        &self,
+        records: &[Value],
+        preflight: bool,
+    ) -> Result<Vec<(usize, Violation)>, FaucetError> {
         let mut offending = Vec::new();
         let mut names = NameLabels::new();
         for (i, r) in records.iter().enumerate() {
@@ -185,23 +196,35 @@ impl PolicySink {
             if action == RuntimeAction::Quarantine
                 && let Some(dlq) = &self.dlq
             {
-                let at_dlq =
-                    super::evaluate::dlq_violations(&self.policy, dlq, &columns, &violations);
+                let at_dlq = if let Some(masking) = &self.dlq_masking {
+                    let payloads = crate::masking::apply_masking(vec![r.clone()], masking).records;
+                    let maskings = [masking.as_ref()]
+                        .into_iter()
+                        .chain(self.masking.as_deref())
+                        .collect::<Vec<_>>();
+                    let columns =
+                        classify_cached(&self.policy, &payloads[0], &maskings, &mut names);
+                    evaluate(&self.policy, dlq, &columns)
+                } else {
+                    evaluate(&self.policy, dlq, &columns)
+                };
                 if !at_dlq.is_empty() {
                     action = RuntimeAction::Fail;
                     violations = at_dlq;
                 }
             }
-            for v in &violations {
-                self.record_metric(v, action);
-                tracing::warn!(
-                    pipeline = %self.scope.pipeline,
-                    row = %self.scope.row,
-                    rule = %v.rule,
-                    column = %v.column,
-                    action = action.as_str(),
-                    "policy violation at run time: {v}"
-                );
+            if !preflight || action == RuntimeAction::Fail {
+                for v in &violations {
+                    self.record_metric(v, action);
+                    tracing::warn!(
+                        pipeline = %self.scope.pipeline,
+                        row = %self.scope.row,
+                        rule = %v.rule,
+                        column = %v.column,
+                        action = action.as_str(),
+                        "policy violation at run time: {v}"
+                    );
+                }
             }
             match action {
                 RuntimeAction::Fail => {
@@ -436,15 +459,39 @@ impl Sink for PolicySink {
     // Classification needs parsed rows, so the native byte path stays off;
     // everything else reaches the wrapped sink.
     crate::forward_sink!(inner; except
-        write_batch, write_batch_reported, write_governed, write_batch_partial,
+        admit_page, write_batch, write_batch_reported, write_governed, write_batch_partial,
         write_batch_idempotent, write_batch_idempotent_reported,
         write_batch_columnar, native_load_capabilities, load_native);
+
+    async fn admit_page(&self, records: &[Value]) -> Result<(), FaucetError> {
+        let offending = self.screen(records, true)?;
+        if offending.is_empty() {
+            return self.inner.admit_page(records).await;
+        }
+        let mut offending = offending.into_iter().peekable();
+        let kept: Vec<Value> = records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, record)| {
+                if offending.peek().is_some_and(|(index, _)| *index == i) {
+                    offending.next();
+                    None
+                } else {
+                    Some(record.clone())
+                }
+            })
+            .collect();
+        if kept.is_empty() {
+            return Ok(());
+        }
+        self.inner.admit_page(&kept).await
+    }
 
     async fn write_batch_reported(
         &self,
         records: &[Value],
     ) -> Result<crate::accounting::WriteReport, FaucetError> {
-        let offending = self.screen(records)?;
+        let offending = self.screen(records, false)?;
         if let Some((_, v)) = offending.first() {
             return Err(violation_error(
                 v,
@@ -458,7 +505,7 @@ impl Sink for PolicySink {
         &self,
         page: &crate::governance::GovernedPage<'_>,
     ) -> Result<crate::accounting::WriteReport, FaucetError> {
-        let offending = self.screen(page.records())?;
+        let offending = self.screen(page.records(), false)?;
         if let Some((_, v)) = offending.first() {
             return Err(violation_error(
                 v,
@@ -469,7 +516,7 @@ impl Sink for PolicySink {
     }
 
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
-        let offending = self.screen(records)?;
+        let offending = self.screen(records, false)?;
         if offending.is_empty() {
             return self.inner.write_batch(records).await;
         }
@@ -483,7 +530,7 @@ impl Sink for PolicySink {
     }
 
     async fn write_batch_partial(&self, records: &[Value]) -> Result<Vec<RowOutcome>, FaucetError> {
-        let offending = self.screen(records)?;
+        let offending = self.screen(records, false)?;
         if offending.is_empty() {
             return self.inner.write_batch_partial(records).await;
         }
@@ -548,7 +595,7 @@ impl Sink for PolicySink {
         batch: &arrow::array::RecordBatch,
     ) -> Result<usize, FaucetError> {
         let values = crate::columnar::record_batch_to_values(batch)?;
-        let offending = self.screen(&values)?;
+        let offending = self.screen(&values, false)?;
         if let Some((_, v)) = offending.first() {
             return Err(violation_error(
                 v,

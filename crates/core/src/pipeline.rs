@@ -2220,6 +2220,7 @@ where
                         apply_governance(page.records, &specs, &mut gov_state, sink).await?;
                     let quality_envelopes = gov.envelopes;
                     let governed = gov.records;
+                    let page_indices = gov.page_indices;
                     account.quarantined = quality_envelopes.len();
                     // A drift `fail` stops the run before anything from this
                     // page is written or bookmarked: only the page's quarantine
@@ -2473,7 +2474,7 @@ where
                                                         sink_name,
                                                         &envelope_pipeline,
                                                         &row,
-                                                        offset + j,
+                                                        crate::governance::apply::page_position(&page_indices, offset + j),
                                                     )
                                                 });
                                             }
@@ -2992,11 +2993,12 @@ mod tests {
 
     // ── Mock Sink ───────────────────────────────────────────────────────────
 
-    struct MockSink(std::sync::Mutex<Vec<Value>>);
+    #[derive(Clone)]
+    struct MockSink(Arc<std::sync::Mutex<Vec<Value>>>);
 
     impl MockSink {
         fn new() -> Self {
-            Self(std::sync::Mutex::new(Vec::new()))
+            Self(Arc::default())
         }
         fn written(&self) -> Vec<Value> {
             self.0.lock().unwrap().clone()
@@ -5886,6 +5888,164 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "policy")]
+    fn contact_policy(action: &str) -> crate::governance::Governance {
+        use crate::policy::{CompiledPolicy, PolicyScope, PolicySpec, SinkFacts};
+        let spec: PolicySpec = serde_json::from_value(json!({
+            "classifications": [
+                {"label": "contact", "fields": ["email"]},
+                {"label": "address", "value_detector": "email"}
+            ],
+            "rules": [
+                {"name": "main", "when": {"label": "contact", "sink_kind": ["main"]},
+                 "deny": true, "on_runtime": action},
+                {"name": "dlq_mask", "when": {"label": "contact", "sink_kind": ["dlq"]},
+                 "mask": ["redact"], "deny": true},
+                {"name": "dlq_address", "when": {"label": "address", "sink_kind": ["dlq"]},
+                 "deny": true}
+            ]
+        }))
+        .unwrap();
+        crate::governance::Governance::new().with_policy(crate::governance::PolicyGovernance::new(
+            Arc::new(CompiledPolicy::compile(&spec).unwrap()),
+            SinkFacts::new("main", "main", Default::default()),
+            PolicyScope {
+                pipeline: "p".into(),
+                row: "row".into(),
+            },
+        ))
+    }
+
+    #[cfg(feature = "policy")]
+    #[tokio::test]
+    async fn adaptive_policy_fail_refuses_every_chunk_before_write() {
+        for has_dlq in [false, true] {
+            let main = MockSink::new();
+            let dlq = Arc::new(MockSink::new());
+            let governance = contact_policy("fail");
+            let sink = governance.sink_builder().build(Box::new(main.clone()));
+            let store: Arc<dyn StateStore> = Arc::new(crate::MemoryStateStore::new());
+            let mut opts = RunStreamOptions::new()
+                .with_state(store.clone(), "k")
+                .with_adaptive(
+                    serde_json::from_value(json!({"enabled": true, "min": 1, "max": 1})).unwrap(),
+                );
+            if has_dlq {
+                opts = opts.with_dlq(DlqConfig::new(dlq.clone()));
+            }
+            let page = StreamPage {
+                records: vec![json!({"id": 1}), json!({"email": "record@example.com"})],
+                bookmark: Some(json!(2)),
+            };
+            let err = run_stream(futures::stream::iter([Ok(page)]), &sink, opts)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FaucetError::PolicyViolation { .. }));
+            assert!(main.written().is_empty());
+            assert!(dlq.written().is_empty());
+            assert_eq!(store.get("k").await.unwrap(), None);
+        }
+    }
+
+    #[cfg(feature = "policy")]
+    #[tokio::test]
+    async fn adaptive_dlq_uses_final_masking_and_only_charges_each_row_once() {
+        use crate::governance::DlqGovernance;
+        use crate::masking::{CompiledMasking, MaskingSpec};
+        let spec: MaskingSpec = serde_json::from_value(json!({
+            "rules": [{"match": {"fields": ["email"]}, "action": {"type": "redact"}}]
+        }))
+        .unwrap();
+        for limit in [2, 1] {
+            let main = MockSink::new();
+            let dlq = Arc::new(MockSink::new());
+            let governance = contact_policy("quarantine")
+                .with_dlq(
+                    DlqGovernance::new(DlqConfig::new(dlq.clone()))
+                        .with_facts(crate::policy::SinkFacts::new(
+                            "dlq",
+                            "dlq",
+                            Default::default(),
+                        ))
+                        .with_masking(Arc::new(CompiledMasking::compile(&spec).unwrap())),
+                )
+                .with_budget(crate::BudgetSpec {
+                    max_records: Some(limit),
+                    ..Default::default()
+                });
+            let sink = governance.sink_builder().build(Box::new(main.clone()));
+            let store: Arc<dyn StateStore> = Arc::new(crate::MemoryStateStore::new());
+            let opts = RunStreamOptions::new()
+                .with_state(store.clone(), "k")
+                .with_dlq(governance.dlq_config().unwrap())
+                .with_adaptive(
+                    serde_json::from_value(json!({"enabled": true, "min": 1, "max": 1})).unwrap(),
+                );
+            let page = StreamPage {
+                records: vec![json!({"email": "record@example.com"}), json!({"id": 2})],
+                bookmark: Some(json!(2)),
+            };
+            let result = run_stream(futures::stream::iter([Ok(page)]), &sink, opts).await;
+            assert_eq!(main.written(), vec![json!({"id": 2})]);
+            if limit == 2 {
+                assert_eq!(result.unwrap().records_written, 1);
+                let envelopes = dlq.written();
+                assert_eq!(envelopes.len(), 1);
+                assert_eq!(envelopes[0]["payload"]["email"], "***");
+                assert_eq!(store.get("k").await.unwrap(), Some(json!(2)));
+            } else {
+                assert!(matches!(result, Err(FaucetError::BudgetExceeded { .. })));
+                assert!(dlq.written().is_empty());
+                assert_eq!(store.get("k").await.unwrap(), None);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "quality", feature = "contract"))]
+    #[tokio::test]
+    async fn adaptive_sink_failures_keep_indexes_after_quality_and_contract_quarantine() {
+        use crate::quality::{CompiledQuality, OnFailure, QualitySpec, RecordCheck};
+        let quality = CompiledQuality::compile(&QualitySpec {
+            record: vec![RecordCheck::NotNull {
+                field: "id".into(),
+                treat_missing_as_null: true,
+                on_failure: OnFailure::Quarantine,
+            }],
+            batch: vec![],
+        })
+        .unwrap();
+        let dlq = Arc::new(MockSink::new());
+        let opts = RunStreamOptions::new()
+            .with_dlq(DlqConfig::new(dlq.clone()))
+            .with_quality(Arc::new(quality))
+            .with_contract(compiled_contract("quarantine"))
+            .with_adaptive(
+                serde_json::from_value(json!({"enabled": true, "min": 1, "max": 1})).unwrap(),
+            );
+        let page = StreamPage {
+            records: vec![
+                json!({"id": null}),
+                json!({"id": 1}),
+                json!({"id": "bad"}),
+                json!({"id": 3}),
+            ],
+            bookmark: None,
+        };
+        run_stream(
+            futures::stream::iter([Ok(page)]),
+            &PartialSink::new(vec![0]),
+            opts,
+        )
+        .await
+        .unwrap();
+        let indexes: Vec<_> = dlq
+            .written()
+            .iter()
+            .map(|r| r["record_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(indexes, [0, 2, 1, 3]);
+    }
+
     #[tokio::test]
     async fn adaptive_reslices_non_dlq_page_into_subbatches() {
         use crate::adaptive::AdaptiveBatchConfig;
@@ -7444,13 +7604,13 @@ mod tests {
         ];
         // page_indices offset by 10 to prove the envelope carries the TRUE page
         // index, not the survivor-relative one (#321 L6).
-        let page_indices = vec![10, 11, 12, 13];
+        let mut page_indices = Some(vec![10, 11, 12, 13]);
         let (kept, env) = quarantine_drift_rows(
             &diff,
             &json!({}),
             crate::ColumnMatching::Exact,
             records,
-            &page_indices,
+            &mut page_indices,
             "sink",
             "pl",
             "",
@@ -7467,6 +7627,7 @@ mod tests {
             2,
             "the row whose value needs the widening + the missing-required row"
         );
+        assert_eq!(page_indices, Some(vec![11, 12]));
         // The quarantined rows are at page positions 10 and 13.
         let indices: Vec<i64> = env
             .iter()

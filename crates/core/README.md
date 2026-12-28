@@ -816,6 +816,9 @@ let result = Pipeline::new(&source, &sink)
     .await?;
 ```
 
+The `cross_join` transform uses `max_product` as both a per-record and a
+per-page output row limit.
+
 ## Data contracts
 
 A `contract:` block (the `contract` Cargo feature) declares a **versioned
@@ -827,6 +830,9 @@ nothing from the page), `quarantine` (route breaching records to the DLQ,
 write the rest), or `warn` (log + count, write everything). Compilation is
 fail-fast: a malformed contract (bad regex, duplicate fields, constraints on
 the wrong type) is a `Config` error at load time.
+
+With schema drift set to `ignore`, a page fails if destination column
+projection would remove a required contract field.
 
 ```yaml
 contract:
