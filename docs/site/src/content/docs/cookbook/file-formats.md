@@ -176,9 +176,7 @@ rather than being rounded. Write such values as JSON strings.
 
 ## Streaming and memory
 
-Only `json_lines` can be built a record at a time. Every other format has a
-header, a document element, a container index, or a pair of brackets, so its
-records are **buffered and encoded together**:
+The file formats use different units for buffering, decoding and writing:
 
 - On the **sink** side the records accumulate to the same `max_records_per_file`
   / `max_bytes_per_file` caps that size a JSON Lines object, then the whole
@@ -188,6 +186,10 @@ records are **buffered and encoded together**:
   before their records are chunked into pages, the same way `json_array`
   already was. The object-store sources read `csv` whole too; the `file`
   source streams it row by row.
+- Remote Avro and ORC sources fetch one complete object before decoding it
+  into chunks. For row streams, `max_decoded_bytes` applies to each decoder
+  chunk and each assembled page. Buffered row reads and row streams with
+  `batch_size: 0` apply it to the whole object.
 
 `xlsx` is the strictest case: a workbook is a zip container whose directory sits
 at the end, so it cannot be decoded incrementally in either direction. Size
@@ -392,6 +394,12 @@ an `avro → parquet` run moves typed batches end to end, with no JSON records
 in between, and Avro decimals and timestamps land in Parquet as
 `DECIMAL` and `TIMESTAMP` columns. Build with `arrow` (ORC turns it on).
 
+Avro applies `max_decoded_bytes` to decoded records before Arrow conversion.
+ORC applies it to the projected buffers of each Arrow batch. With
+`batch_size: 0`, Avro produces one batch per file and ORC uses the decoder's
+natural batches. The ORC reader may allocate stripe buffers before this limit
+is checked.
+
 ## The local file source
 
 The `file` source reads local files with everything above. It takes a file, a
@@ -566,9 +574,26 @@ overwrite each other's parts and the last to finish prunes the rest.
 ### Run it locally
 
 ```bash
-faucet run cli/examples/rest_to_file.yaml        # REST API → ./out/posts/<date>/posts-00001.jsonl …
-faucet run cli/examples/file_to_jsonl.yaml       # and read files back in the next pipeline
+cd cli/examples
+faucet run rest_to_file.yaml --clock 2026-01-01
+faucet run rest_files_readback.yaml --clock 2026-01-01
 ```
+
+The first command publishes JSON Lines parts under `out/posts/2026-01-01`.
+The second reads those finished parts and writes `out/posts-readback.jsonl`.
+Use the same clock for both commands so they address the same directory.
+
+The incremental inbox example has its own input directory and bookmark.
+You can seed it with a shipped CSV fixture:
+
+```bash
+mkdir -p inbox
+cp -p data/orders.csv inbox/orders.csv
+faucet run file_to_jsonl.yaml
+```
+
+It appends records from eligible files to `out/inbox.jsonl`. It waits for each
+file's modification age to reach 30 seconds before reading it.
 
 ## Parquet is separate on purpose
 

@@ -168,7 +168,7 @@ fn parse_yaml(text: &str, path: &Path) -> CliResult<crate::yaml::Value> {
 }
 
 fn parse_json(text: &str, path: &Path) -> CliResult<JsonValue> {
-    serde_json::from_str(text).map_err(|error| CliError::ParseConfig {
+    crate::json_document::parse(text).map_err(|error| CliError::ParseConfig {
         path: path.to_path_buf(),
         message: error.to_string(),
     })
@@ -637,6 +637,28 @@ mod tests {
             compose(&a, None).unwrap_err(),
             CliError::CompositionCycle { .. }
         ));
+    }
+
+    #[test]
+    fn json_composition_rejects_duplicates_within_each_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = write(dir.path(), "base.json", r#"{"pipeline":{},"name":"base"}"#);
+        let child = write(
+            dir.path(),
+            "child.json",
+            r#"{"extends":"base.json","name":"child"}"#,
+        );
+        let composed = compose(&child, None).unwrap();
+        let value: JsonValue = serde_json::from_str(&composed).unwrap();
+        assert_eq!(value["name"], "child");
+
+        std::fs::write(&base, r#"{"pipeline":{},"name":"base","name":"other"}"#).unwrap();
+        assert!(matches!(compose(&child, None).unwrap_err(),
+            CliError::ParseConfig { path, message }
+                if path == base && message == "duplicate JSON object key"));
+        assert!(matches!(compose_preview(&base, None).unwrap_err(),
+            CliError::ParseConfig { path, message }
+                if path == base && message == "duplicate JSON object key"));
     }
 
     #[test]

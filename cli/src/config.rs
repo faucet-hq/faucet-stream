@@ -1557,7 +1557,7 @@ fn resolve_document(text: &str, path: &Path, inputs: &RunInputs) -> CliResult<Pi
         Some("yaml" | "yml") => {
             crate::yaml::from_str(text).map_err(|e| raw_error(e.to_string()))?
         }
-        Some("json") => serde_json::from_str(text).map_err(|e| raw_error(e.to_string()))?,
+        Some("json") => crate::json_document::parse(text).map_err(|e| raw_error(e.to_string()))?,
         _ => {
             return Err(CliError::UnknownExtension {
                 path: path.to_path_buf(),
@@ -1724,7 +1724,15 @@ impl PipelineConfig {
         // Deprecated spellings are visible only in the raw document (#670).
         let raw: Option<serde_json::Value> = match ext.as_deref() {
             Some("yaml" | "yml") => crate::yaml::from_str(text).ok(),
-            Some("json") => serde_json::from_str(text).ok(),
+            Some("json") => match crate::json_document::parse(text) {
+                Err(error @ crate::json_document::Error::DuplicateKey) => {
+                    return Err(CliError::ParseConfig {
+                        path: path.to_path_buf(),
+                        message: error.to_string(),
+                    });
+                }
+                other => other.ok(),
+            },
             _ => None,
         };
         if let Some(raw) = &raw {
@@ -1847,6 +1855,26 @@ pub fn parse_with_extension(text: &str, ext: &str) -> CliResult<PipelineConfig> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn json_config_loaders_reject_duplicate_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("duplicate.json");
+        let text =
+            r#"{"pipeline":{"source":{"type":"file","config":{"path":"one","path":"two"}}}}"#;
+        std::fs::write(&path, text).unwrap();
+
+        for error in [
+            PipelineConfig::from_path(&path, None).unwrap_err(),
+            PipelineConfig::from_text_with(text, &path, &RunInputs::default()).unwrap_err(),
+            PipelineConfig::from_text(text, &path).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, CliError::ParseConfig { path: origin, message }
+                if origin == path && message == "duplicate JSON object key")
+            );
+        }
+    }
 
     #[tokio::test]
     async fn resolved_json_type_errors_name_the_origin_and_field() {

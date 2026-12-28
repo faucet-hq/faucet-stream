@@ -1732,6 +1732,8 @@ FAUCET_SINK_FILE_PATH=./issues.jsonl \
   faucet run --from-env
 ```
 
+JSON pipeline documents and JSON objects supplied for connector, state, or transform fields must have unique keys within each object.
+
 Supply each field through one variable in its scope. For example, `FAUCET_SOURCE_REST_AUTH` and `FAUCET_SOURCE_REST_AUTH_JSON` conflict, as do `FAUCET_SOURCE_REST_AUTH_JSON` and `FAUCET_SOURCE_REST_auth_json`. The error shows the variable names and omits their values.
 
 ### Loading a `.env` file first

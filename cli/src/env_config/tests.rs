@@ -275,6 +275,33 @@ fn extract_scope_rejects_invalid_json_suffix() {
 }
 
 #[test]
+fn extract_scope_rejects_duplicate_json_keys_in_both_encodings() {
+    for var in [
+        "FAUCET_SOURCE_REST_OPTIONS",
+        "FAUCET_SOURCE_REST_OPTIONS_JSON",
+    ] {
+        let input = r#"{"items":[{"sample-private-key":1,"sample-private-key":2}]}"#;
+        let err = extract_scope(&env(&[(var, input)]), "FAUCET_SOURCE_REST_").unwrap_err();
+        assert!(
+            matches!(&err, CliError::InvalidEnvJson { var: found, message }
+            if found == var && message == "duplicate JSON object key")
+        );
+        assert!(!err.to_string().contains("sample-private-key"));
+    }
+}
+
+#[test]
+fn extract_scope_keeps_the_plain_text_fallback_for_malformed_json() {
+    let text = r#"{"x":1,"x":2} plain text"#;
+    let values = extract_scope(
+        &env(&[("FAUCET_SOURCE_REST_OPTIONS", text)]),
+        "FAUCET_SOURCE_REST_",
+    )
+    .unwrap();
+    assert_eq!(values["options"], text);
+}
+
+#[test]
 fn extract_scope_conflict_scalar_then_json() {
     let e = env(&[
         ("FAUCET_SOURCE_REST_AUTH", "bearer"),

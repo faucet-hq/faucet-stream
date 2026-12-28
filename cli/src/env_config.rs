@@ -52,13 +52,15 @@ fn config_fields<'a>(
 
     let mut object = Map::new();
     for (field, (key, value, is_json)) in fields {
-        let parsed = if is_json {
-            serde_json::from_str(value).map_err(|e| CliError::InvalidEnvJson {
-                var: key.clone(),
-                message: e.to_string(),
-            })?
-        } else {
-            coerce_scalar(value)
+        let parsed = match crate::json_document::parse(value) {
+            Ok(parsed) => parsed,
+            Err(crate::json_document::Error::Json(_)) if !is_json => Value::String(value.clone()),
+            Err(error) => {
+                return Err(CliError::InvalidEnvJson {
+                    var: key.clone(),
+                    message: error.to_string(),
+                });
+            }
         };
         object.insert(field, parsed);
     }

@@ -30,6 +30,7 @@ crates/
   interop-tests/              — unpublished: tests that need two connectors (round trips, fidelity)
 faucet-stream/                — umbrella crate with feature-gated re-exports
 cli/                          — faucet-cli: `faucet` binary, YAML/JSON pipeline runner
+  src/json_document.rs        — duplicate-key checks for pipeline JSON and environment config values
   src/serve/feeds/            — feeds for `faucet serve`: ingest, the delivery scheduler, the stores and the management rules (`src/commands/feed.rs` is the `faucet feed` command)
   examples/                   — ready-to-run pipeline YAMLs
   tests/schema_quality.rs     — the schema quality gate over every `faucet schema` target, and the snapshot checks
