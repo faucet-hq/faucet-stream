@@ -621,15 +621,20 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for LineCapped<R> {
         let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         if let std::task::Poll::Ready(Ok(())) = &polled {
             let fresh = &buf.filled()[before..];
-            self.since_newline = match fresh.iter().rposition(|b| *b == b'\n') {
-                Some(i) => (fresh.len() - i - 1) as u64,
-                None => self.since_newline.saturating_add(fresh.len() as u64),
-            };
-            if self.since_newline > self.max {
-                return std::task::Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    LineTooLong { max: self.max },
-                )));
+            for segment in fresh.split_inclusive(|b| *b == b'\n') {
+                let terminated = segment.ends_with(b"\n");
+                let bytes = segment.len() - usize::from(terminated);
+                self.since_newline = self.since_newline.saturating_add(bytes as u64);
+                if self.since_newline > self.max {
+                    buf.set_filled(before);
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        LineTooLong { max: self.max },
+                    )));
+                }
+                if terminated {
+                    self.since_newline = 0;
+                }
             }
         }
         polled
@@ -1080,6 +1085,37 @@ mod tests {
             Some(LineTooLong { max: 64 }),
             "the cap is readable from the error"
         );
+    }
+
+    #[tokio::test]
+    async fn line_capped_checks_terminated_lines_even_with_later_lines_in_the_read() {
+        use tokio::io::AsyncReadExt as _;
+        let mut out = Vec::new();
+        let body = b"abcd\n\nabcd";
+        line_capped(&body[..], 4)
+            .read_to_end(&mut out)
+            .await
+            .unwrap();
+        assert_eq!(out, body);
+
+        for (first, second) in [
+            (&b""[..], &b"x\nabcde\ny\n"[..]),
+            (&b"ab"[..], &b"cde\ny\n"[..]),
+        ] {
+            let mut out = Vec::new();
+            let error = line_capped(first.chain(second), 4)
+                .read_to_end(&mut out)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(
+                error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<LineTooLong>()),
+                Some(&LineTooLong { max: 4 })
+            );
+            assert_eq!(out, first);
+        }
     }
 
     #[tokio::test]
