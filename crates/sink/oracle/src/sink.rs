@@ -676,7 +676,7 @@ impl Inner {
                 self.config.write.write_mode.as_str()
             )));
         }
-        Ok(faucet_core::write_mode::plan_writes_typed_ordered_with(
+        Ok(faucet_core::write_mode::plan_writes_runs_with(
             records,
             spec,
             faucet_core::write_mode::text_fold_exact,
@@ -914,7 +914,7 @@ impl OracleDriver {
                 let (records, spec) = i.fold_page(&conn, &records)?;
                 if i.is_keyed() {
                     let failed = faucet_core::key_failures(&records, &spec);
-                    let plans = faucet_core::write_mode::plan_writes_typed_ordered_with(
+                    let plans = faucet_core::write_mode::plan_writes_runs_with(
                         &records,
                         &spec,
                         faucet_core::write_mode::text_fold_exact,

@@ -644,7 +644,7 @@ impl DatabricksDriver {
         cols: &[TableColumn],
         eo: Option<(&str, u64)>,
     ) -> Result<(), FaucetError> {
-        let plans = faucet_core::write_mode::plan_writes_typed_ordered_with(
+        let plans = faucet_core::write_mode::plan_writes_runs_with(
             records,
             &self.config.write,
             faucet_core::write_mode::text_fold_exact,
@@ -1257,7 +1257,7 @@ mod tests {
             serde_json::json!({"id": 3, "a": 9}),
             serde_json::json!({"id": 3, "op": "d"}),
         ];
-        let plans = faucet_core::write_mode::plan_writes_typed_ordered_with(
+        let plans = faucet_core::write_mode::plan_writes_runs_with(
             &page,
             &spec,
             faucet_core::write_mode::text_fold_exact,

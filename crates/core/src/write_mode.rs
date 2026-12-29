@@ -456,6 +456,26 @@ pub fn plan_writes_typed_ordered_with(
         .collect()
 }
 
+/// The plans of a keyed page for a destination that applies one plan as upserts
+/// then deletes: a single [`plan_writes`] plan when no two keys may be equal to
+/// the database (order between the operations is then immaterial, and one
+/// statement per kind is cheapest), else the ordered runs of
+/// [`plan_writes_typed_ordered_with`].
+pub fn plan_writes_runs_with(page: &[Value], spec: &WriteSpec, fold: TextFold) -> Vec<WritePlan> {
+    if page_has_colliding_keys_with(page, spec, fold) {
+        plan_writes_typed_ordered_with(page, spec, fold)
+    } else {
+        let mut plan = plan_writes(page, spec);
+        plan.failed.clear();
+        vec![plan]
+    }
+}
+
+/// [`plan_writes_runs_with`] under the ASCII case/trailing-space fold.
+pub fn plan_writes_runs(page: &[Value], spec: &WriteSpec) -> Vec<WritePlan> {
+    plan_writes_runs_with(page, spec, text_fold_ascii_ci)
+}
+
 /// How a destination compares key text: maps text to a form that is equal for
 /// every pair the database treats as equal (it may also equate more).
 pub type TextFold = fn(&str) -> String;

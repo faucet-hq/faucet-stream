@@ -60,6 +60,7 @@ fn build_merge_source(columns: &[FieldSpec], key: &[String], payload_param: &str
 /// A matched row keeps its current value for every column the record does not
 /// carry: assigning every table column nulled enrichment columns, columns a
 /// transform dropped, and anything a partial (CDC) image left out (SQL-11).
+#[cfg(test)]
 pub(crate) fn build_merge_upsert(
     columns: &[FieldSpec],
     key: &[String],
@@ -121,6 +122,7 @@ pub(crate) fn build_merge_upsert_with(
 /// Keyed `DELETE` via a semi-join over the `@deletes` payload (an array of
 /// `{key_col: value, …}` objects). Key columns are typed via `column_expr` so
 /// an INT64 key compares as INT64, not STRING.
+#[cfg(test)]
 pub(crate) fn build_delete_by_keys(
     columns: &[FieldSpec],
     key: &[String],
@@ -168,6 +170,7 @@ fn wrap_transaction(stmts: &[String]) -> String {
 }
 
 /// `BEGIN; [MERGE upsert]; [DELETE]; COMMIT;` — the at-least-once upsert/delete path.
+#[cfg(test)]
 pub(crate) fn build_upsert_transaction_sql(
     columns: &[FieldSpec],
     key: &[String],
@@ -189,6 +192,7 @@ pub(crate) fn build_upsert_transaction_sql(
 
 /// As [`build_upsert_transaction_sql`] but with the watermark `MERGE` appended
 /// inside the same transaction — the exactly-once + upsert composition.
+#[cfg(test)]
 pub(crate) fn build_upsert_idempotent_sql(
     columns: &[FieldSpec],
     key: &[String],

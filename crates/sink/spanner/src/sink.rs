@@ -862,7 +862,7 @@ impl SpannerDriver {
         }
         // Mutations of one commit apply in list order, so the list follows the
         // page's ordered runs (R59/R60).
-        let plans = faucet_core::write_mode::plan_writes_typed_ordered_with(
+        let plans = faucet_core::write_mode::plan_writes_runs_with(
             &records,
             &spec,
             faucet_core::write_mode::text_fold_exact,
@@ -1608,7 +1608,7 @@ impl SpannerDriver {
         } else {
             validate_key_matches_pk(&self.config.write.key, &meta.pk, table)?;
             let plan_failed = faucet_core::key_failures(records, &spec);
-            let plans = faucet_core::write_mode::plan_writes_typed_ordered_with(
+            let plans = faucet_core::write_mode::plan_writes_runs_with(
                 records,
                 &spec,
                 faucet_core::write_mode::text_fold_exact,

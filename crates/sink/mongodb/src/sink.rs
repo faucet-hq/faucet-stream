@@ -1160,8 +1160,7 @@ impl MongoDriver {
     /// and a later upsert of one document apply in page order (R59/R60).
     async fn apply_runs(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let mut applied = 0;
-        for plan in faucet_core::write_mode::plan_writes_typed_ordered(records, &self.config.write)
-        {
+        for plan in faucet_core::write_mode::plan_writes_runs(records, &self.config.write) {
             applied += self.apply_plan(&plan).await?;
         }
         Ok(applied)
@@ -1928,10 +1927,9 @@ impl MongoDriver {
                         // Ordered runs: keys a collection collation may equate
                         // apply in page order (R59/R60).
                         let mut ops = Vec::new();
-                        for plan in faucet_core::write_mode::plan_writes_typed_ordered(
-                            records,
-                            &self.config.write,
-                        ) {
+                        for plan in
+                            faucet_core::write_mode::plan_writes_runs(records, &self.config.write)
+                        {
                             ops.extend(self.build_plan_ops(&plan)?);
                         }
                         PreparedWrite::Planned(ops)

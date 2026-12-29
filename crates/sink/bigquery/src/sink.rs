@@ -2800,7 +2800,7 @@ impl BigQueryDriver {
         records: &[Value],
         token: Option<(&str, &str)>,
     ) -> Result<usize, FaucetError> {
-        let plans = faucet_core::write_mode::plan_writes_typed_ordered_with(
+        let plans = faucet_core::write_mode::plan_writes_runs_with(
             records,
             &self.config.write,
             faucet_core::write_mode::text_fold_exact,
