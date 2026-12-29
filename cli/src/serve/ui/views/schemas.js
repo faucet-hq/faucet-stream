@@ -195,16 +195,21 @@ export async function renderSchemas(host, params) {
       schema = null;
       L.detail.__html = "";
       L.detail.innerHTML = v(html`<span class="skel t"></span><span class="skel w30"></span>${skelCards(3)}`);
+      let got;
       try {
-        schema = await api(`/v1/schemas/${encodeURIComponent(state.kind)}/${encodeURIComponent(state.name)}`);
+        got = await api(`/v1/schemas/${encodeURIComponent(state.kind)}/${encodeURIComponent(state.name)}`);
       } catch (e) {
         if (schemaKey !== key) return;
         L.detail.innerHTML = v(e.status === 404 ? empty(`No ${KIND_LABEL[state.kind] || state.kind} named “${state.name}”`, "It is not compiled into this server.", { icon: "schema", btns: btn("All schemas", { href: href.schemas() }) }) : errorAlert(`the ${state.name} schema`, e));
         L.detail.querySelector("[data-retry]")?.addEventListener("click", () => { schemaKey = ""; renderDetail(); });
         return;
       }
+      // A response for a connector no longer selected never reaches the
+      // shared schema the detail renders from.
       if (schemaKey !== key) return;
+      schema = got;
     }
+    if (!schema) return; // still loading: the skeleton stays
     patch(L.detail, connectorDetail());
   }
 

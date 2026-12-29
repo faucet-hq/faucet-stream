@@ -436,6 +436,7 @@ schedules:
       tenants: s && Array.isArray(s.tenants) ? [...s.tenants] : [],
       pool: s ? (s.run || {}).pool || "" : "",
       timeout: s && (s.run || {}).timeout_secs ? `${Math.round((s.run || {}).timeout_secs / 60)}m` : "",
+      timeoutShown: s && (s.run || {}).timeout_secs ? `${Math.round((s.run || {}).timeout_secs / 60)}m` : "",
       labels: s ? Object.entries((s.run || {}).labels || {}).map(([k, v]) => `${k}=${v}`).join(", ") : "",
       preview: null,
       tried: false,
@@ -548,6 +549,15 @@ schedules:
       if (form.sinkVersion && form.sinkVersion !== "stable") spec.template.sink_version = form.sinkVersion;
     }
     if (form.overlay) spec.template.overlay = form.overlay;
+    // An edit replaces the whole stored spec, so every field this form does
+    // not show is carried over from it unchanged.
+    const orig = form.edit ? form.orig : null;
+    const origRun = (orig && orig.run) || {};
+    if (orig) {
+      spec.catch_up = orig.catch_up !== false;
+      if (orig.paused) spec.paused = true;
+      if (form.overlay && form.overlay === orig.template.overlay && orig.template.overlay_version) spec.template.overlay_version = orig.template.overlay_version;
+    }
     const params = {};
     for (const [k, p] of Object.entries(form.declared || {})) {
       const val = form.params[k];
@@ -561,16 +571,26 @@ schedules:
       else if (form.runFor === "selected" && form.tenants.length) spec.tenants = form.tenants;
     }
     const run = {};
+    if (origRun.name) run.name = origRun.name;
     if (form.pool.trim()) run.pool = form.pool.trim();
     const m = /^\s*(\d+)\s*([smh]?)\s*$/.exec(form.timeout);
-    if (m) run.timeout_secs = Number(m[1]) * ({ s: 1, m: 60, h: 3600, "": 60 }[m[2]]);
+    // The field shows the timeout rounded to minutes: an untouched field
+    // keeps the stored value exactly.
+    if (orig && origRun.timeout_secs && form.timeout === form.timeoutShown) run.timeout_secs = origRun.timeout_secs;
+    else if (m) run.timeout_secs = Number(m[1]) * ({ s: 1, m: 60, h: 3600, "": 60 }[m[2]]);
     const labels = {};
     for (const pair of form.labels.split(",").map((x) => x.trim()).filter(Boolean)) {
       const [k, ...rest] = pair.split("=");
       if (k && rest.length) labels[k.trim()] = rest.join("=").trim();
     }
     if (Object.keys(labels).length) run.labels = labels;
-    if (form.streams && form.picked) run.selection = { select: [...form.picked] };
+    // Only the picked streams are edited here; exclusions, tags and the rest
+    // of a stored selection stay as they were.
+    const sameTarget = !!orig && form.template === orig.template.id;
+    const kept = sameTarget && origRun.selection ? { ...origRun.selection } : null;
+    const writePicked = !sameTarget || form.pickedTouched || !!(kept && kept.select && kept.select.length);
+    if (form.streams && form.picked && writePicked) run.selection = { ...(kept || {}), select: [...form.picked] };
+    else if (kept) run.selection = kept;
     if (Object.keys(run).length) spec.run = run;
     return spec;
   }
@@ -858,7 +878,7 @@ schedules:
     else if (n === "f-sinkv") { form.sinkVersion = t.value; loadDeclared(); }
     else if (n === "f-overlay") { form.overlay = t.value; loadDeclared(); }
     else if (n === "f-tz") { form.timezone = t.value; schedulePreview(); }
-    else if (n.startsWith("s:")) { if (!form.picked) form.picked = new Set(); if (t.checked) form.picked.add(n.slice(2)); else form.picked.delete(n.slice(2)); }
+    else if (n.startsWith("s:")) { form.pickedTouched = true; if (!form.picked) form.picked = new Set(); if (t.checked) form.picked.add(n.slice(2)); else form.picked.delete(n.slice(2)); }
     else if (n.startsWith("p:") && t.tagName === "SELECT") form.params[n.slice(2)] = t.value;
     else if (n === "f-addtenant" && t.value.trim()) { const id = t.value.trim(); if (!form.tenants.includes(id)) form.tenants.push(id); }
     else if (n === "f-vtext") loadDeclared();

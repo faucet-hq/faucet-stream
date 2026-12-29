@@ -143,6 +143,7 @@ export async function renderAudit(host, params) {
     if (!entries || !entries.length || loadingMore) return;
     loadingMore = true;
     renderList();
+    const key = filterKey();
     const last = entries[entries.length - 1];
     let r;
     try {
@@ -156,6 +157,9 @@ export async function renderAudit(host, params) {
       try { r = await api(`/v1/audit?${p}`); } catch { r = null; }
     }
     loadingMore = false;
+    // A page asked for under another filter must not join this list or move
+    // its cursor.
+    if (key !== filterKey() || !entries) { renderList(); return; }
     if (r) {
       const seen = new Set(entries.map((e) => e.id));
       const add = (r.entries || []).filter((e) => !seen.has(e.id));

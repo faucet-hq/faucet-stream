@@ -99,9 +99,20 @@ function initials(name) {
   const parts = String(name || "?").split(/[^A-Za-z0-9]+/).filter(Boolean);
   return (parts.length > 1 ? parts[0][0] + parts[1][0] : (parts[0] || "?").slice(0, 2)).toUpperCase();
 }
-const quorumLabel = (c) => {
+/** Schedule and feed changes need each approval rule met by its own
+ *  approvers (the server checks per rule), so a total of votes says nothing
+ *  about what is left. */
+const perRule = (c) => c.kind === "schedule" || c.kind === "feed";
+/** Approvals still needed, or null when only per-rule approvers can tell. */
+function votesLeft(c) {
   const left = (c.required_approvals || 1) - (c.approvals || []).length;
-  return left <= 1 ? (c.kind === "run" ? "Approve and run" : "Approve and apply") : "Approve";
+  if (perRule(c) && left <= 0) return null;
+  return Math.max(left, 1);
+}
+const approvedState = (c) => (c.deferred ? "waiting to retry" : "executing");
+const quorumLabel = (c) => {
+  const left = votesLeft(c);
+  return left === 1 && !perRule(c) ? (c.kind === "run" ? "Approve and run" : "Approve and apply") : "Approve";
 };
 
 /** The plan as diff lines, plus a verdict for the card's footnote. */
@@ -126,6 +137,37 @@ function planDiff(c) {
   } else if (isPolicy(c)) {
     lines.push(...foldDiff(s.diff || []));
     return { lines, note: policyImpactNote(c) };
+  } else if (c.kind === "schedule") {
+    // The schedule's own plan: what the cron, template and run settings
+    // become (rows[0] is the schedule row `plan` stored).
+    const p = c.payload || {};
+    const r = (plan.rows || [])[0] || {};
+    const label = `schedule: ${p.tenant ? `${p.tenant}/` : ""}${p.name || r.schedule || "?"}`;
+    const action = p.action || r.action;
+    if (action === "delete") {
+      lines.push(["-", label]);
+      return { lines, note: "Its future ticks stop; runs it already started are unaffected." };
+    }
+    const tpl = r.template ? `${r.template.id}${r.template.version != null ? ` @ ${/^\d+$/.test(String(r.template.version)) ? `pin v${r.template.version}` : r.template.version}` : " @ stable"}` : "";
+    if (action === "create") {
+      lines.push(["+", label]);
+      if (r.cron) lines.push(["+", `cron: ${r.cron}${r.timezone ? ` (${r.timezone})` : ""}`]);
+      if (tpl) lines.push(["+", `template: ${tpl}`]);
+      if (r.overlap) lines.push(["+", `overlap: ${r.overlap}`]);
+      if (r.catch_up != null) lines.push(["+", `catch_up: ${r.catch_up}`]);
+      if (r.tenants) lines.push(["+", `tenants: ${Array.isArray(r.tenants) ? r.tenants.join(", ") : r.tenants}`]);
+    } else {
+      lines.push([" ", label]);
+      for (const d of r.diff || []) {
+        const i = d.indexOf(" → ");
+        const k = d.slice(0, d.indexOf(": ") + 2);
+        if (i < 0) { lines.push([" ", d]); continue; }
+        lines.push(["-", d.slice(0, i)]);
+        lines.push(["+", k + d.slice(i + 3)]);
+      }
+      if (!(r.diff || []).length) lines.push([" ", "  no field changes"]);
+    }
+    return { lines, note: "" };
   } else if (c.kind === "feed") {
     const p = c.payload || {};
     const spec = p.spec || {};
@@ -202,7 +244,7 @@ export async function renderChanges(host, params) {
       facts = [KIND[c.kind] || c.kind, wm.length ? `write_mode ${wm.join(", ")}` : "", c.kind === "run" && s.rows > 1 ? `${fmtInt(s.rows)} rows` : "", `${n} of ${c.required_approvals}${c.required_approvals === 1 ? "" : " approvals"}`, `by ${c.requester}`];
     } else {
       const why = c.status === "rejected" && c.rejection ? c.rejection.reason : c.error ? c.error.split("\n")[0] : n ? `approved by ${c.approvals.map((a) => a.principal).join(", ")}` : c.status === "expired" ? "nobody approved in time" : "";
-      facts = [c.status === "approved" ? "executing" : c.status, why];
+      facts = [c.status === "approved" ? approvedState(c) : c.status, c.status === "approved" && c.deferred ? "" : why];
     }
     const title = summaryText(c);
     return row(ring(tone, shape), title, html`<time datetime="${c.created_at}" title="requested ${formatTs(c.created_at)}">${fmtAge(c.created_at)}</time>`, meta(facts), { on: c.id === state.id, href: rowHref(c.id), id: c.id, tip: `${title}${c.reason ? `\n${c.reason}` : ""}` });
@@ -279,12 +321,12 @@ export async function renderChanges(host, params) {
 
   function approvalsCard(c) {
     const votes = (c.approvals || []).map((a, i) => html`<div class="vote"${raw(i === 0 ? ' style="border-top:0"' : "")}><span class="avatar">${initials(a.principal)}</span>${who(a.principal)}<span class="muted">${a.role}</span><span class="ok">${ic("check")}</span><span class="r" title="${formatTs(a.at)}">${fmtAge(a.at)} ago${a.comment ? ` · “${a.comment}”` : ""}</span></div>`);
-    const waitN = c.status === "pending" ? Math.max(0, (c.required_approvals || 1) - (c.approvals || []).length) : 0;
+    const waitN = c.status === "pending" ? votesLeft(c) ?? 1 : 0;
     const waiting = Array.from({ length: waitN }, (_, i) => html`<div class="vote"${raw(!votes.length && i === 0 ? ' style="border-top:0"' : "")}><span class="avatar vacant"></span><span class="muted">waiting for ${votes.length || i ? "another" : "an"} approver</span></div>`);
     const body = votes.length || waiting.length ? html`${votes}${waiting}` : html`<div class="empty-line">No approvals.</div>`;
     const right = isPolicy(c) && c.status === "pending"
       ? c.kind === "tenant_policy_update" ? `another ${c.tenant} admin or a server admin` : "an admin other than the requester"
-      : `${(c.approvals || []).length} of ${c.required_approvals} needed`;
+      : perRule(c) && c.status === "pending" ? "each approval rule needs its own approver" : `${(c.approvals || []).length} of ${c.required_approvals} needed`;
     return card({ title: "Approvals", right, body });
   }
   function budgetCard(c) {
@@ -301,12 +343,13 @@ export async function renderChanges(host, params) {
     const { lines, note } = planDiff(c);
     const alerts = [];
     const pipe = c.plan && c.plan.summary && c.plan.summary.pipeline;
-    if (c.run_id) alerts.push(alert("Started run", html`${lnk(pipe || c.run_id, href.run(c.run_id), true, c.run_id)}${cpi(c.run_id)}${(c.plan && c.plan.summary && c.plan.summary.sinks || []).length ? html` · it wrote to ${c.plan.summary.sinks.join(", ")}` : ""}.`, "ok"));
+    if (c.run_id) alerts.push(alert("Started run", html`${lnk(pipe || c.run_id, href.run(c.run_id), true, c.run_id)}${cpi(c.run_id)}${(c.plan && c.plan.summary && c.plan.summary.sinks || []).length ? html` · planned to write to ${c.plan.summary.sinks.join(", ")}; open the run for what it wrote` : ""}.`, "ok"));
     else if (c.template) alerts.push(alert("Applied to template", html`${lnk(c.template.id, href.template(c.template.id))} v${c.template.version}.`, "ok"));
     else if (isPolicy(c) && c.status === "executed") alerts.push(alert(`Version ${plan.summary && plan.summary.version} is in force`, html`New runs are checked against it on every replica; runs admitted before keep the version they were checked against. ${lnk("Open Policy", href.policy())}`, "ok"));
     const me = whoami();
     if (isPolicy(c) && pending && me && me.principal === c.requester) alerts.push(alert("You requested this change.", c.kind === "tenant_policy_update" ? `Another ${c.tenant} admin or a server admin must approve it; you cannot approve your own request. You can withdraw it.` : "Another admin must approve it: self-approval is off for policy updates. You can withdraw it.", ""));
     if (c.status === "invalidated") alerts.push(alert("Approval invalidated.", html`The plan was re-built on approve and its material no longer matched what was reviewed${c.error ? html`: ${c.error}` : ""}. Nothing ran; propose it again to review the new plan.`, "bad", c.kind === "run" ? btn("Propose again", { icon: "refresh", cls: "sm", href: href.submit(), perm: "change_request" }) : ""));
+    else if (c.status === "approved" && c.deferred) alerts.push(alert("Waiting to retry.", html`The server could not start it yet${c.error ? html`: ${c.error}` : ""}. It is tried again automatically; nothing has failed.`, "warn"));
     else if (c.error) alerts.push(alert("Execution failed.", c.error, "bad"));
     if (c.rejection) alerts.push(alert(`Rejected by ${c.rejection.principal}`, html`${fmtAge(c.rejection.at)} ago · “${c.rejection.reason}”`, "bad"));
     const s = plan.summary || {};
@@ -368,8 +411,8 @@ export async function renderChanges(host, params) {
     if (c.rejection) ev.push({ at: c.rejection.at, tone: "bad", text: html`Rejected by ${who(c.rejection.principal)} · “${c.rejection.reason}”` });
     if (["executed", "failed", "invalidated", "expired"].includes(c.status)) ev.push({ at: c.updated_at, tone: c.status === "executed" ? "ok" : c.status === "expired" ? "muted" : "bad", text: html`${cap(c.status)}${c.run_id ? html` · run ${lnk(c.run_id, href.run(c.run_id), true)}` : ""}${c.error ? html` · ${c.error.split("\n")[0]}` : ""}` });
     if (c.status === "pending") {
-      const left = (c.required_approvals || 1) - (c.approvals || []).length;
-      ev.push({ at: null, tone: "warn", label: "pending", text: `Waiting for ${left} more approval${left === 1 ? "" : "s"}` });
+      const left = votesLeft(c);
+      ev.push({ at: null, tone: "warn", label: "pending", text: left == null ? "Waiting for an approver of each rule that still needs one" : `Waiting for ${left} more approval${left === 1 ? "" : "s"}` });
       ev.push({ at: c.expires_at, tone: "muted", text: html`<span class="muted">Expires if not approved</span>` });
     }
     return card({
@@ -384,10 +427,10 @@ export async function renderChanges(host, params) {
     const impactN = isPolicy(c) ? ((c.plan && c.plan.summary && c.plan.summary.impact && c.plan.summary.impact.newly_refused) || []).length || null : ((c.plan && c.plan.rows) || []).filter((r) => r.impact || r.policy).length;
     const title = summaryText(c);
     setCrumbs(["Operate", { label: "Changes", href: listHref() }, title]);
-    const left = (c.required_approvals || 1) - n;
-    setDelta(pending ? html`<span class="warn">awaiting ${left} approval${left === 1 ? "" : "s"}</span>` : "");
+    const left = votesLeft(c);
+    setDelta(pending ? html`<span class="warn">${left == null ? "awaiting approvers of each rule" : `awaiting ${left} approval${left === 1 ? "" : "s"}`}</span>` : "");
     setContext(pending ? chip(`expires in ${fmtIn(c.expires_at)}`) : "");
-    const status = pending ? `Pending · ${n} of ${c.required_approvals} approval${c.required_approvals === 1 ? "" : "s"}` : c.status === "approved" ? "Approved · executing" : cap(c.status);
+    const status = pending ? `Pending · ${n} of ${c.required_approvals} approval${c.required_approvals === 1 ? "" : "s"}` : c.status === "approved" ? `Approved · ${approvedState(c)}` : cap(c.status);
     const sub = [
       pill(status, TONE[c.status] || "", PILL_ICON[c.status] || ""),
       html`<span>requested by ${who(c.requester)}${c.requester_role ? ` · ${c.requester_role}` : ""}</span>`,
@@ -430,7 +473,9 @@ export async function renderChanges(host, params) {
       currentErr = null;
     } catch (e) {
       if (gen !== detailGen) return;
-      if (!keep || !current) { current = null; currentErr = e; }
+      // A refresh keeps the last good detail through a passing error, but a
+      // request the server no longer has is gone.
+      if (!keep || !current || e.status === 404) { current = null; currentErr = e; }
     }
     renderDetail();
   }
@@ -446,8 +491,10 @@ export async function renderChanges(host, params) {
 
   async function decide(c, what) {
     if (what === "approve") {
-      const left = (c.required_approvals || 1) - (c.approvals || []).length;
-      const text = left <= 1
+      const left = votesLeft(c);
+      const text = left == null
+        ? html`It runs once every approval rule has an approver; yours counts for the rules your role meets.`
+        : left <= 1 && !perRule(c)
         ? html`Yours completes the approvals, so ${c.kind === "run" ? "the run starts" : "the change applies"} right away after a fresh re-plan. If the material differs from what you reviewed, it stops instead.`
         : html`${left - 1} more approval${left - 1 === 1 ? " is" : "s are"} needed after yours before anything runs.`;
       const r = await dialog("Approve this change?", html`<span>${text}</span>${field("Comment", html`<textarea class="area sans" name="comment" rows="3" placeholder="Optional"></textarea>`, { help: "Optional · shown in the history and the audit log" })}`, html`${btn("Cancel", { data: { act: "cancel" } })}${btn(quorumLabel(c), { kind: "primary", icon: "check", data: { act: "approve" } })}`, { icon: "check" });
@@ -503,10 +550,17 @@ export async function renderChanges(host, params) {
     const p = withTenant(new URLSearchParams({ limit: String(LIMIT) }));
     const cp = withTenant(new URLSearchParams());
     try {
-      const [rows, totals] = await Promise.all([api(`/v1/changes?${p}`), api(`/v1/changes/counts?${cp}`).catch(() => null)]);
-      changes = Array.isArray(rows) ? rows : (rows && rows.changes) || [];
+      const pp = withTenant(new URLSearchParams({ limit: String(LIMIT), status: "pending" }));
+      const [rows, totals, open] = await Promise.all([api(`/v1/changes?${p}`), api(`/v1/changes/counts?${cp}`).catch(() => null), api(`/v1/changes?${pp}`).catch(() => null)]);
+      const list = (x) => (Array.isArray(x) ? x : (x && x.changes) || []);
+      changes = list(rows);
+      // Undecided requests older than the newest page are still listed:
+      // "Needs me" must not lose them to the cap.
+      const have = new Set(changes.map((c) => c.id));
+      const older = list(open).filter((c) => !have.has(c.id));
+      if (older.length) changes = changes.concat(older).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
       counts = totals ? totals.counts : null;
-      truncated = changes.length >= LIMIT;
+      truncated = list(rows).length >= LIMIT;
       loadErr = null;
     } catch (e) {
       if (!changes) loadErr = e;

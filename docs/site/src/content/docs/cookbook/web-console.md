@@ -210,7 +210,9 @@ edit its rules, its viewers and operators read them.
 (`GET /v1/triggers`): type, store or webhook methods, health, last fire and
 fire / error counts. Cron schedules have their own page. A webhook trigger shows a ready-to-paste `curl` and a
 **Fire** button; a trigger in error backoff shows its last error. Without a
-triggers file the page says how to add one.
+triggers file the page says how to add one. **Fire** sends the body exactly as
+typed (large numbers keep every digit), with the webhook's dedupe header and a
+media type its `content_types` accept; a disabled webhook offers neither.
 
 ### Schedules
 
@@ -307,7 +309,9 @@ Schema, and **Use in Submit**.
 
 **Usage** groups the recorded usage (`GET /v1/usage`) by pipeline, row,
 dataset, sink, day or tenant over a date range, with sortable columns, a daily
-chart and a CSV download; click a row to drill into it.
+chart and a CSV download; click a row to drill into it. Both dates are
+inclusive. When the window holds more invocations than the server counts, the
+page says the totals are partial and the CSV's file name ends in `-partial`.
 
 ### Templates
 

@@ -4788,6 +4788,8 @@ components:
         errors_total: { type: integer, description: Failed polls and fires since the server started. }
         methods: { type: array, items: { type: string }, description: "Webhook: the accepted HTTP methods." }
         debounce_secs: { type: integer, description: "Webhook: the leading-edge debounce window." }
+        dedupe_header: { type: string, description: "Webhook: the request header whose value names the run; a repeated value starts no second run." }
+        content_types: { type: array, items: { type: string }, description: "Webhook: the request body media types it accepts." }
         poll_interval_secs: { type: integer, description: "Object arrival / queue depth: seconds between polls." }
         threshold: { type: integer, description: "Queue depth: the depth that fires." }
         template: { type: string, description: "The template it triggers, `id` or `id@version`." }
