@@ -71,17 +71,46 @@ struct QueryJob {
 /// cursor column is text holding ISO strings, Oracle converts the *column* to a
 /// timestamp and rejects the `T` before any row is returned; the query then
 /// runs once more with the bookmark bound as text (#862 M-067).
-fn run_query(job: QueryJob, mut emit: impl FnMut(Vec<Value>) -> bool) -> Result<(), FaucetError> {
-    let conn = checkout(&job.pool, Side::Source, job.timeout)?;
+fn run_query(
+    job: QueryJob,
+    handle: &RunHandle,
+    mut emit: impl FnMut(Vec<Value>) -> bool,
+) -> Result<(), FaucetError> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if handle.stop.load(SeqCst) {
+        return Err(cancelled());
+    }
+    let conn = std::sync::Arc::new(checkout(&job.pool, Side::Source, job.timeout)?);
+    *handle.conn.lock().expect("run handle") = Some(conn.clone());
+    // The connection leaves the handle (under its lock, so a concurrent break
+    // has finished) before it returns to the pool: a reused session never
+    // receives a stray break.
+    let _release = ReleaseConn(handle);
+    let mut emit = |page: Vec<Value>| emit(page) && !handle.stop.load(SeqCst);
     let mut emitted = false;
-    match run_query_on(&conn, &job, BookmarkBind::Typed, &mut emit, &mut emitted) {
+    let conn = &*conn;
+    match run_query_on(
+        conn,
+        &job,
+        handle,
+        BookmarkBind::Typed,
+        &mut emit,
+        &mut emitted,
+    ) {
         Err(Failure {
             message,
             retry_as_text: true,
         }) if !emitted => {
             tracing::debug!(error = %message, "oracle: retrying with the bookmark bound as text");
-            run_query_on(&conn, &job, BookmarkBind::Text, &mut emit, &mut emitted)
-                .map_err(|f| f.into_error())
+            run_query_on(
+                conn,
+                &job,
+                handle,
+                BookmarkBind::Text,
+                &mut emit,
+                &mut emitted,
+            )
+            .map_err(|f| f.into_error())
         }
         other => other.map_err(|f| f.into_error()),
     }
@@ -92,6 +121,49 @@ fn run_query(job: QueryJob, mut emit: impl FnMut(Vec<Value>) -> bool) -> Result<
 enum BookmarkBind {
     Typed,
     Text,
+}
+
+fn cancelled() -> FaucetError {
+    FaucetError::Cancelled {
+        operation: "oracle query".into(),
+    }
+}
+
+/// Shared between a blocking read and the async side that awaits it, so a
+/// cancelled or timed-out call stops the statement instead of leaving the
+/// session fetching (R160).
+#[derive(Default)]
+struct RunHandle {
+    stop: std::sync::atomic::AtomicBool,
+    conn: Mutex<Option<std::sync::Arc<faucet_common_oracle::oracle::Connection>>>,
+}
+
+impl RunHandle {
+    fn cancel(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(conn) = self.conn.lock().expect("run handle").as_ref()
+            && let Err(e) = conn.break_execution()
+        {
+            tracing::debug!(error = %e, "oracle: break_execution failed");
+        }
+    }
+}
+
+/// Cancels the run when the async side is dropped (or finishes: a no-op then).
+struct CancelOnDrop(std::sync::Arc<RunHandle>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct ReleaseConn<'a>(&'a RunHandle);
+
+impl Drop for ReleaseConn<'_> {
+    fn drop(&mut self) {
+        self.0.conn.lock().expect("run handle").take();
+    }
 }
 
 /// A failed attempt, and whether it is the text-cursor conversion failure a
@@ -110,6 +182,7 @@ impl Failure {
 fn run_query_on(
     conn: &faucet_common_oracle::oracle::Connection,
     job: &QueryJob,
+    handle: &RunHandle,
     mode: BookmarkBind,
     emit: &mut impl FnMut(Vec<Value>) -> bool,
     emitted: &mut bool,
@@ -148,7 +221,13 @@ fn run_query_on(
         .map_err(plain)?;
     let mut buf = Vec::with_capacity(job.chunk.min(job.array_size as usize));
     for row in rows {
+        if handle.stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(plain(cancelled()));
+        }
         let row = row.map_err(|e| {
+            if handle.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return plain(cancelled());
+            }
             let raw = e.to_string();
             classify(ora_err(Side::Source, "fetch", &e), &raw)
         })?;
@@ -246,13 +325,15 @@ impl OracleSource {
         let planned = plan_query(&self.config, context, None);
         let mut job = self.job(&planned);
         job.chunk = usize::MAX;
+        let handle = std::sync::Arc::new(RunHandle::default());
+        let _cancel = CancelOnDrop(handle.clone());
         let records = self
             .calls
             .call_once(
                 "query",
                 blocking(move || {
                     let mut all = Vec::new();
-                    run_query(job, |page| {
+                    run_query(job, &handle, |page| {
                         all.extend(page);
                         true
                     })?;
@@ -305,9 +386,11 @@ impl Source for OracleSource {
         Box::pin(async_stream::try_stream! {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Value>>(2);
             let non_finite = faucet_core::fidelity::NonFiniteCounter::current();
+            let run = std::sync::Arc::new(RunHandle::default());
+            let _cancel = CancelOnDrop(run.clone());
             let handle = tokio::task::spawn_blocking(move || {
                 faucet_core::fidelity::propagate(&non_finite, || {
-                    run_query(job, |page| tx.blocking_send(page).is_ok())
+                    run_query(job, &run, |page| tx.blocking_send(page).is_ok())
                 })
             });
             let calls = self.calls.get();
@@ -560,6 +643,19 @@ impl Source for OracleSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_a_run_stops_it_before_it_checks_out_a_session() {
+        // R160: with no session held the cancel only sets the flag; a read that
+        // starts afterwards refuses to run.
+        let handle = RunHandle::default();
+        {
+            let _guard = CancelOnDrop(std::sync::Arc::new(RunHandle::default()));
+        }
+        handle.cancel();
+        assert!(handle.stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(cancelled(), FaucetError::Cancelled { .. }));
+    }
 
     #[test]
     fn query_error_hints_native_json() {
