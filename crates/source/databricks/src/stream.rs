@@ -68,6 +68,12 @@ struct ExternalLink {
     external_link: Option<String>,
     #[serde(default)]
     next_chunk_internal_link: Option<String>,
+    /// Position of this link's chunk in the result, when the server says.
+    #[serde(default)]
+    chunk_index: Option<i64>,
+    /// Rows this link's chunk holds, when the server says.
+    #[serde(default)]
+    row_count: Option<i64>,
 }
 
 /// The internal link to the next result chunk, checked at both the result
@@ -568,12 +574,26 @@ impl DatabricksSource {
 
     /// Every row of one result chunk: its inline `data_array` plus the rows of
     /// each presigned external link.
-    async fn chunk_rows(&self, chunk: &mut ResultChunk) -> Result<Vec<Vec<Value>>, FaucetError> {
+    ///
+    /// Each external link is a chunk of its own (one response can carry
+    /// several), so `walk` checks it individually; an inline result is one chunk.
+    async fn chunk_rows(
+        &self,
+        chunk: &mut ResultChunk,
+        walk: &mut ChunkWalk,
+    ) -> Result<Vec<Vec<Value>>, FaucetError> {
         let mut rows = chunk.data_array.take().unwrap_or_default();
+        if chunk.external_links.as_ref().is_none_or(|l| l.is_empty()) {
+            walk.chunk(chunk.chunk_index, chunk.row_count, rows.len())?;
+            return Ok(rows);
+        }
         for link in chunk.external_links.iter().flatten() {
+            let mut got = Vec::new();
             if let Some(url) = link.external_link.as_deref() {
-                rows.extend(self.fetch_json_link(url).await?);
+                got = self.fetch_json_link(url).await?;
             }
+            walk.chunk(link.chunk_index, link.row_count, got.len())?;
+            rows.extend(got);
         }
         Ok(rows)
     }
@@ -715,13 +735,13 @@ impl Source for DatabricksSource {
             let mut total_records = 0usize;
             let mut total_pages = 0usize;
             while let Some(c) = chunk {
-                let mut chunk_rows = 0usize;
                 if let Some(links) = c.external_links.as_ref() {
                     for link in links {
                         if let Some(url) = link.external_link.as_deref() {
                             let batches = self.fetch_arrow_link(url).await?;
+                            let mut link_rows = 0usize;
                             for batch in batches {
-                                chunk_rows += batch.num_rows();
+                                link_rows += batch.num_rows();
                                 if batch.num_rows() == 0 {
                                     continue;
                                 }
@@ -729,10 +749,10 @@ impl Source for DatabricksSource {
                                 total_pages += 1;
                                 yield faucet_core::columnar::ColumnarPage { batch, bookmark: None };
                             }
+                            walk.chunk(link.chunk_index, link.row_count, link_rows)?;
                         }
                     }
                 }
-                walk.chunk(c.chunk_index, c.row_count, chunk_rows)?;
                 chunk = match next_chunk_link(&c) {
                     Some(link) => {
                         walk.follow(&link)?;
@@ -768,13 +788,13 @@ impl Source for DatabricksSource {
                 let mut walk = ChunkWalk::new(resp.totals);
                 let mut chunk = resp.result;
                 while let Some(c) = chunk {
-                    let mut chunk_rows = 0usize;
                     if let Some(links) = c.external_links.as_ref() {
                         for link in links {
                             if let Some(url) = link.external_link.as_deref() {
                                 let batches = self.fetch_arrow_link(url).await?;
+                                let link_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+                                walk.chunk(link.chunk_index, link.row_count, link_rows)?;
                                 for batch in &batches {
-                                    chunk_rows += batch.num_rows();
                                     for row in faucet_core::columnar::record_batch_to_values(batch)? {
                                         buffer.push(row);
                                         if self.config.batch_size != 0
@@ -791,7 +811,6 @@ impl Source for DatabricksSource {
                             }
                         }
                     }
-                    walk.chunk(c.chunk_index, c.row_count, chunk_rows)?;
                     chunk = match next_chunk_link(&c) {
                         Some(link) => {
                             walk.follow(&link)?;
@@ -823,8 +842,7 @@ impl Source for DatabricksSource {
             let mut walk = ChunkWalk::new(resp.totals);
             let mut chunk = resp.result;
             while let Some(mut c) = chunk {
-                let data = self.chunk_rows(&mut c).await?;
-                walk.chunk(c.chunk_index, c.row_count, data.len())?;
+                let data = self.chunk_rows(&mut c, &mut walk).await?;
                 {
                     for (row_index, row) in data.into_iter().enumerate() {
                         let obj = try_row_into_json(row, &columns, row_index)?;

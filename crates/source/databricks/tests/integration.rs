@@ -877,3 +877,43 @@ async fn a_short_row_fails_the_read() {
         .to_string();
     assert!(e.contains("1 cell(s) but the result has 2"), "{e}");
 }
+
+/// R222/R224 with EXTERNAL_LINKS: one response can carry several links, each
+/// its own chunk. The totals and the index continuity are checked per link.
+#[tokio::test]
+async fn several_external_links_in_one_response_are_counted_as_separate_chunks() {
+    for (total_chunks, ok) in [(3, true), (2, false)] {
+        let server = MockServer::start().await;
+        let mut m = manifest(&[("id", "INT")]);
+        m["total_row_count"] = json!(3);
+        m["total_chunk_count"] = json!(total_chunks);
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "statement_id": "sx", "status": {"state": "SUCCEEDED"}, "manifest": m,
+                "result": {"external_links": (0..3u32).map(|n| json!({
+                    "chunk_index": n, "row_count": 1,
+                    "external_link": format!("{}/presigned/c{n}", server.uri())
+                })).collect::<Vec<_>>()}
+            })))
+            .mount(&server)
+            .await;
+        for n in 0..3u32 {
+            Mock::given(method("GET"))
+                .and(path(format!("/presigned/c{n}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([[n.to_string()]])))
+                .mount(&server)
+                .await;
+        }
+        let got = source(&server.uri(), "SELECT id FROM t")
+            .await
+            .fetch_with_context(&HashMap::new())
+            .await;
+        assert_eq!(got.is_ok(), ok, "{total_chunks}: {got:?}");
+        if ok {
+            assert_eq!(got.unwrap().len(), 3);
+        } else {
+            assert!(got.unwrap_err().to_string().contains("promised 2 chunk"));
+        }
+    }
+}
