@@ -66,6 +66,8 @@ Each result row becomes one output JSON record: column name → JSON key; `NULL`
 
 **Sparse records.** Arrow needs one column per key across the page, so a key some records lack is `NULL` for them inside DuckDB. When the query keeps `batch`'s columns (`SELECT *`, `SELECT * EXCLUDE (…)`, `SELECT *, … FROM batch WHERE …`) the transform remembers which keys each record did not carry and leaves them out of the output again, so an upsert sink does not overwrite those destination columns with `NULL`; an explicit `null` in the input stays `null`. This covers top-level keys only: a key missing inside a nested object (a struct column) comes back as `null` when a sibling record's object had it. A query that names its columns gets exactly those columns, `null` where a record had no value. To do this, a page with sparse records carries one extra column, `__faucet_absent`, inside DuckDB; it is removed from the output, including from a row embedded whole as a `STRUCT` (`SELECT b FROM batch b`, `struct_pack(*)`), but not from a row turned into text or a hash: `to_json(b)`, `b::VARCHAR`, `md5(b::VARCHAR)` and `hash(b)` include `"__faucet_absent"` on a sparse page only, so their output differs between a dense and a sparse page holding the same data. Select the columns you need (or `b` itself, a `STRUCT`) instead. Queries containing grouping, distinct, pivot, or set-operation keywords run without the marker so it cannot contribute to row equality. In those queries absent keys are SQL `NULL` and come back as `null` if selected. This check conservatively treats keyword-shaped words in quoted text and comments the same way. Expressions that expand every column (`COLUMNS(*)`, `UNPIVOT … ON COLUMNS(*)`) still see the column on a sparse page. A record that carries a `__faucet_absent` key of its own turns the marking off for its page. A key that is a number in one record and a string in another becomes a string column (`1` → `"1"`).
 
+Each page may retain at most 64 MiB of Arrow result arrays. The result is refused before conversion or concatenation if the collected arrays cross that ceiling.
+
 **Sandbox.** The DuckDB connection has no host access once the reference relations are loaded: `enable_external_access` is off (no `read_text`, `read_csv`, `COPY … TO`, `ATTACH` or network reads; only the files of `reload_on_change` relations stay readable), extensions cannot be installed or autoloaded, and the configuration is locked, so a query cannot `SET` its own `memory_limit` or `threads`.
 
 ## Configuration reference
@@ -76,7 +78,7 @@ Wire shape: `{ type: sql, config: { query, relations?, memory_limit?, threads? }
 |---|---|---|---|
 | `query` | string | — *(required)* | Exactly one SQL statement. The page's records are the relation `batch`. Must produce a result set; each result row becomes one output record. |
 | `relations` | list of [`RelationSpec`](#reference-relations) | `[]` | Reference relations loaded once at compile time and joinable by name. |
-| `memory_limit` | string | *(DuckDB's own)* | DuckDB `memory_limit` pragma (e.g. `"1GB"`). In a config `faucet serve` loads from a request, unset means `1GB`. |
+| `memory_limit` | string | `"1GB"` | DuckDB `memory_limit` pragma for its buffer manager. |
 | `threads` | integer | *(DuckDB's own)* | DuckDB `threads` pragma. Set to `1`–`2` in high-fan-out matrices to avoid CPU over-subscription across rows. In a config `faucet serve` loads from a request, unset means the machine's parallelism, at most `4`. |
 
 ### Reference-relation fields (`RelationSpec`)

@@ -18,6 +18,8 @@ use faucet_core::stage::TransformStage;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
+const MAX_OUTPUT_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
 struct State {
     conn: Connection,
     query: String,
@@ -130,22 +132,33 @@ fn run_query_batches(st: &mut State, batch: RecordBatch) -> Result<Vec<RecordBat
         stmt.query_arrow([])
             .map_err(|e| FaucetError::Transform(format!("sql transform: execute: {e}")))?,
         limit,
+        MAX_OUTPUT_BUFFER_BYTES,
     )
 }
 
 fn collect_output(
     batches: impl IntoIterator<Item = RecordBatch>,
-    limit: usize,
+    row_limit: usize,
+    byte_limit: usize,
 ) -> Result<Vec<RecordBatch>, FaucetError> {
     let mut rows = 0usize;
+    let mut bytes = 0usize;
     let mut output = Vec::new();
     for batch in batches {
         rows = rows.saturating_add(batch.num_rows());
-        if rows > limit {
+        if rows > row_limit {
             return Err(FaucetError::BudgetExceeded {
                 budget: "sql transform output rows".into(),
-                limit: limit as u64,
+                limit: row_limit as u64,
                 actual: rows as u64,
+            });
+        }
+        bytes = bytes.saturating_add(batch.get_array_memory_size());
+        if bytes > byte_limit {
+            return Err(FaucetError::BudgetExceeded {
+                budget: "sql transform Arrow output bytes".into(),
+                limit: byte_limit as u64,
+                actual: bytes as u64,
             });
         }
         output.push(batch);
@@ -348,7 +361,7 @@ mod tests {
     fn result_collection_bounds_rows_across_batches() {
         let input = [json!({"id": 1}), json!({"id": 2})];
         let batch = json_to_record_batch(&input, infer_schema(&input).unwrap()).unwrap();
-        let error = collect_output([batch.clone(), batch], 3).unwrap_err();
+        let error = collect_output([batch.clone(), batch], 3, usize::MAX).unwrap_err();
         assert!(matches!(
             error,
             FaucetError::BudgetExceeded {
@@ -357,6 +370,18 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn wide_result_collection_bounds_buffer_bytes() {
+        let input = [json!({"data": "wide".repeat(1024)})];
+        let batch = json_to_record_batch(&input, infer_schema(&input).unwrap()).unwrap();
+        let limit = batch.get_array_memory_size();
+        let error = collect_output([batch.clone(), batch], 3, limit).unwrap_err();
+        assert!(
+            matches!(error, FaucetError::BudgetExceeded { budget, actual, .. }
+            if budget == "sql transform Arrow output bytes" && actual == 2 * limit as u64)
+        );
     }
 
     fn run(query: &str, rows: Vec<Value>) -> Vec<Value> {

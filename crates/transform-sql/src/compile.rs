@@ -82,10 +82,9 @@ pub(crate) fn build_connection(
 ) -> Result<(Connection, Vec<Reloadable>), FaucetError> {
     validate_relation_names(&cfg.relations)?;
     let conn = Connection::open_in_memory().map_err(|e| cfg_err(format!("open duckdb: {e}")))?;
-    if let Some(ref m) = cfg.memory_limit {
-        conn.execute_batch(&format!("SET memory_limit='{}';", sql_escape(m)))
-            .map_err(|e| cfg_err(format!("memory_limit: {e}")))?;
-    }
+    let memory_limit = cfg.memory_limit.as_deref().unwrap_or("1GB");
+    conn.execute_batch(&format!("SET memory_limit='{}';", sql_escape(memory_limit)))
+        .map_err(|e| cfg_err(format!("memory_limit: {e}")))?;
     if let Some(t) = cfg.threads {
         conn.execute_batch(&format!("SET threads={t};"))
             .map_err(|e| cfg_err(format!("threads: {e}")))?;

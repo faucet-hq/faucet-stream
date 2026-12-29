@@ -49,7 +49,9 @@ previous module active.
 
 If a pipeline stops waiting for a WASM page, the stage requests a guest
 interrupt and discards the page. A run sharing the compiled module keeps its
-own cancellation state. Fuel and memory limits still apply.
+own cancellation state. Fuel and memory limits still apply. The total encoded
+output, including kept inputs under `on_error: passthrough`, is capped at
+64 MiB per page.
 
 ## ABI (v1)
 

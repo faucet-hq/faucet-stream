@@ -46,13 +46,25 @@ impl WasmTransform {
         let on_error = self.on_error;
         let module_label = self.module_label;
         TransformStage::PageFn(Arc::new(move |records: Vec<Value>| {
-            execute_page(&engine, on_error, &module_label, records)
+            execute_page(
+                &engine,
+                on_error,
+                &module_label,
+                records,
+                MAX_PAGE_OUTPUT_BYTES,
+            )
         }))
     }
 
     #[cfg(test)]
     fn run_page(&self, records: Vec<Value>) -> Result<Vec<Value>, FaucetError> {
-        execute_page(&self.engine, self.on_error, &self.module_label, records)
+        execute_page(
+            &self.engine,
+            self.on_error,
+            &self.module_label,
+            records,
+            MAX_PAGE_OUTPUT_BYTES,
+        )
     }
 }
 
@@ -79,11 +91,26 @@ impl Drop for AbortOnDrop {
     }
 }
 
+const MAX_PAGE_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+fn admit_output(used: usize, size: usize, limit: usize) -> Result<usize, FaucetError> {
+    let total = used.saturating_add(size);
+    if total > limit {
+        return Err(FaucetError::BudgetExceeded {
+            budget: "wasm transform page output bytes".into(),
+            limit: limit as u64,
+            actual: total as u64,
+        });
+    }
+    Ok(total)
+}
+
 fn execute_page(
     engine: &Arc<Mutex<WasmEngine>>,
     on_error: WasmOnError,
     module_label: &str,
     records: Vec<Value>,
+    output_limit: usize,
 ) -> Result<Vec<Value>, FaucetError> {
     if records.is_empty() {
         return Ok(Vec::new());
@@ -106,6 +133,7 @@ fn execute_page(
     let mut peak_memory = 0u64;
 
     let mut out = Vec::with_capacity(records.len());
+    let mut output_bytes = 0;
     for rec in records {
         check_cancel(cancel.as_ref())?;
         if inst.trapped() {
@@ -125,14 +153,18 @@ fn execute_page(
         metrics::fuel_consumed(module_label, result.fuel_consumed);
 
         let err_msg: String = match result.outcome {
-            Outcome::Emit(bytes) => match faucet_core::fidelity::from_slice(&bytes) {
-                Ok(v) => {
-                    metrics::invocation(module_label, "ok");
-                    out.push(v);
-                    continue;
+            Outcome::Emit(bytes) => {
+                let total = admit_output(output_bytes, bytes.len(), output_limit)?;
+                match faucet_core::fidelity::from_slice(&bytes) {
+                    Ok(v) => {
+                        output_bytes = total;
+                        metrics::invocation(module_label, "ok");
+                        out.push(v);
+                        continue;
+                    }
+                    Err(e) => format!("wasm transform: module returned invalid JSON: {e}"),
                 }
-                Err(e) => format!("wasm transform: module returned invalid JSON: {e}"),
-            },
+            }
             Outcome::Drop => {
                 metrics::invocation(module_label, "filter");
                 continue;
@@ -151,6 +183,7 @@ fn execute_page(
                 "dropping record after wasm error (on_error: skip)"
             ),
             WasmOnError::Passthrough => {
+                output_bytes = admit_output(output_bytes, input.len(), output_limit)?;
                 tracing::warn!(
                     target: "faucet::transform::wasm",
                     module = %module_label,
@@ -210,6 +243,30 @@ mod tests {
         assert!(matches!(stopped.outcome, Outcome::Error(_)));
         let unaffected = live.run(input).unwrap();
         assert!(matches!(unaffected.outcome, Outcome::Emit(bytes) if bytes == input));
+    }
+
+    #[test]
+    fn emitted_and_passthrough_records_share_the_page_output_bound() {
+        let records = vec![json!({"id":1}), json!({"id":2})];
+        let bytes = serde_json::to_vec(&records[0]).unwrap().len();
+        for (wat, policy) in [
+            (identity_wat(), WasmOnError::Fail),
+            (error_wat(), WasmOnError::Passthrough),
+        ] {
+            let (transform, _file) = build(&wat, |config| config.on_error = policy);
+            let error = execute_page(
+                &transform.engine,
+                transform.on_error,
+                &transform.module_label,
+                records.clone(),
+                bytes,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, FaucetError::BudgetExceeded { limit, actual, .. }
+                if limit == bytes as u64 && actual == 2 * bytes as u64)
+            );
+        }
     }
 
     /// Echoes the input JSON back verbatim (proves the ABI round-trip).
