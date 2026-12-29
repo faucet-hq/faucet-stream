@@ -401,6 +401,9 @@ impl SyncLease {
     }
 }
 
+/// How long [`HeldSyncLease`] waits for a stopped renewer before aborting it.
+const RENEWER_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A held sync lease, renewed while the pull runs (#1168 R238).
 ///
 /// A pull that outlives its lease could otherwise keep applying while a peer
@@ -496,11 +499,24 @@ impl HeldSyncLease {
         }
     }
 
+    /// Wait briefly for a stopped renewer, then abort it. A renewal still
+    /// waiting on a slow history store must not hold up the finished pull:
+    /// if an aborted renewal had already swapped the lease, the release
+    /// below misses it and the lease simply expires at its TTL.
+    async fn settle(mut renewer: tokio::task::JoinHandle<()>) {
+        if tokio::time::timeout(RENEWER_SETTLE, &mut renewer)
+            .await
+            .is_err()
+        {
+            renewer.abort();
+        }
+    }
+
     /// Stop renewing and expire the lease now.
     async fn release(mut self) {
         self.stop.cancel();
         if let Some(renewer) = self.renewer.take() {
-            let _ = renewer.await;
+            Self::settle(renewer).await;
         }
         let mine = self.current.lock().await.clone();
         SyncLease::release_value(&self.store, &self.origin, &mine).await;
@@ -523,7 +539,7 @@ impl Drop for HeldSyncLease {
             );
             rt.spawn(async move {
                 if let Some(renewer) = renewer {
-                    let _ = renewer.await;
+                    Self::settle(renewer).await;
                 }
                 let mine = current.lock().await.clone();
                 SyncLease::release_value(&store, &origin, &mine).await;
@@ -842,6 +858,21 @@ pub fn spawn_interval_syncs(
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 #[allow(unsafe_code)] // tests set process environment variables
 mod tests {
+    /// A stopped renewer stuck in a history call does not hold up the
+    /// release: it is aborted after [`RENEWER_SETTLE`].
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_renewer_is_aborted_after_the_settle_bound() {
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let started = tokio::time::Instant::now();
+        HeldSyncLease::settle(stuck).await;
+        assert_eq!(started.elapsed(), RENEWER_SETTLE);
+
+        let done = tokio::spawn(async {});
+        let started = tokio::time::Instant::now();
+        HeldSyncLease::settle(done).await;
+        assert!(started.elapsed() < RENEWER_SETTLE);
+    }
+
     /// A pull waits for (and, past the wait, gives up on) another instance's
     /// lease on the same origin; a released or expired lease is taken.
     #[tokio::test(start_paused = true)]
