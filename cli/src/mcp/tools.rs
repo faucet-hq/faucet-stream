@@ -2001,10 +2001,12 @@ mod tests {
             std::fs::write(dir.path().join(name), body).unwrap();
         }
         let config = format!(
-            "version: 1\nname: t\nauth:\n  shared: {{ type: static, config: {{ token: x }} }}\npipeline:\n  sources:\n    a: {{ type: csv, config: {{ path: {a} }} }}\n    b: {{ type: csv, config: {{ path: {b} }} }}\n  sink: {{ type: jsonl, config: {{ path: {out} }} }}\nmatrix:\n  - id: first\n    source: {{ ref: a }}\n  - id: second\n    source: {{ ref: b }}\n",
+            "version: 1\nname: t\nauth:\n  shared: {{ type: static, config: {{ token: x }} }}\npipeline:\n  sources:\n    a: {{ type: csv, config: {{ path: {a} }} }}\n    b: {{ type: csv, config: {{ path: {b} }} }}\n  sink: {{ type: jsonl, config: {{ path: {out} }} }}\nmatrix:\n  - id: first\n    source: {{ ref: a }}\n    sink: {{ config: {{ path: {out_a} }} }}\n  - id: second\n    source: {{ ref: b }}\n    sink: {{ config: {{ path: {out_b} }} }}\n",
             a = dir.path().join("a.csv").display(),
             b = dir.path().join("b.csv").display(),
             out = dir.path().join("out.jsonl").display(),
+            out_a = dir.path().join("out-a.jsonl").display(),
+            out_b = dir.path().join("out-b.jsonl").display(),
         );
         let out = call_tool(
             &ctx(true),
@@ -2017,7 +2019,8 @@ mod tests {
         let preview: Value =
             serde_json::from_str(text.split("-- preview --\n").nth(1).unwrap()).unwrap();
         assert_eq!(preview["row"], "second", "{text}");
-        assert_eq!(preview["records"][0]["id"], json!(2), "{text}");
+        // The CSV source reads every value as text.
+        assert_eq!(preview["records"][0]["id"], json!("2"), "{text}");
     }
 
     /// A retried server-backed run with the same idempotency key returns the
