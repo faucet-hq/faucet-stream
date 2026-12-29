@@ -77,6 +77,7 @@ async fn table_exists(url: &str, table: &str) -> bool {
 
 fn overwrite_config(url: &str, mapping: SqliteColumnMapping) -> SqliteSinkConfig {
     SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         database_url: url.to_string(),
         table_name: "users".to_string(),
         column_mapping: mapping,

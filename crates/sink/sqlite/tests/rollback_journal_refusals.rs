@@ -45,6 +45,7 @@ async fn scalar(url: &str, sql: &str) -> i64 {
 
 fn upsert(url: &str, run_id: &str) -> SqliteSinkConfig {
     SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         database_url: url.to_string(),
         table_name: "users".to_string(),
         column_mapping: SqliteColumnMapping::AutoMap,

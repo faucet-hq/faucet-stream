@@ -102,6 +102,7 @@ fn rollback_spec(run_id: &str, journal: bool, keep_previous: bool) -> RollbackWr
 
 fn config(url: &str, write: WriteSpec) -> SqliteSinkConfig {
     SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         database_url: url.to_string(),
         table_name: "users".to_string(),
         column_mapping: SqliteColumnMapping::AutoMap,

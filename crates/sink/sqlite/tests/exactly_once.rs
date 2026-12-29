@@ -67,6 +67,7 @@ async fn crash_between_write_and_bookmark_yields_no_duplicates() {
     }
 
     let cfg = SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         column_mapping: SqliteColumnMapping::Json {
             column: "data".into(),
         },
