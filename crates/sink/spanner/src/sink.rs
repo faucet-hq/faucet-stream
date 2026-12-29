@@ -1696,6 +1696,16 @@ impl SpannerDriver {
     }
 }
 
+/// What a watermark-checked commit attempt decided.
+enum Verdict {
+    /// The page and its token were buffered and committed.
+    Written,
+    /// This exact page was committed by an earlier attempt: nothing buffered.
+    AlreadyCommitted,
+    /// Another writer's token at or past this page's sequence: nothing buffered.
+    Ahead,
+}
+
 impl SpannerDriver {
     /// Read the last committed watermark token for `scope`.
     async fn read_committed_token(&self, scope: &str) -> Result<Option<String>, FaucetError> {
@@ -1762,18 +1772,57 @@ impl SpannerDriver {
         ));
 
         // The closure retries on ABORTED and must not keep state between
-        // attempts — it clones the pre-built mutation set per attempt.
+        // attempts: it clones the pre-built mutation set per attempt. Each
+        // attempt first reads the scope's stored watermark inside the
+        // transaction (the shared lock makes a concurrent same-scope writer
+        // abort and retry into the verdict below), so a delayed lower sequence
+        // can never commit after a newer one and move the watermark backward.
         let mutations = Arc::new(mutations);
-        self.client
+        let read_sql = format!(
+            "SELECT {tok} FROM {table} WHERE {scope_col} = @scope",
+            tok = faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL,
+            table = SPANNER_COMMIT_TOKEN_TABLE,
+            scope_col = faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
+        );
+        let (_, verdict) = self
+            .client
             .read_write_transaction(move |tx| {
                 let mutations = Arc::clone(&mutations);
+                let read_sql = read_sql.clone();
+                let scope = scope_owned.clone();
+                let token = token_owned.clone();
                 Box::pin(async move {
-                    tx.buffer_write(mutations.as_ref().clone());
-                    Ok::<(), gcloud_spanner::client::Error>(())
+                    let mut stmt = Statement::new(read_sql);
+                    stmt.add_param("scope", &scope);
+                    let stored: Option<String> = {
+                        let mut iter = tx.query(stmt).await?;
+                        match iter.next().await? {
+                            Some(row) => Some(row.column::<String>(0)?),
+                            None => None,
+                        }
+                    };
+                    // The nested `Result` follows `run_cleanup_txn`: a logical
+                    // verdict returns with nothing buffered, so the transaction
+                    // commits no mutations and ABORTED retry is undisturbed.
+                    match faucet_core::check_watermark(stored.as_deref(), &token) {
+                        faucet_core::WatermarkCheck::Behind => {
+                            tx.buffer_write(mutations.as_ref().clone());
+                            Ok::<Verdict, gcloud_spanner::client::Error>(Verdict::Written)
+                        }
+                        faucet_core::WatermarkCheck::Committed => Ok(Verdict::AlreadyCommitted),
+                        // `Ahead`, and any verdict added later: fail closed.
+                        _ => Ok(Verdict::Ahead),
+                    }
                 })
             })
             .await
             .map_err(|e| sink_err("idempotent commit", e))?;
+        match verdict {
+            Verdict::Written | Verdict::AlreadyCommitted => {}
+            Verdict::Ahead => {
+                return Err(faucet_core::watermark_ahead_error(scope, token));
+            }
+        }
         Ok(count)
     }
 }

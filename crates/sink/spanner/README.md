@@ -30,6 +30,16 @@ pipeline:
         type: application_default
 ```
 
+## Exactly-once watermark check
+
+The exactly-once commit reads the scope's stored token inside the read-write
+transaction (so the identity needs `spanner.databases.select` on the token table,
+as it already needs to write it). A token at or past the page's sequence that is
+not this page's own commit refuses the page ("the destination already holds a
+commit at or past page N") with nothing buffered, so a delayed lower sequence
+from a same-scope writer can no longer move the watermark backward; this page's
+own earlier commit (an acknowledgement that was lost) is a no-op success.
+
 ## Configuration
 
 | Field | Type | Default | Description |

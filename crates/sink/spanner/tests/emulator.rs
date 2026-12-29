@@ -753,3 +753,37 @@ async fn names_match_ignoring_case() {
         faucet_core::ColumnMatching::CaseInsensitive
     );
 }
+
+/// R75: a delayed lower sequence from a same-scope writer must not commit after
+/// a newer one (it would move the watermark backward and, for an append sink,
+/// re-write rows); an exact replay of a committed page is a no-op success.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_exactly_once_writer_cannot_lower_the_watermark() {
+    let (sink, conn) = sink_for("em-eo-stale", upsert_spec()).await;
+    let scope = "pipeline::row";
+    let t1 = faucet_core::format_token(1);
+    let t2 = faucet_core::format_token(2);
+    // The newer page lands first.
+    sink.write_batch_idempotent(&[json!({"id": 2, "v": "new"})], scope, &t2)
+        .await
+        .expect("page 2");
+    // The delayed older page arrives: refused, nothing written, watermark intact.
+    let e = sink
+        .write_batch_idempotent(&[json!({"id": 1, "v": "old"})], scope, &t1)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("already holds a commit"), "{e}");
+    assert_eq!(support::count_rows(&conn, "t").await, 1);
+    assert_eq!(
+        sink.last_committed_token(scope).await.expect("token"),
+        Some(t2.clone())
+    );
+    // An exact replay of the committed page succeeds without writing again.
+    let n = sink
+        .write_batch_idempotent(&[json!({"id": 2, "v": "new"})], scope, &t2)
+        .await
+        .expect("replay of the committed page");
+    assert_eq!(n, 1);
+    assert_eq!(support::count_rows(&conn, "t").await, 1);
+}
