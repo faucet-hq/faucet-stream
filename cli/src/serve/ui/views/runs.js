@@ -274,6 +274,15 @@ export async function renderRuns(host, params) {
     withTenant(p);
     return p.toString();
   }
+  /** The runs of `loaded` that sort after the last run of `head` (newest
+   *  first: submitted_at, then run id, both descending) and are not in it. */
+  function olderThan(loaded, head) {
+    const last = head[head.length - 1];
+    if (!last) return [];
+    const ids = new Set(head.map((r) => r.run_id));
+    const at = (r) => Date.parse(r.submitted_at) || 0;
+    return loaded.filter((r) => !ids.has(r.run_id) && (at(r) < at(last) || (at(r) === at(last) && r.run_id < last.run_id)));
+  }
   async function loadList(mode = "fresh") {
     if (mode === "more" && !cursor) return;
     const mine = ++seq;
@@ -281,9 +290,16 @@ export async function renderRuns(host, params) {
     try {
       const data = await api(`/v1/runs?${apiQuery(mode)}`);
       if (!alive || mine !== seq) return;
-      runs = mode === "more" ? runs.concat(data.runs || []) : data.runs || [];
+      const page = data.runs || [];
+      if (mode === "refresh" && data.next_cursor && runs.length > page.length) {
+        // The refresh re-reads at most 500 of the newest runs; keep the older
+        // pages already loaded below them, and their cursor.
+        runs = page.concat(olderThan(runs, page));
+      } else {
+        runs = mode === "more" ? runs.concat(page) : page;
+        cursor = data.next_cursor || null;
+      }
       counts = data.counts || null;
-      cursor = data.next_cursor || null;
       loaded = true;
       listErr = null;
     } catch (e) {
@@ -624,6 +640,7 @@ export async function renderRuns(host, params) {
       onExpired: () => { logState = "expired"; paintLogs(); },
       onLink: (url) => { logState = "in the log service"; logLink = url; pushLog({ text: "the local copy of these logs has aged out; open them in the log service", note: true }); },
       onError: (e) => { logState = "stream error"; pushLog({ text: `log stream error: ${e.message}`, note: true }); },
+      onClosed: () => { logState = "not following"; pushLog({ text: "the log stream closed before the run's logs ended; reopen the run to follow it again", note: true }); },
     });
   }
   let logPaintQueued = false;
@@ -644,7 +661,7 @@ export async function renderRuns(host, params) {
     if (box) {
       const shown = filteredLogs();
       const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-      patch(box, shown.length ? html`${join(shown.map(logLine))}${rec && isLive(rec) && ui.follow ? html`<div class="end">following · new lines appear here</div>` : ""}` : html`<div class="end">${logs.length ? "No line matches." : logState === "expired" ? "These logs have expired from the server." : "No log lines yet."}</div>`);
+      patch(box, shown.length ? html`${join(shown.map(logLine))}${rec && isLive(rec) && ui.follow && (logState === "streaming" || logState === "connecting") ? html`<div class="end">following · new lines appear here</div>` : ""}` : html`<div class="end">${logs.length ? "No line matches." : logState === "expired" ? "These logs have expired from the server." : "No log lines yet."}</div>`);
       if (ui.follow && atEnd) box.scrollTop = box.scrollHeight;
       const c = L.detail.querySelector("#ru-log-count");
       if (c) c.textContent = `${fmtInt(logs.filter((l) => !l.note).length)} lines${ui.logQ || ui.logLv !== "All" ? ` · ${fmtInt(shown.filter((l) => !l.note).length)} match` : ""}`;
@@ -1150,11 +1167,17 @@ export async function renderRuns(host, params) {
   }
   async function discardDlq() {
     if (!ui.dlqLoc) return;
-    const res = await dialog("Discard these dead-letter rows?", html`<p>Matching envelopes at <span class="mono">${ui.dlqLoc}</span>${ui.dlqReason ? ` with reason ${ui.dlqReason}` : ""} are moved to an archive beside the file, or deleted.</p>${check("Delete them instead of archiving", false, { name: "del" })}`, html`${btn("Keep", { kind: "quiet", data: { act: "no" } })}${btn("Discard", { kind: "danger", icon: "trash", data: { act: "yes" } })}`, { icon: "trash", onOpen: (el) => el.addEventListener("change", (e) => e.target.closest(".check")?.classList.toggle("on", e.target.checked)) });
+    // Bind the request to what the dialog shows: the selection (and with it
+    // the DLQ location) can change while the dialog is open.
+    const rid = selected;
+    const location = ui.dlqLoc;
+    const reason = ui.dlqReason || undefined;
+    const res = await dialog("Discard these dead-letter rows?", html`<p>Matching envelopes at <span class="mono">${location}</span>${reason ? ` with reason ${reason}` : ""} are moved to an archive beside the file, or deleted.</p>${check("Delete them instead of archiving", false, { name: "del" })}`, html`${btn("Keep", { kind: "quiet", data: { act: "no" } })}${btn("Discard", { kind: "danger", icon: "trash", data: { act: "yes" } })}`, { icon: "trash", onOpen: (el) => el.addEventListener("change", (e) => e.target.closest(".check")?.classList.toggle("on", e.target.checked)) });
     if (!res || res.act !== "yes") return;
     try {
-      const o = await api("/v1/dlq/discard", { method: "POST", body: { location: ui.dlqLoc, reason: ui.dlqReason || undefined, delete: !!res.values.del } });
+      const o = await api("/v1/dlq/discard", { method: "POST", body: { location, reason, delete: !!res.values.del } });
       toast(`Discarded ${fmtInt(o.discarded)} row${o.discarded === 1 ? "" : "s"} across ${fmtInt(o.files_rewritten)} file${o.files_rewritten === 1 ? "" : "s"}`, "ok");
+      if (!alive || selected !== rid || ui.dlqLoc !== location) return;
       ui.dlqRes = null;
       inspectDlq();
     } catch (e) { toast(`Couldn’t discard: ${e.message}`, "bad"); }
