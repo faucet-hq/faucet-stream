@@ -1045,3 +1045,37 @@ async fn exactly_once_append_refuses_a_generated_always_column() {
         wh.writes()
     );
 }
+
+/// R76/R496 sibling: a later VALUES statement's failure keeps the rows of the
+/// statements that landed (an INSERT is never retried).
+#[tokio::test]
+async fn a_later_insert_failure_keeps_the_landed_chunks_outcomes() {
+    let wh = Warehouse::start().await;
+    wh.on(DESCRIBE, columns(&[("id", "bigint")]));
+    wh.on_seq(
+        "INSERT",
+        vec![
+            ResponseTemplate::new(200).set_body_json(ok()),
+            ResponseTemplate::new(200).set_body_json(failed("BOOM", "second chunk")),
+        ],
+    );
+    let s = sink(&wh, |c| c.batch_size = 1);
+    let out = s
+        .write_batch_partial(&[json!({"id": 1}), json!({"id": 2}), json!({"id": 3})])
+        .await
+        .unwrap();
+    assert!(out[0].is_ok(), "{out:?}");
+    assert!(out[1].is_err() && out[2].is_err(), "{out:?}");
+    assert!(
+        out[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("may or may not")
+    );
+    assert_eq!(
+        wh.writes().len(),
+        2,
+        "no retry of the failed INSERT, nothing sent after it"
+    );
+}

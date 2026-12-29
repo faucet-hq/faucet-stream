@@ -142,6 +142,14 @@ impl Sink for DatabricksSink {
     faucet_core::forward_sink!(inner);
 }
 
+/// Rows in a VALUES relation (0 for any other).
+fn rel_len(rel: &Relation<'_>) -> usize {
+    match rel {
+        Relation::Values(rows) => rows.len(),
+        _ => 0,
+    }
+}
+
 impl DatabricksDriver {
     fn new(config: DatabricksSinkConfig) -> Result<Self, FaucetError> {
         config.validate()?;
@@ -572,6 +580,21 @@ impl DatabricksDriver {
         cols: &[TableColumn],
         eo: Option<(&str, u64)>,
     ) -> Result<(), FaucetError> {
+        self.write_rows_landed(calls, records, cols, eo, &mut 0)
+            .await
+    }
+
+    /// [`write_rows`](Self::write_rows) that also says how many leading rows
+    /// fully acknowledged VALUES statements already landed, so a later
+    /// statement's failure does not erase them from the outcomes.
+    async fn write_rows_landed(
+        &self,
+        calls: &CallSlot,
+        records: &[Value],
+        cols: &[TableColumn],
+        eo: Option<(&str, u64)>,
+        landed: &mut usize,
+    ) -> Result<(), FaucetError> {
         let m = build_matrix(records, cols)?;
         let target = self.target();
         if eo.is_some() {
@@ -627,7 +650,9 @@ impl DatabricksDriver {
                     Replay::Unsafe,
                 ),
             };
+            let rows_in_range = rel_len(&rel);
             self.exec(calls, sql, replay).await?;
+            *landed += rows_in_range;
         }
         Ok(())
     }
@@ -781,8 +806,36 @@ impl DatabricksDriver {
         records: &[Value],
     ) -> Result<Vec<RowOutcome>, FaucetError> {
         if !self.config.write.dedups_by_key() {
-            self.write_page(calls, records).await?;
-            return Ok(records.iter().map(|_| Ok(())).collect());
+            if records.is_empty() {
+                return Ok(Vec::new());
+            }
+            let Some(cols) = self.ensure_table(calls, records, false).await? else {
+                return Ok(records.iter().map(|_| Ok(())).collect());
+            };
+            let mut landed = 0usize;
+            return match self
+                .write_rows_landed(calls, records, &cols, None, &mut landed)
+                .await
+            {
+                Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
+                // Nothing settled: the page failed as a whole.
+                Err(e) if landed == 0 => Err(e),
+                // Earlier statements landed: they keep their outcome and only
+                // the rest fail (an INSERT is never retried, so the failed
+                // statement's rows may or may not have landed).
+                Err(e) => Ok((0..records.len())
+                    .map(|i| {
+                        if i < landed {
+                            Ok(())
+                        } else {
+                            Err(FaucetError::Sink(format!(
+                                "databricks sink: a later statement failed ({e}); this row may \
+                                 or may not have landed"
+                            )))
+                        }
+                    })
+                    .collect()),
+            };
         }
         if records.is_empty() {
             return Ok(Vec::new());
