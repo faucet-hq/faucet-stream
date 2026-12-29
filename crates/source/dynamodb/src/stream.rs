@@ -94,6 +94,43 @@ fn chunk_size(batch_size: usize) -> usize {
     }
 }
 
+/// The recovery replay after a gap resnapshot: `max_messages` must not cut it
+/// short (an old event left applied over the fresh snapshot, a live item
+/// deleted), so the cap waits until every shard open at the start has read a
+/// record created after the recovery began (`tip_ms`) or reported itself caught
+/// up (or finished). With no recovery the cap always applies.
+#[derive(Debug, Default)]
+pub(crate) struct Recovery {
+    tip_ms: i64,
+    pending: std::collections::BTreeSet<String>,
+}
+
+impl Recovery {
+    pub(crate) fn begin(tip_ms: i64, shards: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            tip_ms,
+            pending: shards.into_iter().collect(),
+        }
+    }
+
+    /// `shard` emitted a record created at `created_ms`.
+    pub(crate) fn read_to(&mut self, shard: &str, created_ms: i64) {
+        if created_ms > self.tip_ms {
+            self.pending.remove(shard);
+        }
+    }
+
+    /// `shard` reported caught up, or finished.
+    pub(crate) fn settled(&mut self, shard: &str) {
+        self.pending.remove(shard);
+    }
+
+    /// Whether `max_messages` may stop the run now.
+    pub(crate) fn cap_allowed(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
 impl DynamoDbSource {
     /// Create a new DynamoDB source. Validates the config and builds the AWS
     /// clients; no network I/O until streaming.
@@ -344,9 +381,7 @@ impl DynamoDbSource {
             // later event to repair it), so the cap waits until each shard has
             // read past `recover_tip_ms` (everything that existed when recovery
             // began) or reported itself caught up.
-            let mut recover_tip_ms: i64 = 0;
-            let mut recover_pending: std::collections::BTreeSet<String> =
-                std::collections::BTreeSet::new();
+            let mut recovery = Recovery::default();
             let mut gaps = detect_gaps(&bm, &arn, &described);
             let unverified = unverified_empty_shards(&bm, &described);
             if !unverified.is_empty() {
@@ -404,8 +439,10 @@ impl DynamoDbSource {
                         }
                         self.complete_read.complete();
                         bm = capture;
-                        recover_tip_ms = crate::lag::now_ms();
-                        recover_pending = described.iter().map(|s| s.id.clone()).collect();
+                        recovery = Recovery::begin(
+                            crate::lag::now_ms(),
+                            described.iter().map(|s| s.id.clone()),
+                        );
                     }
                 }
             }
@@ -483,9 +520,7 @@ impl DynamoDbSource {
                     Some(ShardEvent::Records { shard_id, records }) => {
                         if let Some(ts) = records.iter().filter_map(|(_, r)| r["ts_ms"].as_i64()).max() {
                             self.with_lag(|t| t.observe(&shard_id, ts));
-                            if ts > recover_tip_ms {
-                                recover_pending.remove(&shard_id);
-                            }
+                            recovery.read_to(&shard_id, ts);
                         }
                         for (sequence, record) in records {
                             buffer.push(record);
@@ -499,7 +534,7 @@ impl DynamoDbSource {
                             }
                             if let Some(max) = max_messages
                                 && total >= max
-                                && recover_pending.is_empty()
+                                && recovery.cap_allowed()
                             {
                                 tracing::info!(table = %self.config.table_name, max,
                                     "dynamodb streams: max_messages reached");
@@ -510,7 +545,7 @@ impl DynamoDbSource {
                     }
                     Some(ShardEvent::Yielded { lease, delay, caught_up }) => {
                         if caught_up {
-                            recover_pending.remove(&lease.shard_id);
+                            recovery.settled(&lease.shard_id);
                             self.with_lag(|t| t.caught_up(&lease.shard_id));
                             bm.verify_empty(&lease.shard_id, crate::state::unix_now());
                         }
@@ -518,7 +553,7 @@ impl DynamoDbSource {
                     }
                     Some(ShardEvent::Done { shard_id }) => {
                         self.with_lag(|t| t.close(&shard_id));
-                        recover_pending.remove(&shard_id);
+                        recovery.settled(&shard_id);
                         bm.finish(&shard_id);
                         sched.finished(&shard_id);
                         if !sched.planner().has_children(&shard_id) {
@@ -553,7 +588,7 @@ impl DynamoDbSource {
                 // the tip; it stops as soon as the last shard has.
                 if let Some(max) = max_messages
                     && total >= max
-                    && recover_pending.is_empty()
+                    && recovery.cap_allowed()
                 {
                     tracing::info!(table = %self.config.table_name, max,
                         "dynamodb streams: max_messages reached after the recovery replay");
@@ -1451,5 +1486,20 @@ mod tests {
         segs.sort_unstable();
         assert_eq!(segs, (0..40).collect::<Vec<u64>>(), "each segment once");
         assert!(last.is_some());
+    }
+
+    /// R334: the cap is deferred until each shard read past the recovery tip
+    /// or settled; with no recovery it always applies.
+    #[test]
+    fn the_recovery_defers_the_cap_until_every_shard_passed_the_tip() {
+        assert!(Recovery::default().cap_allowed());
+        let mut r = Recovery::begin(1_000, ["s1".to_string(), "s2".to_string()]);
+        assert!(!r.cap_allowed());
+        r.read_to("s1", 900); // an old record: still replaying
+        assert!(!r.cap_allowed());
+        r.read_to("s1", 1_001); // past the tip
+        assert!(!r.cap_allowed(), "s2 is still replaying");
+        r.settled("s2"); // caught up (or finished)
+        assert!(r.cap_allowed());
     }
 }
