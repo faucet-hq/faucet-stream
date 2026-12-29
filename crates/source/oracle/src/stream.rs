@@ -512,13 +512,31 @@ impl Source for OracleSource {
             let mut stmt = conn.statement(&sql).build().map_err(|e| stmt_err(&e))?;
             let names: Vec<String> = stmt.bind_names().iter().map(|s| s.to_string()).collect();
             let binds = resolve_binds(&names, &planned.params, planned.bookmark.as_ref())?;
-            let owned = owned_binds(binds);
-            let named: Vec<(&str, &dyn ToSql)> = owned
+            // The row read retries a text-cursor conversion failure with the
+            // bookmark bound as text; the bounds query must too, or sharding a
+            // text-cursor table fails where the read succeeds (R159). The
+            // query is read-only, so the retry has no side effect.
+            let typed = owned_binds(binds.clone());
+            let typed_bookmark = typed
+                .iter()
+                .any(|(_, b)| matches!(b, OwnedBind::Timestamp(_) | OwnedBind::TimestampTz(_)));
+            let named: Vec<(&str, &dyn ToSql)> = typed
                 .iter()
                 .map(|(n, b)| (n.as_str(), as_tosql(b)))
                 .collect();
-            stmt.query_row_as_named::<(Option<i64>, Option<i64>)>(&named)
-                .map_err(|e| stmt_err(&e))
+            match stmt.query_row_as_named::<(Option<i64>, Option<i64>)>(&named) {
+                Ok(bounds) => Ok(bounds),
+                Err(e) if typed_bookmark && is_datetime_conversion_error(&e.to_string()) => {
+                    let text = text_binds(binds);
+                    let named: Vec<(&str, &dyn ToSql)> = text
+                        .iter()
+                        .map(|(n, b)| (n.as_str(), as_tosql(b)))
+                        .collect();
+                    stmt.query_row_as_named::<(Option<i64>, Option<i64>)>(&named)
+                        .map_err(|e| stmt_err(&e))
+                }
+                Err(e) => Err(stmt_err(&e)),
+            }
         }))
         .await?;
         Ok(pk_shards_from_bounds(
