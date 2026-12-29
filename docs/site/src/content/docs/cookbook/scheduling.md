@@ -131,18 +131,31 @@ by more than ~30 seconds.
 
 If the next tick cannot be computed (the cron library fails), `faucet
 schedule` stops with a non-zero exit and a `cannot compute the next tick`
-message once the run in flight finishes. It ends quietly (exit 0) only when a
-seven-field cron's year field has run out.
+message once the run in flight finishes. It ends on its own only when a
+seven-field cron's year field has run out (exit 0, unless the final run's
+failure trips `on_failure: stop` or `max_consecutive_failures`).
 
 ## Missed-tick behavior
 
 The scheduler advances from the **scheduled** tick, not the wall clock, so a
 single occurrence is **not skipped** just because dispatch latency pushed the
 clock a little past it — it fires promptly (slightly late) and the schedule
-resumes. But if many ticks elapsed (the process was down, or a run took longer
-than several cron periods), the backlog is **collapsed to a single catch-up**:
-the scheduler fires once at the next due time and moves on. There is no
-catch-up storm and no flood of backfilled runs.
+resumes. But if many ticks elapsed while the process was running (a run took
+longer than several cron periods, or the machine was suspended), the backlog
+is **collapsed to a single catch-up**: the scheduler fires once at the next
+due time and moves on. There is no catch-up storm and no flood of backfilled
+runs.
+
+`faucet schedule` keeps no record of its ticks between processes. After a
+restart it starts at the next occurrence after it starts (or at once with
+`start_immediately: true`); ticks that fell due while no process was running
+are not run. When missed ticks must run after downtime, run the schedule
+under `faucet serve` (see [Schedules](/faucet-stream/cookbook/schedules/)),
+whose `catch_up` runs the latest missed tick once.
+
+A schedule whose cron runs out of occurrences (a seven-field cron's year
+field) stops ticking but finishes first: the run in flight completes under the
+usual failure handling, and a tick it queued (`overlap_policy: queue`) runs.
 
 To find out how late a run fired, scrape
 `faucet_schedule_run_lateness_seconds` (histogram: `actual_start −
@@ -268,8 +281,13 @@ On SIGHUP faucet re-reads and re-validates the config file (cron, timezone,
 pipeline, execution, resilience, SLA) and atomically swaps the schedule for the
 next tick. If the new config is **invalid** (bad cron, missing `schedule:`,
 unknown connector, …) the reload is rejected, an error is logged, and the
-scheduler keeps running on the previous config. The consecutive-failure counter
-and run ordinal are preserved across a reload. Each attempt is counted in
+scheduler keeps running on the previous config. The reloaded `overlap_policy`,
+`on_failure`, `max_runs` and `max_consecutive_failures` apply from the next tick
+or run result; the consecutive-failure counter, the successful-run count and
+the run ordinal are preserved, so a lowered `max_runs` that is already met ends
+the scheduler when the next run finishes. A tick queued under
+`overlap_policy: queue` is dropped when the reloaded policy no longer queues.
+Each attempt is counted in
 `faucet_schedule_reloads_total{pipeline,outcome=ok|error}`.
 
 The shared `auth:` catalog (cached tokens), lineage emitter, notifier, and

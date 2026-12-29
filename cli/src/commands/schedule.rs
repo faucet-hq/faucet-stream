@@ -672,7 +672,7 @@ async fn run_loop(
     loop {
         let now = Utc::now();
 
-        if now >= next_due {
+        if !state.exhausted() && now >= next_due {
             match state.on_tick(running.is_some()) {
                 TickAction::Dispatch => {
                     run_ordinal += 1;
@@ -744,13 +744,11 @@ async fn run_loop(
             next_due = match compiled.try_next_due_after_tick(next_due, Utc::now()) {
                 Ok(Some(t)) => t,
                 Ok(None) => {
-                    return finish_last_run(
-                        running.take(),
-                        shutdown.recv(),
-                        compiled.shutdown_grace,
-                        &pipeline_name,
-                    )
-                    .await;
+                    // No further occurrence: stop ticking, but keep handling
+                    // the run in flight and a tick it queued (#1168 R344).
+                    tracing::info!(pipeline = %pipeline_name, "no further scheduled occurrences; exiting once the in-flight run and any queued tick finish");
+                    state.set_exhausted(true);
+                    next_due
                 }
                 Err(e) => {
                     return stop_on_tick_error(
@@ -765,13 +763,23 @@ async fn run_loop(
             };
         }
 
+        if state.done(running.is_some()) {
+            tracing::info!(pipeline = %pipeline_name, "no further scheduled occurrences; exiting");
+            m::in_flight(&pipeline_name, 0);
+            return Ok(());
+        }
+
         let now2 = Utc::now();
         m::heartbeat(&pipeline_name, now2);
-        m::next_tick(&pipeline_name, next_due);
-        let chunk = (next_due - now2)
-            .to_std()
-            .unwrap_or(Duration::ZERO)
-            .min(MAX_SLEEP);
+        let chunk = if state.exhausted() {
+            MAX_SLEEP
+        } else {
+            m::next_tick(&pipeline_name, next_due);
+            (next_due - now2)
+                .to_std()
+                .unwrap_or(Duration::ZERO)
+                .min(MAX_SLEEP)
+        };
 
         tokio::select! {
             biased;
@@ -902,6 +910,12 @@ async fn run_loop(
                 match reload_bundle(&path, profile.as_deref()).await {
                     Ok(b) => {
                         compiled = b.compiled;
+                        // The policies come from the reloaded schedule; the
+                        // run counters stay (#1168 R343).
+                        if state.reconfigure(&compiled) {
+                            pending_scheduled_for = None;
+                            tracing::warn!(pipeline = %pipeline_name, "queued tick dropped: the reloaded overlap_policy no longer queues");
+                        }
                         nodes = b.nodes;
                         execution = b.execution;
                         resilience = b.resilience;
@@ -917,8 +931,16 @@ async fn run_loop(
                             .as_ref()
                             .and_then(|r| r.circuit_breaker)
                             .map(|cb| cb.cooldown);
-                        next_due = match reload_next_due(&compiled, running.is_some(), Utc::now(), next_due) {
-                            Ok(t) => t,
+                        next_due = match reload_next_due(&compiled, running.is_some(), Utc::now()) {
+                            Ok(Some(t)) => {
+                                state.set_exhausted(false);
+                                t
+                            }
+                            Ok(None) => {
+                                tracing::info!(pipeline = %pipeline_name, "the reloaded schedule has no further occurrence");
+                                state.set_exhausted(true);
+                                next_due
+                            }
                             Err(e) => {
                                 return stop_on_tick_error(
                                     running.take(),
@@ -953,17 +975,18 @@ async fn run_loop(
 
 /// The next tick after a hot reload: `start_immediately` fires at once only
 /// when no run is in flight — an immediate tick during a run would overlap it
-/// (and under `overlap_policy: forbid` stop the scheduler).
+/// (and under `overlap_policy: forbid` stop the scheduler). `None` when the
+/// reloaded cron has no further occurrence (it used to fall back to the tick
+/// that had already fired, firing it again).
 fn reload_next_due(
     compiled: &CompiledSchedule,
     running: bool,
     now: chrono::DateTime<Utc>,
-    previous: chrono::DateTime<Utc>,
-) -> Result<chrono::DateTime<Utc>, NextTickError> {
+) -> Result<Option<chrono::DateTime<Utc>>, NextTickError> {
     if compiled.start_immediately && !running {
-        Ok(now)
+        Ok(Some(now))
     } else {
-        Ok(compiled.try_next_after(now)?.unwrap_or(previous))
+        compiled.try_next_after(now)
     }
 }
 
@@ -1005,29 +1028,6 @@ async fn wait_for_run(
         Some(rr) => classify((&mut rr.handle).await, breaker_cooldown),
         None => std::future::pending().await,
     }
-}
-
-/// The schedule has no further occurrence: let the in-flight run finish (or
-/// drain it on a stop signal) and exit. Only a stop is an error; a failed
-/// final run is logged.
-async fn finish_last_run(
-    running: Option<RunningRun>,
-    stop: impl std::future::Future<Output = ()>,
-    grace: Duration,
-    pipeline_name: &str,
-) -> CliResult<()> {
-    tracing::info!(pipeline = %pipeline_name, "no further scheduled occurrences; exiting once the in-flight run finishes");
-    if let Some(rr) = running {
-        let finished = finish_or_drain(rr, stop, grace, pipeline_name).await;
-        m::in_flight(pipeline_name, 0);
-        if let Err(e) = &finished {
-            tracing::error!(pipeline = %pipeline_name, detail = %e, "final run failed");
-        }
-        if matches!(finished, Err(CliError::Cancelled)) {
-            return Err(CliError::Cancelled);
-        }
-    }
-    Ok(())
 }
 
 /// Await `run`; when `stop` resolves first, drain it like the shutdown arm
@@ -1331,36 +1331,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_last_run_is_awaited_and_only_a_stop_is_an_error() {
-        assert!(
-            finish_last_run(None, std::future::pending(), Duration::ZERO, "p")
-                .await
-                .is_ok()
-        );
-        let ok = running(tokio::spawn(async { Ok(summary(0, 1)) }));
-        assert!(
-            finish_last_run(Some(ok), std::future::pending(), Duration::ZERO, "p")
-                .await
-                .is_ok()
-        );
-        let failed = running(tokio::spawn(async {
-            Err(CliError::Internal("disk full".into()))
-        }));
-        assert!(
-            finish_last_run(Some(failed), std::future::pending(), Duration::ZERO, "p")
-                .await
-                .is_ok(),
-            "a failed final run is logged, not returned"
-        );
-        let slow = running(tokio::spawn(async {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            Ok(summary(0, 1))
-        }));
-        let out = finish_last_run(Some(slow), async {}, Duration::from_millis(10), "p").await;
-        assert!(matches!(out, Err(CliError::Cancelled)), "{out:?}");
-    }
-
-    #[tokio::test]
     async fn a_failed_tick_search_stops_the_scheduler_with_an_error() {
         let e = NextTickError::Search("TimeSearchLimitExceeded".into());
         let err = tick_error("0 0 * * *", "UTC", &e);
@@ -1403,7 +1373,7 @@ mod tests {
     fn a_reload_whose_search_fails_is_an_error() {
         let c = compiled("cron: \"0 0 * * *\"");
         let far = chrono::TimeZone::with_ymd_and_hms(&Utc, 9999, 12, 31, 0, 0, 0).unwrap();
-        assert!(reload_next_due(&c, true, far, far).is_err());
+        assert!(reload_next_due(&c, true, far).is_err());
     }
 
     #[tokio::test]
@@ -1674,8 +1644,8 @@ mod tests {
     fn a_reload_during_a_run_does_not_tick_immediately() {
         let c = compiled("cron: \"0 0 * * *\"\nstart_immediately: true\noverlap_policy: forbid");
         let now = Utc::now();
-        assert_eq!(reload_next_due(&c, false, now, now).unwrap(), now);
-        assert!(reload_next_due(&c, true, now, now).unwrap() > now);
+        assert_eq!(reload_next_due(&c, false, now).unwrap(), Some(now));
+        assert!(reload_next_due(&c, true, now).unwrap().unwrap() > now);
     }
 
     #[tokio::test]
