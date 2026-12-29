@@ -52,6 +52,54 @@ pub async fn read_capped_utf8_line<R: AsyncBufRead + Unpin>(
     })
 }
 
+/// One read from [`read_capped_singer_line`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum SingerLine {
+    /// A complete UTF-8 line, without its terminator.
+    Line(String),
+    /// The line exceeded the cap; nothing more should be read.
+    TooLong,
+    /// End of input.
+    Eof,
+    /// A line that is not valid UTF-8. `json_like` is true when its first
+    /// non-whitespace byte is `{`: such a line was meant to be a message, and
+    /// skipping it would let a later `STATE` checkpoint past a lost record
+    /// (R242). Anything else is log noise.
+    NotUtf8 {
+        /// Whether the line starts like a JSON object.
+        json_like: bool,
+        /// Why the bytes are not UTF-8.
+        reason: String,
+    },
+}
+
+/// [`read_capped_utf8_line`] reporting an undecodable line as
+/// [`SingerLine::NotUtf8`] (with whether it looked like a JSON message)
+/// instead of an `io::Error`.
+pub async fn read_capped_singer_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> std::io::Result<SingerLine> {
+    Ok(match read_capped_bytes(reader, max).await? {
+        Raw::Line(buf) => match String::from_utf8(buf) {
+            Ok(line) => SingerLine::Line(line),
+            Err(e) => {
+                let json_like = e
+                    .as_bytes()
+                    .iter()
+                    .find(|b| !b.is_ascii_whitespace())
+                    .is_some_and(|b| *b == b'{');
+                SingerLine::NotUtf8 {
+                    json_like,
+                    reason: format!("line is not valid UTF-8: {}", e.utf8_error()),
+                }
+            }
+        },
+        Raw::TooLong => SingerLine::TooLong,
+        Raw::Eof => SingerLine::Eof,
+    })
+}
+
 enum Raw {
     Line(Vec<u8>),
     TooLong,
@@ -220,6 +268,44 @@ mod tests {
         assert_eq!(
             read_capped_line(&mut r, 4).await.unwrap(),
             CappedLine::TooLong
+        );
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_line_says_whether_it_looked_like_a_message() {
+        let mut r = tokio::io::BufReader::new(
+            &b"\xff{\"type\":1}\n {\"x\": \"\xff\"}\nplain \xff noise\nok\n"[..],
+        );
+        // first byte is 0xff: not JSON-looking even though a `{` follows
+        assert!(matches!(
+            read_capped_singer_line(&mut r, 64).await.unwrap(),
+            SingerLine::NotUtf8 {
+                json_like: false,
+                ..
+            }
+        ));
+        // leading whitespace, then `{`: a message that must not be skipped
+        assert!(matches!(
+            read_capped_singer_line(&mut r, 64).await.unwrap(),
+            SingerLine::NotUtf8 {
+                json_like: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            read_capped_singer_line(&mut r, 64).await.unwrap(),
+            SingerLine::NotUtf8 {
+                json_like: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            read_capped_singer_line(&mut r, 64).await.unwrap(),
+            SingerLine::Line("ok".into())
+        );
+        assert_eq!(
+            read_capped_singer_line(&mut r, 64).await.unwrap(),
+            SingerLine::Eof
         );
     }
 }
