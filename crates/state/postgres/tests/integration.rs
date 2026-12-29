@@ -274,12 +274,21 @@ async fn compare_and_put_handles_values_containing_nul() {
     let (_container, url) = start_postgres().await;
     let store = PostgresStateStore::connect(&url).await.expect("connect");
     store.ensure_table().await.expect("ensure_table");
-    let a = json!({"cursor": "abc\u{0}def"});
+    let a = json!({"cursor": "abc\u{0}def", "next": 3});
+    let reordered = json!({"next": 3, "cursor": "abc\u{0}def"});
     let b = json!({"cursor": "next\u{0}"});
     assert!(store.compare_and_put("k", None, &a).await.unwrap());
     let held = store.get("k").await.unwrap().unwrap();
     assert_eq!(held, a);
     assert!(!store.compare_and_put("k", Some(&b), &b).await.unwrap());
-    assert!(store.compare_and_put("k", Some(&held), &b).await.unwrap());
-    assert_eq!(store.get("k").await.unwrap(), Some(b));
+    assert!(
+        store
+            .compare_and_put("k", Some(&reordered), &b)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.get("k").await.unwrap(), Some(b.clone()));
+    assert!(store.compare_and_put("k", Some(&b), &a).await.unwrap());
+    assert!(store.compare_and_delete("k", &reordered).await.unwrap());
+    assert!(store.get("k").await.unwrap().is_none());
 }

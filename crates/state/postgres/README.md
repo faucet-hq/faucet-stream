@@ -175,7 +175,10 @@ JSONB cannot hold the character U+0000, so a value that contains it (an opaque A
 | `list(prefix)` | `SELECT key FROM <table> WHERE left(key, char_length($1)) = $1 ORDER BY key` | Literal prefix match (no `LIKE` wildcards) — how `faucet state show\|export` enumerate a pipeline's keys. |
 | `put_batch(entries)` | the upsert above, once per entry, in one transaction | All-or-nothing (`supports_atomic_batch() == true`) — what `faucet state import` uses. |
 | `compare_and_put(key, expected, value)` | `UPDATE <table> SET value = $2, updated_at = NOW() WHERE key = $1 AND value = $3`, or `INSERT … ON CONFLICT (key) DO NOTHING` when `expected` is absent | Writes only when the stored value still equals `expected` (JSONB equality, so key order does not matter); returns whether a row changed. Atomic across processes (`supports_compare_and_put() == true`) — the run lease takes with it, so two `faucet run` processes sharing this table cannot both start the same row. |
-| `compare_and_delete(key, expected)` | `DELETE FROM <table> WHERE key = $1 AND value = $2` | Atomically removes the matching JSONB value and returns whether a row was removed. |
+| `compare_and_delete(key, expected)` | `DELETE FROM <table> WHERE key = $1 AND value = $2` | Atomically removes the matching value and returns whether a row was removed. Escaped JSON values compare by decoded content, with deletion guarded by the exact stored value. |
+
+Connections opened by the store use a 30-second statement timeout. Set a
+statement timeout on caller-supplied pools as well to bound lock waits.
 
 The pipeline reads the bookmark **before** fetching and writes it **only after the sink confirms** the batch, so a crash mid-write never advances state past delivered data.
 

@@ -7,6 +7,8 @@ use faucet_core::{FaucetError, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 
+const STATEMENT_TIMEOUT_MS: &str = "30000";
+
 /// Default name for the state-store table. Override via
 /// [`PostgresStateStore::connect_with`].
 pub const DEFAULT_TABLE: &str = "faucet_state";
@@ -76,7 +78,7 @@ impl PostgresStateStore {
             })?;
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
-            .connect_with(opts)
+            .connect_with(opts.options([("statement_timeout", STATEMENT_TIMEOUT_MS)]))
             .await
             .map_err(|e| {
                 FaucetError::State(format!("PostgreSQL state-store connection failed: {e}"))
@@ -89,7 +91,8 @@ impl PostgresStateStore {
     }
 
     /// Construct from an existing pool. Useful when integrators already
-    /// manage a shared `PgPool`.
+    /// manage a shared `PgPool`. Configure a statement timeout on that pool
+    /// to bound waits for database locks.
     pub fn from_pool(pool: PgPool, table: impl Into<String>) -> Result<Self, FaucetError> {
         let table = table.into();
         validate_table_name(&table)?;
@@ -98,6 +101,54 @@ impl PostgresStateStore {
             sql: Statements::of(&table),
             table,
         })
+    }
+
+    async fn get_raw(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+        validate_state_key(key)?;
+        let row = sqlx::query(&self.sql.select)
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| {
+                FaucetError::State(format!("Postgres SELECT for key '{key}' failed: {e}"))
+            })?;
+        match row {
+            None => Ok(None),
+            Some(r) => {
+                let value: Value = r.try_get(0).map_err(|e| {
+                    FaucetError::State(format!(
+                        "failed to decode JSONB column for key '{key}': {e}"
+                    ))
+                })?;
+                Ok(Some(value))
+            }
+        }
+    }
+
+    async fn compare_guard(
+        &self,
+        key: &str,
+        expected: &Value,
+    ) -> Result<Option<Value>, FaucetError> {
+        if holds_nul(expected) || envelope_shaped(expected) {
+            self.escaped_guard(key, expected).await
+        } else {
+            Ok(Some(expected.clone()))
+        }
+    }
+
+    async fn escaped_guard(
+        &self,
+        key: &str,
+        expected: &Value,
+    ) -> Result<Option<Value>, FaucetError> {
+        let Some(raw) = self.get_raw(key).await? else {
+            return Ok(None);
+        };
+        let decoded = unwrap_nul(raw.clone())?;
+        Ok((faucet_core::util::canonical_json(&decoded)
+            == faucet_core::util::canonical_json(expected))
+        .then_some(raw))
     }
 
     /// Returns the table name in use.
@@ -246,25 +297,7 @@ pub(crate) fn unwrap_nul(value: Value) -> Result<Value, FaucetError> {
 #[async_trait]
 impl StateStore for PostgresStateStore {
     async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
-        validate_state_key(key)?;
-        let row = sqlx::query(&self.sql.select)
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| {
-                FaucetError::State(format!("Postgres SELECT for key '{key}' failed: {e}"))
-            })?;
-        match row {
-            None => Ok(None),
-            Some(r) => {
-                let value: Value = r.try_get(0).map_err(|e| {
-                    FaucetError::State(format!(
-                        "failed to decode JSONB column for key '{key}': {e}"
-                    ))
-                })?;
-                unwrap_nul(value).map(Some)
-            }
-        }
+        self.get_raw(key).await?.map(unwrap_nul).transpose()
     }
 
     async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
@@ -329,13 +362,13 @@ impl StateStore for PostgresStateStore {
             Some(_) => &self.sql.compare_update,
             None => &self.sql.insert_absent,
         };
-        // Both sides in their stored form, so a NUL-escaped value compares
-        // against its envelope.
         let stored = wrap_nul(value)?;
-        let old = expected.map(wrap_nul).transpose()?;
         let mut query = sqlx::query(sql).bind(key).bind(stored.as_ref());
-        if let Some(old) = &old {
-            query = query.bind(old.as_ref());
+        if let Some(expected) = expected {
+            let Some(old) = self.compare_guard(key, expected).await? else {
+                return Ok(false);
+            };
+            query = query.bind(old);
         }
         let done = query.execute(&self.pool).await.map_err(|e| {
             FaucetError::State(format!(
@@ -351,10 +384,12 @@ impl StateStore for PostgresStateStore {
 
     async fn compare_and_delete(&self, key: &str, expected: &Value) -> Result<bool, FaucetError> {
         validate_state_key(key)?;
-        let old = wrap_nul(expected)?;
+        let Some(old) = self.compare_guard(key, expected).await? else {
+            return Ok(false);
+        };
         let done = sqlx::query(&self.sql.compare_delete)
             .bind(key)
-            .bind(old.as_ref())
+            .bind(old)
             .execute(&self.pool)
             .await
             .map_err(|e| {
