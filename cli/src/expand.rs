@@ -94,6 +94,12 @@ pub struct ExpandedNode {
     /// Whether the policy owner trusts this node's sink `attributes`
     /// ([`crate::config::AttributeTrust`]); `true` outside `faucet serve`.
     pub sink_attested: bool,
+    /// The sink destination is static: its resolved config holds no run-time
+    /// token (`${now.*}`, `${backfill.*}`, parent fields) and the config declares
+    /// no `params:`. Decides whether a legacy exactly-once watermark one page
+    /// ahead of the state store is adopted (R321). Conservatively `false` when
+    /// unsure.
+    pub sink_destination_static: bool,
     /// The same for the DLQ's `attributes`.
     pub dlq_attested: bool,
     /// Compiled schema-drift policy spec (pipeline-level; same for every node).
@@ -826,6 +832,7 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
             out.push(ExpandedNode {
                 opt_outs: Vec::new(),
                 sink_attested: true,
+                sink_destination_static: false,
                 dlq_attested: true,
                 id: ids[i].clone(),
                 row_index: i,
@@ -1713,6 +1720,7 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
         let base = ExpandedNode {
             opt_outs: Vec::new(),
             sink_attested,
+            sink_destination_static: sink_destination_is_static(&merged_sink, cfg),
             dlq_attested,
             id: ids[i].clone(),
             row_index: i,
@@ -6408,4 +6416,17 @@ matrix:
         ))
         .expect("clock and vars tokens stay allowed");
     }
+}
+
+/// Whether a row's sink destination can differ between runs without the config
+/// text saying so: a surviving `${...}` token in the resolved sink config
+/// (`${now.*}`, `${backfill.*}`, a parent field, `${partition.*}`,
+/// `${tenant.*}`) or a `params:` block (values are bound before parsing, so a
+/// param can move the destination without leaving a trace). `env`, `file`,
+/// secret and `vars` references are resolved at load and count as constants.
+pub fn sink_destination_is_static(
+    sink: &crate::config::ConnectorSpec,
+    cfg: &PipelineConfig,
+) -> bool {
+    cfg.params.is_empty() && !sink.config.to_string().contains("${")
 }

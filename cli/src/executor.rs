@@ -3567,6 +3567,7 @@ async fn build_pipeline<'a>(
     let mut pipeline = Pipeline::new(source, sink)
         .with_name(pipeline_name.to_owned())
         .with_metric_name(opts.metric_pipeline())
+        .with_destination_static(node.sink_destination_static)
         .with_row(row_id.to_owned())
         .with_run_id(run_id.to_owned())
         .with_usage_meter(observers.meter)
@@ -6270,6 +6271,7 @@ mod tests {
             ExpandedNode {
                 opt_outs: Vec::new(),
                 sink_attested: true,
+                sink_destination_static: false,
                 dlq_attested: true,
                 id: id.into(),
                 row_index: 0,
@@ -8599,6 +8601,7 @@ matrix:
             ExpandedNode {
                 opt_outs: Vec::new(),
                 sink_attested: true,
+                sink_destination_static: false,
                 dlq_attested: true,
                 id: id.into(),
                 row_index: 0,
@@ -8693,6 +8696,7 @@ matrix:
         let c = ExpandedNode {
             opt_outs: Vec::new(),
             sink_attested: true,
+            sink_destination_static: false,
             dlq_attested: true,
             id: "c".into(),
             row_index: 0,
@@ -9156,6 +9160,7 @@ matrix:
         ExpandedNode {
             opt_outs: Vec::new(),
             sink_attested: true,
+            sink_destination_static: false,
             dlq_attested: true,
             id: "n".into(),
             row_index: 0,
@@ -9617,6 +9622,7 @@ matrix:
         let orphan = ExpandedNode {
             opt_outs: Vec::new(),
             sink_attested: true,
+            sink_destination_static: false,
             dlq_attested: true,
             id: "orphan".into(),
             row_index: 0,

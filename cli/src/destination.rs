@@ -439,6 +439,7 @@ mod tests {
         ExpandedNode {
             opt_outs: Vec::new(),
             sink_attested: true,
+            sink_destination_static: false,
             dlq_attested: true,
             id: id.into(),
             row_index: 0,
