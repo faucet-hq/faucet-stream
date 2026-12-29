@@ -1124,15 +1124,32 @@ mod tests {
         assert!(!is_commit_sha("main"));
     }
 
+    /// Two sidecars for one stem make the template unusable for the pull,
+    /// whatever order they are listed in (#1168 R241). This used to assert
+    /// that the last one listed won, which was the defect.
     #[test]
-    fn two_sidecars_for_one_stem_warn_and_last_wins() {
-        let p = pair_files(vec![
-            f("a.yaml", "a: 1"),
-            f("a.faucet.yml", "launch: false"),
-            f("a.faucet.yaml", "launch: true"),
-        ]);
-        assert_eq!(p.warnings.len(), 1);
-        assert!(p.templates[0].sidecar.as_ref().unwrap().launch);
+    fn two_sidecars_for_one_stem_make_the_template_unusable() {
+        for files in [
+            vec![
+                f("a.yaml", "a: 1"),
+                f("a.faucet.yml", "launch: false"),
+                f("a.faucet.yaml", "launch: true"),
+            ],
+            vec![
+                f("a.faucet.yaml", "launch: true"),
+                f("a.faucet.yml", "launch: false"),
+                f("a.yaml", "a: 1"),
+            ],
+        ] {
+            let p = pair_files(files);
+            assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+            assert_eq!(p.templates.len(), 1);
+            let t = &p.templates[0];
+            assert_eq!(t.stem, "a");
+            assert!(t.sidecar.is_none());
+            let why = t.unusable.as_deref().unwrap();
+            assert!(why.contains("ambiguous sidecars"), "{why}");
+        }
     }
 
     #[test]
