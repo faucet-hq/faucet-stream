@@ -122,6 +122,15 @@ pub struct Manifest {
     /// Result schema.
     #[serde(default)]
     pub schema: Option<ResultSchema>,
+    /// The server cut the result at its row or byte limit.
+    #[serde(default)]
+    pub truncated: Option<bool>,
+    /// Rows in the whole result, when the server says.
+    #[serde(default)]
+    pub total_row_count: Option<i64>,
+    /// Chunks in the whole result, when the server says.
+    #[serde(default)]
+    pub total_chunk_count: Option<i64>,
 }
 
 /// A statement response (only the fields the connectors consume). `result`
@@ -146,6 +155,20 @@ impl StatementResponse {
     /// The parsed lifecycle state ([`StatementState::Unknown`] when absent).
     pub fn state(&self) -> StatementState {
         StatementState::parse(self.status.as_ref().map(|s| s.state.as_str()).unwrap_or(""))
+    }
+
+    /// Fail a response whose manifest says the server truncated the result:
+    /// what follows would be a short read that looks complete. (The request
+    /// sets no `row_limit`, so a truncation is always a server limit.)
+    pub fn check_complete_manifest(&self) -> Result<(), FaucetError> {
+        if self.manifest.as_ref().and_then(|m| m.truncated) == Some(true) {
+            return Err(FaucetError::Source(
+                "databricks: the server truncated the result at its row/byte limit, so it is \
+                 incomplete; narrow the query or read it in ranges"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The manifest's result columns (empty when absent).

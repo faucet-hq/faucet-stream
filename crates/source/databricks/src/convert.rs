@@ -53,6 +53,26 @@ pub fn check_unique_columns(columns: &[ColumnInfo]) -> Result<(), faucet_core::F
     Ok(())
 }
 
+/// [`row_into_json`] that refuses a row whose width differs from the column
+/// list: padding a short row with nulls (or dropping extra cells) would mask a
+/// cursor value or shift every later cell. The error names the row's position
+/// within its chunk, never a value.
+pub fn try_row_into_json(
+    row: Vec<Value>,
+    columns: &[ColumnInfo],
+    index: usize,
+) -> Result<Value, faucet_core::FaucetError> {
+    if row.len() != columns.len() {
+        return Err(faucet_core::FaucetError::Source(format!(
+            "databricks: row {index} of a result chunk has {} cell(s) but the result has {} \
+             column(s)",
+            row.len(),
+            columns.len()
+        )));
+    }
+    Ok(row_into_json(row, columns))
+}
+
 /// Build a JSON object from one owned Databricks row; a cell kept as its
 /// string is moved into the record, not copied. A short row reads missing
 /// cells as `null`; extra cells are ignored.
@@ -165,6 +185,26 @@ mod tests {
         dup.push(dup[0].clone());
         let err = check_unique_columns(&dup).unwrap_err().to_string();
         assert!(err.contains("two columns named \"id\""), "{err}");
+    }
+
+    #[test]
+    fn a_row_of_the_wrong_width_is_refused() {
+        let c: Vec<ColumnInfo> = ["a", "b"]
+            .iter()
+            .map(|n| ColumnInfo {
+                name: (*n).into(),
+                type_name: "STRING".into(),
+            })
+            .collect();
+        assert!(try_row_into_json(vec![json!("x"), json!("y")], &c, 0).is_ok());
+        for bad in [
+            vec![json!("x")],
+            vec![],
+            vec![json!("x"), json!("y"), json!("z")],
+        ] {
+            let e = try_row_into_json(bad, &c, 3).unwrap_err().to_string();
+            assert!(e.contains("row 3") && e.contains("2 column"), "{e}");
+        }
     }
 
     #[test]

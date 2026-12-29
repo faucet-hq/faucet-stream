@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::config::{
     BOOKMARK_TOKEN, DatabricksReplication, DatabricksSourceConfig, ResultDisposition, shared_auth,
 };
-use crate::convert::{ColumnInfo, row_into_json};
+use crate::convert::{ColumnInfo, try_row_into_json};
 
 /// Databricks SQL query source.
 pub struct DatabricksSource {
@@ -48,6 +48,12 @@ struct ResultChunk {
     data_array: Option<Vec<Vec<Value>>>,
     #[serde(default)]
     next_chunk_internal_link: Option<String>,
+    /// Position of this chunk in the result (0-based), when the server says.
+    #[serde(default)]
+    chunk_index: Option<i64>,
+    /// Rows this chunk holds, when the server says.
+    #[serde(default)]
+    row_count: Option<i64>,
     /// Present under `EXTERNAL_LINKS` disposition: each entry carries a
     /// presigned URL to a chunk (a JSON array of rows, or an Arrow IPC stream
     /// under `arrow_native`) plus its own next-chunk link.
@@ -80,6 +86,109 @@ fn next_chunk_link(chunk: &ResultChunk) -> Option<String> {
 struct Executed {
     columns: Vec<ColumnInfo>,
     result: Option<ResultChunk>,
+    /// What the manifest says the whole result holds.
+    totals: Totals,
+}
+
+/// The completeness evidence of a manifest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Totals {
+    rows: Option<i64>,
+    chunks: Option<i64>,
+}
+
+/// Evidence that a chunk chain was read completely: a followed link never
+/// repeats (a cycle would duplicate rows, or spin on empty chunks), chunk
+/// indices run 0, 1, 2, .., each chunk's declared row count matches what was
+/// decoded, and at the end of the chain the totals the manifest promised were
+/// seen. Missing evidence is tolerated (older response shapes); evidence that
+/// disagrees is an error naming both counts. Pure.
+#[derive(Debug, Default)]
+struct ChunkWalk {
+    totals: Totals,
+    rows_seen: u64,
+    chunks_seen: u64,
+    last_index: Option<i64>,
+    links: std::collections::HashSet<String>,
+}
+
+impl ChunkWalk {
+    fn new(totals: Totals) -> Self {
+        Self {
+            totals,
+            ..Self::default()
+        }
+    }
+
+    /// Record one chunk: its declared index and row count and the rows decoded.
+    fn chunk(
+        &mut self,
+        index: Option<i64>,
+        declared_rows: Option<i64>,
+        decoded_rows: usize,
+    ) -> Result<(), FaucetError> {
+        if let Some(i) = index {
+            let want = self.last_index.map_or(0, |p| p + 1);
+            if self.last_index.is_some() && i != want {
+                return Err(FaucetError::Source(format!(
+                    "databricks: result chunk {i} followed chunk {}; expected chunk {want} \
+                     (a chunk was skipped or repeated)",
+                    self.last_index.unwrap_or(-1)
+                )));
+            }
+            self.last_index = Some(i);
+        }
+        if let Some(n) = declared_rows
+            && n >= 0
+            && n as u64 != decoded_rows as u64
+        {
+            return Err(FaucetError::Source(format!(
+                "databricks: chunk {} declares {n} row(s) but {decoded_rows} were decoded",
+                index.map_or("?".to_string(), |i| i.to_string())
+            )));
+        }
+        self.rows_seen += decoded_rows as u64;
+        self.chunks_seen += 1;
+        Ok(())
+    }
+
+    /// A `next_chunk_internal_link` about to be followed: one already followed
+    /// is a cycle.
+    fn follow(&mut self, link: &str) -> Result<(), FaucetError> {
+        if !self.links.insert(link.to_string()) {
+            return Err(FaucetError::Source(format!(
+                "databricks: the result chain repeated the chunk link `{link}` after {} \
+                 chunk(s); reading on would duplicate rows or never end",
+                self.chunks_seen
+            )));
+        }
+        Ok(())
+    }
+
+    /// The chain ended: the promised totals must have been seen.
+    fn finish(&self) -> Result<(), FaucetError> {
+        if let Some(rows) = self.totals.rows
+            && rows >= 0
+            && rows as u64 != self.rows_seen
+        {
+            return Err(FaucetError::Source(format!(
+                "databricks: the manifest promised {rows} row(s) but {} were read; the result \
+                 is incomplete",
+                self.rows_seen
+            )));
+        }
+        if let Some(chunks) = self.totals.chunks
+            && chunks >= 0
+            && chunks as u64 != self.chunks_seen
+        {
+            return Err(FaucetError::Source(format!(
+                "databricks: the manifest promised {chunks} chunk(s) but {} were read; the \
+                 result is incomplete",
+                self.chunks_seen
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// What a statement body is for.
@@ -351,10 +460,19 @@ impl DatabricksSource {
         let bound = self.cursor_bound(context, incr).await?;
         let body = self.build_body_for(context, incr, Body::Read(bound));
         let resp = self.statement_client().execute_body(&body).await?;
+        resp.check_complete_manifest()?;
         let columns = resp.columns().to_vec();
         crate::convert::check_unique_columns(&columns)?;
+        let totals = Totals {
+            rows: resp.manifest.as_ref().and_then(|m| m.total_row_count),
+            chunks: resp.manifest.as_ref().and_then(|m| m.total_chunk_count),
+        };
         let result = resp.result.map(decode_chunk).transpose()?;
-        Ok(Executed { columns, result })
+        Ok(Executed {
+            columns,
+            result,
+            totals,
+        })
     }
 
     /// Fetch a follow-up chunk by its `next_chunk_internal_link` (a full API path).
@@ -592,15 +710,18 @@ impl Source for DatabricksSource {
                 ))?;
             }
             let resp = self.run_statement(context, None).await?;
+            let mut walk = ChunkWalk::new(resp.totals);
             let mut chunk = resp.result;
             let mut total_records = 0usize;
             let mut total_pages = 0usize;
             while let Some(c) = chunk {
+                let mut chunk_rows = 0usize;
                 if let Some(links) = c.external_links.as_ref() {
                     for link in links {
                         if let Some(url) = link.external_link.as_deref() {
                             let batches = self.fetch_arrow_link(url).await?;
                             for batch in batches {
+                                chunk_rows += batch.num_rows();
                                 if batch.num_rows() == 0 {
                                     continue;
                                 }
@@ -611,11 +732,16 @@ impl Source for DatabricksSource {
                         }
                     }
                 }
+                walk.chunk(c.chunk_index, c.row_count, chunk_rows)?;
                 chunk = match next_chunk_link(&c) {
-                    Some(link) => Some(self.fetch_chunk(&link).await?),
+                    Some(link) => {
+                        walk.follow(&link)?;
+                        Some(self.fetch_chunk(&link).await?)
+                    }
                     None => None,
                 };
             }
+            walk.finish()?;
             tracing::info!(
                 pages = total_pages,
                 total_records,
@@ -639,13 +765,16 @@ impl Source for DatabricksSource {
                 let resp = self.run_statement(context, None).await?;
                 let cap = if self.config.batch_size == 0 { 1024 } else { self.config.batch_size };
                 let mut buffer: Vec<Value> = Vec::with_capacity(cap);
+                let mut walk = ChunkWalk::new(resp.totals);
                 let mut chunk = resp.result;
                 while let Some(c) = chunk {
+                    let mut chunk_rows = 0usize;
                     if let Some(links) = c.external_links.as_ref() {
                         for link in links {
                             if let Some(url) = link.external_link.as_deref() {
                                 let batches = self.fetch_arrow_link(url).await?;
                                 for batch in &batches {
+                                    chunk_rows += batch.num_rows();
                                     for row in faucet_core::columnar::record_batch_to_values(batch)? {
                                         buffer.push(row);
                                         if self.config.batch_size != 0
@@ -662,11 +791,16 @@ impl Source for DatabricksSource {
                             }
                         }
                     }
+                    walk.chunk(c.chunk_index, c.row_count, chunk_rows)?;
                     chunk = match next_chunk_link(&c) {
-                        Some(link) => Some(self.fetch_chunk(&link).await?),
+                        Some(link) => {
+                            walk.follow(&link)?;
+                            Some(self.fetch_chunk(&link).await?)
+                        }
                         None => None,
                     };
                 }
+                walk.finish()?;
                 if !buffer.is_empty() {
                     yield StreamPage { records: buffer, bookmark: None };
                 }
@@ -686,12 +820,14 @@ impl Source for DatabricksSource {
                 .map(|ic| CursorTracker::new(ic.column.clone(), ic.start.clone()));
 
             // Walk chunks: the initial `result`, then follow next_chunk_internal_link.
+            let mut walk = ChunkWalk::new(resp.totals);
             let mut chunk = resp.result;
             while let Some(mut c) = chunk {
                 let data = self.chunk_rows(&mut c).await?;
+                walk.chunk(c.chunk_index, c.row_count, data.len())?;
                 {
-                    for row in data {
-                        let obj = row_into_json(row, &columns);
+                    for (row_index, row) in data.into_iter().enumerate() {
+                        let obj = try_row_into_json(row, &columns, row_index)?;
                         if tracker.as_mut().is_none_or(|t| t.admit(&obj)) {
                             buffer.push(obj);
                         }
@@ -703,10 +839,15 @@ impl Source for DatabricksSource {
                     }
                 }
                 chunk = match next_chunk_link(&c) {
-                    Some(link) => Some(self.fetch_chunk(&link).await?),
+                    Some(link) => {
+                        walk.follow(&link)?;
+                        Some(self.fetch_chunk(&link).await?)
+                    }
                     None => None,
                 };
             }
+            // Before the final bookmark page: a short result must not advance it.
+            walk.finish()?;
 
             // In incremental mode every page carries the position after its
             // last row (the final page carries one even when empty).
