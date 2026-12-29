@@ -153,3 +153,35 @@ async fn idempotent_upsert_updates_in_place_and_advances_token() {
         "token advanced to t2 alongside the upsert"
     );
 }
+
+/// R321: the watermark key is qualified by destination; a legacy row under the
+/// bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_watermark_is_adopted_refused_or_ignored() {
+    let _serial = SERIAL.lock().await;
+    let (_c, port) = start_mssql().await;
+    let cfg = conn_cfg(port);
+    let pool = build_pool(&cfg, 4).await.expect("pool");
+    exec(&pool, "CREATE TABLE dbo.lw (id INT, v NVARCHAR(50))").await;
+    let mut scfg = MssqlSinkConfig::new(cfg.connection_url.clone().unwrap(), "dbo.lw");
+    scfg.connection.tls = cfg.tls.clone();
+    scfg.column_mapping = MssqlColumnMapping::AutoColumns {
+        on_unknown_field: OnUnknownField::Warn,
+    };
+    let sink = MssqlSink::new(scfg).await.expect("sink");
+    // Creates the watermark table.
+    sink.last_committed_token("warm").await.expect("warm");
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.get().await.expect("checkout");
+            conn.execute(
+                "INSERT INTO [_faucet_commit_token] ([scope], [token]) VALUES (@P1, @P2)",
+                &[&scope, &token],
+            )
+            .await
+            .expect("seed legacy token");
+        }
+    })
+    .await;
+}
