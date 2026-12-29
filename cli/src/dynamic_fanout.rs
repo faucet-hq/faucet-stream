@@ -104,7 +104,9 @@ fn fanout_block(spec: &ConnectorSpec) -> Option<&Value> {
 /// Find a source template (named `sources.*`, or the singular `source`
 /// registered as `default`) whose config opts into fan-out — any block with
 /// `fan_out: true`.
-fn find_fanout_source(cfg: &PipelineConfig) -> CliResult<Option<(String, ConnectorSpec)>> {
+pub(crate) fn find_fanout_source(
+    cfg: &PipelineConfig,
+) -> CliResult<Option<(String, ConnectorSpec)>> {
     let mut found: Vec<(String, ConnectorSpec)> = cfg
         .pipeline
         .sources
@@ -139,7 +141,7 @@ fn descriptors_to_rows(
     src_ref: &str,
     sink_ref: Option<&str>,
 ) -> CliResult<Vec<MatrixRow>> {
-    let ids = crate::commands::discover::unique_row_ids(descriptors);
+    let ids = crate::commands::discover::unique_row_ids(descriptors)?;
     let mut rows = Vec::with_capacity(descriptors.len());
     for (d, id) in descriptors.iter().zip(&ids) {
         let mut row = json!({ "id": id, "source": { "config": d.config_patch } });
@@ -184,7 +186,7 @@ mod tests {
         ];
         let rows = descriptors_to_rows(&ds, "default", Some("bigquery")).unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].id.as_deref(), Some("Account"));
+        assert!(rows[0].id.as_deref().unwrap().starts_with("Account-"));
         // default source template → no explicit ref
         let src = rows[0].source.as_ref().unwrap();
         assert!(src.r#ref.is_none());
@@ -311,7 +313,7 @@ mod tests {
         resolve_dynamic_fanout(&mut cfg, &catalog()).await.unwrap();
         assert_eq!(cfg.matrix.len(), 2);
         let row = &cfg.matrix[0];
-        assert_eq!(row.id.as_deref(), Some("Account"));
+        assert!(row.id.as_deref().unwrap().starts_with("Account-"));
         let src = row.source.as_ref().unwrap();
         assert_eq!(src.r#ref.as_deref(), Some("api"));
         assert_eq!(src.config.as_ref().unwrap()["path"], "/account");
@@ -342,7 +344,8 @@ mod tests {
         assert!(has_fanout_source(&cfg).unwrap());
         resolve_dynamic_fanout(&mut cfg, &catalog()).await.unwrap();
         let ids: Vec<_> = cfg.matrix.iter().map(|r| r.id.clone().unwrap()).collect();
-        assert_eq!(ids, ["Account", "Lead"]);
+        assert!(ids[0].starts_with("Account-"));
+        assert!(ids[1].starts_with("Lead-"));
 
         let err = resolve_dynamic_fanout(&mut cfg, &catalog())
             .await

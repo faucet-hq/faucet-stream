@@ -147,6 +147,16 @@ routes to its own table. Any other source kind fails with a typed error
 naming the supported set. Library users can call `Source::discover()`
 directly — it returns the same `DatasetDescriptor` list.
 
+Generated row IDs include a digest of the dataset's name, kind, and routing
+patches. The ID stays stable when the listing changes around the dataset.
+Refresh exact selectors that target older generated IDs. Existing checkpoints
+under older generated IDs need an operator-reviewed migration before resuming,
+especially when a run appends to a destination.
+
+A clustered run verifies the generated row set again on claim or resume. If the
+selected dataset identities changed since admission, submit a fresh run.
+Exported YAML disables live fan-out and uses the explicit generated matrix.
+
 ## See also
 
 - [CLI reference](/faucet-stream/reference/cli/#discover) for the full flag table

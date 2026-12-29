@@ -47,7 +47,31 @@ type CapturedRecords = Arc<Mutex<HashMap<String, Vec<Arc<Value>>>>>;
 
 /// Enumerated discovery dimensions (#501), keyed by discovery row id. Populated
 /// by discovery invocations, read when building the `for_each` cross-product.
-type DiscoveredDims = Arc<Mutex<HashMap<String, crate::discovery_matrix::Dim>>>;
+type DiscoveredDims = Arc<DiscoveryDimensions>;
+
+#[derive(Default)]
+struct DiscoveryDimensions {
+    dims: Mutex<HashMap<String, crate::discovery_matrix::Dim>>,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl DiscoveryDimensions {
+    fn reserve(&self, bytes: usize) -> CliResult<()> {
+        use crate::discovery_matrix::MAX_DISCOVERY_BYTES;
+        use std::sync::atomic::Ordering::Relaxed;
+        self.bytes
+            .try_update(Relaxed, Relaxed, |used| {
+                used.checked_add(bytes)
+                    .filter(|next| *next <= MAX_DISCOVERY_BYTES)
+            })
+            .map_err(|_| {
+                CliError::Config(format!(
+                    "fan_out discovery exceeds the run's {MAX_DISCOVERY_BYTES}-byte limit"
+                ))
+            })?;
+        Ok(())
+    }
+}
 
 /// Collected (list-valued) discovery dimensions (#531), keyed by discovery row
 /// id. A chained `discover:` row (`for_each:` + `collect: true`) populates one
@@ -800,7 +824,7 @@ async fn run_expanded_unredacted(
     let captured: CapturedRecords = Arc::new(Mutex::new(HashMap::new()));
     // Discovery dimensions (#501): value-sets enumerated by `discover:` rows,
     // read when a `for_each` row builds its cross-product.
-    let discovered: DiscoveredDims = Arc::new(Mutex::new(HashMap::new()));
+    let discovered: DiscoveredDims = Default::default();
     // Collected (list-valued) discovery dimensions (#531): per-tuple lists a
     // chained `discover:` row publishes, injected into a consuming row's tuples.
     let collected: CollectedDims = Arc::new(Mutex::new(HashMap::new()));
@@ -945,6 +969,7 @@ async fn run_expanded_unredacted(
         // Outcomes decided before anything runs: skipped rows and invocations
         // refused while building their unit (#789 CLI-52/CLI-142).
         let mut pre_outcomes: Vec<InvocationOutcome> = Vec::new();
+        let mut remaining_context_bytes = crate::discovery_matrix::MAX_DISCOVERY_BYTES;
         for id in &ready {
             let node = &nodes_by_id[id];
             // If a parent failed (and on_error=continue), the subtree is
@@ -1035,7 +1060,14 @@ async fn run_expanded_unredacted(
                     } else {
                         // Chained discovery (#531): fan out over the upstream
                         // dimensions, running the enumeration once per tuple.
-                        let resolved = match resolve_product_dims(dims, &discovered, id).await {
+                        let resolved = match resolve_product_dims(
+                            dims,
+                            &discovered,
+                            id,
+                            &mut remaining_context_bytes,
+                        )
+                        .await
+                        {
                             Ok(Some(r)) => r,
                             Ok(None) => {
                                 skipped_subtrees.insert(id.clone());
@@ -1080,7 +1112,14 @@ async fn run_expanded_unredacted(
                     // are guaranteed present: each dim is in this row's
                     // `depends_on`, so a skipped/failed dim already skipped this
                     // row above. The guard inside is defensive.
-                    let resolved = match resolve_product_dims(dims, &discovered, id).await {
+                    let resolved = match resolve_product_dims(
+                        dims,
+                        &discovered,
+                        id,
+                        &mut remaining_context_bytes,
+                    )
+                    .await
+                    {
                         Ok(Some(r)) => r,
                         Ok(None) => {
                             skipped_subtrees.insert(id.clone());
@@ -1096,20 +1135,33 @@ async fn run_expanded_unredacted(
                             continue;
                         }
                     };
-                    // Collected (list-valued) dimensions (#531) this row injects
-                    // into each tuple ctx. Guaranteed present (each is in
-                    // `depends_on`); a missing entry injects an empty list.
-                    let collected_dims: Vec<crate::discovery_matrix::CollectedDim> = {
-                        let cmap = collected.lock().await;
-                        collected_ids
-                            .iter()
-                            .filter_map(|cid| cmap.get(cid).cloned())
-                            .collect()
-                    };
+                    let collected = collected.lock().await;
+                    let mut row_units = Vec::new();
                     let uses_state = node.state.is_some() || opts.state_path_override.is_some();
                     let mut seen_keys: HashSet<String> = HashSet::new();
                     for mut ctx in crate::discovery_matrix::cartesian(&resolved) {
-                        crate::discovery_matrix::inject_collected(&mut ctx, &collected_dims);
+                        let injected = collected_ids.iter().try_for_each(|id| {
+                            let dim = collected.get(id).ok_or_else(|| {
+                                CliError::Config(format!(
+                                    "fan_out: collected row '{id}' did not publish a result"
+                                ))
+                            })?;
+                            crate::discovery_matrix::inject_collected_dim(
+                                &mut ctx,
+                                dim,
+                                &mut remaining_context_bytes,
+                            )
+                        });
+                        if let Err(error) = injected {
+                            pre_outcomes.push(synthetic_outcome(
+                                id,
+                                None,
+                                error.to_string(),
+                                classify_error(&error),
+                            ));
+                            row_units.clear();
+                            break;
+                        }
                         let suffix =
                             crate::discovery_matrix::tuple_state_key_suffix(&resolved, &ctx);
                         let state_key = opts
@@ -1129,7 +1181,7 @@ async fn run_expanded_unredacted(
                             ));
                             continue;
                         }
-                        units.push(Unit {
+                        row_units.push(Unit {
                             node: Arc::clone(&shared_nodes[&node.id]),
                             parent_record: None,
                             state_key,
@@ -1139,6 +1191,7 @@ async fn run_expanded_unredacted(
                             overwrite_run: None,
                         });
                     }
+                    units.extend(row_units);
                 }
                 NodeRole::Child {
                     parent_id,
@@ -1763,26 +1816,24 @@ async fn resolve_product_dims(
     dims: &[String],
     discovered: &DiscoveredDims,
     id: &str,
+    remaining: &mut usize,
 ) -> CliResult<Option<Vec<crate::discovery_matrix::Dim>>> {
-    let resolved: Vec<crate::discovery_matrix::Dim> = {
-        let dim_map = discovered.lock().await;
-        let mut v = Vec::with_capacity(dims.len());
-        for d in dims {
-            match dim_map.get(d) {
-                Some(dim) => v.push(dim.clone()),
-                None => {
-                    tracing::warn!(row = %id, dimension = %d, "for_each dimension unavailable — row skipped");
-                    return Ok(None);
-                }
-            }
-        }
-        v
-    };
-    let size = crate::discovery_matrix::product_size(&resolved);
-    if size == 0 {
+    let dim_map = discovered.dims.lock().await;
+    let mut resolved = Vec::with_capacity(dims.len());
+    for dim in dims {
+        let Some(values) = dim_map.get(dim) else {
+            tracing::warn!(row = %id, dimension = %dim, "for_each dimension unavailable — row skipped");
+            return Ok(None);
+        };
+        resolved.push(values);
+    }
+    if resolved.is_empty() || resolved.iter().any(|dim| dim.values.is_empty()) {
         tracing::info!(row = %id, "for_each cross-product is empty — row skipped");
         return Ok(None);
     }
+    let size = resolved
+        .iter()
+        .fold(1usize, |size, dim| size.saturating_mul(dim.values.len()));
     if size > crate::discovery_matrix::MAX_MATRIX_PRODUCT {
         return Err(CliError::Config(format!(
             "matrix row '{id}': for_each cross-product is {size} invocations, over the limit of \
@@ -1790,7 +1841,17 @@ async fn resolve_product_dims(
             crate::discovery_matrix::MAX_MATRIX_PRODUCT
         )));
     }
-    Ok(Some(resolved))
+    let mut bytes_needed = 0usize;
+    for dim in &resolved {
+        let bytes = dim.values.iter().fold(0usize, |bytes, value| {
+            bytes
+                .saturating_add(crate::discovery_matrix::value_bytes(value))
+                .saturating_add(dim.id.len() + dim.alias.len())
+        });
+        bytes_needed = bytes_needed.saturating_add(bytes.saturating_mul(size / dim.values.len()));
+    }
+    crate::discovery_matrix::reserve_context_bytes(remaining, bytes_needed)?;
+    Ok(Some(resolved.into_iter().cloned().collect()))
 }
 
 /// Refuse a run whose overwrite swaps would replace a destination with only
@@ -2708,7 +2769,11 @@ async fn run_discovery(
                     page = pages.next() => page,
                 };
                 let Some(page) = page else { break };
-                acc.push(&page?.records);
+                acc.try_push(
+                    &page?.records,
+                    crate::discovery_matrix::MAX_MATRIX_PRODUCT,
+                    |bytes| discovered.reserve(bytes),
+                )?;
             }
         }
         let records = acc.records();
@@ -2737,8 +2802,13 @@ async fn run_discovery(
         if collect {
             // Publish one list per upstream tuple, keyed by the tuple, so a
             // consuming `Product` row injects the whole list into one request.
-            let pc = product_ctx.cloned().unwrap_or_default();
-            let key = crate::discovery_matrix::collected_tuple_key(dims, &pc);
+            let empty = HashMap::new();
+            let key =
+                crate::discovery_matrix::collected_tuple_key(dims, product_ctx.unwrap_or(&empty));
+            discovered.reserve(
+                key.len()
+                    .saturating_add(std::mem::size_of::<(String, Vec<Value>)>()),
+            )?;
             let mut cmap = collected.lock().await;
             let entry = cmap.entry(node.id.clone()).or_insert_with(|| {
                 crate::discovery_matrix::CollectedDim {
@@ -2750,7 +2820,7 @@ async fn run_discovery(
             });
             entry.by_tuple.insert(key, values);
         } else {
-            discovered.lock().await.insert(
+            discovered.dims.lock().await.insert(
                 node.id.clone(),
                 crate::discovery_matrix::Dim {
                     id: node.id.clone(),
@@ -5906,9 +5976,9 @@ mod tests {
     #[tokio::test]
     async fn resolve_product_dims_skips_unavailable_and_rejects_oversized() {
         // An unavailable upstream dimension → `Ok(None)` (the row is skipped).
-        let empty: DiscoveredDims =
-            std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-        let skipped = resolve_product_dims(&["missing".to_string()], &empty, "row")
+        let empty: DiscoveredDims = Default::default();
+        let mut remaining = usize::MAX;
+        let skipped = resolve_product_dims(&["missing".to_string()], &empty, "row", &mut remaining)
             .await
             .unwrap();
         assert!(skipped.is_none());
@@ -5919,14 +5989,19 @@ mod tests {
             alias: id.to_string(),
             values: (0..n).map(|i| json!(i)).collect(),
         };
-        let dd: DiscoveredDims =
-            std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::from([
-                ("a".to_string(), dim("a", 101)),
-                ("b".to_string(), dim("b", 100)),
-            ])));
-        let err = resolve_product_dims(&["a".to_string(), "b".to_string()], &dd, "row")
-            .await
-            .unwrap_err();
+        let dd: DiscoveredDims = Default::default();
+        dd.dims.lock().await.extend([
+            ("a".to_string(), dim("a", 101)),
+            ("b".to_string(), dim("b", 100)),
+        ]);
+        let err = resolve_product_dims(
+            &["a".to_string(), "b".to_string()],
+            &dd,
+            "row",
+            &mut remaining,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, CliError::Config(m) if m.contains("over the limit")));
     }
 
@@ -6961,6 +7036,7 @@ matrix:
             )
             .await;
             let values = discovered
+                .dims
                 .lock()
                 .await
                 .values()

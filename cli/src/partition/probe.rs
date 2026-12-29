@@ -101,6 +101,11 @@ pub fn needs_probe(spec: &PartitionSpec) -> bool {
 pub fn placeholder_bounds(spec: &PartitionSpec) -> PartitionSpec {
     match spec {
         PartitionSpec::Integer {
+            to: IntBound::Discovered(_),
+            to_unbounded: Some(true),
+            ..
+        } => spec.clone(),
+        PartitionSpec::Integer {
             from,
             to: IntBound::Discovered(_),
             chunk_size,
@@ -418,7 +423,7 @@ mod tests {
     async fn successive_probes_only_open_new_chunks_for_later_values() {
         let dir = tempfile::tempdir().unwrap();
         let csv = dir.path().join("p.csv");
-        std::fs::write(&csv, "max_id\n99\n").unwrap();
+        std::fs::write(&csv, "max_id\n75\n").unwrap();
         let mut p = probe();
         p.from_source.config = json!({ "path": csv.to_str().unwrap() });
         let mut spec = PartitionSpec::Integer {
@@ -432,8 +437,11 @@ mod tests {
         let first = super::super::plan(&resolve_bounds(&spec, &auth).await.unwrap()).unwrap();
         std::fs::write(&csv, "max_id\n101\n").unwrap();
         let second = super::super::plan(&resolve_bounds(&spec, &auth).await.unwrap()).unwrap();
-        assert_eq!(first, second[..2]);
-        assert_eq!(first[1].tokens["end"], "99");
+        assert_eq!(first[0], second[0]);
+        assert_eq!(first[1].id, second[1].id);
+        assert_eq!(first[1].tokens["start"], second[1].tokens["start"]);
+        assert_eq!(first[1].tokens["end"], "75");
+        assert_eq!(second[1].tokens["end"], "99");
         assert_eq!(second[2].tokens["start"], "100");
 
         if let PartitionSpec::Integer { to_unbounded, .. } = &mut spec {

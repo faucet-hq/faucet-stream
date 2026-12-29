@@ -262,6 +262,9 @@ pub struct RunRecord {
     /// column; defaulted for records written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<crate::select::SelectionRequest>,
+    /// Digest of the generated row identities admitted for a clustered run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_rows_digest: Option<String>,
     /// The completion dependencies the run request added between its rows /
     /// streams (#960), as the caller sent them. Already folded into the
     /// stored config, so a claim or shard applies them; kept here to show
@@ -375,6 +378,7 @@ impl RunRecord {
             callback: None,
             tenant: None,
             selection: None,
+            dynamic_rows_digest: None,
             depends_on: None,
             host_access: false,
             caller_config: false,
@@ -475,6 +479,9 @@ pub const CAP_HOST_CREDENTIALS: &str = "host_credentials";
 /// A member holds a caller's config to the reference kinds added after
 /// `x-faucet-resource: path | url | command` (a listener's address).
 pub const CAP_REFERENCE_KINDS_V2: &str = "reference_kinds_v2";
+
+/// This member enforces the admitted dynamic row set on claim and resume.
+pub const CAP_DYNAMIC_ROWS_PIN: &str = "dynamic_rows_pin";
 /// A member runs feeds (#1034): it knows the `feed` source and binds a
 /// delivery run to its claimed range.
 pub const CAP_FEEDS: &str = "feeds";
@@ -509,6 +516,7 @@ pub const INSTANCE_CAPABILITIES: &[&str] = &[
     CAP_CONNECTION_GENERATION,
     CAP_HOST_CREDENTIALS,
     CAP_REFERENCE_KINDS_V2,
+    CAP_DYNAMIC_ROWS_PIN,
     #[cfg(feature = "feeds")]
     CAP_FEEDS,
 ];

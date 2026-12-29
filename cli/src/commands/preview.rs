@@ -37,12 +37,17 @@ pub async fn run(args: PreviewArgs) -> CliResult<()> {
         return crate::topology::preview(&cfg, &auth, args.limit, args.allow_side_effects).await;
     }
 
-    let nodes = expand(&crate::partition::resolve_runtime(&cfg).await?)?;
+    let cfg = crate::partition::resolve_runtime(&cfg).await?;
+    let nodes = expand(&cfg)?;
     // Apply runtime row selection so `preview` previews the first root of the
     // selected run set (#370/#371/#376/#377).
     let selection =
         crate::select::RunSelection::from_args(&args.selection, cfg.selection.as_ref())?;
-    let nodes = crate::select::select_nodes(nodes, &selection, !cfg.matrix.is_empty())?;
+    let nodes = crate::select::select_nodes(
+        nodes,
+        &selection,
+        !cfg.matrix.is_empty() || cfg.partition.is_some(),
+    )?;
     let first_root = nodes
         .iter()
         .find(|n| matches!(n.role, NodeRole::Root))
@@ -98,4 +103,38 @@ pub async fn run(_args: PreviewArgs) -> CliResult<()> {
         available: "(preview requires faucet-cli to be built with the 'sink-stdout' feature)"
             .into(),
     })
+}
+
+#[cfg(all(test, feature = "source-csv", feature = "sink-stdout"))]
+mod tests {
+    #[tokio::test]
+    async fn preview_selects_a_partition_generated_without_a_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("input-0.csv"), "id\n42\n").unwrap();
+        let config = dir.path().join("preview.yaml");
+        std::fs::write(&config, format!(
+            "version: 1\npipeline:\n  source: {{ type: csv, config: {{ path: '{}/input-${{partition.id}}.csv' }} }}\n  sink: {{ type: stdout, config: {{}} }}\npartition: {{ kind: offset, total: 1, chunk_size: 1 }}\n",
+            dir.path().display(),
+        )).unwrap();
+        let cfg = crate::config::PipelineConfig::from_path_async(&config, None)
+            .await
+            .unwrap();
+        let resolved = crate::partition::resolve_runtime(&cfg).await.unwrap();
+        let generated = crate::expand::expand(&resolved).unwrap();
+        assert_eq!(generated.len(), 1);
+        super::run(crate::cli::PreviewArgs {
+            config: Some(config),
+            limit: 1,
+            env_file: None,
+            no_env_file: true,
+            profile: None,
+            selection: crate::cli::SelectionArgs {
+                select: vec![generated[0].id.clone()],
+                ..Default::default()
+            },
+            allow_side_effects: false,
+        })
+        .await
+        .unwrap();
+    }
 }

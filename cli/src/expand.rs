@@ -6173,6 +6173,43 @@ mod partition_tests {
     }
 
     #[test]
+    fn offline_expansion_rejects_an_open_discovered_partition() {
+        let partition = r#"
+partition:
+  kind: integer
+  from: 0
+  to:
+    from_source: { type: csv, config: { path: probe.csv } }
+    value_path: "$.max_id"
+  chunk_size: 10
+  bounds: inclusive
+  to_unbounded: true
+"#;
+        let cfg = crate::partition::offline(&cfg(&doc(partition, SCOPED_SOURCE)));
+        let error = expand(&cfg).unwrap_err();
+        assert!(error.to_string().contains("requires a literal"), "{error}");
+    }
+
+    #[test]
+    fn a_dependent_cannot_run_when_its_offset_partition_has_no_rows() {
+        let partitioned =
+            "matrix:\n  - id: empty\n    partition: { kind: offset, total: 0, chunk_size: 10 }\n";
+        let source = "\n    type: rest\n    config: { base_url: 'https://example.invalid', path: '/items?offset=${partition.offset}&limit=${partition.limit}' }";
+        for edge in ["depends_on: [empty]", "parent: empty"] {
+            let rows = format!(
+                "{partitioned}  - id: dependent\n    {edge}\n    source: {{ config: {{ path: /dependent }} }}\n"
+            );
+            let error = expand(&cfg(&doc(&rows, source))).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("a partitioned row cannot be referenced"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn a_partitioned_row_expands_into_one_node_per_chunk() {
         let nodes = expand(&cfg(&doc(
             "partition:\n  kind: integer\n  from: 0\n  to: 24\n  chunk_size: 10\n  bounds: inclusive\n",

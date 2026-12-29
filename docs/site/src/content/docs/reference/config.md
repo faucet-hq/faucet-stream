@@ -548,14 +548,18 @@ Semantics:
   per-invocation without multiplying the matrix.
 - Each dimension is folded into the row's `depends_on`, so readiness, the skip
   cascade, and cycle detection reuse the ordering machinery. Per-tuple state
-  keys (`{name}::{row}::alias:value/…`; a value outside `[A-Za-z0-9_.-]` or longer
-  than 64 characters is replaced by a readable prefix plus a hash) let every cell resume independently.
+  keys let each cell resume independently. The suffix starts with `tuple-v2/`
+  and includes typed JSON values, so a number and a string with the same
+  spelling have separate checkpoints. Review any migration from the old
+  untyped keys before resuming an existing pipeline.
 - Guards (all at load time via `faucet validate`): `for_each` must name
   `fan_out:` rows; a `fan_out:` row can't carry a sink or `parent:`, and
   no row can name one in `parent:` (use `for_each:`);
-  `for_each` can't combine with `parent:` (v1). The product is
-  bounded by `MAX_MATRIX_PRODUCT` (10 000) — a larger cross-product fails
-  rather than spawning an unbounded fleet.
+  `for_each` can't combine with `parent:` (v1). At runtime, each discovery
+  invocation can retain up to 10,000 distinct values, and each product can
+  expand to at most 10,000 invocations. Discovery has a run-wide 16 MiB
+  budget for retained data and keys. Each execution level has a separate
+  16 MiB budget for tuple and collected-list payloads.
 
 See `cli/examples/discovery_matrix.yaml`.
 
@@ -574,7 +578,9 @@ Two additions cover it:
   deduped value-set as **one list per upstream tuple** (not a cartesian axis).
   A consuming row references it as `${<id>.<alias>}`, which renders the list
   **comma-joined** (e.g. `?properties=a,b,c`). Referencing a collected row adds
-  it to the consuming row's `depends_on` automatically.
+  it to the consuming row's `depends_on` automatically. The consumer must
+  include the collector's upstream axes in its `for_each:` list. A missing
+  tuple fails the consumer. A successful empty collection remains empty.
 
 ```yaml
 matrix:
