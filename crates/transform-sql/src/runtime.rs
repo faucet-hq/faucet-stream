@@ -13,10 +13,11 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use duckdb::Connection;
 use duckdb::vtab::arrow::arrow_recordbatch_to_query_params;
-use faucet_core::FaucetError;
 use faucet_core::stage::TransformStage;
+use faucet_core::{CancellationToken, FaucetError};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const MAX_OUTPUT_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
@@ -71,8 +72,7 @@ impl SqlTransform {
     pub fn into_page_stage(self) -> TransformStage {
         let state = self.state;
         TransformStage::PageFn(Arc::new(move |records: Vec<Value>| {
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            execute_page(&mut st, records)
+            run_page(&state, |state| execute_page(state, records))
         }))
     }
 
@@ -85,14 +85,70 @@ impl SqlTransform {
         let rows_state = self.state.clone();
         let batch_state = self.state;
         let stage = TransformStage::PageFn(Arc::new(move |records: Vec<Value>| {
-            let mut st = rows_state.lock().unwrap_or_else(|e| e.into_inner());
-            execute_page(&mut st, records)
+            run_page(&rows_state, |state| execute_page(state, records))
         }));
         let batch: faucet_core::stage::PageFnBatchBox = Arc::new(move |batch: RecordBatch| {
-            let mut st = batch_state.lock().unwrap_or_else(|e| e.into_inner());
-            execute_batch(&mut st, batch)
+            run_page(&batch_state, |state| execute_batch(state, batch))
         });
         (stage, batch)
+    }
+}
+
+fn check_cancel(cancel: Option<&CancellationToken>) -> Result<(), FaucetError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(FaucetError::Cancelled {
+            operation: "sql transform page".into(),
+        });
+    }
+    Ok(())
+}
+
+fn run_page<T>(
+    state: &Mutex<State>,
+    run: impl FnOnce(&mut State) -> Result<T, FaucetError>,
+) -> Result<T, FaucetError> {
+    let cancel = faucet_core::stage::page_job_cancellation();
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    check_cancel(cancel.as_ref())?;
+    let _interrupt = cancel
+        .as_ref()
+        .map(|cancel| PageInterrupt::start(&state.conn, cancel.clone()));
+    let result = run(&mut state);
+    check_cancel(cancel.as_ref())?;
+    result
+}
+
+struct PageInterrupt {
+    active: Arc<Mutex<bool>>,
+    watch: tokio::task::JoinHandle<()>,
+}
+
+impl PageInterrupt {
+    fn start(conn: &Connection, cancel: CancellationToken) -> Self {
+        let active = Arc::new(Mutex::new(true));
+        let watched = active.clone();
+        let handle = conn.interrupt_handle();
+        let watch = tokio::spawn(async move {
+            cancel.cancelled().await;
+            let mut attempts = tokio::time::interval(Duration::from_millis(10));
+            attempts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                attempts.tick().await;
+                let active = watched.lock().unwrap_or_else(|e| e.into_inner());
+                if !*active {
+                    break;
+                }
+                handle.interrupt();
+            }
+        });
+        Self { active, watch }
+    }
+}
+
+impl Drop for PageInterrupt {
+    fn drop(&mut self) {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.watch.abort();
     }
 }
 
@@ -101,6 +157,7 @@ impl SqlTransform {
 /// columnar path ([`execute_batch`]) so both use the same #372 chunked
 /// registration and the same per-page aggregation-warning state.
 fn run_query_batches(st: &mut State, batch: RecordBatch) -> Result<Vec<RecordBatch>, FaucetError> {
+    check_cancel(faucet_core::stage::page_job_cancellation().as_ref())?;
     reload_relations(st)?;
     // DuckDB's arrow vtab copies each arrow array into a `DataChunk` whose
     // capacity is `STANDARD_VECTOR_SIZE` (2048); handing it a single batch with
@@ -206,8 +263,11 @@ fn execute_page(st: &mut State, mut records: Vec<Value>) -> Result<Vec<Value>, F
         Ok(b) => b,
         // The marker column changes `batch`'s shape, which a set operation
         // against another relation refuses: run the page without it (#862 M-013).
-        Err(e @ FaucetError::BudgetExceeded { .. }) => return Err(e),
+        Err(e @ (FaucetError::BudgetExceeded { .. } | FaucetError::Cancelled { .. })) => {
+            return Err(e);
+        }
         Err(_) if marked => {
+            check_cancel(faucet_core::stage::page_job_cancellation().as_ref())?;
             unmark_absent_fields(&mut records);
             marked = false;
             st.pages_seen = st.pages_seen.saturating_sub(1);
@@ -356,6 +416,42 @@ mod tests {
     use crate::config::SqlTransformConfig;
     use faucet_core::stage::{apply_stages_to_page, compile_stage};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn an_interrupted_query_leaves_the_connection_usable() {
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let page = tokio::task::spawn_blocking(move || {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("SET threads = 1").unwrap();
+            let interrupt = PageInterrupt::start(&conn, worker_cancel);
+            started.send(()).unwrap();
+            let result = conn.query_row(
+                "SELECT sum(i % 17) FROM range(500000000) AS t(i)",
+                [],
+                |row| row.get::<_, i64>(0),
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("interrupt")
+            );
+            drop(interrupt);
+            let next = conn
+                .query_row("SELECT 42", [], |row| row.get::<_, i64>(0))
+                .unwrap();
+            assert_eq!(next, 42);
+        });
+        ready.await.unwrap();
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), page)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn result_collection_bounds_rows_across_batches() {
