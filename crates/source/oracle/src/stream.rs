@@ -304,8 +304,11 @@ impl Source for OracleSource {
         let job = self.job(&planned);
         Box::pin(async_stream::try_stream! {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Value>>(2);
+            let non_finite = faucet_core::fidelity::NonFiniteCounter::current();
             let handle = tokio::task::spawn_blocking(move || {
-                run_query(job, |page| tx.blocking_send(page).is_ok())
+                faucet_core::fidelity::propagate(&non_finite, || {
+                    run_query(job, |page| tx.blocking_send(page).is_ok())
+                })
             });
             let calls = self.calls.get();
             calls.record("query");

@@ -629,8 +629,13 @@ impl faucet_core::Source for DuckdbSource {
         let query_label = self.config.query.clone();
         let run = QueryRun::new(self.interrupt.clone());
         let reader = run.clone();
+        // The decode runs on a blocking thread, outside the run's task-local
+        // non-finite counter: carry it over so NaN/Inf are attributed (R163).
+        let non_finite = faucet_core::fidelity::NonFiniteCounter::current();
         let task = tokio::task::spawn_blocking(move || {
-            collect_blocking(&conn, &query_str, &binds, &reader)
+            faucet_core::fidelity::propagate(&non_finite, || {
+                collect_blocking(&conn, &query_str, &binds, &reader)
+            })
         });
         let records = self
             .calls
@@ -673,11 +678,15 @@ impl faucet_core::Source for DuckdbSource {
 
         let run = QueryRun::new(self.interrupt.clone());
         let reader_run = run.clone();
+        let non_finite = faucet_core::fidelity::NonFiniteCounter::current();
         let reader = tokio::task::spawn_blocking(move || {
-            if let Err(e) = stream_blocking(&conn, &query_str, &binds, batch_size, &tx, &reader_run)
-            {
-                let _ = tx.blocking_send(Err(e));
-            }
+            faucet_core::fidelity::propagate(&non_finite, || {
+                if let Err(e) =
+                    stream_blocking(&conn, &query_str, &binds, batch_size, &tx, &reader_run)
+                {
+                    let _ = tx.blocking_send(Err(e));
+                }
+            })
         });
 
         // Owned by the stream, so dropping the stream — the pipeline stopping
@@ -919,6 +928,22 @@ mod tests {
             collect_blocking(&source.conn, "SELECT 1 AS n", &[], &next).unwrap()[0]["n"],
             json!(1)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn non_finite_values_are_counted_against_the_running_pipeline() {
+        // R163: the decode runs on a blocking thread; the run's counter must
+        // follow it there instead of the process-wide unscoped one.
+        let source = memory_source("", "SELECT 'nan'::DOUBLE AS x").await;
+        let counter = faucet_core::fidelity::NonFiniteCounter::new();
+        let before = faucet_core::fidelity::unscoped_non_finite();
+        let rows = counter
+            .scope(source.fetch_with_context(&HashMap::new()))
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["x"], Value::Null);
+        assert_eq!(counter.count(), 1);
+        assert_eq!(faucet_core::fidelity::unscoped_non_finite(), before);
     }
 
     #[tokio::test]
