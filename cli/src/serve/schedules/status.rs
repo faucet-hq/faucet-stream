@@ -38,6 +38,11 @@ pub struct LastTick {
     pub cron: String,
     pub timezone: String,
     pub tick: DateTime<Utc>,
+    /// Written while the schedule is paused (#1168 R348): a restart that
+    /// finds it starts over from now, so the paused interval never reads as
+    /// downtime.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 /// A tick refused for good (template unresolved, a tenant refused, …).
@@ -339,6 +344,15 @@ impl ScheduleStatus {
     }
 
     /// Record a missed range once (two members noticing the same outage).
+    /// The catch-up run of the range ending at `tick` did not start (an
+    /// earlier run still going, a refusal): that tick is missed too
+    /// (#1168 R349).
+    pub fn catch_up_missed(&mut self, tick: DateTime<Utc>) {
+        if let Some(m) = self.missed.iter_mut().find(|m| m.to == tick && m.caught_up) {
+            m.caught_up = false;
+        }
+    }
+
     pub fn add_missed(&mut self, range: MissedRange) {
         if self
             .missed
@@ -465,12 +479,41 @@ pub async fn reset_tick(
         cron: cron.to_string(),
         timezone: timezone.to_string(),
         tick: now,
+        paused: false,
     };
     if let Err(e) = history
         .meta_put(&tick_key(name), &serde_json::json!(value).to_string())
         .await
     {
         warn_unrecorded(name, now, &e.to_string());
+    }
+}
+
+/// Record that a schedule is paused (#1168 R348); `false` when the write
+/// failed. Its ticks do not run, so a restart must not read the time since
+/// its last tick as missed: the record says "start over".
+pub async fn mark_paused(
+    history: &dyn RunHistory,
+    name: &str,
+    cron: &str,
+    timezone: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    let value = LastTick {
+        cron: cron.to_string(),
+        timezone: timezone.to_string(),
+        tick: now,
+        paused: true,
+    };
+    match history
+        .meta_put(&tick_key(name), &serde_json::json!(value).to_string())
+        .await
+    {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(schedule = name, error = %e, "could not record that the schedule is paused; retrying");
+            false
+        }
     }
 }
 
@@ -678,6 +721,7 @@ mod tests {
             cron: "0 * * * *".into(),
             timezone: "UTC".into(),
             tick: at(t),
+            paused: false,
         };
         record_tick(&h, "n", &tick("2026-11-05T02:00:00Z")).await;
         record_tick(&h, "n", &tick("2026-11-05T01:00:00Z")).await;
@@ -690,9 +734,46 @@ mod tests {
             read_tick(&h, "n").await.unwrap().unwrap().tick,
             at("2026-11-05T05:30:00Z")
         );
+        assert!(mark_paused(&h, "n", "0 * * * *", "UTC", at("2026-11-05T06:00:00Z")).await);
+        let paused = read_tick(&h, "n").await.unwrap().unwrap();
+        assert!(paused.paused);
+        assert_eq!(paused.tick, at("2026-11-05T06:00:00Z"));
+        // An unpaused record is stored without the field, as before.
+        reset_tick(&h, "n", "0 * * * *", "UTC", at("2026-11-05T07:00:00Z")).await;
+        let raw = h.meta_get(&tick_key("n")).await.unwrap().unwrap();
+        assert!(!raw.contains("paused"), "{raw}");
         forget(&h, "n").await;
         assert_eq!(read_tick(&h, "n").await.unwrap(), None);
         assert_eq!(read(&h, "n").await, ScheduleStatus::default());
+    }
+
+    /// A catch-up tick that did not start turns its range's latest tick into
+    /// a missed one; other ranges are left alone.
+    #[test]
+    fn a_catch_up_that_did_not_start_counts_as_missed() {
+        let now = at("2026-11-05T12:00:00Z");
+        let range = |to: &str, caught_up: bool| MissedRange {
+            from: at("2026-11-04T01:00:00Z"),
+            to: at(to),
+            count: 3,
+            reason: "while no instance was running".into(),
+            caught_up,
+            recorded_at: now,
+        };
+        let mut s = ScheduleStatus::default();
+        s.add_missed(range("2026-11-04T03:00:00Z", true));
+        s.add_missed(range("2026-11-05T03:00:00Z", true));
+        assert_eq!(s.missed_since(at("2026-10-06T00:00:00Z")), 4);
+        s.catch_up_missed(at("2026-11-05T03:00:00Z"));
+        assert_eq!(s.missed_since(at("2026-10-06T00:00:00Z")), 5);
+        assert!(
+            s.missed
+                .iter()
+                .any(|m| m.to == at("2026-11-04T03:00:00Z") && m.caught_up)
+        );
+        // A tick no range ends at changes nothing.
+        s.catch_up_missed(at("2026-11-05T09:00:00Z"));
+        assert_eq!(s.missed_since(at("2026-10-06T00:00:00Z")), 5);
     }
 
     /// A store whose settings fail or whose compare-and-set never wins.
@@ -790,8 +871,10 @@ mod tests {
             cron: "0 * * * *".into(),
             timezone: "UTC".into(),
             tick: now,
+            paused: false,
         };
         record_tick(&down, "n", &value).await;
+        assert!(!mark_paused(&down, "n", "0 * * * *", "UTC", now).await);
         record_tick(&losing, "n", &value).await;
         // `meta_put` is unsupported on this store: logged, not fatal.
         reset_tick(&down, "n", "0 * * * *", "UTC", now).await;
