@@ -23254,10 +23254,10 @@
       ]
     },
     "sink_singer__FlushOn": {
-      "description": "When the sink treats written records as durably persisted by the target.\n\nMost Singer targets (including the Meltano SDK ones) emit `STATE` only when\nthey drain their buffers — usually at end of input — so `exit` is the\ndefault: it works with every target.",
+      "description": "When the sink treats written records as durably persisted by the target.\n\nMost Singer targets (including the Meltano SDK ones) echo `STATE` only when\nthey drain their buffers — usually at end of input — so `exit` (the\ndefault) closes the target at every flush and requires the echoed flush\n`STATE` as evidence it read its input. A target that never echoes `STATE`\nneeds `exit_unverified`.",
       "oneOf": [
         {
-          "description": "Send a `STATE`, close the target's stdin and wait for a successful exit;\nthe next write starts a fresh target process (default).",
+          "description": "Send a `STATE`, close the target's stdin and wait for a successful exit\nthat also echoed the `STATE`; the next write starts a fresh target\nprocess (default).",
           "type": "string",
           "const": "exit"
         },
@@ -23265,6 +23265,11 @@
           "description": "Keep one long-lived target: send a `STATE` and wait for the target to\necho it back — the Singer contract for \"everything before this state is\npersisted\". For targets that echo `STATE` as soon as the preceding\nrecords are persisted.",
           "type": "string",
           "const": "state"
+        },
+        {
+          "description": "Like `exit`, but a clean exit alone confirms the flush: the target need\nnot echo the flush `STATE`. Accepts a target that exits without having\nread its input, so records can be lost with a green run; use only for a\ntarget known not to echo `STATE`.",
+          "type": "string",
+          "const": "exit_unverified"
         }
       ]
     },
@@ -32341,6 +32346,24 @@
                             }
                           ]
                         },
+                        "metadata_timeout_secs": {
+                          "description": "Longest a planning or metadata query (catalog discovery, primary keys,\nshard bounds, range digests) may take, in seconds (default 300; `0` =\nno limit). These legitimately scan, so they are not bound by\n`read_timeout_secs`; the describe and charset probes are.",
+                          "default": 300,
+                          "anyOf": [
+                            {
+                              "x-faucet-unit": "seconds",
+                              "type": [
+                                "integer",
+                                "string"
+                              ],
+                              "format": "uint64",
+                              "minimum": 0
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
                         "json_big_numbers": {
                           "description": "What to do with a number inside a JSON column that a 64-bit float\ncannot represent exactly (more than about 17 significant digits, or\nbeyond the `u64` / `i64` range): `fail` (default) fails the read with\nan error naming the column, `string` emits the number as a JSON string\nholding its exact digits (with one warning per column).",
                           "default": "fail",
@@ -40517,6 +40540,41 @@
                               ],
                               "format": "uint64",
                               "minimum": 0
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "exit_timeout_secs": {
+                          "description": "How long the tap may take to exit on its own after closing its stdout,\nin seconds (default 60). A tap doing normal cleanup is never signalled\nbefore this; one that hangs past it is terminated and the run fails.",
+                          "default": 60,
+                          "anyOf": [
+                            {
+                              "x-faucet-unit": "seconds",
+                              "type": [
+                                "integer",
+                                "string"
+                              ],
+                              "format": "uint64",
+                              "minimum": 0
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "discovery_max_bytes": {
+                          "description": "Largest catalog `--discover` may print, in bytes (default 64 MiB). A tap\nthat prints more is killed and discovery fails instead of buffering\nwithout limit.",
+                          "default": 67108864,
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "string"
+                              ],
+                              "format": "uint"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -49222,6 +49280,24 @@
                                 }
                               ]
                             },
+                            "metadata_timeout_secs": {
+                              "description": "Longest a planning or metadata query (catalog discovery, primary keys,\nshard bounds, range digests) may take, in seconds (default 300; `0` =\nno limit). These legitimately scan, so they are not bound by\n`read_timeout_secs`; the describe and charset probes are.",
+                              "default": 300,
+                              "anyOf": [
+                                {
+                                  "x-faucet-unit": "seconds",
+                                  "type": [
+                                    "integer",
+                                    "string"
+                                  ],
+                                  "format": "uint64",
+                                  "minimum": 0
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
                             "json_big_numbers": {
                               "description": "What to do with a number inside a JSON column that a 64-bit float\ncannot represent exactly (more than about 17 significant digits, or\nbeyond the `u64` / `i64` range): `fail` (default) fails the read with\nan error naming the column, `string` emits the number as a JSON string\nholding its exact digits (with one warning per column).",
                               "default": "fail",
@@ -57404,6 +57480,41 @@
                                 }
                               ]
                             },
+                            "exit_timeout_secs": {
+                              "description": "How long the tap may take to exit on its own after closing its stdout,\nin seconds (default 60). A tap doing normal cleanup is never signalled\nbefore this; one that hangs past it is terminated and the run fails.",
+                              "default": 60,
+                              "anyOf": [
+                                {
+                                  "x-faucet-unit": "seconds",
+                                  "type": [
+                                    "integer",
+                                    "string"
+                                  ],
+                                  "format": "uint64",
+                                  "minimum": 0
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "discovery_max_bytes": {
+                              "description": "Largest catalog `--discover` may print, in bytes (default 64 MiB). A tap\nthat prints more is killed and discovery fails instead of buffering\nwithout limit.",
+                              "default": 67108864,
+                              "anyOf": [
+                                {
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "string"
+                                  ],
+                                  "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
                             "max_line_bytes": {
                               "description": "Longest tap output line accepted, in bytes (default 64 MiB). A longer\nline — a huge RECORD, or binary output with no newline — fails the run\ninstead of exhausting memory.",
                               "default": 67108864,
@@ -63609,6 +63720,21 @@
                             }
                           ]
                         },
+                        "allow_suppressed_inserts": {
+                          "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
                         "max_connections": {
                           "description": "Maximum number of connections in the pool. Defaults to 5.\n\nBounded on purpose: the pool must be finite so a wide fan-out (many\nmatrix rows / shards) cannot exhaust the server's own `max_connections`.\nThere is no \"unlimited\" setting — raise this explicitly if you need more.",
                           "default": 5,
@@ -64451,6 +64577,21 @@
                             }
                           ]
                         },
+                        "allow_suppressed_inserts": {
+                          "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
                         "max_connections": {
                           "description": "Maximum number of connections in the pool. Defaults to 5.\n\nBounded on purpose: a finite pool keeps a wide fan-out from exhausting\nthe server's own connection limit. There is no \"unlimited\" setting.",
                           "default": 5,
@@ -65104,6 +65245,21 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "allow_suppressed_inserts": {
+                          "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -67255,7 +67411,7 @@
                           ]
                         },
                         "flush_on": {
-                          "description": "When written records count as persisted: `exit` (default) closes the\ntarget at every flush and waits for a clean exit; `state` keeps it\nrunning and waits for it to echo a `STATE`.",
+                          "description": "When written records count as persisted: `exit` (default) closes the\ntarget at every flush and waits for a clean exit that echoed the flush\n`STATE`; `state` keeps it running and waits for the echo;\n`exit_unverified` accepts a clean exit alone (no evidence the target\nread its input).",
                           "default": "exit",
                           "anyOf": [
                             {
@@ -75302,6 +75458,21 @@
                                 }
                               ]
                             },
+                            "allow_suppressed_inserts": {
+                              "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
                             "max_connections": {
                               "description": "Maximum number of connections in the pool. Defaults to 5.\n\nBounded on purpose: the pool must be finite so a wide fan-out (many\nmatrix rows / shards) cannot exhaust the server's own `max_connections`.\nThere is no \"unlimited\" setting — raise this explicitly if you need more.",
                               "default": 5,
@@ -76144,6 +76315,21 @@
                                 }
                               ]
                             },
+                            "allow_suppressed_inserts": {
+                              "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
                             "max_connections": {
                               "description": "Maximum number of connections in the pool. Defaults to 5.\n\nBounded on purpose: a finite pool keeps a wide fan-out from exhausting\nthe server's own connection limit. There is no \"unlimited\" setting.",
                               "default": 5,
@@ -76797,6 +76983,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "allow_suppressed_inserts": {
+                              "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -78948,7 +79149,7 @@
                               ]
                             },
                             "flush_on": {
-                              "description": "When written records count as persisted: `exit` (default) closes the\ntarget at every flush and waits for a clean exit; `state` keeps it\nrunning and waits for it to echo a `STATE`.",
+                              "description": "When written records count as persisted: `exit` (default) closes the\ntarget at every flush and waits for a clean exit that echoed the flush\n`STATE`; `state` keeps it running and waits for the echo;\n`exit_unverified` accepts a clean exit alone (no evidence the target\nread its input).",
                               "default": "exit",
                               "anyOf": [
                                 {
