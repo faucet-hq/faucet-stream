@@ -633,6 +633,7 @@ fn alias_swap_actions_remove_all_previous_then_add_staging() {
         "orders-faucet-ovw-staging",
         "orders-faucet-ovw-1",
         &["orders-old-a".to_string(), "orders-old-b".to_string()],
+        &json!({}),
     );
     let actions = body["actions"].as_array().unwrap();
     assert_eq!(
@@ -666,7 +667,7 @@ fn a_tokened_run_has_its_own_marker_alias() {
     ] {
         assert_eq!(staging_alias_token("orders", other), None, "{other}");
     }
-    let body = build_alias_swap_actions("orders", &m, "orders-faucet-ovw-1", &[]);
+    let body = build_alias_swap_actions("orders", &m, "orders-faucet-ovw-1", &[], &json!({}));
     assert_eq!(body["actions"][1]["remove"]["alias"], m.as_str());
 }
 
@@ -677,6 +678,7 @@ fn alias_swap_first_run_only_adds() {
         "orders-faucet-ovw-staging",
         "orders-faucet-ovw-1",
         &[],
+        &json!({}),
     );
     let actions = body["actions"].as_array().unwrap();
     assert_eq!(actions.len(), 2);
@@ -784,4 +786,97 @@ fn bulk_entries_are_byte_identical_to_the_two_step_form() {
         sink.plan_entry(&delete).unwrap(),
         reference("delete", Some("k2"), None)
     );
+}
+
+#[test]
+fn the_swap_carries_the_alias_options_over() {
+    let def = json!({
+        "filter": {"term": {"tenant": "a"}},
+        "index_routing": "r1",
+        "search_routing": "r1,r2",
+        "is_write_index": true,
+        "ignored": 1
+    });
+    let body = build_alias_swap_actions("orders", "m", "stage", &["old".to_string()], &def);
+    let add = &body["actions"][1]["add"];
+    assert_eq!(add["filter"], json!({"term": {"tenant": "a"}}));
+    assert_eq!(add["index_routing"], "r1");
+    assert_eq!(add["search_routing"], "r1,r2");
+    assert_eq!(add["is_write_index"], true);
+    assert!(add.get("ignored").is_none());
+}
+
+#[test]
+fn previous_targets_with_different_alias_options_are_refused() {
+    let one = json!({
+        "a": {"aliases": {"orders": {"filter": {"term": {"x": 1}}}}},
+        "b": {"aliases": {"orders": {"filter": {"term": {"x": 1}}}}}
+    });
+    let def = shared_alias_definition(&one, "orders", &["a".into(), "b".into()]).unwrap();
+    assert_eq!(def["filter"], json!({"term": {"x": 1}}));
+    let two = json!({
+        "a": {"aliases": {"orders": {"filter": {"term": {"x": 1}}}}},
+        "b": {"aliases": {"orders": {"routing": "z"}}}
+    });
+    let e = shared_alias_definition(&two, "orders", &["a".into(), "b".into()]).unwrap_err();
+    assert!(e.contains("differ"), "{e}");
+    assert_eq!(
+        shared_alias_definition(&json!({}), "orders", &[]).unwrap(),
+        json!({})
+    );
+}
+
+#[test]
+fn a_nested_scope_field_is_queried_through_its_nested_ancestors() {
+    let props = json!({
+        "contacts": {"type": "nested", "properties": {
+            "owner": {"type": "nested", "properties": {"id": {"type": "keyword"}}},
+            "email": {"type": "keyword"}
+        }},
+        "tenant": {"type": "keyword"}
+    });
+    let t = term_target_nested(&props, "contacts.owner.id").unwrap();
+    assert_eq!(t.target, "contacts.owner.id");
+    assert_eq!(
+        t.nested,
+        vec!["contacts".to_string(), "contacts.owner".to_string()]
+    );
+    assert!(
+        term_target_nested(&props, "tenant")
+            .unwrap()
+            .nested
+            .is_empty()
+    );
+    // The nested object itself is not its own ancestor.
+    assert!(
+        term_target_nested(&props, "contacts")
+            .unwrap()
+            .nested
+            .is_empty()
+    );
+
+    let mut scope = std::collections::BTreeMap::new();
+    scope.insert("contacts.owner.id".to_string(), json!("7"));
+    let mut nested = std::collections::BTreeMap::new();
+    nested.insert("contacts.owner.id".to_string(), t.nested);
+    let q = build_cleanup_query_nested(&scope, &nested, &[]);
+    assert_eq!(
+        q["query"]["bool"]["filter"][0],
+        json!({"nested": {"path": "contacts", "query": {"nested": {
+            "path": "contacts.owner",
+            "query": {"term": {"contacts.owner.id": "7"}}
+        }}}})
+    );
+}
+
+#[test]
+fn a_bulk_item_must_have_the_documented_shape() {
+    assert!(well_formed_item(&json!({"index": {"status": 201}})));
+    assert!(!well_formed_item(&json!({})));
+    assert!(!well_formed_item(&json!({"index": {}})));
+    assert!(!well_formed_item(&json!({"index": {"status": "201"}})));
+    assert!(!well_formed_item(
+        &json!({"index": {"status": 201}, "x": 1})
+    ));
+    assert!(!well_formed_item(&json!(null)));
 }

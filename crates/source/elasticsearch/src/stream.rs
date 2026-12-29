@@ -236,28 +236,47 @@ impl faucet_core::Source for ElasticsearchSource {
             let mut body: Value = self
                 .calls
                 .call("search", || async {
-                    let req = self.client.post(&url).json(&json!({"query": query, "sort": ["_doc"]}));
+                    let req = self.client.post(&url).json(&json!({
+                        "query": query,
+                        "sort": ["_doc"],
+                        // An exact total is the evidence a scroll that ends
+                        // (or loses its `_scroll_id`) read everything.
+                        "track_total_hits": true,
+                    }));
                     let resp = self.client.send(Self::apply_auth_value(req, &auth)).await?;
                     let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
                     self.client.json_value(resp).await
                 })
                 .await?;
 
-            let records = Self::extract_hits(&mut body)?;
+            // The scroll id is taken before the page is validated, so a rejected
+            // page still leaves the guard holding the newest id to clear.
             guard.update(Self::extract_scroll_id(&body));
+            let expected = hits_total(&body);
+            let records = Self::extract_hits(&mut body)?;
             let mut pages_fetched: usize = 1;
             let mut total = records.len();
             let mut buffer: Vec<Value> = Vec::new();
+            let mut capped = matches!(self.config.max_pages, Some(max) if pages_fetched >= max);
 
             let first_is_final = records.is_empty()
                 || guard.scroll_id().is_none()
-                || matches!(self.config.max_pages, Some(max) if pages_fetched >= max);
+                || capped;
             if drain {
                 buffer.extend(records);
             } else {
                 // The initial search always counts as page 1, even when it
                 // returns zero hits — emit it and move on.
                 yield StreamPage { records, bookmark: None };
+            }
+
+            if !records_prove_end(total, guard.scroll_id().is_some(), capped, expected) {
+                Err(FaucetError::Source(format!(
+                    "elasticsearch: the search returned {total} hit(s) and no `_scroll_id`, but \
+                     the index reports {}; the result is incomplete (a proxy may be dropping the \
+                     scroll id)",
+                    describe_total(expected)
+                )))?;
             }
 
             if !first_is_final {
@@ -278,8 +297,8 @@ impl faucet_core::Source for ElasticsearchSource {
                         })
                         .await?;
 
-                    let records = Self::extract_hits(&mut body)?;
                     guard.update(Self::extract_scroll_id(&body));
+                    let records = Self::extract_hits(&mut body)?;
                     pages_fetched += 1;
                     total += records.len();
 
@@ -288,6 +307,7 @@ impl faucet_core::Source for ElasticsearchSource {
                         break;
                     }
                     let hit_cap = matches!(self.config.max_pages, Some(max) if pages_fetched >= max);
+                    capped = hit_cap;
                     if drain {
                         buffer.extend(records);
                     } else {
@@ -301,6 +321,19 @@ impl faucet_core::Source for ElasticsearchSource {
                         break;
                     }
                 }
+            }
+
+            // A drained scroll reads exactly the documents the search counted.
+            // A `gte` total is a lower bound and proves nothing; a `max_pages`
+            // stop is intentional.
+            if !capped
+                && let Some(Total { value, exact: true }) = expected
+                && total as u64 != value
+            {
+                Err(FaucetError::Source(format!(
+                    "elasticsearch: the scroll ended after {total} hit(s) but the search counted \
+                     {value}; the result is incomplete"
+                )))?;
             }
 
             if drain {
@@ -576,6 +609,60 @@ fn descriptor_for_index(
         descriptor = descriptor.with_estimated_rows(rows);
     }
     descriptor
+}
+
+/// The total the search reported for its hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Total {
+    value: u64,
+    /// `relation: eq`; a `gte` total is only a lower bound.
+    exact: bool,
+}
+
+/// `hits.total` of a response: an object `{value, relation}`, or a bare number
+/// (`rest_total_hits_as_int`), which is exact. Pure.
+fn hits_total(body: &Value) -> Option<Total> {
+    let total = body.get("hits")?.get("total")?;
+    if let Some(n) = total.as_u64() {
+        return Some(Total {
+            value: n,
+            exact: true,
+        });
+    }
+    Some(Total {
+        value: total.get("value")?.as_u64()?,
+        exact: total
+            .get("relation")
+            .and_then(Value::as_str)
+            .unwrap_or("eq")
+            == "eq",
+    })
+}
+
+fn describe_total(total: Option<Total>) -> String {
+    match total {
+        Some(Total { value, exact: true }) => format!("{value} document(s)"),
+        Some(Total {
+            value,
+            exact: false,
+        }) => format!("at least {value} document(s)"),
+        None => "no total".to_string(),
+    }
+}
+
+/// Whether a first page that carries no `_scroll_id` is provably the whole
+/// result: it is empty, was capped by `max_pages`, or reaches the exact total.
+/// Pure.
+fn records_prove_end(
+    received: usize,
+    has_scroll_id: bool,
+    capped: bool,
+    expected: Option<Total>,
+) -> bool {
+    if received == 0 || has_scroll_id || capped {
+        return true;
+    }
+    matches!(expected, Some(Total { value, .. }) if received as u64 >= value)
 }
 
 /// Longest `reason` text kept per shard failure: it can quote document values.

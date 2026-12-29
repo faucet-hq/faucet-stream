@@ -256,6 +256,17 @@ The source overrides [`Source::stream_pages`](https://docs.rs/faucet-core/latest
 - The trait-level `batch_size` argument to `stream_pages` is **ignored** in favour of the config field, so a pipeline-supplied hint never silently overrides an explicit config value.
 - This source has no incremental-replication / resume mode today, so every emitted page carries `bookmark: None` (see [Resume & state](#resume--state)). For incremental loads, encode the watermark in the query (e.g. a `range` on `@timestamp`) and drive it from a matrix context or `${now.*}` token.
 
+## Completeness checks
+
+The search asks for an exact total (`track_total_hits: true`; one count per
+read). A response that has hits but no `_scroll_id` is accepted only when it
+already reaches that total (a proxy that strips the id would otherwise end the
+read early without an error), and a scroll that ends is reconciled with an
+exact (`eq`) total: a different count fails the read. A `gte` total is a lower
+bound and is not reconciled, and a `max_pages` stop is intentional and is not
+checked. The scroll id of a page the source then rejects (a timed-out or
+shard-failed page) is still the one cleared at the end.
+
 ## Resume & state
 
 The Elasticsearch search source is **stateless** — it does not implement `state_key()` / `apply_start_bookmark()`, so each run re-executes the full query and there is no durable bookmark. Make runs incremental at the query level: filter on a monotonic field (`@timestamp`, a sequence id) and supply the lower bound via a `${now.*}` token, a matrix-context value, or relative date math (`now-1h`).

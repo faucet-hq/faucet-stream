@@ -327,3 +327,77 @@ async fn concurrent_overwrite_runs_keep_their_own_documents() {
         "an index no overwrite created stays: {names:?}"
     );
 }
+
+/// R324: only a 404 means "no mappings to inherit". A failed read stops the
+/// overwrite before any staging index exists.
+#[tokio::test]
+async fn a_failed_mapping_read_aborts_staging() {
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::{method, path};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/_alias/orders"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"orders-old": {"aliases": {"orders": {}}}})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/orders-old/_mapping"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"acknowledged": true})))
+        .mount(&server)
+        .await;
+    let e = overwrite_sink(&server.uri())
+        .begin_overwrite()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!e.is_empty());
+    let puts = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.method.as_str() == "PUT")
+        .count();
+    assert_eq!(puts, 0, "no staging index was created");
+}
+
+/// R323: previous targets whose alias options differ are refused before staging.
+#[tokio::test]
+async fn previous_targets_with_different_alias_options_are_refused_before_staging() {
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::{method, path};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/_alias/orders"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "a": {"aliases": {"orders": {"filter": {"term": {"x": 1}}}}},
+            "b": {"aliases": {"orders": {}}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"acknowledged": true})))
+        .mount(&server)
+        .await;
+    let e = overwrite_sink(&server.uri())
+        .begin_overwrite()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("alias options"), "{e}");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method.as_str() != "PUT")
+    );
+}

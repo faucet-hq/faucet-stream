@@ -4,6 +4,9 @@
 //! and drive the sink with a known document count, then assert on the
 //! number of `_bulk` HTTP calls observed.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use faucet_core::Sink;
 use faucet_sink_elasticsearch::{ElasticsearchSink, ElasticsearchSinkConfig};
 use serde_json::{Value, json};
@@ -16,11 +19,7 @@ const INDEX: &str = "test_idx";
 async fn mount_happy_bulk(server: &MockServer) {
     Mock::given(method("POST"))
         .and(path("/_bulk"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "took": 1,
-            "errors": false,
-            "items": []
-        })))
+        .respond_with(support::BulkOk)
         .mount(server)
         .await;
 }

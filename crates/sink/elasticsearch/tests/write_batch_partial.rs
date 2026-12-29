@@ -354,3 +354,35 @@ async fn later_chunk_failure_keeps_indexed_rows_ok() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2, "the third chunk is never sent");
 }
+
+/// R81: `errors: false` without a usable item list vouches for nothing; every
+/// row is reported failed (outcome unknown) instead of a synthetic success.
+#[tokio::test]
+async fn a_bulk_acknowledgement_without_items_fails_every_row() {
+    for reply in [
+        json!({"errors": false}),
+        json!({"errors": false, "items": []}),
+        json!({"errors": false, "items": [{}, {}]}),
+        json!({"errors": false, "items": [{"index": {"status": 201}}]}),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/_bulk"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply.clone()))
+            .mount(&server)
+            .await;
+        let sink =
+            ElasticsearchSink::new(ElasticsearchSinkConfig::new(server.uri(), "idx")).unwrap();
+        let out = sink
+            .write_batch_partial(&[json!({"a": 1}), json!({"a": 2})])
+            .await
+            .unwrap();
+        let failed = out.iter().filter(|o| o.is_err()).count();
+        let want = if reply["items"].as_array().is_some_and(|i| i.len() == 1) {
+            1
+        } else {
+            2
+        };
+        assert_eq!(failed, want, "{reply}: {out:?}");
+    }
+}
