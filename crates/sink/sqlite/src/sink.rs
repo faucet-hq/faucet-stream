@@ -567,8 +567,11 @@ impl SqliteSink {
         .await
         .map_err(|e| FaucetError::Sink(format!("SQLite connection failed: {e}")))?;
 
-        let engine = SqlSinkEngine::new(Sqlite, config.write.clone())
-            .with_options(EngineOptions::new().warn_unmatched_fields(true));
+        let engine = SqlSinkEngine::new(Sqlite, config.write.clone()).with_options(
+            EngineOptions::new()
+                .warn_unmatched_fields(true)
+                .allow_suppressed_inserts(config.allow_suppressed_inserts),
+        );
         let mut layout = SqlLayout::new(config.table_name.clone())
             .create_table(config.create_table)
             .batch_size(config.batch_size);

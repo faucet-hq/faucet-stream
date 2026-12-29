@@ -736,6 +736,9 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
                 .map(|p| p.upserts().len() + p.deletes().len())
                 .sum();
             WriteReport::keyed(offered, planned)
+        } else if self.options.allow_suppressed_inserts {
+            // rows the database suppressed were counted, not written
+            WriteReport::accepted(written).with_skipped(offered.saturating_sub(written))
         } else {
             WriteReport::accepted(written)
         }
@@ -806,6 +809,8 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
                 "the database accepted fewer rows than this INSERT carried; \
                  a trigger or rule suppressed the rest"
             );
+            metrics::counter!("faucet_sql_suppressed_rows_total", "connector" => self.dialect.name())
+                .increment(short as u64);
             return Ok(short);
         }
         Err(FaucetError::Sink(suppressed_message(

@@ -13,6 +13,7 @@ categories.workspace = true
 [dependencies]
 faucet-core = { workspace = true, features = ["libpq-sqlx"] }
 faucet-common-sql.workspace = true
+metrics.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

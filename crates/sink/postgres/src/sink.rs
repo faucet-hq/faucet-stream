@@ -849,7 +849,10 @@ impl PostgresSink {
             .await
             .map_err(|e| FaucetError::Sink(format!("PostgreSQL connection failed: {e}")))?;
 
-        let engine = SqlSinkEngine::new(Postgres, config.write.clone());
+        let engine = SqlSinkEngine::new(Postgres, config.write.clone()).with_options(
+            faucet_common_sql::EngineOptions::new()
+                .allow_suppressed_inserts(config.allow_suppressed_inserts),
+        );
         let mut layout = SqlLayout::new(config.table_name.clone())
             .create_table(config.create_table)
             .batch_size(config.batch_size);
@@ -1065,6 +1068,16 @@ impl PostgresDriver {
             .map_err(|e| FaucetError::Sink(format!("PostgreSQL COPY failed: {e}")))?;
         // A BEFORE INSERT trigger returning NULL drops a row with a successful
         // COPY; the page must not commit then (R63).
+        if copied < payload.rows as u64 && self.config.allow_suppressed_inserts {
+            tracing::warn!(
+                copied,
+                sent = payload.rows,
+                "COPY accepted fewer rows than sent"
+            );
+            metrics::counter!("faucet_sql_suppressed_rows_total", "connector" => "postgres")
+                .increment(payload.rows as u64 - copied);
+            return Ok(copied as usize);
+        }
         if copied < payload.rows as u64 {
             return Err(FaucetError::Sink(faucet_common_sql::suppressed_message(
                 "postgres",
@@ -1096,6 +1109,11 @@ impl PostgresDriver {
             .execute(&mut *conn)
             .await
             .map_err(|e| FaucetError::Sink(format!("PostgreSQL insert failed: {e}")))?;
+        if done.rows_affected() < records.len() as u64 && self.config.allow_suppressed_inserts {
+            metrics::counter!("faucet_sql_suppressed_rows_total", "connector" => "postgres")
+                .increment(records.len() as u64 - done.rows_affected());
+            return Ok(done.rows_affected() as usize);
+        }
         if done.rows_affected() < records.len() as u64 {
             return Err(FaucetError::Sink(faucet_common_sql::suppressed_message(
                 "postgres",

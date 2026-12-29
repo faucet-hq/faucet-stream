@@ -564,3 +564,11 @@ table, are created `ENGINE=InnoDB` whatever the server default is.
 An append whose `INSERT` the database acknowledges with fewer rows than it
 carried (a row-suppressing trigger) fails the page and rolls it back instead of
 committing the page and its token.
+
+## `allow_suppressed_inserts`
+
+Default `false`: an append whose `INSERT` / `COPY` the database acknowledges with
+fewer rows than it carried (a row-suppressing trigger or rule) fails the page and
+rolls it back. Set `true` where suppression is intended: the shortfall is logged,
+counted in `faucet_sql_suppressed_rows_total{connector}` and reported as skipped
+rows. Upserts and deletes are never checked (they may affect 0 or 2 rows).

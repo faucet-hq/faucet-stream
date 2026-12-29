@@ -521,3 +521,22 @@ async fn an_insert_a_trigger_suppressed_fails_the_page_and_its_token() {
         1
     );
 }
+
+#[tokio::test]
+async fn allow_suppressed_inserts_accepts_a_suppressed_row_and_reports_it_skipped() {
+    let (_dir, url) = fresh_db(&[
+        "CREATE TABLE ev (id INTEGER, v TEXT)",
+        "CREATE TRIGGER skip BEFORE INSERT ON ev WHEN NEW.id = 2 BEGIN SELECT RAISE(IGNORE); END",
+    ])
+    .await;
+    let mut cfg = config(&url, "ev", WriteMode::Append, &[]);
+    cfg.allow_suppressed_inserts = true;
+    let sink = SqliteSink::new(cfg).await.unwrap();
+    let report = sink
+        .write_batch_reported(&[json!({"id": 1, "v": "a"}), json!({"id": 2, "v": "b"})])
+        .await
+        .unwrap();
+    assert_eq!((report.accepted, report.skipped), (1, 1));
+    let rows = query(&url, "SELECT count(*) FROM ev").await;
+    assert_eq!(rows[0].get::<i64, _>(0), 1);
+}

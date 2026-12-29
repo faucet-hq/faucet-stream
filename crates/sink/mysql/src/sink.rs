@@ -1154,7 +1154,10 @@ impl MysqlSink {
             .await
             .map_err(|e| FaucetError::Sink(format!("MySQL connection failed: {e}")))?;
 
-        let engine = SqlSinkEngine::new(Mysql, config.write.clone());
+        let engine = SqlSinkEngine::new(Mysql, config.write.clone()).with_options(
+            faucet_common_sql::EngineOptions::new()
+                .allow_suppressed_inserts(config.allow_suppressed_inserts),
+        );
         let mut layout = SqlLayout::new(config.table_name.clone())
             .create_table(config.create_table)
             .batch_size(config.batch_size);
