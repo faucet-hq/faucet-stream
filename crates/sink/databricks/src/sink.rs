@@ -644,7 +644,11 @@ impl DatabricksDriver {
         cols: &[TableColumn],
         eo: Option<(&str, u64)>,
     ) -> Result<(), FaucetError> {
-        let plans = faucet_core::write_mode::plan_writes_typed_ordered(records, &self.config.write);
+        let plans = faucet_core::write_mode::plan_writes_typed_ordered_with(
+            records,
+            &self.config.write,
+            faucet_core::write_mode::text_fold_exact,
+        );
         let last = plans.len().saturating_sub(1);
         for (i, plan) in plans.iter().enumerate() {
             self.write_keyed(calls, plan, cols, if i == last { eo } else { None })

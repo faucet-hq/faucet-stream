@@ -174,6 +174,9 @@ pub struct CursorTracker {
     /// Compare cursor values and find the cursor column the way a
     /// case-insensitive collation does (MySQL, SQL Server).
     collation: bool,
+    /// The database's text fold for values that differ beyond ASCII case (accent
+    /// insensitivity); see [`with_accent_fold`](Self::with_accent_fold).
+    fold: Option<fn(&str) -> String>,
     resolved: bool,
 }
 
@@ -192,6 +195,7 @@ impl CursorTracker {
             missing: 0,
             overflow_warned: false,
             collation: false,
+            fold: None,
             resolved: false,
         }
     }
@@ -254,16 +258,23 @@ impl CursorTracker {
         Ok(())
     }
 
-    /// Two string cursor values that an accent-insensitive collation might
-    /// equate although they differ here (`José` / `Jose`): the fold above is
-    /// exact only for ASCII text, so for anything else the tracker cannot tell.
-    /// It then takes the direction that can only duplicate: the values share
-    /// one boundary set and the bookmark keeps the first spelling, so a resumed
-    /// `>=` read starts at or before every one of them and drops only rows it
-    /// holds an identical fingerprint for (R156).
+    /// Also treat strings the fold maps together (accents, widths) as possibly
+    /// one value. Only text whose folded forms are equal share a boundary; the
+    /// bookmark then keeps the first spelling so a resumed `>=` read starts at
+    /// or before all of them and can only re-read (R156). The fold must be at
+    /// least as coarse as the database's equality (lowercase + NFKD + strip
+    /// combining marks covers the default MySQL and SQL Server collations).
+    pub fn with_accent_fold(mut self, fold: fn(&str) -> String) -> Self {
+        self.collation = true;
+        self.fold = Some(fold);
+        self
+    }
+
     fn possibly_equal(&self, a: &Value, b: &Value) -> bool {
-        self.collation
-            && matches!((a, b), (Value::String(x), Value::String(y)) if !x.is_ascii() || !y.is_ascii())
+        match (self.fold, a, b) {
+            (Some(fold), Value::String(x), Value::String(y)) => fold(x) == fold(y),
+            _ => false,
+        }
     }
 
     fn same_value(&self, a: &Value, b: &Value) -> bool {
@@ -616,8 +627,12 @@ mod tests {
     fn values_that_may_be_accent_equal_share_a_boundary_and_the_first_spelling() {
         // R156: José/Jose may be one value to an accent-insensitive collation.
         let row = |v: &str, id: i64| json!({"ts": v, "id": id});
-        let mut t =
-            CursorTracker::new("ts", CursorBookmark::initial(json!("A"))).with_collation_equality();
+        fn fold(s: &str) -> String {
+            s.replace('é', "e").to_lowercase()
+        }
+        let start =
+            || CursorTracker::new("ts", CursorBookmark::initial(json!("A"))).with_accent_fold(fold);
+        let mut t = start();
         assert!(t.admit(&row("Jose", 1)));
         assert!(t.admit(&row("José", 2)));
         let b = t.bookmark();
@@ -627,12 +642,15 @@ mod tests {
             "the bookmark stays at the first spelling"
         );
         assert_eq!(b.boundary.as_ref().unwrap().len(), 2);
-        let mut t = CursorTracker::new("ts", b).with_collation_equality();
+        let mut t = CursorTracker::new("ts", b).with_accent_fold(fold);
         assert!(!t.admit(&row("Jose", 1)));
         assert!(!t.admit(&row("José", 2)));
-        // different ASCII values stay different
-        let mut t =
-            CursorTracker::new("ts", CursorBookmark::initial(json!("A"))).with_collation_equality();
+        // different text stays different, accented or not: the bookmark advances
+        let mut t = start();
+        assert!(t.admit(&row("José", 1)));
+        assert!(t.admit(&row("Zoë", 2)));
+        assert_eq!(t.bookmark().value, json!("Zoë"));
+        let mut t = start();
         assert!(t.admit(&row("a", 1)));
         assert!(t.admit(&row("b", 2)));
         assert_eq!(t.bookmark().value, json!("b"));

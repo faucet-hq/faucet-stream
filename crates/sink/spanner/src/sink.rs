@@ -862,7 +862,11 @@ impl SpannerDriver {
         }
         // Mutations of one commit apply in list order, so the list follows the
         // page's ordered runs (R59/R60).
-        let plans = faucet_core::write_mode::plan_writes_typed_ordered(&records, &spec);
+        let plans = faucet_core::write_mode::plan_writes_typed_ordered_with(
+            &records,
+            &spec,
+            faucet_core::write_mode::text_fold_exact,
+        );
         let mut planned = Vec::with_capacity(records.len());
         for plan in &plans {
             for record in &plan.upserts {
@@ -1604,7 +1608,11 @@ impl SpannerDriver {
         } else {
             validate_key_matches_pk(&self.config.write.key, &meta.pk, table)?;
             let plan_failed = faucet_core::key_failures(records, &spec);
-            let plans = faucet_core::write_mode::plan_writes_typed_ordered(records, &spec);
+            let plans = faucet_core::write_mode::plan_writes_typed_ordered_with(
+                records,
+                &spec,
+                faucet_core::write_mode::text_fold_exact,
+            );
             let mut failed_keys: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             {

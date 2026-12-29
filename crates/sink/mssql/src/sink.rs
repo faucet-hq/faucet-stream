@@ -1111,13 +1111,15 @@ impl MssqlDriver {
 /// source holds two rows matching one target row fails (8672), and a delete
 /// and an upsert of one row must apply in page order. Then the page is split,
 /// in page order, into runs of one operation that never hold two such keys
-/// (`faucet_core::write_mode::plan_writes_typed_ordered`), so each MERGE
+/// (`faucet_core::write_mode::plan_writes_typed_ordered_with` and the dialect's key fold), so each MERGE
 /// matches a row at most once and the later record wins.
 fn page_plans(records: &[Value], spec: &faucet_core::WriteSpec) -> Vec<faucet_core::WritePlan> {
-    if !faucet_core::write_mode::page_has_colliding_keys(records, spec) {
+    use faucet_common_sql::SqlDialect as _;
+    let fold = Mssql.key_text_fold();
+    if !faucet_core::write_mode::page_has_colliding_keys_with(records, spec, fold) {
         return vec![faucet_core::plan_writes(records, spec)];
     }
-    faucet_core::write_mode::plan_writes_typed_ordered(records, spec)
+    faucet_core::write_mode::plan_writes_typed_ordered_with(records, spec, fold)
 }
 
 /// The prepared statements and key typing a scoped cleanup runs with.
@@ -2341,7 +2343,13 @@ mod tests {
         ];
         assert_eq!(page_plans(&colliding, &spec).len(), 2);
         let accented = [json!({"id": "José", "op": "d"}), json!({"id": "x", "v": 1})];
-        assert_eq!(page_plans(&accented, &spec).len(), 2);
+        assert_eq!(page_plans(&accented, &spec).len(), 1);
+        // an accent-insensitive collation equates José and Jose
+        let equal = [
+            json!({"id": "José", "op": "d"}),
+            json!({"id": "Jose", "v": 1}),
+        ];
+        assert_eq!(page_plans(&equal, &spec).len(), 2);
         let numbers = [json!({"id": 1, "op": "d"}), json!({"id": 2, "v": 1})];
         assert_eq!(page_plans(&numbers, &spec).len(), 1);
         // R59/R60: "01" and 1 address one INT row; the delete then the upsert
@@ -2379,9 +2387,7 @@ mod tests {
             json!({"id": "b"}),
             json!({"id": "José"}),
         ];
-        // A non-ASCII key may equal any text key under an accent-insensitive
-        // collation, so it never shares a MERGE with another key.
-        assert_eq!(page_plans(&distinct, &spec).len(), 2);
+        assert_eq!(page_plans(&distinct, &spec).len(), 1);
     }
 
     #[test]

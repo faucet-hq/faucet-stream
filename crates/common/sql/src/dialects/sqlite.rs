@@ -57,6 +57,11 @@ impl SqlDialect for Sqlite {
         PARAM_LIMIT
     }
 
+    /// A `NOCASE` column compares ASCII case-insensitively.
+    fn key_text_fold(&self) -> faucet_core::write_mode::TextFold {
+        faucet_core::write_mode::text_fold_ascii_ci
+    }
+
     fn column_matching(&self) -> ColumnMatching {
         ColumnMatching::CaseInsensitive
     }

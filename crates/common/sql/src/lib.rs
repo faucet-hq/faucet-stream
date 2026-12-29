@@ -54,7 +54,7 @@ pub mod overwrite;
 pub mod statement;
 pub mod temporal;
 
-pub use dialect::{SqlDialect, TableTarget};
+pub use dialect::{SqlDialect, TableTarget, accent_insensitive_fold};
 pub use driver::{InsertPath, SqlDriver, SqlEvolution, SqlFuture, SqlLayout, SqlSinkDriver};
 pub use engine::{
     EngineOptions, EvolutionStep, PageScope, SplitPage, SqlExecutor, SqlSinkEngine,

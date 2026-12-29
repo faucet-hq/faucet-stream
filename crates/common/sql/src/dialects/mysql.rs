@@ -67,6 +67,10 @@ impl SqlDialect for Mysql {
         PARAM_LIMIT
     }
 
+    fn key_text_fold(&self) -> faucet_core::write_mode::TextFold {
+        crate::dialect::accent_insensitive_fold
+    }
+
     fn column_matching(&self) -> ColumnMatching {
         ColumnMatching::CaseInsensitive
     }

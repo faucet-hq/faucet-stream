@@ -365,6 +365,29 @@ fn matrix_field_collision() {
     every_dialect!(two_fields_on_one_column_fail_the_row);
 }
 
+/// Review finding 1: a page of distinct non-ASCII keys is one statement group
+/// on every dialect; only a dialect that folds accents splits a colliding pair.
+fn non_ascii_keys_split_only_where_the_dialect_folds_them<D: SqlDialect>(d: D) {
+    let name = d.name();
+    let engine = SqlSinkEngine::new(d, spec(WriteMode::Upsert, &["id"]));
+    let page: Vec<Value> = (0..1000)
+        .map(|i| json!({"id": format!("é{i}"), "v": i}))
+        .collect();
+    assert_eq!(engine.plan_keyed(&page).unwrap().len(), 1, "{name}");
+    let pair = vec![json!({"id": "José", "v": 1}), json!({"id": "Jose", "v": 2})];
+    let runs = engine.plan_keyed(&pair).unwrap().len();
+    let folds = matches!(name, "mysql" | "mssql");
+    assert_eq!(runs, if folds { 2 } else { 1 }, "{name}");
+    // typed columns compare by meaning on every dialect
+    let typed = vec![json!({"id": true, "v": 1}), json!({"id": "true", "v": 2})];
+    assert_eq!(engine.plan_keyed(&typed).unwrap().len(), 2, "{name}");
+}
+
+#[test]
+fn matrix_non_ascii_keys() {
+    every_keyed_dialect!(non_ascii_keys_split_only_where_the_dialect_folds_them);
+}
+
 #[test]
 fn matrix_weak_key_identity() {
     every_keyed_dialect!(weakly_equal_keys_run_in_page_order);

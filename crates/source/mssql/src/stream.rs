@@ -292,9 +292,20 @@ struct IncrementalCtx {
     start: CursorBookmark,
 }
 
+/// Lower-case, trailing-space-insensitive, accent-insensitive text: at least as
+/// coarse as the default collations' equality (R156).
+fn accent_fold(s: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    s.trim_end_matches(' ')
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 impl IncrementalCtx {
     fn tracker(&self) -> CursorTracker {
-        CursorTracker::new(self.column.clone(), self.start.clone()).with_collation_equality()
+        CursorTracker::new(self.column.clone(), self.start.clone()).with_accent_fold(accent_fold)
     }
 }
 

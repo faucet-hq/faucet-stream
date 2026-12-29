@@ -230,7 +230,7 @@ impl MysqlSource {
                 (
                     cursor_order(&base, &column),
                     binds,
-                    Some(CursorTracker::new(column, start).with_collation_equality()),
+                    Some(CursorTracker::new(column, start).with_accent_fold(accent_fold)),
                 )
             }
         })
@@ -1006,6 +1006,17 @@ fn charset_probe_query(query: &str, columns: &[String]) -> Option<String> {
         "SELECT {} FROM (SELECT * FROM ({query}) AS q0 LIMIT 0) AS q",
         probes.join(", ")
     ))
+}
+
+/// Lower-case, trailing-space-insensitive, accent-insensitive text: at least as
+/// coarse as the default collations' equality (R156).
+fn accent_fold(s: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    s.trim_end_matches(' ')
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 #[async_trait]

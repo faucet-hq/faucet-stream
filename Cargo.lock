@@ -5330,6 +5330,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -6852,6 +6853,7 @@ dependencies = [
  "tiberius",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "url",
  "uuid",
 ]
@@ -6897,6 +6899,7 @@ dependencies = [
  "testcontainers-modules",
  "tokio",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]

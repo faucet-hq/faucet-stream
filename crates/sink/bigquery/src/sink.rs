@@ -2800,7 +2800,11 @@ impl BigQueryDriver {
         records: &[Value],
         token: Option<(&str, &str)>,
     ) -> Result<usize, FaucetError> {
-        let plans = faucet_core::write_mode::plan_writes_typed_ordered(records, &self.config.write);
+        let plans = faucet_core::write_mode::plan_writes_typed_ordered_with(
+            records,
+            &self.config.write,
+            faucet_core::write_mode::text_fold_exact,
+        );
         let last = plans.len().saturating_sub(1);
         let mut total = 0;
         for (i, plan) in plans.iter().enumerate() {

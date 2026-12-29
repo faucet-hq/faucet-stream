@@ -86,6 +86,10 @@ impl SqlDialect for Mssql {
         (self.param_limit() / width).clamp(1, MAX_VALUES_ROWS)
     }
 
+    fn key_text_fold(&self) -> faucet_core::write_mode::TextFold {
+        crate::dialect::accent_insensitive_fold
+    }
+
     fn column_matching(&self) -> ColumnMatching {
         ColumnMatching::FoldUnique
     }
