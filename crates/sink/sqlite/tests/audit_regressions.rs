@@ -211,6 +211,72 @@ async fn rollback_restores_full_precision_reals_and_blobs() {
 }
 
 #[tokio::test]
+async fn rollback_restores_a_nullable_column_with_special_characters() {
+    let column = r#"a".\b"#;
+    let (_dir, url) = fresh_db(&[
+        r#"CREATE TABLE m (id INTEGER PRIMARY KEY, "a"".\b" TEXT, _faucet_run_id TEXT)"#,
+        "INSERT INTO m VALUES (1, 'before', 'r0')",
+    ])
+    .await;
+    let sink = SqliteSink::new(with_rollback(
+        config(&url, "m", WriteMode::Upsert, &["id"]),
+        "r1",
+        false,
+    ))
+    .await
+    .unwrap();
+    sink.write_batch(&[json!({"id": 1, (column): "after", "_faucet_run_id": "r1"})])
+        .await
+        .unwrap();
+    let out = sink
+        .rollback_run("r1", &opts(RollbackMode::Upsert))
+        .await
+        .unwrap();
+    assert!(out.applied);
+    assert_eq!(out.restored, 1);
+    let rows = query(&url, r#"SELECT "a"".\b", _faucet_run_id FROM m"#).await;
+    assert_eq!(rows[0].get::<String, _>(0), "before");
+    assert_eq!(rows[0].get::<String, _>(1), "r0");
+}
+
+#[tokio::test]
+async fn rollback_with_a_different_key_preserves_the_rows_and_journal() {
+    let (_dir, url) = fresh_db(&[
+        "CREATE TABLE m (id INTEGER PRIMARY KEY, other TEXT UNIQUE, _faucet_run_id TEXT)",
+    ])
+    .await;
+    let original = SqliteSink::new(with_rollback(
+        config(&url, "m", WriteMode::Upsert, &["id"]),
+        "r1",
+        false,
+    ))
+    .await
+    .unwrap();
+    original
+        .write_batch(&[json!({"id": 1, "other": "new", "_faucet_run_id": "r1"})])
+        .await
+        .unwrap();
+    let changed = SqliteSink::new(config(&url, "m", WriteMode::Upsert, &["other"]))
+        .await
+        .unwrap();
+    let error = changed
+        .rollback_run("r1", &opts(RollbackMode::Upsert))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("configured key columns differ"));
+    let rows = query(&url, "SELECT id FROM m").await;
+    assert_eq!(rows[0].get::<i64, _>(0), 1);
+
+    let result = original
+        .rollback_run("r1", &opts(RollbackMode::Upsert))
+        .await
+        .unwrap();
+    assert!(result.applied);
+    assert_eq!(result.deleted, 1);
+    assert!(query(&url, "SELECT id FROM m").await.is_empty());
+}
+
+#[tokio::test]
 async fn first_overwrite_run_is_undoable() {
     let (_dir, url) = fresh_db(&[]).await;
     let sink_cfg = || with_rollback(config(&url, "fresh", WriteMode::Overwrite, &[]), "r1", true);

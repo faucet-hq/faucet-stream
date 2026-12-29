@@ -849,8 +849,13 @@ impl<'g> GovernedSinkBuilder<'g> {
                             p.facts.clone(),
                             p.scope.clone(),
                         );
-                        if let Some(facts) = gov.dlq.as_ref().and_then(|d| d.facts.clone()) {
-                            ps = ps.with_dlq_destination(facts);
+                        if let Some(dlq) = &gov.dlq {
+                            if let Some(facts) = &dlq.facts {
+                                ps = ps.with_dlq_destination(facts.clone());
+                            }
+                            if let Some(masking) = &dlq.masking {
+                                ps = ps.with_dlq_masking(Arc::clone(masking));
+                            }
                         }
                         if let Some(m) = &p.masking {
                             ps = ps.with_masking(Arc::clone(m));

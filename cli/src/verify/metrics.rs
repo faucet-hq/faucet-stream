@@ -24,7 +24,7 @@ fn describe() {
         );
         describe_counter!(
             "faucet_verify_ranges_total",
-            "Key ranges compared by digest, by outcome (equal | different)"
+            "Completed key comparisons, by outcome (equal | different)"
         );
         describe_counter!(
             "faucet_verify_differences_total",

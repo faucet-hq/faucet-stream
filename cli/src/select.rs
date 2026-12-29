@@ -284,7 +284,7 @@ impl SelectionRequest {
         let selected = select_nodes(
             nodes,
             &self.to_run_selection(cfg.selection.as_ref()),
-            !cfg.matrix.is_empty(),
+            !cfg.matrix.is_empty() || cfg.partition.is_some(),
         )?;
         crate::destination::check_overwrite_selection(&all, &selected)?;
         Ok(selected)
@@ -590,7 +590,7 @@ pub fn resolve(nodes: &[ExpandedNode], sel: &RunSelection, has_matrix: bool) -> 
         );
     }
 
-    if run.is_empty() {
+    if run.is_empty() && (!nodes.is_empty() || sel.narrows()) {
         let rows = nodes
             .iter()
             .map(|n| format!("{} [{}]", n.id, n.status.as_str()))

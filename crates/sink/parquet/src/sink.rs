@@ -372,7 +372,7 @@ impl ParquetDriver {
         if records.is_empty() {
             return Ok(0);
         }
-        self.continue_published(state).await?;
+        self.continue_published(state, None).await?;
 
         if state.schema.is_none() {
             let schema = match &self.config.schema {
@@ -487,7 +487,11 @@ impl ParquetDriver {
     /// Single-file mode, after a publish: reopen the fixed path with the
     /// published file's schema and copy its rows into the new writer, so the
     /// next publish holds every row of the run.
-    async fn continue_published(&self, state: &mut WriterState) -> Result<(), FaucetError> {
+    async fn continue_published(
+        &self,
+        state: &mut WriterState,
+        incoming: Option<&arrow::datatypes::Schema>,
+    ) -> Result<(), FaucetError> {
         if !self.single_file || !state.published || state.writer.is_some() {
             return Ok(());
         }
@@ -542,6 +546,9 @@ impl ParquetDriver {
         let schema = schema_rx
             .await
             .map_err(|_| FaucetError::Sink("parquet: reread task ended early".into()))??;
+        if let Some(incoming) = incoming {
+            check_column_order(&schema, incoming)?;
+        }
         let mut writer = self.open_writer(schema.clone(), true).await?;
         let mut rows = 0;
         while let Some(batch) = rx.recv().await {
@@ -560,6 +567,26 @@ impl ParquetDriver {
         state.rows_in_current_file = rows;
         Ok(())
     }
+}
+
+fn check_column_order(
+    expected: &arrow::datatypes::Schema,
+    incoming: &arrow::datatypes::Schema,
+) -> Result<(), FaucetError> {
+    if expected.fields().len() != incoming.fields().len()
+        || expected
+            .fields()
+            .iter()
+            .zip(incoming.fields())
+            .any(|(left, right)| {
+                left.name() != right.name() || left.data_type() != right.data_type()
+            })
+    {
+        return Err(FaucetError::Sink(
+            "parquet: Arrow column names, order and types must match the open file's schema".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// fsync `path` and the directory that holds it, so a published file and its
@@ -781,7 +808,11 @@ impl faucet_core::driver::ColumnarDriver for ParquetDriver {
         if batch.num_rows() == 0 {
             return Ok(0);
         }
-        self.continue_published(&mut state).await?;
+        if let Some(schema) = &state.schema {
+            check_column_order(schema, batch.schema_ref())?;
+        }
+        self.continue_published(&mut state, Some(batch.schema_ref()))
+            .await?;
         self.write_record_batch(&mut state, batch).await
     }
 }

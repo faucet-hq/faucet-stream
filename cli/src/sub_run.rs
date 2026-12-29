@@ -7,8 +7,91 @@
 //! builds the copy field by field, so a new [`ExpandedNode`] field does not
 //! compile until it is decided here how a derived run treats it.
 
+use std::sync::Arc;
+
+use crate::error::{CliError, CliResult};
 use crate::expand::{ExpandedNode, NodeRole};
-use faucet_core::{DeliveryGuarantee, DeliveryMode, EffectivelyOnceMechanism};
+use crate::pipeline_state::lease::{LeaseGuard, try_acquire};
+use crate::pipeline_state::markers::RunMarkers;
+use faucet_core::{DeliveryGuarantee, DeliveryMode, EffectivelyOnceMechanism, StateStore};
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+pub(crate) struct WriteAdmission {
+    scope: String,
+    lease: LeaseGuard,
+}
+
+impl WriteAdmission {
+    pub(crate) async fn open(node: &ExpandedNode, pipeline: &str) -> CliResult<Option<Self>> {
+        let Some(spec) = node.state.as_ref().filter(|spec| spec.kind != "memory") else {
+            return Ok(None);
+        };
+        let store = crate::state::build_state_store(spec).await?;
+        Self::acquire(node, pipeline, store).await.map(Some)
+    }
+
+    pub(crate) async fn acquire(
+        node: &ExpandedNode,
+        pipeline: &str,
+        store: Arc<dyn StateStore>,
+    ) -> CliResult<Self> {
+        let key = faucet_core::StateKey::pipeline(pipeline);
+        let scope = key.clone().with_row(node.id.as_str()).render();
+        if !store.supports_compare_and_put() {
+            return Err(faucet_core::FaucetError::State(format!(
+                "the original run lease for '{scope}' requires atomic compare-and-put"
+            ))
+            .into());
+        }
+        let run_id = uuid::Uuid::now_v7().to_string();
+        let lease = try_acquire(store.clone(), &scope, &run_id, false)
+            .await
+            .map_err(|held| CliError::LeaseHeld(held.message(&scope)))?
+            .ok_or_else(|| {
+                faucet_core::FaucetError::State(format!(
+                    "could not acquire the original run lease for '{scope}'"
+                ))
+            })?;
+        let admission = Self { scope, lease };
+        let result = async {
+            crate::rollback::refuse_pending(store.as_ref(), &admission.scope, None).await?;
+            for id in node.legacy_state_ids.iter().filter(|id| *id != &node.id) {
+                let alias = key.clone().with_row(id.as_str()).render();
+                crate::rollback::refuse_pending(store.as_ref(), &alias, None).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            return admission.finish(Err(error)).await;
+        }
+        Ok(admission)
+    }
+
+    pub(crate) fn stop_on_loss(&self, run: &CancellationToken) -> DropGuard {
+        let watch = CancellationToken::new();
+        let (lost, run, stop) = (self.lease.lost(), run.clone(), watch.clone());
+        if lost.is_cancelled() {
+            run.cancel();
+        }
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = lost.cancelled() => run.cancel(),
+                _ = stop.cancelled() => {}
+            }
+        });
+        watch.drop_guard()
+    }
+
+    pub(crate) async fn finish<T>(self, result: CliResult<T>) -> CliResult<T> {
+        let lost = self.lease.lost();
+        self.lease.release().await;
+        if lost.is_cancelled() {
+            return Err(RunMarkers::lease_lost_error(&self.scope));
+        }
+        result
+    }
+}
 
 /// The engine a derived run belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +228,63 @@ pub(crate) fn derive(node: &ExpandedNode, purpose: SubRun, id: String) -> Expand
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store with only plain writes, or with a lease value it cannot read,
+    /// refuses a derived run's write admission instead of running unleased.
+    #[tokio::test]
+    async fn write_admission_refuses_a_store_it_cannot_lease() {
+        struct PlainOnly(faucet_core::MemoryStateStore);
+
+        #[faucet_core::async_trait]
+        impl StateStore for PlainOnly {
+            async fn get(
+                &self,
+                key: &str,
+            ) -> Result<Option<serde_json::Value>, faucet_core::FaucetError> {
+                self.0.get(key).await
+            }
+            async fn put(
+                &self,
+                key: &str,
+                value: &serde_json::Value,
+            ) -> Result<(), faucet_core::FaucetError> {
+                self.0.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), faucet_core::FaucetError> {
+                self.0.delete(key).await
+            }
+        }
+
+        let node = root();
+        let plain: Arc<dyn StateStore> = Arc::new(PlainOnly(faucet_core::MemoryStateStore::new()));
+        let err = WriteAdmission::acquire(&node, "p", plain)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("requires atomic compare-and-put"), "{err}");
+
+        let store: Arc<dyn StateStore> = Arc::new(faucet_core::MemoryStateStore::new());
+        let scope = faucet_core::StateKey::pipeline("p")
+            .with_row(node.id.as_str())
+            .render();
+        store
+            .put(
+                &crate::pipeline_state::keys::lease_key(&scope),
+                &serde_json::json!("not a lease"),
+            )
+            .await
+            .unwrap();
+        let err = WriteAdmission::acquire(&node, "p", store)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("could not acquire the original run lease"),
+            "{err}"
+        );
+    }
 
     fn root() -> ExpandedNode {
         let cfg = crate::config::parse_with_extension(

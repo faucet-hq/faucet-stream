@@ -22,6 +22,8 @@ pub struct Submission<'a> {
     pub format: ConfigFormat,
     /// Run only some of the config's rows (#741).
     pub selection: Option<&'a crate::select::SelectionRequest>,
+    /// Apply run selection defaults to a matrix when no selector was supplied.
+    pub apply_default_selection: bool,
     /// Where a trusted template body holds values a caller supplied for its
     /// params (#989): held to the caller reference policy.
     pub caller_fields: Option<&'a crate::params::CallerFields>,
@@ -46,6 +48,7 @@ impl<'a> Submission<'a> {
             body,
             format,
             selection: None,
+            apply_default_selection: false,
             caller_fields: None,
             policy_pin: None,
             name_suffix: None,
@@ -78,6 +81,11 @@ impl<'a> Submission<'a> {
     /// Narrowed to `selection`'s rows.
     pub fn selected(mut self, selection: Option<&'a crate::select::SelectionRequest>) -> Self {
         self.selection = selection;
+        self
+    }
+
+    pub(crate) fn for_run(mut self) -> Self {
+        self.apply_default_selection = true;
         self
     }
 
@@ -254,7 +262,11 @@ pub async fn load(
             return Err(e);
         }
     }
-    if let Some(sel) = sub.selection {
+    let default_selection = crate::select::SelectionRequest::default();
+    let selection = sub.selection.or_else(|| {
+        (sub.apply_default_selection && !loaded.is_topology()).then_some(&default_selection)
+    });
+    if let Some(sel) = selection {
         let nodes = std::mem::take(&mut loaded.nodes);
         let bad = |e: crate::error::CliError| {
             ServeError::BadConfig(crate::secrets::registry::redact(&e.to_string()).into_owned())
@@ -307,7 +319,16 @@ pub async fn admit(
     if gates.policy {
         refuse_while_unavailable(state)?;
     }
-    let mut loaded = load(state, principal, sub).await?;
+    let loaded = load(state, principal, sub).await?;
+    admit_loaded(state, principal, loaded, gates).await
+}
+
+async fn admit_loaded(
+    state: &ServerState,
+    principal: &Principal,
+    mut loaded: LoadedSubmission,
+    gates: Gates,
+) -> Result<Admitted, ServeError> {
     if gates.policy {
         // A refusal is the run's tenant's, whoever submitted it.
         let mut actor = principal.actor();
@@ -494,16 +515,48 @@ pub async fn reload(
     let principal = Principal::stored(state, AuthContext::runtime(), rec);
     let opened = crate::serve::sealed::open_body(state, &rec.run_id, body)?;
     let body = crate::serve::sealed::unseal(state, &rec.run_id, &opened).await?;
-    load(
+    let loaded = load(
         state,
         &principal,
         Submission::new(&body, rec.config_format.unwrap_or_default())
             .selected(rec.selection.as_ref())
+            .for_run()
             .with_caller_fields(&rec.caller_params)
             .pinned(rec.policy_pin.as_ref())
             .delivering(rec.pipeline_name_suffix.as_deref(), rec.feed.is_some()),
     )
-    .await
+    .await?;
+    check_dynamic_rows(&loaded, rec.dynamic_rows_digest.as_deref())?;
+    Ok(loaded)
+}
+
+fn has_dynamic_rows(loaded: &LoadedSubmission) -> Result<bool, ServeError> {
+    crate::dynamic_fanout::find_fanout_source(&loaded.cfg)
+        .map(|source| source.is_some())
+        .map_err(|error| ServeError::BadConfig(error.to_string()))
+}
+
+pub(crate) fn dynamic_rows_digest(loaded: &LoadedSubmission) -> Result<Option<String>, ServeError> {
+    if !has_dynamic_rows(loaded)? {
+        return Ok(None);
+    }
+    use sha2::{Digest, Sha256};
+    let mut ids: Vec<_> = loaded.nodes.iter().map(|node| node.id.as_str()).collect();
+    ids.sort_unstable();
+    let material =
+        serde_json::to_vec(&ids).map_err(|error| ServeError::Internal(error.to_string()))?;
+    Ok(Some(format!("{:x}", Sha256::digest(material))))
+}
+
+fn check_dynamic_rows(loaded: &LoadedSubmission, admitted: Option<&str>) -> Result<(), ServeError> {
+    let current = dynamic_rows_digest(loaded)?;
+    if current.as_deref() == admitted {
+        return Ok(());
+    }
+    Err(ServeError::Unprocessable {
+        message: "generated row selection differs from the admitted run or was never recorded; submit a new run".into(),
+        details: None,
+    })
 }
 
 // ── Governance ───────────────────────────────────────────────────────────────
@@ -723,6 +776,7 @@ pub async fn submit(
         principal,
         Submission::new(&req.config, req.config_format.into())
             .selected(req.selection.as_ref())
+            .for_run()
             .with_caller_fields(&req.caller_fields)
             .delivering(req.pipeline_name_suffix.as_deref(), req.feed.is_some()),
         Gates {
@@ -732,6 +786,14 @@ pub async fn submit(
         },
     )
     .await?;
+    if state.cluster().enabled() && has_dynamic_rows(&admitted.loaded)? {
+        require_member_capability(
+            state,
+            crate::serve::history::CAP_DYNAMIC_ROWS_PIN,
+            "all cluster members must support pinned dynamic rows before submitting this run",
+        )
+        .await?;
+    }
     // Needs every member to check the server identity at client build.
     if crate::serve::host_identity::members_must_check(
         principal.caller_body(),
@@ -1045,6 +1107,7 @@ async fn persist_local_cancel(state: &ServerState, id: &str) {
 fn cli_to_serve(e: crate::error::CliError) -> ServeError {
     match e {
         crate::error::CliError::Config(m) => ServeError::BadConfig(m),
+        crate::error::CliError::LeaseHeld(m) => ServeError::Conflict(m),
         other => ServeError::Internal(other.to_string()),
     }
 }
@@ -1182,22 +1245,46 @@ pub async fn doctor(
 
 // ── Writing operations ───────────────────────────────────────────────────────
 
-/// Verify a config's destination against its source by content (#701); with
-/// `repair` (and not `dry_run`), every writing gate runs first and the
-/// repair writes through the sink. Audited as `verify`.
+fn original_pipeline_namespace(loaded: &LoadedSubmission) -> String {
+    loaded
+        .tenant
+        .as_ref()
+        .map(|t| t.state_scope())
+        .unwrap_or_default()
+        .prefix(loaded.cfg.name.as_deref().unwrap_or("serve"))
+}
+
+/// Verify a config's destination against its source by content (#701); a
+/// writing repair passes the writing gates and is audited as `verify`.
 pub async fn verify(
     state: &ServerState,
     principal: &Principal,
     req: crate::serve::handlers::verify::VerifyRequest,
 ) -> Result<Value, ServeError> {
-    let writes = req.repair && !req.dry_run;
-    if writes {
+    let requested_write = req.repair && !req.dry_run;
+    if requested_write {
         runner::refuse_unapproved_write(state, "verify repair")?;
     }
-    let admitted = admit(
+    let loaded = load(
         state,
         principal,
         Submission::new(&req.config, req.config_format.into()),
+    )
+    .await?;
+    let mut spec = loaded.cfg.verify.clone().unwrap_or_default();
+    if let Some(n) = req.max_differences {
+        spec.max_differences = n;
+    }
+    let writes = (req.repair || spec.repair) && !req.dry_run;
+    if writes && !requested_write {
+        runner::refuse_unapproved_write(state, "verify repair")?;
+    }
+    let Admitted {
+        loaded, admission, ..
+    } = admit_loaded(
+        state,
+        principal,
+        loaded,
         if writes {
             Gates::writing()
         } else {
@@ -1205,17 +1292,9 @@ pub async fn verify(
         },
     )
     .await?;
-    let loaded = &admitted.loaded;
     let permit = runner::inline_permit(state)?;
     let auth = loaded.auth_catalog().map_err(cli_to_serve)?;
-    let pipeline_name = crate::exec_metrics::pipeline_label(
-        loaded.tenant.as_deref().map(|t| t.values.id.as_str()),
-        loaded.cfg.name.as_deref().unwrap_or("verify"),
-    );
-    let mut spec = loaded.cfg.verify.clone().unwrap_or_default();
-    if let Some(n) = req.max_differences {
-        spec.max_differences = n;
-    }
+    let pipeline_name = original_pipeline_namespace(&loaded);
     let (run_as, cfg) = (principal.clone(), loaded.cfg.clone());
     let inputs = crate::verify::VerifyInputs {
         row: req.row,
@@ -1231,7 +1310,7 @@ pub async fn verify(
     // audit record is written with it, whatever the outcome.
     let (audit_state, actor) = (state.clone(), principal.actor());
     let outcome = detached(None, async move {
-        let _permit = permit;
+        let (_permit, _admission) = (permit, admission);
         let outcome = caught("verify", super::local::verify(&run_as, &cfg, &spec, inputs)).await;
         match &outcome {
             Ok(o) => {
@@ -1387,12 +1466,7 @@ pub async fn rollback(
     let auth = loaded
         .auth_catalog()
         .map_err(|e| ServeError::BadConfig(e.to_string()))?;
-    let pipeline_name = loaded
-        .tenant
-        .as_ref()
-        .map(|t| t.state_scope())
-        .unwrap_or_default()
-        .prefix(loaded.cfg.name.as_deref().unwrap_or("serve"));
+    let pipeline_name = original_pipeline_namespace(loaded);
     let inputs = crate::rollback::RollbackInputs {
         run_id: invocation_id,
         row: req.row,
@@ -1521,11 +1595,7 @@ pub async fn replay_dlq(
     } = admitted;
     let permit = runner::inline_permit(state)?;
     let auth = loaded.auth_catalog().map_err(cli_to_serve)?;
-    let pipeline_name = loaded
-        .cfg
-        .name
-        .clone()
-        .unwrap_or_else(|| "dlq-replay".to_string());
+    let pipeline_name = original_pipeline_namespace(&loaded);
     let id = req
         .id
         .clone()
@@ -2325,6 +2395,103 @@ mod templates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_generated_run_checks_the_admitted_row_identities() {
+        let yaml = r#"
+version: 1
+pipeline:
+  source:
+    type: rest
+    config:
+      base_url: https://example.invalid
+      discovery: { fan_out: true }
+  sink: { type: stdout, config: {} }
+matrix:
+  - id: admitted
+  - id: also-admitted
+"#;
+        let cfg = crate::config::parse_with_extension(yaml, "yaml").unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let mut loaded = LoadedSubmission {
+            cfg,
+            nodes,
+            tenant: None,
+            policy_pin: None,
+        };
+        let digest = dynamic_rows_digest(&loaded).unwrap().unwrap();
+        loaded.nodes.reverse();
+        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_ok());
+        assert!(check_dynamic_rows(&loaded, None).is_err());
+        loaded.nodes[0].id = "new-dataset".into();
+        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_err());
+        loaded.nodes.pop();
+        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_err());
+    }
+
+    #[tokio::test]
+    async fn raw_run_loading_applies_default_status_selection() {
+        let yaml = r#"
+version: 1
+pipeline:
+  source: { type: csv, config: { path: input.csv } }
+  sources:
+    draft: { type: csv, config: { path: input.csv }, status: draft }
+  sink: { type: stdout, config: {} }
+matrix:
+  - id: live
+  - id: parked
+    source: { ref: draft }
+"#;
+        let state = crate::serve::test_support::test_state();
+        let sub = Submission::new(yaml, ConfigFormat::Yaml).for_run();
+        let loaded = load(&state, &Principal::local(), sub).await.unwrap();
+        assert_eq!(
+            loaded
+                .nodes
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            ["live"]
+        );
+        let select = crate::select::SelectionRequest {
+            select: vec!["parked".into()],
+            ..Default::default()
+        };
+        let loaded = load(&state, &Principal::local(), sub.selected(Some(&select)))
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded
+                .nodes
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect::<Vec<_>>(),
+            ["parked"]
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_run_accepts_an_empty_offset_partition() {
+        let yaml = r#"
+version: 1
+pipeline:
+  source: { type: csv, config: { path: 'missing-${partition.id}.csv' } }
+  sink: { type: stdout, config: {} }
+partition: { kind: offset, total: 0, chunk_size: 10 }
+"#;
+        let state = crate::serve::test_support::test_state();
+        let admitted = admit(
+            &state,
+            &Principal::local(),
+            Submission::new(yaml, ConfigFormat::Yaml).for_run(),
+            Gates::writing(),
+        )
+        .await
+        .unwrap();
+        assert!(admitted.loaded.nodes.is_empty());
+        assert!(!admitted.loaded.is_topology());
+    }
 
     /// Every writing operation passes `admit` and the replay start: while the
     /// history is unreachable both refuse before loading anything (#1050).

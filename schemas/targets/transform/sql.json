@@ -18,7 +18,7 @@
       }
     },
     "memory_limit": {
-      "description": "Optional DuckDB `memory_limit` pragma (e.g. \"1GB\"). Default: DuckDB's own.",
+      "description": "Optional DuckDB `memory_limit` pragma (e.g. \"1GB\"). Default: \"1GB\".",
       "type": [
         "string",
         "null"

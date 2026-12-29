@@ -9,25 +9,358 @@ use crate::sink::{BEGIN_WRITE, SqliteDriver};
 use faucet_core::FaucetError;
 use faucet_core::rollback::{
     JournalEntry, JournalSql, RollbackMode, RollbackOptions, RollbackOutcome, canonical_key,
-    key_json, plan_restore,
+    key_json,
 };
 use serde_json::Value;
-use sqlx::Row;
+use sqlx::{Row, TypeInfo, ValueRef};
 
 type Tx<'c> = sqlx::Transaction<'c, sqlx::Sqlite>;
 
 /// SQLite's default bind-variable ceiling.
 const MAX_SQLITE_PARAMS: usize = 32766;
 
-/// SQLite's default ceiling on the terms of one compound `SELECT`.
-const MAX_COMPOUND_TERMS: usize = 500;
+const MAX_LEGACY_CANDIDATES: usize = 500;
 
-/// What the rows matching one journaled key say about it: whether any row
-/// matches, and whether one of them still carries the run being undone.
-#[derive(Debug, Clone, Copy, Default)]
-struct Reach {
-    any: bool,
-    mine: bool,
+struct KeyColumn {
+    name: String,
+    affinity: &'static str,
+    collation: String,
+}
+
+struct JournalKeys(Vec<KeyColumn>);
+
+const JOURNAL: &str = faucet_core::rollback::RUN_JOURNAL_TABLE;
+const KEY_STAGE: &str = "temp._faucet_journal_keys";
+
+fn affinity(declared: &str, strict: bool) -> &'static str {
+    let declared = declared.to_ascii_uppercase();
+    if declared.contains("INT") {
+        "INTEGER"
+    } else if crate::sink::has_text_affinity(&declared) {
+        "TEXT"
+    } else if declared.is_empty() || declared.contains("BLOB") || (strict && declared == "ANY") {
+        "BLOB"
+    } else if ["REAL", "FLOA", "DOUB"]
+        .iter()
+        .any(|kind| declared.contains(kind))
+    {
+        "REAL"
+    } else {
+        "NUMERIC"
+    }
+}
+
+impl JournalKeys {
+    async fn load(
+        tx: &mut sqlx::SqliteConnection,
+        table: &str,
+        key: &[String],
+    ) -> Result<Self, FaucetError> {
+        let strict: bool = sqlx::query_scalar(
+            "SELECT strict FROM pragma_table_list WHERE schema = 'main' AND name = ? COLLATE NOCASE",
+        )
+        .bind(table)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| sink_err("read journal key table", e))?;
+        let columns = sqlx::query("SELECT name, type, pk FROM pragma_table_xinfo(?, 'main')")
+            .bind(table)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| sink_err("read journal key columns", e))?;
+        let indexes = sqlx::query(
+            "SELECT il.name, x.name, x.coll FROM pragma_index_list(?, 'main') il,              pragma_index_xinfo(il.name, 'main') x              WHERE il.[unique] = 1 AND il.partial = 0 AND x.key = 1 ORDER BY il.name, x.seqno",
+        )
+        .bind(table)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| sink_err("read journal key indexes", e))?;
+        let mut by_index =
+            std::collections::BTreeMap::<String, Vec<(Option<String>, String)>>::new();
+        for row in indexes {
+            by_index
+                .entry(row.get(0))
+                .or_default()
+                .push((row.get(1), row.get(2)));
+        }
+        let mut matches = by_index.values().filter_map(|index| {
+            if index.len() != key.len() {
+                return None;
+            }
+            key.iter()
+                .map(|column| {
+                    index
+                        .iter()
+                        .find(|(name, _)| {
+                            name.as_ref()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(column))
+                        })
+                        .map(|(_, collation)| collation.to_ascii_uppercase())
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        let collations = if let Some(first) = matches.next() {
+            if matches.any(|other| other != first) {
+                return Err(sink_err(
+                    "journal key",
+                    "matching unique indexes use different collations",
+                ));
+            }
+            first
+        } else if key.len() == 1
+            && columns.iter().filter(|r| r.get::<i64, _>(2) != 0).count() == 1
+            && columns.iter().any(|r| {
+                r.get::<String, _>(0).eq_ignore_ascii_case(&key[0])
+                    && r.get::<String, _>(1).eq_ignore_ascii_case("INTEGER")
+                    && r.get::<i64, _>(2) == 1
+            })
+        {
+            vec!["BINARY".into()]
+        } else {
+            return Err(sink_err(
+                "journal key",
+                "configured columns need an unambiguous unique key",
+            ));
+        };
+        let mut result = Vec::new();
+        for (name, collation) in key.iter().zip(collations) {
+            if !matches!(collation.as_str(), "BINARY" | "NOCASE" | "RTRIM") {
+                return Err(sink_err("journal key", "unsupported unique-key collation"));
+            }
+            let declared = columns
+                .iter()
+                .find(|r| r.get::<String, _>(0).eq_ignore_ascii_case(name))
+                .ok_or_else(|| sink_err("journal key", "configured key column is missing"))?
+                .get::<String, _>(1);
+            result.push(KeyColumn {
+                name: name.clone(),
+                affinity: affinity(&declared, strict),
+                collation,
+            });
+        }
+        Ok(Self(result))
+    }
+
+    async fn stage(&self, tx: &mut sqlx::SqliteConnection) -> Result<(), FaucetError> {
+        let cols = self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("k{i} {}", c.affinity))
+            .collect::<Vec<_>>()
+            .join(", ");
+        sqlx::query(&format!(
+            "CREATE TEMP TABLE {KEY_STAGE} (pos INTEGER, {cols})"
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| sink_err("stage journal keys", e))?;
+        Ok(())
+    }
+
+    async fn normalize(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        keys: &[faucet_core::write_mode::KeyTuple],
+    ) -> Result<Vec<faucet_core::write_mode::KeyTuple>, FaucetError> {
+        let names = (0..self.0.len())
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>();
+        let marks = vec!["?"; self.0.len()].join(", ");
+        let columns = names.join(", ");
+        let per = (MAX_SQLITE_PARAMS / (self.0.len() + 1)).max(1);
+        let mut result = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(per) {
+            let values = (0..chunk.len())
+                .map(|i| format!("({i}, {marks})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("INSERT INTO {KEY_STAGE} VALUES {values} RETURNING pos, {columns}");
+            let mut q = sqlx::query(&sql);
+            for key in chunk {
+                for (_, value) in &key.0 {
+                    q = crate::sink::bind_value(q, value);
+                }
+            }
+            let mut rows = q
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| sink_err("normalize journal keys", e))?;
+            rows.sort_by_key(|row| row.get::<i64, _>(0));
+            for row in rows {
+                let mut key = Vec::with_capacity(self.0.len());
+                for (index, column) in self.0.iter().enumerate() {
+                    let mut value = read_key_value(&row, index + 1)?;
+                    match &mut value {
+                        Value::Number(n) if n.is_f64() => {
+                            let f = n.as_f64().expect("real from SQLite");
+                            if f.fract() == 0.0 && f >= i64::MIN as f64 && f < -(i64::MIN as f64) {
+                                value = Value::from(f as i64);
+                            }
+                        }
+                        Value::String(text) if column.collation == "NOCASE" => {
+                            if text.contains('\0') {
+                                return Err(sink_err("journal key", "NOCASE key contains a NUL"));
+                            }
+                            text.make_ascii_lowercase();
+                        }
+                        Value::String(text) if column.collation == "RTRIM" => {
+                            text.truncate(text.trim_end_matches(' ').len());
+                        }
+                        _ => {}
+                    }
+                    key.push((column.name.clone(), value));
+                }
+                result.push(faucet_core::write_mode::KeyTuple(key));
+            }
+            sqlx::query(&format!("DELETE FROM {KEY_STAGE}"))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| sink_err("clear staged journal keys", e))?;
+        }
+        Ok(result)
+    }
+
+    async fn before_images(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        table: &str,
+        image: &BeforeImage,
+        keys: &[faucet_core::write_mode::KeyTuple],
+        delete: bool,
+    ) -> Result<Vec<Option<String>>, FaucetError> {
+        let names = (0..self.0.len())
+            .map(|i| format!("k{i}"))
+            .collect::<Vec<_>>();
+        let marks = vec!["?"; self.0.len()].join(", ");
+        let values = (0..keys.len())
+            .map(|i| format!("({i}, {marks})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let matches = if delete {
+            let columns = self
+                .0
+                .iter()
+                .map(|c| format!("t.{}", quote_ident_sqlite(&c.name)))
+                .collect::<Vec<_>>();
+            let binds = names
+                .iter()
+                .map(|name| format!("v.{name}"))
+                .collect::<Vec<_>>();
+            format!("({}) IN (({}))", columns.join(", "), binds.join(", "))
+        } else {
+            self.0
+                .iter()
+                .zip(&names)
+                .map(|(column, name)| {
+                    format!(
+                        "t.{} COLLATE {} = v.{name}",
+                        quote_ident_sqlite(&column.name),
+                        column.collation
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        };
+        let target = quote_ident_sqlite(table);
+        let sql = format!(
+            "WITH v(pos, {}) AS (VALUES {values}) SELECT v.pos, {} FROM v JOIN {target} t ON {matches}",
+            names.join(", "),
+            image.projection
+        );
+        let mut query = sqlx::query(&sql);
+        for key in keys {
+            query = bind_tuple(query, key);
+        }
+        let mut before = vec![None; keys.len()];
+        for row in query
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| sink_err("read before-images", e))?
+        {
+            let pos = row.get::<i64, _>(0) as usize;
+            if before[pos].replace(image.encode(&row)?).is_some() {
+                return Err(sink_err(
+                    "journal key",
+                    "comparison matched multiple destination rows",
+                ));
+            }
+        }
+        Ok(before)
+    }
+
+    fn signature(&self) -> String {
+        let mut columns: Vec<_> = self
+            .0
+            .iter()
+            .map(|c| {
+                (
+                    c.name.to_ascii_lowercase(),
+                    c.affinity,
+                    c.collation.as_str(),
+                )
+            })
+            .collect();
+        columns.sort_unstable();
+        serde_json::to_string(&columns).expect("journal layout serializes")
+    }
+
+    fn predicate(&self) -> String {
+        self.0
+            .iter()
+            .map(|c| {
+                format!(
+                    "+{} COLLATE {} = ?",
+                    quote_ident_sqlite(&c.name),
+                    c.collation
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    }
+}
+
+fn read_key_value(row: &sqlx::sqlite::SqliteRow, index: usize) -> Result<Value, FaucetError> {
+    let raw = row
+        .try_get_raw(index)
+        .map_err(|e| sink_err("read normalized journal key", e))?;
+    match raw.type_info().name() {
+        "INTEGER" => row.try_get::<i64, _>(index).map(Value::from),
+        "TEXT" => row.try_get::<String, _>(index).map(Value::from),
+        "REAL" => {
+            let real: f64 = row
+                .try_get(index)
+                .map_err(|e| sink_err("read normalized journal key", e))?;
+            return serde_json::Number::from_f64(real)
+                .map(Value::Number)
+                .ok_or_else(|| sink_err("journal key", "non-finite normalized REAL key"));
+        }
+        _ => return Err(sink_err("journal key", "unsupported normalized key type")),
+    }
+    .map_err(|e| sink_err("read normalized journal key", e))
+}
+
+fn typed_key_json(signature: &str, tuple: &faucet_core::write_mode::KeyTuple) -> String {
+    let mut ordered = tuple.clone();
+    ordered
+        .0
+        .sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    serde_json::json!(["sqlite-v1", signature, key_json(&ordered)]).to_string()
+}
+
+fn journal_entry(
+    key: &str,
+    before: Option<&str>,
+) -> Result<(Option<String>, JournalEntry), FaucetError> {
+    if key.starts_with('[') {
+        let (version, signature, typed): (String, String, String) = serde_json::from_str(key)
+            .map_err(|_| sink_err("journal key", "invalid typed journal format"))?;
+        if version != "sqlite-v1" {
+            return Err(sink_err("journal key", "unknown typed journal version"));
+        }
+        return JournalEntry::decode(&typed, before).map(|entry| (Some(signature), entry));
+    }
+    JournalEntry::decode(key, before).map(|entry| (None, entry))
 }
 
 fn journal_sql() -> JournalSql {
@@ -42,56 +375,56 @@ fn sink_err(context: &str, e: impl std::fmt::Display) -> FaucetError {
 /// Marker key of a journaled BLOB value: `{"__faucet_blob_hex": "<hex>"}`.
 const BLOB_HEX_KEY: &str = "__faucet_blob_hex";
 
-/// `json_object('c1', <c1>, …)` over `columns` — the row as JSON text. REALs
-/// are printed with 17 significant digits (`json_object` keeps only 15) and
-/// BLOBs as a hex marker object (`json_object` refuses BLOBs) (#789 SQL-71).
-fn row_json_expr(columns: &[String]) -> String {
-    let parts: Vec<String> = columns
-        .iter()
-        .map(|c| {
-            let q = quote_ident_sqlite(c);
-            format!(
-                "'{}', CASE typeof({q}) \
-                 WHEN 'real' THEN CASE WHEN abs({q}) < 9e999 THEN json(printf('%!.17g', {q})) ELSE {q} END \
-                 WHEN 'blob' THEN json_object('{BLOB_HEX_KEY}', hex({q})) \
-                 ELSE {q} END",
-                c.replace('\'', "''")
-            )
-        })
-        .collect();
-    format!("json_object({})", parts.join(", "))
+struct BeforeImage {
+    columns: Vec<String>,
+    projection: String,
 }
 
-/// Restore every journaled before-image of one run straight from the journal:
-/// each column is read back with `json_extract` (exact for 17-digit REALs) and
-/// a BLOB marker is decoded with `unhex`, so no value passes through `f64`
-/// text or JSON strings. Binds, in order: two JSON paths per column, then the
-/// run id and the table name.
-fn restore_from_journal_sql(table_ref: &str, columns: &[String], key: &[String]) -> String {
-    let exprs: Vec<String> = (1..=columns.len())
-        .map(|p| {
-            format!(
-                "CASE WHEN json_type(j.before_json, ?{p}) = 'object' \
-                 THEN unhex(json_extract(j.before_json, ?{p} || '.{BLOB_HEX_KEY}')) \
-                 ELSE json_extract(j.before_json, ?{p}) END"
-            )
-        })
-        .collect();
-    let insert = format!(
-        "INSERT INTO {table_ref} ({cols}) SELECT {exprs} FROM {journal} j \
-         WHERE j.run_id = ?{r} AND j.table_name = ?{t} AND j.before_json IS NOT NULL",
-        cols = crate::sink::column_list(columns),
-        exprs = exprs.join(", "),
-        journal = quote_ident_sqlite(faucet_core::rollback::RUN_JOURNAL_TABLE),
-        r = columns.len() + 1,
-        t = columns.len() + 2,
-    );
-    format!("{insert} {}", crate::sink::on_conflict_clause(key, columns))
-}
+impl BeforeImage {
+    fn new(columns: Vec<String>) -> Self {
+        let mut fields = Vec::with_capacity(columns.len());
+        let mut real_columns = Vec::with_capacity(columns.len());
+        for column in &columns {
+            let name = column.replace('\'', "''");
+            let quoted = format!("t.{}", quote_ident_sqlite(column));
+            fields.push(format!(
+                "'{name}', CASE typeof({quoted}) \
+                 WHEN 'real' THEN NULL \
+                 WHEN 'blob' THEN json_object('{BLOB_HEX_KEY}', hex({quoted})) \
+                 ELSE {quoted} END"
+            ));
+            real_columns.push(format!(
+                "CASE WHEN typeof({quoted}) = 'real' THEN {quoted} END"
+            ));
+        }
+        Self {
+            columns,
+            projection: format!(
+                "json_object({}), {}",
+                fields.join(", "),
+                real_columns.join(", ")
+            ),
+        }
+    }
 
-/// The JSON path of a top-level column in a before-image.
-fn column_path(column: &str) -> String {
-    format!("$.\"{column}\"")
+    fn encode(&self, row: &sqlx::sqlite::SqliteRow) -> Result<String, FaucetError> {
+        let json: &str = row
+            .try_get(1)
+            .map_err(|e| sink_err("read before-image", e))?;
+        let mut fields: serde_json::Map<String, Value> =
+            serde_json::from_str(json).map_err(|e| sink_err("decode before-image", e))?;
+        for (i, column) in self.columns.iter().enumerate() {
+            let real: Option<f64> = row
+                .try_get(i + 2)
+                .map_err(|e| sink_err("read before-image REAL", e))?;
+            if let Some(real) = real {
+                let number = serde_json::Number::from_f64(real)
+                    .ok_or_else(|| sink_err("before-image", "non-finite REAL value"))?;
+                fields.insert(column.clone(), Value::Number(number));
+            }
+        }
+        Ok(Value::Object(fields).to_string())
+    }
 }
 
 impl SqliteDriver {
@@ -122,13 +455,20 @@ impl SqliteDriver {
             .execute(&mut *tx)
             .await
             .map_err(|e| sink_err("create journal", e))?;
+        let columns = self.columns_of(tx, JOURNAL).await?;
+        for column in ["first_touch", "last_touch"] {
+            if !columns.iter().any(|name| name == column) {
+                sqlx::query(&format!(
+                    "ALTER TABLE {JOURNAL} ADD COLUMN {column} INTEGER"
+                ))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| sink_err("upgrade journal", e))?;
+            }
+        }
         Ok(())
     }
 
-    /// Record the pre-run image of every key `plan` touches, inside the
-    /// caller's transaction. A key already journaled for the run is skipped
-    /// (the first page to touch a key holds its true before-image); a key with
-    /// no current row is journaled with a null image so the restore deletes it.
     pub(crate) async fn journal_plan(
         &self,
         tx: &mut sqlx::SqliteConnection,
@@ -136,255 +476,89 @@ impl SqliteDriver {
         run_id: &str,
     ) -> Result<(), FaucetError> {
         let key = &self.config.write.key;
-        let keys = typed_plan_keys(plan, key);
-        if keys.is_empty() {
+        let upserts = plan
+            .upserts
+            .iter()
+            .filter_map(|row| faucet_core::write_mode::record_key(row, key))
+            .collect::<Vec<_>>();
+        if upserts.is_empty() && plan.deletes.is_empty() {
             return Ok(());
         }
         self.ensure_journal(tx).await?;
-        let table_ref = quote_ident_sqlite(&self.config.table_name);
-        let columns = self.columns_of(tx, &self.config.table_name).await?;
-        let row_expr = row_json_expr(&columns);
-        let sql = journal_sql();
-
-        let per = (MAX_SQLITE_PARAMS / (key.len().max(1) * 4)).max(1);
-        for chunk in keys.chunks(per) {
-            // Attribute each current row to its key by position, binding the
-            // key's typed values as the upsert does: re-deriving the key from
-            // the row's text misses a row stored as `1` for the key `true`,
-            // or as `2.0` for `2`, and a missed row would be journaled as
-            // created by the run and deleted on rollback (#789 SQL-32).
-            let select = positional_key_select(&table_ref, key, &row_expr, chunk.len());
-            let mut q = sqlx::query(&select);
-            for (_, typed) in chunk {
-                for (_, v) in &typed.0 {
-                    q = crate::sink::bind_value(q, v);
-                }
-            }
-            let rows = q
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| sink_err("read before-images", e))?;
-            let mut before: std::collections::HashMap<usize, String> =
-                std::collections::HashMap::with_capacity(rows.len());
-            for r in rows {
-                let idx: i64 = r.get(0);
-                let text: String = r.get(1);
-                if let Ok(idx) = usize::try_from(idx) {
-                    before.insert(idx, text);
-                }
-            }
-            let insert = sql.insert(chunk.len());
-            let mut q = sqlx::query(&insert);
-            for (idx, (kt, _)) in chunk.iter().enumerate() {
-                let kj = key_json(kt);
-                let img = before.get(&idx).cloned();
-                q = q
-                    .bind(run_id)
-                    .bind(&self.config.table_name)
-                    .bind(kj)
-                    .bind(img);
-            }
-            q.execute(&mut *tx)
-                .await
-                .map_err(|e| sink_err("write journal", e))?;
+        let table = &self.config.table_name;
+        let layout = JournalKeys::load(tx, table, key).await?;
+        let signature = layout.signature();
+        layout.stage(tx).await?;
+        let legacy: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS (SELECT 1 FROM {JOURNAL} WHERE run_id = ? AND table_name = ? COLLATE NOCASE AND first_touch IS NULL)"
+        )).bind(run_id).bind(table).fetch_one(&mut *tx).await.map_err(|e| sink_err("read journal version", e))?;
+        if legacy {
+            return Err(sink_err(
+                "journal key",
+                "cannot extend a run with a legacy journal",
+            ));
         }
-        Ok(())
-    }
-
-    async fn journal_entries(
-        &self,
-        tx: &mut Tx<'_>,
-        run_id: &str,
-    ) -> Result<Vec<JournalEntry>, FaucetError> {
-        let rows = sqlx::query(&journal_sql().select())
-            .bind(run_id)
-            .bind(&self.config.table_name)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|e| sink_err("read journal", e))?;
-        rows.iter()
-            .map(|r| {
-                let key: String = r.get(0);
-                let before: Option<String> = r.get(1);
-                JournalEntry::decode(&key, before.as_deref())
-            })
-            .collect()
-    }
-
-    /// Journaled keys whose current row was written by another run since.
-    /// A key text can stand for several stored keys (`"true"` for the text
-    /// `'true'` and for the `'1'` a boolean became), so an entry conflicts
-    /// only when none of the rows it reaches still carries this run.
-    async fn count_conflicts(
-        &self,
-        tx: &mut Tx<'_>,
-        entries: &[JournalEntry],
-        run_id: &str,
-        run_col: &str,
-    ) -> Result<u64, FaucetError> {
-        if entries.is_empty() {
-            return Ok(0);
-        }
-        let columns = self.columns_of(tx, &self.config.table_name).await?;
-        if !columns.iter().any(|c| c == run_col) {
-            return Ok(0);
-        }
-        let reach = self.entry_reach(tx, entries, run_id, run_col).await?;
-        Ok(reach.iter().filter(|r| r.any && !r.mine).count() as u64)
-    }
-
-    /// Per entry, whether some row matches its key and whether one of those
-    /// carries `run_id` in `run_col`.
-    async fn entry_reach<E: std::borrow::Borrow<JournalEntry>>(
-        &self,
-        tx: &mut Tx<'_>,
-        entries: &[E],
-        run_id: &str,
-        run_col: &str,
-    ) -> Result<Vec<Reach>, FaucetError> {
-        let key = &self.config.write.key;
-        let table_ref = quote_ident_sqlite(&self.config.table_name);
-        let c = quote_ident_sqlite(run_col);
-        let per = (MAX_SQLITE_PARAMS / (key.len().max(1) * MAX_KEY_FORMS + 1))
-            .clamp(1, MAX_COMPOUND_TERMS);
-        let mut reach = vec![Reach::default(); entries.len()];
-        for (n, chunk) in entries.chunks(per).enumerate() {
-            let mut binds = Vec::new();
-            let terms: Vec<String> = chunk
-                .iter()
-                .enumerate()
-                .map(|(i, e)| {
-                    binds.push(Value::String(run_id.to_string()));
-                    let predicate = entry_predicate(key, e.borrow(), &mut binds);
-                    format!("SELECT {i}, {c} IS ? FROM {table_ref} WHERE {predicate}")
-                })
-                .collect();
-            let sql = terms.join(" UNION ALL ");
-            let mut q = sqlx::query(&sql);
-            for v in &binds {
-                q = crate::sink::bind_value(q, v);
-            }
-            let rows = q
-                .fetch_all(&mut **tx)
-                .await
-                .map_err(|e| sink_err("match journaled keys", e))?;
-            for r in rows {
-                let i: i64 = r.get(0);
-                let mine: bool = r.get(1);
-                if let Some(slot) = usize::try_from(i)
-                    .ok()
-                    .and_then(|i| reach.get_mut(n * per + i))
+        let image = BeforeImage::new(self.columns_of(tx, table).await?);
+        let generation: i64 = sqlx::query_scalar(&format!(
+            "SELECT coalesce(max(last_touch), 0) FROM {JOURNAL}"
+        ))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| sink_err("read journal ordering", e))?;
+        let generation = generation
+            .checked_add(1)
+            .ok_or_else(|| sink_err("journal", "touch order exhausted"))?;
+        let per = (MAX_SQLITE_PARAMS / key.len().max(6)).max(1);
+        for (inputs, deletes) in [(&upserts[..], false), (&plan.deletes[..], true)] {
+            for inputs in inputs.chunks(per) {
+                let normalized = layout.normalize(tx, inputs).await?;
+                let before = layout
+                    .before_images(tx, table, &image, &normalized, false)
+                    .await?;
+                if deletes
+                    && layout
+                        .before_images(tx, table, &image, inputs, true)
+                        .await?
+                        != before
                 {
-                    slot.any = true;
-                    slot.mine |= mine;
+                    return Err(sink_err(
+                        "journal key",
+                        "delete comparison does not identify the unique destination row",
+                    ));
                 }
-            }
-        }
-        Ok(reach)
-    }
-
-    /// Journaled keys with a before-image whose row is gone and which another
-    /// run journaled later: such a key was deleted by that run, and restoring
-    /// the before-image would resurrect it.
-    async fn count_vanished(
-        &self,
-        tx: &mut Tx<'_>,
-        entries: &[JournalEntry],
-        run_id: &str,
-    ) -> Result<u64, FaucetError> {
-        let restorable = faucet_core::rollback::restorable(entries);
-        if restorable.is_empty() {
-            return Ok(0);
-        }
-        let later: Vec<String> = sqlx::query_scalar(&journal_sql().later_matching_keys())
-            .bind(&self.config.table_name)
-            .bind(run_id)
-            .bind(run_id)
-            .bind(&self.config.table_name)
-            .bind(run_id)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|e| sink_err("read later journals", e))?;
-        let key = &self.config.write.key;
-        let restorable = faucet_core::rollback::touched_later(&restorable, &later, key);
-        if restorable.is_empty() {
-            return Ok(0);
-        }
-        let table_ref = quote_ident_sqlite(&self.config.table_name);
-        let per = (MAX_SQLITE_PARAMS / (key.len().max(1) * MAX_KEY_FORMS)).max(1);
-        let mut present = 0u64;
-        for chunk in restorable.chunks(per) {
-            let (predicate, binds) = stored_keys_predicate(key, chunk);
-            let count_sql = format!("SELECT count(*) FROM {table_ref} WHERE {predicate}");
-            let mut q = sqlx::query_scalar::<_, i64>(&count_sql);
-            for v in &binds {
-                q = bind_key_value_scalar(q, v);
-            }
-            present += q
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(|e| sink_err("count vanished keys", e))? as u64;
-        }
-        Ok((restorable.len() as u64).saturating_sub(present))
-    }
-
-    /// Delete the rows of journaled keys the run created. The journal holds
-    /// each key as text; the row holds it as the upsert stored it (`true` as
-    /// `1`, an integer in an untyped column as an integer), so every stored
-    /// form of the text is matched. When some row of an entry still carries
-    /// this run, only such rows are deleted: another row reached by the same
-    /// text (`'true'` beside the `'1'` a boolean became) is not the run's.
-    async fn delete_journaled(
-        &self,
-        tx: &mut Tx<'_>,
-        entries: &[&JournalEntry],
-        run_id: &str,
-        run_col: &str,
-    ) -> Result<u64, FaucetError> {
-        if entries.is_empty() {
-            return Ok(0);
-        }
-        let columns = self.columns_of(tx, &self.config.table_name).await?;
-        let (mine, other): (Vec<&JournalEntry>, Vec<&JournalEntry>) =
-            if columns.iter().any(|c| c == run_col) {
-                let reach = self.entry_reach(tx, entries, run_id, run_col).await?;
-                let (m, o): (Vec<_>, Vec<_>) =
-                    entries.iter().zip(&reach).partition(|(_, r)| r.mine);
-                (
-                    m.into_iter().map(|(e, _)| *e).collect(),
-                    o.into_iter().map(|(e, _)| *e).collect(),
-                )
-            } else {
-                (Vec::new(), entries.to_vec())
-            };
-        let key = &self.config.write.key;
-        let table_ref = quote_ident_sqlite(&self.config.table_name);
-        let per = ((MAX_SQLITE_PARAMS - 1) / (key.len().max(1) * MAX_KEY_FORMS)).max(1);
-        let mut deleted = 0u64;
-        for (group, only_mine) in [(&mine, true), (&other, false)] {
-            for chunk in group.chunks(per) {
-                let (predicate, mut binds) = stored_keys_predicate(key, chunk);
-                let sql = if only_mine {
-                    binds.push(Value::String(run_id.to_string()));
-                    format!(
-                        "DELETE FROM {table_ref} WHERE ({predicate}) AND {} IS ?",
-                        quote_ident_sqlite(run_col)
-                    )
-                } else {
-                    format!("DELETE FROM {table_ref} WHERE {predicate}")
-                };
-                let mut q = sqlx::query(&sql);
-                for v in &binds {
-                    q = crate::sink::bind_value(q, v);
+                let writes: Vec<_> = normalized
+                    .into_iter()
+                    .zip(before)
+                    .filter(|(_, image)| !deletes || image.is_some())
+                    .collect();
+                if writes.is_empty() {
+                    continue;
                 }
-                deleted += q
-                    .execute(&mut **tx)
+                let values = vec!["(?, lower(?), ?, ?, ?, ?)"; writes.len()].join(", ");
+                let sql = format!(
+                    "INSERT INTO {JOURNAL} (run_id, table_name, key_json, before_json, first_touch, last_touch)                      VALUES {values} ON CONFLICT(run_id, table_name, key_json)                      DO UPDATE SET last_touch = excluded.last_touch"
+                );
+                let mut query = sqlx::query(&sql);
+                for (key, before) in writes {
+                    query = query
+                        .bind(run_id)
+                        .bind(table)
+                        .bind(typed_key_json(&signature, &key))
+                        .bind(before)
+                        .bind(generation)
+                        .bind(generation);
+                }
+                query
+                    .execute(&mut *tx)
                     .await
-                    .map_err(|e| sink_err("delete created rows", e))?
-                    .rows_affected();
+                    .map_err(|e| sink_err("write journal", e))?;
             }
         }
-        Ok(deleted)
+        sqlx::query(&format!("DROP TABLE {KEY_STAGE}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| sink_err("drop staged journal keys", e))?;
+        Ok(())
     }
 
     pub(crate) fn rollback_supported(&self) -> bool {
@@ -478,28 +652,166 @@ impl SqliteDriver {
         run_id: &str,
         opts: &RollbackOptions,
     ) -> Result<RollbackOutcome, FaucetError> {
-        if self.config.write.key.is_empty() {
-            return Err(FaucetError::Sink(
-                "sqlite rollback: the sink config has no `key`, so journaled keys cannot be \
-                 addressed"
-                    .into(),
-            ));
+        let key = &self.config.write.key;
+        if key.is_empty() {
+            return Err(sink_err("journal key", "the sink config has no `key`"));
         }
         self.ensure_journal(tx).await?;
-        let entries = self.journal_entries(tx, run_id).await?;
-        if entries.is_empty() {
+        let table = &self.config.table_name;
+        let rows = sqlx::query(&format!(
+            "SELECT key_json, before_json, first_touch, recorded_at FROM {JOURNAL}              WHERE run_id = ? AND table_name = ? COLLATE NOCASE"
+        )).bind(run_id).bind(table).fetch_all(&mut **tx).await.map_err(|e| sink_err("read journal", e))?;
+        if rows.is_empty() {
             return Ok(RollbackOutcome::nothing(
                 "no journal rows for this run (was `rollback.journal` enabled when it ran?)",
             ));
         }
-        let mut conflicts = self
-            .count_conflicts(tx, &entries, run_id, &opts.run_id_column)
-            .await?;
-        conflicts += self.count_vanished(tx, &entries, run_id).await?;
+
+        let layout = JournalKeys::load(tx, table, key).await?;
+        let signature = layout.signature();
+        layout.stage(tx).await?;
+        let mut entries = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in &rows {
+            let raw: String = row.get(0);
+            let before: Option<String> = row.get(1);
+            let (typed, entry) = journal_entry(&raw, before.as_deref())?;
+            let tuples = resolved_keys(tx, &layout, key, typed.is_some(), &entry, true).await?;
+            check_signature(typed.as_deref(), &signature)?;
+            for tuple in tuples {
+                if !seen.insert(key_json(&tuple)) {
+                    return Err(sink_err(
+                        "journal key",
+                        "multiple journal rows describe the same SQLite key",
+                    ));
+                }
+                entries.push((
+                    tuple,
+                    entry.before.clone(),
+                    row.get::<Option<i64>, _>(2),
+                    row.get::<Option<String>, _>(3),
+                ));
+            }
+        }
+        let mut image_keys = Vec::new();
+        let mut expected = Vec::new();
+        for (tuple, image, _, _) in &entries {
+            if let Some(image) = image {
+                let fields = image
+                    .as_object()
+                    .ok_or_else(|| sink_err("journal key", "invalid before-image"))?;
+                let parts = key
+                    .iter()
+                    .map(|column| {
+                        let value = fields
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(column))
+                            .map(|(_, value)| value)
+                            .filter(|value| value.is_string() || value.is_number())
+                            .ok_or_else(|| {
+                                sink_err(
+                                    "journal key",
+                                    "before-image has no supported value for a key column",
+                                )
+                            })?;
+                        Ok((column.clone(), value.clone()))
+                    })
+                    .collect::<Result<Vec<_>, FaucetError>>()?;
+                image_keys.push(faucet_core::write_mode::KeyTuple(parts));
+                expected.push(tuple);
+            }
+        }
+        for (actual, expected) in layout
+            .normalize(tx, &image_keys)
+            .await?
+            .iter()
+            .zip(expected)
+        {
+            if key_json(actual) != key_json(expected) {
+                return Err(sink_err(
+                    "journal key",
+                    "before-image addresses a different key",
+                ));
+            }
+        }
+        let target = quote_ident_sqlite(table);
+        let predicate = layout.predicate();
+        let run_col = quote_ident_sqlite(&opts.run_id_column);
+        let columns = self.columns_of(tx, table).await?;
+        let owner = if columns.iter().any(|column| column == &opts.run_id_column) {
+            format!("{run_col} IS ?")
+        } else {
+            "? IS NULL".into()
+        };
+        let reach = format!("SELECT {owner} FROM {target} WHERE {predicate}");
+        let mut conflicts = 0;
+        let mut unchecked = std::collections::HashMap::new();
+        let mut deletes = Vec::new();
+        let mut restores = Vec::new();
+        for (tuple, before, first, recorded) in entries {
+            let q = bind_tuple(sqlx::query(&reach).bind(run_id), &tuple);
+            let present = q
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(|e| sink_err("match journal key", e))?;
+            if present.len() > 1 {
+                return Err(sink_err("journal key", "key matches multiple rows"));
+            }
+            let changed = present.first().is_some_and(|row| !row.get::<bool, _>(0))
+                && columns.iter().any(|column| column == &opts.run_id_column);
+            if changed {
+                conflicts += 1;
+            } else {
+                unchecked.insert(key_json(&tuple), (first, recorded));
+            }
+            if let Some(image) = before {
+                restores.push(image);
+            } else {
+                deletes.push(tuple);
+            }
+        }
+        if !unchecked.is_empty() {
+            let first = unchecked.values().filter_map(|(first, _)| *first).min();
+            let time = unchecked
+                .values()
+                .filter_map(|(_, time)| time.as_deref())
+                .min();
+            let legacy = unchecked.values().any(|(first, _)| first.is_none());
+            let later = sqlx::query(&format!(
+                "SELECT key_json, last_touch, recorded_at FROM {JOURNAL} WHERE table_name = ? COLLATE NOCASE AND run_id <> ?                  AND CASE WHEN last_touch IS NOT NULL AND NOT ? THEN last_touch >= ?                      ELSE recorded_at >= ? OR recorded_at IS NULL OR ? IS NULL END"
+            )).bind(table).bind(run_id).bind(legacy).bind(first).bind(time).bind(time)
+                .fetch_all(&mut **tx).await.map_err(|e| sink_err("read later journals", e))?;
+            for row in later {
+                let raw: String = row.get(0);
+                let last: Option<i64> = row.get(1);
+                let time: Option<String> = row.get(2);
+                let (typed, entry) = journal_entry(&raw, None)?;
+                check_signature(typed.as_deref(), &signature)?;
+                for tuple in resolved_keys(tx, &layout, key, typed.is_some(), &entry, false).await?
+                {
+                    let encoded = key_json(&tuple);
+                    if unchecked.get(&encoded).is_some_and(|(first, recorded)| {
+                        match (first, last) {
+                            (Some(first), Some(last)) => last >= *first,
+                            _ => match (&time, recorded) {
+                                (Some(time), Some(recorded)) => time >= recorded,
+                                _ => true,
+                            },
+                        }
+                    }) {
+                        unchecked.remove(&encoded);
+                        conflicts += 1;
+                    }
+                }
+            }
+        }
+        sqlx::query(&format!("DROP TABLE {KEY_STAGE}"))
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| sink_err("drop staged journal keys", e))?;
         if conflicts > 0 && !opts.force {
             return Ok(RollbackOutcome::blocked(conflicts));
         }
-        let (deletes, restores) = plan_restore(&entries);
         if opts.dry_run {
             return Ok(RollbackOutcome {
                 deleted: deletes.len() as u64,
@@ -509,20 +821,28 @@ impl SqliteDriver {
                 note: Some("dry run".into()),
             });
         }
-        let deleted = self
-            .delete_journaled(tx, &deletes, run_id, &opts.run_id_column)
-            .await?;
+        let delete = format!("DELETE FROM {target} WHERE {predicate}");
+        let mut deleted = 0;
+        for tuple in &deletes {
+            deleted += bind_tuple(sqlx::query(&delete), tuple)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| sink_err("delete created row", e))?
+                .rows_affected();
+        }
         let restored = if restores.is_empty() {
             0
         } else {
-            self.restore_images(tx, run_id, &restores).await?
+            self.restore_images(tx, &restores).await?
         };
-        sqlx::query(&journal_sql().delete_table())
-            .bind(run_id)
-            .bind(&self.config.table_name)
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| sink_err("clear journal", e))?;
+        sqlx::query(&format!(
+            "DELETE FROM {JOURNAL} WHERE run_id = ? AND table_name = ? COLLATE NOCASE"
+        ))
+        .bind(run_id)
+        .bind(table)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| sink_err("clear journal", e))?;
         Ok(RollbackOutcome {
             deleted,
             restored,
@@ -619,14 +939,9 @@ impl SqliteDriver {
         })
     }
 
-    /// Re-insert the journaled before-images of `run_id` (upserting by key)
+    /// Re-insert the journaled before-images (upserting by key)
     /// over the columns the images carry that the target can still take.
-    async fn restore_images(
-        &self,
-        tx: &mut Tx<'_>,
-        run_id: &str,
-        images: &[Value],
-    ) -> Result<u64, FaucetError> {
+    async fn restore_images(&self, tx: &mut Tx<'_>, images: &[Value]) -> Result<u64, FaucetError> {
         let insertable = crate::sink::insertable_columns(tx, &self.config.table_name).await?;
         let columns: Vec<String> = insertable
             .into_iter()
@@ -639,22 +954,40 @@ impl SqliteDriver {
         if columns.is_empty() {
             return Ok(0);
         }
-        let sql = restore_from_journal_sql(
-            &quote_ident_sqlite(&self.config.table_name),
-            &columns,
-            &self.config.write.key,
-        );
-        let mut q = sqlx::query(&sql);
-        for c in &columns {
-            q = q.bind(column_path(c));
+        let table = quote_ident_sqlite(&self.config.table_name);
+        let cols = crate::sink::column_list(&columns);
+        let conflict = crate::sink::on_conflict_clause(&self.config.write.key, &columns);
+        let mut restored = 0;
+        for image in images {
+            let values: Vec<_> = columns
+                .iter()
+                .map(|column| image.get(column).unwrap_or(&Value::Null))
+                .collect();
+            let placeholders = values
+                .iter()
+                .map(|value| if value.is_object() { "unhex(?)" } else { "?" })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("INSERT INTO {table} ({cols}) VALUES ({placeholders}) {conflict}");
+            let mut query = sqlx::query(&sql);
+            for value in values {
+                if value.is_object() {
+                    let hex = value
+                        .get(BLOB_HEX_KEY)
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| sink_err("restore before-image", "invalid BLOB marker"))?;
+                    query = query.bind(hex);
+                } else {
+                    query = crate::sink::bind_value(query, value);
+                }
+            }
+            restored += query
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| sink_err("restore before-images", e))?
+                .rows_affected();
         }
-        let res = q
-            .bind(run_id)
-            .bind(&self.config.table_name)
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| sink_err("restore before-images", e))?;
-        Ok(res.rows_affected())
+        Ok(restored)
     }
 
     /// Drop the journal rows of `run_id` for this table.
@@ -665,12 +998,14 @@ impl SqliteDriver {
             .await
             .map_err(|e| sink_err("begin", e))?;
         self.ensure_journal(&mut tx).await?;
-        sqlx::query(&journal_sql().delete_table())
-            .bind(run_id)
-            .bind(&self.config.table_name)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| sink_err("forget run", e))?;
+        sqlx::query(&format!(
+            "DELETE FROM {JOURNAL} WHERE run_id = ? AND table_name = ? COLLATE NOCASE"
+        ))
+        .bind(run_id)
+        .bind(&self.config.table_name)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| sink_err("forget run", e))?;
         tx.commit().await.map_err(|e| sink_err("commit", e))?;
         Ok(())
     }
@@ -739,24 +1074,98 @@ impl SqliteDriver {
     }
 }
 
-fn bind_key_value_scalar<'q>(
-    q: sqlx::query::QueryScalar<'q, sqlx::Sqlite, i64, sqlx::sqlite::SqliteArguments<'q>>,
-    v: &Value,
-) -> sqlx::query::QueryScalar<'q, sqlx::Sqlite, i64, sqlx::sqlite::SqliteArguments<'q>> {
-    match v {
-        Value::Null => q.bind(None::<String>),
-        Value::Bool(b) => q.bind(*b),
-        Value::String(s) => q.bind(s.clone()),
-        Value::Number(n) if n.is_i64() => q.bind(n.as_i64()),
-        Value::Number(n) if n.is_u64() => q.bind(n.to_string()),
-        Value::Number(n) => q.bind(n.as_f64()),
-        other => q.bind(other.to_string()),
+type KeyQuery<'a> = sqlx::query::Query<'a, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'a>>;
+
+fn bind_tuple<'a>(mut q: KeyQuery<'a>, tuple: &faucet_core::write_mode::KeyTuple) -> KeyQuery<'a> {
+    for (_, value) in &tuple.0 {
+        q = crate::sink::bind_value(q, value);
     }
+    q
 }
 
-/// Most JSON values one journaled key text can stand for (text, integer and
-/// float, or text and boolean).
-const MAX_KEY_FORMS: usize = 3;
+fn check_signature(stored: Option<&str>, current: &str) -> Result<(), FaucetError> {
+    if stored.is_some_and(|signature| signature != current) {
+        return Err(sink_err(
+            "journal key",
+            "configured key columns, affinity or collation differ from the run journal",
+        ));
+    }
+    Ok(())
+}
+
+fn entry_has_key(entry: &JournalEntry, key: &[String]) -> bool {
+    entry.key.len() == key.len()
+        && key
+            .iter()
+            .all(|c| entry.key.get(c).is_some_and(|v| !v.is_null()))
+}
+
+async fn resolved_keys(
+    tx: &mut sqlx::SqliteConnection,
+    layout: &JournalKeys,
+    key: &[String],
+    typed: bool,
+    entry: &JournalEntry,
+    require_single: bool,
+) -> Result<Vec<faucet_core::write_mode::KeyTuple>, FaucetError> {
+    use faucet_core::write_mode::KeyTuple;
+    if !entry_has_key(entry, key) {
+        return Err(sink_err(
+            "journal key",
+            "configured key columns differ from the run journal; use the key configuration that wrote the original run",
+        ));
+    }
+    let key = entry.tuple(key);
+    if typed {
+        if key
+            .0
+            .iter()
+            .any(|(_, value)| !(value.is_string() || value.is_number()))
+        {
+            return Err(sink_err("journal key", "invalid typed key"));
+        }
+        return Ok(vec![key]);
+    }
+    let mut candidates = vec![KeyTuple(Vec::new())];
+    for (name, value) in key.0 {
+        let text = value
+            .as_str()
+            .ok_or_else(|| sink_err("journal key", "invalid legacy key"))?;
+        if text.starts_with(['[', '{']) && serde_json::from_str::<Value>(text).is_ok() {
+            return Err(sink_err("journal key", "ambiguous legacy JSON key"));
+        }
+        let forms = key_origins(text);
+        if candidates.len() * forms.len() > MAX_LEGACY_CANDIDATES {
+            return Err(sink_err(
+                "journal key",
+                "too many legacy key interpretations",
+            ));
+        }
+        candidates = candidates
+            .into_iter()
+            .flat_map(|candidate| {
+                forms
+                    .iter()
+                    .map(|value| {
+                        let mut tuple = candidate.clone();
+                        tuple.0.push((name.clone(), value.clone()));
+                        tuple
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut normalized = layout.normalize(tx, &candidates).await?;
+    normalized.retain(|tuple| seen.insert(key_json(tuple)));
+    if require_single && normalized.len() != 1 {
+        return Err(sink_err(
+            "journal key",
+            "ambiguous legacy key; no rows were changed",
+        ));
+    }
+    Ok(normalized)
+}
 
 /// The journal canonical text of one key value.
 fn canonical_text(v: &Value) -> Option<String> {
@@ -798,104 +1207,13 @@ fn key_origins(text: &str) -> Vec<Value> {
     forms
 }
 
-/// `(k1 = ? OR k1 = ? …) AND …` per entry, joined with `OR`, matching the row
-/// each origin of the entry's key ([`key_origins`]) addresses, with its bind
-/// values in order. Each value is bound as the upsert binds it and compared
-/// with the key column directly, so SQLite applies the column's affinity just
-/// as it did when the upsert stored and matched the key: `true` reaches the
-/// `'1'` a TEXT column stored for it, `"007"` the `7` an INTEGER column
-/// stored, and nothing reaches a row the key's values could not have written.
-fn stored_keys_predicate<E: std::borrow::Borrow<JournalEntry>>(
-    key: &[String],
-    entries: &[E],
-) -> (String, Vec<Value>) {
-    let mut binds = Vec::new();
-    let rows: Vec<String> = entries
-        .iter()
-        .map(|e| entry_predicate(key, e.borrow(), &mut binds))
-        .collect();
-    (rows.join(" OR "), binds)
-}
-
-/// One entry's part of [`stored_keys_predicate`].
-fn entry_predicate(key: &[String], entry: &JournalEntry, binds: &mut Vec<Value>) -> String {
-    let cols: Vec<String> = entry
-        .tuple(key)
-        .0
-        .iter()
-        .map(|(c, v)| {
-            let col = quote_ident_sqlite(c);
-            match v {
-                Value::String(text) => {
-                    let forms = key_origins(text);
-                    let alts = vec![format!("{col} = ?"); forms.len()].join(" OR ");
-                    binds.extend(forms);
-                    format!("({alts})")
-                }
-                Value::Null => format!("{col} IS NULL"),
-                other => {
-                    binds.push(other.clone());
-                    format!("{col} = ?")
-                }
-            }
-        })
-        .collect();
-    format!("({})", cols.join(" AND "))
-}
-
-/// The plan's distinct keys as `(canonical, typed)` pairs: the canonical
-/// tuple names the journal row, the typed one is bound to find the current row
-/// exactly as the upsert matched it.
-fn typed_plan_keys(
-    plan: &faucet_core::WritePlan,
-    key: &[String],
-) -> Vec<(
-    faucet_core::write_mode::KeyTuple,
-    faucet_core::write_mode::KeyTuple,
-)> {
-    let mut seen = std::collections::HashSet::new();
-    let upserts = plan
-        .upserts
-        .iter()
-        .filter_map(|r| faucet_core::write_mode::record_key(r, key));
-    upserts
-        .chain(plan.deletes.iter().cloned())
-        .filter_map(|typed| {
-            let canonical = canonical_key(&typed);
-            seen.insert(key_json(&canonical))
-                .then_some((canonical, typed))
-        })
-        .collect()
-}
-
-/// `SELECT idx, <row json>` over a `VALUES (idx, key…)` CTE joined to the
-/// target, so each current row comes back tagged with its key's position.
-fn positional_key_select(table_ref: &str, key: &[String], row_expr: &str, rows: usize) -> String {
-    let marks = vec!["?"; key.len()].join(", ");
-    let values: Vec<String> = (0..rows).map(|idx| format!("({idx}, {marks})")).collect();
-    let names: Vec<String> = std::iter::once("__faucet_idx".to_string())
-        .chain((0..key.len()).map(|i| format!("__faucet_k{i}")))
-        .collect();
-    let join: Vec<String> = key
-        .iter()
-        .enumerate()
-        .map(|(i, k)| format!("{table_ref}.{} = v.__faucet_k{i}", quote_ident_sqlite(k)))
-        .collect();
-    format!(
-        "WITH v({}) AS (VALUES {}) SELECT v.__faucet_idx, {row_expr} FROM v JOIN {table_ref} ON {}",
-        names.join(", "),
-        values.join(", "),
-        join.join(" AND ")
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn key_origins_are_the_values_that_journal_as_the_text() {
-        use serde_json::json;
         assert_eq!(key_origins("true"), vec![json!("true"), json!(true)]);
         assert_eq!(key_origins("7"), vec![json!("7"), json!(7), json!(7.0)]);
         assert_eq!(key_origins("7.5"), vec![json!("7.5"), json!(7.5)]);
@@ -909,34 +1227,197 @@ mod tests {
     }
 
     #[test]
-    fn row_json_expr_quotes_names_and_identifiers() {
-        let expr = row_json_expr(&["id".into(), "o'k".into()]);
+    fn before_image_projection_quotes_names_and_identifiers() {
+        let image = BeforeImage::new(vec!["id".into(), "o'k".into()]);
         assert!(
-            expr.starts_with("json_object('id', CASE typeof(`id`)"),
-            "{expr}"
+            image
+                .projection
+                .starts_with("json_object('id', CASE typeof(t.`id`)")
         );
-        assert!(expr.contains("'o''k', CASE typeof(`o'k`)"), "{expr}");
-        assert!(expr.contains("printf('%!.17g', `id`)"), "{expr}");
+        assert!(image.projection.contains("'o''k', CASE typeof(t.`o'k`)"));
         assert!(
-            expr.contains("json_object('__faucet_blob_hex', hex(`id`))"),
-            "{expr}"
+            image
+                .projection
+                .contains("json_object('__faucet_blob_hex', hex(t.`id`))")
+        );
+        assert!(
+            image
+                .projection
+                .contains("CASE WHEN typeof(t.`id`) = 'real' THEN t.`id` END")
         );
     }
 
+    async fn memory() -> sqlx::SqliteConnection {
+        use sqlx::Connection;
+        sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite")
+    }
+
+    async fn run(conn: &mut sqlx::SqliteConnection, sql: &str) {
+        sqlx::query(sql).execute(&mut *conn).await.expect(sql);
+    }
+
+    fn tuple(pairs: &[(&str, Value)]) -> faucet_core::write_mode::KeyTuple {
+        faucet_core::write_mode::KeyTuple(
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), value.clone()))
+                .collect(),
+        )
+    }
+
+    fn err_text<T>(result: Result<T, FaucetError>) -> String {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_unique_index_of_another_width_falls_back_to_the_integer_primary_key() {
+        let mut conn = memory().await;
+        run(
+            &mut conn,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))",
+        )
+        .await;
+        let keys = JournalKeys::load(&mut conn, "t", &["id".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(keys.0.len(), 1);
+        assert_eq!(keys.0[0].collation, "BINARY");
+        assert_eq!(keys.0[0].affinity, "INTEGER");
+    }
+
+    #[tokio::test]
+    async fn unique_indexes_with_different_collations_are_refused() {
+        let mut conn = memory().await;
+        run(&mut conn, "CREATE TABLE t (name TEXT)").await;
+        run(
+            &mut conn,
+            "CREATE UNIQUE INDEX a ON t (name COLLATE NOCASE)",
+        )
+        .await;
+        run(&mut conn, "CREATE UNIQUE INDEX b ON t (name)").await;
+        let err = err_text(JournalKeys::load(&mut conn, "t", &["name".to_string()]).await);
+        assert!(err.contains("different collations"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_key_without_a_unique_index_is_refused() {
+        let mut conn = memory().await;
+        run(&mut conn, "CREATE TABLE t (name TEXT, other TEXT)").await;
+        let err = err_text(JournalKeys::load(&mut conn, "t", &["name".to_string()]).await);
+        assert!(err.contains("unambiguous unique key"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_nocase_key_holding_nul_is_refused() {
+        let mut conn = memory().await;
+        run(&mut conn, "CREATE TABLE t (name TEXT)").await;
+        run(
+            &mut conn,
+            "CREATE UNIQUE INDEX a ON t (name COLLATE NOCASE)",
+        )
+        .await;
+        let keys = JournalKeys::load(&mut conn, "t", &["name".to_string()])
+            .await
+            .unwrap();
+        keys.stage(&mut conn).await.unwrap();
+        let err = err_text(
+            keys.normalize(&mut conn, &[tuple(&[("name", json!("a\u{0}b"))])])
+                .await,
+        );
+        assert!(err.contains("NOCASE key contains a NUL"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_comparison_matching_two_rows_is_refused() {
+        let mut conn = memory().await;
+        run(&mut conn, "CREATE TABLE t (name TEXT, v TEXT)").await;
+        run(&mut conn, "INSERT INTO t VALUES ('A', '1'), ('a', '2')").await;
+        let keys = JournalKeys(vec![KeyColumn {
+            name: "name".into(),
+            affinity: "TEXT",
+            collation: "NOCASE".into(),
+        }]);
+        let image = BeforeImage::new(vec!["name".into(), "v".into()]);
+        let err = err_text(
+            keys.before_images(
+                &mut conn,
+                "t",
+                &image,
+                &[tuple(&[("name", json!("a"))])],
+                false,
+            )
+            .await,
+        );
+        assert!(err.contains("matched multiple destination rows"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_blob_key_value_is_not_a_normalized_key() {
+        let mut conn = memory().await;
+        let row = sqlx::query("SELECT x'00ff'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let err = err_text(read_key_value(&row, 0));
+        assert!(err.contains("unsupported normalized key type"), "{err}");
+    }
+
     #[test]
-    fn restore_sql_reads_each_column_from_the_journal() {
-        let sql = restore_from_journal_sql("`t`", &["id".into(), "b".into()], &["id".into()]);
-        assert!(
-            sql.starts_with("INSERT INTO `t` (`id`, `b`) SELECT CASE"),
-            "{sql}"
+    fn an_unknown_typed_journal_version_is_refused() {
+        let key = serde_json::json!(["sqlite-v9", "sig", "{}"]).to_string();
+        let err = err_text(journal_entry(&key, None));
+        assert!(err.contains("unknown typed journal version"), "{err}");
+        let err = err_text(journal_entry("[1, 2", None));
+        assert!(err.contains("invalid typed journal format"), "{err}");
+    }
+
+    #[test]
+    fn a_journal_from_another_key_layout_is_refused() {
+        check_signature(None, "now").unwrap();
+        check_signature(Some("now"), "now").unwrap();
+        let err = err_text(check_signature(Some("then"), "now"));
+        assert!(err.contains("differ from the run journal"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn typed_and_legacy_keys_are_checked_before_they_are_used() {
+        let mut conn = memory().await;
+        let one = JournalKeys(vec![KeyColumn {
+            name: "id".into(),
+            affinity: "BLOB",
+            collation: "BINARY".into(),
+        }]);
+        let key = vec!["id".to_string()];
+
+        let typed = JournalEntry::decode(r#"{"id":true}"#, None).unwrap();
+        let err = err_text(resolved_keys(&mut conn, &one, &key, true, &typed, true).await);
+        assert!(err.contains("invalid typed key"), "{err}");
+
+        let json_text = JournalEntry::decode(r#"{"id":"[1]"}"#, None).unwrap();
+        let err = err_text(resolved_keys(&mut conn, &one, &key, false, &json_text, true).await);
+        assert!(err.contains("ambiguous legacy JSON key"), "{err}");
+
+        let wide: Vec<String> = (0..6).map(|i| format!("k{i}")).collect();
+        let layout = JournalKeys(
+            wide.iter()
+                .map(|name| KeyColumn {
+                    name: name.clone(),
+                    affinity: "BLOB",
+                    collation: "BINARY".into(),
+                })
+                .collect(),
         );
-        assert!(sql.contains("unhex(json_extract(j.before_json, ?2 || '.__faucet_blob_hex'))"));
-        assert!(sql.contains("j.run_id = ?3 AND j.table_name = ?4"), "{sql}");
-        assert!(
-            sql.ends_with("ON CONFLICT(`id`) DO UPDATE SET `b` = excluded.`b`"),
-            "{sql}"
-        );
-        assert_eq!(column_path("a b"), "$.\"a b\"");
+        let raw =
+            serde_json::Value::Object(wide.iter().map(|name| (name.clone(), json!("7"))).collect())
+                .to_string();
+        let many = JournalEntry::decode(&raw, None).unwrap();
+        let err = err_text(resolved_keys(&mut conn, &layout, &wide, false, &many, false).await);
+        assert!(err.contains("too many legacy key interpretations"), "{err}");
     }
 
     #[test]

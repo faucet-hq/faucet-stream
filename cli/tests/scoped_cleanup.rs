@@ -498,6 +498,34 @@ pipeline:
     );
 }
 
+#[cfg(feature = "source-postgres")]
+#[test]
+fn cleanup_on_a_stateless_sql_incremental_read_is_rejected() {
+    let yaml = format!(
+        r#"
+version: 1
+pipeline:
+  source:
+    type: postgres
+    config:
+      connection_url: "postgres://localhost/test"
+      query: "SELECT id, group_id FROM items"
+      replication: {{ type: incremental, column: id, initial_value: 7 }}
+    complete_for:
+      scope: {{ group_id: 1 }}
+      on_missing: delete
+{SQLITE_UPSERT}"#
+    );
+    let err = expand_err(&yaml);
+    assert!(err.contains("initial replication cursor"), "{err}");
+    let full = yaml.replace(
+        "type: incremental, column: id, initial_value: 7",
+        "type: full",
+    );
+    let cfg = PipelineConfig::from_text(&full, std::path::Path::new("p.yaml")).unwrap();
+    assert!(expand(&cfg).is_ok());
+}
+
 #[test]
 fn cleanup_on_a_queue_source_is_rejected() {
     // #862 M-022: every run reads only what arrived since the last one.

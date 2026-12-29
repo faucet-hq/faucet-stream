@@ -365,8 +365,7 @@ pub struct MigrateArgs {
     /// With `--state`: emit the report as JSON.
     #[arg(long, requires = "state")]
     pub json: bool,
-    /// With `--state`: rewrite even while a run holds the pipeline's lease
-    /// (only when that run is gone).
+    /// Accepted for compatibility. State migration still requires an idle pipeline.
     #[arg(long, requires = "state")]
     pub force: bool,
     /// With `--state`: path to a `.env` file for `${env:VAR}` interpolation.
@@ -1956,8 +1955,8 @@ pub struct StateMutateArgs {
     /// Print what would change and exit without writing.
     #[arg(long)]
     pub dry_run: bool,
-    /// Proceed even though a run's lease (or the run history) says a run is
-    /// in flight — only when that run is known to be gone.
+    /// Ignore a stale run-history record or inspect a dry-run plan under a lease.
+    /// An active state-store lease still blocks writes.
     #[arg(long)]
     pub force: bool,
 }
@@ -2084,9 +2083,8 @@ pub struct StateImportArgs {
     pub config: PathBuf,
     /// The export document (`faucet state export` output).
     pub file: PathBuf,
-    /// Import into this store instead of the config's: `postgres://…`,
-    /// `redis://…`, `file:DIR` (or a directory path), `memory`, or a
-    /// `{type, config}` document.
+    /// Use a different persistent store for the import. Accepts `postgres://…`,
+    /// `redis://…`, `file:DIR`, a directory path, or a `{type, config}` document.
     #[arg(long)]
     pub to_state: Option<String>,
     /// Replace a namespace that already holds state: keys absent from the

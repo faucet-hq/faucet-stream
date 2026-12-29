@@ -859,3 +859,275 @@ async fn undoing_a_boolean_text_key_leaves_the_row_spelling_its_text() {
     pool.close().await;
     assert_eq!(left, ["true"]);
 }
+
+async fn typed_rows(url: &str) -> Vec<(String, String, String)> {
+    let pool = SqlitePoolOptions::new().connect(url).await.unwrap();
+    sqlx::query_as("SELECT typeof(id), quote(id), name FROM users ORDER BY typeof(id), quote(id)")
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn typed_journal_keeps_numeric_and_text_keys_in_the_same_page() {
+    for declaration in [
+        "CREATE TABLE users (id PRIMARY KEY, name TEXT, _faucet_run_id TEXT)",
+        "CREATE TABLE users (id ANY PRIMARY KEY, name TEXT, _faucet_run_id TEXT) STRICT",
+    ] {
+        let (_dir, url) = fresh_db(declaration).await;
+        exec(
+            &url,
+            "INSERT INTO users VALUES (7, 'number', 'r0'), ('7', 'text', 'r0')",
+        )
+        .await;
+        let prior = typed_rows(&url).await;
+        let sink = SqliteSink::new(upsert_config(&url, "r1")).await.unwrap();
+        assert_eq!(
+            sink.write_batch(&[
+                json!({"id": 7, "name": "updated number", RUN_COL: "r1"}),
+                json!({"id": "7", "name": "updated text", RUN_COL: "r1"}),
+            ])
+            .await
+            .unwrap(),
+            2
+        );
+        sink.write_batch(&[
+            json!({"id": 7, "__op": "d"}),
+            json!({"id": "8", "name": "inserted text", RUN_COL: "r1"}),
+            json!({"id": 8, "name": "inserted number", RUN_COL: "r1"}),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(journal_rows(&url).await, 4);
+        let report = sink
+            .rollback_run("r1", &opts(RollbackMode::Upsert))
+            .await
+            .unwrap();
+        assert_eq!((report.deleted, report.restored), (2, 2));
+        assert_eq!(typed_rows(&url).await, prior);
+    }
+}
+
+#[tokio::test]
+async fn sqlite_equivalent_keys_keep_the_first_image_across_pages() {
+    for (declaration, initial, first, second) in [
+        (CREATE_USERS, "7", json!("007"), json!(7.0)),
+        (
+            "CREATE TABLE users (id TEXT COLLATE NOCASE PRIMARY KEY, name TEXT, _faucet_run_id TEXT)",
+            "'Alpha'",
+            json!("alpha"),
+            json!("ALPHA"),
+        ),
+        (
+            "CREATE TABLE users (id TEXT COLLATE RTRIM PRIMARY KEY, name TEXT, _faucet_run_id TEXT)",
+            "'value '",
+            json!("value"),
+            json!("value  "),
+        ),
+    ] {
+        let (_dir, url) = fresh_db(declaration).await;
+        exec(
+            &url,
+            &format!("INSERT INTO users VALUES ({initial}, 'original', 'r0')"),
+        )
+        .await;
+        let prior = typed_rows(&url).await;
+        for (id, name) in [(first, "first"), (second, "second")] {
+            let sink = SqliteSink::new(upsert_config(&url, "r1")).await.unwrap();
+            sink.write_batch(&[json!({"id": id, "name": name, RUN_COL: "r1"})])
+                .await
+                .unwrap();
+        }
+        assert_eq!(journal_rows(&url).await, 1);
+        let sink = SqliteSink::new(upsert_config(&url, "r1")).await.unwrap();
+        let out = sink
+            .rollback_run("r1", &opts(RollbackMode::Upsert))
+            .await
+            .unwrap();
+        assert_eq!((out.deleted, out.restored), (0, 1));
+        assert_eq!(typed_rows(&url).await, prior);
+    }
+}
+
+#[tokio::test]
+async fn later_touch_of_an_already_journaled_key_blocks_a_resurrection() {
+    let (_dir, url) = fresh_db(
+        "CREATE TABLE users (id TEXT COLLATE NOCASE PRIMARY KEY, name TEXT, _faucet_run_id TEXT)",
+    )
+    .await;
+    exec(&url, "INSERT INTO users VALUES ('Alpha', 'original', 'r0')").await;
+    let earlier = SqliteSink::new(upsert_config(&url, "earlier"))
+        .await
+        .unwrap();
+    earlier
+        .write_batch(&[json!({"id":"alpha", "name":"earlier", RUN_COL:"earlier"})])
+        .await
+        .unwrap();
+    let current = SqliteSink::new(upsert_config(&url, "current"))
+        .await
+        .unwrap();
+    current
+        .write_batch(&[json!({"id":"ALPHA", "name":"current", RUN_COL:"current"})])
+        .await
+        .unwrap();
+    earlier
+        .write_batch(&[json!({"id":"aLpHa", "__op":"d"})])
+        .await
+        .unwrap();
+    assert_eq!(journal_rows(&url).await, 2);
+    let out = current
+        .rollback_run("current", &opts(RollbackMode::Upsert))
+        .await
+        .unwrap();
+    assert_eq!((out.conflicts, out.applied), (1, false));
+    assert!(typed_rows(&url).await.is_empty());
+    assert_eq!(journal_rows(&url).await, 2);
+}
+
+#[tokio::test]
+async fn legacy_journal_resolves_numeric_affinity_but_refuses_ambiguous_types() {
+    for (create, applies) in [
+        (CREATE_USERS, true),
+        (
+            "CREATE TABLE users (id PRIMARY KEY, name TEXT, _faucet_run_id TEXT)",
+            false,
+        ),
+    ] {
+        let (_dir, url) = fresh_db(create).await;
+        exec(&url, "INSERT INTO users VALUES (7, 'written', 'old')").await;
+        if !applies {
+            exec(&url, "INSERT INTO users VALUES ('7', 'untouched', 'other')").await;
+        }
+        exec(&url, "CREATE TABLE _faucet_run_journal (run_id TEXT, table_name TEXT, key_json TEXT, before_json TEXT, recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (run_id, table_name, key_json))").await;
+        exec(&url, r#"INSERT INTO _faucet_run_journal (run_id, table_name, key_json, before_json) VALUES ('old', 'users', '{"id":"7"}', NULL)"#).await;
+        let sink = SqliteSink::new(upsert_config(&url, "new")).await.unwrap();
+        let before = typed_rows(&url).await;
+        let mut force = opts(RollbackMode::Upsert);
+        force.force = true;
+        let result = sink.rollback_run("old", &force).await;
+        if applies {
+            assert_eq!(result.unwrap().deleted, 1);
+            assert!(typed_rows(&url).await.is_empty());
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ambiguous legacy key")
+            );
+            assert_eq!(typed_rows(&url).await, before);
+            assert_eq!(journal_rows(&url).await, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn journal_refuses_delete_when_the_unique_index_uses_different_equality() {
+    let (_dir, url) =
+        fresh_db("CREATE TABLE users (id TEXT, name TEXT, _faucet_run_id TEXT)").await;
+    exec(
+        &url,
+        "CREATE UNIQUE INDEX key_nocase ON users (id COLLATE NOCASE)",
+    )
+    .await;
+    exec(&url, "INSERT INTO users VALUES ('Alpha', 'original', 'r0')").await;
+    let sink = SqliteSink::new(upsert_config(&url, "r1")).await.unwrap();
+    let error = sink
+        .write_batch(&[json!({"id":"alpha", "__op":"d"})])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("comparison"), "{error}");
+    assert_eq!(
+        typed_rows(&url).await,
+        [("text".into(), "'Alpha'".into(), "original".into())]
+    );
+    assert!(!table_exists(&url, "_faucet_run_journal").await);
+}
+
+#[tokio::test]
+async fn forced_rollback_deletes_only_the_typed_key_it_created() {
+    let (_dir, url) =
+        fresh_db("CREATE TABLE users (id PRIMARY KEY, name TEXT, _faucet_run_id TEXT)").await;
+    let first = SqliteSink::new(upsert_config(&url, "r1")).await.unwrap();
+    first
+        .write_batch(&[json!({"id": 7, "name": "number", RUN_COL: "r1"})])
+        .await
+        .unwrap();
+    let mut config = upsert_config(&url, "r2");
+    config.table_name = "USERS".into();
+    let later = SqliteSink::new(config).await.unwrap();
+    later
+        .write_batch(&[
+            json!({"id": "7", "name": "separate text", RUN_COL: "r2"}),
+            json!({"id": 7, "name": "later number", RUN_COL: "r2"}),
+        ])
+        .await
+        .unwrap();
+    let report = first
+        .rollback_run("r1", &opts(RollbackMode::Upsert))
+        .await
+        .unwrap();
+    assert_eq!((report.conflicts, report.applied), (1, false));
+    let mut force = opts(RollbackMode::Upsert);
+    force.force = true;
+    let report = first.rollback_run("r1", &force).await.unwrap();
+    assert_eq!((report.deleted, report.restored), (1, 0));
+    assert_eq!(
+        typed_rows(&url).await,
+        [("text".into(), "'7'".into(), "separate text".into())]
+    );
+}
+
+#[tokio::test]
+async fn rollback_preserves_adjacent_real_keys() {
+    let (_dir, url) =
+        fresh_db("CREATE TABLE users (id REAL PRIMARY KEY, name TEXT, _faucet_run_id TEXT)").await;
+    let pool = SqlitePoolOptions::new().connect(&url).await.unwrap();
+    let lower_bits = 8.971_135_692_166_839e-150_f64.to_bits();
+    let lower = f64::from_bits(lower_bits);
+    let upper = f64::from_bits(lower_bits + 1);
+    let created = f64::from_bits(lower_bits + 2);
+    for (id, name) in [(lower, "old lower"), (upper, "old upper")] {
+        sqlx::query("INSERT INTO users VALUES (?, ?, 'seed')")
+            .bind(id)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let sink = SqliteSink::new(upsert_config(&url, "r1")).await.unwrap();
+    sink.write_batch(&[
+        json!({"id": lower, "name": "new lower", RUN_COL: "r1"}),
+        json!({"id": upper, "name": "new upper", RUN_COL: "r1"}),
+        json!({"id": created, "name": "created", RUN_COL: "r1"}),
+    ])
+    .await
+    .unwrap();
+    sink.write_batch(&[json!({"id": lower, "name": "again", RUN_COL: "r1"})])
+        .await
+        .unwrap();
+
+    assert_eq!(journal_rows(&url).await, 3);
+    let outcome = sink
+        .rollback_run("r1", &opts(RollbackMode::Upsert))
+        .await
+        .unwrap();
+    assert!(outcome.applied);
+    assert_eq!((outcome.deleted, outcome.restored), (1, 2));
+    let rows: Vec<(f64, String, String)> =
+        sqlx::query_as("SELECT id, name, _faucet_run_id FROM users ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let restored: Vec<_> = rows
+        .iter()
+        .map(|(id, name, run)| (id.to_bits(), name.as_str(), run.as_str()))
+        .collect();
+    assert_eq!(
+        restored,
+        [
+            (lower.to_bits(), "old lower", "seed"),
+            (upper.to_bits(), "old upper", "seed")
+        ]
+    );
+}

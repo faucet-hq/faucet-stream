@@ -116,9 +116,9 @@ impl std::fmt::Debug for NativePayload {
 /// [`stream_native`](crate::Source::stream_native) to a sink's
 /// [`load_native`](crate::Sink::load_native).
 ///
-/// `bookmark` carries the same checkpoint semantics as
-/// [`StreamPage`](crate::StreamPage): whenever it is `Some`, the pipeline flushes
-/// the sink and persists the bookmark before polling the next batch.
+/// Under append, the pipeline flushes and persists a bookmark before polling
+/// the next batch. Under overwrite, it persists the last bookmark only after
+/// the terminal flush succeeds.
 #[derive(Debug)]
 pub struct NativeBatch {
     /// The wire format of `payload`.
@@ -194,9 +194,9 @@ pub struct NativeLoadCapability {
 pub struct NativeLoadContext {
     /// The effective write mode for the run.
     pub write_mode: WriteMode,
-    /// `true` for the first batch of the run — the signal an overwrite sink uses
-    /// to truncate-then-append (e.g. BigQuery `WRITE_TRUNCATE` on the first load,
-    /// `WRITE_APPEND` thereafter).
+    /// Under append, identifies the first load call. Under overwrite, stays
+    /// `true` until a load reports rows, so empty loads leave the first
+    /// row-bearing batch responsible for opening the replacement.
     pub first_batch: bool,
 }
 

@@ -41,7 +41,7 @@ use faucet_core::shard::PkShardBounds;
 use faucet_core::{FaucetError, Source};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Whether a source configured this way reads one integer-key range at a
 /// time through `apply_shard` — its declared `range_read` capability.
@@ -130,25 +130,53 @@ pub async fn verify(
 ) -> CliResult<VerifyOutcome> {
     spec.validate()?;
     let nodes = expand(&crate::partition::resolve_runtime(cfg).await?)?;
-    let all = nodes.clone();
-    let node = crate::dlq_replay::plan::select_replay_node(nodes, inputs.row.as_deref())?;
-    crate::destination::check_owns_destination(&node, &all)?;
-    crate::destination::check_owns_destination_resolved(&node, &all, &inputs.auth).await?;
+    let node = select_verify_node(&nodes, inputs.row.as_deref())?;
+    crate::destination::check_owns_destination(node, &nodes)?;
+    crate::destination::check_owns_destination_resolved(node, &nodes, &inputs.auth).await?;
     let guards = RunGuards::from_config(cfg)?;
-    verify_node_guarded(&node, spec, &inputs, &guards).await
+    verify_node_guarded(node, spec, &inputs, &guards).await
+}
+
+fn select_verify_node<'a>(
+    nodes: &'a [ExpandedNode],
+    row: Option<&str>,
+) -> CliResult<&'a ExpandedNode> {
+    match row {
+        Some(id) => {
+            let node = nodes.iter().find(|n| n.id == id).ok_or_else(|| {
+                CliError::Config(format!("verify: no row with id '{id}' in this config"))
+            })?;
+            require_root(node)?;
+            Ok(node)
+        }
+        None => nodes
+            .iter()
+            .find(|n| matches!(n.role, NodeRole::Root))
+            .ok_or_else(|| CliError::Config("verify: config has no root row to verify".into())),
+    }
+}
+
+fn require_root(node: &ExpandedNode) -> CliResult<()> {
+    if matches!(node.role, NodeRole::Root) {
+        Ok(())
+    } else {
+        Err(CliError::Config(format!(
+            "verify: row '{}' needs invocation context; only root rows can be verified",
+            node.id
+        )))
+    }
 }
 
 /// [`verify_node`] behind a heap allocation, built in its own never-inlined
-/// frame — what the executor awaits from inside `run_one_invocation`, so the
-/// verifier's (large) state machine never lands in that future's frame.
+/// frame. The executor calls this while holding the original invocation's lease.
 #[inline(never)]
-pub fn verify_node_boxed<'a>(
+pub(crate) fn verify_node_boxed<'a>(
     node: &'a ExpandedNode,
     spec: &'a VerifySpec,
     inputs: &'a VerifyInputs,
     guards: &'a RunGuards,
 ) -> futures::future::BoxFuture<'a, CliResult<VerifyOutcome>> {
-    Box::pin(verify_node_guarded(node, spec, inputs, guards))
+    Box::pin(compare_and_repair(node, spec, inputs, guards))
 }
 
 /// Verify an already-expanded root node. Shared by the command and the
@@ -220,12 +248,33 @@ pub async fn verify_node_guarded(
     inputs: &VerifyInputs,
     guards: &RunGuards,
 ) -> CliResult<VerifyOutcome> {
-    if !matches!(node.role, NodeRole::Root) {
-        return Err(CliError::Config(format!(
-            "verify: row '{}' is a child node; only root pipelines can be verified",
-            node.id
-        )));
-    }
+    let admission = if !inputs.dry_run && (inputs.repair || spec.repair) {
+        crate::sub_run::WriteAdmission::open(node, &inputs.pipeline_name).await?
+    } else {
+        None
+    };
+    let Some(admission) = admission else {
+        return compare_and_repair(node, spec, inputs, guards).await;
+    };
+
+    let mut guards = guards.clone();
+    let cancel = guards
+        .cancel
+        .as_ref()
+        .map_or_else(Default::default, |t| t.child_token());
+    let _watch = admission.stop_on_loss(&cancel);
+    guards.cancel = Some(cancel);
+    let result = compare_and_repair(node, spec, inputs, &guards).await;
+    admission.finish(result).await
+}
+
+async fn compare_and_repair(
+    node: &ExpandedNode,
+    spec: &VerifySpec,
+    inputs: &VerifyInputs,
+    guards: &RunGuards,
+) -> CliResult<VerifyOutcome> {
+    require_root(node)?;
     refuse_unrepeatable_read(&node.id, "source", &node.source.kind, &node.source.config)?;
     let started = std::time::Instant::now();
     let mut source_cfg = node.source.config.clone();
@@ -279,13 +328,36 @@ pub async fn verify_node_guarded(
 
     refuse_unrepeatable_read(&node.id, "destination read-back", &dest_kind, &dest_cfg)?;
 
-    // Range mode needs one integer key and two range-readable sources. The
-    // key's type is only known to the backend: planning the ranges casts its
-    // bounds to an integer, so a text / uuid key fails there and the row is
-    // compared in full instead.
+    #[cfg(feature = "masking")]
+    let masking = node
+        .masking
+        .as_ref()
+        .map(|m| {
+            faucet_core::CompiledMasking::compile_for_sink(m, &[&node.sink_ref, &node.sink.kind])
+        })
+        .transpose()?
+        .filter(|m| !m.is_empty());
+    #[cfg(feature = "contract")]
+    let contract = node
+        .contract
+        .as_ref()
+        .map(faucet_core::CompiledContract::compile)
+        .transpose()?;
+
     let mut range_mode = key.len() == 1
+        && node.transforms.is_empty()
+        && spec.columns.is_none()
+        && spec.destination.is_none()
         && source_reads_ranges(&node.source.kind, &source_cfg)
         && source_reads_ranges(&dest_kind, &dest_cfg);
+    #[cfg(feature = "masking")]
+    if masking.is_some() {
+        range_mode = false;
+    }
+    #[cfg(feature = "contract")]
+    if contract.is_some() {
+        range_mode = false;
+    }
     if range_mode
         && let Ok(Some(schema)) = sink.current_schema().await
         && !key_is_integer(&schema, &key[0])
@@ -319,46 +391,30 @@ pub async fn verify_node_guarded(
         }
     }
 
-    // Server-side digests need an explicit column list on both sides. Take
-    // `verify.columns`, else the destination's live columns (minus the key and
-    // the excluded ones); a schemaless destination digests client-side.
-    let server_columns: Option<Vec<String>> = match &spec.columns {
-        Some(cols) => Some(cols.clone()),
-        None if range_mode => match sink.current_schema().await {
+    let server_columns = if range_mode {
+        match sink.current_schema().await {
             Ok(Some(schema)) => Some(schema_columns(&schema, &key, &spec.exclude)),
             Ok(None) => None,
             Err(e) => {
                 tracing::debug!(error = %e, "destination schema unavailable; digesting client-side");
                 None
             }
-        },
-        None => None,
+        }
+    } else {
+        None
     };
 
     let source = build_source(&node.source.kind, source_cfg, &inputs.auth, None).await?;
-    let source_uri = source.dataset_uri();
+    let printable_uri = |uri: &str| {
+        crate::secrets::registry::redact(&faucet_core::redact_uri_credentials(uri)).into_owned()
+    };
+    let source_uri = printable_uri(&source.dataset_uri());
     let source = shape_source(source, node, inputs)?;
     let dest = build_source(&dest_kind, dest_cfg, &inputs.auth, None).await?;
-    #[cfg(feature = "masking")]
-    let masking = match &node.masking {
-        Some(m) => Some(
-            faucet_core::CompiledMasking::compile_for_sink(m, &[&node.sink_ref, &node.sink.kind])
-                .map_err(|e| CliError::Config(format!("masking: {e}")))?,
-        ),
-        None => None,
-    };
-    #[cfg(not(feature = "masking"))]
-    let masking: Option<()> = None;
-    // A backend digests the raw source rows, but the destination holds them
-    // masked, so a masked row's server digests could never agree: every range
-    // would bisect to its leaves. Digest client-side, over masked rows.
-    #[cfg(feature = "masking")]
-    let server_columns = match &masking {
-        Some(m) if !m.is_empty() => {
-            tracing::info!(row = %node.id, "verify: masking rewrites this row; digesting client-side");
-            None
-        }
-        _ => server_columns,
+    let dest_uri = if spec.destination.is_some() {
+        dest.dataset_uri()
+    } else {
+        sink_uri
     };
 
     let mut session = Session {
@@ -370,13 +426,12 @@ pub async fn verify_node_guarded(
         norm: &spec.normalize,
         report: VerifyReport::default(),
         source_rows: HashMap::new(),
-        dest_keys: HashMap::new(),
         max_rows: spec.max_rows_scanned,
         server_columns,
         #[cfg(feature = "masking")]
         masking: masking.as_ref(),
-        #[cfg(not(feature = "masking"))]
-        masking: masking.as_ref(),
+        #[cfg(feature = "contract")]
+        contract: contract.as_ref(),
     };
 
     let strategy = if range_mode {
@@ -393,7 +448,7 @@ pub async fn verify_node_guarded(
     // The repair covers every difference found; `max_differences` caps only
     // what is reported, below.
     let repair = inputs.repair || spec.repair;
-    if repair && !report.differences.is_empty() {
+    if repair && !report.truncated && !report.differences.is_empty() {
         let (ups, dels) = repair_node(
             node,
             &key,
@@ -424,12 +479,13 @@ pub async fn verify_node_guarded(
         ranges = report.ranges_compared,
         differing_ranges = report.ranges_differing,
         differences = total,
-        "verification complete"
+        truncated = report.truncated,
+        "verification finished"
     );
     Ok(VerifyOutcome {
         row: node.id.clone(),
         source: source_uri,
-        destination: sink_uri,
+        destination: printable_uri(&dest_uri),
         key,
         strategy,
         report,
@@ -471,7 +527,11 @@ fn shape_source(
     node: &ExpandedNode,
     inputs: &VerifyInputs,
 ) -> CliResult<Box<dyn Source>> {
-    let stages = crate::transforms::compile_transforms(&node.transforms)?;
+    let mut transforms = node.transforms.clone();
+    for transform in &mut transforms {
+        crate::executor::resolve_now_inplace(&mut transform.config, inputs.clock)?;
+    }
+    let stages = crate::transforms::compile_transforms(&transforms)?;
     if stages.is_empty() {
         return Ok(source);
     }
@@ -497,15 +557,13 @@ struct Session<'a> {
     /// Source rows by key text, kept for the repair (only for keys that
     /// differed — the leaf ranges).
     source_rows: HashMap<String, Value>,
-    /// Destination key objects by key text (for deletes).
-    dest_keys: HashMap<String, Value>,
     max_rows: Option<u64>,
     /// The column list server digests hash (`None` = digest client-side).
     server_columns: Option<Vec<String>>,
     #[cfg(feature = "masking")]
     masking: Option<&'a faucet_core::CompiledMasking>,
-    #[cfg(not(feature = "masking"))]
-    masking: Option<&'a ()>,
+    #[cfg(feature = "contract")]
+    contract: Option<&'a faucet_core::CompiledContract>,
 }
 
 impl Session<'_> {
@@ -538,6 +596,12 @@ impl Session<'_> {
             Some(m) => faucet_core::apply_masking(rows, m).records,
             None => rows,
         };
+        #[cfg(feature = "contract")]
+        let rows = match self.contract {
+            Some(contract) => faucet_core::contract::apply_contract(rows, contract)?.survivors,
+            None => rows,
+        };
+        validate_keys(&rows, self.key, "source")?;
         Ok(Some(rows))
     }
 
@@ -549,12 +613,12 @@ impl Session<'_> {
             self.report.truncated = true;
             return Ok(None);
         }
+        validate_keys(&rows, self.key, "destination")?;
         Ok(Some(rows))
     }
 
     /// Whole-dataset comparison: one fetch of each side, one keyed diff.
     async fn verify_full(&mut self) -> CliResult<()> {
-        self.report.ranges_compared = 1;
         self.diff_leaf(&KeyRange::ALL).await
     }
 
@@ -568,27 +632,22 @@ impl Session<'_> {
         let Some(dst) = self.fetch_dest(range).await? else {
             return Ok(());
         };
+        validate_columns(&src, &dst, self.columns, self.exclude)?;
+        self.report.ranges_compared += 1;
         let diffs = diff_rows(&src, &dst, self.key, self.columns, self.exclude, self.norm);
         if diffs.is_empty() {
             return Ok(());
         }
         self.report.ranges_differing += 1;
-        // Keep exactly the rows a repair needs: source rows for keys that
-        // must be upserted, destination keys for keys that must be deleted.
-        let differing: std::collections::HashSet<String> = diffs
+        let differing: HashSet<String> = diffs
             .iter()
+            .filter(|d| d.needs_upsert())
             .map(|d| key_text(&d.key, self.key, self.norm))
             .collect();
         for r in src {
             let kt = key_text(&r, self.key, self.norm);
             if differing.contains(&kt) {
                 self.source_rows.insert(kt, r);
-            }
-        }
-        for r in dst {
-            let kt = key_text(&r, self.key, self.norm);
-            if differing.contains(&kt) {
-                self.dest_keys.insert(kt, key_object(&r, self.key));
             }
         }
         self.report.differences.extend(diffs);
@@ -620,12 +679,11 @@ impl Session<'_> {
                     .await?,
             ) {
                 (Some(a), Some(b)) if a.comparable(&b) => {
-                    self.report.ranges_compared += 1;
                     if a.same(&b) {
+                        self.report.ranges_compared += 1;
                         self.report.server_digests = true;
                         return Ok(());
                     }
-                    self.report.ranges_differing += 1;
                     true
                 }
                 _ => false,
@@ -639,7 +697,6 @@ impl Session<'_> {
                 self.report.truncated = true;
                 break;
             }
-            self.report.ranges_compared += 1;
             let (same, rows, bounds) = if server {
                 let a = self
                     .source
@@ -662,6 +719,7 @@ impl Session<'_> {
                 (a.same(&b), a.rows.max(b.rows), a.bounds_union(&b))
             };
             if same {
+                self.report.ranges_compared += 1;
                 continue;
             }
             if rows > spec.leaf_rows
@@ -701,7 +759,7 @@ impl Session<'_> {
     }
 }
 
-/// Read one key range from a source. `ALL` clears any applied range. With a
+/// Read a fresh source or narrow it to one key range. With a
 /// `limit` the read is streamed and stops past it; the flag says whether the
 /// range was read completely.
 async fn fetch_range(
@@ -724,16 +782,14 @@ async fn fetch_range(
             "verify: reading the {side}: {e}"
         )))
     };
-    let Some(limit) = limit else {
-        return Ok((src.fetch_all().await.map_err(read_err)?, true));
-    };
     let context = HashMap::new();
-    let batch = usize::try_from(limit.clamp(1, 10_000)).unwrap_or(10_000);
-    let mut pages = src.stream_pages(&context, batch);
+    let mut pages = src.stream_pages(&context, faucet_core::DEFAULT_BATCH_SIZE);
     let mut rows = Vec::new();
     while let Some(page) = pages.next().await {
         rows.extend(page.map_err(read_err)?.records);
-        if rows.len() as u64 > limit {
+        if let Some(limit) = limit
+            && rows.len() as u64 > limit
+        {
             rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
             return Ok((rows, false));
         }
@@ -767,13 +823,43 @@ pub fn schema_columns(schema: &Value, key: &[String], exclude: &[String]) -> Vec
     cols
 }
 
-/// `{ k1: v1, … }` — a record's key columns only.
-fn key_object(record: &Value, key: &[String]) -> Value {
-    let mut m = serde_json::Map::new();
-    for k in key {
-        m.insert(k.clone(), record.get(k).cloned().unwrap_or(Value::Null));
+fn validate_keys(rows: &[Value], key: &[String], side: &str) -> CliResult<()> {
+    for row in rows {
+        for column in key {
+            if !matches!(
+                row.get(column),
+                Some(Value::String(_) | Value::Number(_) | Value::Bool(_))
+            ) {
+                return Err(CliError::Config(format!(
+                    "verify: {side} record has no usable scalar key in column {column:?}"
+                )));
+            }
+        }
     }
-    Value::Object(m)
+    Ok(())
+}
+
+fn validate_columns(
+    source: &[Value],
+    dest: &[Value],
+    columns: Option<&[String]>,
+    exclude: &[String],
+) -> CliResult<()> {
+    if let Some(columns) = columns
+        && !(source.is_empty() && dest.is_empty())
+        && let Some(column) = columns.iter().find(|column| {
+            !faucet_core::diff::is_excluded(column, exclude)
+                && !source
+                    .iter()
+                    .chain(dest)
+                    .any(|row| row.get(*column).is_some())
+        })
+    {
+        return Err(CliError::Config(format!(
+            "verify: comparison column {column:?} is absent on both sides"
+        )));
+    }
+    Ok(())
 }
 
 /// An in-memory source over a fixed record set — what the repair feeds
@@ -853,6 +939,15 @@ async fn repair_node(
             deletes.push(d.key.clone());
         }
     }
+    let upsert_keys: HashSet<_> = upserts.iter().map(|r| key_text(r, key, norm)).collect();
+    if deletes
+        .iter()
+        .any(|r| upsert_keys.contains(&key_text(r, key, norm)))
+    {
+        return Err(CliError::Config(
+            "verify --repair: a key was classified for both upsert and delete".into(),
+        ));
+    }
     let mut written = 0u64;
     let mut deleted = 0u64;
     if !upserts.is_empty() {
@@ -890,6 +985,12 @@ fn repair_target(
         reason: "repair writes correct earlier rows; they must not shift the profile baseline"
             .into(),
     });
+    if write_mode == "delete" {
+        repair.opt_outs.push(faucet_core::OptOut {
+            pass: faucet_core::Pass::Contract,
+            reason: "verify deletes contain only the validated destination key".into(),
+        });
+    }
     if let Value::Object(m) = &mut repair.sink.config {
         m.insert("write_mode".into(), Value::String(write_mode.into()));
         m.insert(
@@ -1257,15 +1358,6 @@ mod tests {
             vec!["a".to_string(), "b".to_string()]
         );
         assert!(schema_columns(&json!({}), &[], &[]).is_empty());
-    }
-
-    #[test]
-    fn key_object_keeps_only_key_columns() {
-        let rec = json!({"id": 1, "v": "x", "extra": true});
-        assert_eq!(
-            key_object(&rec, &["id".into(), "missing".into()]),
-            json!({"id": 1, "missing": null})
-        );
     }
 
     #[tokio::test]

@@ -649,6 +649,11 @@ pub enum CliError {
     #[error("{differences} differing key(s) between source and destination")]
     VerifyFailed { differences: usize },
 
+    #[error(
+        "verification incomplete: observed {differences} differing key(s) before the scan limit"
+    )]
+    VerifyIncomplete { differences: usize },
+
     /// `faucet logs ship` left runs with undelivered lines (#806). The report
     /// is printed by the command; the exit code is the run count (clamped to
     /// 255).

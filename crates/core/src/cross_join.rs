@@ -81,9 +81,10 @@ impl CrossJoinSpec {
     pub fn into_stage(&self) -> Result<TransformStage, FaucetError> {
         let compiled = self.compile()?;
         Ok(TransformStage::PageFn(Arc::new(move |page: Vec<Value>| {
-            let mut out = Vec::with_capacity(page.len());
+            let mut out = Vec::with_capacity(page.len().min(compiled.spec.max_product));
             for rec in page {
-                out.extend(compiled.apply(rec)?);
+                let remaining = compiled.spec.max_product - out.len();
+                out.extend(compiled.apply_with_remaining(rec, remaining)?);
             }
             Ok(out)
         })))
@@ -132,18 +133,35 @@ impl CompiledCrossJoin {
     /// existing one (a parent field, or a field of an earlier array) is an error
     /// too — set `prefix: true` to keep both (CORE-33).
     pub fn apply(&self, rec: Value) -> Result<Vec<Value>, FaucetError> {
+        self.apply_with_remaining(rec, self.spec.max_product)
+    }
+
+    fn apply_with_remaining(
+        &self,
+        rec: Value,
+        remaining: usize,
+    ) -> Result<Vec<Value>, FaucetError> {
+        let page_limit_error = || {
+            FaucetError::Transform(format!(
+                "cross_join: page output exceeds max_product={}",
+                self.spec.max_product
+            ))
+        };
         let Value::Object(obj) = rec else {
+            if remaining == 0 {
+                return Err(page_limit_error());
+            }
             return Ok(vec![rec]);
         };
 
         // Resolve each named array into its element set (missing / non-array →
         // empty). Preserve declared order so column-collision precedence and the
         // `OneRow` null-fill are deterministic.
-        let mut sets: Vec<(&str, Vec<Value>)> = Vec::with_capacity(self.spec.arrays.len());
+        let mut sets: Vec<(&str, &[Value])> = Vec::with_capacity(self.spec.arrays.len());
         for name in &self.spec.arrays {
             let elems = match obj.get(name) {
-                Some(Value::Array(a)) => a.clone(),
-                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(a)) => a.as_slice(),
+                None | Some(Value::Null) => &[],
                 Some(other) => {
                     return Err(FaucetError::Transform(format!(
                         "cross_join: field `{name}` is {} rather than an array",
@@ -169,7 +187,7 @@ impl CompiledCrossJoin {
             OnEmpty::OneRow => {
                 for (_, e) in sets.iter_mut() {
                     if e.is_empty() {
-                        e.push(Value::Null);
+                        *e = &[Value::Null];
                     }
                 }
             }
@@ -177,7 +195,8 @@ impl CompiledCrossJoin {
 
         // Product-size guard (fail loud, never OOM). After `on_empty` every set
         // has len >= 1, so the product is always >= 1 (no zero-size case).
-        sets.iter()
+        let product = sets
+            .iter()
             .try_fold(1usize, |acc, (_, e)| acc.checked_mul(e.len()))
             .filter(|n| *n <= self.spec.max_product)
             .ok_or_else(|| {
@@ -187,6 +206,10 @@ impl CompiledCrossJoin {
                     self.spec.arrays, self.spec.max_product
                 ))
             })?;
+
+        if product > remaining {
+            return Err(page_limit_error());
+        }
 
         // Parent scalars carried onto every row.
         let mut parent = Map::new();
@@ -211,7 +234,7 @@ impl CompiledCrossJoin {
         for (name, elems) in &sets {
             let mut next = Vec::with_capacity(rows.len() * elems.len());
             for base in &rows {
-                for elem in elems {
+                for elem in *elems {
                     let mut row = base.clone();
                     merge_element(&mut row, name, elem, self.spec.prefix)?;
                     next.push(row);
@@ -272,6 +295,21 @@ mod tests {
             drop_arrays: true,
             max_product: DEFAULT_MAX_PRODUCT,
         }
+    }
+
+    #[test]
+    fn stage_caps_cumulative_output_and_counts_passthroughs() {
+        let mut spec = spec(&["a", "b"]);
+        spec.max_product = 3;
+        let stage = crate::stage::compile_stage(&spec.into_stage().unwrap()).unwrap();
+        let two = json!({"a": [1, 2], "b": [3]});
+        let skipped = json!({"a": [], "b": [3]});
+        let run = |page| crate::stage::apply_stages_to_page(page, std::slice::from_ref(&stage));
+        assert_eq!(run(vec![two.clone(), json!(0), skipped]).unwrap().len(), 3);
+        assert!(
+            matches!(run(vec![two.clone(), two]), Err(FaucetError::Transform(message)) if message.contains("page output exceeds max_product=3"))
+        );
+        assert!(run(vec![json!(0); 4]).is_err());
     }
 
     #[test]

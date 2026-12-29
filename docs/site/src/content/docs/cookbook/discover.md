@@ -47,7 +47,6 @@ matrix:
   # public.orders (table, ~1204 rows)
   #   columns: id integer, note string?, total number
   - id: public_orders-1f58f903
-    legacy_state_ids: [public_orders]
     source:
       config:
         query: SELECT * FROM "public"."orders"
@@ -57,7 +56,6 @@ matrix:
   # sales.leads (table, ~87 rows)
   #   columns: id integer, active boolean?
   - id: sales_leads-befd6242
-    legacy_state_ids: [sales_leads]
     source:
       config:
         query: SELECT * FROM "sales"."leads"
@@ -78,10 +76,11 @@ stable `-<hash>` of the full name (`public.orders` → `public_orders-1f58f903`)
 so a later dataset that sanitizes alike (`public/orders`) cannot rename it.
 
 Releases before this rule kept a sanitized name plain while no other dataset
-shared it (`public.orders` → `public_orders`). Where that old id differs, the
-row lists it under `legacy_state_ids`: while the row has no state of its own,
-its first run moves the bookmark stored under the old id to the new one. The
-same happens for rows that runtime fan-out (`fan_out: true`) generates.
+shared it (`public.orders` → `public_orders`). If you are migrating an older
+pipeline, check that the old bookmark belongs to the same dataset and state
+store before declaring `legacy_state_ids` on the new row. Review aliases in
+configs saved by older discovery releases before running them. Current
+discovery and runtime fan-out generate only the current row IDs.
 
 When the sink writes one fixed file — a `file` / `jsonl` / `csv` / single-file
 `parquet` path, or an `s3` / `gcs` / `azure-blob` sink with a fixed `path`
@@ -147,6 +146,16 @@ also carry a `matrix:`, and only one source may set `fan_out: true`. Pass `--sin
 routes to its own table. Any other source kind fails with a typed error
 naming the supported set. Library users can call `Source::discover()`
 directly — it returns the same `DatasetDescriptor` list.
+
+Generated row IDs include a digest of the dataset's name, kind, and routing
+patches. The ID stays stable when the listing changes around the dataset.
+Refresh exact selectors that target older generated IDs. Existing checkpoints
+under older generated IDs need an operator-reviewed migration before resuming,
+especially when a run appends to a destination.
+
+A clustered run verifies the generated row set again on claim or resume. If the
+selected dataset identities changed since admission, submit a fresh run.
+Exported YAML disables live fan-out and uses the explicit generated matrix.
 
 ## See also
 

@@ -171,6 +171,23 @@ fn parse_decimal(text: &str) -> Option<(bool, String, i64)> {
     Some((neg, digits, scale))
 }
 
+pub(crate) fn canonical_decimal(text: &str) -> Option<String> {
+    let (negative, digits, scale) = parse_decimal(text)?;
+    if digits.is_empty() {
+        return Some("n0".to_owned());
+    }
+    let significant = digits.trim_end_matches('0');
+    let exponent = (digits.len() - significant.len()) as i128 - i128::from(scale);
+    let sign = if negative { "-" } else { "" };
+    if let Ok(zeros) = usize::try_from(exponent)
+        && zeros.saturating_add(significant.len()) <= 20
+    {
+        Some(format!("n{sign}{significant}{:0<zeros$}", ""))
+    } else {
+        Some(format!("n{sign}{significant}e{exponent}"))
+    }
+}
+
 /// Positional text of `digits × 10^-scale`, keeping the scale's trailing
 /// zeros; `None` when it would be longer than [`MAX_DECIMAL_DIGITS`].
 fn render_decimal(negative: bool, digits: &str, scale: i64) -> Option<String> {
@@ -811,6 +828,58 @@ pub fn record_non_finite() {
 /// Non-finite values counted outside any installed counter, process-wide.
 pub fn unscoped_non_finite() -> u64 {
     UNSCOPED.load(Ordering::Relaxed)
+}
+
+/// Order a JSON number against an `f64` bound without rounding an integer
+/// operand above 2^53 through `f64` (CORE-86).
+#[cfg(feature = "contract")]
+pub(crate) fn cmp_number_to_bound(
+    n: &serde_json::Number,
+    bound: f64,
+) -> Option<std::cmp::Ordering> {
+    match integer_operand(n) {
+        Some(i) => cmp_int_to_f64(i, bound),
+        None => n.as_f64()?.partial_cmp(&bound),
+    }
+}
+
+#[cfg(any(feature = "quality", feature = "contract"))]
+pub(crate) fn cmp_int_to_f64(i: i128, bound: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if bound.is_nan() {
+        return None;
+    }
+    let floor = bound.floor();
+    if floor >= 1.0e20 {
+        return Some(Ordering::Less);
+    }
+    if floor <= -1.0e20 {
+        return Some(Ordering::Greater);
+    }
+    match i.cmp(&(floor as i128)) {
+        Ordering::Equal if bound > floor => Some(Ordering::Less),
+        other => Some(other),
+    }
+}
+
+#[cfg(any(feature = "quality", feature = "contract"))]
+fn integer_operand(n: &serde_json::Number) -> Option<i128> {
+    n.as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+}
+
+#[cfg(any(feature = "quality", feature = "contract"))]
+pub(crate) fn cmp_numbers(
+    a: &serde_json::Number,
+    b: &serde_json::Number,
+) -> Option<std::cmp::Ordering> {
+    match (integer_operand(a), integer_operand(b)) {
+        (Some(a), Some(b)) => Some(a.cmp(&b)),
+        (Some(a), None) => cmp_int_to_f64(a, b.as_f64()?),
+        (None, Some(b)) => cmp_int_to_f64(b, a.as_f64()?).map(std::cmp::Ordering::reverse),
+        (None, None) => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
 }
 
 #[cfg(test)]

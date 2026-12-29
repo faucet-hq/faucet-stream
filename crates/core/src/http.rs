@@ -603,6 +603,10 @@ impl reqwest::dns::Resolve for GuardedResolver {
     }
 }
 
+tokio::task_local! {
+    static WRAPPED_REDIRECTS: ();
+}
+
 /// reqwest's own redirect policy for a [`Client`]: follow a same-origin hop
 /// up to `max`, stop at a hop to another origin. [`Client::send`] follows that
 /// one with the credentials stripped; a request sent straight from a
@@ -613,7 +617,7 @@ fn same_origin_redirects(max: usize) -> reqwest::redirect::Policy {
             .previous()
             .last()
             .is_some_and(|prev| is_cross_origin(prev, attempt.url()));
-        if cross || attempt.previous().len() > max {
+        if WRAPPED_REDIRECTS.try_with(|()| ()).is_ok() || cross || attempt.previous().len() > max {
             attempt.stop()
         } else {
             attempt.follow()
@@ -846,7 +850,10 @@ impl Client {
             let method = current.method().clone();
             let url = current.url().clone();
             let headers = current.headers().clone();
-            let resp = match self.inner.execute(current).await {
+            let resp = match WRAPPED_REDIRECTS
+                .scope((), self.inner.execute(current))
+                .await
+            {
                 Ok(resp) => resp,
                 Err(e) => {
                     return Err(match metadata_refusal(&e) {
@@ -860,26 +867,27 @@ impl Client {
                 }
             };
             let status = resp.status();
-            if !status.is_redirection() || self.max_redirects == 0 {
+            if !matches!(
+                status,
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) || self.max_redirects == 0
+            {
                 return Ok(resp);
             }
             let Some(next_url) = resp
                 .headers()
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|loc| url.join(loc).ok())
+                .and_then(|loc| resp.url().join(loc).ok())
             else {
                 return Ok(resp);
             };
             let from = resp.url().clone();
-            // reqwest follows same-origin hops itself and stops only at the
-            // limit or on a body it cannot replay.
-            let same_origin = !is_cross_origin(&from, &next_url);
-            let rewritten = from != url && !matches!(method, Method::GET | Method::HEAD);
-            if (same_origin && template.is_none()) || (!same_origin && rewritten) {
-                return Ok(resp);
-            }
-            if same_origin || hops >= self.max_redirects {
+            if hops >= self.max_redirects {
                 return Err(FaucetError::HttpStatus {
                     status: status.as_u16(),
                     url: crate::util::redact_uri_credentials(url.as_str()),
@@ -2039,6 +2047,52 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn wrapped_redirects_count_same_and_cross_origin_hops_together() {
+        let end = serve(
+            Router::new()
+                .route(
+                    "/next/first",
+                    any(|| async { (AxStatus::FOUND, [("location", "last")]) }),
+                )
+                .route("/next/last", any(|| async { "done" })),
+        )
+        .await;
+        let next = format!("{end}/next/first");
+        let start = serve(
+            Router::new()
+                .route(
+                    "/start",
+                    any(|| async { (AxStatus::FOUND, [("location", "/second")]) }),
+                )
+                .route(
+                    "/second",
+                    any(move || async move { (AxStatus::FOUND, [("location", next)]) }),
+                ),
+        )
+        .await;
+        let url = format!("{start}/start");
+        let limited = Client::builder().max_redirects(2).build().unwrap();
+        let err = limited.send(limited.get(&url)).await.unwrap_err();
+        assert!(
+            matches!(err, FaucetError::HttpStatus { status: 302, body, .. } if body.contains("more than 2"))
+        );
+        let complete = Client::builder().max_redirects(3).build().unwrap();
+        assert_eq!(
+            complete
+                .send(complete.get(&url))
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "done"
+        );
+        let raw = limited.inner().get(&url).send().await.unwrap();
+        assert_eq!(raw.url().path(), "/second");
+        assert_eq!(raw.status(), StatusCode::FOUND);
     }
 
     #[tokio::test]

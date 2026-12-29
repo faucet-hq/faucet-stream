@@ -4,7 +4,7 @@
 //! `Explode` / `Custom`); the CLI uses this same type internally.
 
 use crate::error::FaucetError;
-use crate::observability::{Labels, instrumented_apply_stages};
+use crate::observability::{Labels, apply_stages_async};
 use crate::pipeline::StreamPage;
 use crate::stage::{CompiledStage, TransformStage, compile_stage};
 use crate::traits::Source;
@@ -17,7 +17,7 @@ use std::pin::Pin;
 
 /// Source decorator that applies a fixed list of compiled stages to every
 /// record. Emits `faucet_transform_*` metrics per page via
-/// [`instrumented_apply_stages`].
+/// [`crate::observability::instrumented_apply_stages`].
 ///
 /// # Example
 ///
@@ -36,7 +36,7 @@ use std::pin::Pin;
 /// ```
 pub struct TransformingSource {
     inner: Box<dyn Source>,
-    stages: Vec<CompiledStage>,
+    stages: std::sync::Arc<[CompiledStage]>,
     labels: Labels,
     /// Optional Arrow `RecordBatch → RecordBatch` form for each stage, parallel
     /// to `stages` (#375). `Some` only for columnar-capable stages (today the
@@ -44,7 +44,7 @@ pub struct TransformingSource {
     /// `None` for `Value`-only stages. When every entry is `Some` and the inner
     /// source is columnar, the whole chain runs on the columnar fast path.
     #[cfg(feature = "arrow")]
-    batch_fns: Vec<Option<crate::stage::PageFnBatchBox>>,
+    batch_fns: std::sync::Arc<[Option<crate::stage::PageFnBatchBox>]>,
     /// Rows in / out of the chain, for the run's row accounting (#879).
     row_accounts: Option<std::sync::Arc<crate::accounting::RowAccounts>>,
 }
@@ -80,10 +80,10 @@ impl TransformingSource {
             .collect();
         Ok(Self {
             inner,
-            stages: compiled,
+            stages: compiled.into(),
             labels,
             #[cfg(feature = "arrow")]
-            batch_fns,
+            batch_fns: batch_fns.into(),
             row_accounts: None,
         })
     }
@@ -112,9 +112,9 @@ impl TransformingSource {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             inner,
-            stages: compiled,
+            stages: compiled.into(),
             labels,
-            batch_fns,
+            batch_fns: batch_fns.into(),
             row_accounts: None,
         })
     }
@@ -137,7 +137,7 @@ impl Source for TransformingSource {
         ctx: &HashMap<String, Value>,
     ) -> Result<Vec<Value>, FaucetError> {
         let records = self.inner.fetch_with_context(ctx).await?;
-        instrumented_apply_stages(records, &self.stages, &self.labels)
+        apply_stages_async(records, &self.stages, &self.labels).await
     }
 
     async fn fetch_with_context_incremental(
@@ -145,7 +145,7 @@ impl Source for TransformingSource {
         ctx: &HashMap<String, Value>,
     ) -> Result<(Vec<Value>, Option<Value>), FaucetError> {
         let (records, bookmark) = self.inner.fetch_with_context_incremental(ctx).await?;
-        let transformed = instrumented_apply_stages(records, &self.stages, &self.labels)?;
+        let transformed = apply_stages_async(records, &self.stages, &self.labels).await?;
         Ok((transformed, bookmark))
     }
 
@@ -168,7 +168,7 @@ impl Source for TransformingSource {
                 // from a 1→N stage (explode) at that inner size.
                 let page_len = page.records.len();
                 let records = page.records;
-                let out = instrumented_apply_stages(records, &self.stages, &self.labels)?;
+                let out = apply_stages_async(records, &self.stages, &self.labels).await?;
                 if let Some(a) = &self.row_accounts {
                     a.add_transform(page_len, out.len());
                 }
@@ -231,19 +231,22 @@ impl Source for TransformingSource {
                 Label::new("row", SharedString::from(self.labels.row.to_string())),
             ];
             let mut pages = self.inner.stream_batches(ctx, batch_size);
+            let heavy = self.stages.iter().any(|stage| matches!(stage, CompiledStage::PageFn(_)));
             while let Some(page) = pages.next().await {
-                let crate::columnar::ColumnarPage { mut batch, bookmark } = page?;
+                let crate::columnar::ColumnarPage { batch, bookmark } = page?;
                 // Metric parity with the Value path (#636): the same
                 // `faucet_transform_records_{in,out}_total` counters, per page.
                 // A pure-projection kernel is 1→1, so in == out, but emitting
                 // both keeps a dashboard identical across the two paths.
                 let n_in = batch.num_rows();
-                for bf in self.batch_fns.iter().flatten() {
-                    batch = crate::stage::run_blocking(true, || bf(batch)).inspect_err(|_| {
-                        counter!("faucet_transform_errors_total", metric_labels.clone())
-                            .increment(1);
-                    })?;
-                }
+                let batch = if heavy {
+                    let batch_fns = self.batch_fns.clone();
+                    crate::stage::run_page_job(move || apply_columnar_stages(batch, &batch_fns)).await
+                } else {
+                    apply_columnar_stages(batch, &self.batch_fns)
+                }.inspect_err(|_| {
+                    counter!("faucet_transform_errors_total", metric_labels.clone()).increment(1);
+                })?;
                 counter!("faucet_transform_records_in_total", metric_labels.clone())
                     .increment(n_in as u64);
                 counter!("faucet_transform_records_out_total", metric_labels.clone())
@@ -279,6 +282,17 @@ impl Source for TransformingSource {
     crate::forward_source!(inner; except fetch_with_context, fetch_with_context_incremental,
         stream_pages, supports_columnar, stream_batches, fetch_all, fetch_all_incremental,
         native_output_formats, stream_native, range_digest, declared_columns);
+}
+
+#[cfg(feature = "arrow")]
+fn apply_columnar_stages(
+    batch: arrow::array::RecordBatch,
+    stages: &[Option<crate::stage::PageFnBatchBox>],
+) -> Result<arrow::array::RecordBatch, FaucetError> {
+    stages
+        .iter()
+        .flatten()
+        .try_fold(batch, |batch, stage| stage(batch))
 }
 
 fn is_filter(stage: &CompiledStage) -> bool {
@@ -350,13 +364,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_slow_page_transform_runs_inline_on_a_current_thread_runtime() {
+    async fn a_page_transform_runs_on_a_current_thread_runtime() {
         let src = slow_page_source();
         assert_eq!(
             src.fetch_with_context(&HashMap::new()).await.unwrap().len(),
             1
         );
         assert_eq!(crate::stage::run_blocking(true, || 7), 7);
+    }
+
+    #[tokio::test]
+    async fn timing_out_a_page_transform_does_not_wait_for_its_result() {
+        let (send, recv) = std::sync::mpsc::channel();
+        let release = std::sync::Mutex::new(recv);
+        let stage = TransformStage::PageFn(std::sync::Arc::new(move |records| {
+            let _ = release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(2));
+            Ok(records)
+        }));
+        let source =
+            TransformingSource::new(Box::new(OnePage), vec![stage], Labels::for_named("slow"))
+                .unwrap();
+        let context = HashMap::new();
+        let mut pages = source.stream_pages(&context, 10);
+        let result = tokio::time::timeout(std::time::Duration::from_millis(30), pages.next()).await;
+        drop(pages);
+        let _ = send.send(());
+        assert!(
+            result.is_err(),
+            "an unfinished transform must not publish a page"
+        );
     }
 
     /// A change-stream double with its own multi-table hooks (#731).

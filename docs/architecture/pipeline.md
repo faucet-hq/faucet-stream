@@ -88,8 +88,13 @@ of which preserves the checkpoint-ordering invariant:
   propagated write/flush/state error, or a cancellation all fall through to a
   best-effort final flush (DLQ first, then the main sink), so a buffered sink
   (Parquet footer, S3 multipart) commits what it has rather than orphaning the
-  file. The native byte loop leaves its load session unfinished on an error
-  instead, since it may hold a partly fed object.
+  file. The native byte loop leaves its load session unfinished on an error.
+  Native overwrite also skips publication on cancellation, including cancellation
+  during the final source poll. A successful overwrite publishes at the terminal
+  flush, including an empty replacement, then persists the last bookmark.
+  A leased matrix invocation that observes lease loss refuses new governed
+  writes, flushes and checkpoint writes. A backend request that was already
+  dispatched may still complete.
 - **Masking runs first, unconditionally**, before any sink, the DLQ, or a lineage
   sample observes the records. See [masking](./masking.md).
 

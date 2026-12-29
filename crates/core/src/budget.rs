@@ -690,20 +690,18 @@ impl BudgetSink {
             p.1 -= b;
             (r, b)
         };
+        let mut reservation = Reservation {
+            state: &self.state,
+            reserved: from_prepaid,
+        };
         let extra = (n - from_prepaid.0, bytes - from_prepaid.1);
         if extra != (0, 0)
             && let Err(e) = self.state.reserve(&self.spec, extra.0, extra.1).await
         {
-            self.state.settle(from_prepaid, (0, 0));
             return Err(self.reserve_failed(e));
         }
-        Ok((
-            Reservation {
-                state: &self.state,
-                reserved: (n, bytes),
-            },
-            bytes,
-        ))
+        reservation.reserved = (n, bytes);
+        Ok((reservation, bytes))
     }
 
     fn release_prepaid(&self) {
@@ -736,6 +734,12 @@ impl BudgetSink {
             self.release_prepaid();
         }
         r
+    }
+}
+
+impl Drop for BudgetSink {
+    fn drop(&mut self) {
+        self.release_prepaid();
     }
 }
 
@@ -840,11 +844,13 @@ impl Sink for BudgetSink {
         if let Err(e) = self.state.reserve(&self.spec, n, bytes).await {
             return Err(self.reserve_failed(e));
         }
-        if let Err(e) = self.inner.admit_page(records).await {
-            self.state.settle((n, bytes), (0, 0));
-            return Err(e);
-        }
-        *self.prepaid.lock().unwrap_or_else(|e| e.into_inner()) = (n, bytes);
+        let mut reservation = Reservation {
+            state: &self.state,
+            reserved: (n, bytes),
+        };
+        self.inner.admit_page(records).await?;
+        *self.prepaid.lock().unwrap_or_else(|e| e.into_inner()) =
+            std::mem::take(&mut reservation.reserved);
         Ok(())
     }
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {

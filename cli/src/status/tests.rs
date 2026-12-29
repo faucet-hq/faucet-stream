@@ -104,7 +104,7 @@ async fn warming_ok_and_failed_rows() {
 }
 
 #[tokio::test]
-async fn degraded_by_sla_dlq_drift_and_a_crashed_lease() {
+async fn degraded_by_sla_dlq_drift_and_a_stale_lease() {
     let dir = tempfile::tempdir().unwrap();
     let dlq = dir.path().join("dlq.jsonl");
     std::fs::write(
@@ -153,11 +153,13 @@ async fn degraded_by_sla_dlq_drift_and_a_crashed_lease() {
     assert_eq!(a.dlq.count, 1);
     assert_eq!(a.sla.len(), 2, "{:?}", a.sla);
     assert_eq!(a.rollback.undoable_runs, 2);
-    assert!(a.reasons.iter().any(|x| x.contains("crashed")));
+    assert!(a.reasons.iter().any(|x| x.contains("has a stale lease")));
     assert_eq!(r.exit_code, 1);
     let text = render::render(&r);
     assert!(
-        text.contains("DEGRADED") && text.contains("DLQ: 1 record"),
+        text.contains("DEGRADED")
+            && text.contains("DLQ: 1 record")
+            && text.contains("has a stale lease"),
         "{text}"
     );
     assert!(text.contains("rollback: 2 undoable"), "{text}");

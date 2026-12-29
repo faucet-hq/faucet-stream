@@ -7,6 +7,7 @@ use crate::cli::{StateArgs, StateCommand, StateLoadArgs, StateMutateArgs};
 use crate::config::PipelineConfig;
 use crate::error::{CliError, CliResult};
 use crate::pipeline_state::keys::KeyKind;
+use crate::pipeline_state::lease::{self, RunLease};
 use crate::pipeline_state::ops::{self, KeyEntry, Stores};
 use crate::pipeline_state::{PipelineTarget, cli_pipeline_name};
 use chrono::Utc;
@@ -145,20 +146,29 @@ pub async fn run(args: StateArgs) -> CliResult<()> {
 /// Write `bytes` to `path`, readable only by its owner on Unix.
 fn write_private(path: &Path, bytes: &[u8]) -> CliResult<()> {
     use std::io::Write as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
+    let parent_dir = std::fs::File::open(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    parent_dir.sync_all().map_err(|e| {
+        CliError::Config(format!(
+            "replaced export {}, but could not sync its directory: {e}",
+            path.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -313,9 +323,12 @@ fn marker_summary(e: &KeyEntry) -> String {
                 fmt(&o.last_failure)
             )
         }
-        KeyKind::Lease => match crate::pipeline_state::lease::RunLease::from_value(v.clone()) {
-            Some(l) if l.is_live(Utc::now()) => format!("run {} in flight", l.run_id),
-            Some(l) => format!("expired lease of run {}", l.run_id),
+        KeyKind::FanOut => "pending parent records".into(),
+        KeyKind::Lease => match RunLease::from_value(v.clone()) {
+            Some(l) if lease::is_active_key(&e.key.key, &l, Utc::now()) => {
+                format!("run {} in flight", l.run_id)
+            }
+            Some(l) => format!("stale lease of run {}", l.run_id),
             None => "unreadable".into(),
         },
         _ => compact(v),
@@ -518,10 +531,14 @@ mod tests {
         );
         assert!(marker_summary(&entry("p::r::__rollback__::x", json!({}))).contains("run x"));
         assert!(marker_summary(&entry("p::r::__status__", json!({}))).contains("never"));
+        let fan_out = faucet_core::StateKey::invocation("p", "r")
+            .with_suffix(faucet_core::KeySuffix::FanOut)
+            .render();
+        assert!(marker_summary(&entry(&fan_out, json!({}))).contains("pending parent records"));
         let live = json!({"run_id": "r", "pid": 1, "acquired_at": Utc::now(), "expires_at": Utc::now() + chrono::Duration::seconds(60)});
         assert!(marker_summary(&entry("p::r::__lease__", live)).contains("in flight"));
         let dead = json!({"run_id": "r", "pid": 1, "acquired_at": Utc::now(), "expires_at": Utc::now() - chrono::Duration::seconds(60)});
-        assert!(marker_summary(&entry("p::r::__lease__", dead)).contains("expired"));
+        assert!(marker_summary(&entry("p::r::__lease__", dead)).contains("stale lease"));
         assert!(marker_summary(&entry("p::r::__lease__", json!(1))).contains("unreadable"));
         assert!(marker_summary(&entry("p::__replication__", json!({"a": 1}))).contains("\"a\""));
         assert_eq!(compact(&json!("x".repeat(300))).chars().count(), 200);

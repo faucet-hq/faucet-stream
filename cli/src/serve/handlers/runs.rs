@@ -38,6 +38,7 @@ pub(crate) fn redact_record(rec: &mut RunRecord, actor: &AuthContext) {
     }
     // Kept only for a policy change's impact (#1051); never shown.
     rec.policy_projection = None;
+    rec.dynamic_rows_digest = None;
 }
 
 /// Why a tenant-scoped principal may not submit a config of its own: loading

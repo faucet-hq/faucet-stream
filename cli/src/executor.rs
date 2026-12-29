@@ -26,6 +26,8 @@ use crate::config::{DispatchOrder, ExecutionSpec, OnError};
 use crate::error::{CliError, CliResult};
 use crate::expand::{ExpandedNode, NodeRole};
 use crate::interpolate::interpolate_record;
+use crate::pipeline_state::lease::LeaseGuard;
+use crate::pipeline_state::markers::{OutcomeExtras, RunMarkers};
 use crate::registry::{build_sink, build_source};
 use crate::state::build_state_store;
 use async_trait::async_trait;
@@ -43,11 +45,50 @@ use tokio::sync::{Mutex, Semaphore};
 /// Captured fan-out records, keyed by node id. Records are held as `Arc<Value>`
 /// so the per-level snapshot and per-child-unit hand-off are pointer bumps, not
 /// deep clones of the JSON tree (#160).
-type CapturedRecords = Arc<Mutex<HashMap<String, Vec<Arc<Value>>>>>;
+type CapturedRecords = Arc<Captures>;
+
+mod handoff;
+
+#[derive(Clone)]
+struct CapturedParent {
+    record: Arc<Value>,
+    clock: Option<DateTime<FixedOffset>>,
+}
+
+#[derive(Default)]
+struct Captures {
+    rows: Mutex<HashMap<String, Vec<CapturedParent>>>,
+    pending: Mutex<Vec<handoff::Settlement>>,
+    cancel: CancellationToken,
+}
 
 /// Enumerated discovery dimensions (#501), keyed by discovery row id. Populated
 /// by discovery invocations, read when building the `for_each` cross-product.
-type DiscoveredDims = Arc<Mutex<HashMap<String, crate::discovery_matrix::Dim>>>;
+type DiscoveredDims = Arc<DiscoveryDimensions>;
+
+#[derive(Default)]
+struct DiscoveryDimensions {
+    dims: Mutex<HashMap<String, crate::discovery_matrix::Dim>>,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl DiscoveryDimensions {
+    fn reserve(&self, bytes: usize) -> CliResult<()> {
+        use crate::discovery_matrix::MAX_DISCOVERY_BYTES;
+        use std::sync::atomic::Ordering::Relaxed;
+        self.bytes
+            .try_update(Relaxed, Relaxed, |used| {
+                used.checked_add(bytes)
+                    .filter(|next| *next <= MAX_DISCOVERY_BYTES)
+            })
+            .map_err(|_| {
+                CliError::Config(format!(
+                    "fan_out discovery exceeds the run's {MAX_DISCOVERY_BYTES}-byte limit"
+                ))
+            })?;
+        Ok(())
+    }
+}
 
 /// Collected (list-valued) discovery dimensions (#531), keyed by discovery row
 /// id. A chained `discover:` row (`for_each:` + `collect: true`) populates one
@@ -174,6 +215,7 @@ fn check_feed_rows(nodes: &[ExpandedNode], opts: &ExecuteOptions) -> CliResult<(
 }
 
 /// Knobs passed to [`run_expanded`].
+#[derive(Clone)]
 pub struct ExecuteOptions {
     /// Store bookmarks bare instead of in the versioned envelope (#736): a
     /// `faucet serve --cluster` member that predates it is still live.
@@ -599,6 +641,7 @@ struct PipelineStats {
     bookmark: Option<Value>,
     /// The sink's dataset URI (credentials redacted), for the usage record.
     sink_dataset_uri: String,
+    deferred_overwrite: Option<DeferredOverwrite>,
 }
 
 /// Aggregate outcome of `run_expanded`.
@@ -797,10 +840,9 @@ async fn run_expanded_unredacted(
     // children (= are referenced by another node's `parent:`). Records are held
     // as `Arc<Value>` so the per-level snapshot clone and the per-child-unit
     // hand-off are pointer bumps, not deep clones of the JSON tree (#160).
-    let captured: CapturedRecords = Arc::new(Mutex::new(HashMap::new()));
     // Discovery dimensions (#501): value-sets enumerated by `discover:` rows,
     // read when a `for_each` row builds its cross-product.
-    let discovered: DiscoveredDims = Arc::new(Mutex::new(HashMap::new()));
+    let discovered: DiscoveredDims = Default::default();
     // Collected (list-valued) discovery dimensions (#531): per-tuple lists a
     // chained `discover:` row publishes, injected into a consuming row's tuples.
     let collected: CollectedDims = Arc::new(Mutex::new(HashMap::new()));
@@ -818,7 +860,11 @@ async fn run_expanded_unredacted(
     // timeout / shutdown) or a fresh one. Each level derives a child token so
     // an `on_error: stop` cancels only that level's invocations, while an
     // external cancel of the root propagates to every level (#146 H16).
-    let cancel = opts.cancel.clone().unwrap_or_default();
+    let cancel = opts.cancel.clone().unwrap_or_default().child_token();
+    let captured = Arc::new(Captures {
+        cancel: cancel.clone(),
+        ..Default::default()
+    });
     let opts = Arc::new(opts);
     let dlq_sinks: DlqSinkCache = Arc::default();
     let state_stores: StateStoreCache = Arc::default();
@@ -842,6 +888,27 @@ async fn run_expanded_unredacted(
     // Per-parent projection: what to keep from each captured record so the
     // fan-out buffer holds only the fields children reference (#160).
     let projections = build_projections(&nodes_by_id, &children_of);
+    let capture_specs: HashMap<_, _> = children_of
+        .iter()
+        .map(|(parent, children)| {
+            let mut children: Vec<_> = children
+                .iter()
+                .filter_map(|child| match &nodes_by_id[child].role {
+                    NodeRole::Child { parent_key, .. } => Some((child.clone(), parent_key.clone())),
+                    _ => None,
+                })
+                .collect();
+            children.sort();
+            (
+                parent.clone(),
+                Arc::new(handoff::CaptureSpec {
+                    children,
+                    projection: (*projections[parent]).clone(),
+                }),
+            )
+        })
+        .collect();
+    check_handoff_modes(&nodes_by_id, &children_of, &opts)?;
 
     // Sort node ids in their original BFS row order so the executor is
     // deterministic — important for `on_error: stop`, where the first failure
@@ -924,8 +991,8 @@ async fn run_expanded_unredacted(
         // (#789 CLI-06) — so a parent's buffer is released only once its last
         // child has been scheduled. Units hold their own `Arc<Value>` clones,
         // so releasing the map entry only drops the map's hold (#160).
-        let level_records: HashMap<String, Vec<Arc<Value>>> = {
-            let mut cap = captured.lock().await;
+        let level_records: HashMap<String, Vec<CapturedParent>> = {
+            let mut cap = captured.rows.lock().await;
             let mut snapshot = HashMap::new();
             for id in &ready {
                 let NodeRole::Child { parent_id, .. } = &nodes_by_id[id].role else {
@@ -945,6 +1012,7 @@ async fn run_expanded_unredacted(
         // Outcomes decided before anything runs: skipped rows and invocations
         // refused while building their unit (#789 CLI-52/CLI-142).
         let mut pre_outcomes: Vec<InvocationOutcome> = Vec::new();
+        let mut remaining_context_bytes = crate::discovery_matrix::MAX_DISCOVERY_BYTES;
         for id in &ready {
             let node = &nodes_by_id[id];
             // If a parent failed (and on_error=continue), the subtree is
@@ -1035,7 +1103,14 @@ async fn run_expanded_unredacted(
                     } else {
                         // Chained discovery (#531): fan out over the upstream
                         // dimensions, running the enumeration once per tuple.
-                        let resolved = match resolve_product_dims(dims, &discovered, id).await {
+                        let resolved = match resolve_product_dims(
+                            dims,
+                            &discovered,
+                            id,
+                            &mut remaining_context_bytes,
+                        )
+                        .await
+                        {
                             Ok(Some(r)) => r,
                             Ok(None) => {
                                 skipped_subtrees.insert(id.clone());
@@ -1080,7 +1155,14 @@ async fn run_expanded_unredacted(
                     // are guaranteed present: each dim is in this row's
                     // `depends_on`, so a skipped/failed dim already skipped this
                     // row above. The guard inside is defensive.
-                    let resolved = match resolve_product_dims(dims, &discovered, id).await {
+                    let resolved = match resolve_product_dims(
+                        dims,
+                        &discovered,
+                        id,
+                        &mut remaining_context_bytes,
+                    )
+                    .await
+                    {
                         Ok(Some(r)) => r,
                         Ok(None) => {
                             skipped_subtrees.insert(id.clone());
@@ -1096,20 +1178,33 @@ async fn run_expanded_unredacted(
                             continue;
                         }
                     };
-                    // Collected (list-valued) dimensions (#531) this row injects
-                    // into each tuple ctx. Guaranteed present (each is in
-                    // `depends_on`); a missing entry injects an empty list.
-                    let collected_dims: Vec<crate::discovery_matrix::CollectedDim> = {
-                        let cmap = collected.lock().await;
-                        collected_ids
-                            .iter()
-                            .filter_map(|cid| cmap.get(cid).cloned())
-                            .collect()
-                    };
+                    let collected = collected.lock().await;
+                    let mut row_units = Vec::new();
                     let uses_state = node.state.is_some() || opts.state_path_override.is_some();
                     let mut seen_keys: HashSet<String> = HashSet::new();
                     for mut ctx in crate::discovery_matrix::cartesian(&resolved) {
-                        crate::discovery_matrix::inject_collected(&mut ctx, &collected_dims);
+                        let injected = collected_ids.iter().try_for_each(|id| {
+                            let dim = collected.get(id).ok_or_else(|| {
+                                CliError::Config(format!(
+                                    "fan_out: collected row '{id}' did not publish a result"
+                                ))
+                            })?;
+                            crate::discovery_matrix::inject_collected_dim(
+                                &mut ctx,
+                                dim,
+                                &mut remaining_context_bytes,
+                            )
+                        });
+                        if let Err(error) = injected {
+                            pre_outcomes.push(synthetic_outcome(
+                                id,
+                                None,
+                                error.to_string(),
+                                classify_error(&error),
+                            ));
+                            row_units.clear();
+                            break;
+                        }
                         let suffix =
                             crate::discovery_matrix::tuple_state_key_suffix(&resolved, &ctx);
                         let state_key = opts
@@ -1129,7 +1224,7 @@ async fn run_expanded_unredacted(
                             ));
                             continue;
                         }
-                        units.push(Unit {
+                        row_units.push(Unit {
                             node: Arc::clone(&shared_nodes[&node.id]),
                             parent_record: None,
                             state_key,
@@ -1139,6 +1234,7 @@ async fn run_expanded_unredacted(
                             overwrite_run: None,
                         });
                     }
+                    units.extend(row_units);
                 }
                 NodeRole::Child {
                     parent_id,
@@ -1156,7 +1252,7 @@ async fn run_expanded_unredacted(
                     let uses_state = node.state.is_some() || opts.state_path_override.is_some();
                     let mut seen_keys: HashSet<String> = HashSet::new();
                     for record in &parent_records {
-                        let pk_value = resolve_parent_key(record, parent_key);
+                        let pk_value = resolve_parent_key(&record.record, parent_key);
                         let pk_string = pk_value
                             .as_ref()
                             .map(value_to_string_brief)
@@ -1234,8 +1330,33 @@ async fn run_expanded_unredacted(
         };
         // A group whose begin fails does not run; the error becomes its
         // members' outcome rather than aborting the whole run (#789 CLI-80).
-        let mut begin_failed: HashMap<usize, String> = HashMap::new();
+        let first_level_outcome = outcomes.len();
+        let mut overwrite_units = vec![Vec::new(); overwrite_groups.len()];
+        for unit in &units {
+            if let Some(&group) =
+                overwrite_task_group.get(&(unit.node.id.clone(), unit.parent_record_key.clone()))
+            {
+                overwrite_units[group].push(unit);
+            }
+        }
+        let mut overwrite_members = HashMap::new();
+        let mut begin_failed = HashMap::new();
+        let mut admission_failed = HashSet::new();
         for (gi, group) in overwrite_groups.iter().enumerate() {
+            match STATE_STORES
+                .scope(
+                    state_stores.clone(),
+                    Box::pin(admit_overwrite_group(&mut overwrite_units[gi], &opts)),
+                )
+                .await
+            {
+                Ok(members) => overwrite_members.extend(members),
+                Err(error) => {
+                    begin_failed.insert(gi, (error.to_string(), classify_error(&error)));
+                    admission_failed.insert(gi);
+                    continue;
+                }
+            }
             // Build a short-lived sink just for begin, then drop it (closing its
             // pool) before the invocations run — so it never contends with the
             // per-invocation sinks on a single-writer backend.
@@ -1248,7 +1369,10 @@ async fn run_expanded_unredacted(
             if let Err(e) = begun {
                 begin_failed.insert(
                     gi,
-                    format!("overwrite: preparing destination '{}': {e}", group.dest),
+                    (
+                        format!("overwrite: preparing destination '{}': {e}", group.dest),
+                        classify_error(&e),
+                    ),
                 );
             }
         }
@@ -1288,6 +1412,7 @@ async fn run_expanded_unredacted(
         let mut task_meta: HashMap<tokio::task::Id, (String, Option<String>)> = HashMap::new();
         let mut not_run: HashSet<String> = HashSet::new();
         // A task exists only while it holds a permit.
+        drop(overwrite_units);
         let mut pending: std::collections::VecDeque<Unit> = units.into();
         let mut stop_triggered = false;
         let mut aborted = false;
@@ -1363,7 +1488,7 @@ async fn run_expanded_unredacted(
                     if let Some(gi) = overwrite_task_group.get(&group_key) {
                         unit.overwrite_run = Some(overwrite_groups[*gi].run_token.clone());
                     }
-                    if let Some(err) = overwrite_task_group
+                    if let Some((err, kind)) = overwrite_task_group
                         .get(&group_key)
                         .and_then(|gi| begin_failed.get(gi))
                     {
@@ -1373,7 +1498,7 @@ async fn run_expanded_unredacted(
                             &unit.node.id,
                             unit.parent_record_key.clone(),
                             err.clone(),
-                            InvocationErrorKind::Other,
+                            *kind,
                         ));
                         continue;
                     }
@@ -1381,12 +1506,12 @@ async fn run_expanded_unredacted(
                     let captured = Arc::clone(&captured);
                     let discovered = Arc::clone(&discovered);
                     let collected = Arc::clone(&collected);
-                    let capture = projections.get(&unit.node.id).cloned();
+                    let capture = capture_specs.get(&unit.node.id).cloned();
                     let meta = group_key;
                     // #552: a unit whose destination is part of an executor-managed
                     // overwrite group runs with its per-invocation begin/commit/abort
                     // suppressed — the group's single lifecycle is driven here instead.
-                    let suppress_overwrite = overwrite_task_group.contains_key(&meta);
+                    let overwrite_member = overwrite_members.get(&meta).cloned();
                     // A *grouped* overwrite (>1 writer → one table) must stage; a solo
                     // one loads directly. Drives the bigquery `_overwrite_staging` flag.
                     let overwrite_grouped = overwrite_task_group
@@ -1417,7 +1542,7 @@ async fn run_expanded_unredacted(
                                                     &collected,
                                                     &opts2,
                                                     unit_cancel,
-                                                    suppress_overwrite,
+                                                    overwrite_member.as_deref(),
                                                     overwrite_grouped,
                                                 )
                                                 .await
@@ -1530,24 +1655,35 @@ async fn run_expanded_unredacted(
         // destination exactly as it was. This runs once per shared destination
         // across the whole fan-out, so every parent's rows are swapped in
         // together, atomically.
-        let level_cancelled = level_cancel.is_cancelled() || cancel.is_cancelled();
-        // Groups whose swap did not happen although members succeeded: their
-        // members are reported failed below, since the destination still holds
-        // the previous data (#789 CLI-55/CLI-80).
-        let mut unswapped: HashMap<usize, String> = HashMap::new();
+        let mut members_by_group = vec![Vec::new(); overwrite_groups.len()];
+        for (index, outcome) in outcomes.iter().enumerate().skip(first_level_outcome) {
+            let key = (outcome.row_id.clone(), outcome.parent_record_key.clone());
+            if let Some(member) = overwrite_members.remove(&key) {
+                let group = overwrite_task_group[&key];
+                members_by_group[group].push((index, member));
+            }
+        }
+        let mut unswapped = HashMap::new();
+        let mut published = HashSet::new();
         for (gi, group) in overwrite_groups.iter().enumerate() {
-            // `--limit` writes a sample: committing it would replace the whole
-            // destination with N rows (#789 CLI-05), so the staged sample is
-            // always discarded.
+            if admission_failed.contains(&gi) {
+                continue;
+            }
             if opts.limit.is_some() {
                 tracing::warn!(
                     dest = %group.dest,
-                    "--limit on a `write_mode: overwrite` row: the staged sample is discarded \
-                     and the destination is left unchanged"
+                    "--limit on a `write_mode: overwrite` row: the staged sample is discarded and the destination is left unchanged"
                 );
             }
-            let must_abort =
-                level_cancelled || failed_overwrite_groups.contains(&gi) || opts.limit.is_some();
+            let members = &members_by_group[gi];
+            let mut must_abort = level_cancel.is_cancelled()
+                || members.len() != group.members
+                || failed_overwrite_groups.contains(&gi)
+                || opts.limit.is_some();
+            if !must_abort && let Err(error) = recheck_overwrite_group(members).await {
+                must_abort = true;
+                unswapped.insert(gi, error.to_string());
+            }
             let mut cfg = group.cfg.clone();
             mark_overwrite_staging(&group.kind, &mut cfg, group.members > 1);
             let sink = match build_sink(&group.kind, cfg, &opts.auth).await {
@@ -1561,6 +1697,8 @@ async fn run_expanded_unredacted(
                     continue;
                 }
             };
+            let level_cancelled = level_cancel.is_cancelled();
+            must_abort |= level_cancelled || members.iter().any(|(_, member)| member.lease_lost());
             if must_abort {
                 if let Err(e) = sink.abort_overwrite().await {
                     tracing::warn!(
@@ -1590,6 +1728,10 @@ async fn run_expanded_unredacted(
                             group.dest
                         ),
                     );
+                } else if opts.limit.is_none() && !begin_failed.contains_key(&gi) {
+                    unswapped.entry(gi).or_insert_with(|| {
+                        format!("overwrite of '{}' discarded before publication", group.dest)
+                    });
                 }
             } else if let Err(e) = sink.commit_overwrite().await {
                 tracing::error!(error = %e, dest = %group.dest, "overwrite: commit failed");
@@ -1600,38 +1742,60 @@ async fn run_expanded_unredacted(
                         group.dest
                     ),
                 );
+            } else {
+                published.insert(gi);
             }
         }
-        if !unswapped.is_empty() {
-            for outcome in outcomes.iter_mut().filter(|o| o.error.is_none()) {
-                let key = (outcome.row_id.clone(), outcome.parent_record_key.clone());
-                let Some(msg) = overwrite_task_group
-                    .get(&key)
-                    .and_then(|gi| unswapped.get(gi))
-                else {
+        for (gi, members) in members_by_group.iter().enumerate() {
+            for (index, member) in members {
+                let outcome = &mut outcomes[*index];
+                if outcome.error.is_some() {
                     continue;
-                };
-                outcome.error = Some(msg.clone());
-                outcome.error_kind = Some(InvocationErrorKind::Other);
-                had_level_failure = true;
-                nodes_with_any_failure.insert(outcome.row_id.clone());
-                #[cfg(feature = "notify")]
-                if let Some(notifier) = &opts.notifier {
-                    crate::notify::dispatch(
-                        notifier,
-                        (
-                            opts.state_scope.namespace.clone(),
-                            opts.pipeline_name.clone(),
-                            outcome.row_id.clone(),
-                        ),
-                        vec![crate::notify::NotifyEvent::run_failure(
-                            opts.pipeline_name.clone(),
-                            outcome.row_id.clone(),
-                            "overwrite_aborted",
-                            msg.clone(),
-                        )],
-                    );
                 }
+                let mut error = unswapped.get(&gi).cloned();
+                if published.contains(&gi) {
+                    if let Some(rows) = outcome.metrics.as_mut().and_then(|m| m.rows.as_mut()) {
+                        rows.confirmed = rows.accepted;
+                    }
+                    if let Err(e) = member.settle_checkpoint(members).await {
+                        error = Some(format!(
+                            "overwrite: destination '{}' was published but checkpoint settlement failed: {e}",
+                            overwrite_groups[gi].dest,
+                        ));
+                    }
+                }
+                if !published.contains(&gi) {
+                    outcome.records_written = 0;
+                }
+                if let Some(msg) = error {
+                    outcome.error_kind = Some(InvocationErrorKind::Other);
+                    had_level_failure = true;
+                    nodes_with_any_failure.insert(outcome.row_id.clone());
+                    #[cfg(feature = "notify")]
+                    if let Some(notifier) = &opts.notifier {
+                        crate::notify::dispatch(
+                            notifier,
+                            (
+                                opts.state_scope.namespace.clone(),
+                                opts.pipeline_name.clone(),
+                                outcome.row_id.clone(),
+                            ),
+                            vec![crate::notify::NotifyEvent::run_failure(
+                                opts.pipeline_name.clone(),
+                                outcome.row_id.clone(),
+                                "overwrite_settlement",
+                                msg.clone(),
+                            )],
+                        );
+                    }
+                    outcome.error = Some(msg);
+                }
+            }
+        }
+        for members in members_by_group {
+            for (index, member) in members {
+                let member = Arc::into_inner(member).expect("all overwrite writers have joined");
+                member.finish(&outcomes[index], opts.limit.is_none()).await;
             }
         }
 
@@ -1667,9 +1831,106 @@ async fn run_expanded_unredacted(
         }
     }
 
+    finish_handoffs(&captured, &mut outcomes, remaining.is_empty()).await;
     Ok(RunSummary {
         invocations: outcomes,
     })
+}
+
+fn durable_handoff_store(node: &ExpandedNode, opts: &ExecuteOptions) -> bool {
+    match &node.state {
+        Some(state) => state.kind != "memory",
+        None => opts.state_path_override.is_some(),
+    }
+}
+
+fn handoff_source_refusal(caps: &faucet_core::Capabilities) -> Option<&'static str> {
+    if caps.consumes_destructively() {
+        Some("a source that acknowledges records as it reads")
+    } else if caps.read_side_effects()
+        && caps.replay_guarantee() == faucet_core::ReplayGuarantee::NonDeterministic
+    {
+        Some("a side-effecting source without deterministic replay")
+    } else {
+        None
+    }
+}
+
+fn check_handoff_modes(
+    nodes: &HashMap<String, ExpandedNode>,
+    children_of: &HashMap<String, Vec<String>>,
+    opts: &ExecuteOptions,
+) -> CliResult<()> {
+    if opts.dry_run || opts.limit.is_some() {
+        return Ok(());
+    }
+    let mut parents: Vec<_> = children_of.keys().collect();
+    parents.sort();
+    for id in parents {
+        // A parent missing from the node set is reported by the executor's
+        // deadlock guard; nothing hands off from it.
+        let Some(node) = nodes.get(id) else {
+            continue;
+        };
+        if !durable_handoff_store(node, opts) {
+            continue;
+        }
+        let reason = if opts.shard.is_some() {
+            Some("source sharding")
+        } else if opts.force_lease {
+            Some("forced lease takeover")
+        } else if opts.rollback.as_ref().is_some_and(|spec| spec.enabled) {
+            Some("run rollback")
+        } else if let Some(reason) = handoff_source_refusal(&crate::registry::source_capabilities(
+            &node.source.kind,
+            &node.source.config,
+        )) {
+            Some(reason)
+        } else if node.delivery_guarantee
+            == faucet_core::DeliveryGuarantee::EffectivelyOnce(
+                faucet_core::EffectivelyOnceMechanism::AtomicWatermark,
+            )
+        {
+            Some("an atomic sink watermark")
+        } else if crate::destination::is_overwrite(node) {
+            Some("an overwrite destination")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(CliError::Config(format!(
+                "matrix row '{id}': durable parent fan-out cannot run with {reason}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn finish_handoffs(captured: &Captures, outcomes: &mut [InvocationOutcome], complete: bool) {
+    let mut pending = std::mem::take(&mut *captured.pending.lock().await);
+    let mut settled = complete && outcomes.iter().all(|outcome| outcome.error.is_none());
+    while let Some(handoff) = pending.pop() {
+        let result = if handoff.lost().is_cancelled() {
+            Err(crate::pipeline_state::markers::RunMarkers::lease_lost_error(&handoff.row))
+        } else if settled && !captured.cancel.is_cancelled() {
+            handoff
+                .settle(&captured.cancel)
+                .await
+                .map_err(CliError::from)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
+            settled = false;
+            if let Some(outcome) = outcomes.iter_mut().find(|outcome| {
+                outcome.row_id == handoff.row && outcome.parent_record_key == handoff.parent_key
+            }) {
+                outcome.error_kind = Some(classify_error(&error));
+                outcome.error = Some(error.to_string());
+            }
+        }
+        handoff.release().await;
+    }
 }
 
 const STOPPED_BEFORE_START: &str =
@@ -1680,7 +1941,7 @@ const CANCELLED_BEFORE_START: &str = "skipped: the run was cancelled before this
 /// record. Built by the level loop, consumed by [`run_unit`].
 struct Unit {
     node: Arc<ExpandedNode>,
-    parent_record: Option<Arc<Value>>,
+    parent_record: Option<CapturedParent>,
     state_key: String,
     parent_record_key: Option<String>,
     /// Per-tuple interpolation context for a discovery-driven `for_each` row
@@ -1703,26 +1964,24 @@ async fn resolve_product_dims(
     dims: &[String],
     discovered: &DiscoveredDims,
     id: &str,
+    remaining: &mut usize,
 ) -> CliResult<Option<Vec<crate::discovery_matrix::Dim>>> {
-    let resolved: Vec<crate::discovery_matrix::Dim> = {
-        let dim_map = discovered.lock().await;
-        let mut v = Vec::with_capacity(dims.len());
-        for d in dims {
-            match dim_map.get(d) {
-                Some(dim) => v.push(dim.clone()),
-                None => {
-                    tracing::warn!(row = %id, dimension = %d, "for_each dimension unavailable — row skipped");
-                    return Ok(None);
-                }
-            }
-        }
-        v
-    };
-    let size = crate::discovery_matrix::product_size(&resolved);
-    if size == 0 {
+    let dim_map = discovered.dims.lock().await;
+    let mut resolved = Vec::with_capacity(dims.len());
+    for dim in dims {
+        let Some(values) = dim_map.get(dim) else {
+            tracing::warn!(row = %id, dimension = %dim, "for_each dimension unavailable — row skipped");
+            return Ok(None);
+        };
+        resolved.push(values);
+    }
+    if resolved.is_empty() || resolved.iter().any(|dim| dim.values.is_empty()) {
         tracing::info!(row = %id, "for_each cross-product is empty — row skipped");
         return Ok(None);
     }
+    let size = resolved
+        .iter()
+        .fold(1usize, |size, dim| size.saturating_mul(dim.values.len()));
     if size > crate::discovery_matrix::MAX_MATRIX_PRODUCT {
         return Err(CliError::Config(format!(
             "matrix row '{id}': for_each cross-product is {size} invocations, over the limit of \
@@ -1730,7 +1989,17 @@ async fn resolve_product_dims(
             crate::discovery_matrix::MAX_MATRIX_PRODUCT
         )));
     }
-    Ok(Some(resolved))
+    let mut bytes_needed = 0usize;
+    for dim in &resolved {
+        let bytes = dim.values.iter().fold(0usize, |bytes, value| {
+            bytes
+                .saturating_add(crate::discovery_matrix::value_bytes(value))
+                .saturating_add(dim.id.len() + dim.alias.len())
+        });
+        bytes_needed = bytes_needed.saturating_add(bytes.saturating_mul(size / dim.values.len()));
+    }
+    crate::discovery_matrix::reserve_context_bytes(remaining, bytes_needed)?;
+    Ok(Some(resolved.into_iter().cloned().collect()))
 }
 
 /// Refuse a run whose overwrite swaps would replace a destination with only
@@ -1786,6 +2055,141 @@ struct OverwriteGroup {
     /// every member's sink config, so the begin, writer and commit instances
     /// of this run share one staging target that no concurrent run touches.
     run_token: String,
+}
+
+type OverwriteMemberKey = (String, Option<String>);
+type OverwriteMembers = Vec<(OverwriteMemberKey, Arc<OverwriteMember>)>;
+
+struct DeferredOverwrite {
+    store: Arc<dyn StateStore>,
+    key: String,
+    bookmark: Option<Value>,
+    retain: Option<usize>,
+}
+
+struct OverwriteMember {
+    run_id: String,
+    base: String,
+    legacy: Vec<String>,
+    markers: RunMarkers,
+    aliases: Vec<LeaseGuard>,
+    deferred: std::sync::OnceLock<DeferredOverwrite>,
+}
+
+impl OverwriteMember {
+    fn lease_lost(&self) -> bool {
+        self.markers
+            .lease_lost()
+            .is_some_and(|lost| lost.is_cancelled())
+            || self.aliases.iter().any(|lease| lease.lost().is_cancelled())
+    }
+
+    async fn settle_checkpoint(&self, members: &[(usize, Arc<Self>)]) -> CliResult<()> {
+        if members.iter().any(|(_, member)| member.lease_lost()) {
+            return Err(RunMarkers::lease_lost_error(&self.base));
+        }
+        if let Some(deferred) = self.deferred.get() {
+            if let Some(bookmark) = &deferred.bookmark {
+                deferred.store.put(&deferred.key, bookmark).await?;
+            }
+            if let Some(retain) = deferred.retain {
+                crate::rollback::finish_boxed(deferred.store.as_ref(), &deferred.key, retain).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish(self, outcome: &InvocationOutcome, record: bool) {
+        let record = record
+            && !self.lease_lost()
+            && outcome.error_kind != Some(InvocationErrorKind::Skipped);
+        let metrics = outcome.metrics.as_ref();
+        self.markers
+            .finish(
+                self.base,
+                self.run_id,
+                match &outcome.error {
+                    Some(error) => Err(("Overwrite".into(), error.clone())),
+                    None => Ok(outcome.records_written as u64),
+                },
+                metrics.map_or(0, |m| m.duration_ms),
+                record,
+                OutcomeExtras {
+                    batches: metrics.and_then(|m| m.batches),
+                    lag: metrics.and_then(|m| m.source_lag),
+                },
+            )
+            .await;
+        for lease in self.aliases {
+            lease.release().await;
+        }
+    }
+}
+
+async fn admit_overwrite_group(
+    units: &mut [&Unit],
+    opts: &ExecuteOptions,
+) -> CliResult<OverwriteMembers> {
+    units.sort_unstable_by(|a, b| a.state_key.cmp(&b.state_key));
+    let mut members = Vec::with_capacity(units.len());
+    for unit in units {
+        let run_id = uuid::Uuid::now_v7().to_string();
+        let owner = format!("overwrite-{run_id}");
+        let store = durable_run_store(&unit.node, opts).await?;
+        let mut legacy = unit.legacy_state_keys.clone();
+        legacy.retain(|key| *key != unit.state_key);
+        legacy.sort_unstable();
+        legacy.dedup();
+        let mut keys = legacy.clone();
+        keys.push(unit.state_key.clone());
+        keys.sort_unstable();
+        let mut aliases = Vec::new();
+        let mut markers = RunMarkers::default();
+        if let Some(store) = store {
+            for key in keys {
+                if key == unit.state_key {
+                    markers =
+                        RunMarkers::begin(Some(store.clone()), &key, &owner, true, false).await?;
+                } else {
+                    aliases.push(
+                        crate::pipeline_state::lease::require(store.clone(), &key, &owner, false)
+                            .await?,
+                    );
+                }
+            }
+            check_rollback_scopes(store.as_ref(), &unit.state_key, &legacy).await?;
+        }
+        let member = Arc::new(OverwriteMember {
+            run_id,
+            base: unit.state_key.clone(),
+            legacy,
+            markers,
+            aliases,
+            deferred: Default::default(),
+        });
+        members.push((
+            (unit.node.id.clone(), unit.parent_record_key.clone()),
+            member,
+        ));
+    }
+    for (_, member) in &members {
+        if member.lease_lost() {
+            return Err(RunMarkers::lease_lost_error(&member.base));
+        }
+    }
+    Ok(members)
+}
+
+async fn recheck_overwrite_group(members: &[(usize, Arc<OverwriteMember>)]) -> CliResult<()> {
+    for (_, member) in members {
+        if member.lease_lost() {
+            return Err(RunMarkers::lease_lost_error(&member.base));
+        }
+        if let Some(store) = &member.markers.store {
+            check_rollback_scopes(store.as_ref(), &member.base, &member.legacy).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Join a sink config to an overwrite run (see [`OverwriteGroup::run_token`]).
@@ -1942,19 +2346,27 @@ fn describe_sink_dest(kind: &str, cfg: &Value) -> String {
 /// grouped by their *actual* destination (a `${parent.*}`-templated table yields
 /// a distinct destination per parent, and stays a single-member group).
 fn resolved_sink_destination(unit: &Unit, opts: &ExecuteOptions) -> CliResult<Value> {
+    let clock = unit
+        .parent_record
+        .as_ref()
+        .and_then(|parent| parent.clock)
+        .unwrap_or(opts.clock);
     let mut sink_cfg = unit.node.sink.config.clone();
     inject_singer_defaults(
         &unit.node,
         &opts.pipeline_name,
         opts.run_id.as_deref(),
-        opts.clock,
+        clock,
         &mut sink_cfg,
     );
-    resolve_now_inplace(&mut sink_cfg, opts.clock)?;
+    resolve_now_inplace(&mut sink_cfg, clock)?;
     let mut ctx: HashMap<String, Value> = HashMap::new();
-    if let (Some(record), NodeRole::Child { parent_id, .. }) =
-        (unit.parent_record.as_deref(), &unit.node.role)
-    {
+    if let (Some(record), NodeRole::Child { parent_id, .. }) = (
+        unit.parent_record
+            .as_ref()
+            .map(|parent| parent.record.as_ref()),
+        &unit.node.role,
+    ) {
         ctx.insert(parent_id.clone(), record.clone());
     }
     if let Some(pc) = unit.product_ctx.as_ref() {
@@ -2094,13 +2506,13 @@ async fn plan_overwrite_units(
 #[allow(clippy::too_many_arguments)]
 async fn run_unit(
     unit: &Unit,
-    capture: Option<Arc<Projection>>,
+    capture: Option<Arc<handoff::CaptureSpec>>,
     captured: &CapturedRecords,
     discovered: &DiscoveredDims,
     collected: &CollectedDims,
     opts: &ExecuteOptions,
     cancel: CancellationToken,
-    suppress_overwrite: bool,
+    overwrite_member: Option<&OverwriteMember>,
     overwrite_grouped: bool,
 ) -> InvocationOutcome {
     // A group member carries the group's overwrite run token.
@@ -2145,73 +2557,278 @@ async fn run_unit(
     // The invocation's own run id and usage meter (#704) are created here, not
     // inside `run_one_invocation`, so a failed invocation still gets a usage
     // record: what it read and wrote before failing cost something too.
-    let run_id = uuid::Uuid::now_v7().to_string();
+    let run_id = overwrite_member.map_or_else(
+        || uuid::Uuid::now_v7().to_string(),
+        |member| member.run_id.clone(),
+    );
     let observers = RunObservers::default();
     let meter = Arc::clone(&observers.meter);
     // Run lease + run-outcome marker (#732 / #735): what `faucet status`
     // reports and what `faucet state` refuses to change under a live run.
     let cancel_seen = cancel.clone();
-    let (markers, refused) = match crate::pipeline_state::markers::RunMarkers::begin(
-        markers_store(node, opts).await,
-        &unit.state_key,
-        &run_id,
-        true,
-        opts.force_lease,
-    )
-    .await
-    {
-        Ok(m) => (m, None),
-        Err(e) => (Default::default(), Some(e)),
+    let fence_rollback = matches!(node.role, NodeRole::Root);
+    let lease_base = opts.shard.as_ref().map(|shard| {
+        faucet_core::StateKey::from_rendered(&unit.state_key)
+            .with_shard(shard.id.as_str())
+            .render()
+    });
+    let markers = if overwrite_member.is_some() {
+        Ok(RunMarkers::default())
+    } else {
+        match markers_store(node, opts).await {
+            Ok(store) => {
+                async {
+                    if opts.force_lease
+                        && let Some(store) = store.as_ref()
+                    {
+                        handoff::Journal::new(Arc::clone(store), &unit.state_key)
+                            .load(None)
+                            .await?;
+                    }
+                    if opts.force_lease
+                        && fence_rollback
+                        && let Some(store) = store.as_ref()
+                    {
+                        check_rollback_scopes(
+                            store.as_ref(),
+                            &unit.state_key,
+                            &unit.legacy_state_keys,
+                        )
+                        .await?;
+                    }
+                    crate::pipeline_state::markers::RunMarkers::begin(
+                        store,
+                        lease_base.as_deref().unwrap_or(&unit.state_key),
+                        &run_id,
+                        true,
+                        opts.force_lease,
+                    )
+                    .await
+                }
+                .await
+            }
+            Err(error) => Err(error),
+        }
     };
-    if let (Some(store), None) = (markers.store.as_ref(), refused.as_ref()) {
-        adopt_legacy_state(store.as_ref(), &unit.state_key, &unit.legacy_state_keys).await;
-    }
-    let lease_lost = markers.lease_lost();
-    let result = match refused {
-        Some(e) => Err(e),
-        None => {
-            let run_cancel = cancel.child_token();
-            let _watch = markers.stop_on_lease_loss(&run_cancel);
-            let result = boxed_run_one_invocation(
+    let (mut markers, refused) = match markers {
+        Ok(markers) => {
+            let refusal = async {
+                if overwrite_member.is_some_and(OverwriteMember::lease_lost) {
+                    return Err(RunMarkers::lease_lost_error(&unit.state_key));
+                }
+                let active = overwrite_member.map_or(&markers, |m| &m.markers);
+                if let Some(store) = active.store.as_ref() {
+                    if fence_rollback {
+                        let lost = active.lease_lost().ok_or_else(|| {
+                            CliError::StateBusy(format!(
+                                "rollback admission: could not lease '{}'",
+                                unit.state_key
+                            ))
+                        })?;
+                        check_rollback_scopes(
+                            store.as_ref(),
+                            &unit.state_key,
+                            &unit.legacy_state_keys,
+                        )
+                        .await?;
+                        if lost.is_cancelled() {
+                            return Err(
+                                crate::pipeline_state::markers::RunMarkers::lease_lost_error(
+                                    &unit.state_key,
+                                ),
+                            );
+                        }
+                    }
+                    if opts.limit.is_none() && opts.shard.is_none() {
+                        adopt_legacy_state(
+                            store.as_ref(),
+                            &unit.state_key,
+                            &unit.legacy_state_keys,
+                        )
+                        .await?;
+                    }
+                } else if fence_rollback
+                    && !opts.dry_run
+                    && let Some(store) = durable_run_store(node, opts).await?
+                {
+                    check_rollback_scopes(store.as_ref(), &unit.state_key, &unit.legacy_state_keys)
+                        .await?;
+                }
+                Ok::<(), CliError>(())
+            }
+            .await
+            .err();
+            (markers, refusal)
+        }
+        Err(error) => (Default::default(), Some(error)),
+    };
+    let lease_lost = overwrite_member
+        .map_or(&markers, |m| &m.markers)
+        .lease_lost();
+    let input_clock = unit.parent_record.as_ref().and_then(|parent| parent.clock);
+    let mut capture_clock = input_clock;
+    let mut adjusted_opts;
+    let opts = if let Some(clock) = input_clock {
+        adjusted_opts = opts.clone();
+        adjusted_opts.clock = clock;
+        &adjusted_opts
+    } else {
+        opts
+    };
+    let mut result = async {
+        if let Some(error) = refused {
+            return Err(error);
+        }
+        let run_cancel = cancel.child_token();
+        let active = overwrite_member.map_or(&markers, |m| &m.markers);
+        let _watch = active.stop_on_lease_loss(&run_cancel);
+        let state = match (&active.store, &lease_lost) {
+            (Some(store), Some(lost)) => Some(Arc::new(LeaseCheckedStateStore {
+                inner: Arc::clone(store),
+                lost: lost.clone(),
+            }) as Arc<dyn StateStore>),
+            _ => active.store.clone(),
+        };
+        let journal = state
+            .as_ref()
+            .filter(|_| {
+                !opts.dry_run
+                    && opts.limit.is_none()
+                    && opts.shard.is_none()
+                    && durable_handoff_store(node, opts)
+            })
+            .map(|store| handoff::Journal::new(Arc::clone(store), &unit.state_key));
+        let held = match (&journal, &capture) {
+            (Some(journal), Some(_)) => {
+                journal.check_backend()?;
+                if lease_lost.is_none() {
+                    return Err(CliError::StateBusy(format!(
+                        "fan-out handoff requires the lease for '{}'",
+                        unit.state_key
+                    )));
+                }
+                if let (Some(hook), Some(spec)) = (&opts.state_scope.on_key, &node.state) {
+                    hook(spec, &handoff::key(&unit.state_key));
+                }
+                Some(Arc::new(handoff::HeldBookmark::default()))
+            }
+            _ => None,
+        };
+        let recovered = if let Some(journal) = &journal {
+            journal.load(capture.as_deref()).await?
+        } else {
+            None
+        };
+        let (mut result, published) = if let Some((pending, raw)) = recovered {
+            capture_clock = Some(pending.clock);
+            let stats = PipelineStats {
+                run_id: run_id.clone(),
+                records_written: 0,
+                records_read: None,
+                dlq_count: 0,
+                bookmark: None,
+                sink_dataset_uri: String::new(),
+                deferred_overwrite: None,
+            };
+            (Ok((Vec::new(), stats)), Some((pending, raw)))
+        } else {
+            let invocation = boxed_run_one_invocation(
                 node,
-                unit.parent_record.as_deref(),
+                unit.parent_record
+                    .as_ref()
+                    .map(|parent| parent.record.as_ref()),
                 unit.product_ctx.as_ref(),
                 &unit.state_key,
-                capture,
+                capture
+                    .as_ref()
+                    .map(|spec| Arc::new(spec.projection.clone())),
                 opts,
-                run_cancel,
-                suppress_overwrite,
+                run_cancel.clone(),
+                overwrite_member.is_some(),
                 overwrite_grouped,
                 run_id.clone(),
                 observers.clone(),
-                markers.store.clone(),
+                state.clone(),
+                held.clone(),
+            );
+            let result =
+                faucet_core::pipeline::with_lease_loss(lease_lost.clone(), invocation).await;
+            let (mut records, stats) = result?;
+            let published = match (&journal, &capture, &held) {
+                (Some(journal), Some(spec), Some(held)) if !run_cancel.is_cancelled() => {
+                    capture_clock = Some(opts.clock);
+                    Some(
+                        journal
+                            .publish(
+                                (**spec).clone(),
+                                &run_id,
+                                opts.clock,
+                                held,
+                                std::mem::take(&mut records),
+                            )
+                            .await?,
+                    )
+                }
+                _ => None,
+            };
+            (Ok((records, stats)), published)
+        };
+        if lease_lost
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(
+                crate::pipeline_state::markers::RunMarkers::lease_lost_error(&unit.state_key),
+            );
+        }
+        if let (Some(journal), Some((mut pending, raw))) = (journal, published) {
+            let watcher = markers.stop_on_lease_loss(&captured.cancel);
+            let lease = markers.take_lease().ok_or_else(|| {
+                CliError::StateBusy(format!(
+                    "fan-out handoff lost the lease for '{}'",
+                    unit.state_key
+                ))
+            })?;
+            if let Ok((records, _)) = &mut result {
+                *records = std::mem::take(&mut pending.records);
+            }
+            captured.pending.lock().await.push(handoff::Settlement::new(
+                (node.id.clone(), unit.parent_record_key.clone()),
+                journal,
+                pending,
+                raw,
+                lease,
+                watcher,
+            ));
+        }
+        result
+    }
+    .await;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if let Some(member) = overwrite_member {
+        if let Ok((_, stats)) = &mut result
+            && let Some(deferred) = stats.deferred_overwrite.take()
+        {
+            let _ = member.deferred.set(deferred);
+        }
+    } else {
+        markers
+            .finish(
+                unit.state_key.clone(),
+                run_id.clone(),
+                match &result {
+                    Ok((_, stats)) => Ok(stats.records_written as u64),
+                    Err(e) => Err((crate::pipeline_state::markers::error_kind(e), e.to_string())),
+                },
+                duration_ms,
+                !cancel_seen.is_cancelled() && opts.limit.is_none() && opts.shard.is_none(),
+                crate::pipeline_state::markers::OutcomeExtras {
+                    batches: observers.batch_outcomes(),
+                    lag: observers.lag.last(),
+                },
             )
             .await;
-            match lease_lost.as_ref().filter(|l| l.is_cancelled()) {
-                Some(_) if result.is_ok() => Err(
-                    crate::pipeline_state::markers::RunMarkers::lease_lost_error(&unit.state_key),
-                ),
-                _ => result,
-            }
-        }
-    };
-    let duration_ms = started.elapsed().as_millis() as u64;
-    markers
-        .finish(
-            unit.state_key.clone(),
-            run_id.clone(),
-            match &result {
-                Ok((_, stats)) => Ok(stats.records_written as u64),
-                Err(e) => Err((crate::pipeline_state::markers::error_kind(e), e.to_string())),
-            },
-            duration_ms,
-            !cancel_seen.is_cancelled(),
-            crate::pipeline_state::markers::OutcomeExtras {
-                batches: observers.batch_outcomes(),
-                lag: observers.lag.last(),
-            },
-        )
-        .await;
+    }
     let row_id = node.id.clone();
     let parent_record_key = unit.parent_record_key.clone();
     let usage = build_usage_record(
@@ -2251,13 +2868,17 @@ async fn run_unit(
         Ok((records, stats)) => {
             if needs_capture {
                 captured
+                    .rows
                     .lock()
                     .await
                     .entry(row_id.clone())
                     .or_default()
                     // Move each record into an `Arc` once here; downstream
                     // per-level / per-unit hand-offs then clone only the pointer.
-                    .extend(records.into_iter().map(Arc::new));
+                    .extend(records.into_iter().map(|record| CapturedParent {
+                        record: Arc::new(record),
+                        clock: capture_clock,
+                    }));
             }
             InvocationOutcome {
                 row_id,
@@ -2387,6 +3008,7 @@ fn boxed_run_one_invocation<'a>(
     run_id: String,
     observers: RunObservers,
     prebuilt_state: Option<Arc<dyn StateStore>>,
+    held_bookmark: Option<Arc<handoff::HeldBookmark>>,
 ) -> futures::future::BoxFuture<'a, CliResult<(Vec<Value>, PipelineStats)>> {
     Box::pin(run_one_invocation(
         node,
@@ -2401,6 +3023,7 @@ fn boxed_run_one_invocation<'a>(
         run_id,
         observers,
         prebuilt_state,
+        held_bookmark,
     ))
 }
 
@@ -2440,31 +3063,53 @@ impl From<&str> for StateKeyBase {
     }
 }
 
-/// Move a bookmark an earlier key scheme or a renamed row left behind to `key`,
-/// when `key` holds none (#882). A failure leaves both keys as they were.
-async fn adopt_legacy_state(store: &dyn StateStore, key: &str, legacy: &[String]) {
-    if let Err(e) = faucet_core::migrate_state_key(store, key, legacy).await {
-        tracing::warn!(key, error = %e, "state key migration skipped");
+async fn adopt_legacy_state(store: &dyn StateStore, key: &str, legacy: &[String]) -> CliResult<()> {
+    faucet_core::migrate_state_key(store, key, legacy).await?;
+    Ok(())
+}
+
+async fn check_rollback_scopes(
+    store: &dyn StateStore,
+    scope: &str,
+    legacy: &[String],
+) -> CliResult<()> {
+    crate::rollback::refuse_pending(store, scope, None).await?;
+    for alias in legacy.iter().filter(|key| *key != scope) {
+        crate::rollback::refuse_pending(store, alias, None).await?;
+    }
+    Ok(())
+}
+
+async fn durable_run_store(
+    node: &ExpandedNode,
+    opts: &ExecuteOptions,
+) -> CliResult<Option<Arc<dyn StateStore>>> {
+    if opts.state_path_override.is_some()
+        || node
+            .state
+            .as_ref()
+            .is_some_and(|spec| spec.kind != "memory")
+    {
+        build_state_for_node(node, opts.state_path_override.as_deref()).await
+    } else {
+        Ok(None)
     }
 }
 
 fn markers_store<'a>(
     node: &'a ExpandedNode,
     opts: &'a ExecuteOptions,
-) -> futures::future::BoxFuture<'a, Option<Arc<dyn StateStore>>> {
+) -> futures::future::BoxFuture<'a, CliResult<Option<Arc<dyn StateStore>>>> {
     Box::pin(async move {
         let durable = opts.state_path_override.is_some()
             || node.state.as_ref().is_some_and(|s| s.kind != "memory");
-        if !durable || opts.dry_run || opts.limit.is_some() || opts.shard.is_some() {
-            return None;
+        if !durable
+            || opts.dry_run
+            || (opts.limit.is_some() && !matches!(node.role, NodeRole::Root))
+        {
+            return Ok(None);
         }
-        match build_state_for_node(node, opts.state_path_override.as_deref()).await {
-            Ok(store) => store,
-            Err(e) => {
-                tracing::warn!(row = %node.id, error = %e, "run markers skipped: state store unavailable");
-                None
-            }
-        }
+        build_state_for_node(node, opts.state_path_override.as_deref()).await
     })
 }
 
@@ -2523,7 +3168,11 @@ async fn run_discovery(
                     page = pages.next() => page,
                 };
                 let Some(page) = page else { break };
-                acc.push(&page?.records);
+                acc.try_push(
+                    &page?.records,
+                    crate::discovery_matrix::MAX_MATRIX_PRODUCT,
+                    |bytes| discovered.reserve(bytes),
+                )?;
             }
         }
         let records = acc.records();
@@ -2552,8 +3201,13 @@ async fn run_discovery(
         if collect {
             // Publish one list per upstream tuple, keyed by the tuple, so a
             // consuming `Product` row injects the whole list into one request.
-            let pc = product_ctx.cloned().unwrap_or_default();
-            let key = crate::discovery_matrix::collected_tuple_key(dims, &pc);
+            let empty = HashMap::new();
+            let key =
+                crate::discovery_matrix::collected_tuple_key(dims, product_ctx.unwrap_or(&empty));
+            discovered.reserve(
+                key.len()
+                    .saturating_add(std::mem::size_of::<(String, Vec<Value>)>()),
+            )?;
             let mut cmap = collected.lock().await;
             let entry = cmap.entry(node.id.clone()).or_insert_with(|| {
                 crate::discovery_matrix::CollectedDim {
@@ -2565,7 +3219,7 @@ async fn run_discovery(
             });
             entry.by_tuple.insert(key, values);
         } else {
-            discovered.lock().await.insert(
+            discovered.dims.lock().await.insert(
                 node.id.clone(),
                 crate::discovery_matrix::Dim {
                     id: node.id.clone(),
@@ -2724,7 +3378,7 @@ fn resolve_parent_key(record: &Value, parent_key: &str) -> Option<Value> {
 /// What to keep from each of a parent's records when capturing for fan-out.
 /// Projecting to only the fields children reference bounds orchestrator memory
 /// at O(referenced-fields × N) instead of O(full-record × N) (#160).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Projection {
     /// Keep the whole record — a child referenced `${parent}` (the entire record)
     /// or used an empty `parent_key`, so nothing can be safely dropped.
@@ -2996,6 +3650,7 @@ async fn run_one_invocation(
     run_id: String,
     observers: RunObservers,
     prebuilt_state: Option<Arc<dyn StateStore>>,
+    held_bookmark: Option<Arc<handoff::HeldBookmark>>,
 ) -> CliResult<(Vec<Value>, PipelineStats)> {
     // Observability identity for this invocation — created by the caller
     // (`run_unit`), reused by both the Pipeline builder and the transform
@@ -3181,6 +3836,14 @@ async fn run_one_invocation(
         ));
     }
 
+    if held_bookmark.is_some()
+        && let Some(reason) = handoff_source_refusal(&source.capabilities())
+    {
+        return Err(CliError::Config(format!(
+            "matrix row '{row_id}': durable parent fan-out cannot run with {reason}"
+        )));
+    }
+
     // Catalog identity (#279): read the dataset URIs off the *raw* connectors,
     // before any wrapper is layered on.
     #[cfg(feature = "catalog")]
@@ -3203,6 +3866,16 @@ async fn run_one_invocation(
             ctx: sql_binds,
         })
     };
+    if capture.is_some()
+        && !opts.dry_run
+        && node.sink.kind == "kafka"
+        && sink_cfg.get("key_path").is_some_and(|path| !path.is_null())
+        && sink_cfg.get("on_key_error").and_then(Value::as_str) == Some("skip")
+    {
+        return Err(CliError::Config(
+            "fan-out parent Kafka sink cannot use on_key_error: skip with key_path; use fail so child row identities stay known".into(),
+        ));
+    }
     let raw_sink: Box<dyn Sink> = if opts.dry_run {
         Box::new(CountingSink::new())
     } else {
@@ -3211,6 +3884,15 @@ async fn run_one_invocation(
     let sink_dataset_uri = faucet_core::redact_uri_credentials(&raw_sink.dataset_uri());
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sink: Box<dyn Sink> = raw_sink;
+    if held_bookmark.is_some()
+        && (sink.is_overwrite()
+            || (node.delivery == faucet_core::DeliveryMode::ExactlyOnce
+                && sink.supports_idempotent_writes()))
+    {
+        return Err(CliError::Config(format!(
+            "matrix row '{row_id}': durable parent fan-out requires a sink without an overwrite or independent commit watermark"
+        )));
+    }
 
     // ── Lineage: sampling wrappers (only for requested facets) ───────────────
     // `in_sample` taps the source's pre-transform records (input schema /
@@ -3379,6 +4061,34 @@ async fn run_one_invocation(
             );
         }
     }
+    let state = if let (Some(held), Some(store)) = (held_bookmark, state.as_ref()) {
+        if source.state_key().is_some() {
+            faucet_core::migrate_state_key(
+                store.as_ref(),
+                &effective_state_key,
+                &source.legacy_state_keys(),
+            )
+            .await?;
+        }
+        held.hold(store.get(&effective_state_key).await?).await;
+        Some(held as Arc<dyn StateStore>)
+    } else {
+        state
+    };
+    let overwrite_checkpoint = (suppress_overwrite && opts.limit.is_none())
+        .then(|| {
+            let retain = rollback_finish.as_ref().map(|(_, _, retain)| *retain);
+            let store = state.as_ref()?;
+            (source.state_key().is_some() || retain.is_some()).then(|| {
+                (
+                    store.clone(),
+                    effective_state_key.clone(),
+                    retain,
+                    source.state_key().is_some(),
+                )
+            })
+        })
+        .flatten();
     let source: Box<dyn Source> = if state.is_some() && source.state_key().is_some() {
         Box::new(StateKeyOverride {
             inner: source,
@@ -3656,7 +4366,8 @@ async fn run_one_invocation(
         _ => result,
     };
 
-    if let Some((store, key, retain)) = &rollback_finish
+    if !suppress_overwrite
+        && let Some((store, key, retain)) = &rollback_finish
         && result.is_ok()
         && !cancel.is_cancelled()
     {
@@ -4050,6 +4761,14 @@ async fn run_one_invocation(
             .unwrap_or(0),
         bookmark: result.bookmark.clone(),
         sink_dataset_uri,
+        deferred_overwrite: overwrite_checkpoint.map(|(store, key, retain, resumable)| {
+            DeferredOverwrite {
+                store,
+                key,
+                bookmark: if resumable { result.bookmark } else { None },
+                retain,
+            }
+        }),
     };
 
     let captured = if capture.is_some() {
@@ -4087,15 +4806,11 @@ async fn build_state_for_node(
             .map(|p| p.display().to_string())
             .unwrap_or_default()
     );
-    let mut map = cache.lock().await;
-    if let Some(store) = map.get(&key) {
-        return Ok(Some(Arc::clone(store)));
-    }
-    let store = build_state_uncached(node, state_path_override).await?;
-    if let Some(store) = &store {
-        map.insert(key, Arc::clone(store));
-    }
-    Ok(store)
+    let cell = cache.lock().await.entry(key).or_default().clone();
+    let store = cell
+        .get_or_try_init(|| build_state_uncached(node, state_path_override))
+        .await?;
+    Ok(store.clone())
 }
 
 async fn build_state_uncached(
@@ -4107,7 +4822,15 @@ async fn build_state_uncached(
         (None, Some(path)) => Ok(Some(state_from_override(path))),
         (Some(spec), Some(path)) => {
             if spec.kind == "file" {
-                Ok(Some(state_from_override(path)))
+                let mut spec = spec.clone();
+                if let Some(config) = spec.config.as_object_mut() {
+                    config.insert(
+                        "path".into(),
+                        serde_json::to_value(path)
+                            .map_err(|e| CliError::Config(format!("invalid --state-path: {e}")))?,
+                    );
+                }
+                Ok(Some(build_state_store(&spec).await?))
             } else {
                 tracing::warn!(
                     state = %spec.kind,
@@ -4189,7 +4912,8 @@ type DlqSinkCache = Arc<Mutex<HashMap<String, Arc<dyn Sink>>>>;
 
 /// State stores shared by every invocation of one `run_expanded`, keyed by
 /// backend kind + config (#789 CLI-99).
-type StateStoreCache = Arc<Mutex<HashMap<String, Arc<dyn StateStore>>>>;
+type StateStoreCell = Arc<tokio::sync::OnceCell<Option<Arc<dyn StateStore>>>>;
+type StateStoreCache = Arc<Mutex<HashMap<String, StateStoreCell>>>;
 
 tokio::task_local! {
     static DLQ_SINKS: DlqSinkCache;
@@ -4612,6 +5336,79 @@ mod xml_body_tests {
 
 // ── Adapter sinks/sources ───────────────────────────────────────────────────
 
+pub(crate) struct LeaseCheckedStateStore {
+    pub(crate) inner: Arc<dyn StateStore>,
+    pub(crate) lost: CancellationToken,
+}
+
+impl LeaseCheckedStateStore {
+    fn check(&self) -> Result<(), FaucetError> {
+        if self.lost.is_cancelled() {
+            return Err(FaucetError::State(
+                "run lease was lost before the state mutation".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StateStore for LeaseCheckedStateStore {
+    async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+        self.inner.get(key).await
+    }
+
+    async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+        self.check()?;
+        self.inner.put(key, value).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+        self.check()?;
+        self.inner.delete(key).await
+    }
+
+    fn supports_list(&self) -> bool {
+        self.inner.supports_list()
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
+        self.inner.list(prefix).await
+    }
+
+    fn supports_compare_and_put(&self) -> bool {
+        self.inner.supports_compare_and_put()
+    }
+
+    async fn compare_and_put(
+        &self,
+        key: &str,
+        expected: Option<&Value>,
+        value: &Value,
+    ) -> Result<bool, FaucetError> {
+        self.check()?;
+        self.inner.compare_and_put(key, expected, value).await
+    }
+
+    fn supports_compare_and_delete(&self) -> bool {
+        self.inner.supports_compare_and_delete()
+    }
+
+    async fn compare_and_delete(&self, key: &str, expected: &Value) -> Result<bool, FaucetError> {
+        self.check()?;
+        self.inner.compare_and_delete(key, expected).await
+    }
+
+    fn supports_atomic_batch(&self) -> bool {
+        self.inner.supports_atomic_batch()
+    }
+
+    async fn put_batch(&self, entries: &[(String, Value)]) -> Result<(), FaucetError> {
+        self.check()?;
+        self.inner.put_batch(entries).await
+    }
+}
+
 /// Wraps a [`StateStore`] so reads pass through but writes/deletes are dropped.
 ///
 /// Attached under `--dry-run` / `--limit`: those modes swap in counting /
@@ -4835,21 +5632,50 @@ impl CapturingSink {
             .map_or(len, |left| left.load(Ordering::Relaxed).min(len))
     }
 
-    /// Record the leading rows of the page the sink reports as landed
-    /// (accepted or coalesced), within the cap. Rows a sink declined by its
-    /// config (`max_records`, `on_key_error: skip`) never reached the
-    /// destination, so no child fans out over them.
-    async fn capture(&self, records: &[Value], take: usize, report: &faucet_core::WriteReport) {
-        let n = take
-            .min(report.accepted + report.coalesced)
-            .min(records.len());
-        let mut buf = self.captured.lock().await;
-        buf.extend(
+    /// Record the leading `take` rows of the page for the children when the
+    /// sink represented them all. When it represented fewer, the rows it
+    /// wrote are known only if it says its skipped rows are the page's last
+    /// ones (an output cap); otherwise children could fan out over a row that
+    /// never landed, so the page fails.
+    async fn capture(
+        &self,
+        records: &[Value],
+        take: usize,
+        represented: usize,
+        trailing_skips: bool,
+    ) -> Result<(), FaucetError> {
+        if represented == 0 {
+            return Ok(());
+        }
+        if represented < take && !trailing_skips {
+            return Err(FaucetError::Sink(format!(
+                "fan-out parent sink '{}' reported {represented} of {take} rows without identifying them",
+                self.inner.connector_name()
+            )));
+        }
+        self.captured.lock().await.extend(
             records
                 .iter()
-                .take(n)
-                .map(|r| project_record(r, &self.projection)),
+                .take(take.min(represented))
+                .map(|record| project_record(record, &self.projection)),
         );
+        Ok(())
+    }
+
+    /// [`Self::capture`] for a sink's [`WriteReport`](faucet_core::WriteReport).
+    async fn capture_report(
+        &self,
+        records: &[Value],
+        take: usize,
+        report: &faucet_core::WriteReport,
+    ) -> Result<(), FaucetError> {
+        self.capture(
+            records,
+            take,
+            report.accepted.saturating_add(report.coalesced),
+            report.skips_are_trailing(),
+        )
+        .await
     }
 
     fn wrap(
@@ -4889,7 +5715,7 @@ impl Sink for CapturingSink {
         let take = self.within_cap(records.len());
         self.admit(take).await?;
         let report = self.inner.write_batch_reported(records).await?;
-        self.capture(records, take, &report).await;
+        self.capture_report(records, take, &report).await?;
         Ok(report)
     }
 
@@ -4900,23 +5726,15 @@ impl Sink for CapturingSink {
         let take = self.within_cap(page.len());
         self.admit(take).await?;
         let report = self.inner.write_governed(page).await?;
-        self.capture(page.records(), take, &report).await;
+        self.capture_report(page.records(), take, &report).await?;
         Ok(report)
     }
 
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
-        self.admit(self.within_cap(records.len())).await?;
+        let take = self.within_cap(records.len());
+        self.admit(take).await?;
         let written = self.inner.write_batch(records).await?;
-        // Capture only what actually landed (LimitedSink may have dropped some),
-        // projected to the fields children reference (#160).
-        let n = written.min(records.len());
-        let mut buf = self.captured.lock().await;
-        buf.extend(
-            records
-                .iter()
-                .take(n)
-                .map(|r| project_record(r, &self.projection)),
-        );
+        self.capture(records, take, written, false).await?;
         Ok(written)
     }
     // The per-row path: only rows the inner sink accepted are captured for
@@ -4946,19 +5764,13 @@ impl Sink for CapturingSink {
         scope: &str,
         token: &str,
     ) -> Result<usize, FaucetError> {
-        self.admit(self.within_cap(records.len())).await?;
+        let take = self.within_cap(records.len());
+        self.admit(take).await?;
         let written = self
             .inner
             .write_batch_idempotent(records, scope, token)
             .await?;
-        let n = written.min(records.len());
-        let mut buf = self.captured.lock().await;
-        buf.extend(
-            records
-                .iter()
-                .take(n)
-                .map(|r| project_record(r, &self.projection)),
-        );
+        self.capture(records, take, written, false).await?;
         Ok(written)
     }
     #[allow(deprecated)] // drives the 1.x lifecycle hook until faucet-core 2.0 (RFC 0014)
@@ -4974,7 +5786,7 @@ impl Sink for CapturingSink {
             .inner
             .write_batch_idempotent_reported(records, scope, token)
             .await?;
-        self.capture(records, take, &report).await;
+        self.capture_report(records, take, &report).await?;
         Ok(report)
     }
 }
@@ -5204,6 +6016,24 @@ impl ExecuteOptions {
 #[allow(deprecated)] // the tests drive the 1.x lifecycle hooks directly (RFC 0014)
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn durable_handoff_requires_replay_for_sources_with_read_side_effects() {
+        let plain = faucet_core::Capabilities::plain_source();
+        assert!(super::handoff_source_refusal(&plain).is_none());
+
+        let listener = plain.to_builder().read_side_effects(true).build();
+        assert_eq!(
+            super::handoff_source_refusal(&listener),
+            Some("a side-effecting source without deterministic replay")
+        );
+
+        let destructive = listener.to_builder().consumes_destructively(true).build();
+        assert_eq!(
+            super::handoff_source_refusal(&destructive),
+            Some("a source that acknowledges records as it reads")
+        );
+    }
+
     use super::*;
     use faucet_conformance::forwarding::{
         HookSink, HookSource, assert_sink_forwards_every_hook, assert_source_forwards_every_hook,
@@ -5703,9 +6533,9 @@ mod tests {
     #[tokio::test]
     async fn resolve_product_dims_skips_unavailable_and_rejects_oversized() {
         // An unavailable upstream dimension → `Ok(None)` (the row is skipped).
-        let empty: DiscoveredDims =
-            std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
-        let skipped = resolve_product_dims(&["missing".to_string()], &empty, "row")
+        let empty: DiscoveredDims = Default::default();
+        let mut remaining = usize::MAX;
+        let skipped = resolve_product_dims(&["missing".to_string()], &empty, "row", &mut remaining)
             .await
             .unwrap();
         assert!(skipped.is_none());
@@ -5716,14 +6546,19 @@ mod tests {
             alias: id.to_string(),
             values: (0..n).map(|i| json!(i)).collect(),
         };
-        let dd: DiscoveredDims =
-            std::sync::Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::from([
-                ("a".to_string(), dim("a", 101)),
-                ("b".to_string(), dim("b", 100)),
-            ])));
-        let err = resolve_product_dims(&["a".to_string(), "b".to_string()], &dd, "row")
-            .await
-            .unwrap_err();
+        let dd: DiscoveredDims = Default::default();
+        dd.dims.lock().await.extend([
+            ("a".to_string(), dim("a", 101)),
+            ("b".to_string(), dim("b", 100)),
+        ]);
+        let err = resolve_product_dims(
+            &["a".to_string(), "b".to_string()],
+            &dd,
+            "row",
+            &mut remaining,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, CliError::Config(m) if m.contains("over the limit")));
     }
 
@@ -6068,7 +6903,10 @@ mod tests {
         let opts = exec_opts("t");
         let mk = |node: &ExpandedNode, pid: &str, id: i64| Unit {
             node: std::sync::Arc::new(node.clone()),
-            parent_record: Some(std::sync::Arc::new(json!({ "id": id }))),
+            parent_record: Some(CapturedParent {
+                record: Arc::new(json!({ "id": id })),
+                clock: None,
+            }),
             state_key: format!("t::c::{pid}"),
             parent_record_key: Some(pid.to_string()),
             product_ctx: None,
@@ -6148,6 +6986,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn child_fanout_overwrite_confirms_rows_after_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite:{}", dir.path().join("ow.db").display());
+        seed_table(&db_url).await;
+        std::fs::write(dir.path().join("parents.csv"), "id\n1\n").unwrap();
+        std::fs::write(dir.path().join("child_1.csv"), "id,v\n1,A\n").unwrap();
+
+        let yaml = overwrite_fanout_yaml(dir.path(), &db_url);
+        let summary = run_yaml(&yaml, &dir.path().join("ow.yaml")).await;
+        assert!(!summary.had_failures(), "{summary:?}");
+        let child = summary
+            .invocations
+            .iter()
+            .find(|o| o.row_id == "c")
+            .unwrap();
+        let rows = child.metrics.as_ref().unwrap().rows.unwrap();
+        assert_eq!((rows.accepted, rows.confirmed), (1, 1));
+        assert_eq!(read_table_vs(&db_url).await, ["A"]);
+    }
+
+    #[tokio::test]
     async fn child_fanout_overwrite_aborts_on_failure_leaving_destination_intact() {
         let dir = tempfile::tempdir().unwrap();
         let db_url = format!("sqlite:{}", dir.path().join("ow.db").display());
@@ -6172,6 +7031,12 @@ mod tests {
             .collect();
         assert_eq!(children.len(), 2, "{summary:?}");
         assert!(children.iter().all(|o| o.error.is_some()), "{children:?}");
+        let staged = children
+            .iter()
+            .filter_map(|o| o.metrics.as_ref()?.rows)
+            .find(|rows| rows.accepted > 0)
+            .unwrap();
+        assert_eq!((staged.accepted, staged.confirmed), (1, 0));
         assert!(
             children.iter().any(|o| o
                 .error
@@ -6290,6 +7155,7 @@ mod tests {
             "size".to_string(),
             RunObservers::default(),
             None,
+            None,
         );
         let size = std::mem::size_of_val(&fut);
         drop(fut);
@@ -6318,7 +7184,7 @@ mod tests {
             &collected,
             &o,
             CancellationToken::new(),
-            false,
+            None,
             false,
         );
         let unit_size = std::mem::size_of_val(&run_unit_fut);
@@ -6731,6 +7597,7 @@ matrix:
             )
             .await;
             let values = discovered
+                .dims
                 .lock()
                 .await
                 .values()
@@ -7951,6 +8818,19 @@ matrix:
     }
 
     #[tokio::test]
+    async fn the_state_store_refuses_mutations_after_observed_lease_loss() {
+        let store = LeaseCheckedStateStore {
+            inner: Arc::new(faucet_core::MemoryStateStore::new()),
+            lost: CancellationToken::new(),
+        };
+        store.put("p::r", &json!(1)).await.unwrap();
+        store.lost.cancel();
+        assert!(store.put("p::r", &json!(2)).await.is_err());
+        assert!(store.delete("p::r").await.is_err());
+        assert_eq!(store.get("p::r").await.unwrap(), Some(json!(1)));
+    }
+
+    #[tokio::test]
     async fn read_only_state_store_drops_writes_keeps_reads() {
         // #321 H1: reads pass through; put/delete are dropped so a preview never
         // mutates the durable bookmark.
@@ -8156,6 +9036,35 @@ matrix:
             })
             .await;
         assert!(!Arc::ptr_eq(&m1, &m2));
+    }
+
+    #[tokio::test]
+    async fn state_path_override_preserves_encryption_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original");
+        let override_path = temp.path().join("override");
+        let node = stub_node(Some(crate::config::StateStoreSpec {
+            kind: "file".into(),
+            config: json!({"path": original, "encryption": {"key": "synthetic-test-key"}}),
+        }));
+        let result = build_state_for_node(&node, Some(&override_path)).await;
+        #[cfg(feature = "encryption")]
+        {
+            let store = result.unwrap().unwrap();
+            store
+                .put("p::r", &json!({"bookmark": "private-sample"}))
+                .await
+                .unwrap();
+            let plain = faucet_core::FileStateStore::new(&override_path);
+            assert!(plain.get("p::r").await.is_err());
+            assert_eq!(
+                store.get("p::r").await.unwrap(),
+                Some(json!({"bookmark": "private-sample"}))
+            );
+        }
+        #[cfg(not(feature = "encryption"))]
+        assert!(result.err().unwrap().to_string().contains("encryption"));
+        assert!(!original.exists());
     }
 
     #[tokio::test]
@@ -8452,6 +9361,151 @@ matrix:
         assert_eq!(*captured.lock().await, vec![json!({"id": 7})]);
     }
 
+    /// A durable parent fan-out refuses every mode that could hand off rows
+    /// a restart cannot replay or a commit it cannot settle, naming the mode.
+    #[cfg(all(feature = "source-sqlite", feature = "sink-file"))]
+    #[test]
+    fn durable_fan_out_refuses_unsafe_modes_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = |write_mode: &str| {
+            format!(
+                r#"version: 1
+name: handoff
+pipeline:
+  sources:
+    rows: {{ type: sqlite, config: {{ database_url: "sqlite::memory:", query: "SELECT 1 AS id" }} }}
+  sinks:
+    parent: {{ type: file, config: {{ path: "{dir}/parent.jsonl"{write_mode} }} }}
+    kids: {{ type: file, config: {{ path: "{dir}/kid-${{parent.id}}.jsonl" }} }}
+  state: {{ type: file, config: {{ path: "{dir}/state" }} }}
+matrix:
+  - id: parent
+    source: {{ ref: rows }}
+    sink: {{ ref: parent }}
+  - id: kid
+    parent: parent
+    parent_key: id
+    source: {{ ref: rows }}
+    sink: {{ ref: kids }}
+"#,
+                dir = dir.path().display(),
+            )
+        };
+        let graph = |write_mode: &str| {
+            let cfg = crate::config::PipelineConfig::from_text(
+                &yaml(write_mode),
+                std::path::Path::new("handoff.yaml"),
+            )
+            .unwrap();
+            let nodes: HashMap<String, ExpandedNode> = crate::expand::expand(&cfg)
+                .unwrap()
+                .into_iter()
+                .map(|node| (node.id.clone(), node))
+                .collect();
+            let children_of: HashMap<String, Vec<String>> =
+                [("parent".to_string(), vec!["kid".to_string()])].into();
+            (nodes, children_of)
+        };
+        let refusal = |nodes: &HashMap<String, ExpandedNode>,
+                       children: &HashMap<String, Vec<String>>,
+                       opts: &ExecuteOptions| {
+            check_handoff_modes(nodes, children, opts)
+                .unwrap_err()
+                .to_string()
+        };
+
+        let (nodes, children) = graph("");
+        check_handoff_modes(&nodes, &children, &ExecuteOptions::for_tests("handoff")).unwrap();
+        let mut sharded = ExecuteOptions::for_tests("handoff");
+        sharded.shard = Some(faucet_core::ShardSpec::whole());
+        assert!(refusal(&nodes, &children, &sharded).contains("source sharding"));
+        let mut rolled_back = ExecuteOptions::for_tests("handoff");
+        rolled_back.rollback = Some(crate::rollback::RollbackSpec::default());
+        assert!(refusal(&nodes, &children, &rolled_back).contains("run rollback"));
+        // A preview never hands off, so it is never refused.
+        let mut limited = ExecuteOptions::for_tests("handoff");
+        limited.limit = Some(1);
+        limited.shard = Some(faucet_core::ShardSpec::whole());
+        check_handoff_modes(&nodes, &children, &limited).unwrap();
+
+        let (nodes, children) = graph(", write_mode: overwrite");
+        let err = refusal(&nodes, &children, &ExecuteOptions::for_tests("handoff"));
+        assert!(
+            err.contains("matrix row 'parent': durable parent fan-out cannot run with an overwrite destination"),
+            "{err}"
+        );
+    }
+
+    /// A sink that says its skipped rows are the page's last ones (an output
+    /// cap) fans out over exactly the leading rows it wrote.
+    #[tokio::test]
+    async fn fan_out_captures_the_leading_rows_of_a_trailing_skip() {
+        struct Capped;
+        #[async_trait]
+        impl Sink for Capped {
+            async fn write_batch(&self, _: &[Value]) -> Result<usize, FaucetError> {
+                Ok(1)
+            }
+            async fn write_batch_reported(
+                &self,
+                _: &[Value],
+            ) -> Result<faucet_core::WriteReport, FaucetError> {
+                Ok(faucet_core::WriteReport::accepted(1)
+                    .with_skipped(1)
+                    .with_trailing_skips())
+            }
+        }
+
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let sink = CapturingSink::wrap(
+            Box::new(Capped),
+            Arc::clone(&held),
+            Arc::new(Projection::Full),
+        );
+        let page = [json!({"id": "written"}), json!({"id": "past-cap"})];
+        let report = sink.write_batch_reported(&page).await.unwrap();
+        assert_eq!(report.accepted, 1);
+        assert_eq!(*held.lock().await, vec![json!({"id": "written"})]);
+    }
+
+    #[tokio::test]
+    async fn fan_out_refuses_ambiguous_mixed_skips_without_capturing_a_prefix() {
+        struct Skipping;
+        #[async_trait]
+        impl Sink for Skipping {
+            async fn write_batch(&self, _: &[Value]) -> Result<usize, FaucetError> {
+                Ok(1)
+            }
+            async fn write_batch_reported(
+                &self,
+                _: &[Value],
+            ) -> Result<faucet_core::WriteReport, FaucetError> {
+                Ok(faucet_core::WriteReport::accepted(1).with_skipped(1))
+            }
+        }
+
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let sink = CapturingSink::wrap(
+            Box::new(Skipping),
+            Arc::clone(&held),
+            Arc::new(Projection::Full),
+        );
+        let page = [json!({"id": "skipped"}), json!({"id": "written"})];
+        let error = sink.write_batch_reported(&page).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("reported 1 of 2 rows without identifying them"),
+            "{error}"
+        );
+        let governed = faucet_core::Governance::default()
+            .govern(page.to_vec(), &sink)
+            .await
+            .unwrap();
+        assert!(sink.write_governed(&governed.page).await.is_err());
+        assert!(held.lock().await.is_empty());
+    }
+
     #[tokio::test]
     async fn the_capture_skips_rows_past_the_limit_on_the_per_row_path() {
         struct Plain;
@@ -8632,7 +9686,10 @@ matrix:
         let opts = exec_opts("t");
         let mk = |node: &ExpandedNode, pid: &str, id: i64| Unit {
             node: std::sync::Arc::new(node.clone()),
-            parent_record: Some(std::sync::Arc::new(json!({ "id": id }))),
+            parent_record: Some(CapturedParent {
+                record: Arc::new(json!({ "id": id })),
+                clock: None,
+            }),
             state_key: format!("t::c::{pid}"),
             parent_record_key: Some(pid.to_string()),
             product_ctx: None,
@@ -8674,7 +9731,10 @@ matrix:
         let opts = exec_opts("t");
         let mk = |node: &ExpandedNode, pid: &str, id: i64| Unit {
             node: std::sync::Arc::new(node.clone()),
-            parent_record: Some(std::sync::Arc::new(json!({ "id": id }))),
+            parent_record: Some(CapturedParent {
+                record: Arc::new(json!({ "id": id })),
+                clock: None,
+            }),
             state_key: format!("t::c::{pid}"),
             parent_record_key: Some(pid.to_string()),
             product_ctx: None,
@@ -8709,7 +9769,10 @@ matrix:
         b.sink.config["batch_size"] = json!(17);
         let mk = |node: &ExpandedNode| Unit {
             node: std::sync::Arc::new(node.clone()),
-            parent_record: Some(std::sync::Arc::new(json!({ "id": 1 }))),
+            parent_record: Some(CapturedParent {
+                record: Arc::new(json!({ "id": 1 })),
+                clock: None,
+            }),
             state_key: format!("t::{}::1", node.id),
             parent_record_key: Some("1".into()),
             product_ctx: None,
@@ -8938,13 +10001,17 @@ matrix:
     #[tokio::test]
     async fn adopt_legacy_state_moves_only_into_an_empty_key() {
         let store = faucet_core::MemoryStateStore::new();
-        adopt_legacy_state(&store, "p::a", &[]).await;
+        adopt_legacy_state(&store, "p::a", &[]).await.unwrap();
         store.put("p::old", &json!(1)).await.unwrap();
-        adopt_legacy_state(&store, "p::a", &["p::none".into(), "p::old".into()]).await;
+        adopt_legacy_state(&store, "p::a", &["p::none".into(), "p::old".into()])
+            .await
+            .unwrap();
         assert_eq!(store.get("p::a").await.unwrap(), Some(json!(1)));
         assert_eq!(store.get("p::old").await.unwrap(), None);
         store.put("p::old", &json!(2)).await.unwrap();
-        adopt_legacy_state(&store, "p::a", &["p::old".into()]).await;
+        adopt_legacy_state(&store, "p::a", &["p::old".into()])
+            .await
+            .unwrap();
         assert_eq!(
             store.get("p::a").await.unwrap(),
             Some(json!(1)),

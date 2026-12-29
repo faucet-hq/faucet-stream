@@ -46,14 +46,63 @@ impl WasmTransform {
         let on_error = self.on_error;
         let module_label = self.module_label;
         TransformStage::PageFn(Arc::new(move |records: Vec<Value>| {
-            execute_page(&engine, on_error, &module_label, records)
+            execute_page(
+                &engine,
+                on_error,
+                &module_label,
+                records,
+                MAX_PAGE_OUTPUT_BYTES,
+            )
         }))
     }
 
     #[cfg(test)]
     fn run_page(&self, records: Vec<Value>) -> Result<Vec<Value>, FaucetError> {
-        execute_page(&self.engine, self.on_error, &self.module_label, records)
+        execute_page(
+            &self.engine,
+            self.on_error,
+            &self.module_label,
+            records,
+            MAX_PAGE_OUTPUT_BYTES,
+        )
     }
+}
+
+pub(crate) fn cancelled() -> FaucetError {
+    FaucetError::Cancelled {
+        operation: "wasm transform page".into(),
+    }
+}
+
+fn check_cancel(cancel: Option<&faucet_core::CancellationToken>) -> Result<(), FaucetError> {
+    if cancel.is_some_and(faucet_core::CancellationToken::is_cancelled) {
+        return Err(cancelled());
+    }
+    Ok(())
+}
+
+#[cfg(target_has_atomic = "64")]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(target_has_atomic = "64")]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+const MAX_PAGE_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+fn admit_output(used: usize, size: usize, limit: usize) -> Result<usize, FaucetError> {
+    let total = used.saturating_add(size);
+    if total > limit {
+        return Err(FaucetError::BudgetExceeded {
+            budget: "wasm transform page output bytes".into(),
+            limit: limit as u64,
+            actual: total as u64,
+        });
+    }
+    Ok(total)
 }
 
 fn execute_page(
@@ -61,38 +110,61 @@ fn execute_page(
     on_error: WasmOnError,
     module_label: &str,
     records: Vec<Value>,
+    output_limit: usize,
 ) -> Result<Vec<Value>, FaucetError> {
     if records.is_empty() {
         return Ok(Vec::new());
     }
+    let cancel = faucet_core::stage::page_job_cancellation();
     let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
+    check_cancel(cancel.as_ref())?;
+    #[cfg(target_has_atomic = "64")]
+    let _watch = cancel.clone().map(|cancel| {
+        let engine = eng.engine();
+        AbortOnDrop(tokio::spawn(async move {
+            cancel.cancelled().await;
+            engine.increment_epoch();
+        }))
+    });
     eng.reload_if_changed();
-    let mut inst = eng.new_page_instance()?;
+    let inst = eng.new_page_instance(cancel.as_ref());
+    check_cancel(cancel.as_ref())?;
+    let mut inst = inst?;
     let mut peak_memory = 0u64;
 
     let mut out = Vec::with_capacity(records.len());
+    let mut output_bytes = 0;
     for rec in records {
+        check_cancel(cancel.as_ref())?;
         if inst.trapped() {
             peak_memory = peak_memory.max(inst.peak_memory());
-            inst = eng.new_page_instance()?;
+            let restarted = eng.new_page_instance(cancel.as_ref());
+            check_cancel(cancel.as_ref())?;
+            inst = restarted?;
         }
         let input = serde_json::to_vec(&rec).map_err(|e| {
             FaucetError::Transform(format!("wasm transform: serialize record: {e}"))
         })?;
         let start = Instant::now();
-        let result = inst.run(&input)?;
+        let result = inst.run(&input);
+        check_cancel(cancel.as_ref())?;
+        let result = result?;
         metrics::invocation_duration(module_label, start.elapsed().as_secs_f64());
         metrics::fuel_consumed(module_label, result.fuel_consumed);
 
         let err_msg: String = match result.outcome {
-            Outcome::Emit(bytes) => match faucet_core::fidelity::from_slice(&bytes) {
-                Ok(v) => {
-                    metrics::invocation(module_label, "ok");
-                    out.push(v);
-                    continue;
+            Outcome::Emit(bytes) => {
+                let total = admit_output(output_bytes, bytes.len(), output_limit)?;
+                match faucet_core::fidelity::from_slice(&bytes) {
+                    Ok(v) => {
+                        output_bytes = total;
+                        metrics::invocation(module_label, "ok");
+                        out.push(v);
+                        continue;
+                    }
+                    Err(e) => format!("wasm transform: module returned invalid JSON: {e}"),
                 }
-                Err(e) => format!("wasm transform: module returned invalid JSON: {e}"),
-            },
+            }
             Outcome::Drop => {
                 metrics::invocation(module_label, "filter");
                 continue;
@@ -111,6 +183,7 @@ fn execute_page(
                 "dropping record after wasm error (on_error: skip)"
             ),
             WasmOnError::Passthrough => {
+                output_bytes = admit_output(output_bytes, input.len(), output_limit)?;
                 tracing::warn!(
                     target: "faucet::transform::wasm",
                     module = %module_label,
@@ -153,6 +226,66 @@ mod tests {
             (global.set $bump (i32.add (global.get $bump) (local.get $len)))
             (local.get $p))
     "#;
+
+    #[cfg(target_has_atomic = "64")]
+    #[test]
+    fn a_cancelled_store_traps_without_interrupting_another_store() {
+        let (transform, _file) = build(&identity_wat(), |_| {});
+        let engine = transform.engine.lock().unwrap();
+        let token = faucet_core::CancellationToken::new();
+        let mut cancelled = engine.new_page_instance(Some(&token)).unwrap();
+        let mut live = engine.new_page_instance(None).unwrap();
+        token.cancel();
+        engine.engine().increment_epoch();
+
+        let input = br#"{"id":2}"#;
+        let stopped = cancelled.run(input).unwrap();
+        assert!(matches!(stopped.outcome, Outcome::Error(_)));
+        let unaffected = live.run(input).unwrap();
+        assert!(matches!(unaffected.outcome, Outcome::Emit(bytes) if bytes == input));
+    }
+
+    #[test]
+    fn a_page_cancelled_before_it_starts_runs_nothing() {
+        let token = faucet_core::CancellationToken::new();
+        check_cancel(None).unwrap();
+        check_cancel(Some(&token)).unwrap();
+        token.cancel();
+        assert!(matches!(
+            check_cancel(Some(&token)),
+            Err(FaucetError::Cancelled { operation }) if operation == "wasm transform page"
+        ));
+        let (transform, _file) = build(&identity_wat(), |_| {});
+        let engine = transform.engine.lock().unwrap();
+        assert!(matches!(
+            engine.new_page_instance(Some(&token)),
+            Err(FaucetError::Cancelled { .. })
+        ));
+    }
+
+    #[test]
+    fn emitted_and_passthrough_records_share_the_page_output_bound() {
+        let records = vec![json!({"id":1}), json!({"id":2})];
+        let bytes = serde_json::to_vec(&records[0]).unwrap().len();
+        for (wat, policy) in [
+            (identity_wat(), WasmOnError::Fail),
+            (error_wat(), WasmOnError::Passthrough),
+        ] {
+            let (transform, _file) = build(&wat, |config| config.on_error = policy);
+            let error = execute_page(
+                &transform.engine,
+                transform.on_error,
+                &transform.module_label,
+                records.clone(),
+                bytes,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, FaucetError::BudgetExceeded { limit, actual, .. }
+                if limit == bytes as u64 && actual == 2 * bytes as u64)
+            );
+        }
+    }
 
     /// Echoes the input JSON back verbatim (proves the ABI round-trip).
     fn identity_wat() -> String {
@@ -566,9 +699,14 @@ mod tests {
             vec![json!({"a": 1})]
         );
 
-        // Bump mtime and rewrite as a drop module.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(f.path(), wat::parse_str(drop_wat()).unwrap()).unwrap();
+        let replacement = tempfile::NamedTempFile::new_in(f.path().parent().unwrap()).unwrap();
+        std::fs::write(replacement.path(), wat::parse_str(drop_wat()).unwrap()).unwrap();
+        let modified = f.as_file().metadata().unwrap().modified().unwrap();
+        replacement
+            .as_file()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        replacement.persist(f.path()).unwrap();
 
         assert_eq!(
             t.run_page(vec![json!({"a": 1})]).unwrap(),
@@ -742,13 +880,19 @@ mod tests {
         let (t, _f) = build(&free_traps, |_| {});
         {
             let eng = t.engine.lock().unwrap();
-            let mut inst = eng.new_page_instance().unwrap();
+            let mut inst = eng.new_page_instance(None).unwrap();
             let r = inst.run(br#"{"a":1}"#).unwrap();
-            assert!(matches!(r.outcome, Outcome::Emit(_)));
+            assert!(matches!(r.outcome, Outcome::Error(ref msg) if msg.contains("free failed")));
             assert!(inst.trapped(), "a trap in free marks the instance");
         }
-        let out = t.run_page(vec![json!({"a": 1}), json!({"b": 2})]).unwrap();
-        assert_eq!(out, vec![json!({"a": 1}), json!({"b": 2})]);
+        let err = t.run_page(vec![json!({"a": 1})]).unwrap_err();
+        assert!(err.to_string().contains("free failed"), "{err}");
+        let (t, _f) = build(&free_traps, |cfg| cfg.on_error = WasmOnError::Skip);
+        assert!(
+            t.run_page(vec![json!({"a": 1}), json!({"b": 2})])
+                .unwrap()
+                .is_empty()
+        );
 
         let error_ptr_traps = format!(
             r#"(module {PREAMBLE}
@@ -758,10 +902,35 @@ mod tests {
         );
         let (t, _f) = build(&error_ptr_traps, |_| {});
         let eng = t.engine.lock().unwrap();
-        let mut inst = eng.new_page_instance().unwrap();
+        let mut inst = eng.new_page_instance(None).unwrap();
         let r = inst.run(br#"{"a":1}"#).unwrap();
-        assert!(matches!(r.outcome, Outcome::Error(_)));
+        assert!(matches!(r.outcome, Outcome::Error(ref msg) if msg.contains("error_ptr failed")));
         assert!(inst.trapped(), "a trap in error_ptr marks the instance");
+    }
+
+    #[test]
+    fn in_place_output_releases_the_original_allocation_once() {
+        let wat = format!(
+            r#"(module {PREAMBLE}
+            (global $frees (mut i32) (i32.const 0))
+            (func (export "free") (param i32) (param $len i32)
+                (if (i32.ne (local.get $len) (i32.const 7)) (then unreachable))
+                (global.set $frees (i32.add (global.get $frees) (i32.const 1))))
+            (func (export "transform") (param $ptr i32) (param i32) (result i64)
+                (if (i32.ne
+                    (global.get $frees)
+                    (i32.div_u (i32.sub (local.get $ptr) (i32.const 1024)) (i32.const 7)))
+                    (then unreachable))
+                (i32.store16 (local.get $ptr) (i32.const 0x7d7b))
+                (i64.or
+                    (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                    (i64.const 2))))"#
+        );
+        let (transform, _file) = build(&wat, |_| {});
+        let output = transform
+            .run_page(vec![json!({"a": 1}), json!({"b": 2})])
+            .unwrap();
+        assert_eq!(output, vec![json!({}), json!({})]);
     }
 
     #[test]
@@ -798,19 +967,19 @@ mod tests {
             let eng = t.engine.lock().unwrap();
             let half = crate::engine::MAX_LOGS_PER_RUN as u64 / 2 + 10;
             for _ in 0..2 {
-                let mut inst = eng.new_page_instance().unwrap();
+                let mut inst = eng.new_page_instance(None).unwrap();
                 for _ in 0..half {
                     inst.run(br#"{"a":1}"#).unwrap();
                 }
             }
             let dropped = 2 * half - crate::engine::MAX_LOGS_PER_RUN as u64;
-            assert_eq!(eng.new_page_instance().unwrap().dropped_logs(), dropped);
+            assert_eq!(eng.new_page_instance(None).unwrap().dropped_logs(), dropped);
             assert_eq!(eng.logs.report(), Some(dropped));
             assert_eq!(eng.logs.report(), None, "reported once per run");
         }
         let (t, _f) = build(&host_wat(), |_| {});
         let eng = t.engine.lock().unwrap();
-        let mut inst = eng.new_page_instance().unwrap();
+        let mut inst = eng.new_page_instance(None).unwrap();
         let extra = 25u64;
         for _ in 0..(crate::engine::MAX_LOGS_PER_RUN as u64 + extra) {
             let r = inst.run(br#"{"a":1}"#).unwrap();

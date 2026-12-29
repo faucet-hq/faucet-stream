@@ -42,6 +42,17 @@ a fresh one, so a half-updated heap never shapes later output. `log` forwards at
 most 100 messages of up to 4 KiB per run (shared by every page and every instance
 rebuilt after a trap); the rest are counted and reported once.
 
+With `reload_on_change`, the runtime tracks the file that supplied the
+installed module bytes. An atomic replacement is eligible at the next page.
+A replacement that cannot be read, compiled, or instantiated leaves the
+previous module active.
+
+If a pipeline stops waiting for a WASM page, the stage requests a guest
+interrupt and discards the page. A run sharing the compiled module keeps its
+own cancellation state. Fuel and memory limits still apply. The total encoded
+output, including kept inputs under `on_error: passthrough`, is capped at
+64 MiB per page.
+
 ## ABI (v1)
 
 The module must export:
@@ -56,6 +67,11 @@ The module must export:
 - `memory` — the exported linear memory.
 
 Optional: `free(ptr: i32, len: i32)`, `error_ptr() -> i32`, `error_len() -> i32`.
+
+The host copies output bytes before calling `free`. When the output pointer equals
+the input pointer, it frees the original allocation once using the original input
+length. With distinct allocations, it frees the output before the input. A trap
+in a helper export follows `on_error` and retires the instance.
 
 See the [WASM transform cookbook](https://faucet-hq.github.io/faucet-stream/cookbook/wasm-transforms/)
 for the full ABI, host imports, reference modules, and metrics.

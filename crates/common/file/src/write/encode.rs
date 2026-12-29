@@ -274,10 +274,18 @@ impl Ctx<'_> {
         if self.codec == Compression::None {
             return Ok(());
         }
-        let plain = std::fs::read(path).map_err(|e| io_err("reading", path, e))?;
-        let packed = faucet_core::compress_buf(&plain, self.codec)?;
-        write_new(&tmp_path(path, SEAL_ROLE), &packed, self.private())?;
-        rename(&tmp_path(path, SEAL_ROLE), path)
+        let packed = tmp_path(path, SEAL_ROLE);
+        {
+            let mut plain = File::open(path).map_err(|e| io_err("opening", path, e))?;
+            let output = create_scratch(&packed, self.private())?;
+            let mut writer = sync_compress_writer(BufWriter::new(output), self.codec);
+            std::io::copy(&mut plain, &mut writer).map_err(|e| io_err("compressing", path, e))?;
+            writer
+                .finish()
+                .and_then(|mut output| output.flush())
+                .map_err(|e| io_err("finishing compression of", path, e))?;
+        }
+        rename(&packed, path)
     }
 
     /// Undo the file-level codec on stored bytes.

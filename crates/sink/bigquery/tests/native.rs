@@ -4,11 +4,16 @@
 //! schema, `autodetect:false`, write disposition) can be asserted without a real
 //! project — and so the row count comes back from `statistics.load.outputRows`.
 
-use faucet_core::{NativeBatch, NativeFormat, NativeLoadContext, NativePayload, Sink, WriteMode};
+use std::{collections::HashMap, pin::Pin, sync::Arc};
+
+use faucet_core::{
+    FaucetError, MemoryStateStore, NativeBatch, NativeFormat, NativeLoadContext, NativePayload,
+    Pipeline, Sink, Source, StateStore, WriteMode, async_trait, state_version::peel_versioned,
+};
 use faucet_sink_bigquery::{BigQueryCredentials, BigQuerySink, BigQuerySinkConfig};
 use gcp_bigquery_client::client_builder::ClientBuilder;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -198,6 +203,127 @@ async fn mount_target(server: &MockServer, fields: Option<serde_json::Value>) {
         .await;
 }
 
+struct NativeOverwriteSource {
+    rows: bool,
+    fail: bool,
+}
+
+#[async_trait]
+impl Source for NativeOverwriteSource {
+    async fn fetch_with_context(
+        &self,
+        _: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        panic!("expected native transfer")
+    }
+
+    fn state_key(&self) -> Option<String> {
+        Some("native-overwrite".into())
+    }
+
+    fn native_output_formats(&self) -> &'static [NativeFormat] {
+        &[NativeFormat::NdJson]
+    }
+
+    fn stream_native<'a>(
+        &'a self,
+        _: &'a HashMap<String, Value>,
+        format: NativeFormat,
+        _: usize,
+    ) -> Pin<Box<dyn futures::Stream<Item = Result<NativeBatch, FaucetError>> + Send + 'a>> {
+        assert_eq!(format, NativeFormat::NdJson);
+        let mut batches = vec![Ok(NativeBatch {
+            format,
+            payload: NativePayload::Stream(Box::pin(futures::stream::empty())),
+            csv: Default::default(),
+            records: None,
+            bookmark: None,
+        })];
+        if self.rows {
+            batches.extend([
+                Ok(NativeBatch::bytes(format, b"{\"Id\":1}\n".to_vec())),
+                Ok(NativeBatch::bytes(format, br#"{"Id":2}"#.to_vec())),
+            ]);
+        }
+        batches.push(Ok(
+            NativeBatch::bytes(format, Vec::new()).with_bookmark(Some(json!(7)))
+        ));
+        if self.fail {
+            batches.push(Err(FaucetError::Source("locator failed".into())));
+        }
+        Box::pin(futures::stream::iter(batches))
+    }
+}
+
+#[tokio::test]
+async fn native_overwrite_replaces_once_after_empty_locator_batches() {
+    for rows in [false, true] {
+        for fail in [false, true] {
+            let server = MockServer::start().await;
+            mount_token_endpoint(&server).await;
+            mount_target(&server, Some(json!([{"name": "Id", "type": "INTEGER"}]))).await;
+            mount_resumable(&server, "/session/native-overwrite", "native-overwrite").await;
+            Mock::given(method("POST"))
+                .and(path(format!("/projects/{PROJECT_ID}/queries")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "kind": "bigquery#queryResponse",
+                    "jobComplete": true,
+                    "jobReference": {"projectId": PROJECT_ID, "jobId": "native-overwrite"}
+                })))
+                .expect(u64::from(!rows && !fail))
+                .mount(&server)
+                .await;
+            let mut config = native_config(&server);
+            config.write.write_mode = WriteMode::Overwrite;
+            let (sink, _sa) = build_sink(&server, config).await;
+            let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+            let source = NativeOverwriteSource { rows, fail };
+            let result = Pipeline::new(&source, &sink)
+                .with_state_store(store.clone())
+                .run()
+                .await;
+
+            if fail {
+                assert!(result.unwrap_err().to_string().contains("locator failed"));
+                assert_eq!(store.get("native-overwrite").await.unwrap(), None);
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.records_written, if rows { 2 } else { 0 });
+                assert_eq!(result.bookmark, Some(json!(7)));
+                assert_eq!(
+                    store
+                        .get("native-overwrite")
+                        .await
+                        .unwrap()
+                        .map(|value| peel_versioned(&value)),
+                    Some(json!(7))
+                );
+            }
+
+            let bodies = upload_bodies(&server).await;
+            assert_eq!(bodies.len(), usize::from(rows));
+            if rows {
+                assert!(bodies[0].contains("\"WRITE_TRUNCATE\""), "{bodies:?}");
+            }
+
+            let requests = server.received_requests().await.unwrap();
+            let finalizations = requests
+                .iter()
+                .filter(|r| r.url.path() == "/session/native-overwrite")
+                .count();
+            assert_eq!(finalizations, usize::from(rows && !fail));
+            if !rows && !fail {
+                let query = requests
+                    .iter()
+                    .find(|r| r.url.path().ends_with("/queries"))
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&query.body).unwrap();
+                assert_eq!(body["query"], "TRUNCATE TABLE `p.d.t`");
+            }
+        }
+    }
+}
+
 /// SQL-35: an overwrite into an existing table loads with that table's own
 /// schema, so the refresh keeps its types, modes and descriptions; unknown
 /// fields fail the load instead of being dropped.
@@ -378,6 +504,18 @@ async fn native_capabilities_scope_overwrite_to_ndjson_only() {
         &[WriteMode::Append],
         "a per-batch-committing mechanism must not claim Overwrite"
     );
+}
+
+#[tokio::test]
+async fn non_media_overwrite_uses_the_staged_path() {
+    let server = MockServer::start().await;
+    mount_token_endpoint(&server).await;
+    let mut config = native_config(&server).with_media_load(false);
+    config.write.write_mode = WriteMode::Overwrite;
+    let (sink, _sa) = build_sink(&server, config).await;
+    for capability in sink.native_load_capabilities() {
+        assert_eq!(capability.write_modes, &[WriteMode::Append]);
+    }
 }
 
 /// Upsert/delete need per-row keys, which raw bytes never carry — the sink must

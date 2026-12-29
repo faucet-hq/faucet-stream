@@ -81,6 +81,7 @@ pub(crate) struct GovernanceState {
 pub(crate) struct GovernanceOutcome {
     /// Records that survived every pass and should be written.
     pub records: GovernedPage<'static>,
+    pub page_indices: Option<Vec<usize>>,
     /// DLQ envelopes from quality + contract + drift quarantine, merged in that
     /// order so the caller writes them as one batch.
     pub envelopes: GovernedEnvelopes,
@@ -253,6 +254,8 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
         (records, Vec::new(), page_indices)
     };
 
+    let mut page_indices = page_indices;
+
     // ── Schema-drift pass ───────────────────────────────────────────────────
     let mut drift_envelopes: Vec<Value> = Vec::new();
     let (records, drift_abort): (Vec<Value>, Option<FaucetError>) = if let Some(policy) =
@@ -290,6 +293,25 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
                 if diff.is_empty() {
                     (records, None)
                 } else {
+                    #[cfg(feature = "contract")]
+                    if policy.on_drift == crate::drift::OnDrift::Ignore
+                        && let Some(contract) = specs.contract
+                    {
+                        let columns = crate::drift::destination_columns(dest);
+                        if let Some(field) = contract.fields.iter().find(|field| {
+                            field.required
+                                && crate::columns::column_for_field(&field.name, &columns, matching)
+                                    .is_none()
+                                && records
+                                    .iter()
+                                    .any(|record| record.get(&field.name).is_some())
+                        }) {
+                            return Err(FaucetError::Config(format!(
+                                "schema.on_drift=ignore would drop required contract field '{}'",
+                                field.name
+                            )));
+                        }
+                    }
                     // The cache may be replaced inside the evolve arm; `dest`
                     // borrows it, so re-clone before the call to drop the borrow.
                     let dest_owned = dest.clone();
@@ -299,7 +321,7 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
                         &dest_owned,
                         matching,
                         records,
-                        page_indices.as_deref().unwrap_or(&[]),
+                        &mut page_indices,
                         sink,
                         sink_name,
                         pipeline_name,
@@ -334,6 +356,7 @@ pub(crate) async fn apply_governance<Si: Sink + ?Sized>(
 
     Ok(GovernanceOutcome {
         records: GovernedPage::sealed(records),
+        page_indices,
         envelopes: GovernedEnvelopes::sealed(envelopes),
         deferred_abort: drift_abort,
     })
@@ -383,8 +406,7 @@ pub(crate) fn dlq_write_error(context: &str, e: FaucetError) -> FaucetError {
 /// Appends drift quarantine envelopes to `drift_envelopes`.
 /// The true page position of the record at `pos` among the records still
 /// flowing; `None` = no pass has removed a row, so it is `pos` itself.
-#[cfg(feature = "contract")]
-fn page_position(page_indices: &Option<Vec<usize>>, pos: usize) -> usize {
+pub(crate) fn page_position(page_indices: &Option<Vec<usize>>, pos: usize) -> usize {
     page_indices
         .as_ref()
         .and_then(|idx| idx.get(pos).copied())
@@ -398,7 +420,7 @@ async fn apply_drift_policy<Si: Sink + ?Sized>(
     dest: &Value,
     matching: crate::ColumnMatching,
     records: Vec<Value>,
-    page_indices: &[usize],
+    page_indices: &mut Option<Vec<usize>>,
     sink: &Si,
     sink_name: &str,
     pipeline_name: &str,
@@ -601,7 +623,7 @@ pub(crate) fn quarantine_drift_rows(
     dest: &Value,
     matching: crate::ColumnMatching,
     records: Vec<Value>,
-    page_indices: &[usize],
+    page_indices: &mut Option<Vec<usize>>,
     sink_name: &str,
     pipeline_name: &str,
     row: &str,
@@ -624,6 +646,7 @@ pub(crate) fn quarantine_drift_rows(
         diff.droppable_required.iter().map(|s| s.as_str()).collect();
     let columns = crate::drift::destination_columns(dest);
     let mut kept = Vec::new();
+    let mut kept_indices = Vec::new();
     let mut envelopes = Vec::new();
     for (idx, rec) in records.into_iter().enumerate() {
         let exhibits = rec
@@ -653,7 +676,7 @@ pub(crate) fn quarantine_drift_rows(
             };
             // Map the survivor-relative position back to the record's true page
             // index so the envelope annotation matches quality/contract (#321 L6).
-            let page_index = page_indices.get(idx).copied().unwrap_or(idx);
+            let page_index = page_position(page_indices, idx);
             envelopes.push(build_envelope(
                 &rec,
                 &err,
@@ -664,8 +687,12 @@ pub(crate) fn quarantine_drift_rows(
                 page_index,
             ));
         } else {
+            kept_indices.push(page_position(page_indices, idx));
             kept.push(rec);
         }
+    }
+    if !envelopes.is_empty() {
+        *page_indices = Some(kept_indices);
     }
     (kept, envelopes)
 }
@@ -717,7 +744,7 @@ mod tests {
                 &dest,
                 crate::ColumnMatching::Exact,
                 page.clone(),
-                &[0],
+                &mut None,
                 &Null,
                 "null",
                 "p",
@@ -752,7 +779,6 @@ mod tests {
     ) -> (Vec<Value>, Vec<Value>) {
         let inferred = crate::drift::infer_page_schema_matching(dest, &page, m);
         let diff = crate::drift::diff_schema_matching(dest, &inferred, true, m);
-        let indices: Vec<usize> = (0..page.len()).collect();
         let mut envelopes = Vec::new();
         let (out, abort) = apply_drift_policy(
             &policy(on_drift),
@@ -760,7 +786,7 @@ mod tests {
             dest,
             m,
             page,
-            &indices,
+            &mut None,
             &Null,
             "null",
             "p",
@@ -774,6 +800,73 @@ mod tests {
         .unwrap();
         assert!(abort.is_none());
         (out, envelopes)
+    }
+
+    #[cfg(feature = "contract")]
+    #[tokio::test]
+    async fn ignore_refuses_to_project_out_a_required_contract_field() {
+        struct Destination;
+        #[async_trait::async_trait]
+        impl Sink for Destination {
+            async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+                Ok(records.len())
+            }
+
+            async fn current_schema(&self) -> Result<Option<Value>, FaucetError> {
+                Ok(Some(
+                    json!({"type": "object", "properties": {"id": {"type": "integer"}}}),
+                ))
+            }
+        }
+        let spec = serde_json::from_value(json!({
+            "version": "1", "fields": [{"name": "name", "type": "string", "required": true}]
+        }))
+        .unwrap();
+        let contract = Arc::new(crate::contract::CompiledContract::compile(&spec).unwrap());
+        let result = crate::governance::Governance::new()
+            .with_schema_drift(policy(crate::drift::OnDrift::Ignore))
+            .with_contract(contract)
+            .govern(vec![json!({"id": 1, "name": "record"})], &Destination)
+            .await;
+        assert!(
+            matches!(result, Err(FaucetError::Config(message)) if message.contains("required contract field 'name'"))
+        );
+    }
+
+    /// A required contract field the destination has is kept by `ignore`, so
+    /// the contract does not block the pass.
+    #[cfg(feature = "contract")]
+    #[tokio::test]
+    async fn ignore_accepts_a_required_contract_field_the_destination_has() {
+        struct Destination;
+        #[async_trait::async_trait]
+        impl Sink for Destination {
+            async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+                Ok(records.len())
+            }
+
+            async fn current_schema(&self) -> Result<Option<Value>, FaucetError> {
+                Ok(Some(json!({"type": "object", "properties": {
+                    "id": {"type": "integer"}, "name": {"type": "string"}
+                }})))
+            }
+        }
+        assert_eq!(Destination.write_batch(&[json!({})]).await.unwrap(), 1);
+        let spec = serde_json::from_value(json!({
+            "version": "1", "fields": [{"name": "name", "type": "string", "required": true}]
+        }))
+        .unwrap();
+        let contract = Arc::new(crate::contract::CompiledContract::compile(&spec).unwrap());
+        let out = crate::governance::Governance::new()
+            .with_schema_drift(policy(crate::drift::OnDrift::Ignore))
+            .with_contract(contract)
+            .govern(
+                vec![json!({"id": 1, "name": "record", "junk": true})],
+                &Destination,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.page.records(), &[json!({"id": 1, "name": "record"})]);
     }
 
     #[tokio::test]

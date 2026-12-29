@@ -81,9 +81,8 @@ What each row reports:
   shows `unknown` labelled *unverified*.
 - **children** — a child row's per-parent invocations fold under their parent
   as a bookmark count, failed invocations and the worst health.
-- **running** — a live run lease (pid / host / since). An *expired* lease
-  means a run stopped without releasing it — it most likely crashed — and the
-  row is degraded until the next run.
+- **running** — a live run lease (pid / host / since). Status marks a
+  retained lease as stale if it has expired or the local holder is gone.
 - **lag** — how far the source is behind its head
   ([#733](https://github.com/faucet-hq/faucet-stream/issues/733)): unread
   Postgres WAL or MySQL binlog, unconsumed Kafka messages, the age of the oldest
@@ -151,6 +150,10 @@ Both refuse while a run holds the row — its lease is live, or the config's
 never moved under a running pipeline. `--force` overrides it when that run is
 known to be gone.
 
+During a rolling CLI upgrade with a shared file state store, wait until every
+writer is upgraded before using `--force` to take a run lease. Older versions
+can replace the lease without taking the file lock used by newer releases.
+
 A `faucet mirror` config has two rows, `cdc` and `snapshot`. A multi-table
 mirror (`mirror.tables`) has one row per table it has discovered, named by the
 table's id (`public.orders`), so `--row public.orders` shows, sets or resets
@@ -195,7 +198,10 @@ faucet state export orders.yaml -o orders-state.json
 
 Every key under the namespace, exactly as stored (run leases excluded — they
 describe a process, not a position) — values are written verbatim, never run
-through log redaction, and `-o` creates the file owner-only (`0600`). The format is versioned; a frozen v1
+through log redaction. On Unix, `-o` writes an owner-only file (`0600`). An
+existing backup is atomically replaced once the new export has been written
+and synced. If the output path is a symlink, the export replaces the link
+itself. The format is versioned. A frozen v1
 document is part of the release compatibility suite, and an import of a newer
 version is refused rather than half-read.
 
@@ -215,14 +221,16 @@ faucet state import orders.yaml orders-state.json --yes
 ```
 
 `import` refuses a namespace that already holds state unless `--overwrite`
-(keys absent from the export are then deleted, so the namespace ends up exactly
-as exported), and a document for another pipeline. Redis, Postgres and memory
-stores import all-or-nothing; a file store writes key by key and, on a
-failure, lists exactly which keys landed. `--to-state` accepts
-`postgres://…`, `redis://…`, `file:DIR` (or a directory path), `memory`, or a
-`{type, config}` document.
+is set. It also refuses a document for another pipeline. Overwrite deletes
+omitted keys directly under the pipeline namespace and preserves omitted
+descendants whose ownership is ambiguous. A write to one atomic-batch store
+is all-or-nothing when no stale keys need deleting. Imports spanning stores
+or deleting stale keys report the changes each store acknowledged before a
+failure. `--to-state` accepts
+`postgres://…`, `redis://…`, `file:DIR` (or a directory path), or a
+`{type, config}` document for a persistent store.
 
-The next run on the target store resumes from the same position — including
+With a persistent target store, the next run resumes from the same position — including
 the exactly-once sequence — which the reliability suite checks for both
 delivery modes.
 

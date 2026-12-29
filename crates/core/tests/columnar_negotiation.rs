@@ -75,6 +75,7 @@ struct ColumnarOnlySink {
     columnar_calls: Arc<AtomicUsize>,
     /// Records the sink actually received, materialized back to `Value` so a
     /// test can assert on the *content* the columnar path delivered.
+    schema: std::sync::Mutex<Option<arrow::datatypes::SchemaRef>>,
     seen: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
@@ -83,6 +84,7 @@ impl ColumnarOnlySink {
         Self {
             rows,
             columnar_calls,
+            schema: std::sync::Mutex::new(None),
             seen: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
@@ -107,6 +109,7 @@ impl Sink for ColumnarOnlySink {
         batch: &arrow::array::RecordBatch,
     ) -> Result<usize, FaucetError> {
         self.columnar_calls.fetch_add(1, Ordering::SeqCst);
+        *self.schema.lock().unwrap() = Some(batch.schema());
         let n = batch.num_rows();
         self.rows.fetch_add(n, Ordering::SeqCst);
         if let Ok(vals) = faucet_core::columnar::record_batch_to_values(batch) {
@@ -114,6 +117,124 @@ impl Sink for ColumnarOnlySink {
         }
         Ok(n)
     }
+}
+
+#[cfg(feature = "masking")]
+struct TypedColumnarSource(arrow::array::RecordBatch);
+
+#[cfg(feature = "masking")]
+#[async_trait]
+impl Source for TypedColumnarSource {
+    async fn fetch_with_context(
+        &self,
+        _: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        Err(FaucetError::Source("value path must not be used".into()))
+    }
+
+    fn state_key(&self) -> Option<String> {
+        Some("typed-columnar".into())
+    }
+
+    fn supports_columnar(&self) -> bool {
+        true
+    }
+
+    fn stream_batches<'a>(
+        &'a self,
+        _: &'a HashMap<String, Value>,
+        _: usize,
+    ) -> Pin<Box<dyn Stream<Item = Result<ColumnarPage, FaucetError>> + Send + 'a>> {
+        let page = ColumnarPage::new(self.0.clone(), Some(json!(1)));
+        Box::pin(futures::stream::iter([Ok(page)]))
+    }
+}
+
+#[cfg(feature = "masking")]
+fn redact_id() -> Arc<faucet_core::masking::CompiledMasking> {
+    let spec = serde_json::from_value(json!({"rules": [{
+        "match": {"fields": ["id"]},
+        "action": {"type": "redact", "mask": "***"}
+    }]}))
+    .unwrap();
+    Arc::new(faucet_core::masking::CompiledMasking::compile(&spec).unwrap())
+}
+
+#[cfg(feature = "masking")]
+#[tokio::test]
+async fn masking_another_column_keeps_exact_arrow_decimals() {
+    use arrow::array::{Decimal128Array, Decimal256Array, Int64Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema, i256};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("a", DataType::Decimal128(8, 2), true),
+        Field::new("b", DataType::Decimal256(40, 3), true),
+    ]));
+    let source = TypedColumnarSource(
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(
+                    Decimal128Array::from(vec![123])
+                        .with_precision_and_scale(8, 2)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    Decimal256Array::from(vec![i256::from_i128(4560)])
+                        .with_precision_and_scale(40, 3)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap(),
+    );
+    let sink = ColumnarOnlySink::new(Arc::default(), Arc::default());
+    Pipeline::new(&source, &sink)
+        .with_masking(redact_id())
+        .run()
+        .await
+        .unwrap();
+
+    let got = sink.schema.lock().unwrap().clone().unwrap();
+    assert_eq!(got.field(0).data_type(), &DataType::Utf8);
+    assert_eq!(&got.fields()[1..], &schema.fields()[1..]);
+    assert_eq!(
+        *sink.seen.lock().unwrap(),
+        [json!({"id": "***", "a": "1.23", "b": "4.560"})]
+    );
+}
+
+#[cfg(feature = "masking")]
+#[tokio::test]
+async fn duplicate_arrow_fields_cannot_write_or_checkpoint_a_governed_page() {
+    use arrow::array::{ArrayRef, Int32Array, RecordBatch};
+    let source = TypedColumnarSource(
+        RecordBatch::try_from_iter([
+            ("a", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+            ("a", Arc::new(Int32Array::from(vec![3])) as ArrayRef),
+        ])
+        .unwrap(),
+    );
+    let sink = ColumnarOnlySink::new(Arc::default(), Arc::default());
+    let store = Arc::new(faucet_core::MemoryStateStore::new());
+    let error = Pipeline::new(&source, &sink)
+        .with_masking(redact_id())
+        .with_state_store(store.clone())
+        .run()
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate field name 'a'"),
+        "{error}"
+    );
+    assert_eq!(sink.columnar_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        faucet_core::StateStore::get(store.as_ref(), "typed-columnar")
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -704,6 +825,101 @@ async fn the_dlq_budget_aborts_on_the_columnar_path_after_writing_the_envelopes(
         2,
         "the overshoot is written before aborting — losing those rows would be worse"
     );
+}
+
+#[cfg(feature = "quality")]
+#[tokio::test]
+async fn columnar_dlq_metrics_track_success_budget_and_refused_writes() {
+    use faucet_core::dlq::DlqConfig;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    struct Dlq(bool);
+    #[async_trait]
+    impl Sink for Dlq {
+        async fn write_batch(&self, rows: &[Value]) -> Result<usize, FaucetError> {
+            if self.0 {
+                Err(FaucetError::Sink("DLQ rejected batch".into()))
+            } else {
+                Ok(rows.len())
+            }
+        }
+
+        fn connector_name(&self) -> &'static str {
+            "telemetry-dlq"
+        }
+    }
+
+    for (scope, refused) in [
+        (None, false),
+        (Some("per_page"), false),
+        (Some("total"), false),
+        (None, true),
+    ] {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let source = ColumnarOnlySource {
+            rows: vec![json!({"email": null}), json!({"email": "a@x"})],
+        };
+        let sink = FlushCountingSink::default();
+        let mut dlq = DlqConfig::new(Arc::new(Dlq(refused)));
+        if scope == Some("per_page") {
+            dlq.max_failures_per_page = Some(0);
+        } else if scope == Some("total") {
+            dlq.max_failures_total = Some(0);
+        }
+        let result = Pipeline::new(&source, &sink)
+            .with_name("columnar_metrics")
+            .with_row("r1")
+            .with_quality(quarantine_null_email())
+            .with_dlq(dlq)
+            .run()
+            .await;
+        assert_eq!(result.is_err(), scope.is_some() || refused, "{result:?}");
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let metric = |name: &str, label: (&str, &str)| {
+            snapshot.iter().find_map(|(key, _, _, value)| {
+                let key = key.key();
+                (key.name() == name
+                    && key
+                        .labels()
+                        .any(|l| l.key() == "pipeline" && l.value() == "columnar_metrics")
+                    && key.labels().any(|l| l.key() == "row" && l.value() == "r1")
+                    && key
+                        .labels()
+                        .any(|l| l.key() == label.0 && l.value() == label.1))
+                .then_some(value)
+            })
+        };
+        assert!(matches!(
+            metric("faucet_sink_dlq_write_duration_seconds", ("dlq_connector", "telemetry-dlq")),
+            Some(DebugValue::Histogram(values)) if values.len() == 1
+        ));
+        let records = metric(
+            "faucet_sink_dlq_records_total",
+            ("dlq_connector", "telemetry-dlq"),
+        );
+        let pages = metric("faucet_sink_dlq_pages_total", ("reason", "quality"));
+        let errors = metric(
+            "faucet_sink_dlq_errors_total",
+            ("dlq_connector", "telemetry-dlq"),
+        );
+        if refused {
+            assert!(records.is_none() && pages.is_none());
+            assert_eq!(errors, Some(&DebugValue::Counter(1)));
+        } else {
+            assert_eq!(records, Some(&DebugValue::Counter(1)));
+            assert_eq!(pages, Some(&DebugValue::Counter(1)));
+            assert!(errors.is_none());
+        }
+        if let Some(scope) = scope {
+            assert_eq!(
+                metric("faucet_sink_dlq_budget_exceeded_total", ("scope", scope)),
+                Some(&DebugValue::Counter(1))
+            );
+        }
+    }
 }
 
 /// The governance result must be identical whichever path ran it. Same records,

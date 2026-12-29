@@ -13,6 +13,7 @@ pub(crate) async fn reported<Si: Sink + ?Sized>(
     sink: &Si,
     page: &GovernedPage<'_>,
 ) -> Result<WriteReport, FaucetError> {
+    crate::pipeline::check_lease_admission()?;
     sink.write_governed(page).await
 }
 
@@ -21,6 +22,7 @@ pub(crate) async fn partial<Si: Sink + ?Sized>(
     sink: &Si,
     page: &GovernedPage<'_>,
 ) -> Result<Vec<RowOutcome>, FaucetError> {
+    crate::pipeline::check_lease_admission()?;
     sink.write_batch_partial(page.records()).await
 }
 
@@ -29,6 +31,7 @@ pub(crate) async fn admit<Si: Sink + ?Sized>(
     sink: &Si,
     page: &GovernedPage<'_>,
 ) -> Result<(), FaucetError> {
+    crate::pipeline::check_lease_admission()?;
     sink.admit_page(page.records()).await
 }
 
@@ -39,6 +42,7 @@ pub(crate) async fn idempotent<Si: Sink + ?Sized>(
     scope: &str,
     token: &str,
 ) -> Result<WriteReport, FaucetError> {
+    crate::pipeline::check_lease_admission()?;
     // The engine drives legacy sinks and driver-backed sinks through `Sink` until 3b.
     #[allow(deprecated)]
     sink.write_batch_idempotent_reported(page.records(), scope, token)
@@ -51,6 +55,7 @@ pub(crate) async fn columnar<Si: Sink + ?Sized>(
     sink: &Si,
     batch: &super::page::GovernedBatch,
 ) -> Result<usize, FaucetError> {
+    crate::pipeline::check_lease_admission()?;
     sink.write_batch_columnar(batch.batch()).await
 }
 
@@ -61,6 +66,7 @@ pub(crate) async fn native<Si: Sink + ?Sized>(
     scope: &str,
     ctx: crate::native::NativeLoadContext,
 ) -> Result<usize, FaucetError> {
+    crate::pipeline::check_lease_admission()?;
     sink.load_native(batch.into_inner(), scope, ctx).await
 }
 
@@ -71,6 +77,7 @@ pub(crate) async fn dlq(
     sink: &dyn Sink,
     envelopes: &GovernedEnvelopes,
 ) -> Result<usize, FaucetError> {
+    crate::pipeline::check_lease_admission()?;
     let offered = envelopes.envelopes().len();
     let report = sink.write_batch_reported(envelopes.envelopes()).await?;
     if report.accepted.saturating_add(report.coalesced) < offered {

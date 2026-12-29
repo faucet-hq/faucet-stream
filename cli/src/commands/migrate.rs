@@ -72,23 +72,32 @@ pub async fn migrate_state(
 /// and migrated before the key is reported as refused.
 const MIGRATE_ATTEMPTS: usize = 5;
 
-/// [`migrate_state`], with `force` overriding a live run's lease. Each key is
-/// written with a compare-and-put against the value just read, so a bookmark
-/// a run persisted meanwhile is re-read and migrated rather than overwritten
-/// with the older value.
+/// [`migrate_state`] with the legacy force argument retained for callers.
 pub async fn migrate_state_with(
     target: &crate::pipeline_state::PipelineTarget,
     stores: &crate::pipeline_state::ops::Stores,
     row: Option<&str>,
     check: bool,
-    force: bool,
+    _force: bool,
 ) -> CliResult<StateMigrationReport> {
     use crate::pipeline_state::keys::KeyKind;
     use faucet_core::state_version::{StoredState, resolve_with};
     let rows = target.select(row)?;
+    let mut state_stores: Vec<&std::sync::Arc<dyn faucet_core::StateStore>> = Vec::new();
+    for row in &rows {
+        if let Some(store) = stores.for_row(&row.id)
+            && !state_stores
+                .iter()
+                .any(|other| std::sync::Arc::ptr_eq(other, store))
+        {
+            state_stores.push(store);
+        }
+    }
+    let reservation =
+        crate::pipeline_state::ops::reserve_admin(target, state_stores, check).await?;
     let entries = crate::pipeline_state::ops::collect_keys(target, stores).await?;
     let mut keys = Vec::new();
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
     for r in rows {
         let codec = crate::pipeline_state::ops::row_codec(r);
         let kind = r.source.as_ref().map(|(k, _)| k.clone());
@@ -98,22 +107,6 @@ pub async fn migrate_state_with(
                 e.key.kind == KeyKind::Bookmark && e.key.row.as_deref() == Some(r.id.as_str())
             })
             .collect();
-        if !check && let Some(store) = stores.for_row(&r.id) {
-            let mut bases = vec![target.base_key(&r.id)];
-            bases.extend(selected.iter().filter_map(|e| e.key.base(&target.pipeline)));
-            bases.dedup();
-            warnings.extend(
-                crate::pipeline_state::ops::refuse_if_running(
-                    store.as_ref(),
-                    target,
-                    &bases,
-                    crate::pipeline_state::ops::LeaseScope::Bases,
-                    force,
-                    chrono::Utc::now(),
-                )
-                .await?,
-            );
-        }
         for e in selected {
             let mut attempt = 0;
             let (stored, action, detail) = loop {
@@ -155,6 +148,7 @@ pub async fn migrate_state_with(
                 // Only replace the value this pass read: a run that persisted a
                 // newer bookmark meanwhile is re-read and migrated, never
                 // overwritten with the older one.
+                crate::pipeline_state::ops::check_admin(&reservation)?;
                 if store
                     .compare_and_put(&e.key.key, Some(&value), &codec.encode(data))
                     .await?
@@ -729,7 +723,8 @@ sink:\n  type: jsonl\n  config: { path: out.jsonl }\n";
     }
 
     /// A store where a run persists a newer bookmark just before the
-    /// migration writes — the first write only.
+    /// migration writes it — the first write to the bookmark key only (the
+    /// migration's own lease and reservation keys are written as usual).
     struct RunPersistsFirst {
         inner: faucet_core::MemoryStateStore,
         newer: serde_json::Value,
@@ -739,7 +734,7 @@ sink:\n  type: jsonl\n  config: { path: out.jsonl }\n";
     impl RunPersistsFirst {
         async fn race(&self, key: &str) {
             use faucet_core::StateStore as _;
-            if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if key == "orders::a" && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 self.inner.put(key, &self.newer).await.unwrap();
             }
         }

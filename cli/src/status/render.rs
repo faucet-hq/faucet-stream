@@ -248,7 +248,7 @@ fn details(r: &RowStatus, now: DateTime<Utc>) -> Vec<String> {
     }
     for reason in r.reasons.iter().filter(|x| {
         x.contains("unknown between runs")
-            || x.contains("without releasing")
+            || x.contains("has a stale lease")
             || x.contains("in flight")
     }) {
         marks.push(reason.clone());

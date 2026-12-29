@@ -431,11 +431,32 @@ pub fn plan_writes_ordered_borrowed<'a>(
     page: &'a [Value],
     spec: &WriteSpec,
 ) -> Vec<WritePlanRef<'a>> {
+    plan_ordered_by(page, spec, canonical)
+}
+
+/// Plan consecutive keyed operations without merging distinct JSON storage
+/// types. The backend resolves any additional key equivalence during writes.
+#[doc(hidden)]
+pub fn plan_writes_typed_ordered_borrowed<'a>(
+    page: &'a [Value],
+    spec: &WriteSpec,
+) -> Vec<WritePlanRef<'a>> {
+    plan_ordered_by(page, spec, |key| {
+        let values: Vec<&Value> = key.0.iter().map(|(_, value)| value).collect();
+        serde_json::to_string(&values).expect("JSON key serializes")
+    })
+}
+
+fn plan_ordered_by<'a>(
+    page: &'a [Value],
+    spec: &WriteSpec,
+    identity: impl Fn(&KeyTuple) -> String,
+) -> Vec<WritePlanRef<'a>> {
     let mut plans = Vec::new();
     let mut run_start: Option<usize> = None;
     let mut run_is_delete = false;
     let flush = |start: usize, end: usize, plans: &mut Vec<WritePlanRef<'a>>| {
-        let mut plan = plan_writes_borrowed(&page[start..end], spec);
+        let mut plan = plan_writes_by(&page[start..end], spec, &identity);
         plan.failed.clear();
         plans.push(plan);
     };

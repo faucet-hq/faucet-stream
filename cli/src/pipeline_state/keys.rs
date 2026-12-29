@@ -27,6 +27,7 @@ pub enum KeyKind {
     Status,
     /// `::__lease__` — an in-flight run.
     Lease,
+    FanOut,
     /// `{name}::__replication__` — the snapshot→CDC phase marker.
     Replication,
     /// `{name}::__backfill__::{hash}` — a backfill's progress marker.
@@ -53,6 +54,7 @@ impl KeyKind {
             Self::RollbackRun(_) => "rollback-run",
             Self::Status => "status",
             Self::Lease => "lease",
+            Self::FanOut => "fan-out",
             Self::Replication => "replication",
             Self::BackfillMarker(_) => "backfill-marker",
             Self::BackfillUnit(_) => "backfill-unit",
@@ -113,6 +115,7 @@ pub fn classify(pipeline: &str, key: &str) -> Option<ClassifiedKey> {
         Some(KeySuffix::RollbackRun(r)) => KeyKind::RollbackRun(r.clone()),
         Some(KeySuffix::Status) => KeyKind::Status,
         Some(KeySuffix::Lease) => KeyKind::Lease,
+        Some(KeySuffix::FanOut) => KeyKind::FanOut,
         None | Some(_) => KeyKind::Bookmark,
     };
     let row = parsed.row()?.to_string();
@@ -153,6 +156,18 @@ pub fn lease_key(base: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fan_out_handoff_key_is_a_marker_of_its_row() {
+        let key = faucet_core::StateKey::invocation("orders", "parent")
+            .with_suffix(faucet_core::KeySuffix::FanOut)
+            .render();
+        let classified = classify("orders", &key).unwrap();
+        assert_eq!(classified.kind, KeyKind::FanOut);
+        assert_eq!(classified.row.as_deref(), Some("parent"));
+        assert_eq!(classified.kind.label(), "fan-out");
+        assert!(classified.kind.is_marker());
+    }
 
     fn c(key: &str) -> ClassifiedKey {
         classify("orders", key).unwrap_or_else(|| panic!("{key} should classify"))

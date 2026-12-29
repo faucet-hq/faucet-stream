@@ -54,9 +54,7 @@ pub enum BackfillRange {
 }
 
 impl BackfillRange {
-    /// Canonical descriptor — the marker hash input and the operator-facing
-    /// identity of this backfill.
-    fn descriptor(&self, row: &str) -> String {
+    fn legacy_descriptor(&self, row: &str) -> String {
         match self {
             Self::Time {
                 from, to, window, ..
@@ -74,6 +72,47 @@ impl BackfillRange {
             ),
         }
     }
+
+    fn identity(&self) -> Value {
+        match self {
+            Self::Time {
+                from,
+                to,
+                window,
+                tz,
+            } => serde_json::json!({
+                "mode": "time",
+                "from": from.to_rfc3339(),
+                "to": to.to_rfc3339(),
+                "window": window.map(|w| w.to_string()),
+                "timezone": tz.zone().name(),
+            }),
+            Self::Bookmark { from, to, field } => serde_json::json!({
+                "mode": "bookmark",
+                "from": from,
+                "upper_bound": to.as_ref().zip(field.as_ref()),
+            }),
+        }
+    }
+}
+
+fn progress_descriptor(range: &BackfillRange, root: &ExpandedNode) -> CliResult<String> {
+    let working_directory = serde_json::to_value(std::env::current_dir()?).map_err(|_| {
+        CliError::Config("the backfill working directory is not valid UTF-8".into())
+    })?;
+    let identity = serde_json::json!({
+        "working_directory": working_directory,
+        "row": root.id,
+        "range": range.identity(),
+        "source_kind": root.source.kind,
+        "source_config": root.source.config,
+        "sink_ref": root.sink_ref,
+        "sink_kind": root.sink.kind,
+        "sink_config": root.sink.config,
+    });
+    let canonical = faucet_core::util::canonical_json(&identity);
+    let digest = faucet_core::idempotency::scope_key(&canonical, 0);
+    Ok(format!("v2|{digest}"))
 }
 
 /// Inputs for one `faucet backfill` invocation.
@@ -392,11 +431,14 @@ pub async fn run_backfill(
             window,
             tz,
         } => plan_windows(*from, *to, *window, *tz)?,
-        BackfillRange::Bookmark { .. } => vec![BackfillUnit {
-            id: "bookmark".into(),
-            start: chrono::Utc::now().fixed_offset(),
-            end: chrono::Utc::now().fixed_offset(),
-        }],
+        BackfillRange::Bookmark { .. } => {
+            let clock = chrono::Utc::now().fixed_offset();
+            vec![BackfillUnit {
+                id: "bookmark".into(),
+                start: clock,
+                end: clock,
+            }]
+        }
     };
     if units.len() > WARN_UNITS {
         tracing::warn!(
@@ -414,7 +456,7 @@ pub async fn run_backfill(
             units.len(),
         )));
     }
-    let descriptor = opts.range.descriptor(&root.id);
+    let descriptor = progress_descriptor(&opts.range, &root)?;
     let rhash = range_hash(&descriptor);
     let marker_k = marker_key(&opts.pipeline_name, &rhash);
 
@@ -431,11 +473,105 @@ pub async fn run_backfill(
             Arc::new(faucet_core::MemoryStateStore::new())
         }
     };
-    let stored_marker = store.get(&marker_k).await?;
+    let lease = if opts.dry_run {
+        None
+    } else {
+        let run_id = uuid::Uuid::now_v7().to_string();
+        let guard =
+            crate::pipeline_state::lease::try_acquire(store.clone(), &marker_k, &run_id, false)
+                .await
+                .map_err(|held| CliError::LeaseHeld(held.message(&marker_k)))?
+                .ok_or_else(|| {
+                    CliError::Config("could not acquire the backfill progress lease".into())
+                })?;
+        Some(guard)
+    };
+    let outcome = async {
+        let admission = if !opts.dry_run && root.state.as_ref().is_some_and(|s| s.kind != "memory")
+        {
+            Some(
+                crate::sub_run::WriteAdmission::acquire(&root, &opts.pipeline_name, store.clone())
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let lease_lost = lease
+            .as_ref()
+            .map_or_else(CancellationToken::new, |guard| guard.lost().child_token());
+        let _watch = admission
+            .as_ref()
+            .map(|admission| admission.stop_on_loss(&lease_lost));
+        let outcome = run_plan(
+            root, opts, units, store, descriptor, rhash, marker_k, lease_lost,
+        )
+        .await;
+        match admission {
+            Some(admission) => admission.finish(outcome).await,
+            None => outcome,
+        }
+    }
+    .await;
+    if let Some(guard) = lease {
+        guard.release().await;
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_plan(
+    root: ExpandedNode,
+    opts: BackfillOptions,
+    mut units: Vec<BackfillUnit>,
+    store: Arc<dyn StateStore>,
+    descriptor: String,
+    rhash: String,
+    marker_k: String,
+    lease_lost: CancellationToken,
+) -> CliResult<BackfillOutcome> {
+    let time_mode = matches!(opts.range, BackfillRange::Time { .. });
+    let stored_marker = store
+        .get(&marker_k)
+        .await?
+        .map(BackfillState::from_value)
+        .transpose()?;
+    if let Some(prior) = &stored_marker
+        && prior.descriptor != descriptor
+    {
+        return Err(CliError::Config(
+            "backfill progress contains a different identity for this state key".into(),
+        ));
+    }
+    if !time_mode && let Some(prior) = &stored_marker {
+        let clock = prior.bookmark_clock.ok_or_else(|| {
+            CliError::Config("backfill progress is missing its bookmark clock".into())
+        })?;
+        if !opts.restart {
+            units[0].start = clock;
+            units[0].end = clock;
+        }
+    }
+    if stored_marker.is_none() && !opts.restart && (!opts.dry_run || opts.resume) {
+        let legacy = opts.range.legacy_descriptor(&root.id);
+        let key = marker_key(&opts.pipeline_name, &range_hash(&legacy));
+        if store.get(&key).await?.is_some() {
+            return Err(CliError::Config(
+                "previous backfill progress has no destination or bookmark-field identity; \
+                 pass --restart to replay the range into the selected destination"
+                    .into(),
+            ));
+        }
+        if opts.resume {
+            return Err(CliError::Config(
+                "no saved backfill progress matches this range, destination, and bookmark field; \
+                 omit --resume to start a new backfill"
+                    .into(),
+            ));
+        }
+    }
     let fresh = stored_marker.is_none() || opts.restart;
-    let marker = match stored_marker {
-        Some(v) if opts.restart => {
-            let prior = BackfillState::from_value(v)?;
+    let mut marker = match stored_marker {
+        Some(prior) if opts.restart => {
             tracing::warn!(
                 done = prior.done_count(),
                 failed = prior.failed_count(),
@@ -443,8 +579,7 @@ pub async fn run_backfill(
             );
             BackfillState::new(descriptor.clone())
         }
-        Some(v) => {
-            let prior = BackfillState::from_value(v)?;
+        Some(prior) => {
             if !opts.resume && !opts.dry_run {
                 return Err(CliError::Config(format!(
                     "a previous backfill of this range exists ({} done, {} failed of {} \
@@ -458,6 +593,9 @@ pub async fn run_backfill(
         }
         None => BackfillState::new(descriptor.clone()),
     };
+    if !time_mode && fresh {
+        marker.bookmark_clock = Some(units[0].start);
+    }
 
     let planned = units.len();
     let zone = match &opts.range {
@@ -507,6 +645,35 @@ pub async fn run_backfill(
             &dest,
         )));
     }
+    let lease_error = || crate::pipeline_state::markers::RunMarkers::lease_lost_error(&marker_k);
+    if lease_lost.is_cancelled() {
+        return Err(lease_error());
+    }
+    if todo.is_empty() {
+        return Ok(BackfillOutcome {
+            descriptor,
+            planned,
+            skipped,
+            succeeded: 0,
+            failed: 0,
+            dry_run: false,
+            units: Vec::new(),
+        });
+    }
+    if opts.restart {
+        tokio::select! {
+            biased;
+            _ = lease_lost.cancelled() => return Err(lease_error()),
+            result = clear_scoped_unit_state(&store, &opts.pipeline_name, &rhash, &units) => result?,
+        }
+    }
+    let marker_value = marker.to_value()?;
+    tokio::select! {
+        biased;
+        _ = lease_lost.cancelled() => return Err(lease_error()),
+        result = store.put(&marker_k, &marker_value) => result?,
+    }
+
     let cancel = match &opts.cancel {
         Some(token) => token.child_token(),
         None => {
@@ -515,21 +682,6 @@ pub async fn run_backfill(
             token
         }
     };
-    // `--restart` means "start over": besides resetting the progress marker
-    // (done above), delete every planned unit's scoped state key so the run
-    // genuinely re-backfills from the start. Without this a bookmark-mode unit's
-    // surviving `{name}::backfill::{unit}` bookmark is kept (the seed is guarded
-    // `if is_none()`), silently resuming instead of restarting (audit #321 H3).
-    // Done here (execute path only) so a `--restart --dry-run` never mutates
-    // state. `units` still reflects the full plan (the marker was just reset).
-    if opts.restart {
-        clear_scoped_unit_state(&store, &opts.pipeline_name, &rhash, &units).await?;
-    }
-
-    // Persist the (possibly reset) marker up front so an early crash leaves a
-    // resumable record of the attempt.
-    store.put(&marker_k, &marker.to_value()?).await?;
-
     let limit = opts.concurrency.max(1);
     let mut join = tokio::task::JoinSet::new();
     let opts = Arc::new(opts);
@@ -537,7 +689,7 @@ pub async fn run_backfill(
     let total_todo = todo.len();
     let mut progress = Progress {
         marker,
-        marker_k,
+        marker_k: marker_k.clone(),
         planned,
         reports: Vec::with_capacity(total_todo),
         succeeded: 0,
@@ -550,7 +702,7 @@ pub async fn run_backfill(
     // has been spawned — so a crash mid-backfill loses no completed unit.
     let mut todo = todo.into_iter();
     loop {
-        while join.len() < limit && !cancel.is_cancelled() {
+        while join.len() < limit && !cancel.is_cancelled() && !lease_lost.is_cancelled() {
             let Some(unit) = todo.next() else { break };
             let opts = opts.clone();
             let root = root.clone();
@@ -566,14 +718,28 @@ pub async fn run_backfill(
                 (unit, result)
             });
         }
-        let Some(joined) = join.join_next().await else {
-            break;
+        let joined = tokio::select! {
+            biased;
+            _ = lease_lost.cancelled() => {
+                cancel.cancel();
+                while join.join_next().await.is_some() {}
+                return Err(lease_error());
+            }
+            joined = join.join_next() => joined,
         };
+        let Some(joined) = joined else { break };
         let (unit, result) =
             joined.map_err(|e| CliError::Internal(format!("backfill unit task panicked: {e}")))?;
-        progress
-            .settle(unit, result, &store, &opts.pipeline_name, &cancel)
-            .await?;
+        let settled = tokio::select! {
+            biased;
+            _ = lease_lost.cancelled() => Err(lease_error()),
+            result = progress.settle(unit, result, &store, &opts.pipeline_name, &cancel) => result,
+        };
+        if let Err(error) = settled {
+            cancel.cancel();
+            while join.join_next().await.is_some() {}
+            return Err(error);
+        }
     }
     let Progress {
         mut reports,
@@ -1207,8 +1373,12 @@ matrix:
             to: None,
             field: None,
         };
+        let root = crate::expand::expand(&parse_cfg(SCOPED)).unwrap().remove(0);
         let key = |r: &BackfillRange, row: &str| {
-            unit_state_key("orders", &range_hash(&r.descriptor(row)), "bookmark")
+            let mut root = root.clone();
+            root.id = row.into();
+            let descriptor = progress_descriptor(r, &root).unwrap();
+            unit_state_key("orders", &range_hash(&descriptor), "bookmark")
         };
         assert_ne!(key(&a, "orders"), key(&b, "orders"));
         assert_ne!(key(&a, "orders"), key(&a, "refunds"));
@@ -1236,10 +1406,10 @@ matrix:
     }
 
     #[test]
-    fn descriptor_distinguishes_ranges_and_rows() {
-        let r1 = time_range("2026-06-01", "2026-07-01", None).descriptor("a");
-        let r2 = time_range("2026-06-01", "2026-07-01", None).descriptor("b");
-        let r3 = time_range("2026-06-01", "2026-07-02", None).descriptor("a");
+    fn legacy_descriptor_distinguishes_ranges_and_rows() {
+        let r1 = time_range("2026-06-01", "2026-07-01", None).legacy_descriptor("a");
+        let r2 = time_range("2026-06-01", "2026-07-01", None).legacy_descriptor("b");
+        let r3 = time_range("2026-06-01", "2026-07-02", None).legacy_descriptor("a");
         assert_ne!(r1, r2);
         assert_ne!(r1, r3);
         let b = BackfillRange::Bookmark {
@@ -1247,7 +1417,7 @@ matrix:
             to: Some(json!(9)),
             field: Some("id".into()),
         }
-        .descriptor("a");
+        .legacy_descriptor("a");
         assert!(b.starts_with("bookmark|"), "{b}");
     }
 

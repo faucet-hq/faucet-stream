@@ -484,11 +484,13 @@ async fn run_yaml_str(
         )
         .await;
     }
-    let nodes = expand::expand(&crate::partition::resolve_runtime(&cfg).await?)?;
-    let nodes = match selection {
-        Some(sel) => sel.apply_resolved(&cfg, nodes, &auth).await?,
-        None => nodes,
-    };
+    let cfg = crate::partition::resolve_runtime(&cfg).await?;
+    let nodes = expand::expand(&cfg)?;
+    let default_selection = select::SelectionRequest::default();
+    let nodes = selection
+        .unwrap_or(&default_selection)
+        .apply_resolved(&cfg, nodes, &auth)
+        .await?;
     crate::runtime::run_local(
         nodes,
         executor::ExecuteOptions {

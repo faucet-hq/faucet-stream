@@ -17,6 +17,7 @@ pub use export::{OPENLINEAGE_SCHEMA_FACET_URL, to_json_schema, to_openlineage_fa
 
 use crate::contract::compile::type_matches;
 use crate::error::FaucetError;
+use crate::fidelity::cmp_number_to_bound;
 use serde_json::Value;
 
 /// One observed contract breach.
@@ -233,37 +234,6 @@ fn evaluate_record(
     None
 }
 
-/// Order a JSON number against an `f64` bound without rounding an integer
-/// operand above 2^53 through `f64` (CORE-86).
-fn cmp_number_to_bound(n: &serde_json::Number, bound: f64) -> Option<std::cmp::Ordering> {
-    let int = n
-        .as_i64()
-        .map(i128::from)
-        .or_else(|| n.as_u64().map(i128::from));
-    match int {
-        Some(i) => cmp_int_to_f64(i, bound),
-        None => n.as_f64()?.partial_cmp(&bound),
-    }
-}
-
-fn cmp_int_to_f64(i: i128, bound: f64) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
-    if bound.is_nan() {
-        return None;
-    }
-    let floor = bound.floor();
-    if floor >= 1.0e20 {
-        return Some(Ordering::Less);
-    }
-    if floor <= -1.0e20 {
-        return Some(Ordering::Greater);
-    }
-    match i.cmp(&(floor as i128)) {
-        Ordering::Equal if bound > floor => Some(Ordering::Less),
-        other => Some(other),
-    }
-}
-
 fn json_type_name(v: &Value) -> &'static str {
     match v {
         Value::Null => "null",
@@ -283,13 +253,7 @@ fn json_type_name(v: &Value) -> &'static str {
 fn enum_contains(allowed: &[Value], value: &Value) -> bool {
     allowed.iter().any(|v| match (v, value) {
         (Value::Number(a), Value::Number(b)) => {
-            if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
-                x == y
-            } else if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
-                x == y
-            } else {
-                matches!((a.as_f64(), b.as_f64()), (Some(x), Some(y)) if x == y)
-            }
+            crate::fidelity::cmp_numbers(a, b) == Some(std::cmp::Ordering::Equal)
         }
         _ => v == value,
     })
@@ -299,6 +263,23 @@ fn enum_contains(allowed: &[Value], value: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn numeric_enum_keeps_both_integer_boundaries_exact() {
+        assert!(!enum_contains(
+            &[json!(18446744073709551616.0)],
+            &json!(u64::MAX)
+        ));
+        assert!(!enum_contains(
+            &[json!(-9223372036854775808.0)],
+            &json!(i64::MIN + 1)
+        ));
+        assert!(enum_contains(
+            &[json!(-9223372036854775808.0)],
+            &json!(i64::MIN)
+        ));
+        assert!(enum_contains(&[json!(1.0)], &json!(1)));
+    }
 
     fn compiled(v: Value) -> CompiledContract {
         let spec: ContractSpec = serde_json::from_value(v).unwrap();
@@ -359,6 +340,7 @@ mod tests {
 
     #[test]
     fn int_to_f64_bound_ordering_edges() {
+        use crate::fidelity::cmp_int_to_f64;
         use std::cmp::Ordering;
         assert_eq!(cmp_int_to_f64(1, 1.5), Some(Ordering::Less));
         assert_eq!(cmp_int_to_f64(2, 1.5), Some(Ordering::Greater));

@@ -62,19 +62,79 @@ pub fn collected_tuple_key(dims: &[String], ctx: &HashMap<String, Value>) -> Str
         .join("&")
 }
 
-/// Enrich a product tuple `ctx` in place with every collected dimension whose
-/// list is available for this tuple, so `${<id>.<alias>}` resolves to the list.
-/// A collected dim with no entry for the tuple injects an empty list (the
-/// consuming request then renders an empty param — the "type has no properties"
-/// fallback). Pure.
-pub fn inject_collected(ctx: &mut HashMap<String, Value>, collected: &[CollectedDim]) {
-    for cd in collected {
-        let key = collected_tuple_key(&cd.dims, ctx);
-        let list = cd.by_tuple.get(&key).cloned().unwrap_or_default();
-        let mut obj = Map::new();
-        obj.insert(cd.alias.clone(), Value::Array(list));
-        ctx.insert(cd.id.clone(), Value::Object(obj));
+pub(crate) const MAX_DISCOVERY_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn value_bytes(value: &Value) -> usize {
+    let own = std::mem::size_of::<Value>();
+    own.saturating_add(match value {
+        Value::String(value) => value.len(),
+        Value::Array(values) => values.iter().fold(0usize, |size, value| {
+            size.saturating_add(value_bytes(value))
+        }),
+        Value::Object(values) => values.iter().fold(0usize, |size, (key, value)| {
+            size.saturating_add(key.len())
+                .saturating_add(value_bytes(value))
+        }),
+        _ => 0,
+    })
+}
+
+pub(crate) fn reserve_context_bytes(
+    remaining: &mut usize,
+    bytes: usize,
+) -> crate::error::CliResult<()> {
+    *remaining = remaining.checked_sub(bytes).ok_or_else(|| {
+        crate::error::CliError::Config(format!(
+            "fan_out tuple contexts exceed the {MAX_DISCOVERY_BYTES}-byte limit"
+        ))
+    })?;
+    Ok(())
+}
+
+pub fn inject_collected(
+    ctx: &mut HashMap<String, Value>,
+    collected: &[CollectedDim],
+) -> crate::error::CliResult<()> {
+    let mut remaining = MAX_DISCOVERY_BYTES;
+    for dim in collected {
+        inject_collected_dim(ctx, dim, &mut remaining)?;
     }
+    Ok(())
+}
+
+pub(crate) fn inject_collected_dim(
+    ctx: &mut HashMap<String, Value>,
+    dim: &CollectedDim,
+    remaining: &mut usize,
+) -> crate::error::CliResult<()> {
+    use crate::error::CliError;
+    if let Some(axis) = dim.dims.iter().find(|axis| !ctx.contains_key(*axis)) {
+        return Err(CliError::Config(format!(
+            "fan_out: collected row '{}' requires consumer axis '{axis}'",
+            dim.id
+        )));
+    }
+    let key = collected_tuple_key(&dim.dims, ctx);
+    let values = dim.by_tuple.get(&key).ok_or_else(|| {
+        CliError::Config(format!(
+            "fan_out: collected row '{}' has no result for the consumer tuple",
+            dim.id
+        ))
+    })?;
+    let bytes = values
+        .iter()
+        .fold(dim.id.len() + dim.alias.len(), |size, value| {
+            size.saturating_add(value_bytes(value))
+        });
+    reserve_context_bytes(remaining, bytes)?;
+    ctx.insert(
+        dim.id.clone(),
+        Value::Object(Map::from_iter([(
+            dim.alias.clone(),
+            Value::Array(values.clone()),
+        )])),
+    );
+    Ok(())
 }
 
 /// Project `select` (a JSONPath; a bare `a.b` path is read as `$.a.b`) from
@@ -127,11 +187,21 @@ impl ProjectionAcc {
 
     /// Project one page of records.
     pub fn push(&mut self, records: &[Value]) {
+        self.try_push(records, usize::MAX, |_| Ok(()))
+            .expect("unlimited projection");
+    }
+
+    pub(crate) fn try_push(
+        &mut self,
+        records: &[Value],
+        limit: usize,
+        mut reserve: impl FnMut(usize) -> crate::error::CliResult<()>,
+    ) -> crate::error::CliResult<()> {
         self.records += records.len();
         for rec in records {
             let matches = match &self.path {
-                None => vec![rec.clone()],
-                Some(p) => faucet_core::util::extract_records(rec, Some(p)).unwrap_or_default(),
+                None => vec![rec],
+                Some(p) => faucet_core::util::query_records(rec, p).unwrap_or_default(),
             };
             let mut any = false;
             for v in matches {
@@ -139,14 +209,29 @@ impl ProjectionAcc {
                     continue;
                 }
                 any = true;
-                if self.seen.insert(dedup_key(&v)) {
-                    self.out.push(v);
+                let bytes = value_bytes(v);
+                if limit != usize::MAX && bytes > MAX_DISCOVERY_BYTES {
+                    return Err(crate::error::CliError::Config(format!(
+                        "fan_out discovery value exceeds the {MAX_DISCOVERY_BYTES}-byte limit"
+                    )));
+                }
+                let key = faucet_core::util::canonical_json(v);
+                if !self.seen.contains(&key) {
+                    if self.out.len() >= limit {
+                        return Err(crate::error::CliError::Config(format!(
+                            "fan_out discovery exceeds the {limit}-value limit"
+                        )));
+                    }
+                    reserve(bytes.saturating_add(key.len()))?;
+                    self.seen.insert(key);
+                    self.out.push(v.clone());
                 }
             }
             if !any {
                 self.skipped += 1;
             }
         }
+        Ok(())
     }
 
     /// Records seen so far.
@@ -235,25 +320,6 @@ fn dot_path_as_brackets(select: &str) -> Option<String> {
 
 /// Text identity of a value for dedup, with object keys sorted so two
 /// objects that compare equal always produce the same key.
-fn dedup_key(v: &Value) -> String {
-    match v {
-        Value::Object(m) => {
-            let mut keys: Vec<&String> = m.keys().collect();
-            keys.sort();
-            let body: Vec<String> = keys
-                .into_iter()
-                .map(|k| format!("{}:{}", Value::String(k.clone()), dedup_key(&m[k])))
-                .collect();
-            format!("{{{}}}", body.join(","))
-        }
-        Value::Array(a) => {
-            let body: Vec<String> = a.iter().map(dedup_key).collect();
-            format!("[{}]", body.join(","))
-        }
-        other => other.to_string(),
-    }
-}
-
 /// The number of invocations `dims` expands to (the product of the value-set
 /// sizes). Returns `0` if any dimension is empty. Saturating, so it never
 /// overflows; compare against [`MAX_MATRIX_PRODUCT`]. Pure.
@@ -299,35 +365,22 @@ pub fn state_key_component(raw: &str, allow_separators: bool) -> String {
     faucet_core::state_key::encode_component(raw, allow_separators)
 }
 
-/// Stable, collision-resistant state-key suffix for one product tuple, in
-/// declared dimension order: `alias:value/alias:value…`, each part a legal
-/// state-key segment ([`state_key_component`]). `dims` supplies the order +
-/// aliases; `ctx` is one entry from [`cartesian`]. Pure.
+/// Typed product tuple suffix in declared dimension order. The version segment
+/// keeps old untyped checkpoints out of the typed namespace.
 pub fn tuple_state_key_suffix(dims: &[Dim], ctx: &HashMap<String, Value>) -> String {
-    dims.iter()
-        .map(|d| {
-            let v = ctx
-                .get(&d.id)
-                .and_then(|o| o.get(&d.alias))
-                .map(value_brief)
-                .unwrap_or_else(|| "(missing)".to_string());
-            format!(
-                "{}:{}",
-                state_key_component(&d.alias, false),
-                state_key_component(&v, false)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// Brief scalar rendering of a JSON value for a state-key segment.
-fn value_brief(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Null => "null".to_string(),
-        other => other.to_string(),
+    let mut suffix = String::from("tuple-v2");
+    for dim in dims {
+        let value = ctx
+            .get(&dim.id)
+            .and_then(|object| object.get(&dim.alias))
+            .map(faucet_core::util::canonical_json)
+            .unwrap_or_default();
+        suffix.push('/');
+        suffix.push_str(&state_key_component(&dim.alias, false));
+        suffix.push(':');
+        suffix.push_str(&state_key_component(&value, false));
     }
+    suffix
 }
 
 #[cfg(test)]
@@ -534,14 +587,25 @@ mod tests {
         };
         let mut ctx: HashMap<String, Value> =
             [("types".to_string(), json!({"name": "deal"}))].into();
-        inject_collected(&mut ctx, std::slice::from_ref(&cd));
+        inject_collected(&mut ctx, std::slice::from_ref(&cd)).unwrap();
         assert_eq!(ctx["props"]["name"], json!(["amount", "stage"]));
 
-        // A tuple with no collected entry injects an empty list.
         let mut miss: HashMap<String, Value> =
             [("types".to_string(), json!({"name": "ticket"}))].into();
-        inject_collected(&mut miss, &[cd]);
+        assert!(inject_collected(&mut miss, std::slice::from_ref(&cd)).is_err());
+        let mut empty = cd.clone();
+        empty
+            .by_tuple
+            .insert(collected_tuple_key(&empty.dims, &miss), Vec::new());
+        inject_collected(&mut miss, &[empty]).unwrap();
         assert_eq!(miss["props"]["name"], json!([]));
+
+        assert!(
+            inject_collected(&mut HashMap::new(), &[cd])
+                .unwrap_err()
+                .to_string()
+                .contains("consumer axis")
+        );
     }
 
     #[test]
@@ -552,8 +616,44 @@ mod tests {
         ];
         let ctxs = cartesian(&dims);
         let suffix = tuple_state_key_suffix(&dims, &ctxs[0]);
-        assert_eq!(suffix, "subsidiary_id:1/field_id:a");
+        assert!(
+            suffix.starts_with("tuple-v2/subsidiary_id:1/field_id:a.h"),
+            "{suffix}"
+        );
         faucet_core::state::validate_state_key(&format!("p::row::{suffix}")).unwrap();
+    }
+
+    #[test]
+    fn typed_tuple_keys_never_reuse_an_untyped_checkpoint() {
+        let dims = [dim("ids", "id", vec![json!(1), json!("1")])];
+        let contexts = cartesian(&dims);
+        let number = tuple_state_key_suffix(&dims, &contexts[0]);
+        let text = tuple_state_key_suffix(&dims, &contexts[1]);
+        assert_ne!(number, text);
+        assert_ne!(number, "id:1");
+        assert_ne!(text, "id:1");
+    }
+
+    #[test]
+    fn projection_refuses_a_new_value_at_the_limit_but_allows_duplicates() {
+        let mut projection = ProjectionAcc::new("$");
+        projection
+            .try_push(&[json!(1), json!(1)], 1, |_| Ok(()))
+            .unwrap();
+        assert!(projection.try_push(&[json!(2)], 1, |_| Ok(())).is_err());
+        assert_eq!(projection.finish().values, vec![json!(1)]);
+    }
+
+    #[test]
+    fn projection_stops_before_retaining_an_over_budget_match() {
+        let mut projection = ProjectionAcc::new("$.values[*]");
+        let input = [json!({"values": ["first", "second", "third"]})];
+        let mut remaining = value_bytes(&json!("first")) + json!("first").to_string().len();
+        let error = projection.try_push(&input, 10, |bytes| {
+            reserve_context_bytes(&mut remaining, bytes)
+        });
+        assert!(error.is_err());
+        assert_eq!(projection.finish().values, vec![json!("first")]);
     }
 
     #[test]
@@ -578,7 +678,11 @@ mod tests {
         }
         let distinct: std::collections::HashSet<_> = keys.iter().collect();
         assert_eq!(distinct.len(), keys.len(), "{keys:?}");
-        assert!(keys[0].starts_with("p::row::email:ax.com.h"), "{}", keys[0]);
+        assert!(
+            keys[0].starts_with("p::row::tuple-v2/email:ax.com.h"),
+            "{}",
+            keys[0]
+        );
         assert_eq!(
             keys,
             ctxs.iter()

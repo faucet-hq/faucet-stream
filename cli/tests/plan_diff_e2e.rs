@@ -78,7 +78,15 @@ async fn run_records_snapshot_then_plan_diff_reads_it() {
     assert!(!snap.rows.is_empty());
 
     // `plan --diff` now compares the current config against the recorded run.
-    faucet_cli::commands::plan::run(plan_diff_args(cfg_path))
+    faucet_cli::commands::plan::run(plan_diff_args(cfg_path.clone()))
         .await
         .expect("plan --diff against recorded snapshot");
+
+    let mut args = plan_diff_args(cfg_path);
+    args.row = Some("unknown-row".into());
+    let err = faucet_cli::commands::plan::run(args).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("no row with id 'unknown-row' in either snapshot")
+    );
 }

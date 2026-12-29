@@ -224,8 +224,8 @@ matrix row, a topology node, a `vars:` value, or a block such as `masking:`,
 
 `${now.*}` tokens inject the current wall time into **source and sink config
 values** — and into a **`set` transform's values**, so a run can stamp a column
-with the run date (`set: { values: { run_date: "${now.date}" } }`, #568). Each
-invocation evaluates them once at run time:
+with the run date (`set: { values: { run_date: "${now.date}" } }`, #568). Matrix
+invocations and topology nodes use their configured run clock:
 
 | Token | Example output | Notes |
 |-------|---------------|-------|
@@ -476,8 +476,14 @@ A row's id is part of its state key, so renaming a row would start it from
 scratch. `legacy_state_ids: [old_id, …]` lists ids the row's state was stored
 under before; while the row has no state of its own, its first run moves the
 bookmark from the first of them that holds one (a partition chunk looks under
-`old_id::partition::<chunk>`). `faucet discover` and runtime fan-out write it
-when a dataset's id changed (see [Discover](/faucet-stream/cookbook/discover/)).
+`old_id::partition::<chunk>`). Before declaring an alias, verify that the old
+bookmark belongs to the same source and state store. A current row ID cannot
+be claimed by another row, and an alias has one owner across the pipeline.
+An alias must resolve to a bookmark key for the row's layout. On an
+unpartitioned row, `__replication__` resolves to the pipeline's replication
+marker and is refused.
+Review aliases saved by older releases of
+[Discover](/faucet-stream/cookbook/discover/).
 
 ### `fan_out:` / `for_each:` — discovery-driven fan-out (#501)
 
@@ -542,14 +548,18 @@ Semantics:
   per-invocation without multiplying the matrix.
 - Each dimension is folded into the row's `depends_on`, so readiness, the skip
   cascade, and cycle detection reuse the ordering machinery. Per-tuple state
-  keys (`{name}::{row}::alias:value/…`; a value outside `[A-Za-z0-9_.-]` or longer
-  than 64 characters is replaced by a readable prefix plus a hash) let every cell resume independently.
+  keys let each cell resume independently. The suffix starts with `tuple-v2/`
+  and includes typed JSON values, so a number and a string with the same
+  spelling have separate checkpoints. Review any migration from the old
+  untyped keys before resuming an existing pipeline.
 - Guards (all at load time via `faucet validate`): `for_each` must name
   `fan_out:` rows; a `fan_out:` row can't carry a sink or `parent:`, and
   no row can name one in `parent:` (use `for_each:`);
-  `for_each` can't combine with `parent:` (v1). The product is
-  bounded by `MAX_MATRIX_PRODUCT` (10 000) — a larger cross-product fails
-  rather than spawning an unbounded fleet.
+  `for_each` can't combine with `parent:` (v1). At runtime, each discovery
+  invocation can retain up to 10,000 distinct values, and each product can
+  expand to at most 10,000 invocations. Discovery has a run-wide 16 MiB
+  budget for retained data and keys. Each execution level has a separate
+  16 MiB budget for tuple and collected-list payloads.
 
 See `cli/examples/discovery_matrix.yaml`.
 
@@ -568,7 +578,9 @@ Two additions cover it:
   deduped value-set as **one list per upstream tuple** (not a cartesian axis).
   A consuming row references it as `${<id>.<alias>}`, which renders the list
   **comma-joined** (e.g. `?properties=a,b,c`). Referencing a collected row adds
-  it to the consuming row's `depends_on` automatically.
+  it to the consuming row's `depends_on` automatically. The consumer must
+  include the collector's upstream axes in its `for_each:` list. A missing
+  tuple fails the consumer. A successful empty collection remains empty.
 
 ```yaml
 matrix:
@@ -1129,9 +1141,9 @@ resilience:
 - **`circuit_breaker`** — `consecutive_failures` consecutive fully-failed pages
   open the breaker and fail the run with a `CircuitOpen` error;
   `cooldown_secs` is advisory for `faucet schedule` (delays the next cron tick).
-- **`poison`** — per-row DLQ-path handling: `max_row_attempts` re-submits a
-  still-failing retriable row before the terminal `action` — `dlq` (requires a
-  `dlq:` block), `drop`, or `fail`.
+- **`poison`** — per-row DLQ-path handling. `max_row_attempts` applies to
+  retriable row failures on sinks that declare replay-safe writes. The terminal
+  `action` is `dlq` (requires a `dlq:` block), `drop`, or `fail`.
 
 The `rest` source's legacy `max_retries` / `retry_backoff` fields win when set
 explicitly; otherwise the injected policy's `max_attempts` + `base` apply (its
@@ -1533,7 +1545,7 @@ partition:
   to: 1000000              # or a probe: { from_source: {…}, value_path: "$.max_id" }
   chunk_size: 10000
   bounds: inclusive        # integer only — REQUIRED, no default
-  to_unbounded: false      # defaults ON when `to` is discovered; the last chunk's `end` is then the largest integer
+  to_unbounded: false      # when true, requires a literal `to` and uses the largest integer for the last chunk
 ```
 
 | Kind | Fields | Tokens |

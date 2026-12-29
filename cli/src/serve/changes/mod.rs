@@ -623,6 +623,7 @@ async fn plan_run(
         &principal,
         crate::runtime::server::Submission::new(&req.config, req.config_format.into())
             .selected(req.selection.as_ref())
+            .for_run()
             .with_caller_fields(&req.caller_fields),
         crate::runtime::server::Gates {
             policy: true,

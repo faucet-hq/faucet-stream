@@ -33,14 +33,14 @@ fn load_fixture_file(path: &Path) -> CliResult<Vec<Value>> {
             .enumerate()
             .filter(|(_, line)| !line.trim().is_empty())
             .map(|(i, line)| {
-                serde_json::from_str(line).map_err(|e| CliError::ParseConfig {
+                faucet_core::fidelity::from_str(line).map_err(|e| CliError::ParseConfig {
                     path: path.to_path_buf(),
                     message: format!("line {}: {e}", i + 1),
                 })
             })
             .collect(),
         Some("json") => as_array(
-            serde_json::from_str(&text).map_err(|e| CliError::ParseConfig {
+            faucet_core::fidelity::from_str(&text).map_err(|e| CliError::ParseConfig {
                 path: path.to_path_buf(),
                 message: e.to_string(),
             })?,
@@ -131,6 +131,21 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn json_inputs_preserve_unrepresentable_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = r#"{"exact":18446744073709551617,"ordinary":1.5}"#;
+        let expected = vec![json!({"exact": "18446744073709551617", "ordinary": 1.5})];
+        for (name, text) in [
+            ("f.json", format!("[{record}]")),
+            ("f.jsonl", format!("\n{record}\n")),
+        ] {
+            std::fs::write(dir.path().join(name), text).unwrap();
+            let records = load_input(dir.path(), &InputSpec::Path(name.into())).unwrap();
+            assert_eq!(records, expected, "{name}");
+        }
     }
 
     #[test]

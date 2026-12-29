@@ -1,13 +1,13 @@
 //! `faucet state show|set|reset|export|import` (#735) as reusable operations —
 //! the CLI command and the `/v1/state` endpoints are thin adapters over these.
 //!
-//! Every mutation plans first (`dry_run` returns the plan without writing) and
-//! refuses to touch a row whose run lease is live unless forced. Exactly-once
+//! A writing mutation reserves the namespace before planning and applying.
+//! A dry run returns the plan without writing. Exactly-once
 //! rows keep their envelope: the committed sequence is never lowered, and it is
 //! raised to the sink's watermark when that is ahead, so a moved or reset
 //! bookmark is honoured instead of being re-anchored to the sink's position.
 
-use super::keys::{ClassifiedKey, KeyKind, classify};
+use super::keys::{ClassifiedKey, KeyKind};
 use super::lease::{self, RunLease};
 use super::target::{PipelineTarget, RowRole, RowTarget};
 use crate::auth_catalog::AuthCatalog;
@@ -128,30 +128,48 @@ pub struct KeyEntry {
 /// Every key under the namespace, classified — listed where the stores can
 /// enumerate, derived from the config otherwise.
 pub async fn collect_keys(target: &PipelineTarget, stores: &Stores) -> CliResult<Vec<KeyEntry>> {
+    Ok(collect_stored_keys(target, stores)
+        .await?
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect())
+}
+
+async fn collect_stored_keys(
+    target: &PipelineTarget,
+    stores: &Stores,
+) -> CliResult<Vec<(KeyEntry, usize)>> {
     let prefix = namespace_prefix(&target.pipeline);
-    let mut keys: BTreeMap<String, ClassifiedKey> = BTreeMap::new();
-    for (_, store) in stores.all() {
+    let reservation_key = super::keys::lease_key(&target.pipeline);
+    let classify = target.key_classifier();
+    let mut keys = BTreeMap::new();
+    for (index, (_, store)) in stores.all().enumerate() {
         let listed = if store.supports_list() {
             store.list(&prefix).await?
         } else {
             derived_keys(target, store.as_ref()).await?
         };
         for k in listed {
-            if let Some(c) = classify(&target.pipeline, &k) {
-                keys.insert(k, c);
+            if k == reservation_key {
+                continue;
+            }
+            let Some(key) = classify(&k) else {
+                continue;
+            };
+            let Some(value) = store.get(&k).await? else {
+                continue;
+            };
+            if keys
+                .insert(k.clone(), (KeyEntry { key, value }, index))
+                .is_some()
+            {
+                return Err(CliError::Config(format!(
+                    "state key '{k}' exists in more than one store; reconcile its copies first"
+                )));
             }
         }
     }
-    let mut out = Vec::new();
-    for (k, c) in keys {
-        let Some(store) = stores.for_key(&c) else {
-            continue;
-        };
-        if let Some(value) = store.get(&k).await? {
-            out.push(KeyEntry { key: c, value });
-        }
-    }
-    Ok(out)
+    Ok(keys.into_values().collect())
 }
 
 /// The keys a config implies, for a store that cannot list: each row's
@@ -159,22 +177,59 @@ pub async fn collect_keys(target: &PipelineTarget, stores: &Stores) -> CliResult
 async fn derived_keys(target: &PipelineTarget, store: &dyn StateStore) -> CliResult<Vec<String>> {
     let mut out = Vec::new();
     for r in &target.rows {
-        let base = target.base_key(&r.id);
-        let index = crate::rollback::state::index_key(&base);
-        if let Some(v) = store.get(&index).await? {
-            for run in crate::rollback::state::RunIndex::decode(Some(&v)).runs {
-                out.push(crate::rollback::state::marker_key(&base, &run));
-            }
-        }
-        out.push(index);
-        out.push(crate::sla::sla_state_key(&base));
-        out.push(crate::profiling::profiling_state_key(&base));
-        out.push(super::keys::status_key(&base));
-        out.push(super::keys::lease_key(&base));
-        out.push(base);
+        out.extend(derived_invocation_keys(&target.base_key(&r.id), store).await?);
     }
     out.push(crate::replication::state::marker_key(&target.pipeline));
     Ok(out)
+}
+
+async fn derived_invocation_keys(base: &str, store: &dyn StateStore) -> CliResult<Vec<String>> {
+    let index = crate::rollback::state::index_key(base);
+    let mut out = vec![
+        index.clone(),
+        crate::sla::sla_state_key(base),
+        crate::profiling::profiling_state_key(base),
+        super::keys::status_key(base),
+        super::keys::lease_key(base),
+        base.to_owned(),
+    ];
+    if let Some(v) = store.get(&index).await? {
+        for run in crate::rollback::state::RunIndex::decode(Some(&v)).runs {
+            out.push(crate::rollback::state::marker_key(base, &run));
+        }
+    }
+    Ok(out)
+}
+
+async fn collect_row_keys(
+    target: &PipelineTarget,
+    stores: &Stores,
+    row: &RowTarget,
+    base: &str,
+) -> CliResult<Vec<KeyEntry>> {
+    let Some(store) = stores.for_row(&row.id) else {
+        return Ok(Vec::new());
+    };
+    let listed = if store.supports_list() {
+        let prefix = faucet_core::StateKey::from_rendered(base).children_prefix();
+        let mut keys = store.list(&prefix).await?;
+        keys.push(base.to_owned());
+        keys
+    } else {
+        derived_invocation_keys(base, store.as_ref()).await?
+    };
+    let classify = target.key_classifier();
+    let mut entries = Vec::new();
+    for key in listed {
+        if let Some(key) = classify(&key)
+            && key.row.as_deref() == Some(row.id.as_str())
+            && let Some(value) = store.get(&key.key).await?
+        {
+            entries.push(KeyEntry { key, value });
+        }
+    }
+    entries.sort_by(|a, b| a.key.key.cmp(&b.key.key));
+    Ok(entries)
 }
 
 // ── show ────────────────────────────────────────────────────────────────────
@@ -313,7 +368,12 @@ pub async fn show(
     now: DateTime<Utc>,
 ) -> CliResult<ShowReport> {
     let selected: Vec<&RowTarget> = target.select(row)?;
-    let entries = collect_keys(target, stores).await?;
+    let entries = if let Some(row) = row {
+        let row = target.row(row)?;
+        collect_row_keys(target, stores, row, &target.base_key(&row.id)).await?
+    } else {
+        collect_keys(target, stores).await?
+    };
     let mut rows = Vec::new();
     for r in &selected {
         let base = target.base_key(&r.id);
@@ -343,8 +403,8 @@ pub async fn show(
                 (KeyKind::Bookmark, Some(_)) => state.sub_bookmarks.push(e.clone()),
                 (KeyKind::Lease, None) if e.value.is_null() => {}
                 (KeyKind::Lease, None) => {
-                    state.running =
-                        RunLease::from_value(e.value.clone()).filter(|l| l.is_live(now));
+                    state.running = RunLease::from_value(e.value.clone())
+                        .filter(|l| lease::is_active(&base, l, now));
                     state.markers.push(e.clone());
                 }
                 _ => state.markers.push(e.clone()),
@@ -423,7 +483,7 @@ async fn live_leases(
     let mut out = Vec::new();
     for base in bases {
         if let Some(l) = lease::read(store, &base).await?
-            && l.is_live(now)
+            && lease::is_active(&base, &l, now)
         {
             out.push((base, l));
         }
@@ -455,7 +515,7 @@ pub(crate) async fn refuse_if_running(
     for base in bases {
         if !held.iter().any(|(b, _)| b == base)
             && let Some(l) = lease::read(store, base).await?
-            && l.is_live(now)
+            && lease::is_active(base, &l, now)
         {
             held.push((base.clone(), l));
         }
@@ -483,6 +543,64 @@ pub(crate) async fn refuse_if_running(
     Ok(warnings)
 }
 
+pub(crate) async fn reserve_admin<'a>(
+    target: &PipelineTarget,
+    stores: impl IntoIterator<Item = &'a Arc<dyn StateStore>>,
+    dry_run: bool,
+) -> CliResult<Vec<lease::LeaseGuard>> {
+    if dry_run {
+        return Ok(Vec::new());
+    }
+    let stores: Vec<_> = stores.into_iter().collect();
+    let base = &target.pipeline;
+    let mut guards = Vec::new();
+    for store in &stores {
+        if !store.supports_list() {
+            return Err(CliError::StateBusy(
+                "state administration requires a store that can enumerate live leases".into(),
+            ));
+        }
+        let owner = format!("state-admin-{}", uuid::Uuid::now_v7());
+        guards.push(
+            lease::require(Arc::clone(store), base, &owner, false)
+                .await
+                .map_err(|error| match error {
+                    CliError::LeaseHeld(message) => CliError::StateBusy(message),
+                    other => other,
+                })?,
+        );
+    }
+    let prefix = namespace_prefix(base);
+    let suffix = faucet_core::KeySuffix::Lease.tail();
+    for store in stores {
+        for key in store.list(&prefix).await? {
+            let Some(held_base) = key.strip_suffix(&suffix) else {
+                continue;
+            };
+            if held_base != base
+                && let Some(held) = lease::read_strict(store.as_ref(), held_base).await?
+                && lease::is_active(held_base, &held, Utc::now())
+            {
+                return Err(CliError::StateBusy(format!(
+                    "'{held_base}' is held by run {} — wait for it to finish",
+                    held.run_id
+                )));
+            }
+        }
+    }
+    check_admin(&guards)?;
+    Ok(guards)
+}
+
+pub(crate) fn check_admin(guards: &[lease::LeaseGuard]) -> CliResult<()> {
+    if guards.iter().any(|guard| guard.lost().is_cancelled()) {
+        return Err(CliError::StateBusy(
+            "state administration reservation was lost".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn store_for<'a>(stores: &'a Stores, row: &RowTarget) -> CliResult<&'a Arc<dyn StateStore>> {
     stores.for_row(&row.id).ok_or_else(|| {
         CliError::Config(format!(
@@ -497,7 +615,16 @@ fn row_key(
     row: &RowTarget,
     parent_key: Option<&str>,
 ) -> CliResult<String> {
-    let key = crate::executor::build_state_key(&target.pipeline, &row.id, parent_key);
+    let key = match parent_key.and_then(|key| key.strip_prefix("json:")) {
+        Some(json) => {
+            let value = serde_json::from_str(json)
+                .map_err(|e| CliError::Config(format!("invalid JSON parent key: {e}")))?;
+            faucet_core::StateKey::invocation(&target.pipeline, &row.id)
+                .with_parent_value(&value)
+                .render()
+        }
+        None => crate::executor::build_state_key(&target.pipeline, &row.id, parent_key),
+    };
     validate_state_key(&key).map_err(|e| CliError::Config(format!("state key '{key}': {e}")))?;
     Ok(key)
 }
@@ -678,15 +805,20 @@ pub async fn set(
     }
     let store = store_for(stores, row)?;
     let key = row_key(target, row, req.parent_key.as_deref())?;
-    let mut warnings = refuse_if_running(
-        store.as_ref(),
-        target,
-        &[target.base_key(&row.id), key.clone()],
-        LeaseScope::Bases,
-        req.force,
-        now,
-    )
-    .await?;
+    let reservation = reserve_admin(target, [store], req.dry_run).await?;
+    let mut warnings = if req.dry_run {
+        refuse_if_running(
+            store.as_ref(),
+            target,
+            &[target.base_key(&row.id), key.clone()],
+            LeaseScope::Bases,
+            req.force,
+            now,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
     let before = store.get(&key).await?;
     let eo = row.atomic_watermark || before.as_ref().is_some_and(is_envelope);
     let (after, exactly_once) = if eo {
@@ -698,6 +830,7 @@ pub async fn set(
     };
     let after = row_codec_with(row, req.legacy_format).encode(&after);
     if !req.dry_run {
+        check_admin(&reservation)?;
         store.put(&key, &after).await?;
     }
     Ok(SetOutcome {
@@ -762,11 +895,11 @@ pub async fn reset(
     let row = target.row(&req.row)?;
     let store = store_for(stores, row)?;
     let base = target.base_key(&row.id);
-    let entries: Vec<KeyEntry> = collect_keys(target, stores)
-        .await?
-        .into_iter()
-        .filter(|e| e.key.row.as_deref() == Some(&row.id))
-        .collect();
+    let scope = if let Some(parent) = req.parent_key.as_deref() {
+        row_key(target, row, Some(parent))?
+    } else {
+        base.clone()
+    };
     if row.role == RowRole::Child && req.parent_key.is_none() && !store.supports_list() {
         return Err(CliError::Config(format!(
             "row '{}' is a child row and this state store cannot enumerate its per-parent \
@@ -774,9 +907,11 @@ pub async fn reset(
             row.id
         )));
     }
+    let reservation = reserve_admin(target, [store], req.dry_run).await?;
+    let entries = collect_row_keys(target, stores, row, &scope).await?;
     let wanted = |e: &KeyEntry| -> bool {
-        if let Some(pk) = &req.parent_key
-            && e.key.sub.as_deref() != Some(pk.as_str())
+        if req.parent_key.is_some()
+            && e.key.base(&target.pipeline).as_deref() != Some(scope.as_str())
         {
             return false;
         }
@@ -787,22 +922,68 @@ pub async fn reset(
         }
     };
     let targets: Vec<&KeyEntry> = entries.iter().filter(|e| wanted(e)).collect();
-    let mut bases: Vec<String> = vec![base.clone()];
+    let mut bases = vec![scope.clone()];
     bases.extend(targets.iter().filter_map(|e| e.key.base(&target.pipeline)));
+    let mut aliases = Vec::new();
+    if req.parent_key.is_none() {
+        for old in &row.legacy_state_ids {
+            let key = target.base_key(old);
+            if bases.contains(&key) {
+                continue;
+            }
+            bases.push(key.clone());
+            if let Some(value) = store.get(&key).await? {
+                aliases.push(KeyChange {
+                    key,
+                    before: value,
+                    after: None,
+                });
+            }
+        }
+    }
     bases.dedup();
-    let mut warnings = refuse_if_running(
-        store.as_ref(),
-        target,
-        &bases,
-        LeaseScope::Bases,
-        req.force,
-        now,
-    )
-    .await?;
+    let mut warnings = if req.dry_run {
+        refuse_if_running(
+            store.as_ref(),
+            target,
+            &bases,
+            LeaseScope::Bases,
+            req.force,
+            now,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
 
-    let mut changes = Vec::new();
+    let alias_count = aliases.len();
+    let mut changes = aliases;
     let mut exactly_once = None;
     let mut rewind: Vec<String> = Vec::new();
+    if row.atomic_watermark
+        && (row.role == RowRole::Root
+            || row.role == RowRole::TopologySink
+            || req.parent_key.is_some())
+        && !targets.iter().any(|entry| entry.key.key == scope)
+    {
+        if req.rewind_token {
+            rewind.push(scope.clone());
+        } else {
+            let adj = envelope_seq(row, &scope, None, auth, req.skip_watermark_check).await?;
+            if adj.sink_seq.is_some() {
+                warnings.push(adj.note.clone());
+                changes.push(KeyChange {
+                    key: scope,
+                    before: Value::Null,
+                    after: Some(
+                        row_codec_with(row, req.legacy_format)
+                            .encode(&wrap_state(None, adj.written_seq)),
+                    ),
+                });
+                exactly_once = Some(adj);
+            }
+        }
+    }
     for e in targets {
         let eo_bookmark =
             e.key.kind == KeyKind::Bookmark && (row.atomic_watermark || is_envelope(&e.value));
@@ -842,13 +1023,18 @@ pub async fn reset(
     }
     let mut token_rewound = false;
     if !req.dry_run {
+        for alias in &changes[..alias_count] {
+            check_admin(&reservation)?;
+            store.delete(&alias.key).await?;
+        }
         // Tokens go first: the state keys still name them if a rewind fails,
         // so running the reset again finishes it.
         if !rewind.is_empty() {
             let sink = build_row_sink(row, auth).await?;
-            token_rewound = rewind_tokens(sink.as_ref(), &rewind).await?;
+            token_rewound = rewind_tokens(sink.as_ref(), &rewind, &reservation).await?;
         }
-        for c in &changes {
+        for c in &changes[alias_count..] {
+            check_admin(&reservation)?;
             match &c.after {
                 Some(v) => store.put(&c.key, v).await?,
                 None => store.delete(&c.key).await?,
@@ -867,8 +1053,13 @@ pub async fn reset(
 
 /// Rewind each key's commit token in order; a failure names the keys already
 /// rewound.
-async fn rewind_tokens(sink: &dyn faucet_core::Sink, keys: &[String]) -> CliResult<bool> {
+async fn rewind_tokens(
+    sink: &dyn faucet_core::Sink,
+    keys: &[String],
+    reservation: &[lease::LeaseGuard],
+) -> CliResult<bool> {
     for (i, key) in keys.iter().enumerate() {
+        check_admin(reservation)?;
         sink.rewind_commit_token(key, None).await.map_err(|err| {
             let done = if i == 0 {
                 "no commit token was rewound".to_string()
@@ -924,7 +1115,7 @@ pub struct ImportOutcome {
     pub existing: Vec<String>,
     pub written: Vec<String>,
     pub deleted: Vec<String>,
-    /// Every store written went through one all-or-nothing batch.
+    /// The entire import is one atomic write batch or a no-op.
     pub atomic: bool,
     pub applied: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -956,12 +1147,14 @@ pub async fn import(
             "the config has no `state:` block — pass --to-state to choose where to import".into(),
         ));
     }
-    let existing: Vec<KeyEntry> = collect_keys(target, stores)
+    let reservation =
+        reserve_admin(target, stores.all().map(|(_, store)| store), req.dry_run).await?;
+    let existing: Vec<_> = collect_stored_keys(target, stores)
         .await?
         .into_iter()
-        .filter(|e| e.key.kind != KeyKind::Lease)
+        .filter(|(entry, _)| entry.key.kind != KeyKind::Lease)
         .collect();
-    let existing_keys: Vec<String> = existing.iter().map(|e| e.key.key.clone()).collect();
+    let existing_keys: Vec<String> = existing.iter().map(|(e, _)| e.key.key.clone()).collect();
     if !existing.is_empty() && !req.overwrite {
         return Err(CliError::Config(format!(
             "pipeline '{}' already has {} state key(s) in the target store — pass --overwrite to \
@@ -971,24 +1164,27 @@ pub async fn import(
         )));
     }
     let mut warnings = Vec::new();
-    for (_, store) in stores.all() {
-        warnings.extend(
-            refuse_if_running(
-                store.as_ref(),
-                target,
-                &[],
-                LeaseScope::Namespace,
-                req.force,
-                now,
-            )
-            .await?,
-        );
+    if req.dry_run {
+        for (_, store) in stores.all() {
+            warnings.extend(
+                refuse_if_running(
+                    store.as_ref(),
+                    target,
+                    &[],
+                    LeaseScope::Namespace,
+                    req.force,
+                    now,
+                )
+                .await?,
+            );
+        }
     }
 
     // Route each key to the store its row uses.
     let mut groups: Vec<StoreGroup> = Vec::new();
+    let classify = target.key_classifier();
     for (key, value) in &req.export.keys {
-        let Some(c) = classify(&target.pipeline, key) else {
+        let Some(c) = classify(key) else {
             continue;
         };
         if c.kind == KeyKind::Lease {
@@ -1005,17 +1201,45 @@ pub async fn import(
             None => groups.push((Arc::clone(store), vec![(key.clone(), value.clone())])),
         }
     }
-    let stale: Vec<&KeyEntry> = existing
-        .iter()
-        .filter(|e| !req.export.keys.contains_key(&e.key.key))
-        .collect();
+    let prefix = namespace_prefix(&target.pipeline);
+    let mut stale = Vec::new();
+    let mut preserved = 0;
+    for entry @ (key, source) in &existing {
+        if req.export.keys.contains_key(&key.key.key) {
+            if stores
+                .for_key(&key.key)
+                .is_some_and(|dest| !Arc::ptr_eq(dest, &stores.stores[*source]))
+            {
+                return Err(CliError::Config(format!(
+                    "state key '{}' exists in a different store from its import destination; use an explicit destination to migrate it",
+                    key.key.key
+                )));
+            }
+        } else if key
+            .key
+            .key
+            .strip_prefix(&prefix)
+            .is_some_and(|tail| !tail.contains("::"))
+        {
+            stale.push(entry);
+        } else {
+            preserved += 1;
+        }
+    }
+    if preserved > 0 {
+        warnings.push(format!(
+            "preserved {preserved} omitted descendant state key(s) whose namespace ownership cannot be inferred"
+        ));
+    }
     let mut out = ImportOutcome {
         pipeline: target.pipeline.clone(),
         keys: req.export.keys.len(),
         existing: existing_keys,
         written: Vec::new(),
         deleted: Vec::new(),
-        atomic: groups.iter().all(|(s, _)| s.supports_atomic_batch()),
+        atomic: stale.is_empty()
+            && groups.len() <= 1
+            && groups.iter().all(|(s, _)| s.supports_atomic_batch()),
         applied: !req.dry_run,
         error: None,
         warnings,
@@ -1025,11 +1249,15 @@ pub async fn import(
             .iter()
             .flat_map(|(_, e)| e.iter().map(|(k, _)| k.clone()))
             .collect();
-        out.deleted = stale.iter().map(|e| e.key.key.clone()).collect();
+        out.deleted = stale.iter().map(|(e, _)| e.key.key.clone()).collect();
         return Ok(out);
     }
     for (store, entries) in &groups {
         if store.supports_atomic_batch() {
+            if let Err(error) = check_admin(&reservation) {
+                out.error = Some(error.to_string());
+                return Ok(out);
+            }
             if let Err(e) = store.put_batch(entries).await {
                 out.error = Some(e.to_string());
                 return Ok(out);
@@ -1037,6 +1265,10 @@ pub async fn import(
             out.written.extend(entries.iter().map(|(k, _)| k.clone()));
         } else {
             for (k, v) in entries {
+                if let Err(error) = check_admin(&reservation) {
+                    out.error = Some(error.to_string());
+                    return Ok(out);
+                }
                 if let Err(e) = store.put(k, v).await {
                     out.error = Some(format!("writing '{k}': {e}"));
                     return Ok(out);
@@ -1045,10 +1277,12 @@ pub async fn import(
             }
         }
     }
-    for e in stale {
-        let Some(store) = stores.for_key(&e.key) else {
-            continue;
-        };
+    for (e, source) in stale {
+        if let Err(error) = check_admin(&reservation) {
+            out.error = Some(error.to_string());
+            return Ok(out);
+        }
+        let store = &stores.stores[*source];
         if let Err(err) = store.delete(&e.key.key).await {
             out.error = Some(format!("deleting stale '{}': {err}", e.key.key));
             return Ok(out);
@@ -1061,36 +1295,40 @@ pub async fn import(
 // ── --to-state ──────────────────────────────────────────────────────────────
 
 /// Parse `--to-state`: a `{type, config}` document, a `postgres://` /
-/// `redis://` URL, `memory`, or a directory (`file:PATH` or a bare path).
+/// `redis://` URL, or a directory (`file:PATH` or a bare path).
 pub fn parse_state_target(raw: &str) -> CliResult<StateStoreSpec> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(CliError::Config("--to-state must not be empty".into()));
-    }
-    if raw.starts_with('{') {
-        return crate::yaml::from_str::<StateStoreSpec>(raw)
-            .map_err(|e| CliError::Config(format!("--to-state: {e}")));
     }
     let lower = raw.to_ascii_lowercase();
     let spec = |kind: &str, config: Value| StateStoreSpec {
         kind: kind.to_string(),
         config,
     };
-    Ok(
-        if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
-            spec(
-                "postgres",
-                serde_json::json!({ "url": raw, "ensure_table": true }),
-            )
-        } else if lower.starts_with("redis://") || lower.starts_with("rediss://") {
-            spec("redis", serde_json::json!({ "url": raw }))
-        } else if lower == "memory" {
-            spec("memory", serde_json::json!({}))
-        } else {
-            let path = raw.strip_prefix("file:").unwrap_or(raw);
-            spec("file", serde_json::json!({ "path": path }))
-        },
-    )
+    let target = if raw.starts_with('{') {
+        crate::yaml::from_str::<StateStoreSpec>(raw)
+            .map_err(|e| CliError::Config(format!("--to-state: {e}")))?
+    } else if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+        spec(
+            "postgres",
+            serde_json::json!({ "url": raw, "ensure_table": true }),
+        )
+    } else if lower.starts_with("redis://") || lower.starts_with("rediss://") {
+        spec("redis", serde_json::json!({ "url": raw }))
+    } else if lower == "memory" {
+        spec("memory", serde_json::json!({}))
+    } else {
+        let path = raw.strip_prefix("file:").unwrap_or(raw);
+        spec("file", serde_json::json!({ "path": path }))
+    };
+    if target.kind == "memory" {
+        return Err(CliError::Config(
+            "--to-state requires a persistent store; memory would lose the imported state on exit"
+                .into(),
+        ));
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -1130,6 +1368,185 @@ matrix:
 
     fn now() -> DateTime<Utc> {
         Utc::now()
+    }
+
+    #[tokio::test]
+    async fn partition_state_is_routed_to_the_configured_chunk_store() {
+        for row in ["a", "__backfill__", "__serve_backfill__"] {
+            let text = format!(
+                r#"version: 1
+name: orders
+pipeline:
+  source: {{ type: csv, config: {{ path: "in-${{partition.id}}.csv" }} }}
+  sink: {{ type: stdout, config: {{}} }}
+  state: {{ type: memory, config: {{}} }}
+matrix:
+  - id: {row}
+    partition: {{ kind: integer, from: 0, to: 1, chunk_size: 1, bounds: inclusive }}
+"#,
+            );
+            let cfg = PipelineConfig::from_text(&text, Path::new("t.yaml")).unwrap();
+            let mut t = PipelineTarget::resolve(&cfg, "orders").unwrap();
+            let id = format!("{row}::partition::0");
+            let current = t.base_key(&id);
+            let unconfigured = t.base_key(&format!("{row}::partition::00"));
+            let marker = crate::backfill::state::marker_key(&t.pipeline, "range");
+            t.state.as_mut().unwrap().config = Value::Null;
+            let s = Stores::build(&t, None).await.unwrap();
+            let current_store = s.for_row(&id).unwrap();
+            let pipeline_store = &s.stores[s.pipeline.unwrap()];
+            assert!(!Arc::ptr_eq(current_store, pipeline_store));
+            let mut export = StateExport::new("orders");
+            export.keys.insert(current.clone(), json!(3));
+            export.keys.insert(unconfigured.clone(), json!(2));
+            export.keys.insert(marker.clone(), json!(1));
+            import(
+                &t,
+                &s,
+                &ImportRequest {
+                    export,
+                    overwrite: false,
+                    dry_run: false,
+                    force: false,
+                },
+                now(),
+            )
+            .await
+            .unwrap();
+            let report = show(&t, &s, Some(&id), now()).await.unwrap();
+            assert_eq!(report.rows[0].bookmark, Some(json!(3)));
+            assert_eq!(current_store.get(&current).await.unwrap(), Some(json!(3)));
+            assert!(pipeline_store.get(&current).await.unwrap().is_none());
+            assert_eq!(pipeline_store.get(&marker).await.unwrap(), Some(json!(1)));
+            assert_eq!(
+                pipeline_store.get(&unconfigured).await.unwrap(),
+                Some(json!(2))
+            );
+            let lease_key = crate::pipeline_state::keys::lease_key(&format!("{current}::7"));
+            let classified = t.key_classifier()(&lease_key).unwrap();
+            assert_eq!(classified.row.as_deref(), Some(id.as_str()));
+            assert_eq!(classified.sub.as_deref(), Some("7"));
+            assert_eq!(classified.kind, KeyKind::Lease);
+            let request = ResetRequest {
+                row: id,
+                ..Default::default()
+            };
+            let reset = reset(&t, &s, &AuthCatalog::new(), &request, now())
+                .await
+                .unwrap();
+            assert_eq!(reset.changes.len(), 1);
+            assert_eq!(reset.changes[0].key, current);
+            assert!(current_store.get(&current).await.unwrap().is_none());
+            assert_eq!(pipeline_store.get(&marker).await.unwrap(), Some(json!(1)));
+            assert_eq!(
+                pipeline_store.get(&unconfigured).await.unwrap(),
+                Some(json!(2))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_plans_and_clears_retained_aliases_before_the_current_bookmark() {
+        let t = target("  - id: renamed\n    legacy_state_ids: [retired]\n");
+        let (s, store) = stores(&t).await;
+        let auth = AuthCatalog::new();
+        let mut request = ResetRequest {
+            row: "renamed".into(),
+            dry_run: true,
+            ..Default::default()
+        };
+        store.put("orders::retired", &json!(1)).await.unwrap();
+        let alias_only = reset(&t, &s, &auth, &request, now()).await.unwrap();
+        assert_eq!(alias_only.changes.len(), 1);
+        assert_eq!(alias_only.changes[0].key, "orders::retired");
+        assert_eq!(store.get("orders::retired").await.unwrap(), Some(json!(1)));
+
+        store.put("orders::renamed", &json!(2)).await.unwrap();
+        let guard = lease::acquire(Arc::clone(&store), "orders::retired", "alias-holder")
+            .await
+            .unwrap();
+        assert!(
+            reset(&t, &s, &auth, &request, now())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("alias-holder")
+        );
+        guard.release().await;
+
+        request.dry_run = false;
+        let result = reset(&t, &s, &auth, &request, now()).await.unwrap();
+        let keys: Vec<_> = result.changes.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["orders::retired", "orders::renamed"]);
+        for key in keys {
+            assert!(store.get(key).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_alias_deletion_leaves_the_current_bookmark_available() {
+        struct RetainedAlias(MemoryStateStore);
+        #[faucet_core::async_trait]
+        impl StateStore for RetainedAlias {
+            fn supports_compare_and_put(&self) -> bool {
+                true
+            }
+            async fn compare_and_put(
+                &self,
+                key: &str,
+                expected: Option<&Value>,
+                value: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.0.compare_and_put(key, expected, value).await
+            }
+            fn supports_compare_and_delete(&self) -> bool {
+                true
+            }
+            async fn compare_and_delete(
+                &self,
+                key: &str,
+                expected: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.0.compare_and_delete(key, expected).await
+            }
+
+            fn supports_list(&self) -> bool {
+                true
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, faucet_core::FaucetError> {
+                self.0.list(prefix).await
+            }
+
+            async fn get(&self, key: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
+                self.0.get(key).await
+            }
+            async fn put(&self, key: &str, value: &Value) -> Result<(), faucet_core::FaucetError> {
+                self.0.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), faucet_core::FaucetError> {
+                if key == "orders::retired" {
+                    return Err(faucet_core::FaucetError::State(
+                        "alias deletion failed".into(),
+                    ));
+                }
+                self.0.delete(key).await
+            }
+        }
+
+        let t = target("  - id: renamed\n    legacy_state_ids: [retired]\n");
+        let store: Arc<dyn StateStore> = Arc::new(RetainedAlias(MemoryStateStore::new()));
+        let s = Stores::build(&t, Some(Arc::clone(&store))).await.unwrap();
+        store.put("orders::retired", &json!(1)).await.unwrap();
+        store.put("orders::renamed", &json!(2)).await.unwrap();
+        let request = ResetRequest {
+            row: "renamed".into(),
+            ..Default::default()
+        };
+        let error = reset(&t, &s, &AuthCatalog::new(), &request, now())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("alias deletion failed"));
+        assert_eq!(store.get("orders::renamed").await.unwrap(), Some(json!(2)));
     }
 
     #[tokio::test]
@@ -1241,6 +1658,52 @@ matrix:
     }
 
     #[tokio::test]
+    async fn typed_parent_keys_keep_numeric_and_string_bookmarks_distinct() {
+        let t = target("");
+        let (s, store) = stores(&t).await;
+        let auth = AuthCatalog::new();
+        let request = SetRequest {
+            row: "kid".into(),
+            parent_key: Some("json:7".into()),
+            bookmark: json!(10),
+            force: false,
+            dry_run: false,
+            skip_watermark_check: false,
+            legacy_format: true,
+        };
+        let numeric = set(&t, &s, &auth, &request, now()).await.unwrap().key;
+        let string = set(
+            &t,
+            &s,
+            &auth,
+            &SetRequest {
+                parent_key: Some(r#"json:"7""#.into()),
+                ..request
+            },
+            now(),
+        )
+        .await
+        .unwrap()
+        .key;
+        assert_ne!(numeric, string);
+        reset(
+            &t,
+            &s,
+            &auth,
+            &ResetRequest {
+                row: "kid".into(),
+                parent_key: Some("json:7".into()),
+                ..Default::default()
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+        assert!(store.get(&numeric).await.unwrap().is_none());
+        assert_eq!(store.get(&string).await.unwrap(), Some(json!(10)));
+    }
+
+    #[tokio::test]
     async fn set_and_reset_write_the_legacy_shape_when_asked() {
         let t = target("");
         let (s, store) = stores(&t).await;
@@ -1275,7 +1738,7 @@ matrix:
     }
 
     #[tokio::test]
-    async fn mutations_refuse_a_live_lease_unless_forced() {
+    async fn writing_mutations_refuse_a_live_lease_even_with_force() {
         let t = target("");
         let (s, store) = stores(&t).await;
         let auth = AuthCatalog::new();
@@ -1297,8 +1760,11 @@ matrix:
             .to_string();
         assert!(err.contains("held by run run-1"), "{err}");
         req.force = true;
-        let o = set(&t, &s, &auth, &req, now()).await.unwrap();
-        assert!(o.warnings.iter().any(|w| w.contains("--force")));
+        assert!(matches!(
+            set(&t, &s, &auth, &req, now()).await,
+            Err(CliError::StateBusy(_))
+        ));
+        assert!(store.get("orders::a").await.unwrap().is_none());
         let err = reset(
             &t,
             &s,
@@ -1313,6 +1779,35 @@ matrix:
         .unwrap_err();
         assert!(err.to_string().contains("held by run"));
         g.release().await;
+    }
+
+    #[tokio::test]
+    async fn reservation_blocks_new_invocations_and_releases_after_admin() {
+        let t = target("");
+        let (_, store) = stores(&t).await;
+        let reservation = reserve_admin(&t, [&store], false).await.unwrap();
+        for base in [
+            "orders::a",
+            "orders::kid::parent::shard",
+            "orders::__replication__",
+        ] {
+            for force in [false, true] {
+                let attempt = lease::try_acquire(Arc::clone(&store), base, "run", force).await;
+                assert!(
+                    attempt.is_err(),
+                    "{base} was admitted during administration"
+                );
+                assert!(lease::read(store.as_ref(), base).await.unwrap().is_none());
+            }
+        }
+        for guard in reservation {
+            guard.release().await;
+        }
+        lease::require(store, "orders::a", "after", false)
+            .await
+            .unwrap()
+            .release()
+            .await;
     }
 
     /// #789 CLI-35: a running child row, backfill unit or mirror table blocks
@@ -1656,13 +2151,16 @@ matrix:
         }
         let sink = Flaky(Default::default());
         let keys = vec!["k1".to_string(), "k2".to_string()];
-        let err = rewind_tokens(&sink, &keys).await.unwrap_err().to_string();
+        let err = rewind_tokens(&sink, &keys, &[])
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("'k2'") && err.contains("already rewound: k1"),
             "{err}"
         );
-        assert!(rewind_tokens(&sink, &keys[..1]).await.unwrap());
-        assert!(!rewind_tokens(&sink, &[]).await.unwrap());
+        assert!(rewind_tokens(&sink, &keys[..1], &[]).await.unwrap());
+        assert!(!rewind_tokens(&sink, &[], &[]).await.unwrap());
         assert_eq!(*sink.0.lock().unwrap(), vec!["k1", "k1"]);
     }
 
@@ -1748,7 +2246,8 @@ matrix:
         assert!(err.to_string().contains("--overwrite"));
         store2.put("orders::kid::9", &json!(1)).await.unwrap();
         let o = import(&t, &s2, &req(true, false), now()).await.unwrap();
-        assert_eq!(o.deleted, vec!["orders::kid::9"]);
+        assert!(o.deleted.is_empty());
+        assert_eq!(store2.get("orders::kid::9").await.unwrap(), Some(json!(1)));
         assert_eq!(o.existing.len(), 3);
 
         let mut other = exp.clone();
@@ -1777,6 +2276,35 @@ matrix:
         }
         #[faucet_core::async_trait]
         impl StateStore for Bare {
+            fn supports_compare_and_put(&self) -> bool {
+                true
+            }
+            async fn compare_and_put(
+                &self,
+                key: &str,
+                expected: Option<&Value>,
+                value: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.inner.compare_and_put(key, expected, value).await
+            }
+            fn supports_compare_and_delete(&self) -> bool {
+                true
+            }
+            async fn compare_and_delete(
+                &self,
+                key: &str,
+                expected: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.inner.compare_and_delete(key, expected).await
+            }
+
+            fn supports_list(&self) -> bool {
+                true
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, faucet_core::FaucetError> {
+                self.inner.list(prefix).await
+            }
+
             async fn get(&self, k: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
                 self.inner.get(k).await
             }
@@ -1825,6 +2353,28 @@ matrix:
         }
         #[faucet_core::async_trait]
         impl StateStore for Flaky {
+            fn supports_compare_and_put(&self) -> bool {
+                true
+            }
+            async fn compare_and_put(
+                &self,
+                key: &str,
+                expected: Option<&Value>,
+                value: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.inner.compare_and_put(key, expected, value).await
+            }
+            fn supports_compare_and_delete(&self) -> bool {
+                true
+            }
+            async fn compare_and_delete(
+                &self,
+                key: &str,
+                expected: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.inner.compare_and_delete(key, expected).await
+            }
+
             async fn get(&self, k: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
                 self.inner.get(k).await
             }
@@ -1887,11 +2437,7 @@ matrix:
             batch_fails: false,
         };
         flaky.inner.put("orders::a", &json!(0)).await.unwrap();
-        flaky
-            .inner
-            .put("orders::a::__sla__", &json!({}))
-            .await
-            .unwrap();
+        flaky.inner.put("orders::stale", &json!({})).await.unwrap();
         let store: Arc<dyn StateStore> = Arc::new(flaky);
         let s = Stores::build(&t, Some(Arc::clone(&store))).await.unwrap();
         let lease = json!({"run_id": "r", "pid": 1, "acquired_at": now(), "expires_at": now()});
@@ -1909,8 +2455,53 @@ matrix:
         assert_eq!(o.written, vec!["orders::a"], "the lease is never imported");
         assert!(store.get("orders::a::__lease__").await.unwrap().is_none());
         assert_eq!(store.get("orders::a").await.unwrap(), Some(json!(9)));
+        assert!(!o.atomic);
         let err = o.error.expect("the stale delete fails");
-        assert!(err.contains("deleting stale 'orders::a::__sla__'"), "{err}");
+        assert!(err.contains("deleting stale 'orders::stale'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_row_reset_does_not_read_unrelated_bookmarks() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = target("  - id: unrelated\n");
+        let state: Arc<dyn StateStore> = Arc::new(faucet_core::FileStateStore::new(dir.path()));
+        let stores = Stores::build(&t, Some(Arc::clone(&state))).await.unwrap();
+        state.put("orders::a", &json!(7)).await.unwrap();
+        std::fs::write(dir.path().join("orders%3A%3Aunrelated.json"), b"{").unwrap();
+        let report = show(&t, &stores, Some("a"), now()).await.unwrap();
+        assert_eq!(report.rows[0].bookmark, Some(json!(7)));
+        reset(
+            &t,
+            &stores,
+            &AuthCatalog::new(),
+            &ResetRequest {
+                row: "a".into(),
+                ..Default::default()
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+        assert!(state.get("orders::a").await.unwrap().is_none());
+        assert!(state.get("orders::unrelated").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn export_includes_keys_listed_only_by_their_previous_store() {
+        let t = target("");
+        let (mut stores, current) = stores(&t).await;
+        let previous: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        stores.specs.push(StateStoreSpec {
+            kind: "memory".into(),
+            config: json!({}),
+        });
+        stores.stores.push(Arc::clone(&previous));
+        previous.put("orders::a", &json!(1)).await.unwrap();
+        let entries = collect_keys(&t, &stores).await.unwrap();
+        assert_eq!(entries[0].value, json!(1));
+        current.put("orders::a", &json!(2)).await.unwrap();
+        let error = collect_keys(&t, &stores).await.unwrap_err();
+        assert!(error.to_string().contains("more than one store"));
     }
 
     #[tokio::test]
@@ -2010,7 +2601,6 @@ matrix:
             ("postgres", Some(true))
         );
         assert_eq!(parse_state_target("REDIS://h:6379").unwrap().kind, "redis");
-        assert_eq!(parse_state_target("memory").unwrap().kind, "memory");
         let f = parse_state_target("file:./st").unwrap();
         assert_eq!(
             (f.kind.as_str(), f.config["path"].as_str()),
@@ -2025,6 +2615,10 @@ matrix:
         assert_eq!(doc.config["namespace"], "n");
         assert!(parse_state_target("  ").is_err());
         assert!(parse_state_target("{type: [").is_err());
+        for target in ["memory", "MEMORY", "{type: memory, config: {}}"] {
+            let error = parse_state_target(target).unwrap_err();
+            assert!(error.to_string().contains("requires a persistent store"));
+        }
     }
 
     #[test]

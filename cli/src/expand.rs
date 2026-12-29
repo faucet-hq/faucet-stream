@@ -414,6 +414,23 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
         }
         ids.push(id);
     }
+    let mut alias_owners = HashMap::new();
+    for (row, id) in rows.iter().zip(&ids) {
+        for old in &row.legacy_state_ids {
+            if old != id && seen.contains(old) {
+                return Err(CliError::Config(format!(
+                    "matrix row '{id}': legacy_state_ids entry '{old}' is another current row"
+                )));
+            }
+            if let Some(owner) = alias_owners.insert(old, id)
+                && owner != id
+            {
+                return Err(CliError::Config(format!(
+                    "matrix rows '{owner}' and '{id}' both claim legacy_state_ids entry '{old}'"
+                )));
+            }
+        }
+    }
     // Flow-auth capture names (#567) are runtime-resolved deferred tokens: a
     // source body/header may reference `${session_id}` where `session_id` is
     // captured by a `type: flow` provider's login step and substituted per
@@ -1732,7 +1749,10 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
             local_outputs: cfg.local_outputs.clone(),
         };
 
-        if chunks.is_empty() {
+        if partition_spec.is_none() {
+            for old in &base.legacy_state_ids {
+                validate_legacy_bookmark_alias(&base.id, old, old)?;
+            }
             out.push(base);
         } else {
             // One node per chunk. The id carries the chunk suffix so state keys
@@ -1745,12 +1765,12 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
                 n.id = format!("{}::partition::{}", base.id, chunk.id);
                 n.legacy_state_ids = legacy_partition_id(&base.id, &chunk.id, width)
                     .into_iter()
-                    .chain(
-                        base.legacy_state_ids
-                            .iter()
-                            .map(|old| format!("{old}::partition::{}", chunk.id)),
-                    )
                     .collect();
+                for old in &base.legacy_state_ids {
+                    let candidate = format!("{old}::partition::{}", chunk.id);
+                    validate_legacy_bookmark_alias(&base.id, old, &candidate)?;
+                    n.legacy_state_ids.push(candidate);
+                }
                 crate::partition::substitute(&mut n.source.config, chunk)
                     .map_err(|e| CliError::Config(format!("row '{}': {e}", ids[i])))?;
                 crate::partition::substitute(&mut n.sink.config, chunk)
@@ -2148,6 +2168,19 @@ fn check_sharded_file_sinks(nodes: &[ExpandedNode]) -> CliResult<()> {
         }
     }
     Ok(())
+}
+
+fn validate_legacy_bookmark_alias(row: &str, alias: &str, candidate: &str) -> CliResult<()> {
+    const NAMESPACE: &str = "pipeline";
+    let key = faucet_core::StateKey::invocation(NAMESPACE, candidate).render();
+    if faucet_core::StateKey::parse(None, NAMESPACE, &key)
+        .is_some_and(|key| key.row() == Some(alias) && key.suffix().is_none())
+    {
+        return Ok(());
+    }
+    Err(CliError::Config(format!(
+        "matrix row '{row}': legacy_state_ids entry '{alias}' resolves to a pipeline marker or reserved state key"
+    )))
 }
 
 /// The id a partition chunk had before #840 zero-padded chunk ids to the
@@ -2697,6 +2730,13 @@ fn check_cleanup_completeness(
              but source '{}' reads only what arrived since its last run (a queue, a \
              subscription, a listener), so its cleanup would delete every row in scope that did \
              not arrive again",
+            source.kind
+        )));
+    }
+    if crate::registry::sql_incremental(&source.config) {
+        return Err(CliError::Config(format!(
+            "row '{row_id}': `complete_for.on_missing: delete` needs a complete fetch every run, \
+             but source '{}' can omit rows below its initial replication cursor",
             source.kind
         )));
     }
@@ -6079,6 +6119,94 @@ mod partition_tests {
         format!(
             "version: 1\nname: p\npipeline:\n  source:{source}\n  sink:\n    type: jsonl\n    config:\n      path: ./out-${{partition.index}}.jsonl\n{partition}"
         )
+    }
+
+    #[test]
+    fn legacy_aliases_have_one_owner_across_current_rows() {
+        let base = doc("", "\n    type: csv\n    config: { path: in.csv }")
+            .replace("${partition.index}", "fixed");
+        for (rows, expected) in [
+            (
+                "  - id: a\n    legacy_state_ids: [b]\n  - id: b\n",
+                "another current row",
+            ),
+            (
+                "  - id: a\n    legacy_state_ids: [old]\n  - id: b\n    legacy_state_ids: [old]\n",
+                "both claim",
+            ),
+        ] {
+            let error = expand(&cfg(&format!("{base}\nmatrix:\n{rows}"))).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn partition_bookmark_aliases_cannot_use_reserved_key_prefixes() {
+        for alias in ["backfill", "__backfill__", "__serve_backfill__"] {
+            let rows = format!(
+                "matrix:\n  - id: a\n    legacy_state_ids: [{alias}]\n    partition: {{ kind: integer, from: 0, to: 1, chunk_size: 1, bounds: inclusive }}\n"
+            );
+            let err = expand(&cfg(&doc(&rows, SCOPED_SOURCE))).unwrap_err();
+            let err = err.to_string();
+            assert!(
+                err.contains(alias) && err.contains("resolves to a pipeline marker"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_partition_alias_can_resolve_below_the_bare_replication_marker() {
+        let rows = "matrix:\n  - id: a\n    legacy_state_ids: [__replication__]\n    partition: { kind: integer, from: 0, to: 1, chunk_size: 1, bounds: inclusive }\n";
+        let nodes = expand(&cfg(&doc(rows, SCOPED_SOURCE))).unwrap();
+        assert_eq!(nodes[0].legacy_state_ids, ["__replication__::partition::0"]);
+    }
+
+    #[test]
+    fn an_empty_offset_partition_does_not_run_the_base_row() {
+        let rows = "matrix:\n  - id: empty\n    partition: { kind: offset, total: 0, chunk_size: 10 }\n  - id: sibling\n    source: { config: { path: /sibling } }\n";
+        let source = "\n    type: rest\n    config: { base_url: 'https://example.invalid', path: '/items?offset=${partition.offset}&limit=${partition.limit}' }";
+        let nodes = expand(&cfg(&doc(rows, source))).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, "sibling");
+        assert_eq!(nodes[0].source.config["path"], "/sibling");
+    }
+
+    #[test]
+    fn offline_expansion_rejects_an_open_discovered_partition() {
+        let partition = r#"
+partition:
+  kind: integer
+  from: 0
+  to:
+    from_source: { type: csv, config: { path: probe.csv } }
+    value_path: "$.max_id"
+  chunk_size: 10
+  bounds: inclusive
+  to_unbounded: true
+"#;
+        let cfg = crate::partition::offline(&cfg(&doc(partition, SCOPED_SOURCE)));
+        let error = expand(&cfg).unwrap_err();
+        assert!(error.to_string().contains("requires a literal"), "{error}");
+    }
+
+    #[test]
+    fn a_dependent_cannot_run_when_its_offset_partition_has_no_rows() {
+        let partitioned =
+            "matrix:\n  - id: empty\n    partition: { kind: offset, total: 0, chunk_size: 10 }\n";
+        let source = "\n    type: rest\n    config: { base_url: 'https://example.invalid', path: '/items?offset=${partition.offset}&limit=${partition.limit}' }";
+        for edge in ["depends_on: [empty]", "parent: empty"] {
+            let rows = format!(
+                "{partitioned}  - id: dependent\n    {edge}\n    source: {{ config: {{ path: /dependent }} }}\n"
+            );
+            let error = expand(&cfg(&doc(&rows, source))).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("a partitioned row cannot be referenced"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

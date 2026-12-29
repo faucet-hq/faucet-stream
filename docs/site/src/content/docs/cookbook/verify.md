@@ -22,26 +22,28 @@ faucet verify pipeline.yaml --row orders         # one root row of a matrix conf
 
 ## What is compared
 
-Verification is **keyed**: rows are matched on the sink's `key` (`write_mode:
-upsert`) or an explicit `verify.key`. A keyless table is refused — there is no
-stable identity to bisect on.
+Verification matches rows on the sink's `key` (`write_mode: upsert`) or
+an explicit `verify.key`. Each key component in a row comparison must be a
+present, non-null scalar.
 
-The source side is passed through the row's **transforms and masking** first,
-so what is compared is what the pipeline would have written. A deterministic
-mask (`hash`, `tokenize`, `redact`, `partial`) therefore matches on both sides
-instead of being reported as a difference. Columns are compared after
-normalisation (`verify.normalize`: float tolerance, timestamps as UTC
-microseconds, numeric strings); the `_faucet_*` metadata columns a run stamps
-are excluded by default (`verify.exclude`).
+Verification applies the row's transforms, destination-scoped masking, and
+data contract to source records. The comparison uses the contract survivors.
+Value normalization supports float tolerance, timestamps as UTC microseconds,
+and numeric strings. Numeric key comparison and zero-tolerance numeric
+comparison preserve exact decimal digits. `verify.exclude` defaults to
+`["_faucet_*"]`. In a nonempty comparison, each explicitly selected,
+non-excluded comparison column must appear in at least one row on either side.
 
 The destination is read back through a faucet **source**: the SQL sinks
 (`postgres`, `sqlite`, `mysql` in column mode) describe their own read-back;
 any other sink needs `verify.destination: { type: <source>, config: {…} }`.
+When supplied, that source's dataset URI appears as the destination in the
+report.
 
 ## How it stays cheap: digests and bisection
 
-With a single integer key on two range-readable SQL sources (`postgres`,
-`mysql`, `sqlite`, `mssql`) the verifier never reads the whole table:
+A single integer key on two range-readable SQL sources (`postgres`, `mysql`,
+`sqlite`, `mssql`) supports range verification:
 
 1. **Plan** the key space into `verify.ranges` contiguous ranges (the same
    PK-range planner the cluster sharding uses).
@@ -55,14 +57,17 @@ With a single integer key on two range-readable SQL sources (`postgres`,
 4. **Diff** the leaf rows per key → `missing_in_dest`, `extra_in_dest`,
    `changed` (with the differing columns), `duplicate`.
 
-Any other key shape, or a source that cannot read a key range (a file, an
-API), compares the whole dataset in one keyed pass. `verify.max_rows_scanned`
-caps how much either side may read — the read stops once it passes the cap, in
-either mode — and a report whose scan was capped is marked `truncated`
-(`max_differences` only shortens the listing; `differences_found` then holds
-the full count). A range (or, in a
-whole-dataset pass, the dataset) a side could not finish reading is not diffed,
-so the cap never reports unread rows as missing.
+Verify compares the whole dataset when a source lacks range reads, the key
+is composite or non-integer, or the row applies transforms, masking, or a
+contract. Explicit `verify.columns` and `verify.destination` also use full
+comparison.
+
+`verify.max_rows_scanned` caps rows fetched across both sides. Verify compares
+only fully read ranges. An incomplete scan reports `INCOMPLETE`, preserves the
+number of observed differing keys, and exits nonzero. `max_differences` limits
+the listing and leaves the total in `differences_found`. The range counters
+track completed matches and keyed comparisons. Preliminary checks used to
+decide where to bisect are omitted from those counters.
 
 ```
 verify [orders]: DIFFERENT — sqlite:///app.db#orders vs sqlite:///mirror.db#orders (key id, range mode, 21 range(s) compared, 3 differing)
@@ -75,7 +80,7 @@ verify [orders]: DIFFERENT — sqlite:///app.db#orders vs sqlite:///mirror.db#or
 
 ## Repair
 
-`--repair` re-reads the differing keys from the source and writes them through
+After a complete comparison, `--repair` feeds the source rows for differing keys through
 the row's own sink with `write_mode: upsert`, so quality and contract checks —
 and the DLQ — still apply. Rows that exist only in the destination are left
 alone unless `--allow-delete` (a delete is not undoable). `--dry-run` plans
@@ -143,7 +148,7 @@ mismatch is a result, not an error: the 200 body carries the differences.
 | Metric | Labels | Meaning |
 |---|---|---|
 | `faucet_verify_runs_total` | `pipeline,row,outcome` | verifications, `equal` / `different` |
-| `faucet_verify_ranges_total` | `pipeline,row,outcome` | key ranges compared by digest |
+| `faucet_verify_ranges_total` | `pipeline,row,outcome` | completed comparisons |
 | `faucet_verify_differences_total` | `pipeline,row,kind` | differing keys by kind |
 | `faucet_verify_duration_seconds` | `pipeline,row` | wall-clock of one verification |
 

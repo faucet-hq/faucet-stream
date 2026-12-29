@@ -144,6 +144,10 @@ exit: a native load session can hold a partly fed object, and finishing it would
 load a truncated object. Nothing is lost, because the bookmark has not advanced
 past it.
 
+**Lease loss.** A leased matrix invocation that observes lease loss refuses
+further flush and checkpoint dispatch, including during unwind. A backend
+request that was already dispatched may still complete.
+
 **If violated.** A buffered sink that only commits on flush (Parquet writes its
 footer there; without it the whole file is unreadable; S3 multipart aborts)
 would orphan everything written so far. See [pipeline](./pipeline.md).

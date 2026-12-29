@@ -756,6 +756,17 @@ pub async fn run_multi(
         .ok_or_else(|| CliError::Config("mirror requires a state store".into()))?;
     let store = crate::state::build_state_store(state_spec).await?;
     let marker_key = marker_key(&opts.pipeline_name);
+    let marker_lease = crate::pipeline_state::lease::require(
+        Arc::clone(&store),
+        &marker_key,
+        &uuid::Uuid::now_v7().to_string(),
+        false,
+    )
+    .await?;
+    let store = Arc::new(crate::executor::LeaseCheckedStateStore {
+        inner: store,
+        lost: marker_lease.lost(),
+    });
     let state = match store.get(&marker_key).await? {
         Some(v) => MirrorState::from_value(v)?,
         None => MirrorState::new(Utc::now()),
@@ -785,7 +796,7 @@ pub async fn run_multi(
         plans: Default::default(),
         live: Default::default(),
     });
-    let cancel = CancellationToken::new();
+    let cancel = marker_lease.lost().child_token();
     spawn_cancel_on_signal(cancel.clone());
     drive(shared, cancel).await
 }

@@ -112,6 +112,10 @@ println!("Wrote {} records", result.records_written);
 
 `Sink: Send + Sync`. Implement at least `write_batch`.
 
+For native overwrite, `NativeLoadContext::first_batch` stays true through empty
+loads. The terminal flush publishes the replacement on success, including when
+the source yields zero rows. The pipeline then persists the final bookmark.
+
 | Method | Purpose | Default |
 |--------|---------|---------|
 | `write_batch(records)` | **Required.** Write a batch; return count written. | — |
@@ -192,6 +196,11 @@ let result = Pipeline::new(&source, &sink)
 ### Cooperative cancellation
 
 `Pipeline::with_cancel(CancellationToken)` (and `RunStreamOptions::with_cancel`) attach a cancel token. When cancelled mid-run, the page loop stops at the next page boundary, **flushes the sinks** (so a buffered Parquet/S3 sink writes its footer instead of orphaning the file), and returns `Ok` with the partial result. `CancellationToken` is re-exported from `faucet-core`, so callers need not add `tokio-util`.
+
+Under Tokio, the source and topology await whole-page transforms on the
+blocking pool, with concurrency bounded by host parallelism. When the caller
+cancels that wait, the unfinished page cannot reach the sink. An already
+running synchronous transform can continue until its engine or closure returns.
 
 ## Transforms
 
@@ -473,6 +482,21 @@ let result = Pipeline::new(&source, &sink)
 
 State keys are validated via `state::validate_state_key`.
 
+The file store synchronizes the directory chain on Unix before acknowledging
+the first write. Publication and deletion of long keys share the same file
+lock so their lookup sidecars stay consistent.
+
+The built-in stores support `compare_and_delete(key, expected)` to clear a
+key only while it holds the expected value. Standalone runs use it to remove
+their lease while preserving a successor's lease. Custom stores can advertise
+atomic deletion through `supports_compare_and_delete`. A store without it
+uses the CLI's conditional null marker on release.
+
+When a leased CLI invocation observes lease loss, the pipeline refuses new
+governed writes, flushes and checkpoint writes. A request already dispatched to
+a backend may still complete. Ordinary cooperative cancellation still drains
+buffered output.
+
 Runtimes that drive many pipelines build their keys with `StateKey` (#882): a
 typed key from its components (tenant, pipeline, row, parent key, shard, a
 `KeySuffix` marker) with one rendering,
@@ -622,6 +646,8 @@ the sink committed its token and before the bookmark is persisted, so the next
 run resumes from the sink's watermark and the run is never reported green.
 `Pipeline::with_row_accounts(Arc<RowAccounts>)` exposes the counts, including
 `non_finite` — values with no JSON rendering a source wrote as `null`.
+The pipeline refuses malformed stored watermarks before skipping or writing a
+page. Existing sequence-only watermarks remain readable.
 
 ## Value fidelity
 
@@ -816,6 +842,9 @@ let result = Pipeline::new(&source, &sink)
     .await?;
 ```
 
+The `cross_join` transform uses `max_product` as both a per-record and a
+per-page output row limit.
+
 ## Data contracts
 
 A `contract:` block (the `contract` Cargo feature) declares a **versioned
@@ -827,6 +856,9 @@ nothing from the page), `quarantine` (route breaching records to the DLQ,
 write the rest), or `warn` (log + count, write everything). Compilation is
 fail-fast: a malformed contract (bad regex, duplicate fields, constraints on
 the wrong type) is a `Config` error at load time.
+
+With schema drift set to `ignore`, a page fails if destination column
+projection would remove a required contract field.
 
 ```yaml
 contract:
@@ -1008,6 +1040,10 @@ wrapper with `faucet_conformance::forwarding::assert_sink_forwards_every_hook` /
 | `file_format` | One format vocabulary for every file connector — `FileFormat` (incl. `from_path` extension detection), `decode` / `encode`, `ContainerDecoder` (Avro / ORC across many files, resolved against the first file's schema), `avro` (OCF read + write, explicit logical-type mapping, schema inference), `orc` (read-only, projection, stripe streaming, rejects timestamp conversions that would lose a value), `budget` (`DecodeBudget`: `max_decoded_bytes`, what one object or batch may decode to; `decode_bounded` / `decode_owned_bounded` / `ContainerDecoder::with_max_decoded_bytes` apply it to Avro and Excel). XLSX reads cached formula results and rejects a nonempty export ending in a blank-only record. |
 | `util` | `quote_ident`, `extract_records`, `check_http_response`, `redact_uri_credentials`, `encode_url_component` (percent-encode one URL path segment or query value) |
 
+Arrow materialization rejects duplicate field names in an object schema, and
+JSON-to-Arrow conversion rejects fractional numbers in integer map values.
+Name-based masking preserves the types of unrelated Arrow decimal columns.
+
 ## Feature flags
 
 For Avro reads across files, `ContainerDecoder` checks the inferred reader
@@ -1073,3 +1109,6 @@ stripe buffers before the output is checked.
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT license](https://opensource.org/licenses/MIT) at your option.
+
+`util::query_records` borrows JSONPath matches from the input so callers can
+apply limits before copying selected records.

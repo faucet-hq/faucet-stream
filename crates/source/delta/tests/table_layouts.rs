@@ -268,7 +268,9 @@ async fn a_literal_hive_marker_fails_for_incompatible_partition_types() {
             let context = std::collections::HashMap::new();
             let batches = src.stream_batches(&context, 0).collect::<Vec<_>>().await;
             assert_eq!(batches.len(), 1, "{kind}");
-            let err = batches[0].as_ref().err().expect("typed conversion failed");
+            let Err(err) = &batches[0] else {
+                panic!("expected typed conversion to fail");
+            };
             assert_conversion_error(kind, err);
         }
     }

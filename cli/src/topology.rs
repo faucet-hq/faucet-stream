@@ -60,7 +60,7 @@ impl TopologyRunOptions {
             .unwrap_or_else(|| chrono::Utc::now().fixed_offset())
     }
 
-    /// Whether this is a non-writing preview, which must not persist bookmarks.
+    /// Whether the graph must leave bookmarks and run outcomes untouched.
     fn is_preview(&self) -> bool {
         self.dry_run || self.limit.is_some()
     }
@@ -1210,10 +1210,12 @@ async fn build_topology_inner(
                 NodeKind::Sink(sink)
             }
             NodeSpec::Transform { transforms } => {
-                for t in transforms {
+                let mut transforms = transforms.clone();
+                for t in &mut transforms {
+                    crate::executor::resolve_now_inplace(&mut t.config, clock)?;
                     crate::executor::reject_unresolved_backfill_tokens(&t.config, "transform")?;
                 }
-                let stages = compile_transforms(transforms)?;
+                let stages = compile_transforms(&transforms)?;
                 let compiled = stages
                     .iter()
                     .map(compile_stage)
@@ -1498,8 +1500,12 @@ pub async fn run_topology(
         .with_cancel(token.clone());
     opts.run_id = run_id.clone();
 
+    let mut admission_store = None;
     if let Some(state) = &cfg.pipeline.state {
         let store = crate::state::build_state_store(state).await?;
+        if !run.dry_run && state.kind != "memory" {
+            admission_store = Some(store.clone());
+        }
         // A preview must not advance a durable bookmark: the counting/truncating
         // sinks return `Ok` without a real write, so a persisted bookmark would
         // make the next real run resume past records nobody wrote (#456 C2,
@@ -1572,18 +1578,12 @@ pub async fn run_topology(
     // Run lease + run-outcome marker per sink node (#732 / #735), like a
     // matrix invocation's.
     let mut markers: Vec<(String, String, crate::pipeline_state::markers::RunMarkers)> = Vec::new();
-    if !run.is_preview()
-        && cfg
-            .pipeline
-            .state
-            .as_ref()
-            .is_some_and(|s| s.kind != "memory")
-    {
+    if let Some(admission_store) = admission_store {
         for (id, _, _) in sink_nodes(cfg)? {
             let base =
                 faucet_core::StateKey::invocation(pipeline_name.as_str(), id.as_str()).render();
             let m = match crate::pipeline_state::markers::RunMarkers::begin(
-                state_store.clone(),
+                Some(admission_store.clone()),
                 &base,
                 &run_id,
                 true,
@@ -1600,6 +1600,33 @@ pub async fn run_topology(
                     return Err(e);
                 }
             };
+            let fence = async {
+                let store = m.store.as_ref().ok_or_else(|| {
+                    CliError::StateBusy(format!(
+                        "rollback admission: no durable store for '{base}'"
+                    ))
+                })?;
+                let lost = m.lease_lost().ok_or_else(|| {
+                    CliError::StateBusy(format!("rollback admission: could not lease '{base}'"))
+                })?;
+                crate::rollback::refuse_pending(store.as_ref(), &base, None).await?;
+                if lost.is_cancelled() {
+                    return Err(
+                        crate::pipeline_state::markers::RunMarkers::lease_lost_error(&base),
+                    );
+                }
+                Ok::<(), CliError>(())
+            }
+            .await;
+            if let Err(error) = fence {
+                m.finish(base, run_id.clone(), Ok(0), 0, false, Default::default())
+                    .await;
+                for (_, base, m) in markers {
+                    m.finish(base, run_id.clone(), Ok(0), 0, false, Default::default())
+                        .await;
+                }
+                return Err(error);
+            }
             markers.push((id, base, m));
         }
     }
@@ -1742,7 +1769,7 @@ pub async fn run_topology(
             run_id.clone(),
             outcome,
             elapsed,
-            !cancelled,
+            !cancelled && !run.is_preview(),
             Default::default(),
         )
         .await;

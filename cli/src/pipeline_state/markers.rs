@@ -37,9 +37,7 @@ impl RunMarkers {
     ) -> BoxFuture<'a, Result<Self, crate::error::CliError>> {
         Box::pin(async move {
             let lease = match (&store, take_lease) {
-                (Some(s), true) => lease::try_acquire(Arc::clone(s), base, run_id, force)
-                    .await
-                    .map_err(|held| crate::error::CliError::LeaseHeld(held.message(base)))?,
+                (Some(s), true) => Some(lease::require(Arc::clone(s), base, run_id, force).await?),
                 _ => None,
             };
             Ok(Self { store, lease })
@@ -50,6 +48,10 @@ impl RunMarkers {
     /// when it runs unleased.
     pub fn lease_lost(&self) -> Option<tokio_util::sync::CancellationToken> {
         self.lease.as_ref().map(LeaseGuard::lost)
+    }
+
+    pub(crate) fn take_lease(&mut self) -> Option<LeaseGuard> {
+        self.lease.take()
     }
 
     /// Stop `run` at its next page boundary once the lease is lost. The

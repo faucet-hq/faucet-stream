@@ -14,7 +14,7 @@ pub use active::ActiveRun;
 pub mod render;
 
 use crate::auth_catalog::AuthCatalog;
-use crate::pipeline_state::keys::{KeyKind, classify};
+use crate::pipeline_state::keys::KeyKind;
 use crate::pipeline_state::lease::{self, RunLease};
 use crate::pipeline_state::ops::{Stores, WatermarkProbe, decode_bookmark, probe_watermark};
 use crate::pipeline_state::outcome::{self, RunOutcomes};
@@ -39,7 +39,7 @@ pub enum Health {
     /// Status cannot be established (no durable state, or unreadable).
     Unknown,
     /// Succeeding, but something needs attention (SLA breach, DLQ backlog,
-    /// drift, a crashed run's lease, a watermark disagreement).
+    /// drift, a stale run lease, a watermark disagreement).
     Degraded,
     /// The most recent run failed.
     Failed,
@@ -569,8 +569,9 @@ async fn children_status(
     let keys = store.list(&prefix).await.map_err(|e| e.to_string())?;
     let mut any_ok = false;
     let mut any_running = false;
+    let classify = target.key_classifier();
     for k in keys {
-        let Some(c) = classify(&target.pipeline, &k) else {
+        let Some(c) = classify(&k).filter(|c| c.row.as_deref() == Some(child.id.as_str())) else {
             continue;
         };
         match c.kind {
@@ -597,7 +598,7 @@ async fn children_status(
                     .ok()
                     .flatten()
                     .and_then(RunLease::from_value)
-                    .is_some_and(|l| l.is_live(now));
+                    .is_some_and(|l| lease::is_active_key(&k, &l, now));
                 any_running |= live;
             }
             _ => {}
@@ -823,11 +824,11 @@ async fn row_status(
         history_failure,
     );
     if let Some(l) = facts.lease {
-        if l.is_live(now) {
+        if lease::is_active(&base, &l, now) {
             st.running = Some(l);
         } else {
             st.reasons.push(format!(
-                "run {} (pid {}) stopped at {} without releasing its lease — it likely crashed",
+                "run {} (pid {}) has a stale lease (expiry {})",
                 l.run_id,
                 l.pid,
                 l.expires_at.format("%Y-%m-%dT%H:%M:%SZ")
@@ -1033,12 +1034,8 @@ fn finish(mut st: RowStatus, failing: bool, inputs: &StatusInputs<'_>) -> RowSta
         {
             degraded.push(sg.note.clone());
         }
-        if st
-            .reasons
-            .iter()
-            .any(|r| r.contains("without releasing its lease"))
-        {
-            degraded.push("a crashed run's lease was left behind".into());
+        if st.reasons.iter().any(|r| r.contains("has a stale lease")) {
+            degraded.push("a stale run lease was left behind".into());
         }
         if !degraded.is_empty() {
             st.reasons.extend(degraded);

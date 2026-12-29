@@ -21,7 +21,7 @@ use crate::error::{CliError, CliResult};
 use crate::executor::ExecuteOptions;
 use chrono::{DateTime, FixedOffset};
 use faucet_core::UnwrappedEnvelope;
-use plan::{build_replay_node, default_failed_dlq_path, validate_reason};
+use plan::{default_failed_dlq_path, validate_reason};
 use reader::{DlqDecryptor, expand_location, reason_matches, replay_selects, scan_each};
 use serde::Serialize;
 use serde_json::Value;
@@ -196,6 +196,7 @@ pub async fn replay(
     let files = expand_location(location)?;
     let resolved = crate::partition::resolve_runtime(cfg).await?;
     let cfg = &resolved;
+    let original = plan::select_replay_node(crate::expand::expand(cfg)?, inputs.row)?;
     let failed = inputs
         .failed_dlq
         .map(PathBuf::from)
@@ -207,16 +208,15 @@ pub async fn replay(
     let decryptor = if inputs.decryptor.is_active() {
         inputs.decryptor.clone()
     } else {
-        let node = plan::select_replay_node(crate::expand::expand(cfg)?, inputs.row)?;
-        DlqDecryptor::from_config_value(plan::dlq_encryption_value(node.dlq.as_ref()))?
+        DlqDecryptor::from_config_value(plan::dlq_encryption_value(original.dlq.as_ref()))?
     };
 
-    let node = build_replay_node(
+    let node = plan::build_replay_for_node(
         cfg,
         files.clone(),
         reason.clone(),
         &failed,
-        inputs.row,
+        &original,
         decryptor.clone(),
         inputs.all_rows,
     )?;
@@ -269,7 +269,21 @@ pub async fn replay(
         Some(spec) => Some(spec.to_policy()?),
         None => None,
     };
-    let summary = Box::pin(crate::runtime::run_local(
+    let admission = if inputs.dry_run {
+        None
+    } else {
+        crate::sub_run::WriteAdmission::open(&original, &inputs.pipeline_name).await?
+    };
+    let mut cancel = inputs.cancel;
+    let _watch = admission.as_ref().map(|admission| {
+        let token = cancel
+            .as_ref()
+            .map_or_else(Default::default, |t| t.child_token());
+        let watch = admission.stop_on_loss(&token);
+        cancel = Some(token);
+        watch
+    });
+    let result = Box::pin(crate::runtime::run_local(
         vec![node],
         ExecuteOptions {
             legacy_state_writes: false,
@@ -285,7 +299,7 @@ pub async fn replay(
             shard: None,
             auth: inputs.auth,
             clock: inputs.clock,
-            cancel: inputs.cancel,
+            cancel,
             resilience,
             sla: None,
             reconcile: None,
@@ -309,7 +323,11 @@ pub async fn replay(
             feed: Default::default(),
         },
     ))
-    .await?;
+    .await;
+    let summary = match admission {
+        Some(admission) => admission.finish(result).await?,
+        None => result?,
+    };
 
     let records_written = summary.invocations.iter().map(written_by).sum();
     if summary.had_failures() {

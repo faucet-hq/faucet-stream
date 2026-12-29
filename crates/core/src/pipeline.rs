@@ -56,6 +56,31 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::Instrument as _;
 
+tokio::task_local! {
+    static LEASE_LOSS: Option<tokio_util::sync::CancellationToken>;
+}
+
+/// Refuse new governed writes and checkpoints after this invocation loses its lease.
+#[doc(hidden)]
+pub async fn with_lease_loss<F: std::future::Future>(
+    lost: Option<tokio_util::sync::CancellationToken>,
+    future: F,
+) -> F::Output {
+    LEASE_LOSS.scope(lost, future).await
+}
+
+pub(crate) fn check_lease_admission() -> Result<(), FaucetError> {
+    if LEASE_LOSS
+        .try_with(|lost| lost.as_ref().is_some_and(|token| token.is_cancelled()))
+        .unwrap_or(false)
+    {
+        return Err(FaucetError::State(
+            "run lease was lost before the write could start".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Default page size used when a caller does not specify one.
 ///
 /// Sources are free to override this from their own config when implementing
@@ -914,7 +939,7 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                     == crate::idempotency::ReplayGuarantee::Deterministic
                 && let Some(key) = state_key.as_ref()
                 && let Some(token) = wrapped_sink.last_committed_token(key).await?
-                && let Some((sink_seq, Some(bm))) = crate::idempotency::parse_token_parts(&token)
+                && let (sink_seq, Some(bm)) = crate::idempotency::read_watermark(key, &token)?
                 && sink_seq > start_seq
             {
                 wrapped_source.apply_start_bookmark(bm).await?;
@@ -1293,6 +1318,9 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                 match &run_result {
                     Ok(_) if !cancelled => {
                         wrapped_sink.commit_overwrite().await?;
+                        if let Some(accounts) = self.row_accounts.as_deref() {
+                            accounts.confirm();
+                        }
 
                         // The swap succeeded, so the run's data is finally
                         // visible — only now may its bookmark become durable.
@@ -1463,6 +1491,14 @@ where
     };
     let src_labels = labels(source_name);
     let sink_labels = labels(sink.connector_name());
+    let dlq_labels = dlq.as_ref().map(|cfg| {
+        let mut labels = sink_labels.clone();
+        labels.push(Label::new(
+            "dlq_connector",
+            cfg.sink.connector_name().to_owned(),
+        ));
+        labels
+    });
     let ck = crate::checkpoint::Checkpointer::new(
         sink,
         dlq.as_ref().map(|d| &d.sink),
@@ -1523,6 +1559,10 @@ where
             let batch = if clearance.is_none() && rows > 0 {
                 let records = crate::columnar::record_batch_to_values(&page.batch)?;
                 let schema = page.batch.schema();
+                #[cfg(feature = "masking")]
+                if let Some(m) = specs.masking {
+                    widened.extend(crate::columnar::masked_string_columns(&schema, &records, m));
+                }
                 let gov = apply_governance(records, &specs, &mut gov_state, sink).await?;
                 if let Some(e) = gov.deferred_abort {
                     if let Some(dlq_cfg) = dlq.as_ref() {
@@ -1532,13 +1572,15 @@ where
                 }
 
                 if !gov.envelopes.is_empty() {
-                    let dlq_cfg = dlq.as_ref().ok_or_else(|| {
-                        // Unreachable: a quarantining policy without a DLQ is
-                        // rejected at run start. Fail loudly rather than drop rows.
-                        FaucetError::Config(
-                            "governance quarantined records but no DLQ sink is configured".into(),
-                        )
-                    })?;
+                    let (dlq_cfg, metric_labels) =
+                        dlq.as_ref().zip(dlq_labels.as_ref()).ok_or_else(|| {
+                            // Unreachable: a quarantining policy without a DLQ is
+                            // rejected at run start. Fail loudly rather than drop rows.
+                            FaucetError::Config(
+                                "governance quarantined records but no DLQ sink is configured"
+                                    .into(),
+                            )
+                        })?;
                     let page_failures = gov.envelopes.len();
                     // Budgets are shared across the run, exactly as on the `Value`
                     // path; the overshoot is written rather than dropped, because
@@ -1547,6 +1589,9 @@ where
                         && let Some(limit) = dlq_cfg.max_failures_per_page
                         && page_failures > limit
                     {
+                        let mut labels = sink_labels.clone();
+                        labels.push(Label::new("scope", "per_page"));
+                        counter!("faucet_sink_dlq_budget_exceeded_total", labels).increment(1);
                         deferred = Some(FaucetError::Sink(format!(
                             "DLQ per-page budget exceeded: {page_failures} > {limit}"
                         )));
@@ -1556,13 +1601,36 @@ where
                         && let Some(limit) = dlq_cfg.max_failures_total
                         && new_total > limit
                     {
+                        let mut labels = sink_labels.clone();
+                        labels.push(Label::new("scope", "total"));
+                        counter!("faucet_sink_dlq_budget_exceeded_total", labels).increment(1);
                         deferred = Some(FaucetError::Sink(format!(
                             "DLQ total budget exceeded: {new_total} > {limit}"
                         )));
                     }
+                    let _timer = crate::observability::DurationGuard::new(
+                        "faucet_sink_dlq_write_duration_seconds",
+                        metric_labels.clone(),
+                    );
                     gate::dlq(dlq_cfg.sink.as_ref(), &gov.envelopes)
                         .await
-                        .map_err(|e| dlq_write_error("DLQ write failed", e))?;
+                        .map_err(|e| {
+                            let mut labels = metric_labels.clone();
+                            labels.push(Label::new(
+                                "kind",
+                                crate::observability::decorator::error_kind(&e),
+                            ));
+                            counter!("faucet_sink_dlq_errors_total", labels).increment(1);
+                            dlq_write_error("DLQ write failed", e)
+                        })?;
+                    counter!("faucet_sink_dlq_records_total", metric_labels.clone())
+                        .increment(page_failures as u64);
+                    let mut page_labels = metric_labels.clone();
+                    page_labels.push(Label::new(
+                        "reason",
+                        dominant_governance_reason(gov.envelopes.envelopes()).as_str(),
+                    ));
+                    counter!("faucet_sink_dlq_pages_total", page_labels).increment(1);
                     account.quarantined += page_failures;
                     dlq_stats.records_dlq += page_failures;
                     dlq_stats.pages_with_failures += 1;
@@ -1572,14 +1640,6 @@ where
                 // removes rows cannot silently re-type a column via inference —
                 // except the columns masking rewrote into strings, which are
                 // widened to Utf8.
-                #[cfg(feature = "masking")]
-                if let Some(m) = specs.masking {
-                    widened.extend(crate::columnar::masked_string_columns(
-                        &schema,
-                        gov.records.records(),
-                        |name| m.rewrites_name(name),
-                    ));
-                }
                 let schema = crate::columnar::widen_to_utf8(&schema, &widened);
                 crate::governance::GovernedBatch::encode(&gov.records, schema)?
             } else {
@@ -1743,7 +1803,7 @@ where
             let offered = batch.records;
             let batch = crate::governance::GovernedNative::passthrough(batch, &clearance);
             let n = outcomes.observe(gate::native(sink, batch, &scope, load_ctx).await)?;
-            first_batch = false;
+            first_batch = first_batch && overwrite && n == 0;
             // Every batch folds into the run's row accounts like the other paths;
             // a batch with no source count is credited as offered = loaded.
             let mut page = crate::accounting::PageAccount::new(offered.map_or(n, |o| o as usize));
@@ -1789,7 +1849,7 @@ where
     if let Err(e) = body {
         return Err(ck.unwind(e).await);
     }
-    if cancelled && overwrite {
+    if overwrite && (cancelled || cancel.as_ref().is_some_and(|token| token.is_cancelled())) {
         // Nothing was finalized — the prior destination is untouched (the
         // native analogue of the value path's `abort_overwrite`). Report the
         // partial count with no bookmark; the caller classifies the run.
@@ -1803,6 +1863,9 @@ where
     // the partial batch is at-least-once-safe). For overwrite this is the
     // single point where the destination becomes visible.
     ck.finish(cancelled).await?;
+    if overwrite && let Some(accounts) = row_accounts.as_deref() {
+        accounts.confirm();
+    }
     if let Some(bm) = pending_bookmark {
         ck.persist(&bm).await?;
         last_bookmark = Some(bm);
@@ -2005,8 +2068,9 @@ where
     let committed_seq = if exactly_once {
         sink.last_committed_token(&scope)
             .await?
-            .and_then(|t| crate::idempotency::parse_token(&t))
-            .unwrap_or(0)
+            .map(|token| crate::idempotency::read_watermark(&scope, &token))
+            .transpose()?
+            .map_or(0, |(seq, _)| seq)
     } else {
         0
     };
@@ -2220,6 +2284,7 @@ where
                         apply_governance(page.records, &specs, &mut gov_state, sink).await?;
                     let quality_envelopes = gov.envelopes;
                     let governed = gov.records;
+                    let page_indices = gov.page_indices;
                     account.quarantined = quality_envelopes.len();
                     // A drift `fail` stops the run before anything from this
                     // page is written or bookmarked: only the page's quarantine
@@ -2357,6 +2422,7 @@ where
                             // against). Inert when `poison` is `None`.
                             if let Some(pp) = poison
                                 && !chunk_synthesized
+                                && sink.write_batch_is_replay_safe()
                             {
                                 let mut attempt = 1u32; // first attempt already done
                                 while attempt < pp.max_row_attempts {
@@ -2473,7 +2539,7 @@ where
                                                         sink_name,
                                                         &envelope_pipeline,
                                                         &row,
-                                                        offset + j,
+                                                        crate::governance::apply::page_position(&page_indices, offset + j),
                                                     )
                                                 });
                                             }
@@ -2872,6 +2938,9 @@ async fn eo_write_once<Si: Sink + ?Sized>(
     } else {
         None
     };
+    if let Some(stored) = committed.as_deref() {
+        crate::idempotency::read_watermark(scope, stored)?;
+    }
     match crate::idempotency::check_watermark(committed.as_deref(), token) {
         crate::idempotency::WatermarkCheck::Committed => {
             Ok(crate::accounting::WriteReport::accepted(page.len()))
@@ -2992,11 +3061,12 @@ mod tests {
 
     // ── Mock Sink ───────────────────────────────────────────────────────────
 
-    struct MockSink(std::sync::Mutex<Vec<Value>>);
+    #[derive(Clone)]
+    struct MockSink(Arc<std::sync::Mutex<Vec<Value>>>);
 
     impl MockSink {
         fn new() -> Self {
-            Self(std::sync::Mutex::new(Vec::new()))
+            Self(Arc::default())
         }
         fn written(&self) -> Vec<Value> {
             self.0.lock().unwrap().clone()
@@ -3116,8 +3186,14 @@ mod tests {
     async fn overwrite_lifecycle_begins_then_commits_on_success() {
         let source = MockSource(vec![json!({"id": 1}), json!({"id": 2})]);
         let (sink, events) = OverwriteRecordingSink::new(true, false);
-        let result = Pipeline::new(&source, &sink).run().await;
-        assert!(result.is_ok());
+        let accounts = Arc::new(crate::RowAccounts::default());
+        Pipeline::new(&source, &sink)
+            .with_row_accounts(Arc::clone(&accounts))
+            .run()
+            .await
+            .unwrap();
+        let rows = accounts.snapshot();
+        assert_eq!((rows.accepted, rows.confirmed), (2, 2));
         let log = events.lock().unwrap().clone();
         assert_eq!(log.first().map(String::as_str), Some("begin"));
         assert_eq!(
@@ -3311,11 +3387,15 @@ mod tests {
         // owns those once per fan-out group.
         let source = MockSource(vec![json!({"id": 1}), json!({"id": 2})]);
         let (sink, events) = OverwriteRecordingSink::new(true, false);
-        let result = Pipeline::new(&source, &sink)
+        let accounts = Arc::new(crate::RowAccounts::default());
+        Pipeline::new(&source, &sink)
             .with_suppress_overwrite(true)
+            .with_row_accounts(Arc::clone(&accounts))
             .run()
-            .await;
-        assert!(result.is_ok());
+            .await
+            .unwrap();
+        let rows = accounts.snapshot();
+        assert_eq!((rows.accepted, rows.confirmed), (2, 0));
         let log = events.lock().unwrap().clone();
         assert!(
             log.contains(&"write:2".to_string()),
@@ -3819,6 +3899,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pipeline_refuses_a_damaged_watermark_without_advancing_state() {
+        let source = AnchorRecordingSource {
+            applied: std::sync::Mutex::new(Vec::new()),
+        };
+        let sink = IdempotentMockSink::new();
+        sink.tokens.lock().unwrap().insert(
+            "anchor_key".to_string(),
+            format!("{}#damaged-bookmark", crate::idempotency::format_token(5)),
+        );
+        let store: Arc<dyn StateStore> = Arc::new(crate::state::MemoryStateStore::new());
+        let prior = crate::idempotency::wrap_state(Some(&json!("state-pos")), 4);
+        store.put("anchor_key", &prior).await.unwrap();
+
+        let Err(error) = Pipeline::new(&source, &sink)
+            .with_state_store(Arc::clone(&store))
+            .with_delivery(crate::idempotency::DeliveryMode::ExactlyOnce)
+            .run()
+            .await
+        else {
+            panic!("damaged watermark should fail the run");
+        };
+
+        let message = error.to_string();
+        assert!(message.contains("watermark") && message.contains("malformed"));
+        assert!(!message.contains("damaged-bookmark"));
+        assert_eq!(store.get("anchor_key").await.unwrap(), Some(prior));
+    }
+
+    #[tokio::test]
     async fn pipeline_run_ignores_sink_token_behind_state_seq() {
         // Sink watermark at seq 4, state already at seq 4 — nothing to anchor;
         // the source resumes from the state bookmark only.
@@ -4049,6 +4158,34 @@ mod tests {
     }
 
     // ── Streaming mode tests ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn lease_loss_while_polling_refuses_the_page_and_terminal_flush() {
+        let lost = tokio_util::sync::CancellationToken::new();
+        let cooperative = tokio_util::sync::CancellationToken::new();
+        let page = Box::pin(futures::stream::once(async {
+            lost.cancel();
+            cooperative.cancel();
+            Ok(StreamPage {
+                records: vec![json!({"id": 1})],
+                bookmark: Some(json!(1)),
+            })
+        }));
+        let sink = FlushTrackingSink::new();
+
+        let result = with_lease_loss(
+            Some(lost.clone()),
+            run_stream(
+                page,
+                &sink,
+                RunStreamOptions::new().with_cancel(cooperative.clone()),
+            ),
+        )
+        .await;
+        assert!(matches!(result, Err(FaucetError::State(_))), "{result:?}");
+        assert!(sink.written().is_empty());
+        assert_eq!(sink.flush_count(), 0);
+    }
 
     #[tokio::test]
     async fn stream_pipeline_writes_pages() {
@@ -5886,6 +6023,164 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "policy")]
+    fn contact_policy(action: &str) -> crate::governance::Governance {
+        use crate::policy::{CompiledPolicy, PolicyScope, PolicySpec, SinkFacts};
+        let spec: PolicySpec = serde_json::from_value(json!({
+            "classifications": [
+                {"label": "contact", "fields": ["email"]},
+                {"label": "address", "value_detector": "email"}
+            ],
+            "rules": [
+                {"name": "main", "when": {"label": "contact", "sink_kind": ["main"]},
+                 "deny": true, "on_runtime": action},
+                {"name": "dlq_mask", "when": {"label": "contact", "sink_kind": ["dlq"]},
+                 "mask": ["redact"], "deny": true},
+                {"name": "dlq_address", "when": {"label": "address", "sink_kind": ["dlq"]},
+                 "deny": true}
+            ]
+        }))
+        .unwrap();
+        crate::governance::Governance::new().with_policy(crate::governance::PolicyGovernance::new(
+            Arc::new(CompiledPolicy::compile(&spec).unwrap()),
+            SinkFacts::new("main", "main", Default::default()),
+            PolicyScope {
+                pipeline: "p".into(),
+                row: "row".into(),
+            },
+        ))
+    }
+
+    #[cfg(feature = "policy")]
+    #[tokio::test]
+    async fn adaptive_policy_fail_refuses_every_chunk_before_write() {
+        for has_dlq in [false, true] {
+            let main = MockSink::new();
+            let dlq = Arc::new(MockSink::new());
+            let governance = contact_policy("fail");
+            let sink = governance.sink_builder().build(Box::new(main.clone()));
+            let store: Arc<dyn StateStore> = Arc::new(crate::MemoryStateStore::new());
+            let mut opts = RunStreamOptions::new()
+                .with_state(store.clone(), "k")
+                .with_adaptive(
+                    serde_json::from_value(json!({"enabled": true, "min": 1, "max": 1})).unwrap(),
+                );
+            if has_dlq {
+                opts = opts.with_dlq(DlqConfig::new(dlq.clone()));
+            }
+            let page = StreamPage {
+                records: vec![json!({"id": 1}), json!({"email": "record@example.com"})],
+                bookmark: Some(json!(2)),
+            };
+            let err = run_stream(futures::stream::iter([Ok(page)]), &sink, opts)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, FaucetError::PolicyViolation { .. }));
+            assert!(main.written().is_empty());
+            assert!(dlq.written().is_empty());
+            assert_eq!(store.get("k").await.unwrap(), None);
+        }
+    }
+
+    #[cfg(feature = "policy")]
+    #[tokio::test]
+    async fn adaptive_dlq_uses_final_masking_and_only_charges_each_row_once() {
+        use crate::governance::DlqGovernance;
+        use crate::masking::{CompiledMasking, MaskingSpec};
+        let spec: MaskingSpec = serde_json::from_value(json!({
+            "rules": [{"match": {"fields": ["email"]}, "action": {"type": "redact"}}]
+        }))
+        .unwrap();
+        for limit in [2, 1] {
+            let main = MockSink::new();
+            let dlq = Arc::new(MockSink::new());
+            let governance = contact_policy("quarantine")
+                .with_dlq(
+                    DlqGovernance::new(DlqConfig::new(dlq.clone()))
+                        .with_facts(crate::policy::SinkFacts::new(
+                            "dlq",
+                            "dlq",
+                            Default::default(),
+                        ))
+                        .with_masking(Arc::new(CompiledMasking::compile(&spec).unwrap())),
+                )
+                .with_budget(crate::BudgetSpec {
+                    max_records: Some(limit),
+                    ..Default::default()
+                });
+            let sink = governance.sink_builder().build(Box::new(main.clone()));
+            let store: Arc<dyn StateStore> = Arc::new(crate::MemoryStateStore::new());
+            let opts = RunStreamOptions::new()
+                .with_state(store.clone(), "k")
+                .with_dlq(governance.dlq_config().unwrap())
+                .with_adaptive(
+                    serde_json::from_value(json!({"enabled": true, "min": 1, "max": 1})).unwrap(),
+                );
+            let page = StreamPage {
+                records: vec![json!({"email": "record@example.com"}), json!({"id": 2})],
+                bookmark: Some(json!(2)),
+            };
+            let result = run_stream(futures::stream::iter([Ok(page)]), &sink, opts).await;
+            assert_eq!(main.written(), vec![json!({"id": 2})]);
+            if limit == 2 {
+                assert_eq!(result.unwrap().records_written, 1);
+                let envelopes = dlq.written();
+                assert_eq!(envelopes.len(), 1);
+                assert_eq!(envelopes[0]["payload"]["email"], "***");
+                assert_eq!(store.get("k").await.unwrap(), Some(json!(2)));
+            } else {
+                assert!(matches!(result, Err(FaucetError::BudgetExceeded { .. })));
+                assert!(dlq.written().is_empty());
+                assert_eq!(store.get("k").await.unwrap(), None);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "quality", feature = "contract"))]
+    #[tokio::test]
+    async fn adaptive_sink_failures_keep_indexes_after_quality_and_contract_quarantine() {
+        use crate::quality::{CompiledQuality, OnFailure, QualitySpec, RecordCheck};
+        let quality = CompiledQuality::compile(&QualitySpec {
+            record: vec![RecordCheck::NotNull {
+                field: "id".into(),
+                treat_missing_as_null: true,
+                on_failure: OnFailure::Quarantine,
+            }],
+            batch: vec![],
+        })
+        .unwrap();
+        let dlq = Arc::new(MockSink::new());
+        let opts = RunStreamOptions::new()
+            .with_dlq(DlqConfig::new(dlq.clone()))
+            .with_quality(Arc::new(quality))
+            .with_contract(compiled_contract("quarantine"))
+            .with_adaptive(
+                serde_json::from_value(json!({"enabled": true, "min": 1, "max": 1})).unwrap(),
+            );
+        let page = StreamPage {
+            records: vec![
+                json!({"id": null}),
+                json!({"id": 1}),
+                json!({"id": "bad"}),
+                json!({"id": 3}),
+            ],
+            bookmark: None,
+        };
+        run_stream(
+            futures::stream::iter([Ok(page)]),
+            &PartialSink::new(vec![0]),
+            opts,
+        )
+        .await
+        .unwrap();
+        let indexes: Vec<_> = dlq
+            .written()
+            .iter()
+            .map(|r| r["record_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(indexes, [0, 2, 1, 3]);
+    }
+
     #[tokio::test]
     async fn adaptive_reslices_non_dlq_page_into_subbatches() {
         use crate::adaptive::AdaptiveBatchConfig;
@@ -6650,7 +6945,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resilience_poison_retries_then_dlqs_failing_row() {
+    async fn resilience_poison_retries_only_replay_safe_rows() {
         use crate::dlq::DlqConfig;
         use crate::resilience::{
             BackoffKind, PoisonAction, PoisonPolicy, ResiliencePolicy, RetryPolicy,
@@ -6662,9 +6957,14 @@ mod tests {
         // on the bad row.
         struct PickySink {
             bad_attempts: Arc<Mutex<u32>>,
+            replay_safe: bool,
         }
         #[async_trait]
         impl Sink for PickySink {
+            fn write_batch_is_replay_safe(&self) -> bool {
+                self.replay_safe
+            }
+
             async fn write_batch(&self, r: &[Value]) -> Result<usize, FaucetError> {
                 Ok(r.len())
             }
@@ -6704,49 +7004,52 @@ mod tests {
             }
         }
 
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let bad_attempts = Arc::new(Mutex::new(0u32));
-        let sink = PickySink {
-            bad_attempts: bad_attempts.clone(),
-        };
-        let pages = futures::stream::iter(vec![Ok(StreamPage {
-            records: vec![json!({"ok": 1}), json!({"bad": true})],
-            bookmark: None,
-        })]);
-        let policy = ResiliencePolicy {
-            retry: RetryPolicy {
-                max_attempts: 1,
-                backoff: BackoffKind::None,
-                base: Duration::ZERO,
-                max: Duration::ZERO,
-                jitter: false,
-                ..RetryPolicy::default()
-            },
-            circuit_breaker: None,
-            poison: Some(PoisonPolicy {
-                max_row_attempts: 3,
-                action: PoisonAction::Dlq,
-            }),
-        };
-        let res = run_stream(
-            pages,
-            &sink,
-            RunStreamOptions::new()
-                .with_dlq(DlqConfig::new(Arc::new(CaptureSink(captured.clone()))))
-                .with_resilience(policy),
-        )
-        .await
-        .unwrap();
+        for (replay_safe, expected_attempts) in [(false, 1), (true, 3)] {
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let bad_attempts = Arc::new(Mutex::new(0u32));
+            let sink = PickySink {
+                bad_attempts: bad_attempts.clone(),
+                replay_safe,
+            };
+            let pages = futures::stream::iter(vec![Ok(StreamPage {
+                records: vec![json!({"ok": 1}), json!({"bad": true})],
+                bookmark: None,
+            })]);
+            let policy = ResiliencePolicy {
+                retry: RetryPolicy {
+                    max_attempts: 1,
+                    backoff: BackoffKind::None,
+                    base: Duration::ZERO,
+                    max: Duration::ZERO,
+                    jitter: false,
+                    ..RetryPolicy::default()
+                },
+                circuit_breaker: None,
+                poison: Some(PoisonPolicy {
+                    max_row_attempts: 3,
+                    action: PoisonAction::Dlq,
+                }),
+            };
+            let res = run_stream(
+                pages,
+                &sink,
+                RunStreamOptions::new()
+                    .with_dlq(DlqConfig::new(Arc::new(CaptureSink(captured.clone()))))
+                    .with_resilience(policy),
+            )
+            .await
+            .unwrap();
 
-        assert_eq!(
-            *bad_attempts.lock().unwrap(),
-            3,
-            "bad row tried max_row_attempts times"
-        );
-        assert_eq!(res.records_written, 1, "the ok row");
-        let dlq = captured.lock().unwrap();
-        assert_eq!(dlq.len(), 1, "one row to DLQ");
-        assert_eq!(dlq[0]["payload"]["bad"], json!(true));
+            assert_eq!(
+                *bad_attempts.lock().unwrap(),
+                expected_attempts,
+                "replay_safe={replay_safe}"
+            );
+            assert_eq!(res.records_written, 1, "the ok row");
+            let dlq = captured.lock().unwrap();
+            assert_eq!(dlq.len(), 1, "one row to DLQ");
+            assert_eq!(dlq[0]["payload"]["bad"], json!(true));
+        }
     }
 
     #[tokio::test]
@@ -6804,9 +7107,7 @@ mod tests {
             async fn flush(&self) -> Result<(), FaucetError> {
                 Ok(())
             }
-            // Idempotent so `with_retry_write!` WOULD retry if it were used here —
-            // this is exactly the condition the fix guards against.
-            fn supports_idempotent_writes(&self) -> bool {
+            fn write_batch_is_replay_safe(&self) -> bool {
                 true
             }
         }
@@ -7444,13 +7745,13 @@ mod tests {
         ];
         // page_indices offset by 10 to prove the envelope carries the TRUE page
         // index, not the survivor-relative one (#321 L6).
-        let page_indices = vec![10, 11, 12, 13];
+        let mut page_indices = Some(vec![10, 11, 12, 13]);
         let (kept, env) = quarantine_drift_rows(
             &diff,
             &json!({}),
             crate::ColumnMatching::Exact,
             records,
-            &page_indices,
+            &mut page_indices,
             "sink",
             "pl",
             "",
@@ -7467,6 +7768,7 @@ mod tests {
             2,
             "the row whose value needs the widening + the missing-required row"
         );
+        assert_eq!(page_indices, Some(vec![11, 12]));
         // The quarantined rows are at page positions 10 and 13.
         let indices: Vec<i64> = env
             .iter()
@@ -8481,6 +8783,8 @@ mod cleanup_tests {
         key: Option<&'static str>,
         /// Fail the stream instead of yielding this batch.
         fail_at: Option<usize>,
+        empty_first: bool,
+        cancel_at_eof: Option<crate::CancellationToken>,
     }
 
     impl NativeCsvSource {
@@ -8490,6 +8794,8 @@ mod cleanup_tests {
                 bookmark_every: false,
                 key: None,
                 fail_at: None,
+                empty_first: false,
+                cancel_at_eof: None,
             }
         }
     }
@@ -8519,7 +8825,13 @@ mod cleanup_tests {
             let n = self.batches;
             let every = self.bookmark_every;
             let fail_at = self.fail_at;
+            let empty_first = self.empty_first;
+            let cancel_at_eof = self.cancel_at_eof.clone();
             Box::pin(async_stream::stream! {
+                if empty_first {
+                    yield Ok(crate::native::NativeBatch::bytes(format, Vec::new())
+                        .with_records(Some(0)));
+                }
                 for i in 0..n {
                     if fail_at == Some(i) {
                         yield Err(FaucetError::Source("connection lost".into()));
@@ -8531,6 +8843,9 @@ mod cleanup_tests {
                     yield Ok(crate::native::NativeBatch::bytes(
                         crate::native::NativeFormat::Csv, bytes,
                     ).with_records(Some(1)).with_bookmark(bm));
+                }
+                if let Some(token) = cancel_at_eof {
+                    token.cancel();
                 }
             })
         }
@@ -8594,7 +8909,7 @@ mod cleanup_tests {
             // Drain the payload to prove the sink consumes bytes, not `Value`.
             let rows = match batch.payload {
                 crate::native::NativePayload::Bytes(b) => {
-                    assert!(!b.is_empty());
+                    assert_eq!(b.is_empty(), batch.records == Some(0));
                     batch.records.unwrap_or(0) as usize
                 }
                 crate::native::NativePayload::Stream(mut s) => {
@@ -8886,7 +9201,14 @@ mod cleanup_tests {
         let modes = sink.modes.clone();
         let loads = sink.loads.clone();
         let events = sink.events.clone();
-        Pipeline::new(&source, &sink).run().await.unwrap();
+        let accounts = Arc::new(crate::RowAccounts::default());
+        Pipeline::new(&source, &sink)
+            .with_row_accounts(Arc::clone(&accounts))
+            .run()
+            .await
+            .unwrap();
+        let rows = accounts.snapshot();
+        assert_eq!((rows.accepted, rows.confirmed), (2, 2));
         // Every load saw write_mode=Overwrite; the sink keys truncate off
         // first_batch (true then false).
         assert_eq!(
@@ -8902,6 +9224,24 @@ mod cleanup_tests {
             value_path_events(&events).is_empty(),
             "no begin/commit: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn native_empty_load_preserves_the_first_overwrite_batch() {
+        let source = NativeCsvSource {
+            empty_first: true,
+            ..NativeCsvSource::new(2)
+        };
+        for overwrite in [true, false] {
+            let sink = NativeRecordingSink::new(overwrite);
+            let result = Pipeline::new(&source, &sink).run().await.unwrap();
+
+            assert_eq!(result.records_written, 2);
+            assert_eq!(
+                *sink.loads.lock().unwrap(),
+                vec![(0, true), (1, overwrite), (1, false)]
+            );
+        }
     }
 
     #[tokio::test]
@@ -8955,6 +9295,35 @@ mod cleanup_tests {
         assert_eq!(flush_count(&events), 0, "no flush on cancel: {events:?}");
         assert_eq!(result.records_written, 0);
         assert_eq!(result.bookmark, None);
+    }
+
+    #[tokio::test]
+    async fn native_overwrite_cancelled_by_eof_holds_output_and_bookmark() {
+        let token = crate::CancellationToken::new();
+        let source = NativeCsvSource {
+            key: Some("native-cancel-at-eof"),
+            cancel_at_eof: Some(token.clone()),
+            ..NativeCsvSource::new(1)
+        };
+        let sink = NativeRecordingSink::new(true);
+        let store: Arc<dyn StateStore> = Arc::new(crate::state::MemoryStateStore::new());
+
+        let accounts = Arc::new(crate::RowAccounts::default());
+        let result = Pipeline::new(&source, &sink)
+            .with_row_accounts(Arc::clone(&accounts))
+            .with_state_store(Arc::clone(&store))
+            .with_cancel(token.clone())
+            .run()
+            .await
+            .unwrap();
+
+        let rows = accounts.snapshot();
+        assert_eq!((rows.accepted, rows.confirmed), (1, 0));
+        assert!(token.is_cancelled());
+        assert_eq!(result.records_written, 1);
+        assert_eq!(result.bookmark, None);
+        assert_eq!(flush_count(&sink.events), 0);
+        assert_eq!(store.get("native-cancel-at-eof").await.unwrap(), None);
     }
 
     #[tokio::test]

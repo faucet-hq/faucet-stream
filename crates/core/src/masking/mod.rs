@@ -49,6 +49,21 @@ pub struct MaskingOutcome {
     pub hits: Vec<MaskHit>,
 }
 
+#[cfg(feature = "arrow")]
+impl CompiledMasking {
+    pub(crate) fn checks_values(&self) -> bool {
+        self.rules.iter().any(|rule| rule.value_detector.is_some())
+    }
+
+    pub(crate) fn matches_string_rewrite(&self, name: &str, value: &Value) -> bool {
+        !value.is_null()
+            && first_match(value, name, self).is_some_and(|(rule, _)| match &rule.action {
+                MaskAction::Redact { mask } => mask.is_string(),
+                _ => true,
+            })
+    }
+}
+
 /// Apply the masking policy to one page. Pure: no metrics, no I/O, infallible.
 ///
 /// Each record is walked depth-first; for every field (including nested object
@@ -262,6 +277,28 @@ mod tests {
     fn compile(v: Value) -> CompiledMasking {
         let spec: MaskingSpec = serde_json::from_value(v).unwrap();
         CompiledMasking::compile(&spec).unwrap()
+    }
+
+    /// Only a rule that writes a string into a matching value rewrites a
+    /// numeric value as text: a null redaction keeps the column's type.
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn a_value_detector_rewrites_as_text_unless_it_redacts_to_null() {
+        let rule = |action: Value| {
+            compile(json!({
+                "rules": [{ "match": { "value_detector": "credit_card" }, "action": action }]
+            }))
+        };
+        let card = json!(4111111111111111_u64);
+        let nulls = rule(json!({ "type": "redact", "mask": null }));
+        assert!(nulls.checks_values());
+        assert!(!nulls.matches_string_rewrite("card", &card));
+        let text = rule(json!({ "type": "redact", "mask": "***" }));
+        assert!(text.matches_string_rewrite("card", &card));
+        let hashed = rule(json!({ "type": "hash" }));
+        assert!(hashed.matches_string_rewrite("card", &card));
+        assert!(!hashed.matches_string_rewrite("card", &Value::Null));
+        assert!(!hashed.matches_string_rewrite("card", &json!(7)));
     }
 
     #[test]

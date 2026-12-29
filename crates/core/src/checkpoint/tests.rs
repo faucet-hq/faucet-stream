@@ -13,6 +13,7 @@ struct Flushing {
     log: Log,
     failures: Mutex<u32>,
     error: fn() -> FaucetError,
+    lose_on_flush: Option<CancellationToken>,
 }
 
 impl Flushing {
@@ -22,6 +23,7 @@ impl Flushing {
             log: Arc::clone(log),
             failures: Mutex::new(0),
             error: || FaucetError::Sink("refused".into()),
+            lose_on_flush: None,
         }
     }
 
@@ -41,6 +43,9 @@ impl Sink for Flushing {
             .lock()
             .unwrap()
             .push(format!("{} flush", self.name));
+        if let Some(lost) = &self.lose_on_flush {
+            lost.cancel();
+        }
         let mut left = self.failures.lock().unwrap();
         if *left > 0 {
             *left -= 1;
@@ -98,6 +103,31 @@ async fn a_page_flushes_the_sink_then_the_dlq_then_writes_state() {
         events(&log)[2],
         format!("put {}", crate::idempotency::wrap_state(Some(&json!(2)), 4))
     );
+}
+
+#[tokio::test]
+async fn lease_loss_after_flush_refuses_checkpoint_and_unwind() {
+    let (log, sink, _, store) = fixture();
+    let lost = CancellationToken::new();
+    let dlq: Arc<dyn Sink> = Arc::new(Flushing {
+        lose_on_flush: Some(lost.clone()),
+        ..Flushing::new("dlq", &log)
+    });
+    let ck = Checkpointer::new(&sink, Some(&dlq), Some((&store, "k")), Hold::None, IDS);
+
+    crate::pipeline::with_lease_loss(Some(lost), async {
+        let error = ck.page(&json!(1), Stored::Bare).await.unwrap_err();
+        assert!(matches!(error, FaucetError::State(_)), "{error}");
+        assert!(matches!(ck.unwind(error).await, FaucetError::State(_)));
+        assert!(matches!(ck.finish(true).await, Err(FaucetError::State(_))));
+        assert!(matches!(
+            ck.persist(&json!(2)).await,
+            Err(FaucetError::State(_))
+        ));
+    })
+    .await;
+    assert_eq!(events(&log), ["sink flush", "dlq flush"]);
+    assert_eq!(store.get("k").await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -190,7 +220,7 @@ fn quick_retry() -> RetryPolicy {
 }
 
 #[tokio::test]
-async fn a_page_retries_a_transient_flush_but_finish_and_unwind_do_not() {
+async fn normal_page_and_terminal_flushes_retry_but_cancel_and_unwind_do_not() {
     let log: Log = Arc::default();
     let policy = quick_retry();
     let sink = Flushing::new("sink", &log).failing(1, transient);
@@ -202,12 +232,52 @@ async fn a_page_retries_a_transient_flush_but_finish_and_unwind_do_not() {
     assert_eq!(events(&log), ["sink flush", "sink flush"]);
 
     *sink.failures.lock().unwrap() = 1;
-    assert!(ck.finish(false).await.is_err());
+    ck.finish(false).await.unwrap();
+    assert_eq!(events(&log), ["sink flush", "sink flush"]);
+
+    *sink.failures.lock().unwrap() = 1;
+    assert!(ck.finish(true).await.is_err());
     assert_eq!(events(&log), ["sink flush"]);
 
     *sink.failures.lock().unwrap() = 1;
     ck.unwind(FaucetError::Source("o".into())).await;
     assert_eq!(events(&log), ["sink flush"]);
+}
+
+#[tokio::test]
+async fn terminal_overwrite_flush_is_attempted_once() {
+    let (log, _, _, _) = fixture();
+    let sink = Flushing::new("sink", &log).failing(1, transient);
+    let policy = quick_retry();
+    let ck = Checkpointer::new(&sink, None, None, Hold::Overwrite, IDS).with_retry(Some(Retry {
+        policy: &policy,
+        cancel: None,
+    }));
+    assert!(matches!(
+        ck.finish(false).await,
+        Err(FaucetError::Timeout { .. })
+    ));
+    assert_eq!(events(&log), ["sink flush"]);
+}
+
+#[tokio::test]
+async fn terminal_dlq_flush_retries_before_touching_the_main_sink() {
+    let (log, sink, _, _) = fixture();
+    let policy = quick_retry();
+    for (failures, expected) in [
+        (1, vec!["dlq flush", "dlq flush", "sink flush"]),
+        (3, vec!["dlq flush", "dlq flush", "dlq flush"]),
+    ] {
+        let dlq: Arc<dyn Sink> = Arc::new(Flushing::new("dlq", &log).failing(failures, transient));
+        let ck =
+            Checkpointer::new(&sink, Some(&dlq), None, Hold::None, IDS).with_retry(Some(Retry {
+                policy: &policy,
+                cancel: None,
+            }));
+        let result = ck.finish(false).await;
+        assert_eq!(result.is_ok(), failures == 1);
+        assert_eq!(events(&log), expected);
+    }
 }
 
 /// A state store whose writes take a while.

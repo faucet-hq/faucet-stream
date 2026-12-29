@@ -58,6 +58,42 @@ fn file_state(dir: &Path) -> String {
 }
 
 #[tokio::test]
+async fn run_and_reset_preserve_the_replication_marker_when_an_alias_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path(), &file_state(dir.path()), "");
+    let text = std::fs::read_to_string(&cfg).unwrap().replace(
+        "  - id: a\n",
+        "  - id: a\n    legacy_state_ids: [__replication__]\n",
+    );
+    std::fs::write(&cfg, text).unwrap();
+    let store = FileStateStore::new(dir.path().join("state"));
+    let key = faucet_cli::replication::state::marker_key("orders");
+    let marker = json!({"phase": "cdc", "snapshot_done": true});
+    store.put(&key, &marker).await.unwrap();
+    let cfg = s(&cfg);
+    for args in [
+        vec!["run", &cfg, "--no-env-file"],
+        vec![
+            "state",
+            "reset",
+            &cfg,
+            "--row",
+            "a",
+            "--yes",
+            "--no-env-file",
+        ],
+    ] {
+        let error = run(&args).await.unwrap_err().to_string();
+        assert!(
+            error.contains("legacy_state_ids") && error.contains("pipeline marker"),
+            "{error}"
+        );
+        assert_eq!(store.get(&key).await.unwrap().as_ref(), Some(&marker));
+        assert!(store.get("orders::a").await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn verbs_round_trip_on_a_file_store() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = write_config(dir.path(), &file_state(dir.path()), "");
@@ -70,12 +106,8 @@ async fn verbs_round_trip_on_a_file_store() {
     assert!(!summary.had_failures(), "{summary:?}");
     assert!(store.get("orders::a::__status__").await.unwrap().is_some());
     assert!(
-        store
-            .get("orders::a::__lease__")
-            .await
-            .unwrap()
-            .is_none_or(|v| v.is_null()),
-        "a released lease is absent or null"
+        store.get("orders::a::__lease__").await.unwrap().is_none(),
+        "a completed run removes its lease key"
     );
 
     store.put("orders::a", &json!({"id": 2})).await.unwrap();
@@ -177,6 +209,21 @@ async fn verbs_round_trip_on_a_file_store() {
     assert!(doc["keys"]["orders::a"].is_object());
     assert!(doc["keys"]["orders::a::__status__"].is_object());
 
+    for target in ["memory", "{type: memory, config: {}}"] {
+        let error = run(&[
+            "state",
+            "import",
+            &cfgs,
+            &s(&backup),
+            "--to-state",
+            target,
+            "--yes",
+        ])
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("requires a persistent store"));
+    }
+
     let moved = dir.path().join("moved");
     let to = format!("file:{}", s(&moved));
     run(&[
@@ -223,6 +270,7 @@ async fn verbs_round_trip_on_a_file_store() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("--overwrite"), "{err}");
+    target.put("orders::stale", &json!(1)).await.unwrap();
     target.put("orders::b::stale", &json!(1)).await.unwrap();
     run(&[
         "state",
@@ -237,7 +285,11 @@ async fn verbs_round_trip_on_a_file_store() {
     ])
     .await
     .unwrap();
-    assert!(target.get("orders::b::stale").await.unwrap().is_none());
+    assert!(target.get("orders::stale").await.unwrap().is_none());
+    assert_eq!(
+        target.get("orders::b::stale").await.unwrap(),
+        Some(json!(1))
+    );
 
     // A document for another pipeline, a future version, or garbage is refused.
     let mut other = doc.clone();
@@ -316,7 +368,7 @@ async fn verbs_round_trip_on_a_file_store() {
 }
 
 #[tokio::test]
-async fn a_live_run_lease_blocks_mutations_until_forced() {
+async fn a_live_run_lease_blocks_mutations_even_with_force() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = write_config(dir.path(), &file_state(dir.path()), "");
     let cfgs = s(&cfg);
@@ -363,6 +415,20 @@ async fn a_live_run_lease_blocks_mutations_until_forced() {
         "--force",
     ])
     .await
+    .unwrap_err();
+    assert!(store.get("orders::a").await.unwrap().is_none());
+    lease.release().await;
+    run(&[
+        "state",
+        "set",
+        &cfgs,
+        "--row",
+        "a",
+        "--bookmark",
+        "1",
+        "--yes",
+    ])
+    .await
     .unwrap();
     assert_eq!(
         store
@@ -372,7 +438,6 @@ async fn a_live_run_lease_blocks_mutations_until_forced() {
             .map(|v| faucet_core::state_version::peel_versioned(&v)),
         Some(json!(1))
     );
-    lease.release().await;
 }
 
 #[cfg(feature = "catalog")]
@@ -524,6 +589,9 @@ async fn exactly_once_rows_keep_a_sink_safe_sequence() {
     .await
     .unwrap();
     assert_eq!(unwrap_state(&store.get(key).await.unwrap().unwrap()).1, 3);
+
+    store.delete(key).await.unwrap();
+    assert!(sink_token(&sink_cfg, key).await.is_some());
 
     // reset keeps the envelope with a null bookmark at the sink's sequence.
     run(&["state", "reset", &cfgs, "--row", "row-0", "--yes"])
@@ -733,6 +801,11 @@ async fn export_is_verbatim_and_owner_only() {
     .await
     .unwrap();
     let backup = dir.path().join("backup.json");
+    #[cfg(unix)]
+    let mut previous = {
+        std::fs::write(&backup, "previous backup").unwrap();
+        std::fs::File::open(&backup).unwrap()
+    };
     run(&["state", "export", &cfgs, "-o", &s(&backup)])
         .await
         .unwrap();
@@ -740,13 +813,17 @@ async fn export_is_verbatim_and_owner_only() {
     assert!(text.contains("orders-topic-name"), "{text}");
     #[cfg(unix)]
     {
+        use std::io::Read as _;
         use std::os::unix::fs::PermissionsExt as _;
+        let mut original = String::new();
+        previous.read_to_string(&mut original).unwrap();
+        assert_eq!(original, "previous backup");
         let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
 }
 
-/// `migrate --state` refuses a pipeline a run holds until `--force`, and
+/// `migrate --state` refuses a pipeline a run holds, and
 /// `--profile` migrates the deployed state store, not the base one
 /// (#789 CLI-34, CLI-161).
 #[tokio::test]
@@ -777,12 +854,15 @@ async fn migrate_state_honours_the_run_lease_and_the_profile() {
         .unwrap_err();
     run(&["migrate", "--state", &cfgs, "--force", "--no-env-file"])
         .await
+        .unwrap_err();
+    lease.release().await;
+    run(&["migrate", "--state", &cfgs, "--no-env-file"])
+        .await
         .unwrap();
     assert_ne!(
         store.get("orders::a").await.unwrap(),
         Some(json!({"id": 2}))
     );
-    drop(lease);
 
     let prod_store = FileStateStore::new(&prod);
     prod_store

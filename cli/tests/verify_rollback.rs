@@ -1127,6 +1127,193 @@ async fn verify_honours_columns_destination_key_and_limits() {
     assert!(budget.report.truncated, "{budget:?}");
 }
 
+#[tokio::test]
+async fn verify_selects_only_root_rows_with_its_own_diagnostic() {
+    let d = fresh().await;
+    let cfg = load(&config_yaml(
+        &d.src,
+        &d.dst,
+        &d.state,
+        "upsert",
+        "matrix:\n  - { id: root }\n  - { id: child, parent: root, parent_key: id }",
+    ));
+    let err = faucet_cli::verify::verify(
+        &cfg,
+        &VerifySpec::default(),
+        VerifyInputs {
+            row: Some("child".into()),
+            ..inputs()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("verify: row 'child' needs invocation context"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn verify_repair_keeps_rows_whose_transformed_keys_cross_ranges() {
+    let d = fresh().await;
+    exec(&d.src, "DELETE FROM src WHERE id > 2").await;
+    exec(&d.src, "UPDATE src SET id = 100 WHERE id = 2").await;
+    let yaml = config_yaml(&d.src, &d.dst, &d.state, "upsert", "")
+        .replace(
+            "SELECT id, name FROM src ORDER BY id",
+            "SELECT id, name, CASE WHEN id = 1 THEN 100 ELSE 1 END AS mapped_id FROM src ORDER BY id",
+        )
+        .replace(
+            "  state:\n",
+            "  transforms:\n    - { type: select, config: { fields: [mapped_id, name] } }\n    - { type: rename_field, config: { fields: { mapped_id: id } } }\n  state:\n",
+        );
+    let cfg = load(&yaml);
+    assert!(!run(&cfg).await.had_failures());
+    let out = faucet_cli::verify::verify(
+        &cfg,
+        &spec("ranges: 2\nleaf_rows: 1"),
+        VerifyInputs {
+            repair: true,
+            allow_delete: true,
+            ..inputs()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.strategy, "full");
+    assert!(out.report.equal(), "{out:?}");
+    assert_eq!(
+        rows(&d.dst).await,
+        vec![(1, "two".to_owned()), (100, "one".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn verify_checks_full_scan_keys_and_explicit_columns_before_repair() {
+    let d = fresh().await;
+    let yaml = config_yaml(&d.src, &d.dst, &d.state, "upsert", "");
+    let cfg = load(&yaml);
+    assert!(!run(&cfg).await.had_failures());
+
+    for (query, verify_spec, expected) in [
+        (
+            "SELECT id, name FROM src",
+            "columns: [typo]",
+            "comparison column \"typo\" is absent",
+        ),
+        (
+            "SELECT id, name FROM src",
+            "key: [id, missing]",
+            "source record has no usable scalar key in column \"missing\"",
+        ),
+        (
+            "SELECT id, NULL AS name FROM src",
+            "key: [id, name]",
+            "source record has no usable scalar key in column \"name\"",
+        ),
+    ] {
+        let cfg = load(&yaml.replace("SELECT id, name FROM src ORDER BY id", query));
+        let err = faucet_cli::verify::verify(
+            &cfg,
+            &spec(verify_spec),
+            VerifyInputs {
+                repair: true,
+                allow_delete: true,
+                ..inputs()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+    assert_eq!(rows(&d.dst).await.len(), 4);
+}
+
+#[tokio::test]
+async fn verify_reports_the_explicit_readback_dataset() {
+    let d = fresh().await;
+    let cfg = load(&config_yaml(&d.src, &d.dst, &d.state, "upsert", ""));
+    let out = faucet_cli::verify::verify(
+        &cfg,
+        &spec(&format!(
+            "destination: {{ type: sqlite, config: {{ database_url: \"{}\", query: \"SELECT id, name FROM src\" }} }}",
+            d.src
+        )),
+        inputs(),
+    )
+    .await
+    .unwrap();
+    assert!(out.report.equal(), "{out:?}");
+    assert!(out.destination.contains("src.db"), "{out:?}");
+    assert!(!out.destination.contains("dst.db"), "{out:?}");
+}
+
+#[cfg(feature = "contract")]
+#[tokio::test]
+async fn verify_compares_contract_survivors_without_writing_the_dlq() {
+    let d = fresh().await;
+    let dlq = d.state.with_file_name("rejected.jsonl");
+    let yaml = config_yaml(&d.src, &d.dst, &d.state, "upsert", "").replace(
+        "  state:\n",
+        &format!(
+            r#"  contract:
+    version: "1"
+    on_breach: quarantine
+    fields:
+      - {{ name: name, type: string, required: true, min_length: 4 }}
+  dlq:
+    sink: {{ type: jsonl, config: {{ path: "{}" }} }}
+  state:
+"#,
+            dlq.display()
+        ),
+    );
+    let cfg = load(&yaml);
+    assert!(!run(&cfg).await.had_failures());
+    assert_eq!(rows(&d.dst).await.len(), 2);
+    let rejected = std::fs::read(&dlq).unwrap();
+    let out = faucet_cli::verify::verify(&cfg, &VerifySpec::default(), inputs())
+        .await
+        .unwrap();
+    assert!(out.report.equal(), "{out:?}");
+    assert_eq!(out.report.ranges_compared, 1);
+    assert_eq!(std::fs::read(&dlq).unwrap(), rejected);
+
+    exec(&d.dst, "INSERT INTO dst (id, name) VALUES (1, 'one')").await;
+    let mut repair = inputs();
+    repair.repair = true;
+    repair.allow_delete = true;
+    let out = faucet_cli::verify::verify(&cfg, &VerifySpec::default(), repair)
+        .await
+        .unwrap();
+    assert_eq!(out.report.repaired_deletes, Some(1), "{out:?}");
+    assert_eq!(rows(&d.dst).await.len(), 2);
+    assert_eq!(
+        count(&d.dst, "SELECT count(*) FROM dst WHERE id = 1").await,
+        0
+    );
+    assert_eq!(std::fs::read(dlq).unwrap(), rejected);
+}
+
+#[tokio::test]
+async fn verify_budget_cut_before_a_full_comparison_counts_no_ranges() {
+    let d = fresh().await;
+    let cfg = load(&config_yaml(&d.src, &d.dst, &d.state, "upsert", ""));
+    assert!(!run(&cfg).await.had_failures());
+    let out = faucet_cli::verify::verify(
+        &cfg,
+        &spec("key: [id, name]\nmax_rows_scanned: 5"),
+        inputs(),
+    )
+    .await
+    .unwrap();
+    assert!(out.report.truncated);
+    assert_eq!(out.report.ranges_compared, 0);
+    assert_eq!(out.report.ranges_differing, 0);
+    assert_eq!(out.report.differing_keys(), 0);
+}
+
 /// Masking is applied to the source side, so a deterministic mask matches
 /// what the pipeline wrote instead of being reported as drift.
 #[tokio::test]
@@ -1393,6 +1580,23 @@ impl faucet_core::StateStore for FailRewindOnce {
         self.fail(key)?;
         self.inner.delete(key).await
     }
+    fn supports_list(&self) -> bool {
+        true
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, faucet_core::FaucetError> {
+        self.inner.list(prefix).await
+    }
+    fn supports_compare_and_put(&self) -> bool {
+        true
+    }
+    async fn compare_and_put(
+        &self,
+        key: &str,
+        expected: Option<&serde_json::Value>,
+        value: &serde_json::Value,
+    ) -> Result<bool, faucet_core::FaucetError> {
+        self.inner.compare_and_put(key, expected, value).await
+    }
 }
 
 impl FailRewindOnce {
@@ -1416,7 +1620,7 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
     exec(&d.dst, "DROP TABLE dst").await;
     exec(
         &d.dst,
-        "CREATE TABLE dst (id INTEGER, name TEXT, _faucet_run_id TEXT)",
+        "CREATE TABLE dst (id INTEGER PRIMARY KEY, name TEXT, _faucet_run_id TEXT)",
     )
     .await;
     let cfg = load(&config_yaml(
@@ -1435,7 +1639,7 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
     file.put(&marker.state_key, &serde_json::json!({"seen": 4}))
         .await
         .unwrap();
-    let inputs = || RollbackInputs {
+    let undo = || RollbackInputs {
         run_id: run_id.clone(),
         row: None,
         dry_run: false,
@@ -1449,7 +1653,7 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
         key: marker.state_key.clone(),
         failed: Default::default(),
     });
-    let err = faucet_cli::rollback::rollback_node(&node, flaky, marker.clone(), &inputs())
+    let err = faucet_cli::rollback::rollback_node(&node, flaky, marker.clone(), &undo())
         .await
         .expect_err("the rewind fails");
     assert!(err.to_string().contains("timed out"), "{err}");
@@ -1460,16 +1664,127 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
         "the bookmark was not rewound"
     );
 
+    let unjournaled = config_yaml(&d.src, &d.dst, &d.state, "append", "");
+    let unavailable_source = unjournaled.replace("FROM src ORDER BY id", "FROM absent_src");
+    let refused = faucet_cli::run_from_yaml_str(&unavailable_source)
+        .await
+        .unwrap();
+    assert!(refused.had_failures(), "{refused:?}");
+    let error = refused.invocations[0].error.as_deref().unwrap();
+    assert!(
+        error.contains("interrupted undo") && error.contains(&run_id),
+        "{error}"
+    );
+    assert!(rows(&d.dst).await.is_empty());
+    assert_eq!(
+        file.get(&marker.state_key).await.unwrap(),
+        Some(serde_json::json!({"seen": 4}))
+    );
+
+    let repair_cfg = load(&config_yaml(&d.src, &d.dst, &d.state, "upsert", ""));
+    let verify = || VerifyInputs {
+        repair: true,
+        ..inputs()
+    };
+    let comparison = faucet_cli::verify::verify(
+        &repair_cfg,
+        &VerifySpec::default(),
+        VerifyInputs {
+            dry_run: true,
+            ..verify()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(comparison.differing_keys(), 4);
+    let error = faucet_cli::verify::verify(&repair_cfg, &VerifySpec::default(), verify())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("interrupted undo"), "{error}");
+
+    let dlq = d.state.with_file_name("replay.jsonl");
+    let envelope = faucet_core::build_envelope(
+        &serde_json::json!({"id": 1, "name": "one"}),
+        &faucet_core::FaucetError::Sink("test fixture".into()),
+        faucet_core::DlqReason::Partial,
+        "sqlite",
+        "mirror",
+        &node.id,
+        0,
+    );
+    std::fs::write(&dlq, format!("{envelope}\n")).unwrap();
+    let replay = |dry_run| faucet_cli::dlq_replay::ReplayInputs {
+        reason: None,
+        failed_dlq: None,
+        row: None,
+        all_rows: false,
+        dry_run,
+        pipeline_name: "mirror".into(),
+        execution: None,
+        auth: Default::default(),
+        clock: chrono::Utc::now().fixed_offset(),
+        decryptor: Default::default(),
+        budget: None,
+        cancel: None,
+    };
+    let location = dlq.to_str().unwrap();
+    let preview = faucet_cli::dlq_replay::replay(&repair_cfg, location, replay(true))
+        .await
+        .unwrap();
+    assert_eq!(preview.candidates, 1);
+    let error = faucet_cli::dlq_replay::replay(&repair_cfg, location, replay(false))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("interrupted undo"), "{error}");
+
+    let backfill_cfg = load(
+        &config_yaml(&d.src, &d.dst, &d.state, "upsert", "").replace(
+            "FROM src ORDER BY id",
+            "FROM src WHERE '${backfill.start}' <> '' ORDER BY id",
+        ),
+    );
+    let backfill = || {
+        let tz = "UTC".parse().unwrap();
+        faucet_cli::backfill::BackfillOptions {
+            pipeline_name: "mirror".into(),
+            execution: None,
+            auth: Default::default(),
+            resilience: None,
+            usage: Default::default(),
+            range: faucet_cli::backfill::BackfillRange::Time {
+                from: faucet_cli::backfill::plan::parse_boundary("2026-06-01", tz).unwrap(),
+                to: faucet_cli::backfill::plan::parse_boundary("2026-06-02", tz).unwrap(),
+                window: None,
+                tz,
+            },
+            concurrency: 1,
+            row: None,
+            into_sink: None,
+            dry_run: false,
+            resume: false,
+            restart: false,
+            cancel: Some(Default::default()),
+        }
+    };
+    let error = faucet_cli::backfill::run_backfill(&backfill_cfg, backfill())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("interrupted undo"), "{error}");
+    assert!(file.list("mirror::__backfill__").await.unwrap().is_empty());
+    assert!(rows(&d.dst).await.is_empty());
+    assert_eq!(
+        file.get(&marker.state_key).await.unwrap(),
+        Some(serde_json::json!({"seen": 4}))
+    );
+
     // A dry run says what remains without changing anything.
-    let mut dry = inputs();
+    let mut dry = undo();
     dry.dry_run = true;
     let report = faucet_cli::rollback::rollback(&cfg, dry).await.unwrap();
     assert!(!report.outcome.applied);
     assert!(!report.bookmark_rewound);
 
-    let report = faucet_cli::rollback::rollback(&cfg, inputs())
-        .await
-        .unwrap();
+    let report = faucet_cli::rollback::rollback(&cfg, undo()).await.unwrap();
     assert!(report.outcome.applied, "{report:?}");
     assert!(report.bookmark_rewound, "{report:?}");
     assert_eq!(report.outcome.deleted, 4);
@@ -1481,6 +1796,171 @@ async fn a_rollback_interrupted_after_the_undo_finishes_on_retry() {
             .is_empty(),
         "the marker is gone once the rewind finished"
     );
+    let held = faucet_cli::pipeline_state::lease::try_acquire(
+        std::sync::Arc::new(faucet_core::FileStateStore::new(&d.state)),
+        &marker.state_key,
+        "active-run",
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let error = faucet_cli::verify::verify(&repair_cfg, &VerifySpec::default(), verify())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, faucet_cli::error::CliError::LeaseHeld(_)),
+        "{error}"
+    );
+    held.release().await;
+
+    let replayed = faucet_cli::dlq_replay::replay(&repair_cfg, location, replay(false))
+        .await
+        .unwrap();
+    assert_eq!(replayed.records_written, 1);
+    let backfilled = faucet_cli::backfill::run_backfill(&backfill_cfg, backfill())
+        .await
+        .unwrap();
+    assert_eq!(backfilled.succeeded, 1, "{backfilled:?}");
+    assert_eq!(rows(&d.dst).await.len(), 4);
+    exec(&d.dst, "DELETE FROM dst").await;
+
+    let repaired = faucet_cli::verify::verify(&repair_cfg, &VerifySpec::default(), verify())
+        .await
+        .unwrap();
+    assert_eq!(repaired.report.repaired_upserts, Some(4));
+    assert!(file.get(&marker.state_key).await.unwrap().is_none());
+    assert_eq!(rows(&d.dst).await.len(), 4);
+    exec(&d.dst, "DELETE FROM dst").await;
+    let after = faucet_cli::run_from_yaml_str(&unjournaled).await.unwrap();
+    assert_eq!(after.invocations[0].records_written, 4);
+    assert_eq!(rows(&d.dst).await.len(), 4);
+}
+
+#[tokio::test]
+async fn an_interrupted_watermark_rewind_fences_runs_even_without_an_index() {
+    use faucet_core::StateStore;
+    let d = fresh().await;
+    let cfg = load(&config_yaml(
+        &d.src,
+        &d.dst,
+        &d.state,
+        "append",
+        "rollback: {}",
+    ));
+    let first = run(&cfg).await;
+    assert!(!first.had_failures(), "{first:?}");
+    let run_id = first.invocations[0].run_id.clone().unwrap();
+    let mut marker = faucet_cli::rollback::list(&cfg, "mirror", None)
+        .await
+        .unwrap()
+        .remove(0);
+    let file = faucet_core::FileStateStore::new(&d.state);
+    let scope = marker.state_key.clone();
+    let key = faucet_cli::rollback::state::marker_key(&scope, &run_id);
+    marker.bookmark_before = Some(serde_json::json!({"id": 2}));
+    marker.delivery = faucet_core::DeliveryMode::ExactlyOnce;
+    marker.token_before = Some(faucet_core::idempotency::format_token(1));
+    file.put(&key, &serde_json::to_value(&marker).unwrap())
+        .await
+        .unwrap();
+    exec(
+        &d.dst,
+        "CREATE TABLE _faucet_commit_token (scope TEXT PRIMARY KEY, token TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    )
+    .await;
+    exec(&d.dst, "CREATE TRIGGER hold_token BEFORE INSERT ON _faucet_commit_token BEGIN SELECT RAISE(ABORT, 'watermark is paused'); END").await;
+
+    let inputs = || RollbackInputs {
+        run_id: run_id.clone(),
+        row: None,
+        dry_run: false,
+        force: false,
+        pipeline_name: "mirror".into(),
+        auth: Default::default(),
+    };
+    let error = faucet_cli::rollback::rollback(&cfg, inputs())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("watermark is paused"), "{error}");
+    assert_eq!(file.get(&scope).await.unwrap(), marker.bookmark_before);
+    assert!(rows(&d.dst).await.is_empty());
+    let mut legacy = file.get(&key).await.unwrap().unwrap();
+    let progress = legacy["undo"].as_object_mut().unwrap();
+    assert_eq!(progress.remove("rewind"), Some(serde_json::json!(true)));
+    file.put(&key, &legacy).await.unwrap();
+    file.delete(&faucet_cli::rollback::state::index_key(&scope))
+        .await
+        .unwrap();
+
+    let mut other = marker.clone();
+    other.run_id = "other".into();
+    let other_key = faucet_cli::rollback::state::marker_key(&scope, &other.run_id);
+    file.put(&other_key, &serde_json::to_value(&other).unwrap())
+        .await
+        .unwrap();
+    let error = faucet_cli::rollback::rollback(
+        &cfg,
+        RollbackInputs {
+            run_id: other.run_id,
+            force: true,
+            ..inputs()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains(&run_id), "{error}");
+
+    let unjournaled = load(&config_yaml(&d.src, &d.dst, &d.state, "append", ""));
+    let rejected = run(&unjournaled).await;
+    assert!(
+        rejected.invocations[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains(&run_id)
+    );
+    assert!(rows(&d.dst).await.is_empty());
+    assert_eq!(file.get(&scope).await.unwrap(), marker.bookmark_before);
+
+    let overwrite = load(&config_yaml(&d.src, &d.dst, &d.state, "overwrite", ""));
+    let refused_overwrite = run(&overwrite).await;
+    assert!(
+        refused_overwrite.invocations[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains(&run_id)
+    );
+    assert_eq!(
+        count(
+            &d.dst,
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'dst__faucet_ovw%'"
+        )
+        .await,
+        0
+    );
+
+    exec(&d.dst, "DROP TRIGGER hold_token").await;
+    let report = faucet_cli::rollback::rollback(&cfg, inputs())
+        .await
+        .unwrap();
+    assert!(
+        report.bookmark_rewound && report.token_rewound,
+        "{report:?}"
+    );
+    assert!(file.get(&key).await.unwrap().is_none());
+    assert_eq!(
+        count(
+            &d.dst,
+            "SELECT count(*) FROM _faucet_commit_token WHERE token = '00000000000000000001'"
+        )
+        .await,
+        1
+    );
+    let next = run(&unjournaled).await;
+    assert!(!next.had_failures(), "{next:?}");
+    assert_eq!(rows(&d.dst).await.len(), 4);
 }
 
 /// The process died after recording the pending undo and the sink's commit,
@@ -1543,11 +2023,9 @@ async fn a_pending_undo_that_finds_nothing_finishes_the_rewind() {
     );
 }
 
-/// An attempt whose sink undo fails with the run still all in the
-/// destination leaves no pending record, so a retry that finds nothing of the
-/// run still leaves the bookmark alone.
+/// A failed sink undo keeps the fence while the destination still holds the run.
 #[tokio::test]
-async fn a_failed_undo_attempt_does_not_count_as_committed() {
+async fn a_failed_undo_attempt_blocks_runs_until_it_is_retried() {
     let d = fresh().await;
     exec(&d.dst, "DROP TABLE dst").await;
     exec(
@@ -1579,32 +2057,29 @@ async fn a_failed_undo_attempt_does_not_count_as_committed() {
     faucet_cli::rollback::rollback(&cfg, inputs())
         .await
         .expect_err("the undo fails before it commits");
-    exec(&d.dst, "DROP TABLE dst").await;
     let marker = faucet_cli::rollback::list(&cfg, "mirror", None)
         .await
         .unwrap()
         .remove(0);
-    assert!(marker.undo.is_none(), "{marker:?}");
+    assert!(
+        marker.undo.is_some_and(|progress| !progress.applied),
+        "{marker:?}"
+    );
+    let refused = run_expanded(expand(&cfg).unwrap(), opts("mirror", &cfg))
+        .await
+        .unwrap();
+    assert!(refused.had_failures(), "{refused:?}");
+    assert_eq!(rows(&d.dst).await.len(), 4);
 
-    exec(
-        &d.dst,
-        "CREATE TABLE dst (id INTEGER, name TEXT, _faucet_run_id TEXT)",
-    )
-    .await;
+    exec(&d.dst, "DROP TRIGGER hold").await;
     let report = faucet_cli::rollback::rollback(&cfg, inputs())
         .await
         .unwrap();
-    assert!(!report.outcome.applied, "{report:?}");
-    assert!(!report.bookmark_rewound, "{report:?}");
     assert!(
-        report
-            .outcome
-            .note
-            .as_deref()
-            .unwrap()
-            .contains("nothing of this run was found"),
+        report.outcome.applied && report.bookmark_rewound,
         "{report:?}"
     );
+    assert_eq!(report.outcome.deleted, 4);
 }
 
 /// A run's scoped cleanup deletes are journaled in its transaction, so a
@@ -1714,4 +2189,135 @@ async fn a_rollback_against_another_destination_is_refused() {
     .unwrap_err();
     assert!(err.to_string().contains("now addresses"), "{err}");
     assert_eq!(rows(&d.dst).await.len(), 4, "nothing was undone");
+}
+
+struct OverwriteBookmarkSource {
+    state: std::path::PathBuf,
+    key: String,
+    block_checkpoint: bool,
+}
+
+#[faucet_core::async_trait]
+impl faucet_core::Source for OverwriteBookmarkSource {
+    async fn fetch_with_context(
+        &self,
+        _: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<Vec<serde_json::Value>, faucet_core::FaucetError> {
+        Ok(vec![serde_json::json!({"id": 1, "name": "new"})])
+    }
+
+    fn state_key(&self) -> Option<String> {
+        Some("overwrite-fixture".into())
+    }
+
+    fn stream_pages<'a>(
+        &'a self,
+        _: &'a std::collections::HashMap<String, serde_json::Value>,
+        _: usize,
+    ) -> std::pin::Pin<
+        Box<
+            dyn faucet_core::Stream<
+                    Item = Result<faucet_core::StreamPage, faucet_core::FaucetError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(faucet_core::async_stream::try_stream! {
+            let store = std::sync::Arc::new(faucet_core::FileStateStore::new(&self.state));
+            let conflict = faucet_cli::pipeline_state::lease::try_acquire(
+                store.clone(), &self.key, "other-run", true,
+            ).await;
+            assert!(conflict.is_err(), "the original lease protects staging even from a forced run");
+            yield faucet_core::StreamPage {
+                records: vec![serde_json::json!({"id": 1, "name": "new"})],
+                bookmark: Some(serde_json::json!({"id": 1})),
+            };
+            use faucet_core::StateStore;
+            assert!(store.get(&self.key).await.unwrap().is_none(), "staging did not save the bookmark");
+            if self.block_checkpoint {
+                std::fs::create_dir(store.path_for(&self.key)).unwrap();
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn grouped_overwrite_settles_the_bookmark_only_after_publishing() {
+    use faucet_core::StateStore;
+    let d = fresh().await;
+    let cfg = load(&config_yaml(&d.src, &d.dst, &d.state, "overwrite", ""));
+    let key = faucet_core::StateKey::invocation("mirror", "row-0").render();
+    let nodes = |block_checkpoint| {
+        let mut nodes = expand(&cfg).unwrap();
+        nodes[0].source_override = Some(faucet_cli::dlq_replay::reader::SourceOverride::new(
+            Box::new(OverwriteBookmarkSource {
+                state: d.state.clone(),
+                key: key.clone(),
+                block_checkpoint,
+            }),
+        ));
+        nodes
+    };
+    let store = faucet_core::FileStateStore::new(&d.state);
+    exec(&d.dst, "INSERT INTO dst (id, name) VALUES (2, 'old')").await;
+    exec(
+        &d.dst,
+        "CREATE TRIGGER pause_insert BEFORE INSERT ON dst BEGIN SELECT RAISE(ABORT, 'publication paused'); END",
+    )
+    .await;
+    let failed = run_expanded(nodes(false), opts("mirror", &cfg))
+        .await
+        .unwrap();
+    assert!(failed.had_failures(), "{failed:?}");
+    assert_eq!(failed.invocations[0].records_written, 0);
+    assert_eq!(rows(&d.dst).await, [(2, "old".into())]);
+    assert!(store.get(&key).await.unwrap().is_none());
+    let status = faucet_cli::pipeline_state::outcome::read(&store, &key)
+        .await
+        .unwrap();
+    assert!(
+        status.last_failure.is_some() && status.last_success.is_none(),
+        "{status:?}"
+    );
+
+    exec(&d.dst, "DROP TRIGGER pause_insert").await;
+    let published = run_expanded(nodes(true), opts("mirror", &cfg))
+        .await
+        .unwrap();
+    let invocation = &published.invocations[0];
+    assert!(
+        invocation
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("was published but checkpoint settlement failed"),
+        "{invocation:?}"
+    );
+    assert_eq!(invocation.records_written, 1);
+    assert_eq!(rows(&d.dst).await, [(1, "new".into())]);
+    std::fs::remove_dir(store.path_for(&key)).unwrap();
+    assert!(store.get(&key).await.unwrap().is_none());
+    let status = faucet_cli::pipeline_state::outcome::read(&store, &key)
+        .await
+        .unwrap();
+    assert!(status.last_success.is_none(), "{status:?}");
+
+    let retried = run_expanded(nodes(false), opts("mirror", &cfg))
+        .await
+        .unwrap();
+    assert!(!retried.had_failures(), "{retried:?}");
+    assert_eq!(
+        store.get(&key).await.unwrap(),
+        Some(serde_json::json!({"id": 1}))
+    );
+    let status = faucet_cli::pipeline_state::outcome::read(&store, &key)
+        .await
+        .unwrap();
+    assert_eq!(status.last_success.unwrap().records, 1);
+    assert!(
+        faucet_cli::pipeline_state::lease::read(&store, &key)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

@@ -1,26 +1,32 @@
 //! The compiled SQL transform: owns the DuckDB connection and runs each page.
 
-use crate::compile::{Reloadable, build_connection, sql_escape, validate_query};
+use crate::compile::{
+    FileStamp, Reloadable, build_connection, validate_query, validate_statement_count,
+};
 use crate::config::SqlTransformConfig;
 use crate::shovel::{
-    ABSENT_MARKER, infer_schema, json_to_record_batch, mark_absent_fields, record_batches_to_json,
-    refuse_case_collisions, restore_empty_structs, schema_eq, stringify_empty_structs,
-    strip_absent_fields, unmark_absent_fields,
+    ABSENT_MARKER, encode_empty_structs, infer_schema, json_to_record_batch, mark_absent_fields,
+    record_batches_to_json, refuse_case_collisions, schema_eq, strip_absent_fields,
+    unmark_absent_fields,
 };
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use duckdb::Connection;
 use duckdb::vtab::arrow::arrow_recordbatch_to_query_params;
-use faucet_core::FaucetError;
 use faucet_core::stage::TransformStage;
+use faucet_core::{CancellationToken, FaucetError};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const MAX_OUTPUT_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 struct State {
     conn: Connection,
     query: String,
     reloadables: Vec<Reloadable>,
     cached_schema: Option<SchemaRef>,
+    preserve_absence: bool,
     pages_seen: u64,
     aggregates: Option<bool>,
     warned: bool,
@@ -45,6 +51,7 @@ impl std::fmt::Debug for SqlTransform {
 impl SqlTransform {
     /// Build the connection, load reference relations, and validate the query.
     pub fn compile(cfg: &SqlTransformConfig) -> Result<Self, FaucetError> {
+        validate_statement_count(&cfg.query)?;
         let (conn, reloadables) = build_connection(cfg)?;
         validate_query(&conn, &cfg.query)?;
         Ok(Self {
@@ -53,6 +60,7 @@ impl SqlTransform {
                 query: cfg.query.clone(),
                 reloadables,
                 cached_schema: None,
+                preserve_absence: preserves_absence(&cfg.query),
                 pages_seen: 0,
                 aggregates: None,
                 warned: false,
@@ -64,8 +72,7 @@ impl SqlTransform {
     pub fn into_page_stage(self) -> TransformStage {
         let state = self.state;
         TransformStage::PageFn(Arc::new(move |records: Vec<Value>| {
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            execute_page(&mut st, records)
+            run_page(&state, |state| execute_page(state, records))
         }))
     }
 
@@ -78,14 +85,70 @@ impl SqlTransform {
         let rows_state = self.state.clone();
         let batch_state = self.state;
         let stage = TransformStage::PageFn(Arc::new(move |records: Vec<Value>| {
-            let mut st = rows_state.lock().unwrap_or_else(|e| e.into_inner());
-            execute_page(&mut st, records)
+            run_page(&rows_state, |state| execute_page(state, records))
         }));
         let batch: faucet_core::stage::PageFnBatchBox = Arc::new(move |batch: RecordBatch| {
-            let mut st = batch_state.lock().unwrap_or_else(|e| e.into_inner());
-            execute_batch(&mut st, batch)
+            run_page(&batch_state, |state| execute_batch(state, batch))
         });
         (stage, batch)
+    }
+}
+
+fn check_cancel(cancel: Option<&CancellationToken>) -> Result<(), FaucetError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(FaucetError::Cancelled {
+            operation: "sql transform page".into(),
+        });
+    }
+    Ok(())
+}
+
+fn run_page<T>(
+    state: &Mutex<State>,
+    run: impl FnOnce(&mut State) -> Result<T, FaucetError>,
+) -> Result<T, FaucetError> {
+    let cancel = faucet_core::stage::page_job_cancellation();
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    check_cancel(cancel.as_ref())?;
+    let _interrupt = cancel
+        .as_ref()
+        .map(|cancel| PageInterrupt::start(&state.conn, cancel.clone()));
+    let result = run(&mut state);
+    check_cancel(cancel.as_ref())?;
+    result
+}
+
+struct PageInterrupt {
+    active: Arc<Mutex<bool>>,
+    watch: tokio::task::JoinHandle<()>,
+}
+
+impl PageInterrupt {
+    fn start(conn: &Connection, cancel: CancellationToken) -> Self {
+        let active = Arc::new(Mutex::new(true));
+        let watched = active.clone();
+        let handle = conn.interrupt_handle();
+        let watch = tokio::spawn(async move {
+            cancel.cancelled().await;
+            let mut attempts = tokio::time::interval(Duration::from_millis(10));
+            attempts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                attempts.tick().await;
+                let active = watched.lock().unwrap_or_else(|e| e.into_inner());
+                if !*active {
+                    break;
+                }
+                handle.interrupt();
+            }
+        });
+        Self { active, watch }
+    }
+}
+
+impl Drop for PageInterrupt {
+    fn drop(&mut self) {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.watch.abort();
     }
 }
 
@@ -94,12 +157,14 @@ impl SqlTransform {
 /// columnar path ([`execute_batch`]) so both use the same #372 chunked
 /// registration and the same per-page aggregation-warning state.
 fn run_query_batches(st: &mut State, batch: RecordBatch) -> Result<Vec<RecordBatch>, FaucetError> {
+    check_cancel(faucet_core::stage::page_job_cancellation().as_ref())?;
     reload_relations(st)?;
     // DuckDB's arrow vtab copies each arrow array into a `DataChunk` whose
     // capacity is `STANDARD_VECTOR_SIZE` (2048); handing it a single batch with
     // more rows than that aborts the process (#372). `register_batch_chunked`
     // slices to <=2048 rows into one `batch` relation, so query semantics are
     // unchanged.
+    let limit = batch.num_rows().max(faucet_core::MAX_BATCH_SIZE);
     register_batch_chunked(st, batch)?;
 
     // First-page aggregation detection (now that `batch` exists).
@@ -120,11 +185,53 @@ fn run_query_batches(st: &mut State, batch: RecordBatch) -> Result<Vec<RecordBat
         .conn
         .prepare(&st.query)
         .map_err(|e| FaucetError::Transform(format!("sql transform: prepare: {e}")))?;
-    let batches: Vec<RecordBatch> = stmt
-        .query_arrow([])
-        .map_err(|e| FaucetError::Transform(format!("sql transform: execute: {e}")))?
-        .collect();
-    Ok(batches)
+    collect_output(
+        stmt.query_arrow([])
+            .map_err(|e| FaucetError::Transform(format!("sql transform: execute: {e}")))?,
+        limit,
+        MAX_OUTPUT_BUFFER_BYTES,
+    )
+}
+
+fn collect_output(
+    batches: impl IntoIterator<Item = RecordBatch>,
+    row_limit: usize,
+    byte_limit: usize,
+) -> Result<Vec<RecordBatch>, FaucetError> {
+    let mut rows = 0usize;
+    let mut bytes = 0usize;
+    let mut output = Vec::new();
+    for batch in batches {
+        rows = rows.saturating_add(batch.num_rows());
+        if rows > row_limit {
+            return Err(FaucetError::BudgetExceeded {
+                budget: "sql transform output rows".into(),
+                limit: row_limit as u64,
+                actual: rows as u64,
+            });
+        }
+        bytes = bytes.saturating_add(batch.get_array_memory_size());
+        if bytes > byte_limit {
+            return Err(FaucetError::BudgetExceeded {
+                budget: "sql transform Arrow output bytes".into(),
+                limit: byte_limit as u64,
+                actual: bytes as u64,
+            });
+        }
+        output.push(batch);
+    }
+    Ok(output)
+}
+
+fn preserves_absence(query: &str) -> bool {
+    let equality_keywords = ["distinct", "group", "union", "intersect", "except", "pivot"];
+    !query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|word| {
+            equality_keywords
+                .iter()
+                .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        })
 }
 
 fn execute_page(st: &mut State, mut records: Vec<Value>) -> Result<Vec<Value>, FaucetError> {
@@ -133,14 +240,11 @@ fn execute_page(st: &mut State, mut records: Vec<Value>) -> Result<Vec<Value>, F
     }
     // Schema cache: infer once per page, reuse the cached schema on a match,
     // otherwise adopt the freshly inferred one (first page or drift).
-    let mut fresh = infer_schema(&records)?;
-    refuse_case_collisions(&fresh)?;
-    let original = fresh.clone();
-    if let Some(rewritten) = stringify_empty_structs(&fresh, &mut records) {
-        fresh = rewritten;
-    }
+    let inferred = infer_schema(&records)?;
+    refuse_case_collisions(&inferred)?;
+    let mut fresh = encode_empty_structs(inferred);
     let unmarked = fresh.clone();
-    let marked = mark_absent_fields(&mut records, &fresh);
+    let marked = st.preserve_absence && mark_absent_fields(&mut records, &fresh);
     if marked {
         let mut fields: Vec<_> = fresh.fields().iter().cloned().collect();
         fields.push(Arc::new(Field::new(ABSENT_MARKER, DataType::Utf8, true)));
@@ -159,7 +263,11 @@ fn execute_page(st: &mut State, mut records: Vec<Value>) -> Result<Vec<Value>, F
         Ok(b) => b,
         // The marker column changes `batch`'s shape, which a set operation
         // against another relation refuses: run the page without it (#862 M-013).
+        Err(e @ (FaucetError::BudgetExceeded { .. } | FaucetError::Cancelled { .. })) => {
+            return Err(e);
+        }
         Err(_) if marked => {
+            check_cancel(faucet_core::stage::page_job_cancellation().as_ref())?;
             unmark_absent_fields(&mut records);
             marked = false;
             st.pages_seen = st.pages_seen.saturating_sub(1);
@@ -171,7 +279,6 @@ fn execute_page(st: &mut State, mut records: Vec<Value>) -> Result<Vec<Value>, F
     if marked {
         strip_absent_fields(&mut rows);
     }
-    restore_empty_structs(&original, &mut rows);
     Ok(rows)
 }
 
@@ -235,37 +342,29 @@ const RELOAD_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
 /// Gap between the two stats taken of a recently modified file.
 const RELOAD_RECHECK: std::time::Duration = std::time::Duration::from_millis(100);
 
-type FileStamp = (std::time::SystemTime, u64);
-
-fn file_stamp(path: &str) -> Option<FileStamp> {
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.modified().ok()?, m.len()))
-}
-
 /// Whether a changed file can be read: its mtime is old enough, or a second
-/// stat taken a moment later saw the same mtime and size.
+/// stat taken a moment later saw the same file stamp.
 fn settled(
-    first: FileStamp,
+    first: &FileStamp,
     now: std::time::SystemTime,
-    recheck: impl FnOnce() -> Option<FileStamp>,
-) -> bool {
-    let age = now.duration_since(first.0).unwrap_or_default();
-    age >= RELOAD_SETTLE || recheck() == Some(first)
+    recheck: impl FnOnce() -> std::io::Result<FileStamp>,
+) -> std::io::Result<bool> {
+    let age = now.duration_since(first.modified).unwrap_or_default();
+    Ok(age >= RELOAD_SETTLE || recheck()? == *first)
 }
 
 #[allow(clippy::disallowed_methods)] // reload polling on a blocking thread
 fn reload_relations(st: &mut State) -> Result<(), FaucetError> {
     for r in st.reloadables.iter_mut() {
-        let stamp = file_stamp(&r.path);
-        let cur = stamp.map(|s| s.0);
-        if cur == r.last_mtime {
+        let stamp = r.stamp().map_err(|e| reload_error(r, e))?;
+        if stamp == r.last_stamp {
             continue;
         }
-        if let Some(first) = stamp
-            && !settled(first, std::time::SystemTime::now(), || {
-                std::thread::sleep(RELOAD_RECHECK);
-                file_stamp(&r.path)
-            })
+        if !settled(&stamp, std::time::SystemTime::now(), || {
+            std::thread::sleep(RELOAD_RECHECK);
+            r.stamp()
+        })
+        .map_err(|e| reload_error(r, e))?
         {
             tracing::debug!(
                 target: "faucet::transform::sql",
@@ -274,26 +373,24 @@ fn reload_relations(st: &mut State) -> Result<(), FaucetError> {
             );
             continue;
         }
-        let stmt = if r.is_csv {
-            format!(
-                "CREATE OR REPLACE TABLE \"{}\" AS SELECT * FROM read_csv_auto('{}', header={});",
-                r.name,
-                sql_escape(&r.path),
-                r.has_header
-            )
-        } else {
-            format!(
-                "CREATE OR REPLACE TABLE \"{}\" AS SELECT * FROM read_json_auto('{}', format='newline_delimited');",
-                r.name,
-                sql_escape(&r.path)
-            )
-        };
-        st.conn.execute_batch(&stmt).map_err(|e| {
-            FaucetError::Transform(format!("sql transform: reload '{}': {e}", r.name))
-        })?;
-        r.last_mtime = cur;
+        let tx = st.conn.transaction().map_err(|e| reload_error(r, e))?;
+        tx.execute_batch(&r.statement())
+            .map_err(|e| reload_error(r, e))?;
+        if r.stamp().map_err(|e| reload_error(r, e))? != stamp {
+            tx.rollback().map_err(|e| reload_error(r, e))?;
+            continue;
+        }
+        tx.commit().map_err(|e| reload_error(r, e))?;
+        r.last_stamp = stamp;
     }
     Ok(())
+}
+
+fn reload_error(relation: &Reloadable, error: impl std::fmt::Display) -> FaucetError {
+    FaucetError::Transform(format!(
+        "sql transform: reload '{}': {error}",
+        relation.name
+    ))
 }
 
 fn plan_has_aggregate(conn: &Connection, query: &str) -> bool {
@@ -304,7 +401,7 @@ fn plan_has_aggregate(conn: &Connection, query: &str) -> bool {
     {
         for r in rows.flatten() {
             let u = r.to_uppercase();
-            if u.contains("AGGREGATE") || u.contains("WINDOW") {
+            if u.contains("AGGREGATE") || u.contains("GROUP_BY") || u.contains("WINDOW") {
                 found = true;
                 break;
             }
@@ -319,6 +416,69 @@ mod tests {
     use crate::config::SqlTransformConfig;
     use faucet_core::stage::{apply_stages_to_page, compile_stage};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn an_interrupted_query_leaves_the_connection_usable() {
+        let cancel = CancellationToken::new();
+        let worker_cancel = cancel.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let page = tokio::task::spawn_blocking(move || {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("SET threads = 1").unwrap();
+            let interrupt = PageInterrupt::start(&conn, worker_cancel);
+            started.send(()).unwrap();
+            let result = conn.query_row(
+                "SELECT sum(i % 17) FROM range(500000000) AS t(i)",
+                [],
+                |row| row.get::<_, i64>(0),
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("interrupt")
+            );
+            drop(interrupt);
+            let next = conn
+                .query_row("SELECT 42", [], |row| row.get::<_, i64>(0))
+                .unwrap();
+            assert_eq!(next, 42);
+        });
+        ready.await.unwrap();
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), page)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn result_collection_bounds_rows_across_batches() {
+        let input = [json!({"id": 1}), json!({"id": 2})];
+        let batch = json_to_record_batch(&input, infer_schema(&input).unwrap()).unwrap();
+        let error = collect_output([batch.clone(), batch], 3, usize::MAX).unwrap_err();
+        assert!(matches!(
+            error,
+            FaucetError::BudgetExceeded {
+                limit: 3,
+                actual: 4,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn wide_result_collection_bounds_buffer_bytes() {
+        let input = [json!({"data": "wide".repeat(1024)})];
+        let batch = json_to_record_batch(&input, infer_schema(&input).unwrap()).unwrap();
+        let limit = batch.get_array_memory_size();
+        let error = collect_output([batch.clone(), batch], 3, limit).unwrap_err();
+        assert!(
+            matches!(error, FaucetError::BudgetExceeded { budget, actual, .. }
+            if budget == "sql transform Arrow output bytes" && actual == 2 * limit as u64)
+        );
+    }
 
     fn run(query: &str, rows: Vec<Value>) -> Vec<Value> {
         let cfg = SqlTransformConfig {
@@ -362,16 +522,16 @@ mod tests {
 
     #[test]
     fn a_changed_file_reloads_only_once_it_is_stable() {
-        let now = std::time::SystemTime::now();
-        let fresh = (now, 10);
-        assert!(settled(fresh, now, || Some(fresh)), "unchanged on recheck");
-        assert!(!settled(fresh, now, || Some((now, 20))), "still growing");
-        assert!(!settled(fresh, now, || None), "vanished mid-check");
-        let old = (now - RELOAD_SETTLE, 10);
-        assert!(
-            settled(old, now, || panic!("no recheck for an old file")),
-            "old mtime needs no recheck"
-        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let fresh = FileStamp::read(file.path()).unwrap();
+        let now = fresh.modified;
+        assert!(settled(&fresh, now, || FileStamp::read(file.path())).unwrap());
+
+        file.as_file().set_len(20).unwrap();
+        file.as_file().set_modified(now).unwrap();
+        assert!(!settled(&fresh, now, || FileStamp::read(file.path())).unwrap());
+        assert!(settled(&fresh, now, || Err(std::io::ErrorKind::NotFound.into())).is_err());
+        assert!(settled(&fresh, now + RELOAD_SETTLE, || panic!("old file")).unwrap());
     }
 
     #[test]
@@ -409,6 +569,36 @@ mod tests {
         assert_eq!(out[0]["nested"], json!({"inner": {}}));
         assert_eq!(out[0]["list"], json!([{}]));
         assert_eq!(out[1]["id"], json!(2));
+    }
+
+    #[test]
+    fn empty_objects_keep_their_type_under_sql_aliases() {
+        let out = run(
+            "SELECT batch.metadata AS renamed, '{}' AS metadata FROM batch ORDER BY id",
+            vec![
+                json!({"id": 1, "metadata": {}}),
+                json!({"id": 2, "metadata": null}),
+            ],
+        );
+        assert_eq!(
+            out,
+            vec![
+                json!({"renamed": {}, "metadata": "{}"}),
+                json!({"renamed": null, "metadata": "{}"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn grouped_queries_are_marked_as_aggregates() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE batch AS SELECT 1 AS k, 2 AS v")
+            .unwrap();
+        assert!(plan_has_aggregate(
+            &conn,
+            "SELECT k, SUM(v) FROM batch GROUP BY k"
+        ));
+        assert!(!plan_has_aggregate(&conn, "SELECT k, v FROM batch"));
     }
 
     #[test]

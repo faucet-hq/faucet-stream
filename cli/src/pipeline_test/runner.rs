@@ -64,6 +64,13 @@ pub struct CaseRun {
 /// transform config) surface as `Err`; a failing pipeline run is a legitimate,
 /// assertable outcome and lands in `CaseRun::error`.
 pub async fn run_case(case: &ResolvedCase) -> CliResult<CaseRun> {
+    run_case_with_pages(case, None).await
+}
+
+pub(crate) async fn run_case_with_pages(
+    case: &ResolvedCase,
+    pages: Option<Vec<StreamPage>>,
+) -> CliResult<CaseRun> {
     // Resolve `${now.*}` in transform configs against the case clock — the
     // same pre-pass `faucet run` applies (crate::executor) — so a `set`
     // transform stamping `${now.date}` is deterministic under `clock:`.
@@ -83,8 +90,13 @@ pub async fn run_case(case: &ResolvedCase) -> CliResult<CaseRun> {
         uuid::Uuid::now_v7().to_string(),
     );
     let source: Box<dyn Source> = Box::new(FixtureSource {
-        records: case.input.clone(),
+        records: if pages.is_none() {
+            case.input.clone()
+        } else {
+            Vec::new()
+        },
         page_size: case.page_size,
+        pages,
     });
     let source: Box<dyn Source> = if stages.is_empty() {
         source
@@ -175,6 +187,7 @@ pub async fn run_case(case: &ResolvedCase) -> CliResult<CaseRun> {
 struct FixtureSource {
     records: Vec<Value>,
     page_size: usize,
+    pages: Option<Vec<StreamPage>>,
 }
 
 #[async_trait]
@@ -183,7 +196,14 @@ impl Source for FixtureSource {
         &self,
         _context: &HashMap<String, Value>,
     ) -> Result<Vec<Value>, FaucetError> {
-        Ok(self.records.clone())
+        Ok(match &self.pages {
+            Some(pages) => pages
+                .iter()
+                .flat_map(|page| &page.records)
+                .cloned()
+                .collect(),
+            None => self.records.clone(),
+        })
     }
 
     fn stream_pages<'a>(
@@ -197,6 +217,12 @@ impl Source for FixtureSource {
             self.page_size
         };
         Box::pin(faucet_core::async_stream::try_stream! {
+            if let Some(pages) = &self.pages {
+                for page in pages {
+                    yield page.clone();
+                }
+                return;
+            }
             let mut iter = self.records.iter().cloned();
             loop {
                 let page: Vec<Value> = iter.by_ref().take(chunk).collect();

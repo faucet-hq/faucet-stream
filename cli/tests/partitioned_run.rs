@@ -304,10 +304,9 @@ partition:
 
 #[cfg(feature = "source-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stale_probe_still_reads_rows_above_it() {
-    // The probe saw MAX = 3, rows 4 and 5 arrived before the last chunk ran.
-    assert_eq!(probed_run("inclusive", "", 3, &[1, 2, 3, 4, 5]).await, 5);
-    assert_eq!(probed_run("half_open", "", 3, &[1, 2, 3, 4, 5]).await, 5);
+async fn a_probed_run_reads_only_through_the_probed_maximum() {
+    assert_eq!(probed_run("inclusive", "", 3, &[1, 2, 3, 4, 5]).await, 3);
+    assert_eq!(probed_run("half_open", "", 3, &[1, 2, 3, 4, 5]).await, 3);
 }
 
 #[cfg(feature = "source-sqlite")]
@@ -503,6 +502,16 @@ matrix:
     let nodes = expand(&cfg).expect("expand");
     assert_eq!(nodes[0].legacy_state_ids, vec!["public_orders".to_string()]);
     let store = faucet_core::FileStateStore::new(&state_dir);
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(store.path_for("p::public_orders"), "{").unwrap();
+    let summary = run_expanded(nodes.clone(), opts("p", None)).await.unwrap();
+    assert!(summary.had_failures());
+    assert!(
+        !out.exists(),
+        "a failed state adoption must not start the sink"
+    );
+    assert_eq!(store.get("p::public_orders-1a2b3c4d").await.unwrap(), None);
+
     store
         .put("p::public_orders", &serde_json::json!({"parked": true}))
         .await

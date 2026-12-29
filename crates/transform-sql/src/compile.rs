@@ -6,6 +6,7 @@ use crate::shovel::{records_to_record_batch, values_to_record_batch};
 use duckdb::Connection;
 use duckdb::vtab::arrow::{ArrowVTab, arrow_recordbatch_to_query_params};
 use faucet_core::FaucetError;
+use std::time::SystemTime;
 
 const RESERVED: &str = "batch";
 
@@ -13,13 +14,65 @@ fn cfg_err(msg: impl Into<String>) -> FaucetError {
     FaucetError::Config(format!("sql transform: {}", msg.into()))
 }
 
-/// A relation we may need to reload on mtime change.
+#[derive(PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    pub(crate) fn read(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::metadata(path)?;
+        Ok(Self {
+            modified: metadata.modified()?,
+            len: metadata.len(),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
+}
+
 pub(crate) struct Reloadable {
     pub name: String,
-    pub path: String,
-    pub has_header: bool,
-    pub is_csv: bool,
-    pub last_mtime: Option<std::time::SystemTime>,
+    path: String,
+    format: LookupFormat,
+    pub last_stamp: FileStamp,
+}
+
+impl Reloadable {
+    pub(crate) fn stamp(&self) -> std::io::Result<FileStamp> {
+        FileStamp::read(&self.path)
+    }
+
+    pub(crate) fn statement(&self) -> String {
+        self.format.statement(&self.name, &self.path)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LookupFormat {
+    Csv { has_header: bool },
+    Jsonl,
+}
+
+impl LookupFormat {
+    fn statement(self, name: &str, path: &str) -> String {
+        let path = sql_escape(path);
+        let reader = match self {
+            Self::Csv { has_header } => format!("read_csv_auto('{path}', header={has_header})"),
+            Self::Jsonl => format!("read_json_auto('{path}', format='newline_delimited')"),
+        };
+        format!("CREATE OR REPLACE TABLE \"{name}\" AS SELECT * FROM {reader}")
+    }
 }
 
 /// Open an in-memory connection, apply pragmas, register the Arrow VTab, and
@@ -27,11 +80,11 @@ pub(crate) struct Reloadable {
 pub(crate) fn build_connection(
     cfg: &SqlTransformConfig,
 ) -> Result<(Connection, Vec<Reloadable>), FaucetError> {
+    validate_relation_names(&cfg.relations)?;
     let conn = Connection::open_in_memory().map_err(|e| cfg_err(format!("open duckdb: {e}")))?;
-    if let Some(ref m) = cfg.memory_limit {
-        conn.execute_batch(&format!("SET memory_limit='{}';", sql_escape(m)))
-            .map_err(|e| cfg_err(format!("memory_limit: {e}")))?;
-    }
+    let memory_limit = cfg.memory_limit.as_deref().unwrap_or("1GB");
+    conn.execute_batch(&format!("SET memory_limit='{}';", sql_escape(memory_limit)))
+        .map_err(|e| cfg_err(format!("memory_limit: {e}")))?;
     if let Some(t) = cfg.threads {
         conn.execute_batch(&format!("SET threads={t};"))
             .map_err(|e| cfg_err(format!("threads: {e}")))?;
@@ -40,24 +93,27 @@ pub(crate) fn build_connection(
         .map_err(|e| cfg_err(format!("register arrow vtab: {e}")))?;
 
     let mut reloadables = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     for rel in &cfg.relations {
-        validate_ident(&rel.name)?;
-        if rel.name.eq_ignore_ascii_case(RESERVED) {
-            return Err(cfg_err("relation name 'batch' is reserved for the page"));
-        }
-        if !seen.insert(rel.name.clone()) {
-            return Err(cfg_err(format!("duplicate relation name '{}'", rel.name)));
-        }
-        load_relation(&conn, rel)?;
-        if rel.reload_on_change
-            && let Some(r) = reloadable_for(rel)?
-        {
-            reloadables.push(r);
+        if let Some(reloadable) = load_relation(&conn, rel)? {
+            reloadables.push(reloadable);
         }
     }
     sandbox(&conn, &reloadables)?;
     Ok((conn, reloadables))
+}
+
+fn validate_relation_names(relations: &[RelationSpec]) -> Result<(), FaucetError> {
+    let mut seen = std::collections::HashSet::new();
+    for rel in relations {
+        validate_ident(&rel.name)?;
+        if rel.name.eq_ignore_ascii_case(RESERVED) {
+            return Err(cfg_err("relation name 'batch' is reserved for the page"));
+        }
+        if !seen.insert(rel.name.to_ascii_lowercase()) {
+            return Err(cfg_err(format!("duplicate relation name '{}'", rel.name)));
+        }
+    }
+    Ok(())
 }
 
 /// Close the connection to the host: no file or network access beyond the
@@ -96,27 +152,17 @@ fn validate_ident(name: &str) -> Result<(), FaucetError> {
     }
 }
 
-fn load_relation(conn: &Connection, rel: &RelationSpec) -> Result<(), FaucetError> {
+fn load_relation(conn: &Connection, rel: &RelationSpec) -> Result<Option<Reloadable>, FaucetError> {
     match &rel.source {
-        RelationSource::Csv { path, has_header } => {
-            let path = relation_path(path)?;
-            conn.execute_batch(&format!(
-                "CREATE OR REPLACE TABLE \"{}\" AS SELECT * FROM read_csv_auto('{}', header={});",
-                rel.name,
-                sql_escape(&path),
-                has_header
-            ))
-            .map_err(|e| cfg_err(format!("load csv relation '{}': {e}", rel.name)))
-        }
-        RelationSource::Jsonl { path } => {
-            let path = relation_path(path)?;
-            conn.execute_batch(&format!(
-                "CREATE OR REPLACE TABLE \"{}\" AS SELECT * FROM read_json_auto('{}', format='newline_delimited');",
-                rel.name,
-                sql_escape(&path)
-            ))
-            .map_err(|e| cfg_err(format!("load jsonl relation '{}': {e}", rel.name)))
-        }
+        RelationSource::Csv { path, has_header } => load_file_relation(
+            conn,
+            rel,
+            path,
+            LookupFormat::Csv {
+                has_header: *has_header,
+            },
+        ),
+        RelationSource::Jsonl { path } => load_file_relation(conn, rel, path, LookupFormat::Jsonl),
         RelationSource::Values { columns, rows } => {
             if columns.is_empty() {
                 return Err(cfg_err(format!(
@@ -134,7 +180,7 @@ fn load_relation(conn: &Connection, rel: &RelationSpec) -> Result<(), FaucetErro
                 params,
             )
             .map_err(|e| cfg_err(format!("load values relation '{}': {e}", rel.name)))?;
-            Ok(())
+            Ok(None)
         }
         RelationSource::Http {
             url,
@@ -164,30 +210,38 @@ fn load_relation(conn: &Connection, rel: &RelationSpec) -> Result<(), FaucetErro
                 params,
             )
             .map_err(|e| cfg_err(format!("load http relation '{}': {e}", rel.name)))?;
-            Ok(())
+            Ok(None)
         }
     }
 }
 
-fn reloadable_for(rel: &RelationSpec) -> Result<Option<Reloadable>, FaucetError> {
-    let (path, has_header, is_csv) = match &rel.source {
-        RelationSource::Csv { path, has_header } => (path.clone(), *has_header, true),
-        RelationSource::Jsonl { path } => (path.clone(), false, false),
-        // Inline and HTTP relations are loaded once for the whole run; there is
-        // no file to re-stat, so they are never reloadable.
-        RelationSource::Values { .. } | RelationSource::Http { .. } => return Ok(None),
+fn load_file_relation(
+    conn: &Connection,
+    rel: &RelationSpec,
+    path: &str,
+    format: LookupFormat,
+) -> Result<Option<Reloadable>, FaucetError> {
+    let path = relation_path(path)?;
+    let stat = || {
+        FileStamp::read(&path).map_err(|e| cfg_err(format!("stat relation '{}': {e}", rel.name)))
     };
-    // The sandbox's `allowed_paths` and every reload must name the file the
-    // same way; a canonical path survives `./`, relative paths and symlinked
-    // directories (#862 M-014).
-    let path = relation_path(&path)?;
-    let last_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let before = rel.reload_on_change.then(stat).transpose()?;
+    conn.execute_batch(&format.statement(&rel.name, &path))
+        .map_err(|e| cfg_err(format!("load file relation '{}': {e}", rel.name)))?;
+    let Some(last_stamp) = before else {
+        return Ok(None);
+    };
+    if last_stamp != stat()? {
+        return Err(cfg_err(format!(
+            "relation '{}' changed while loading",
+            rel.name
+        )));
+    }
     Ok(Some(Reloadable {
         name: rel.name.clone(),
         path,
-        has_header,
-        is_csv,
-        last_mtime,
+        format,
+        last_stamp,
     }))
 }
 
@@ -233,6 +287,49 @@ fn is_column_resolution_error(msg: &str) -> bool {
         || (m.contains("binder error") && m.contains("group by"))
         // The placeholder's one column cannot match the page's column count.
         || m.contains("set operations can only apply to expressions with the same number")
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn validate_statement_count(query: &str) -> Result<(), FaucetError> {
+    use duckdb::ffi;
+    use std::ffi::{CStr, CString};
+    use std::ptr::{null, null_mut};
+
+    let query = CString::new(query).map_err(|_| cfg_err("query contains a NUL byte"))?;
+    let mut db = null_mut();
+    let mut conn = null_mut();
+    let mut statements = null_mut();
+    // SAFETY: DuckDB initializes each handle, and this call owns and releases them in reverse order.
+    unsafe {
+        if ffi::duckdb_open(null(), &mut db) != ffi::DuckDBSuccess {
+            ffi::duckdb_close(&mut db);
+            return Err(cfg_err("could not open the DuckDB query parser"));
+        }
+        if ffi::duckdb_connect(db, &mut conn) != ffi::DuckDBSuccess {
+            ffi::duckdb_close(&mut db);
+            return Err(cfg_err("could not connect the DuckDB query parser"));
+        }
+        let count = ffi::duckdb_extract_statements(conn, query.as_ptr(), &mut statements);
+        let result = match count {
+            1 => Ok(()),
+            0 => {
+                let error = ffi::duckdb_extract_statements_error(statements);
+                if error.is_null() || CStr::from_ptr(error).to_bytes().is_empty() {
+                    Err(cfg_err("query must contain exactly one SQL statement"))
+                } else {
+                    let message = CStr::from_ptr(error).to_string_lossy();
+                    Err(FaucetError::Transform(format!(
+                        "sql transform: invalid query: {message}"
+                    )))
+                }
+            }
+            _ => Err(cfg_err("query must contain exactly one SQL statement")),
+        };
+        ffi::duckdb_destroy_extracted(&mut statements);
+        ffi::duckdb_disconnect(&mut conn);
+        ffi::duckdb_close(&mut db);
+        result
+    }
 }
 
 /// Validate the query at config-load time, binding it against a

@@ -47,6 +47,10 @@ pub struct WriteReport {
     /// Rows the sink deliberately did not write, by design of its
     /// configuration (a preview cap, a declined record), and says so.
     pub skipped: usize,
+    /// The skipped rows are the page's last rows: the sink stopped writing
+    /// part-way through (an output cap, a closed pipe), so the rows it wrote
+    /// are the leading ones. Set with [`WriteReport::with_trailing_skips`].
+    trailing_skips: bool,
 }
 
 impl WriteReport {
@@ -56,6 +60,7 @@ impl WriteReport {
             accepted,
             coalesced: 0,
             skipped: 0,
+            trailing_skips: false,
         }
     }
 
@@ -69,6 +74,19 @@ impl WriteReport {
     pub fn with_skipped(mut self, skipped: usize) -> Self {
         self.skipped = skipped;
         self
+    }
+
+    /// The same report, saying its skipped rows are the page's last rows, so
+    /// the written rows are the leading ones (a caller that must know which
+    /// rows landed, such as a parent fan-out, can then use them).
+    pub fn with_trailing_skips(mut self) -> Self {
+        self.trailing_skips = true;
+        self
+    }
+
+    /// Whether the skipped rows are known to be the page's last rows.
+    pub fn skips_are_trailing(&self) -> bool {
+        self.trailing_skips
     }
 
     /// For a sink that wrote `planned` rows out of `offered` after merging rows
@@ -147,8 +165,8 @@ pub struct RowAccountsSnapshot {
     /// Values with no JSON rendering (`NaN`, `±Infinity`) the source wrote as
     /// `null` (#885). A value count, not a row count.
     pub non_finite: u64,
-    /// Rows the sink wrote in pages whose checkpoint completed (sink flush,
-    /// then the state write). A failed run committed at least these rows.
+    /// Rows backed by a completed checkpoint or terminal flush in a regular run,
+    /// or by publication in an overwrite. A failed run committed at least these rows.
     pub confirmed: u64,
 }
 
@@ -342,6 +360,16 @@ mod tests {
         ));
         assert_eq!(WriteReport::default().accounted(), 0);
         assert!(WriteReport::accepted(1).with_skipped(2).check(3).is_ok());
+    }
+
+    #[test]
+    fn trailing_skips_are_declared_not_assumed() {
+        let plain = WriteReport::accepted(1).with_skipped(2);
+        assert!(!plain.skips_are_trailing());
+        let capped = plain.with_trailing_skips();
+        assert!(capped.skips_are_trailing());
+        assert_eq!(capped.accounted(), 3);
+        assert_ne!(plain, capped);
     }
 
     #[test]

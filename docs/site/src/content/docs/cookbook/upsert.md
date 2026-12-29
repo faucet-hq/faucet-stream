@@ -308,6 +308,7 @@ Cleanup deletes data, so it only runs when the written set is trustworthy:
 | Sharded run | Skipped — a shard reads a fraction, so the difference is other shards' rows |
 | Written rows exceed the key ceiling | **Run fails**, deleting nothing |
 | A record was quarantined by a quality / contract / drift policy | Rejected at load time — a quarantined record never reaches the sink, so cleanup could not tell it from a deleted one |
+| The SQL source uses `replication: { type: incremental }` | Rejected at load time even without state because the initial cursor can exclude existing rows |
 | The source resumes from a bookmark (`replication_method: incremental`, the file source's `incremental:`, a CDC / log source, a Singer tap) and the row has `state:` | Rejected at load time — run 2 reads only what changed, so cleanup would delete every unchanged row in scope |
 | The source is a queue or subscription (`sqs`, `pubsub`, `rabbitmq`, `nats`) | Rejected at load time — every run reads only the messages that arrived since the last one |
 | The row is partitioned (`partition:`) | Rejected at load time — each chunk reads one slice and would delete the other chunks' rows |

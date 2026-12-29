@@ -13,7 +13,7 @@ use crate::auth_catalog;
 use crate::cli::PlanArgs;
 use crate::error::{CliError, CliResult};
 use crate::expand::{self, ExpandedNode, NodeRole};
-use crate::pipeline_test::runner::{ResolvedCase, run_case};
+use crate::pipeline_test::runner::{ResolvedCase, run_case_with_pages};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -63,10 +63,23 @@ pub struct SampleReport {
     pub error: Option<String>,
 }
 
-/// A rendered `diff_schema` result, or a note that the sink is schemaless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaDeltaStatus {
+    Compared,
+    Schemaless,
+    Unavailable,
+    Unreported,
+    EmptySample,
+    SampleFailed,
+}
+
 #[derive(Debug, Serialize)]
 pub struct SchemaDeltaReport {
     pub schemaless_sink: bool,
+    pub status: SchemaDeltaStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_error: Option<String>,
     pub additions: Vec<String>,
     pub widenings: Vec<String>,
     pub incompatible: Vec<String>,
@@ -128,34 +141,41 @@ fn masking_present(_node: &ExpandedNode) -> bool {
     false
 }
 
-/// Load a sample: an offline `--sample` fixture, or a capped `--live --limit`
-/// read-only pull from the real source. Returns `None` when neither is given.
-async fn load_sample(
+pub(crate) struct LiveSample {
+    pages: Vec<faucet_core::StreamPage>,
+    clipped_page: bool,
+    adjusted_page_size: bool,
+}
+
+async fn load_live_sample(
     args: &PlanArgs,
     node: &ExpandedNode,
     auth: &auth_catalog::AuthCatalog,
-) -> CliResult<Option<Vec<Value>>> {
-    if let Some(path) = &args.sample {
-        return Ok(Some(read_sample_file(path)?));
+) -> CliResult<LiveSample> {
+    require_live_root(node)?;
+    refuse_side_effecting_live_read(&node.source.kind)?;
+    let config = live_source_config(node, args.limit);
+    let adjusted_page_size = config != node.source.config;
+    let source = crate::registry::build_source(&node.source.kind, config, auth, None).await?;
+    if source.consumes_destructively() {
+        return Err(CliError::Config(
+            crate::preview_sample::destructive_read_refusal(&node.source.kind, "plan --live"),
+        ));
     }
-    if args.live {
-        refuse_side_effecting_live_read(&node.source.kind)?;
-        let source = crate::registry::build_source(
-            &node.source.kind,
-            live_source_config(node, args.limit),
-            auth,
-            None,
-        )
-        .await?;
-        if source.consumes_destructively() {
-            return Err(CliError::Config(
-                crate::preview_sample::destructive_read_refusal(&node.source.kind, "plan --live"),
-            ));
-        }
-        let records = pull_capped(source.as_ref(), args.limit).await?;
-        return Ok(Some(records));
+    let mut sample = pull_capped(source.as_ref(), args.limit).await?;
+    sample.adjusted_page_size = adjusted_page_size;
+    Ok(sample)
+}
+
+fn require_live_root(node: &ExpandedNode) -> CliResult<()> {
+    if matches!(node.role, NodeRole::Root) {
+        Ok(())
+    } else {
+        Err(CliError::Config(format!(
+            "plan --live: row '{}' needs invocation context; pass an offline `--sample` fixture",
+            node.id
+        )))
     }
-    Ok(None)
 }
 
 /// The source config a `plan --live --limit N` pull builds from: its page size
@@ -188,17 +208,19 @@ fn read_sample_file(path: &std::path::Path) -> CliResult<Vec<Value>> {
     let text = std::fs::read_to_string(path)?;
     let trimmed = text.trim_start();
     if trimmed.starts_with('[') {
-        serde_json::from_str(trimmed).map_err(|e| {
-            CliError::Config(format!(
-                "invalid --sample JSON array `{}`: {e}",
-                path.display()
-            ))
-        })
+        faucet_core::fidelity::from_str(trimmed)
+            .and_then(serde_json::from_value)
+            .map_err(|e| {
+                CliError::Config(format!(
+                    "invalid --sample JSON array `{}`: {e}",
+                    path.display()
+                ))
+            })
     } else {
         text.lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| {
-                serde_json::from_str(l).map_err(|e| {
+                faucet_core::fidelity::from_str(l).map_err(|e| {
                     CliError::Config(format!(
                         "invalid --sample JSONL line in `{}`: {e}",
                         path.display()
@@ -211,23 +233,29 @@ fn read_sample_file(path: &std::path::Path) -> CliResult<Vec<Value>> {
 
 /// Pull at most `limit` records from a source without advancing any bookmark
 /// (uses a throwaway page pull; no state store is wired).
-async fn pull_capped(source: &dyn faucet_core::Source, limit: usize) -> CliResult<Vec<Value>> {
+async fn pull_capped(source: &dyn faucet_core::Source, limit: usize) -> CliResult<LiveSample> {
     use futures::StreamExt;
     let ctx = std::collections::HashMap::new();
-    let stream = source.stream_pages(&ctx, limit.max(1));
-    futures::pin_mut!(stream);
-    let mut out = Vec::new();
-    while out.len() < limit {
-        match stream.next().await {
-            Some(Ok(page)) => {
-                out.extend(page.records);
-            }
-            Some(Err(e)) => return Err(CliError::from(e)),
-            None => break,
+    let mut stream = source.stream_pages(&ctx, limit.max(1));
+    let mut remaining = limit;
+    let mut sample = LiveSample {
+        pages: Vec::new(),
+        clipped_page: false,
+        adjusted_page_size: false,
+    };
+    while remaining > 0 {
+        let Some(page) = stream.next().await else {
+            break;
+        };
+        let mut page = page?;
+        if page.records.len() > remaining {
+            page.records.truncate(remaining);
+            sample.clipped_page = true;
         }
+        remaining -= page.records.len();
+        sample.pages.push(page);
     }
-    out.truncate(limit);
-    Ok(out)
+    Ok(sample)
 }
 
 pub(crate) fn resolved_case_from_node(
@@ -254,14 +282,37 @@ fn render_delta(
     dest: &Value,
     inferred: &Value,
     matching: faucet_core::ColumnMatching,
+    allow_type_widening: bool,
 ) -> SchemaDeltaReport {
-    let diff = faucet_core::drift::diff_schema_matching(dest, inferred, true, matching);
+    let diff =
+        faucet_core::drift::diff_schema_matching(dest, inferred, allow_type_widening, matching);
     SchemaDeltaReport {
         schemaless_sink: false,
+        status: SchemaDeltaStatus::Compared,
+        schema_error: None,
         additions: diff.additions.iter().map(|c| c.name.clone()).collect(),
         widenings: diff.widenings.iter().map(|c| c.name.clone()).collect(),
         incompatible: diff.incompatible.iter().map(|c| c.name.clone()).collect(),
         droppable_required: diff.droppable_required.clone(),
+    }
+}
+
+async fn read_sink_schema(
+    sink: &dyn faucet_core::Sink,
+) -> (Option<Value>, SchemaDeltaStatus, Option<String>) {
+    match sink.current_schema().await {
+        Ok(Some(schema)) => (Some(schema), SchemaDeltaStatus::Compared, None),
+        Ok(None)
+            if sink.capabilities().schema_report() == faucet_core::SchemaReport::Schemaless =>
+        {
+            (None, SchemaDeltaStatus::Schemaless, None)
+        }
+        Ok(None) => (None, SchemaDeltaStatus::Unreported, None),
+        Err(e) => (
+            None,
+            SchemaDeltaStatus::Unavailable,
+            Some(crate::secrets::registry::redact(&e.to_string()).into_owned()),
+        ),
     }
 }
 
@@ -296,6 +347,16 @@ pub async fn plan_node(
     auth: &auth_catalog::AuthCatalog,
     opts: PlanOptions<'_>,
 ) -> CliResult<PlanReport> {
+    plan_node_sample(cfg, node, auth, opts, None).await
+}
+
+pub(crate) async fn plan_node_sample(
+    cfg: &crate::config::PipelineConfig,
+    node: &ExpandedNode,
+    auth: &auth_catalog::AuthCatalog,
+    opts: PlanOptions<'_>,
+    live: Option<(LiveSample, String)>,
+) -> CliResult<PlanReport> {
     let clock = chrono::Utc::now().fixed_offset();
     let mut report = build_plan_report(node);
     #[cfg(feature = "lineage")]
@@ -315,14 +376,29 @@ pub async fn plan_node(
         allow(unused_variables, unused_mut, unused_assignments)
     )]
     let mut planned_output_schema: Option<Value> = None;
-    if let Some((input, source_label)) = opts.sample {
-        let input_records = input.len();
+    let sample = match live {
+        Some((sample, label)) => Some((Vec::new(), label, Some(sample.pages))),
+        None => opts.sample.map(|(input, label)| (input, label, None)),
+    };
+    if let Some((input, source_label, pages)) = sample {
+        let input_records = pages.as_ref().map_or(input.len(), |pages| {
+            pages.iter().map(|page| page.records.len()).sum()
+        });
         #[cfg(feature = "policy")]
         {
-            policy_input_schema = Some(faucet_core::schema::infer_schema(&input));
+            policy_input_schema = Some(match &pages {
+                Some(pages) => faucet_core::schema::infer_schema(
+                    &pages
+                        .iter()
+                        .flat_map(|page| &page.records)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                ),
+                None => faucet_core::schema::infer_schema(&input),
+            });
         }
         let case = resolved_case_from_node(node, input, clock);
-        let run = run_case(&case).await?;
+        let run = run_case_with_pages(&case, pages).await?;
         // Build the sink ONLY to probe it and read its live schema — never to
         // write. `check()` is best-effort; `current_schema()` yields the delta.
         // An unresolved secret directive would be sent as the credential, so
@@ -338,9 +414,9 @@ pub async fn plan_node(
         } else {
             (None, None)
         };
-        let sink_schema = match &sink {
-            Some(s) => s.current_schema().await.ok().flatten(),
-            None => None,
+        let (sink_schema, schema_status, schema_error) = match &sink {
+            Some(sink) => read_sink_schema(sink.as_ref()).await,
+            None => (None, SchemaDeltaStatus::Unavailable, None),
         };
         // Inferred the way the runtime drift pass infers a page: numeric text
         // bound for a numeric column counts as that column's type.
@@ -355,7 +431,9 @@ pub async fn plan_node(
         };
         #[cfg(feature = "catalog")]
         {
-            planned_output_schema = Some(inferred.clone());
+            if !run.written.is_empty() && run.error.is_none() {
+                planned_output_schema = Some(inferred.clone());
+            }
         }
         report.sink_probe = match &sink {
             Some(s) => Some(probe_summary(s.as_ref()).await),
@@ -370,9 +448,24 @@ pub async fn plan_node(
             )),
         };
         let schema_delta = match &sink_schema {
-            Some(dest) => render_delta(dest, &inferred, matching),
-            None => SchemaDeltaReport {
-                schemaless_sink: true,
+            Some(dest) if !run.written.is_empty() && run.error.is_none() => render_delta(
+                dest,
+                &inferred,
+                matching,
+                node.schema
+                    .as_ref()
+                    .is_none_or(|spec| spec.allow_type_widening),
+            ),
+            _ => SchemaDeltaReport {
+                schemaless_sink: schema_status == SchemaDeltaStatus::Schemaless,
+                status: if run.error.is_some() {
+                    SchemaDeltaStatus::SampleFailed
+                } else if run.written.is_empty() {
+                    SchemaDeltaStatus::EmptySample
+                } else {
+                    schema_status
+                },
+                schema_error,
                 additions: vec![],
                 widenings: vec![],
                 incompatible: vec![],
@@ -494,15 +587,35 @@ pub async fn run(args: PlanArgs) -> CliResult<()> {
     let nodes = expand::expand(&cfg)?;
     let node = select_root(&nodes, args.row.as_deref())?;
 
-    let sample = match load_sample(&args, node, &auth).await? {
-        Some(input) => Some((
-            input,
-            match &args.sample {
-                Some(p) => format!("fixture:{}", p.display()),
-                None => format!("live:{} (≤{})", node.source.kind, args.limit),
-            },
-        )),
-        None => None,
+    let sample = args
+        .sample
+        .as_ref()
+        .map(|path| {
+            Ok::<_, CliError>((
+                read_sample_file(path)?,
+                format!("fixture:{}", path.display()),
+            ))
+        })
+        .transpose()?;
+    let live = if args.live {
+        let sample = load_live_sample(&args, node, &auth).await?;
+        let clipped = if sample.clipped_page {
+            ", final page clipped"
+        } else {
+            ""
+        };
+        let capped = if sample.adjusted_page_size {
+            ", source page size adjusted"
+        } else {
+            ""
+        };
+        let label = format!(
+            "live:{} (≤{}{capped}{clipped})",
+            node.source.kind, args.limit
+        );
+        Some((sample, label))
+    } else {
+        None
     };
     #[cfg(feature = "catalog")]
     let impact_handle = if args.impact {
@@ -525,7 +638,7 @@ pub async fn run(args: PlanArgs) -> CliResult<()> {
                 .into(),
         ));
     }
-    let report = crate::runtime::local::plan(
+    let report = crate::runtime::local::plan_sample(
         &crate::runtime::Principal::local(),
         &cfg,
         node,
@@ -541,6 +654,7 @@ pub async fn run(args: PlanArgs) -> CliResult<()> {
             #[cfg(not(feature = "catalog"))]
             _marker: std::marker::PhantomData,
         },
+        live,
     )
     .await?;
 
@@ -677,10 +791,18 @@ fn render_human(r: &PlanReport) {
             if let Some(err) = &s.error {
                 println!("    run error: {err}");
             }
-            if s.schema_delta.schemaless_sink {
-                println!("    sink schema delta: schemaless sink — no delta");
+            let d = &s.schema_delta;
+            let delta_note = match d.status {
+                SchemaDeltaStatus::Compared => None,
+                SchemaDeltaStatus::Schemaless => Some("schemaless sink"),
+                SchemaDeltaStatus::Unavailable => Some("destination schema unavailable"),
+                SchemaDeltaStatus::Unreported => Some("destination schema unreported"),
+                SchemaDeltaStatus::EmptySample => Some("sample produced no rows"),
+                SchemaDeltaStatus::SampleFailed => Some("sample failed"),
+            };
+            if let Some(note) = delta_note {
+                println!("    sink schema delta: {note}");
             } else {
-                let d = &s.schema_delta;
                 println!(
                     "    sink schema delta: +{} added, {} widened, {} incompatible, {} newly-absent-required",
                     d.additions.len(),
@@ -694,6 +816,9 @@ fn render_human(r: &PlanReport) {
                 if !d.incompatible.is_empty() {
                     println!("      incompatible: {}", d.incompatible.join(", "));
                 }
+            }
+            if let Some(error) = &d.schema_error {
+                println!("    destination schema error: {error}");
             }
         }
     }
@@ -717,18 +842,21 @@ async fn run_diff(args: PlanArgs) -> CliResult<()> {
     })?;
     let nodes = expand::expand(&crate::partition::resolve_runtime(&cfg).await?)?;
     let pipeline = snapshot::resolve_name(&cfg, Some(&path));
-    let current = snapshot::build_snapshot(
+    let mut current = snapshot::build_snapshot(
         pipeline.clone(),
         snapshot::on_error_str(&cfg.execution),
         &nodes,
         chrono::Utc::now(),
     );
     let handle = crate::catalog::connect_from_spec(spec).await?;
-    let previous = handle
+    let mut previous = handle
         .store
         .catalog_last_config_snapshot(&pipeline)
         .await
         .map_err(|e| CliError::Config(format!("catalog read failed: {e}")))?;
+    if let Some(id) = args.row.as_deref() {
+        select_diff_row(previous.as_mut(), &mut current, id)?;
+    }
     let d = snapshot::diff(previous.as_ref(), &current);
     if args.json {
         let out = serde_json::to_string_pretty(&d).map_err(|e| CliError::Config(e.to_string()))?;
@@ -739,9 +867,230 @@ async fn run_diff(args: PlanArgs) -> CliResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "catalog")]
+fn select_diff_row(
+    previous: Option<&mut crate::serve::history::catalog::ConfigSnapshot>,
+    current: &mut crate::serve::history::catalog::ConfigSnapshot,
+    id: &str,
+) -> CliResult<()> {
+    current.rows.retain(|row, _| row == id);
+    let mut had_row = false;
+    if let Some(previous) = previous {
+        previous.rows.retain(|row, _| row == id);
+        had_row = !previous.rows.is_empty();
+    }
+    if current.rows.is_empty() && !had_row {
+        return Err(CliError::Config(format!(
+            "plan --diff: no row with id '{id}' in either snapshot"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(
+        feature = "catalog",
+        feature = "source-sqlite",
+        feature = "sink-sqlite"
+    ))]
+    #[tokio::test]
+    async fn sampled_plan_checks_widening_and_skips_empty_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}?mode=rwc", dir.path().join("plan.db").display());
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::query("CREATE TABLE t (id INTEGER NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        let cfg = crate::config::PipelineConfig::from_text(
+            &format!(
+                r#"version: 1
+pipeline:
+  source: {{ type: sqlite, config: {{ database_url: "{url}", query: "SELECT id FROM t" }} }}
+  sink: {{ type: sqlite, config: {{ database_url: "{url}", table_name: t, column_mapping: auto_map }} }}
+  schema:
+    on_drift: warn
+    allow_type_widening: false
+"#
+            ),
+            std::path::Path::new("plan.yaml"),
+        )
+        .unwrap();
+        let nodes = expand::expand(&cfg).unwrap();
+        for (records, status, incompatible) in [
+            (
+                vec![
+                    serde_json::json!({"id": 1}),
+                    serde_json::json!({"id": null}),
+                ],
+                SchemaDeltaStatus::Compared,
+                vec!["id".to_owned()],
+            ),
+            (Vec::new(), SchemaDeltaStatus::EmptySample, Vec::new()),
+        ] {
+            let sample = plan_node(
+                &cfg,
+                &nodes[0],
+                &Default::default(),
+                PlanOptions {
+                    sample: Some((records, "fixture".into())),
+                    impact: None,
+                },
+            )
+            .await
+            .unwrap()
+            .sample
+            .unwrap();
+            assert!(sample.sink_schema.is_some());
+            assert_eq!(sample.schema_delta.status, status);
+            assert_eq!(sample.schema_delta.incompatible, incompatible);
+            assert!(sample.schema_delta.widenings.is_empty());
+            assert!(sample.schema_delta.droppable_required.is_empty());
+        }
+    }
+
+    #[cfg(all(
+        feature = "source-sqlite",
+        feature = "sink-stdout",
+        feature = "quality"
+    ))]
+    #[tokio::test]
+    async fn live_plan_replays_pages_separately_and_marks_clipping() {
+        let cfg = crate::config::PipelineConfig::from_text(
+            r#"version: 1
+pipeline:
+  source:
+    type: sqlite
+    config:
+      database_url: "sqlite::memory:"
+      query: "SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4"
+      batch_size: 2
+  sink: { type: stdout, config: {} }
+  quality:
+    batch:
+      - { type: row_count, min: 2, on_failure: abort }
+"#,
+            std::path::Path::new("plan.yaml"),
+        )
+        .unwrap();
+        let mut nodes = expand::expand(&cfg).unwrap();
+        let auth = Default::default();
+        let mut args = PlanArgs {
+            config: None,
+            row: None,
+            sample: None,
+            live: true,
+            limit: 3,
+            json: true,
+            diff: false,
+            impact: false,
+            depth: 5,
+            resolve_secrets: false,
+            profile: None,
+            policy: None,
+            env_file: None,
+            no_env_file: true,
+            param: vec![],
+            param_env: vec![],
+        };
+        let live = load_live_sample(&args, &nodes[0], &auth).await.unwrap();
+        assert!(live.clipped_page);
+        assert!(!live.adjusted_page_size);
+        assert_eq!(
+            live.pages
+                .iter()
+                .map(|page| page.records.len())
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
+        let sample = plan_node_sample(
+            &cfg,
+            &nodes[0],
+            &auth,
+            PlanOptions {
+                sample: None,
+                #[cfg(feature = "catalog")]
+                impact: None,
+                #[cfg(not(feature = "catalog"))]
+                _marker: std::marker::PhantomData,
+            },
+            Some((live, "live fixture".into())),
+        )
+        .await
+        .unwrap()
+        .sample
+        .unwrap();
+        assert_eq!((sample.input_records, sample.output_records), (3, 2));
+        assert!(sample.error.is_some());
+        assert_eq!(sample.schema_delta.status, SchemaDeltaStatus::SampleFailed);
+
+        args.row = Some(nodes[0].id.clone());
+        for role in [
+            NodeRole::Child {
+                parent_id: "root".into(),
+                parent_key: "id".into(),
+            },
+            NodeRole::Product {
+                dims: vec!["root".into()],
+                collected: vec![],
+            },
+        ] {
+            nodes[0].role = role;
+            let err = load_live_sample(&args, &nodes[0], &auth)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                err.to_string().contains("needs invocation context"),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_schema_lookup_is_unavailable() {
+        struct UnavailableSchema;
+
+        #[async_trait::async_trait]
+        impl faucet_core::Sink for UnavailableSchema {
+            async fn write_batch(
+                &self,
+                _records: &[Value],
+            ) -> Result<usize, faucet_core::FaucetError> {
+                panic!("the probe cannot write")
+            }
+
+            async fn current_schema(&self) -> Result<Option<Value>, faucet_core::FaucetError> {
+                Err(faucet_core::FaucetError::Sink(
+                    "schema service unavailable".into(),
+                ))
+            }
+        }
+
+        let (schema, status, error) = read_sink_schema(&UnavailableSchema).await;
+        assert!(schema.is_none());
+        assert_eq!(status, SchemaDeltaStatus::Unavailable);
+        assert!(error.unwrap().contains("schema service unavailable"));
+    }
+
+    #[test]
+    fn plan_json_inputs_preserve_unrepresentable_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = r#"{"exact":0.123456789012345678901,"ordinary":2}"#;
+        let expected = vec![serde_json::json!({"exact": "0.123456789012345678901", "ordinary": 2})];
+        for (name, text) in [
+            ("sample.json", format!("  [{record}]")),
+            ("sample.jsonl", format!("\n{record}\n")),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(read_sample_file(&path).unwrap(), expected, "{name}");
+        }
+    }
 
     #[tokio::test]
     async fn plan_reports_resolved_pipeline_and_never_writes() {
@@ -841,9 +1190,10 @@ mod tests {
             &dest,
             &inferred,
             faucet_core::ColumnMatching::CaseInsensitive,
+            true,
         );
         assert!(folded.additions.is_empty() && folded.droppable_required.is_empty());
-        let exact = render_delta(&dest, &inferred, faucet_core::ColumnMatching::Exact);
+        let exact = render_delta(&dest, &inferred, faucet_core::ColumnMatching::Exact, true);
         assert_eq!(exact.additions, vec!["email".to_owned()]);
         assert_eq!(exact.droppable_required, vec!["Email".to_owned()]);
     }
@@ -886,6 +1236,9 @@ mod tests {
         )
         .await
         .unwrap();
+        let delta = report.sample.unwrap().schema_delta;
+        assert_eq!(delta.status, SchemaDeltaStatus::Unavailable);
+        assert!(!delta.schemaless_sink);
         let probe = report.sink_probe.expect("a probe note");
         assert!(
             probe.starts_with("sink could not be built (skipped probe): "),
@@ -1030,6 +1383,19 @@ mod tests {
 
         // 3. Now the diff compares against the recorded snapshot (unchanged).
         super::run(mk_args()).await.expect("second plan --diff");
+
+        use crate::catalog::snapshot::{self, RowStatus};
+        let mut current =
+            snapshot::build_snapshot("diffpipe".into(), "continue", &nodes, chrono::Utc::now());
+        let id = nodes[0].id.clone();
+        let mut previous = current.clone();
+        let row = current.rows.remove(&id).unwrap();
+        current.rows.insert("other".into(), row);
+        select_diff_row(Some(&mut previous), &mut current, &id).unwrap();
+        let diff = snapshot::diff(Some(&previous), &current);
+        assert_eq!(diff.rows.len(), 1);
+        assert_eq!(diff.rows[0].id, id);
+        assert!(matches!(diff.rows[0].status, RowStatus::Removed));
     }
 
     /// `plan --diff` on a config with no `catalog:` block is a clear error
@@ -1155,5 +1521,159 @@ mod tests {
         }
         refuse_side_effecting_live_read("rest").unwrap();
         refuse_side_effecting_live_read("postgres").unwrap();
+    }
+
+    fn plan_args(config: std::path::PathBuf, limit: usize) -> PlanArgs {
+        PlanArgs {
+            config: Some(config),
+            row: None,
+            sample: None,
+            live: true,
+            limit,
+            json: false,
+            diff: false,
+            impact: false,
+            depth: 5,
+            resolve_secrets: false,
+            profile: None,
+            policy: None,
+            env_file: None,
+            no_env_file: true,
+            param: vec![],
+            param_env: vec![],
+        }
+    }
+
+    /// `faucet plan --live` pulls a capped sample through `run`, with the
+    /// final page clipped or the source exhausted first, and renders it; a
+    /// stdout sink reports no destination schema (schemaless).
+    #[cfg(all(feature = "source-sqlite", feature = "sink-stdout"))]
+    #[tokio::test]
+    async fn live_plan_runs_end_to_end_with_a_schemaless_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.yaml");
+        std::fs::write(
+            &path,
+            r#"version: 1
+pipeline:
+  source:
+    type: sqlite
+    config:
+      database_url: "sqlite::memory:"
+      query: "SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4"
+      batch_size: 2
+  sink: { type: stdout, config: {} }
+"#,
+        )
+        .unwrap();
+        // Clipped: three of four rows; exhausted: the stream ends first.
+        run(plan_args(path.clone(), 3)).await.unwrap();
+        run(plan_args(path.clone(), 10)).await.unwrap();
+
+        let cfg = crate::config::PipelineConfig::from_path(&path, None).unwrap();
+        let nodes = expand::expand(&cfg).unwrap();
+        let live = load_live_sample(&plan_args(path, 10), &nodes[0], &Default::default())
+            .await
+            .unwrap();
+        assert!(!live.clipped_page);
+        assert_eq!(live.pages.iter().map(|p| p.records.len()).sum::<usize>(), 4);
+        let sink =
+            crate::registry::build_sink("stdout", serde_json::json!({}), &Default::default())
+                .await
+                .unwrap();
+        // stdout reports no schema and does not declare itself schemaless.
+        let (schema, status, error) = read_sink_schema(sink.as_ref()).await;
+        assert!(schema.is_none() && error.is_none());
+        assert_eq!(status, SchemaDeltaStatus::Unreported);
+    }
+
+    /// A sink that declares itself schemaless and reports no schema has no
+    /// delta to compute, rather than an unreported one.
+    #[tokio::test]
+    async fn a_declared_schemaless_sink_has_no_delta() {
+        struct Schemaless;
+
+        #[async_trait::async_trait]
+        impl faucet_core::Sink for Schemaless {
+            async fn write_batch(
+                &self,
+                records: &[Value],
+            ) -> Result<usize, faucet_core::FaucetError> {
+                Ok(records.len())
+            }
+
+            fn capabilities(&self) -> faucet_core::Capabilities {
+                faucet_core::Capabilities::of_sink(self)
+                    .to_builder()
+                    .schema_report(faucet_core::SchemaReport::Schemaless)
+                    .build()
+            }
+        }
+
+        assert_eq!(
+            faucet_core::Sink::write_batch(&Schemaless, &[])
+                .await
+                .unwrap(),
+            0
+        );
+        let (schema, status, error) = read_sink_schema(&Schemaless).await;
+        assert!(schema.is_none() && error.is_none());
+        assert_eq!(status, SchemaDeltaStatus::Schemaless);
+    }
+
+    #[test]
+    fn an_invalid_sample_array_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.json");
+        std::fs::write(&path, "[{\"id\": 1},").unwrap();
+        let err = read_sample_file(&path).unwrap_err().to_string();
+        assert!(err.contains("invalid --sample JSON array"), "{err}");
+        assert!(err.contains("bad.json"), "{err}");
+    }
+
+    /// The human report names every way a sink delta can be missing, and the
+    /// destination schema error.
+    #[cfg(all(feature = "source-sqlite", feature = "sink-stdout"))]
+    #[test]
+    fn human_report_names_each_missing_delta() {
+        let cfg = crate::config::PipelineConfig::from_text(
+            r#"version: 1
+pipeline:
+  source: { type: sqlite, config: { database_url: "sqlite::memory:", query: "SELECT 1 AS id" } }
+  sink: { type: stdout, config: {} }
+"#,
+            std::path::Path::new("plan.yaml"),
+        )
+        .unwrap();
+        let nodes = expand::expand(&cfg).unwrap();
+        for status in [
+            SchemaDeltaStatus::Compared,
+            SchemaDeltaStatus::Schemaless,
+            SchemaDeltaStatus::Unavailable,
+            SchemaDeltaStatus::Unreported,
+            SchemaDeltaStatus::EmptySample,
+            SchemaDeltaStatus::SampleFailed,
+        ] {
+            let mut report = build_plan_report(&nodes[0]);
+            report.sample = Some(SampleReport {
+                source: "fixture".into(),
+                input_records: 1,
+                output_records: 1,
+                dlq_records: 0,
+                inferred_schema: serde_json::json!({}),
+                sink_schema: None,
+                schema_delta: SchemaDeltaReport {
+                    schemaless_sink: false,
+                    status,
+                    schema_error: Some("schema service unavailable".into()),
+                    additions: vec!["a".into()],
+                    widenings: Vec::new(),
+                    incompatible: vec!["b".into()],
+                    droppable_required: Vec::new(),
+                },
+                error: Some("sample run failed".into()),
+            });
+            render_human(&report);
+        }
     }
 }

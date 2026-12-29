@@ -47,13 +47,8 @@ pub enum PartitionSpec {
         /// boundary; inclusive chunks against an exclusive source skip one per
         /// boundary. Neither raises.
         bounds: Bounds,
-        /// Render the final chunk without an upper bound, so rows appended above
-        /// `to` between planning and execution are still read.
-        ///
-        /// Unset defaults to **`true` when `to` is discovered** and `false` when
-        /// it is a literal: a probed bound is stale the moment it is read, so the
-        /// open tail is what keeps late rows from being missed. An explicit value
-        /// always wins, for a range the user knows is closed.
+        /// Render the final chunk without an upper bound. Defaults to false.
+        /// A literal upper bound is required when enabled.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_unbounded: Option<bool>,
     },
@@ -146,6 +141,15 @@ impl PartitionSpec {
     /// checked before planning is even attempted.
     pub fn validate(&self) -> CliResult<()> {
         match self {
+            Self::Integer {
+                to: IntBound::Discovered(_),
+                to_unbounded: Some(true),
+                ..
+            } => {
+                return Err(CliError::Config(
+                    "partition.to_unbounded requires a literal upper bound to keep successive probes disjoint".into(),
+                ));
+            }
             Self::Integer { chunk_size, .. } | Self::Offset { chunk_size, .. } => {
                 if *chunk_size == 0 {
                     // Deliberately unlike the `batch_size: 0` sentinel elsewhere,

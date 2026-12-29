@@ -1256,6 +1256,11 @@ pub(crate) async fn enqueue(
         ..
     } = admitted;
 
+    let dynamic_rows_digest = if state.cluster().enabled() {
+        crate::runtime::server::dynamic_rows_digest(&loaded)?
+    } else {
+        None
+    };
     // At-least-once duplicate-write warning for clustered / source-sharded runs
     // with an append-mode destination (F26/F39).
     let sharded = loaded.cfg.shard.as_ref().is_some_and(|s| s.count >= 2);
@@ -1397,6 +1402,7 @@ pub(crate) async fn enqueue(
     rec.callback = req.callback.clone();
     rec.tenant = principal.tenant().map(str::to_string);
     rec.selection = req.selection.clone();
+    rec.dynamic_rows_digest = dynamic_rows_digest;
     rec.depends_on = req.depends_on.clone().filter(|d| !d.is_empty());
     rec.host_access = req.server_file;
     rec.caller_config = principal.caller_body();

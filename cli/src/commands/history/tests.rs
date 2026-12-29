@@ -70,6 +70,7 @@ fn record(id: &str, status: RunStatus, rows: u64, elapsed: Option<f64>) -> RunRe
         callback: None,
         tenant: None,
         selection: None,
+        dynamic_rows_digest: None,
         depends_on: None,
         host_access: false,
         caller_config: false,

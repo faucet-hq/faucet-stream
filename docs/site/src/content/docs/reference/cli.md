@@ -316,9 +316,10 @@ source/sink/write-mode/delivery guarantee, the transform chain in lifecycle
 order, which quality/contract/masking/drift policies are in effect, and the
 lineage column ops. Given a sample (`--sample <fixture>` offline, or `--live
 --limit N` for a capped read-only source pull), it also reports the inferred
-output schema, the sink schema delta (adds / widenings / incompatible via
-`diff_schema` when the sink exposes `current_schema()`; "schemaless — no delta"
-otherwise), and a volume estimate. The data pass runs through the offline
+output schema, the sink schema delta, and sample counts. Delta classification
+honors the row's `schema.allow_type_widening` setting. Plan reports whether
+it compared the schemas, the destination is schemaless, its schema is
+unavailable or unreported, or the sample was empty or failed. The data pass runs through the offline
 harness, so no sink is ever written. Offline by default; `--resolve-secrets`
 opts into the real secrets path, and `--live` implies it (a live pull uses the
 real credentials). Without resolved secrets a sink whose config holds a
@@ -327,6 +328,11 @@ secret directive is not probed. `plan` loads `.env` like `run` (`--env-file` /
 param gets a placeholder unless `--live` is set. With a `policy:` block or `--policy`, the
 row's [data-flow policy](/faucet-stream/cookbook/policies/) verdict is reported too
 (`policy` in the JSON; a preview never fails on it).
+
+`--live` samples root rows and replays the source pages separately. The report
+identifies an adjusted source page size or a clipped final page when the limit
+changes the sample. Use an offline fixture for rows that need parent or
+discovery context.
 
 `--live` refuses a source whose read has side effects: CDC sources, `kafka`,
 `webhook` and `websocket` (a read moves or consumes a position), and queue
@@ -355,7 +361,9 @@ A `terraform plan`-style diff of the current config against **what last ran**.
 On every successful `faucet run` / `mirror` / `schedule --once`, a redacted
 snapshot of the *resolved + expanded* config is recorded into the catalog store
 (best-effort — recording never fails a run). `faucet plan --diff` re-expands the
-current config, loads the last snapshot, and renders a per-row semantic diff:
+current config, loads the last snapshot, and renders a per-row semantic diff.
+Use `--row ID` to compare one row across both snapshots, including a row that
+was removed. An unknown ID is an error.
 
 ```text
 Pipeline: hibob   (last run 2026-07-18 09:12 UTC)
@@ -1034,15 +1042,20 @@ namespace `{name}::…` in the `state:` store(s):
   sequence shown), child / shard sub-bookmarks, markers (SLA, profiling,
   rollback, run outcomes, a live run lease), plus the pipeline's
   replication / backfill markers and keys of rows the config no longer has.
-- **`set`** — move one row's bookmark (`--parent-key` for a child row). On an
+- **`set`** — move one row's bookmark (`--parent-key` for a child row). Prefix
+  a typed parent ID with `json:`, for example `--parent-key json:7` for a
+  numeric ID or `--parent-key 'json:"7"'` for a string. An unprefixed argument
+  addresses an existing rendered suffix. On an
   exactly-once row the envelope is kept: its sequence is never lowered and is
   raised to the sink's committed watermark when that is ahead, so the next run
   honours the new position instead of re-anchoring to the sink's
   (`--skip-watermark-check` skips reading the watermark — the command refuses
   when it cannot be read).
 - **`reset`** — forget one row's bookmark(s) so its next run re-syncs from the
-  start; `--include-markers` also forgets its SLA / profiling baselines, run
-  outcomes and rollback markers. An exactly-once row keeps its envelope with a
+  start. The reset plan includes retained bookmark aliases, and applying it
+  clears those aliases before the current bookmark. Stop concurrent writers
+  before resetting. `--include-markers` also forgets its SLA / profiling
+  baselines, run outcomes and rollback markers. An exactly-once row keeps its envelope with a
   null bookmark at the sink-safe sequence; `--rewind-token` instead deletes
   the sink's commit token too (sinks that support it: postgres / sqlite /
   mysql).
@@ -1051,24 +1064,29 @@ namespace `{name}::…` in the `state:` store(s):
   running; `PUT` / `DELETE /v1/state` choose it the same way the server's runs
   do.
 - **`export`** — the versioned document `{version: 1, pipeline, exported_at,
-  keys}` (run leases excluded) on stdout or `-o FILE`.
+  keys}` (run leases excluded) on stdout or `-o FILE`. File exports replace an
+  existing backup atomically once the new content has been written and synced.
 - **`import`** — restore an export into the config's store, or another with
   `--to-state` (`postgres://…`, `redis://…`, `file:DIR` or a directory,
-  `memory`, or a `{type, config}` document). Refuses a namespace that already
-  holds state unless `--overwrite` (keys absent from the export are then
-  deleted), a document for another pipeline, and a newer document version.
-  Redis, Postgres and memory stores write all-or-nothing; a file store writes
-  key by key and reports exactly which keys landed before a failure.
+  or a `{type, config}` document for a persistent store). Import refuses a
+  namespace that already holds state unless `--overwrite` is set. It also
+  refuses a document for another pipeline or a newer format version.
+  Overwrite deletes omitted keys directly under the pipeline namespace.
+  It preserves omitted descendant keys because the prefix may also belong
+  to another pipeline.
+  A write to one atomic-batch store is all-or-nothing when no stale keys
+  need deleting. Imports spanning stores or deleting stale keys report the
+  changes each store acknowledged before a failure.
 
 Every mutation prints the plan (before / after) first and needs `--yes`, an
 interactive confirmation on a terminal, or `--dry-run` to stop at the plan.
-It refuses while a run holds the row — a live run lease in the state store, or
-a run of the pipeline in flight in the config's `catalog:` store — unless
-`--force`. Every invocation that writes a bookmark holds a lease: a row's
-fan-out children, backfill units and multi-table mirror tables included, so
-`set` / `reset` also refuse while a child of the row, a backfill or a mirror of
-the pipeline is running, and `import` refuses while any run of the pipeline
-holds a lease.
+Writing state commands reserve the pipeline namespace in each affected store
+before planning and applying the change. A live run lease blocks the change,
+including with `--force`. The flag still permits inspecting a dry-run plan
+under a lease or ignoring stale `catalog:` run history. The writing commands
+require state listing and atomic conditional writes. During a mixed-version
+upgrade, stop older writers before changing state because those writers do
+not check the reservation.
 
 ## `catalog`
 
@@ -1421,9 +1439,10 @@ Replays a bounded historical window: chunks `[from, to)` into contiguous
 half-open window units, runs each through the normal pipeline path with its
 `${backfill.*}` tokens substituted and the `${now.*}` clock set to the window
 start, and records durable, resumable progress in the config's `state:` store.
-Unit state keys are namespaced (`{name}::backfill::{unit}`) so the forward-sync
-bookmark is never touched; delivery is forced to at-least-once (pair with
-`write_mode: upsert`). Exits non-zero with the failed-unit count.
+Each unit has a scoped state key (`{name}::backfill::{range_hash}::{unit}`) that
+keeps its bookmark separate from the forward-sync bookmark. Delivery is
+at-least-once. Pair it with `write_mode: upsert`. The exit code is the
+failed-unit count when units fail.
 
 | Flag | Purpose |
 |------|---------|
@@ -1436,7 +1455,7 @@ bookmark is never touched; delivery is forced to at-least-once (pair with
 | `--row <id>` | Which root row to backfill (required when the config has several). |
 | `--into <sink>` | Redirect writes to a named `pipeline.sinks` template (staging-first). |
 | `--dry-run` | Print the planned units without executing. |
-| `--resume` / `--restart` | Continue a prior backfill of the same range / discard its marker and start over. |
+| `--resume` / `--restart` | Continue from matching saved progress / reset progress for this configuration and replay the range. |
 | `--json` | Machine-readable plan/report. |
 | `--profile` / `--env-file` / `--no-env-file` | Same semantics as `run` / `validate`. |
 
@@ -1859,7 +1878,7 @@ faucet migrate --state orders.yaml --row cdc --json
 | `--check` | Report without writing; exits non-zero when a key is not current. |
 | `--row <id>` | Only this matrix row. |
 | `--json` | Machine-readable report (`pipeline`, `check`, `keys[]` with `row`, `key`, `owner`, `action` = `current` / `enveloped` / `migrated` / `refused`, `from_schema`, `to_schema`, `detail`). |
-| `--force` | Rewrite even while a run holds a row's lease (only when that run is gone). Without it a live run makes the command fail, so a bookmark the run persists is never overwritten with the older one. |
+| `--force` | Accepted for compatibility. Migration reserves the pipeline namespace and requires an idle pipeline. |
 | `--profile <name>` | Select a `profiles:` overlay (also `FAUCET_PROFILE`), so the deployed state store is the one migrated. |
 | `--env-file <path>` / `--no-env-file` | The `.env` used for `${env:…}` in the config. |
 

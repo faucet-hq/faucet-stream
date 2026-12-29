@@ -43,6 +43,10 @@ schemas and rollover use the existing row writer for those sources.
 | `json_lines` | `{pretty: false}` | `pretty: true` pretty-prints each record across several lines, as the `jsonl` sink's `pretty` does. The file source cannot read that back one record per line, so the sink then offers no `readback_source`. |
 | `encryption` | none | `{key, previous_keys, algorithm}` (feature `encryption`): encrypt the output at rest with AES-256-GCM — see below. |
 
+Parquet float columns with an explicit schema reject integers they cannot
+represent exactly. A Parquet continuation after a checkpoint reads existing
+row groups from disk. Unencrypted outer compression uses streaming codecs.
+
 ## Durability
 
 Every file is written to `<name>.faucet-tmp` in the writer's own hidden

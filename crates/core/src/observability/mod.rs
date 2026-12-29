@@ -52,4 +52,5 @@ pub use roundtrip::{
 pub use state::InstrumentedStateStore;
 pub use strip::strip_type_name;
 pub use timer::DurationGuard;
+pub(crate) use transform::apply_stages_async;
 pub use transform::instrumented_apply_stages;

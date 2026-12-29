@@ -95,6 +95,19 @@ pub trait StateStore: Send + Sync {
         Ok(true)
     }
 
+    /// Whether this store implements atomic conditional deletion.
+    fn supports_compare_and_delete(&self) -> bool {
+        false
+    }
+
+    /// Remove `key` only if its stored value equals `expected`.
+    /// Returns false if the key is absent or the value differs.
+    async fn compare_and_delete(&self, _key: &str, _expected: &Value) -> Result<bool, FaucetError> {
+        Err(FaucetError::State(
+            "this state store does not support atomic conditional deletion".into(),
+        ))
+    }
+
     /// Whether [`put_batch`](Self::put_batch) commits all-or-nothing.
     fn supports_atomic_batch(&self) -> bool {
         false
@@ -224,9 +237,9 @@ pub struct ImportReport {
     pub error: Option<String>,
 }
 
-/// Write `export` into `store`. With `replace`, keys already in the namespace
-/// that the export does not hold are deleted afterwards, so the namespace ends
-/// up exactly as exported. Validates the document first.
+/// Validate and write `export` into `store`. With `replace`, omitted keys
+/// directly under the namespace are deleted. Omitted descendant keys are
+/// kept because their prefix can also name a different pipeline.
 pub async fn import_namespace(
     store: &dyn StateStore,
     export: &StateExport,
@@ -239,20 +252,25 @@ pub async fn import_namespace(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     let stale: Vec<String> = if replace {
+        let prefix = namespace_prefix(&export.pipeline);
         store
-            .list(&namespace_prefix(&export.pipeline))
+            .list(&prefix)
             .await?
             .into_iter()
-            .filter(|k| !export.keys.contains_key(k))
+            .filter(|k| {
+                !export.keys.contains_key(k)
+                    && k.strip_prefix(&prefix)
+                        .is_some_and(|tail| !tail.contains("::"))
+            })
             .collect()
     } else {
         Vec::new()
     };
     let mut report = ImportReport {
-        atomic: store.supports_atomic_batch(),
+        atomic: stale.is_empty() && store.supports_atomic_batch(),
         ..Default::default()
     };
-    if report.atomic {
+    if store.supports_atomic_batch() {
         if let Err(e) = store.put_batch(&entries).await {
             report.error = Some(e.to_string());
             return Ok(report);
@@ -287,6 +305,25 @@ pub const DOCTOR_SENTINEL_KEY: &str = "faucet_doctor_probe";
 /// (CORE-57).
 pub fn doctor_sentinel_key() -> String {
     format!("{DOCTOR_SENTINEL_KEY}.{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Exercise a state store's write, readback and cleanup for a health probe.
+#[doc(hidden)]
+pub async fn probe_state_roundtrip(store: &dyn StateStore) -> Result<(), FaucetError> {
+    let probe = serde_json::json!({ "faucet_doctor": true });
+    let key = doctor_sentinel_key();
+    let readback = async {
+        store.put(&key, &probe).await?;
+        store.get(&key).await
+    }
+    .await;
+    let cleanup = store.delete(&key).await;
+    match readback? {
+        Some(value) if value == probe => cleanup,
+        _ => Err(FaucetError::State(
+            "sentinel readback did not match what was written".into(),
+        )),
+    }
 }
 
 /// Reject keys that could escape the storage namespace or break filename
@@ -507,6 +544,20 @@ impl StateStore for MemoryStateStore {
         Ok(true)
     }
 
+    fn supports_compare_and_delete(&self) -> bool {
+        true
+    }
+
+    async fn compare_and_delete(&self, key: &str, expected: &Value) -> Result<bool, FaucetError> {
+        validate_state_key(key)?;
+        let mut map = self.inner.lock().await;
+        if map.get(key) != Some(expected) {
+            return Ok(false);
+        }
+        map.remove(key);
+        Ok(true)
+    }
+
     fn supports_atomic_batch(&self) -> bool {
         true
     }
@@ -627,6 +678,7 @@ fn key_from_filename(stem: &str) -> Option<String> {
 /// filesystem's atomic rename guarantee.
 pub struct FileStateStore {
     root: PathBuf,
+    root_ready: tokio::sync::OnceCell<()>,
     write_locks: std::panic::AssertUnwindSafe<Vec<std::sync::Arc<Mutex<()>>>>,
     synced_sidecars: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, FileIdentity>>>,
     migrated: tokio::sync::OnceCell<()>,
@@ -642,6 +694,7 @@ impl FileStateStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            root_ready: Default::default(),
             write_locks: std::panic::AssertUnwindSafe(
                 (0..WRITE_LOCK_SLOTS)
                     .map(|_| std::sync::Arc::new(Mutex::new(())))
@@ -704,12 +757,15 @@ impl FileStateStore {
     }
 
     async fn ensure_root(&self) -> Result<(), FaucetError> {
-        tokio::fs::create_dir_all(&self.root).await.map_err(|e| {
-            FaucetError::State(format!(
-                "failed to create state dir {}: {e}",
-                self.root.display()
-            ))
-        })
+        self.root_ready
+            .get_or_try_init(|| async {
+                let root = self.root.clone();
+                tokio::task::spawn_blocking(move || ensure_durable_root(&root))
+                    .await
+                    .map_err(|e| FaucetError::State(format!("state directory setup failed: {e}")))?
+            })
+            .await?;
+        Ok(())
     }
 
     async fn read_entry(&self, key: &str, path: &Path) -> Result<Option<Value>, FaucetError> {
@@ -846,11 +902,14 @@ impl FileStateStore {
         std::sync::Arc::clone(&self.write_locks[slot])
     }
 
-    async fn put_locked(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+    async fn put_locked(
+        &self,
+        key: &str,
+        value: &Value,
+        os_lock: Option<LockFile>,
+    ) -> Result<(), FaucetError> {
         let held = self.write_lock(key).lock_owned().await;
-        if !self.migrated.initialized() {
-            self.ensure_root().await?;
-        }
+        self.ensure_root().await?;
         let bytes = serde_json::to_vec(value).map_err(|e| {
             FaucetError::State(format!("failed to serialize state for key '{key}': {e}"))
         })?;
@@ -873,7 +932,7 @@ impl FileStateStore {
         let final_path = write.final_path.clone();
         // The lock moves into the write, so no later put of this key overtakes it.
         tokio::task::spawn_blocking(move || {
-            let _held = held;
+            let _held = (held, os_lock);
             write.run()
         })
         .await
@@ -885,6 +944,41 @@ impl FileStateStore {
             "state file written"
         );
         Ok(())
+    }
+
+    async fn delete_locked(
+        &self,
+        key: &str,
+        lock_path: PathBuf,
+        held: LockFile,
+    ) -> Result<(), FaucetError> {
+        let entry = self.entry_path(key);
+        let sidecar = self.key_sidecar(key);
+        let root = self.root.clone();
+        let write_lock = self.write_lock(key).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _write_lock = write_lock;
+            let mut removed = false;
+            for path in std::iter::once(entry).chain(sidecar) {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => removed = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(FaucetError::State(format!(
+                            "failed to delete state file {}: {e}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            if removed {
+                sync_dir_blocking(&root)?;
+            }
+            held.remove(&lock_path)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| FaucetError::State(format!("state delete task failed: {e}")))?
     }
 
     /// Returns the root directory this store writes into.
@@ -936,12 +1030,9 @@ struct EntryWrite {
 
 impl EntryWrite {
     fn run(&self) -> Result<(), FaucetError> {
-        std::fs::create_dir_all(&self.root).map_err(|e| {
-            FaucetError::State(format!(
-                "failed to create state dir {}: {e}",
-                self.root.display()
-            ))
-        })?;
+        if !self.root.is_dir() {
+            ensure_durable_root(&self.root)?;
+        }
         if let Some((path, key)) = &self.sidecar {
             self.ensure_sidecar(path, key)?;
         }
@@ -1030,7 +1121,29 @@ impl EntryWrite {
     }
 }
 
-/// [`sync_dir`] for a blocking context.
+fn ensure_durable_root(root: &Path) -> Result<(), FaucetError> {
+    std::fs::create_dir_all(root).map_err(|e| {
+        FaucetError::State(format!(
+            "failed to create state dir {}: {e}",
+            root.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        let root = std::fs::canonicalize(root).map_err(|e| {
+            FaucetError::State(format!(
+                "failed to resolve state dir {}: {e}",
+                root.display()
+            ))
+        })?;
+        for parent in root.ancestors().skip(1) {
+            sync_dir_blocking(parent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Make a directory update durable from a blocking context.
 fn sync_dir_blocking(dir: &Path) -> Result<(), FaucetError> {
     #[cfg(unix)]
     {
@@ -1066,6 +1179,7 @@ async fn write_synced(path: &std::path::Path, bytes: &[u8]) -> Result<(), Faucet
 
 /// Make a rename or removal in `dir` durable. Directory fsync is a POSIX
 /// concept; elsewhere it is skipped.
+#[cfg(test)]
 async fn sync_dir(dir: &std::path::Path) -> Result<(), FaucetError> {
     #[cfg(unix)]
     {
@@ -1095,40 +1209,31 @@ impl StateStore for FileStateStore {
 
     async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
         validate_state_key(key)?;
-        self.put_locked(key, value).await
+        let held = if self.key_sidecar(key).is_some() {
+            self.ensure_root().await?;
+            Some(acquire_lock_file(&self.lock_path(key)).await?)
+        } else {
+            None
+        };
+        self.put_locked(key, value, held).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), FaucetError> {
         validate_state_key(key)?;
         self.migrate_legacy_names().await?;
         let lock_path = self.lock_path(key);
-        let held = if tokio::fs::try_exists(&self.root).await.unwrap_or(false) {
-            Some(acquire_lock_file(&lock_path).await?)
-        } else {
-            None
-        };
-        let mut paths = vec![self.entry_path(key)];
-        paths.extend(self.key_sidecar(key));
-        let mut removed = false;
-        for path in paths {
-            match tokio::fs::remove_file(&path).await {
-                Ok(()) => removed = true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(FaucetError::State(format!(
-                        "failed to delete state file {}: {e}",
-                        path.display()
-                    )));
-                }
+        match tokio::fs::try_exists(&self.root).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(e) => {
+                return Err(FaucetError::State(format!(
+                    "failed to inspect state dir {}: {e}",
+                    self.root.display()
+                )));
             }
         }
-        if removed {
-            sync_dir(&self.root).await?;
-        }
-        if let Some(held) = held {
-            held.remove(&lock_path)?;
-        }
-        Ok(())
+        let held = acquire_lock_file(&lock_path).await?;
+        self.delete_locked(key, lock_path, held).await
     }
 
     fn supports_compare_and_put(&self) -> bool {
@@ -1137,10 +1242,9 @@ impl StateStore for FileStateStore {
 
     /// Atomic across processes sharing the directory: the read-compare-write
     /// runs while holding an exclusive OS lock on `<key>.json.lock`, which the
-    /// OS releases if the writer dies. The lock serializes compare-and-puts
-    /// only: a plain [`put`](StateStore::put) or [`delete`](StateStore::delete)
-    /// of the same key does not take it, so a key managed by compare-and-put
-    /// must not also be written with them.
+    /// OS releases if the writer dies. Use conditional writes for keys
+    /// shared by concurrent holders because plain [`put`](StateStore::put)
+    /// takes only an in-process lock.
     async fn compare_and_put(
         &self,
         key: &str,
@@ -1149,11 +1253,27 @@ impl StateStore for FileStateStore {
     ) -> Result<bool, FaucetError> {
         validate_state_key(key)?;
         self.ensure_root().await?;
-        let _held = acquire_lock_file(&self.lock_path(key)).await?;
+        let held = acquire_lock_file(&self.lock_path(key)).await?;
         if self.get(key).await?.as_ref() != expected {
             return Ok(false);
         }
-        self.put(key, value).await?;
+        self.put_locked(key, value, Some(held)).await?;
+        Ok(true)
+    }
+
+    fn supports_compare_and_delete(&self) -> bool {
+        true
+    }
+
+    async fn compare_and_delete(&self, key: &str, expected: &Value) -> Result<bool, FaucetError> {
+        validate_state_key(key)?;
+        self.ensure_root().await?;
+        let lock_path = self.lock_path(key);
+        let held = acquire_lock_file(&lock_path).await?;
+        if self.get(key).await?.as_ref() != Some(expected) {
+            return Ok(false);
+        }
+        self.delete_locked(key, lock_path, held).await?;
         Ok(true)
     }
 
@@ -1231,18 +1351,7 @@ impl FileStateStore {
     /// Write, read back, and delete a sentinel key — the body of the `check()`
     /// probe, factored out so the happy path stays linear.
     async fn sentinel_roundtrip(&self) -> Result<(), FaucetError> {
-        let probe = serde_json::json!({ "faucet_doctor": true });
-        let key = doctor_sentinel_key();
-        self.put(&key, &probe).await?;
-        let got = self.get(&key).await?;
-        // Best-effort cleanup regardless of the read result.
-        let _ = self.delete(&key).await;
-        match got {
-            Some(v) if v == probe => Ok(()),
-            _ => Err(FaucetError::State(
-                "sentinel readback did not match what was written".into(),
-            )),
-        }
+        probe_state_roundtrip(self).await
     }
 }
 
@@ -1410,6 +1519,62 @@ mod tests {
         assert!(!file.compare_and_put("k", Some(&b), &b).await.unwrap());
         assert!(file.compare_and_put("k", Some(&a), &b).await.unwrap());
         assert_eq!(file.get("k").await.unwrap(), Some(b));
+    }
+
+    #[tokio::test]
+    async fn conditional_delete_preserves_a_replacement_and_removes_a_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = FileStateStore::new(dir.path());
+        let peer = FileStateStore::new(dir.path());
+        let memory = MemoryStateStore::new();
+        let key = format!("p::{}", "long-name".repeat(22));
+        let old = json!({"holder": "old"});
+        let next = json!({"holder": "next"});
+        for (first, second) in [
+            (&file as &dyn StateStore, &peer as &dyn StateStore),
+            (&memory, &memory),
+        ] {
+            assert!(first.supports_compare_and_delete());
+            assert!(!first.compare_and_delete(&key, &old).await.unwrap());
+            first.put(&key, &old).await.unwrap();
+            let (deleted, replaced) = tokio::join!(
+                first.compare_and_delete(&key, &old),
+                second.compare_and_put(&key, Some(&old), &next),
+            );
+            let (deleted, replaced) = (deleted.unwrap(), replaced.unwrap());
+            assert_ne!(deleted, replaced);
+            if replaced {
+                assert!(!first.compare_and_delete(&key, &old).await.unwrap());
+                assert_eq!(first.get(&key).await.unwrap(), Some(next.clone()));
+                assert!(first.compare_and_delete(&key, &next).await.unwrap());
+            }
+            assert!(first.get(&key).await.unwrap().is_none());
+            assert!(first.list("p::").await.unwrap().is_empty());
+        }
+        assert!(!file.key_sidecar(&key).unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn long_key_put_waits_for_the_shared_file_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = FileStateStore::new(dir.path());
+        let peer = FileStateStore::new(dir.path());
+        let key = format!("p::{}", "long-name".repeat(22));
+        let held = acquire_lock_file(&peer.lock_path(&key)).await.unwrap();
+        let value = json!(7);
+        {
+            let mut put = std::pin::pin!(writer.put(&key, &value));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(30), &mut put)
+                    .await
+                    .is_err()
+            );
+            assert!(peer.get(&key).await.unwrap().is_none());
+            drop(held);
+            put.await.unwrap();
+        }
+        assert_eq!(peer.list("p::").await.unwrap(), vec![key.clone()]);
+        assert_eq!(peer.get(&key).await.unwrap(), Some(value));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1778,6 +1943,7 @@ mod tests {
         std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap())
+            .filter(|e| e.path().extension().is_none_or(|ext| ext != "lock"))
             .map(|e| {
                 (
                     e.file_name().to_string_lossy().into_owned(),
@@ -1932,6 +2098,38 @@ mod tests {
         assert!(!has_tmp_residue(dir.path()));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_file_cas_cannot_overwrite_a_second_store() {
+        let dir = TempDir::new().unwrap();
+        let first = FileStateStore::new(dir.path());
+        let second = FileStateStore::new(dir.path());
+        let before = json!(0);
+        let abandoned = json!(1);
+        let successor = json!(2);
+        for round in 0..12 {
+            let key = format!("lease-{round}");
+            first.put(&key, &before).await.unwrap();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_micros(50 * (round + 1)),
+                first.compare_and_put(&key, Some(&before), &abandoned),
+            )
+            .await;
+            if !second
+                .compare_and_put(&key, Some(&before), &successor)
+                .await
+                .unwrap()
+            {
+                assert!(
+                    second
+                        .compare_and_put(&key, Some(&abandoned), &successor)
+                        .await
+                        .unwrap()
+                );
+            }
+            assert_eq!(first.get(&key).await.unwrap().as_ref(), Some(&successor));
+        }
+    }
+
     #[tokio::test]
     async fn a_root_that_cannot_be_created_keeps_its_error() {
         let dir = TempDir::new().unwrap();
@@ -1975,6 +2173,70 @@ mod tests {
         assert_ne!(a, doctor_sentinel_key());
         assert!(a.starts_with(DOCTOR_SENTINEL_KEY));
         validate_state_key(&a).unwrap();
+    }
+
+    #[tokio::test]
+    async fn doctor_sentinel_attempts_cleanup_and_reports_failures() {
+        struct ProbeStore {
+            put_fails_after_write: bool,
+            read_fails: bool,
+            delete_fails: bool,
+            inner: MemoryStateStore,
+        }
+
+        #[async_trait]
+        impl StateStore for ProbeStore {
+            async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+                if self.read_fails {
+                    return Err(FaucetError::State("read failed".into()));
+                }
+                self.inner.get(key).await
+            }
+
+            async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+                self.inner.put(key, value).await?;
+                if self.put_fails_after_write {
+                    return Err(FaucetError::State("write failed after publication".into()));
+                }
+                Ok(())
+            }
+
+            async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+                self.inner.delete(key).await?;
+                if self.delete_fails {
+                    return Err(FaucetError::State("cleanup failed".into()));
+                }
+                Ok(())
+            }
+        }
+
+        for (put_fails_after_write, read_fails, delete_fails, expected) in [
+            (false, false, false, None),
+            (true, false, false, Some("write failed after publication")),
+            (false, true, false, Some("read failed")),
+            (false, true, true, Some("read failed")),
+            (false, false, true, Some("cleanup failed")),
+        ] {
+            let store = ProbeStore {
+                put_fails_after_write,
+                read_fails,
+                delete_fails,
+                inner: MemoryStateStore::new(),
+            };
+            let result = probe_state_roundtrip(&store).await;
+            match expected {
+                Some(expected) => assert!(result.unwrap_err().to_string().contains(expected)),
+                None => result.unwrap(),
+            }
+            assert!(
+                store
+                    .inner
+                    .list(DOCTOR_SENTINEL_KEY)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     /// True if any `.json.tmp` residue remains in `dir`. Temp names are unique
@@ -2508,6 +2770,7 @@ mod list_export_tests {
 
         let to = MemoryStateStore::new();
         to.put("o::stale", &json!(0)).await.unwrap();
+        to.put("o::nested::bookmark", &json!(6)).await.unwrap();
         let r = import_namespace(&to, &export, false).await.unwrap();
         assert!(r.atomic && r.error.is_none());
         assert_eq!(r.written, vec!["o::a", "o::b"]);
@@ -2517,8 +2780,10 @@ mod list_export_tests {
         );
 
         let r = import_namespace(&to, &export, true).await.unwrap();
+        assert!(!r.atomic);
         assert_eq!(r.deleted, vec!["o::stale"]);
         assert!(to.get("o::stale").await.unwrap().is_none());
+        assert_eq!(to.get("o::nested::bookmark").await.unwrap(), Some(json!(6)));
         assert_eq!(to.get("o::a").await.unwrap(), Some(json!({"c": 1})));
     }
 
@@ -2594,5 +2859,76 @@ mod list_export_tests {
         let r = import_namespace(&listing, &export, true).await.unwrap();
         assert_eq!(r.written, vec!["o::a"]);
         assert!(r.error.unwrap().contains("deleting stale 'o::stuck'"));
+    }
+
+    /// A store that does not implement conditional deletion says so, rather
+    /// than deleting unconditionally.
+    #[tokio::test]
+    async fn the_default_conditional_delete_is_refused() {
+        struct Plain;
+        #[async_trait]
+        impl StateStore for Plain {
+            async fn get(&self, _: &str) -> Result<Option<Value>, FaucetError> {
+                Ok(Some(json!(1)))
+            }
+            async fn put(&self, _: &str, _: &Value) -> Result<(), FaucetError> {
+                Ok(())
+            }
+            async fn delete(&self, _: &str) -> Result<(), FaucetError> {
+                Ok(())
+            }
+        }
+        assert_eq!(Plain.get("k").await.unwrap(), Some(json!(1)));
+        Plain.put("k", &json!(1)).await.unwrap();
+        Plain.delete("k").await.unwrap();
+        assert!(!Plain.supports_compare_and_delete());
+        let err = Plain.compare_and_delete("k", &json!(1)).await.unwrap_err();
+        assert!(err.to_string().contains("conditional deletion"), "{err}");
+    }
+
+    /// A probe whose readback differs from what it wrote fails, after its
+    /// sentinel is cleaned up.
+    #[tokio::test]
+    async fn a_probe_readback_that_differs_fails() {
+        struct Lossy(std::sync::Mutex<Vec<String>>);
+        #[async_trait]
+        impl StateStore for Lossy {
+            async fn get(&self, _: &str) -> Result<Option<Value>, FaucetError> {
+                Ok(Some(json!({"faucet_doctor": false})))
+            }
+            async fn put(&self, _: &str, _: &Value) -> Result<(), FaucetError> {
+                Ok(())
+            }
+            async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+                self.0.lock().unwrap().push(key.to_string());
+                Ok(())
+            }
+        }
+        let store = Lossy(Default::default());
+        let err = probe_state_roundtrip(&store).await.unwrap_err();
+        assert!(err.to_string().contains("sentinel readback"), "{err}");
+        let deleted = store.0.lock().unwrap().clone();
+        assert_eq!(deleted.len(), 1);
+        assert!(deleted[0].starts_with(DOCTOR_SENTINEL_KEY));
+    }
+
+    /// A state file that cannot be removed (here: a directory in its place)
+    /// fails the delete instead of reporting it done.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_state_file_that_cannot_be_removed_fails_the_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStateStore::new(dir.path());
+        store.put("p::a", &json!(1)).await.unwrap();
+        let path = store.path_for("p::a");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inner"), b"x").unwrap();
+        let err = store.delete("p::a").await.unwrap_err();
+        assert!(
+            err.to_string().contains("failed to delete state file"),
+            "{err}"
+        );
+        assert!(path.is_dir());
     }
 }

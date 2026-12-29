@@ -377,7 +377,11 @@ pub(crate) async fn execute(
     let selection =
         crate::select::RunSelection::from_args(&args.selection, cfg.selection.as_ref())?;
     let all_nodes = nodes.clone();
-    let nodes = crate::select::select_nodes(nodes, &selection, !cfg.matrix.is_empty())?;
+    let nodes = crate::select::select_nodes(
+        nodes,
+        &selection,
+        !cfg.matrix.is_empty() || cfg.partition.is_some(),
+    )?;
     crate::destination::check_overwrite_selection(&all_nodes, &nodes)?;
     crate::destination::check_overwrite_selection_resolved(&all_nodes, &nodes, &auth).await?;
     drop(all_nodes);

@@ -1129,8 +1129,14 @@ pipeline:
   nodes:
     s: {{ kind: source, ref: o }}
     w: {{ kind: sink, ref: out }}
+    stamp:
+      kind: transform
+      transforms:
+        - type: set
+          config: {{ values: {{ stamp: "${{now.date}}" }} }}
   edges:
-    - {{ from: s, to: w }}
+    - {{ from: s, to: stamp }}
+    - {{ from: stamp, to: w }}
 "#,
             csv = csv.display(),
             base = dir.path().display()
@@ -1150,10 +1156,47 @@ pipeline:
         dir.path().join("dt=2026-03-04/part.jsonl").exists(),
         "the clock must be substituted into the sink path"
     );
+    let output = fs::read_to_string(dir.path().join("dt=2026-03-04/part.jsonl")).unwrap();
+    let stamps: Vec<_> = output
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["stamp"].clone())
+        .collect();
+    assert!(!stamps.is_empty());
+    assert!(stamps.iter().all(|stamp| stamp == "2026-03-04"));
     assert!(
         !out_dir.exists(),
         "the literal `${{now.date}}` token must never reach the connector"
     );
+
+    let matrix_path = dir.path().join("matrix.yaml");
+    let matrix_output = dir.path().join("matrix.jsonl");
+    write(
+        &matrix_path,
+        &format!(
+            r#"version: 1
+pipeline:
+  source: {{ type: csv, config: {{ path: "{csv}" }} }}
+  sink: {{ type: jsonl, config: {{ path: "{output}" }} }}
+  transforms:
+    - type: set
+      config: {{ values: {{ stamp: "${{now.date}}" }} }}
+"#,
+            csv = csv.display(),
+            output = matrix_output.display()
+        ),
+    );
+    Command::cargo_bin("faucet")
+        .unwrap()
+        .args([
+            "run",
+            matrix_path.to_str().unwrap(),
+            "--clock",
+            "2026-03-04T00:00:00Z",
+        ])
+        .assert()
+        .success();
+    let matrix = fs::read_to_string(matrix_output).unwrap();
+    assert_eq!(output, matrix);
 }
 
 /// #456 M2 + #459: `validate` must never print a clean bill of health for a
@@ -1884,4 +1927,85 @@ pipeline:
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["eventType"].to_string())
         .collect();
     assert_eq!(kinds, vec!["\"START\"", "\"ABORT\""], "{kinds:?}");
+}
+
+#[tokio::test]
+async fn topology_with_pending_undo_refuses_both_normal_and_limited_writes() {
+    use faucet_cli::topology::{TopologyRunOptions, run_topology};
+    use faucet_core::StateStore;
+
+    let dir = TempDir::new().unwrap();
+    let csv = orders_csv(dir.path());
+    let out = dir.path().join("out.jsonl");
+    let state = dir.path().join("state");
+    let cfg = parse(&format!(
+        r#"version: 1
+name: linear
+pipeline:
+  state: {{ type: file, config: {{ path: {state} }} }}
+  sources:
+    o: {{ type: csv, config: {{ path: {csv} }} }}
+  sinks:
+    out: {{ type: jsonl, config: {{ path: {out} }} }}
+  nodes:
+    s: {{ kind: source, ref: o }}
+    w: {{ kind: sink, ref: out }}
+  edges:
+    - {{ from: s, to: w }}
+"#,
+        state = state.display(),
+        csv = csv.display(),
+        out = out.display(),
+    ));
+    let store = faucet_core::FileStateStore::new(&state);
+    let marker_key = faucet_cli::rollback::state::marker_key("linear::w", "run-one");
+    store
+        .put(
+            &marker_key,
+            &serde_json::json!({
+                "run_id": "run-one",
+                "pipeline": "linear",
+                "row": "w",
+                "state_key": "linear::w",
+                "started_at": "2026-01-01T00:00:00Z",
+                "clock": "2026-01-01T00:00:00Z",
+                "sink_kind": "sqlite",
+                "sink_uri": "sqlite:test",
+                "mode": "append",
+                "delivery": "at_least_once",
+                "run_id_column": "_faucet_run_id",
+                "undo": {"applied": true}
+            }),
+        )
+        .await
+        .unwrap();
+    let auth = build_auth_catalog(None).unwrap();
+    for limit in [None, Some(1)] {
+        let Err(error) = run_topology(
+            &cfg,
+            &auth,
+            TopologyRunOptions {
+                limit,
+                ..Default::default()
+            },
+        )
+        .await
+        else {
+            panic!("a pending undo should refuse the write");
+        };
+        assert!(error.to_string().contains("interrupted undo"), "{error}");
+        assert!(!out.exists());
+    }
+    let summary = run_topology(
+        &cfg,
+        &auth,
+        TopologyRunOptions {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!summary.had_failures());
+    assert!(!out.exists());
 }

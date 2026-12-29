@@ -574,7 +574,13 @@ impl<D: SinkDriver> Sink for DriverSink<D> {
         let failed = w.failed.len();
         for (i, e) in w.failed {
             match outcomes.get_mut(i) {
-                Some(slot) => *slot = Err(e),
+                Some(slot) if slot.is_ok() => *slot = Err(e),
+                Some(_) => {
+                    return Err(FaucetError::Sink(format!(
+                        "sink driver '{}' reported row {i} failed more than once",
+                        self.driver.connector_name()
+                    )));
+                }
                 None => {
                     return Err(FaucetError::Sink(format!(
                         "sink driver '{}' reported row {i} failed in a page of {}",
@@ -584,7 +590,7 @@ impl<D: SinkDriver> Sink for DriverSink<D> {
                 }
             }
         }
-        w.report.check(records.len().saturating_sub(failed))?;
+        w.report.check(records.len() - failed)?;
         Ok(outcomes)
     }
 

@@ -161,7 +161,12 @@ remote API, and keep `max_build_records` as a guardrail.
 The two sides must come from different upstream nodes. A graph that feeds both
 sides from one `tee` is refused when it is built: the join reads its whole build
 side before the probe side, so the shared tee would block on the full probe
-channel and the run would never end.
+channel and the run would never end. A graph is also refused when joins depend
+on one another in a cycle through their build and probe inputs.
+
+A probe page fails with a budget error if its joined output would exceed one
+million rows, or the input page's row count when that page is larger. The
+join checks the bound before cloning the matching rows.
 
 ## State and errors
 

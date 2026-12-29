@@ -281,6 +281,56 @@ fn duplicate_relation_name_rejected() {
 }
 
 #[test]
+fn relation_names_are_checked_before_lookups_load() {
+    let missing = tempfile::tempdir().unwrap().path().join("missing.csv");
+    let relation = |name: &str| RelationSpec {
+        name: name.into(),
+        source: RelationSource::Csv {
+            path: missing.to_string_lossy().into_owned(),
+            has_header: true,
+        },
+        reload_on_change: false,
+    };
+    let err = SqlTransform::compile(&SqlTransformConfig {
+        query: "SELECT * FROM batch".into(),
+        relations: vec![relation("lookup"), relation("LOOKUP")],
+        memory_limit: None,
+        threads: None,
+    })
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate relation name 'LOOKUP'"),
+        "{err}"
+    );
+}
+
+#[test]
+fn query_accepts_one_statement_with_semicolons_in_text_and_comments() {
+    let out = run(
+        "/* ; */ SELECT ';' AS value FROM batch; -- ;",
+        vec![json!({"id": 1})],
+    );
+    assert_eq!(out, vec![json!({"value": ";"})]);
+}
+
+#[test]
+fn query_requires_exactly_one_statement() {
+    for query in ["-- comment only", "SELECT 1; SELECT 2"] {
+        let err = SqlTransform::compile(&SqlTransformConfig {
+            query: query.into(),
+            relations: vec![],
+            memory_limit: None,
+            threads: None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("exactly one SQL statement"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
 fn invalid_relation_name_rejected() {
     let err = SqlTransform::compile(&SqlTransformConfig {
         query: "SELECT * FROM batch".into(),
@@ -641,6 +691,24 @@ fn absent_keys_stay_absent_and_explicit_nulls_stay_null() {
     assert_eq!(out[1], json!({"id": 2, "tag": "x"}));
 }
 
+#[test]
+fn wildcard_grouping_and_distinct_ignore_sparse_row_provenance() {
+    let sparse = vec![json!({"v": null}), json!({}), json!({"v": 1})];
+    let grouped = run(
+        "SELECT *, COUNT(*) AS n FROM batch GROUP BY ALL ORDER BY v NULLS FIRST",
+        sparse.clone(),
+    );
+    assert_eq!(
+        grouped,
+        [json!({"v": null, "n": 2}), json!({"v": 1, "n": 1})]
+    );
+    let distinct = run(
+        "SELECT DISTINCT * FROM batch ORDER BY v NULLS FIRST",
+        sparse,
+    );
+    assert_eq!(distinct, [json!({"v": null}), json!({"v": 1})]);
+}
+
 /// #862 M-013: the absence marker never fails a set operation, leaks into a
 /// nested row, or overwrites a record's own key of that name.
 #[test]
@@ -740,4 +808,65 @@ fn a_relation_reached_through_a_relative_path_reads_that_file() {
     });
     let out = apply_stages_to_page(vec![json!({"id": 1})], &[s]).unwrap();
     assert_eq!(out, vec![json!({"id": 1, "label": "one"})]);
+}
+
+#[test]
+fn reload_detects_a_replacement_with_the_same_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.jsonl");
+    std::fs::write(&path, b"{\"label\":\"old\"}\n").unwrap();
+    let initial_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let stage = stage(SqlTransformConfig {
+        query: "SELECT label FROM batch CROSS JOIN labels".into(),
+        relations: vec![RelationSpec {
+            name: "labels".into(),
+            source: RelationSource::Jsonl {
+                path: path.to_string_lossy().into_owned(),
+            },
+            reload_on_change: true,
+        }],
+        memory_limit: None,
+        threads: Some(1),
+    });
+    let read = || apply_stages_to_page(vec![json!({"id": 1})], std::slice::from_ref(&stage));
+    assert_eq!(read().unwrap(), vec![json!({"label": "old"})]);
+
+    let mut replacement = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    std::io::Write::write_all(&mut replacement, b"{\"label\":\"replacement\"}\n").unwrap();
+    replacement.as_file().set_modified(initial_mtime).unwrap();
+    replacement.persist(&path).unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().modified().unwrap(),
+        initial_mtime
+    );
+    assert_eq!(read().unwrap(), vec![json!({"label": "replacement"})]);
+}
+
+/// A reloadable reference file that disappears fails the page, naming the
+/// relation, rather than running the query against a stale copy silently.
+#[test]
+fn a_vanished_reloadable_relation_fails_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.csv");
+    std::fs::write(&path, "id,label\n1,one\n").unwrap();
+    let s = stage(SqlTransformConfig {
+        query: "SELECT b.id, l.label FROM batch b LEFT JOIN labels l ON b.id = l.id".into(),
+        relations: vec![RelationSpec {
+            name: "labels".into(),
+            source: RelationSource::Csv {
+                path: path.display().to_string(),
+                has_header: true,
+            },
+            reload_on_change: true,
+        }],
+        memory_limit: None,
+        threads: Some(1),
+    });
+    let out = apply_stages_to_page(vec![json!({"id": 1})], std::slice::from_ref(&s)).unwrap();
+    assert_eq!(out, vec![json!({"id": 1, "label": "one"})]);
+    std::fs::remove_file(&path).unwrap();
+    let err = apply_stages_to_page(vec![json!({"id": 1})], std::slice::from_ref(&s))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("reload 'labels'"), "{err}");
 }

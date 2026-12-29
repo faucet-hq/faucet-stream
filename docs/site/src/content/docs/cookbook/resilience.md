@@ -45,9 +45,9 @@ on an upsert-capable sink — where re-sending the page converges on the same
 rows. An `append` write is **not** retried, on any sink, including the ones
 that support effectively-once delivery: their token protocol protects only the
 `write_batch_idempotent` path. That path is always retried (each attempt
-re-reads the committed token first, so a page that already landed is skipped),
-as are `flush` and `state_put` for every sink. A transient failure on an
-append write still surfaces — handle it with effectively-once delivery, an
+re-reads the committed token first, so a page that already landed is skipped).
+Row-path checkpoint flushes, state writes, and end-of-stream flushes for
+uncancelled runs with no staged overwrite also use the retry policy. A transient failure on an append write still surfaces — handle it with effectively-once delivery, an
 upsert write mode, or downstream deduplication.
 :::
 - **Source side (the connector):** the `retry` policy is injected into the
@@ -112,8 +112,9 @@ active run finishes — it is not delayed by the cooldown.
 ## `poison`
 
 Per-row handling for the DLQ path. When `write_batch_partial` reports individual
-row failures, the still-failing, retriable rows are re-submitted up to
-`max_row_attempts` times before the terminal `action` is applied:
+row failures, a sink that declares replay-safe writes can retry the still-failing,
+retriable rows up to `max_row_attempts` total attempts. Other sinks apply the
+terminal `action` after the first failure.
 
 | `action` | Effect |
 |----------|--------|

@@ -82,7 +82,7 @@
 use crate::dlq::DlqConfig;
 use crate::error::FaucetError;
 use crate::join::HashJoin;
-use crate::observability::{Labels, RunStreamOptions, instrumented_apply_stages};
+use crate::observability::{Labels, RunStreamOptions, apply_stages_async};
 use crate::pipeline::{DEFAULT_BATCH_SIZE, StreamPage, run_stream};
 use crate::stage::CompiledStage;
 use crate::state::StateStore;
@@ -600,6 +600,7 @@ impl Topology {
         for e in &self.edges {
             rev.entry(e.to.as_str()).or_default().push(e);
         }
+        let mut joins = Vec::new();
         for n in &self.nodes {
             let NodeKind::Join(j) = &n.kind else {
                 continue;
@@ -629,6 +630,39 @@ impl Topology {
                     n.id
                 )));
             }
+            joins.push((&n.id, build, probe));
+        }
+
+        let mut waiting = vec![0; joins.len()];
+        let mut dependents = vec![Vec::new(); joins.len()];
+        for (i, (_, build, _)) in joins.iter().enumerate() {
+            for (j, (_, _, probe)) in joins.iter().enumerate() {
+                if i != j && !build.is_disjoint(probe) {
+                    waiting[i] += 1;
+                    dependents[j].push(i);
+                }
+            }
+        }
+        let mut ready: Vec<_> = (0..joins.len()).filter(|&i| waiting[i] == 0).collect();
+        while let Some(join) = ready.pop() {
+            for &i in &dependents[join] {
+                waiting[i] -= 1;
+                if waiting[i] == 0 {
+                    ready.push(i);
+                }
+            }
+        }
+        let mut blocked: Vec<_> = joins
+            .iter()
+            .zip(waiting)
+            .filter_map(|((name, _, _), count)| (count > 0).then_some(name.as_str()))
+            .collect();
+        if !blocked.is_empty() {
+            blocked.sort_unstable();
+            return Err(cfg(format!(
+                "topology has cyclic join build/probe dependencies blocking [{}];                  a join drains its build side before reading its probe side",
+                blocked.join(", ")
+            )));
         }
         Ok(())
     }
@@ -1812,7 +1846,7 @@ async fn compute_resume(
             && sink.supports_idempotent_writes()
             && src.replay_guarantee() == crate::idempotency::ReplayGuarantee::Deterministic
             && let Some(token) = sink.last_committed_token(&key).await?
-            && let Some((token_seq, Some(token_bm))) = crate::idempotency::parse_token_parts(&token)
+            && let (token_seq, Some(token_bm)) = crate::idempotency::read_watermark(&key, &token)?
             && token_seq > seq
         {
             bm = Some(token_bm);
@@ -2160,8 +2194,13 @@ async fn run_transform_node(
     mut outs: Vec<mpsc::Sender<StreamPage>>,
     cancel: CancellationToken,
 ) -> Result<NodeOutcome, FaucetError> {
+    let stages = Arc::from(stages);
     while let Some(page) = recv_or_cancel(&mut rx, &cancel).await {
-        let records = instrumented_apply_stages(page.records, &stages, &labels)?;
+        let records = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            result = apply_stages_async(page.records, &stages, &labels) => result?,
+        };
         let out = StreamPage {
             records,
             bookmark: page.bookmark,
@@ -4832,6 +4871,88 @@ mod graph_safety_tests {
             .to_string();
         assert!(err.contains("join 'j'"), "{err}");
         assert!(err.contains("'s'") || err.contains("'t'"), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_crossed_join_build_probe_dependencies() {
+        let join = || JoinNode {
+            config: JoinConfig {
+                mode: JoinMode::Inner,
+                build_key: "i".into(),
+                probe_key: "i".into(),
+                ..Default::default()
+            },
+            build_edge: "b".into(),
+            probe_edge: "p".into(),
+        };
+        for crossed in [false, true] {
+            let (left, _) = CollectSink::new();
+            let (right, _) = CollectSink::new();
+            let (b, p) = if crossed { ("tb", "ta") } else { ("ta", "tb") };
+            let built = Topology::builder()
+                .source("sa", VecSource::boxed(recs(2)))
+                .source("sb", VecSource::boxed(recs(2)))
+                .tee("ta", 1, Some(2))
+                .tee("tb", 1, Some(2))
+                .join("ja", join())
+                .join("jb", join())
+                .sink("left", Box::new(left))
+                .sink("right", Box::new(right))
+                .edge("sa", "ta")
+                .edge("sb", "tb")
+                .labelled_edge("ta", "ja", "b")
+                .labelled_edge("tb", "ja", "p")
+                .labelled_edge(b, "jb", "b")
+                .labelled_edge(p, "jb", "p")
+                .edge("ja", "left")
+                .edge("jb", "right")
+                .build();
+            if crossed {
+                let error = built.unwrap_err().to_string();
+                assert!(
+                    error.contains("cyclic join build/probe dependencies blocking [ja, jb]"),
+                    "{error}"
+                );
+            } else {
+                assert!(built.is_ok());
+            }
+        }
+    }
+
+    /// One join waiting on another (its build side shares an upstream with the
+    /// other's probe side) is fine when the dependency runs one way only.
+    #[test]
+    fn validate_accepts_a_one_way_join_dependency() {
+        let join = || JoinNode {
+            config: JoinConfig {
+                mode: JoinMode::Inner,
+                build_key: "i".into(),
+                probe_key: "i".into(),
+                ..Default::default()
+            },
+            build_edge: "b".into(),
+            probe_edge: "p".into(),
+        };
+        let (left, _) = CollectSink::new();
+        let (right, _) = CollectSink::new();
+        let built = Topology::builder()
+            .source("sa", VecSource::boxed(recs(2)))
+            .source("sb", VecSource::boxed(recs(2)))
+            .source("sc", VecSource::boxed(recs(2)))
+            .tee("ta", 1, Some(2))
+            .join("ja", join())
+            .join("jb", join())
+            .sink("left", Box::new(left))
+            .sink("right", Box::new(right))
+            .edge("sa", "ta")
+            .labelled_edge("ta", "ja", "b")
+            .labelled_edge("sb", "ja", "p")
+            .labelled_edge("sc", "jb", "b")
+            .labelled_edge("ta", "jb", "p")
+            .edge("ja", "left")
+            .edge("jb", "right")
+            .build();
+        assert!(built.is_ok(), "{:?}", built.err());
     }
 
     #[tokio::test]

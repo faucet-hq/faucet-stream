@@ -209,130 +209,62 @@ fn check_nested(dt: &DataType, path: &str) -> Result<(), FaucetError> {
     }
 }
 
-/// Replace every zero-field struct type (inferred from a field that is `{}` in
-/// every record) with `Utf8`, rewriting those values to the string `"{}"` —
-/// DuckDB cannot register a struct with no fields. Returns the rewritten
-/// schema, or `None` when the schema has none.
-pub fn stringify_empty_structs(schema: &Schema, records: &mut [Value]) -> Option<SchemaRef> {
+pub(crate) fn encode_empty_structs(schema: SchemaRef) -> SchemaRef {
     if !schema
         .fields()
         .iter()
-        .any(|f| has_empty_struct(f.data_type()))
+        .any(|field| has_empty_struct(field.data_type()))
     {
-        return None;
+        return schema;
     }
-    for r in records.iter_mut() {
-        if let Some(o) = r.as_object_mut() {
-            for f in schema.fields() {
-                if let Some(v) = o.get_mut(f.name().as_str()) {
-                    rewrite_empty(f.data_type(), v, false);
-                }
-            }
-        }
-    }
-    let fields: Vec<Field> = schema
-        .fields()
-        .iter()
-        .map(|f| {
-            f.as_ref()
-                .clone()
-                .with_data_type(without_empty(f.data_type()))
-        })
-        .collect();
-    Some(Arc::new(Schema::new_with_metadata(
-        fields,
-        schema.metadata().clone(),
-    )))
+    let fields: Vec<_> = schema.fields().iter().map(encode_empty_field).collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
-/// Restore `{}` in output columns that [`stringify_empty_structs`] rewrote,
-/// matched by top-level name against the original (pre-rewrite) schema.
-pub fn restore_empty_structs(original: &Schema, rows: &mut [Value]) {
-    let affected: Vec<&Field> = original
-        .fields()
-        .iter()
-        .filter(|f| has_empty_struct(f.data_type()))
-        .map(|f| f.as_ref())
-        .collect();
-    if affected.is_empty() {
-        return;
-    }
-    for r in rows.iter_mut() {
-        if let Some(o) = r.as_object_mut() {
-            for f in &affected {
-                if let Some(v) = o.get_mut(f.name().as_str()) {
-                    rewrite_empty(f.data_type(), v, true);
-                }
-            }
-        }
-    }
-}
-
-fn is_empty_struct(dt: &DataType) -> bool {
-    matches!(dt, DataType::Struct(f) if f.is_empty())
-}
-
-fn has_empty_struct(dt: &DataType) -> bool {
-    match dt {
+fn has_empty_struct(data_type: &DataType) -> bool {
+    match data_type {
         DataType::Struct(fields) => {
-            fields.is_empty() || fields.iter().any(|f| has_empty_struct(f.data_type()))
+            fields.is_empty()
+                || fields
+                    .iter()
+                    .any(|field| has_empty_struct(field.data_type()))
         }
         DataType::List(item) | DataType::LargeList(item) => has_empty_struct(item.data_type()),
         _ => false,
     }
 }
 
-fn without_empty(dt: &DataType) -> DataType {
-    match dt {
-        d if is_empty_struct(d) => DataType::Utf8,
+fn encode_empty_field(field: &Arc<Field>) -> Arc<Field> {
+    let data_type = match field.data_type() {
+        DataType::Struct(fields) if fields.is_empty() => DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("key", DataType::Utf8, false),
+                        Field::new("value", DataType::Boolean, true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        ),
         DataType::Struct(fields) => DataType::Struct(
             fields
                 .iter()
-                .map(|f| {
-                    f.as_ref()
-                        .clone()
-                        .with_data_type(without_empty(f.data_type()))
-                })
+                .map(encode_empty_field)
                 .collect::<Vec<_>>()
                 .into(),
         ),
-        DataType::List(item) => DataType::List(Arc::new(
-            item.as_ref()
-                .clone()
-                .with_data_type(without_empty(item.data_type())),
-        )),
-        DataType::LargeList(item) => DataType::LargeList(Arc::new(
-            item.as_ref()
-                .clone()
-                .with_data_type(without_empty(item.data_type())),
-        )),
-        other => other.clone(),
+        DataType::List(item) => DataType::List(encode_empty_field(item)),
+        DataType::LargeList(item) => DataType::LargeList(encode_empty_field(item)),
+        _ => return field.clone(),
+    };
+    if &data_type == field.data_type() {
+        return field.clone();
     }
-}
-
-/// Walk `v` along `dt`: forward turns `{}` into `"{}"`, `restore` turns it back.
-fn rewrite_empty(dt: &DataType, v: &mut Value, restore: bool) {
-    match (dt, &mut *v) {
-        (d, Value::Object(o)) if is_empty_struct(d) && !restore && o.is_empty() => {
-            *v = Value::String("{}".into());
-        }
-        (d, Value::String(s)) if is_empty_struct(d) && restore && s == "{}" => {
-            *v = Value::Object(Map::new());
-        }
-        (DataType::Struct(fields), Value::Object(o)) => {
-            for f in fields {
-                if let Some(child) = o.get_mut(f.name().as_str()) {
-                    rewrite_empty(f.data_type(), child, restore);
-                }
-            }
-        }
-        (DataType::List(item) | DataType::LargeList(item), Value::Array(items)) => {
-            for child in items {
-                rewrite_empty(item.data_type(), child, restore);
-            }
-        }
-        _ => {}
-    }
+    Arc::new(field.as_ref().clone().with_data_type(data_type))
 }
 
 /// Hidden column listing the fields a record did not carry, so output rows can
@@ -466,6 +398,48 @@ pub fn schema_eq(a: &Schema, b: &Schema) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_structs_are_encoded_at_any_depth() {
+        let empty = || DataType::Struct(Vec::<Field>::new().into());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "nested",
+                DataType::Struct(vec![Field::new("inner", empty(), true)].into()),
+                true,
+            ),
+            Field::new(
+                "large",
+                DataType::LargeList(Arc::new(Field::new("item", empty(), true))),
+                true,
+            ),
+            Field::new(
+                "plain",
+                DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into()),
+                true,
+            ),
+        ]));
+        let encoded = encode_empty_structs(schema.clone());
+        let DataType::Struct(nested) = encoded.field(0).data_type() else {
+            panic!("nested stays a struct");
+        };
+        assert!(matches!(nested[0].data_type(), DataType::Map(..)));
+        let DataType::LargeList(item) = encoded.field(1).data_type() else {
+            panic!("large stays a large list");
+        };
+        assert!(matches!(item.data_type(), DataType::Map(..)));
+        assert_eq!(encoded.field(2), schema.field(2));
+
+        let untouched = Arc::new(Schema::new(vec![Field::new(
+            "plain",
+            DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into()),
+            true,
+        )]));
+        assert!(Arc::ptr_eq(
+            &encode_empty_structs(untouched.clone()),
+            &untouched
+        ));
+    }
 
     #[test]
     fn strip_absent_fields_cleans_nested_rows() {

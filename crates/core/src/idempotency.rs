@@ -206,6 +206,19 @@ pub fn parse_token_parts(s: &str) -> Option<(u64, Option<Value>)> {
     }
 }
 
+pub(crate) fn read_watermark(
+    scope: &str,
+    token: &str,
+) -> Result<(u64, Option<Value>), crate::FaucetError> {
+    parse_token_parts(token)
+        .filter(|(_, bookmark)| bookmark.is_some() || !token.contains(TOKEN_BOOKMARK_SEP))
+        .ok_or_else(|| {
+            crate::FaucetError::Sink(format!(
+                "exactly-once: the destination watermark for scope {scope:?} is malformed"
+            ))
+        })
+}
+
 /// What a destination's stored watermark says about a page about to be
 /// written with an exactly-once token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

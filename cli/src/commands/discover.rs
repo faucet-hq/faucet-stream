@@ -85,9 +85,10 @@ pub async fn run(args: DiscoverArgs) -> CliResult<()> {
 
     // Guard: the emitted document must itself load + expand. Configs holding
     // secrets-manager directives can't be re-verified offline — warn, don't fail.
-    if let Err(e) =
-        PipelineConfig::from_text(&doc, &path).and_then(|c| crate::expand::expand(&c).map(|_| ()))
-    {
+    if let Err(e) = PipelineConfig::from_text(&doc, &path).and_then(|c| {
+        crate::dynamic_fanout::has_fanout_source(&c)?;
+        crate::expand::expand(&c).map(|_| ())
+    }) {
         tracing::warn!(error = %e, "generated config failed offline re-validation — review it before running");
     }
 
@@ -215,87 +216,25 @@ fn sanitize_row_id(name: &str) -> String {
     }
 }
 
-/// Assign each dataset a row id — which is also its state key, so it depends
-/// only on the dataset itself, never on listing order or on which other
-/// datasets exist (#862 L-040).
-///
-/// A dataset whose name is already a valid, unreserved row id keeps it; any
-/// other gets its sanitized name plus a `-<hash>` of its full name. Datasets
-/// listed under one identical name also hash their config patch; fully
-/// identical entries, which are interchangeable, are numbered.
-pub(crate) fn unique_row_ids(datasets: &[DatasetDescriptor]) -> Vec<String> {
-    use std::collections::{HashMap, HashSet};
-    let mut name_count: HashMap<&str, usize> = HashMap::new();
-    for d in datasets {
-        *name_count.entry(d.name.as_str()).or_default() += 1;
-    }
-    let mut seen: HashSet<String> = HashSet::new();
+pub(crate) fn unique_row_ids(datasets: &[DatasetDescriptor]) -> CliResult<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
     datasets
         .iter()
-        .map(|d| {
-            let base = sanitize_row_id(&d.name);
-            let duplicate = name_count[d.name.as_str()] > 1;
-            let reserved = crate::expand::RESERVED_IDS.contains(&base.as_str());
-            let stem = if d.name == base && !reserved && !duplicate {
-                base
-            } else {
-                let mut material = d.name.clone();
-                if duplicate {
-                    material.push('\0');
-                    material.push_str(&d.config_patch.to_string());
-                }
-                format!("{base}-{:08x}", fnv1a(&material) as u32)
-            };
-            let mut id = stem.clone();
-            let mut n = 1;
-            while !seen.insert(id.clone()) {
-                n += 1;
-                id = format!("{stem}-{n}");
+        .map(|dataset| {
+            let material = faucet_core::util::canonical_json(&json!([
+                dataset.name,
+                dataset.kind,
+                dataset.config_patch,
+                dataset.sink_patch,
+            ]));
+            let base = sanitize_row_id(&dataset.name);
+            let id = format!("{base}-{:016x}", fnv1a(&material));
+            if !seen.insert(id.clone()) {
+                return Err(CliError::Config(format!(
+                    "discovery returned duplicate row identity '{id}'"
+                )));
             }
-            id
-        })
-        .collect()
-}
-
-/// The ids releases before #862 L-040 assigned, for each dataset whose id
-/// changed: a sanitized name stayed plain unless another dataset shared it.
-pub(crate) fn legacy_row_ids(datasets: &[DatasetDescriptor]) -> Vec<Option<String>> {
-    use std::collections::{HashMap, HashSet};
-    let bases: Vec<String> = datasets.iter().map(|d| sanitize_row_id(&d.name)).collect();
-    let mut base_count: HashMap<&str, usize> = HashMap::new();
-    let mut name_count: HashMap<&str, usize> = HashMap::new();
-    for (d, b) in datasets.iter().zip(&bases) {
-        *base_count.entry(b.as_str()).or_default() += 1;
-        *name_count.entry(d.name.as_str()).or_default() += 1;
-    }
-    let current = unique_row_ids(datasets);
-    let mut seen: HashSet<String> = HashSet::new();
-    datasets
-        .iter()
-        .zip(&bases)
-        .zip(current)
-        .map(|((d, base), now)| {
-            let reserved = crate::expand::RESERVED_IDS.contains(&base.as_str())
-                || d.name.chars().all(|c| !c.is_ascii_alphanumeric());
-            let exact = d.name == *base && name_count[d.name.as_str()] == 1;
-            let plain = !reserved && (base_count[base.as_str()] == 1 || exact);
-            let mut id = if plain {
-                base.clone()
-            } else {
-                let mut material = d.name.clone();
-                if name_count[d.name.as_str()] > 1 {
-                    material.push('\0');
-                    material.push_str(&d.config_patch.to_string());
-                }
-                format!("{base}-{:08x}", fnv1a(&material) as u32)
-            };
-            let stem = id.clone();
-            let mut n = 1;
-            while !seen.insert(id.clone()) {
-                n += 1;
-                id = format!("{stem}-{n}");
-            }
-            (id != now).then_some(id)
+            Ok(id)
         })
         .collect()
 }
@@ -416,6 +355,36 @@ fn column_type(col: &Value) -> Option<&str> {
     }
 }
 
+fn disable_live_fanout(root: &mut crate::yaml::Value) {
+    fn disable(source: &mut crate::yaml::Value) {
+        if let Some(config) = source
+            .get_mut("config")
+            .and_then(crate::yaml::Value::as_mapping_mut)
+        {
+            for (_, block) in config.iter_mut() {
+                if let Some(block) = block.as_mapping_mut()
+                    && let Some(flag) = block.get_mut("fan_out")
+                {
+                    *flag = crate::yaml::Value::Bool(false);
+                }
+            }
+        }
+    }
+    if let Some(pipeline) = root.get_mut("pipeline") {
+        if let Some(source) = pipeline.get_mut("source") {
+            disable(source);
+        }
+        if let Some(sources) = pipeline
+            .get_mut("sources")
+            .and_then(crate::yaml::Value::as_mapping_mut)
+        {
+            for (_, source) in sources.iter_mut() {
+                disable(source);
+            }
+        }
+    }
+}
+
 fn render_discovered_config(
     raw_composed: &str,
     template: &str,
@@ -431,11 +400,11 @@ fn render_discovered_config(
         .remove(crate::yaml::Value::String("matrix".into()))
         .is_some();
 
+    disable_live_fanout(&mut root);
     let head = crate::yaml::to_string(&root)
         .map_err(|e| CliError::Internal(format!("yaml render: {e}")))?;
 
-    let row_ids = unique_row_ids(datasets);
-    let legacy_ids = legacy_row_ids(datasets);
+    let row_ids = unique_row_ids(datasets)?;
     let shared_sink = shared_sink_spec(&root, sink_template);
     let destinations: Vec<Option<String>> = datasets
         .iter()
@@ -475,9 +444,6 @@ fn render_discovered_config(
         }
         let mut row =
             json!({ "id": id, "source": { "config": inert_directives(d.config_patch.clone()) } });
-        if let Some(old) = &legacy_ids[i] {
-            row["legacy_state_ids"] = json!([old]);
-        }
         // Cost hint for `execution.schedule: lpt` (#644). Discovery is the one
         // place that knows both halves, so it is where the estimate belongs —
         // the executor just ranks by it.
@@ -789,17 +755,14 @@ mod tests {
         assert_eq!(sanitize_row_id("public.orders"), "public_orders");
         assert_eq!(sanitize_row_id("raw/orders/"), "raw_orders");
         assert_eq!(sanitize_row_id("...."), "dataset");
-        let ids = unique_row_ids(&[ds("public.orders", "table", json!({}))]);
+        let ids = unique_row_ids(&[ds("public.orders", "table", json!({}))]).unwrap();
         assert!(ids[0].starts_with("public_orders-"), "{ids:?}");
-        assert_eq!(
-            unique_row_ids(&[ds("orders", "table", json!({}))]),
-            vec!["orders"]
-        );
+        let plain = unique_row_ids(&[ds("orders", "table", json!({}))]).unwrap();
+        assert!(plain[0].starts_with("orders-"));
     }
 
     /// #862 L-040: a dataset's id depends on it alone, so a newly discovered
-    /// dataset that sanitizes alike never renames an existing row; the id an
-    /// earlier release used is reported so its state can be moved.
+    /// dataset that sanitizes alike never renames an existing row.
     #[test]
     fn a_new_look_alike_dataset_leaves_existing_ids_alone() {
         let before = [ds("public.orders", "table", json!({"q": 1}))];
@@ -807,17 +770,10 @@ mod tests {
             ds("public.orders", "table", json!({"q": 1})),
             ds("public/orders", "table", json!({"q": 2})),
         ];
-        assert_eq!(unique_row_ids(&before)[0], unique_row_ids(&after)[0]);
         assert_eq!(
-            legacy_row_ids(&before),
-            vec![Some("public_orders".to_string())]
+            unique_row_ids(&before).unwrap()[0],
+            unique_row_ids(&after).unwrap()[0]
         );
-        assert_eq!(
-            legacy_row_ids(&[ds("orders", "table", json!({}))]),
-            vec![None]
-        );
-        let legacy_after = legacy_row_ids(&after);
-        assert!(legacy_after.iter().all(Option::is_none), "{legacy_after:?}");
         let rendered = render_discovered_config(
             "version: 1\nname: d\npipeline:\n  source: { type: sqlite, config: { path: x.db } }\n  sink: { type: stdout, config: {} }\n",
             "default",
@@ -826,7 +782,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            rendered.contains("legacy_state_ids") && rendered.contains("public_orders"),
+            !rendered.contains("legacy_state_ids") && rendered.contains("public_orders-"),
             "{rendered}"
         );
     }
@@ -843,13 +799,13 @@ mod tests {
             ds("日本", "table", json!({})),
             ds("x-2", "table", json!({})),
         ];
-        let ids = unique_row_ids(&set);
+        let ids = unique_row_ids(&set).unwrap();
         let mut reversed: Vec<_> = set.to_vec();
         reversed.reverse();
-        let mut back = unique_row_ids(&reversed);
+        let mut back = unique_row_ids(&reversed).unwrap();
         back.reverse();
         assert_eq!(ids, back, "order must not change any id");
-        assert_eq!(ids[2], "a_b");
+        assert!(ids[2].starts_with("a_b-"));
         assert!(
             ids[0].starts_with("a_b-") && ids[1].starts_with("a_b-"),
             "{ids:?}"
@@ -857,14 +813,14 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         assert!(ids[3].starts_with("window-"), "{ids:?}");
         assert!(ids[4].starts_with("dataset-"), "{ids:?}");
-        assert_eq!(ids[5], "x-2");
-        let dups = unique_row_ids(&[
-            ds("t", "table", json!({"p": 1})),
-            ds("t", "table", json!({"p": 2})),
-        ]);
-        assert_ne!(dups[0], dups[1]);
-        let same = unique_row_ids(&[ds("t", "table", json!({})), ds("t", "table", json!({}))]);
-        assert_ne!(same[0], same[1]);
+        assert!(ids[5].starts_with("x-2-"));
+        let first = ds("t", "table", json!({"p": 1}));
+        let second = ds("t", "table", json!({"p": 2}));
+        let alone = unique_row_ids(std::slice::from_ref(&first)).unwrap();
+        let together = unique_row_ids(&[first.clone(), second]).unwrap();
+        assert_eq!(alone[0], together[0]);
+        assert_ne!(together[0], together[1]);
+        assert!(unique_row_ids(&[first.clone(), first]).is_err());
     }
 
     // ── schema summary ────────────────────────────────────────────────────────
@@ -946,8 +902,8 @@ pipeline:
         let cfg = crate::config::parse_with_extension(&doc, "yaml").unwrap();
         let nodes = crate::expand::expand(&cfg).unwrap();
         assert_eq!(nodes.len(), 2);
-        assert_eq!(nodes[0].id, "public_orders-1f58f903");
-        assert_eq!(nodes[0].legacy_state_ids, vec!["public_orders".to_string()]);
+        assert_eq!(nodes[0].id, "public_orders-29f039f4f1893018");
+        assert!(nodes[0].legacy_state_ids.is_empty());
         assert_eq!(
             nodes[0].source.config["query"], "SELECT * FROM \"public\".\"orders\"",
             "row patch deep-merged over the connection config"
@@ -960,11 +916,11 @@ pipeline:
         // other, so each row writes its own file.
         assert_eq!(
             nodes[0].sink.config["path"],
-            "./out.public_orders-1f58f903.jsonl"
+            "./out.public_orders-29f039f4f1893018.jsonl"
         );
         assert_eq!(
             nodes[1].sink.config["path"],
-            "./out.sales_leads-befd6242.jsonl"
+            "./out.sales_leads-976ada4471a4defa.jsonl"
         );
     }
 
@@ -988,8 +944,14 @@ pipeline:
         let doc = render_discovered_config(raw, "default", Some("lake"), &datasets).unwrap();
         let cfg = crate::config::parse_with_extension(&doc, "yaml").unwrap();
         let nodes = crate::expand::expand(&cfg).unwrap();
-        assert_eq!(nodes[0].sink.config["path"], "part-{part}.orders.parquet");
-        assert_eq!(nodes[1].sink.config["path"], "part-{part}.leads.parquet");
+        assert_eq!(
+            nodes[0].sink.config["path"],
+            "part-{part}.orders-86088339dfdf9db2.parquet"
+        );
+        assert_eq!(
+            nodes[1].sink.config["path"],
+            "part-{part}.leads-8bac485e3218cfce.parquet"
+        );
         assert_eq!(nodes[1].sink.config["bucket"], "b");
     }
 
@@ -1046,6 +1008,39 @@ pipeline:
         let doc = render_discovered_config(raw, "default", Some("bigquery"), &datasets).unwrap();
         assert!(doc.contains("ref: bigquery"), "{doc}");
         assert!(doc.contains("table_id: account"), "{doc}");
+    }
+
+    #[test]
+    fn export_disables_live_fanout_on_every_source_template() {
+        let raw = r#"
+version: 1
+pipeline:
+  source:
+    type: rest
+    config:
+      base_url: https://example.invalid
+      discovery: { fan_out: true }
+  sources:
+    named:
+      type: rest
+      config:
+        base_url: https://example.invalid
+        odata: { fan_out: true }
+  sink: { type: stdout, config: {} }
+"#;
+        let datasets = [ds("orders", "table", json!({"path": "/orders"}))];
+        let yaml = render_discovered_config(raw, "default", None, &datasets).unwrap();
+        let cfg = crate::config::parse_with_extension(&yaml, "yaml").unwrap();
+        assert!(!crate::dynamic_fanout::has_fanout_source(&cfg).unwrap());
+        assert_eq!(cfg.matrix.len(), 1);
+        assert_eq!(
+            cfg.pipeline.source.unwrap().config["discovery"]["fan_out"],
+            false
+        );
+        assert_eq!(
+            cfg.pipeline.sources["named"].config["odata"]["fan_out"],
+            false
+        );
     }
 
     #[test]

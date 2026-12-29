@@ -32,6 +32,54 @@ async fn read_file(path: &std::path::Path) -> Vec<RecordBatch> {
     stream.try_collect().await.unwrap()
 }
 
+#[cfg(feature = "arrow")]
+#[tokio::test]
+async fn a_reordered_arrow_page_cannot_swap_values_before_or_after_flush() {
+    use arrow::array::{ArrayRef, Int64Array};
+    use std::sync::Arc;
+
+    for flush_first in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("out.parquet");
+        let sink = ParquetSink::new(ParquetSinkConfig::local(
+            target.to_string_lossy().to_string(),
+        ))
+        .await
+        .unwrap();
+        let batch = |first, a, second, b| {
+            RecordBatch::try_from_iter([
+                (first, Arc::new(Int64Array::from(vec![a])) as ArrayRef),
+                (second, Arc::new(Int64Array::from(vec![b])) as ArrayRef),
+            ])
+            .unwrap()
+        };
+        assert_eq!(
+            sink.write_batch_columnar(&batch("left", 11, "right", 22))
+                .await
+                .unwrap(),
+            1
+        );
+        if flush_first {
+            sink.flush().await.unwrap();
+        }
+        let error = sink
+            .write_batch_columnar(&batch("right", 44, "left", 33))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("column names, order and types"),
+            "{error}"
+        );
+        sink.flush().await.unwrap();
+        let batches = read_file(&target).await;
+        assert_eq!(rows_in(&batches), 1);
+        assert_eq!(
+            faucet_core::columnar::record_batch_to_values(&batches[0]).unwrap(),
+            [json!({"left": 11, "right": 22})]
+        );
+    }
+}
+
 #[tokio::test]
 async fn single_file_mode_writes_to_the_exact_fixed_path() {
     // A `.parquet` path with no rollover thresholds is single-file mode:

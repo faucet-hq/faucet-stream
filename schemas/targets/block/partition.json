@@ -28,7 +28,7 @@
             "boolean",
             "null"
           ],
-          "description": "Render the final chunk without an upper bound, so rows appended above\n`to` between planning and execution are still read.\n\nUnset defaults to **`true` when `to` is discovered** and `false` when\nit is a literal: a probed bound is stale the moment it is read, so the\nopen tail is what keeps late rows from being missed. An explicit value\nalways wins, for a range the user knows is closed."
+          "description": "Render the final chunk without an upper bound. Defaults to false.\nA literal upper bound is required when enabled."
         },
         "kind": {
           "type": "string",
