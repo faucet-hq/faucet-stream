@@ -350,6 +350,7 @@ async fn try_acquire_every(
 ) -> Result<Option<LeaseGuard>, LeaseHeld> {
     let key = lease_key(base);
     let lease = RunLease::new(run_id, Utc::now());
+    let deadline = renewal_deadline(lease.expires_at);
     let value = serde_json::to_value(&lease).unwrap_or(Value::Null);
     let mark = HeldMark::new(&key, run_id);
     if force && !store.supports_compare_and_put() {
@@ -357,8 +358,7 @@ async fn try_acquire_every(
             tracing::warn!(key, error = %e, "run lease could not be written");
             return Ok(None);
         }
-        mark.keep();
-        return Ok(Some(spawn_guard(store, key, lease, value, every)));
+        return Ok(finish_take(store, key, lease, value, every, deadline, mark).await);
     }
     for _ in 0..TAKE_ATTEMPTS {
         let current = match store.get(&key).await {
@@ -378,8 +378,7 @@ async fn try_acquire_every(
         }
         match store.compare_and_put(&key, current.as_ref(), &value).await {
             Ok(true) => {
-                mark.keep();
-                return Ok(Some(spawn_guard(store, key, lease, value, every)));
+                return Ok(finish_take(store, key, lease, value, every, deadline, mark).await);
             }
             Ok(false) => continue,
             Err(e) => {
@@ -401,6 +400,23 @@ async fn try_acquire_every(
             Ok(None)
         }
     }
+}
+
+async fn finish_take(
+    store: Arc<dyn StateStore>,
+    key: String,
+    lease: RunLease,
+    value: Value,
+    every: Duration,
+    deadline: tokio::time::Instant,
+    mark: HeldMark,
+) -> Option<LeaseGuard> {
+    if tokio::time::Instant::now() >= deadline || !lease.is_live(Utc::now()) {
+        release_lease(store.as_ref(), &key, &lease).await;
+        return None;
+    }
+    mark.keep();
+    Some(spawn_guard(store, key, lease, value, every))
 }
 
 /// Whether a live lease's holder is gone, so the lease may be taken over
@@ -486,31 +502,39 @@ fn spawn_guard(
 }
 
 async fn release_lease(store: &dyn StateStore, key: &str, acquired: &RunLease) {
-    let current = match store.get(key).await {
-        Ok(Some(v)) => v,
-        Ok(None) => return,
-        Err(e) => {
-            tracing::warn!(key, error = %e, "run lease unreadable at release");
+    for _ in 0..TAKE_ATTEMPTS {
+        let current = match store.get(key).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(key, error = %e, "run lease unreadable at release");
+                return;
+            }
+        };
+        let Some(mut lease) = RunLease::from_value(current.clone()) else {
+            return;
+        };
+        lease.expires_at = acquired.expires_at;
+        if &lease != acquired {
             return;
         }
-    };
-    let Some(mut lease) = RunLease::from_value(current.clone()) else {
-        return;
-    };
-    lease.expires_at = acquired.expires_at;
-    if &lease != acquired {
-        return;
+        let result = if store.supports_compare_and_delete() {
+            store.compare_and_delete(key, &current).await
+        } else {
+            store
+                .compare_and_put(key, Some(&current), &Value::Null)
+                .await
+        };
+        match result {
+            Ok(false) => continue,
+            Ok(true) => return,
+            Err(e) => {
+                tracing::warn!(key, error = %e, "run lease could not be removed");
+                return;
+            }
+        }
     }
-    let result = if store.supports_compare_and_delete() {
-        store.compare_and_delete(key, &current).await
-    } else {
-        store
-            .compare_and_put(key, Some(&current), &Value::Null)
-            .await
-    };
-    if let Err(e) = result {
-        tracing::warn!(key, error = %e, "run lease could not be removed");
-    }
+    tracing::warn!(key, "run lease kept changing during release");
 }
 
 impl LeaseGuard {
@@ -654,6 +678,79 @@ mod tests {
             "run-3"
         );
         next.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_late_acquisition_acknowledgment_never_admits_a_run() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let key = lease_key("p::r");
+        let lease = RunLease::new("late", Utc::now());
+        let mark = HeldMark::new(&key, &lease.run_id);
+        let value = serde_json::to_value(&lease).unwrap();
+        store.put(&key, &value).await.unwrap();
+        assert!(
+            finish_take(
+                Arc::clone(&store),
+                key.clone(),
+                lease,
+                value,
+                RENEW_EVERY,
+                tokio::time::Instant::now(),
+                mark
+            )
+            .await
+            .is_none()
+        );
+        assert!(store.get(&key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn release_rechecks_ownership_after_a_renewal_wins_the_first_comparison() {
+        struct LateRenewal(MemoryStateStore, std::sync::atomic::AtomicBool);
+
+        #[faucet_core::async_trait]
+        impl StateStore for LateRenewal {
+            async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+                self.0.get(key).await
+            }
+
+            async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+                self.0.put(key, value).await
+            }
+
+            async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+                self.0.delete(key).await
+            }
+
+            fn supports_compare_and_delete(&self) -> bool {
+                true
+            }
+
+            async fn compare_and_delete(
+                &self,
+                key: &str,
+                expected: &Value,
+            ) -> Result<bool, FaucetError> {
+                if !self.1.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let mut renewed = RunLease::from_value(expected.clone()).unwrap();
+                    renewed.expires_at += chrono::Duration::seconds(10);
+                    self.0
+                        .put(key, &serde_json::to_value(renewed).unwrap())
+                        .await?;
+                }
+                self.0.compare_and_delete(key, expected).await
+            }
+        }
+
+        let store = LateRenewal(MemoryStateStore::new(), Default::default());
+        let key = lease_key("p::r");
+        let lease = RunLease::new("r", Utc::now());
+        store
+            .put(&key, &serde_json::to_value(&lease).unwrap())
+            .await
+            .unwrap();
+        release_lease(&store, &key, &lease).await;
+        assert!(store.get(&key).await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -2395,6 +2395,13 @@ async fn run_unit(
         None => {
             let run_cancel = cancel.child_token();
             let _watch = markers.stop_on_lease_loss(&run_cancel);
+            let state = match (&markers.store, &lease_lost) {
+                (Some(store), Some(lost)) => Some(Arc::new(LeaseCheckedStateStore {
+                    inner: Arc::clone(store),
+                    lost: lost.clone(),
+                }) as Arc<dyn StateStore>),
+                _ => markers.store.clone(),
+            };
             let result = boxed_run_one_invocation(
                 node,
                 unit.parent_record.as_deref(),
@@ -2407,7 +2414,7 @@ async fn run_unit(
                 overwrite_grouped,
                 run_id.clone(),
                 observers.clone(),
-                markers.store.clone(),
+                state,
             )
             .await;
             match lease_lost.as_ref().filter(|l| l.is_cancelled()) {
@@ -4352,15 +4359,11 @@ async fn build_state_for_node(
             .map(|p| p.display().to_string())
             .unwrap_or_default()
     );
-    let mut map = cache.lock().await;
-    if let Some(store) = map.get(&key) {
-        return Ok(Some(Arc::clone(store)));
-    }
-    let store = build_state_uncached(node, state_path_override).await?;
-    if let Some(store) = &store {
-        map.insert(key, Arc::clone(store));
-    }
-    Ok(store)
+    let cell = cache.lock().await.entry(key).or_default().clone();
+    let store = cell
+        .get_or_try_init(|| build_state_uncached(node, state_path_override))
+        .await?;
+    Ok(store.clone())
 }
 
 async fn build_state_uncached(
@@ -4372,7 +4375,15 @@ async fn build_state_uncached(
         (None, Some(path)) => Ok(Some(state_from_override(path))),
         (Some(spec), Some(path)) => {
             if spec.kind == "file" {
-                Ok(Some(state_from_override(path)))
+                let mut spec = spec.clone();
+                if let Some(config) = spec.config.as_object_mut() {
+                    config.insert(
+                        "path".into(),
+                        serde_json::to_value(path)
+                            .map_err(|e| CliError::Config(format!("invalid --state-path: {e}")))?,
+                    );
+                }
+                Ok(Some(build_state_store(&spec).await?))
             } else {
                 tracing::warn!(
                     state = %spec.kind,
@@ -4454,7 +4465,8 @@ type DlqSinkCache = Arc<Mutex<HashMap<String, Arc<dyn Sink>>>>;
 
 /// State stores shared by every invocation of one `run_expanded`, keyed by
 /// backend kind + config (#789 CLI-99).
-type StateStoreCache = Arc<Mutex<HashMap<String, Arc<dyn StateStore>>>>;
+type StateStoreCell = Arc<tokio::sync::OnceCell<Option<Arc<dyn StateStore>>>>;
+type StateStoreCache = Arc<Mutex<HashMap<String, StateStoreCell>>>;
 
 tokio::task_local! {
     static DLQ_SINKS: DlqSinkCache;
@@ -4876,6 +4888,79 @@ mod xml_body_tests {
 }
 
 // ── Adapter sinks/sources ───────────────────────────────────────────────────
+
+struct LeaseCheckedStateStore {
+    inner: Arc<dyn StateStore>,
+    lost: CancellationToken,
+}
+
+impl LeaseCheckedStateStore {
+    fn check(&self) -> Result<(), FaucetError> {
+        if self.lost.is_cancelled() {
+            return Err(FaucetError::State(
+                "run lease was lost before the state mutation".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl StateStore for LeaseCheckedStateStore {
+    async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+        self.inner.get(key).await
+    }
+
+    async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+        self.check()?;
+        self.inner.put(key, value).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+        self.check()?;
+        self.inner.delete(key).await
+    }
+
+    fn supports_list(&self) -> bool {
+        self.inner.supports_list()
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
+        self.inner.list(prefix).await
+    }
+
+    fn supports_compare_and_put(&self) -> bool {
+        self.inner.supports_compare_and_put()
+    }
+
+    async fn compare_and_put(
+        &self,
+        key: &str,
+        expected: Option<&Value>,
+        value: &Value,
+    ) -> Result<bool, FaucetError> {
+        self.check()?;
+        self.inner.compare_and_put(key, expected, value).await
+    }
+
+    fn supports_compare_and_delete(&self) -> bool {
+        self.inner.supports_compare_and_delete()
+    }
+
+    async fn compare_and_delete(&self, key: &str, expected: &Value) -> Result<bool, FaucetError> {
+        self.check()?;
+        self.inner.compare_and_delete(key, expected).await
+    }
+
+    fn supports_atomic_batch(&self) -> bool {
+        self.inner.supports_atomic_batch()
+    }
+
+    async fn put_batch(&self, entries: &[(String, Value)]) -> Result<(), FaucetError> {
+        self.check()?;
+        self.inner.put_batch(entries).await
+    }
+}
 
 /// Wraps a [`StateStore`] so reads pass through but writes/deletes are dropped.
 ///
@@ -8257,6 +8342,19 @@ matrix:
     }
 
     #[tokio::test]
+    async fn the_state_store_refuses_mutations_after_observed_lease_loss() {
+        let store = LeaseCheckedStateStore {
+            inner: Arc::new(faucet_core::MemoryStateStore::new()),
+            lost: CancellationToken::new(),
+        };
+        store.put("p::r", &json!(1)).await.unwrap();
+        store.lost.cancel();
+        assert!(store.put("p::r", &json!(2)).await.is_err());
+        assert!(store.delete("p::r").await.is_err());
+        assert_eq!(store.get("p::r").await.unwrap(), Some(json!(1)));
+    }
+
+    #[tokio::test]
     async fn read_only_state_store_drops_writes_keeps_reads() {
         // #321 H1: reads pass through; put/delete are dropped so a preview never
         // mutates the durable bookmark.
@@ -8462,6 +8560,35 @@ matrix:
             })
             .await;
         assert!(!Arc::ptr_eq(&m1, &m2));
+    }
+
+    #[tokio::test]
+    async fn state_path_override_preserves_encryption_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original");
+        let override_path = temp.path().join("override");
+        let node = stub_node(Some(crate::config::StateStoreSpec {
+            kind: "file".into(),
+            config: json!({"path": original, "encryption": {"key": "synthetic-test-key"}}),
+        }));
+        let result = build_state_for_node(&node, Some(&override_path)).await;
+        #[cfg(feature = "encryption")]
+        {
+            let store = result.unwrap().unwrap();
+            store
+                .put("p::r", &json!({"bookmark": "private-sample"}))
+                .await
+                .unwrap();
+            let plain = faucet_core::FileStateStore::new(&override_path);
+            assert!(plain.get("p::r").await.is_err());
+            assert_eq!(
+                store.get("p::r").await.unwrap(),
+                Some(json!({"bookmark": "private-sample"}))
+            );
+        }
+        #[cfg(not(feature = "encryption"))]
+        assert!(result.err().unwrap().to_string().contains("encryption"));
+        assert!(!original.exists());
     }
 
     #[tokio::test]
