@@ -19,6 +19,15 @@ Reach for it when you want to pull tables, aggregates, or ad-hoc query results o
 - **Type-aware row decoding** — `FIXED`, `REAL`, `BOOLEAN`, and `VARIANT`/`OBJECT`/`ARRAY` columns are parsed into native JSON shapes (a number inside one that an `f64` cannot hold exactly — beyond the 64-bit integer range or more than ~17 significant digits — is kept as a string of its exact digits); `DATE` → `YYYY-MM-DD`, `TIME` → `HH:MM:SS[.fff…]`, `TIMESTAMP_NTZ` → ISO 8601 without an offset, `TIMESTAMP_LTZ` → UTC ISO 8601 (`…Z`), `TIMESTAMP_TZ` → ISO 8601 with the value's own `+HH:MM` offset (fractional seconds are kept exactly as Snowflake sent them); `BINARY` → standard base64 (the API sends hex; it is decoded and re-encoded, so every source renders bytes alike); everything else (text) passes through as strings. **Full precision is preserved for `NUMBER`/`DECIMAL`/`NUMERIC`:** a fractional column (any `NUMBER(p,s)` with scale `s > 0`, including all monetary/decimal columns) is decoded as a **string** carrying the exact decimal text, since a JSON number is an `f64` and would silently lose precision — matching the BigQuery source's `NUMERIC`/`BIGNUMERIC` handling. Scale-0 (`NUMBER(p,0)`) values are JSON integers, except a value beyond `u64` which is likewise kept as a string.
 - **Shared auth catalog** — OAuth tokens can come from the CLI's top-level `auth:` catalog via `auth: { ref: <name> }`, so many matrix rows hitting one IdP share a single token with single-flight refresh.
 
+## Completeness checks
+
+Each partition must deliver the `rowCount` the response promised for it and the
+total must equal `resultSetMetaData.numRows`; a short result fails the read
+(so an overwrite sink downstream never publishes it). A response with rows but no
+`rowType` is an error, not an empty result. A row whose width differs from the
+column list is refused instead of padded with nulls. Evidence the server does not
+send is not checked. Pre-allocation from a promised count is capped.
+
 ## Installation
 
 ```bash

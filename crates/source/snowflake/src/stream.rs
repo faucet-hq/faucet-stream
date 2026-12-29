@@ -8,7 +8,7 @@
 //! into pages of [`SnowflakeSourceConfig::batch_size`].
 
 use crate::config::SnowflakeSourceConfig;
-use crate::convert::{ColumnMeta, row_into_json, row_to_json};
+use crate::convert::{ColumnMeta, row_to_json, try_row_into_json};
 use async_trait::async_trait;
 use faucet_common_snowflake::{
     CancelOnDrop, SnowflakeAuth, authorization_header, cancel_statement, credential_to_auth,
@@ -58,13 +58,94 @@ struct ResultSetMetadata {
     /// initial response; subsequent entries must be fetched individually.
     #[serde(rename = "partitionInfo", default)]
     partition_info: Vec<PartitionInfo>,
+    /// Rows in the whole result, when the server says.
+    #[serde(rename = "numRows", default)]
+    num_rows: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)] // `rowCount` is informational; we drain partitions until empty.
 struct PartitionInfo {
+    /// Rows this partition holds, when the server says.
     #[serde(rename = "rowCount", default)]
-    row_count: u64,
+    row_count: Option<u64>,
+}
+
+/// Cap on rows pre-allocated from a server-supplied count: a hostile or wrong
+/// count must not allocate. Pure.
+const MAX_PREALLOC_ROWS: usize = 65_536;
+
+/// Evidence that every partition delivered the rows it promised: each
+/// partition's decoded row count equals its `rowCount`, and the total equals
+/// `resultSetMetaData.numRows`. Missing evidence is tolerated; evidence that
+/// disagrees is an error naming both counts. Pure.
+#[derive(Debug)]
+struct PartitionWalk {
+    counts: Vec<Option<u64>>,
+    num_rows: Option<u64>,
+    seen: u64,
+}
+
+impl PartitionWalk {
+    fn new(meta: Option<&ResultSetMetadata>) -> Self {
+        Self {
+            counts: meta
+                .map(|m| m.partition_info.iter().map(|p| p.row_count).collect())
+                .unwrap_or_default(),
+            num_rows: meta.and_then(|m| m.num_rows),
+            seen: 0,
+        }
+    }
+
+    /// Partition `index` delivered `rows` rows.
+    fn partition(&mut self, index: usize, rows: usize) -> Result<(), FaucetError> {
+        if let Some(Some(want)) = self.counts.get(index)
+            && *want != rows as u64
+        {
+            return Err(FaucetError::Source(format!(
+                "Snowflake partition {index} delivered {rows} row(s) but its rowCount is {want}; \
+                 the result is incomplete"
+            )));
+        }
+        self.seen += rows as u64;
+        Ok(())
+    }
+
+    /// Every partition was read: the total must match `numRows`.
+    fn finish(&self) -> Result<(), FaucetError> {
+        if let Some(n) = self.num_rows
+            && n != self.seen
+        {
+            return Err(FaucetError::Source(format!(
+                "Snowflake returned {} row(s) but the result set reports {n}; the result is \
+                 incomplete",
+                self.seen
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the response claims rows (a nonzero count or a total).
+    fn claims_rows(&self) -> bool {
+        self.num_rows.is_some_and(|n| n > 0) || self.counts.iter().any(|c| c.is_some_and(|n| n > 0))
+    }
+
+    /// Rows to pre-allocate for: the promised total, capped.
+    fn prealloc(&self) -> usize {
+        let sum: u64 = self.counts.iter().flatten().sum();
+        (sum as usize).min(MAX_PREALLOC_ROWS)
+    }
+}
+
+/// No column metadata is an empty result only if nothing claims rows.
+fn check_empty_metadata(data_rows: usize, walk: &PartitionWalk) -> Result<(), FaucetError> {
+    if data_rows > 0 || walk.claims_rows() {
+        return Err(FaucetError::Source(
+            "Snowflake: the response carries rows but no column metadata (`rowType`), so the \
+             cells cannot be mapped to columns"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// A source that streams the rows of a Snowflake SQL statement via the SQL
@@ -801,7 +882,9 @@ impl faucet_core::Source for SnowflakeSource {
             .map(|m| m.row_type.clone())
             .unwrap_or_default();
 
+        let mut walk = PartitionWalk::new(initial.result_set_metadata.as_ref());
         if columns.is_empty() {
+            check_empty_metadata(initial.data.as_ref().map_or(0, Vec::len), &walk)?;
             tracing::info!(
                 rows = 0,
                 query = %self.config.query,
@@ -811,12 +894,13 @@ impl faucet_core::Source for SnowflakeSource {
         }
         faucet_core::util::check_unique_columns("Snowflake", columns.iter().map(|c| &c.name))?;
 
-        let mut rows: Vec<Value> = initial
-            .data
-            .unwrap_or_default()
+        let first = initial.data.unwrap_or_default();
+        walk.partition(0, first.len())?;
+        let mut rows: Vec<Value> = first
             .into_iter()
-            .map(|r| row_into_json(r, &columns))
-            .collect();
+            .enumerate()
+            .map(|(i, r)| try_row_into_json(r, &columns, i))
+            .collect::<Result<_, _>>()?;
 
         let partition_count = initial
             .result_set_metadata
@@ -833,11 +917,13 @@ impl faucet_core::Source for SnowflakeSource {
             })?;
             for i in 1..partition_count {
                 let raw = self.fetch_partition(&handle, i).await?;
-                for r in raw {
-                    rows.push(row_into_json(r, &columns));
+                walk.partition(i, raw.len())?;
+                for (j, r) in raw.into_iter().enumerate() {
+                    rows.push(try_row_into_json(r, &columns, j)?);
                 }
             }
         }
+        walk.finish()?;
 
         tracing::info!(
             rows = rows.len(),
@@ -875,9 +961,10 @@ impl faucet_core::Source for SnowflakeSource {
                 .map(|m| m.row_type.clone())
                 .unwrap_or_default();
 
+            let mut walk = PartitionWalk::new(initial.result_set_metadata.as_ref());
             if columns.is_empty() {
-                // Either the query returned no schema or an empty result set
-                // with no metadata. Either way nothing to emit.
+                // No metadata: an empty result only if nothing claims rows.
+                check_empty_metadata(initial.data.as_ref().map_or(0, Vec::len), &walk)?;
                 return;
             }
             faucet_core::util::check_unique_columns("Snowflake", columns.iter().map(|c| &c.name))?;
@@ -890,12 +977,11 @@ impl faucet_core::Source for SnowflakeSource {
 
             let chunk = if batch_size == 0 { usize::MAX } else { batch_size };
             let initial_capacity = if batch_size == 0 {
-                // Sum the row counts across partitions for a tight pre-allocation.
-                initial
-                    .result_set_metadata
-                    .as_ref()
-                    .map(|m| m.partition_info.iter().map(|p| p.row_count as usize).sum())
-                    .unwrap_or(1024)
+                // The promised rows, capped, for a tight pre-allocation.
+                match walk.prealloc() {
+                    0 => 1024,
+                    n => n,
+                }
             } else {
                 batch_size
             };
@@ -904,8 +990,10 @@ impl faucet_core::Source for SnowflakeSource {
             let mut total = 0usize;
 
             // First partition: rows come back in the POST response itself.
-            for raw in initial.data.unwrap_or_default() {
-                buffer.push(row_into_json(raw, &columns));
+            let first = initial.data.unwrap_or_default();
+            walk.partition(0, first.len())?;
+            for (row_index, raw) in first.into_iter().enumerate() {
+                buffer.push(try_row_into_json(raw, &columns, row_index)?);
                 if buffer.len() >= chunk {
                     let page = std::mem::replace(&mut buffer, Vec::with_capacity(initial_capacity));
                     total += page.len();
@@ -934,10 +1022,13 @@ impl faucet_core::Source for SnowflakeSource {
                         async move { self.fetch_partition(&handle, i).await }
                     })
                     .buffered(concurrency);
+                let mut partition_index = 0usize;
                 while let Some(raw) = fetches.next().await {
                     let raw = raw?;
-                    for r in raw {
-                        buffer.push(row_into_json(r, &columns));
+                    partition_index += 1;
+                    walk.partition(partition_index, raw.len())?;
+                    for (row_index, r) in raw.into_iter().enumerate() {
+                        buffer.push(try_row_into_json(r, &columns, row_index)?);
                         if buffer.len() >= chunk {
                             let page = std::mem::replace(
                                 &mut buffer,
@@ -950,6 +1041,7 @@ impl faucet_core::Source for SnowflakeSource {
                 }
             }
 
+            walk.finish()?;
             if !buffer.is_empty() {
                 total += buffer.len();
                 yield StreamPage { records: buffer, bookmark: None };
@@ -984,6 +1076,54 @@ fn order_bindings(
 mod tests {
     use super::*;
     use crate::config::SnowflakeAuth;
+
+    fn meta(counts: &[Option<u64>], num_rows: Option<u64>) -> ResultSetMetadata {
+        ResultSetMetadata {
+            row_type: Vec::new(),
+            partition_info: counts
+                .iter()
+                .map(|&row_count| PartitionInfo { row_count })
+                .collect(),
+            num_rows,
+        }
+    }
+
+    /// R223: each partition must deliver its rowCount and the total must match
+    /// numRows; missing evidence is tolerated.
+    #[test]
+    fn the_partition_walk_checks_counts_and_totals() {
+        let m = meta(&[Some(2), Some(3)], Some(5));
+        let mut w = PartitionWalk::new(Some(&m));
+        w.partition(0, 2).unwrap();
+        w.partition(1, 3).unwrap();
+        w.finish().unwrap();
+        // A short partition, naming both counts.
+        let mut w = PartitionWalk::new(Some(&m));
+        let e = w.partition(0, 1).unwrap_err().to_string();
+        assert!(
+            e.contains("partition 0") && e.contains("1 row") && e.contains("rowCount is 2"),
+            "{e}"
+        );
+        // Right counts, wrong total.
+        let m = meta(&[Some(2)], Some(9));
+        let mut w = PartitionWalk::new(Some(&m));
+        w.partition(0, 2).unwrap();
+        assert!(w.finish().unwrap_err().to_string().contains("reports 9"));
+        // No evidence: nothing to check.
+        let mut w = PartitionWalk::new(None);
+        w.partition(0, 7).unwrap();
+        w.finish().unwrap();
+        // Rows claimed with no column metadata is an error; a truly empty one is not.
+        let claims = PartitionWalk::new(Some(&meta(&[Some(3)], None)));
+        assert!(check_empty_metadata(0, &claims).is_err());
+        assert!(check_empty_metadata(2, &PartitionWalk::new(None)).is_err());
+        assert!(
+            check_empty_metadata(0, &PartitionWalk::new(Some(&meta(&[Some(0)], Some(0))))).is_ok()
+        );
+        // A hostile count cannot allocate.
+        let big = PartitionWalk::new(Some(&meta(&[Some(u64::MAX / 2)], None)));
+        assert_eq!(big.prealloc(), MAX_PREALLOC_ROWS);
+    }
 
     #[test]
     fn a_failed_partition_reads_as_the_sources_error() {

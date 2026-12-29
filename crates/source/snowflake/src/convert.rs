@@ -65,6 +65,24 @@ pub fn row_to_json(row: &[Value], columns: &[ColumnMeta]) -> Value {
     Value::Object(obj)
 }
 
+/// [`row_into_json`] that refuses a row whose width differs from the column
+/// list instead of padding or truncating it (a padded row can mask a cursor
+/// value). The error names the row's position, never a value.
+pub fn try_row_into_json(
+    row: Vec<Value>,
+    columns: &[ColumnMeta],
+    index: usize,
+) -> Result<Value, faucet_core::FaucetError> {
+    if row.len() != columns.len() {
+        return Err(faucet_core::FaucetError::Source(format!(
+            "Snowflake: row {index} has {} cell(s) but the result has {} column(s)",
+            row.len(),
+            columns.len()
+        )));
+    }
+    Ok(row_into_json(row, columns))
+}
+
 /// [`row_to_json`] over an owned row: a text cell's string is moved into the
 /// record instead of copied. The result is the same.
 pub fn row_into_json(row: Vec<Value>, columns: &[ColumnMeta]) -> Value {
@@ -369,6 +387,19 @@ mod tests {
     }
 
     /// A `fixed` column with an explicit (non-zero) decimal scale.
+    #[test]
+    fn a_row_of_the_wrong_width_is_refused() {
+        let cols: Vec<ColumnMeta> = serde_json::from_value(json!([
+            {"name": "a", "type": "text"}, {"name": "b", "type": "text"}
+        ]))
+        .unwrap();
+        assert!(try_row_into_json(vec![json!("x"), json!("y")], &cols, 0).is_ok());
+        for bad in [vec![json!("x")], vec![json!("x"), json!("y"), json!("z")]] {
+            let e = try_row_into_json(bad, &cols, 4).unwrap_err().to_string();
+            assert!(e.contains("row 4") && e.contains("2 column"), "{e}");
+        }
+    }
+
     #[test]
     fn row_into_json_matches_row_to_json() {
         let types = [
