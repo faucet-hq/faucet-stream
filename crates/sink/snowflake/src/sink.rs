@@ -426,6 +426,13 @@ impl SnowflakeDriver {
     fn new(config: SnowflakeSinkConfig) -> Result<Self, FaucetError> {
         faucet_core::validate_batch_size(config.batch_size)?;
         faucet_common_snowflake::validate_account(&config.account)?;
+        // `match_by_column_name` is interpolated into the COPY statement, so it
+        // is one of the three values Snowflake defines (any case), never free text.
+        let mut config = config;
+        if let Some(stage) = config.bulk_load.as_mut() {
+            stage.match_by_column_name =
+                crate::config::normalize_match_by_column_name(&stage.match_by_column_name)?;
+        }
         // `bulk_load` (Arrow columnar COPY) only functions with the `arrow`
         // feature compiled in — reject a config that requests it otherwise so
         // the failure is loud at load time, not a silent row-path fallback.

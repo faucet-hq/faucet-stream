@@ -21,6 +21,14 @@ Reach for it when you want to land records from any faucet-stream source — a R
 - **SQL-injection-safe** — data is bound, never interpolated; all table/schema/database identifiers are quoted.
 - **Preflight probe** — `faucet doctor` runs a read-only `SELECT 1` to confirm credentials and warehouse access without writing rows.
 
+## `bulk_load.match_by_column_name`
+
+The option is interpolated into the `COPY INTO` statement, so it must be one of
+`CASE_SENSITIVE`, `CASE_INSENSITIVE` or `NONE` (any case; normalised to upper
+case); anything else fails at load. Note that with `CASE_SENSITIVE` a Parquet
+field spelled differently from the table's column does not load (it is NULL, and
+the preflight accepts a case-folded match): keep the default `CASE_INSENSITIVE`.
+
 ## Installation
 
 ```bash
