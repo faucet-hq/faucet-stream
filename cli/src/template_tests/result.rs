@@ -16,7 +16,8 @@ pub struct CaseResult {
     /// `explicit` / `combine` / `auto` / `behavioral` / `fixture`.
     pub origin: String,
     pub passed: bool,
-    /// Runs it took: more than `1` only when the case asked for retries.
+    /// Runs it took: more than `1` only when the case asked for retries,
+    /// `0` when the time budget ran out before it started.
     pub attempts: u32,
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,10 +219,10 @@ pub fn render_human(title: &str, outcome: &BundleOutcome) -> String {
     }
     for c in &outcome.cases {
         let mark = if c.passed { "ok  " } else { "FAIL" };
-        let tries = if c.attempts > 1 {
-            format!(" (after {} attempts)", c.attempts)
-        } else {
-            String::new()
+        let tries = match c.attempts {
+            0 => " (never started)".to_string(),
+            1 => String::new(),
+            n => format!(" (after {n} attempts)"),
         };
         let from = if c.source == "bundle" {
             String::new()
