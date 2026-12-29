@@ -496,7 +496,12 @@ mod tests {
 
     #[test]
     fn the_create_disposition_follows_create_table() {
-        let mut cfg = BigQuerySinkConfig::new("p", "d", "t");
+        let mut cfg = BigQuerySinkConfig::new(
+            "p",
+            "d",
+            "t",
+            faucet_common_bigquery::BigQueryCredentials::ApplicationDefault,
+        );
         assert_eq!(create_disposition(&cfg), "CREATE_IF_NEEDED");
         cfg.create_table = false;
         assert_eq!(create_disposition(&cfg), "CREATE_NEVER");

@@ -4044,6 +4044,14 @@ impl faucet_core::driver::ColumnarDriver for BigQueryDriver {
             let rows = faucet_core::record_batch_to_values(batch)?;
             return self.insert_overwrite_page(calls, &rows).await;
         }
+        // `create_table: false` plus a missing table is a typed error here,
+        // not a failed load job (the job itself also carries CREATE_NEVER).
+        if !self.config.create_table && !self.table_exists(calls, &self.config.table_id).await? {
+            return Err(FaucetError::Sink(format!(
+                "BigQuery table {}.{}.{} does not exist and `create_table` is disabled",
+                self.config.project_id, self.config.dataset_id, self.config.table_id
+            )));
+        }
         if self.config.bulk_load.is_some() {
             self.roundtrips.record("load");
             return crate::load::write_columnar_in(
