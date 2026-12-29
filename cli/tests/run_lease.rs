@@ -134,24 +134,37 @@ async fn an_unreadable_child_lease_refuses_writes_even_when_forced() {
     let lease_path = store.path_for(&lease_key);
     std::fs::write(&lease_path, "damaged lease").unwrap();
 
-    for force in [false, true] {
-        let summary = run_expanded(expand(&cfg).unwrap(), opts(force))
-            .await
-            .unwrap();
-        let child = summary
-            .invocations
-            .iter()
-            .find(|row| row.row_id == "child")
-            .unwrap();
-        let error = child.error.as_deref().expect("child lease refusal");
-        assert!(error.contains("could not acquire run lease"), "{error}");
-        assert_eq!(child.records_written, 0);
-        assert!(!dir.path().join("child-1.jsonl").exists());
-        assert_eq!(
-            std::fs::read_to_string(&lease_path).unwrap(),
-            "damaged lease"
-        );
-    }
+    let summary = run_expanded(expand(&cfg).unwrap(), opts(false))
+        .await
+        .unwrap();
+    let child = summary
+        .invocations
+        .iter()
+        .find(|row| row.row_id == "child")
+        .unwrap();
+    let error = child.error.as_deref().expect("child lease refusal");
+    assert!(error.contains("could not acquire run lease"), "{error}");
+    assert_eq!(child.records_written, 0);
+    assert!(!dir.path().join("child-1.jsonl").exists());
+    assert_eq!(
+        std::fs::read_to_string(&lease_path).unwrap(),
+        "damaged lease"
+    );
+
+    let error = run_expanded(expand(&cfg).unwrap(), opts(true))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("durable parent fan-out cannot run with forced lease takeover"),
+        "{error}"
+    );
+    assert!(!dir.path().join("child-1.jsonl").exists());
+    assert_eq!(
+        std::fs::read_to_string(&lease_path).unwrap(),
+        "damaged lease"
+    );
 }
 
 /// A source that never yields: the run it belongs to holds its lease until

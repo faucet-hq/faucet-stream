@@ -1833,6 +1833,18 @@ fn durable_handoff_store(node: &ExpandedNode, opts: &ExecuteOptions) -> bool {
     }
 }
 
+fn handoff_source_refusal(caps: &faucet_core::Capabilities) -> Option<&'static str> {
+    if caps.consumes_destructively() {
+        Some("a source that acknowledges records as it reads")
+    } else if caps.read_side_effects()
+        && caps.replay_guarantee() == faucet_core::ReplayGuarantee::NonDeterministic
+    {
+        Some("a side-effecting source without deterministic replay")
+    } else {
+        None
+    }
+}
+
 fn check_handoff_modes(
     nodes: &HashMap<String, ExpandedNode>,
     children_of: &HashMap<String, Vec<String>>,
@@ -1854,11 +1866,11 @@ fn check_handoff_modes(
             Some("forced lease takeover")
         } else if opts.rollback.as_ref().is_some_and(|spec| spec.enabled) {
             Some("run rollback")
-        } else if crate::registry::source_kind_consumes_destructively(
+        } else if let Some(reason) = handoff_source_refusal(&crate::registry::source_capabilities(
             &node.source.kind,
             &node.source.config,
-        ) {
-            Some("a source that acknowledges records as it reads")
+        )) {
+            Some(reason)
         } else if node.delivery_guarantee
             == faucet_core::DeliveryGuarantee::EffectivelyOnce(
                 faucet_core::EffectivelyOnceMechanism::AtomicWatermark,
@@ -3682,9 +3694,11 @@ async fn run_one_invocation(
         ));
     }
 
-    if held_bookmark.is_some() && source.consumes_destructively() {
+    if held_bookmark.is_some()
+        && let Some(reason) = handoff_source_refusal(&source.capabilities())
+    {
         return Err(CliError::Config(format!(
-            "matrix row '{row_id}': durable parent fan-out cannot run with a source that acknowledges records as it reads"
+            "matrix row '{row_id}': durable parent fan-out cannot run with {reason}"
         )));
     }
 
@@ -5830,6 +5844,24 @@ impl ExecuteOptions {
 #[allow(deprecated)] // the tests drive the 1.x lifecycle hooks directly (RFC 0014)
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn durable_handoff_requires_replay_for_sources_with_read_side_effects() {
+        let plain = faucet_core::Capabilities::plain_source();
+        assert!(super::handoff_source_refusal(&plain).is_none());
+
+        let listener = plain.to_builder().read_side_effects(true).build();
+        assert_eq!(
+            super::handoff_source_refusal(&listener),
+            Some("a side-effecting source without deterministic replay")
+        );
+
+        let destructive = listener.to_builder().consumes_destructively(true).build();
+        assert_eq!(
+            super::handoff_source_refusal(&destructive),
+            Some("a source that acknowledges records as it reads")
+        );
+    }
+
     use super::*;
     use faucet_conformance::forwarding::{
         HookSink, HookSource, assert_sink_forwards_every_hook, assert_source_forwards_every_hook,

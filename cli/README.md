@@ -932,8 +932,10 @@ under at-least-once delivery. The pending value is capped at 16 MiB per parent
 invocation. Keep the state store access-controlled because pending values can
 contain data used by the child rows.
 
-Durable parent fan-out refuses destructive sources, independent sink watermarks,
-overwrite, source sharding, forced lease takeover, and run rollback. Upgrade all
+Durable parent fan-out refuses destructive sources and side-effecting sources
+without deterministic replay, including webhook listeners. It also refuses
+independent sink watermarks, overwrite, source sharding, forced lease takeover,
+and run rollback. Upgrade all
 workers sharing the state store before using durable parent handoff. Dry runs
 and limited samples leave pending handoffs alone.
 
