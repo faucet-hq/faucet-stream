@@ -950,8 +950,13 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
             // with no bookmark and fall back to the skip-on-resume path.
             // A watermark an earlier release stored under the unqualified key is
             // adopted, ignored or refused before either token read below.
+            // Only the watermark mechanism reads or writes a token; a keyed-upsert
+            // run (a source that cannot replay deterministically) never touches
+            // the watermark table, so it never adopts either.
             if self.delivery == crate::idempotency::DeliveryMode::ExactlyOnce
                 && wrapped_sink.supports_idempotent_writes()
+                && wrapped_source.replay_guarantee()
+                    == crate::idempotency::ReplayGuarantee::Deterministic
                 && let Some(key) = state_key.as_ref()
             {
                 crate::idempotency::adopt_legacy_watermark(
@@ -3925,6 +3930,97 @@ mod tests {
         let (bm, seq) =
             crate::idempotency::unwrap_state(&store.get("anchor_key").await.unwrap().unwrap());
         assert_eq!((bm, seq), (Some(json!("after")), 6));
+    }
+
+    /// An idempotent sink that counts the adoption hook calls.
+    struct AdoptionProbeSink {
+        inner: IdempotentMockSink,
+        legacy_reads: std::sync::atomic::AtomicUsize,
+        keyed: bool,
+    }
+    #[async_trait]
+    impl Sink for AdoptionProbeSink {
+        async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+            self.inner.write_batch(records).await
+        }
+        fn supports_idempotent_writes(&self) -> bool {
+            true
+        }
+        fn dedups_by_key(&self) -> bool {
+            self.keyed
+        }
+        async fn write_batch_idempotent(
+            &self,
+            records: &[Value],
+            scope: &str,
+            token: &str,
+        ) -> Result<usize, FaucetError> {
+            self.inner
+                .write_batch_idempotent(records, scope, token)
+                .await
+        }
+        async fn last_committed_token(&self, scope: &str) -> Result<Option<String>, FaucetError> {
+            self.inner.last_committed_token(scope).await
+        }
+        async fn legacy_committed_token(
+            &self,
+            _scope: &str,
+        ) -> Result<Option<String>, FaucetError> {
+            self.legacy_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keyed_upsert_run_never_calls_the_adoption_hooks() {
+        // A source that cannot replay deterministically with a keyed sink is
+        // the keyed-upsert mechanism: no watermark is read or written, so no
+        // token table is created and no legacy row can refuse the run.
+        struct NonReplayable;
+        #[async_trait]
+        impl Source for NonReplayable {
+            async fn fetch_with_context(
+                &self,
+                _c: &std::collections::HashMap<String, Value>,
+            ) -> Result<Vec<Value>, FaucetError> {
+                Ok(vec![json!({"id": 1})])
+            }
+            fn state_key(&self) -> Option<String> {
+                Some("keyed_key".to_string())
+            }
+        }
+        let probe = |keyed| AdoptionProbeSink {
+            inner: IdempotentMockSink::new(),
+            legacy_reads: std::sync::atomic::AtomicUsize::new(0),
+            keyed,
+        };
+        let store: Arc<dyn StateStore> = Arc::new(crate::state::MemoryStateStore::new());
+        let keyed = probe(true);
+        Pipeline::new(&NonReplayable, &keyed)
+            .with_state_store(Arc::clone(&store))
+            .with_delivery(crate::idempotency::DeliveryMode::ExactlyOnce)
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(
+            keyed.legacy_reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a keyed-upsert run must not read the legacy watermark"
+        );
+
+        // Control: the watermark mechanism (deterministic source) does.
+        let source = AnchorRecordingSource {
+            applied: std::sync::Mutex::new(Vec::new()),
+        };
+        let wm = probe(false);
+        Pipeline::new(&source, &wm)
+            .with_state_store(Arc::new(crate::state::MemoryStateStore::new()))
+            .with_delivery(crate::idempotency::DeliveryMode::ExactlyOnce)
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(wm.legacy_reads.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -1860,8 +1860,9 @@ async fn compute_resume(
         let key = crate::state_key::StateKey::invocation(opts.pipeline_name.as_str(), id.as_str())
             .render();
         // A legacy (unqualified) watermark is adopted, ignored or refused first.
-        if let Some(sink) = sink
+        if let (Some(sink), Some(src)) = (sink, source)
             && sink.supports_idempotent_writes()
+            && src.replay_guarantee() == crate::idempotency::ReplayGuarantee::Deterministic
         {
             crate::idempotency::adopt_legacy_watermark(*sink, &key, seq, destination_static)
                 .await?;
