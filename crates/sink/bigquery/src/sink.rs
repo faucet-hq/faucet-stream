@@ -3124,6 +3124,9 @@ impl BigQueryDriver {
 
         let mut outcomes: Vec<faucet_core::RowOutcome> = Vec::with_capacity(records.len());
 
+        // Whether any insertAll request has been answered: an oversized row's
+        // failure outcome is not a sent request.
+        let mut sent_any = false;
         for bounded in chunks {
             let chunk = bounded.items;
             if bounded.oversized {
@@ -3146,7 +3149,7 @@ impl BigQueryDriver {
                 Ok(response) => response,
                 // Nothing has settled yet: the page failed as a whole and the
                 // run's batch policy decides, as before.
-                Err(e) if outcomes.is_empty() => return Err(e),
+                Err(e) if !sent_any => return Err(e),
                 // Earlier chunks were accepted (some rows with their own
                 // `insertErrors`): their outcomes are real and must survive.
                 // This chunk's rows may or may not have been inserted, and the
@@ -3166,6 +3169,8 @@ impl BigQueryDriver {
                     return Ok(outcomes);
                 }
             };
+
+            sent_any = true;
 
             // Build a set of failed row indices → first error message.
             let failed: HashMap<usize, String> = response

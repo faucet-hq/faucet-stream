@@ -27,6 +27,8 @@ row that alone exceeds the limit can never be sent: `write_batch_partial` fails 
 on its own (DLQ-routable) and `write_batch` refuses the page naming the row, before
 any request. The limit is a constant that mirrors the service's own.
 
+With `batch_size: 0` a big page is now sent as several requests. If a later request fails after earlier ones were accepted, `write_batch` fails the page and the retry re-sends the accepted chunks: rows carry no `insertId` unless `insert_id_field` is set, so BigQuery's best-effort dedup only applies with it (set it for key-bearing data). `write_batch_partial` (DLQ) reports the settled chunks truthfully and does not have this window.
+
 ## Installation
 
 ```bash

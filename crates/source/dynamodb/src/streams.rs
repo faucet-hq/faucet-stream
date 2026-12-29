@@ -73,8 +73,6 @@ pub(crate) async fn describe_shards(
     describe_shards_in(&CallContext::new(), client, stream_arn).await
 }
 
-/// Enumerate every shard of a stream (paged `DescribeStream`), each page a
-/// `describe_stream` call through `calls`.
 /// Attempts a shard refresh makes before the run fails.
 const REFRESH_ATTEMPTS: u32 = 3;
 
@@ -103,6 +101,8 @@ pub(crate) async fn refresh_shards(
     }
 }
 
+/// Enumerate every shard of a stream (paged `DescribeStream`), each page a
+/// `describe_stream` call through `calls`.
 pub(crate) async fn describe_shards_in(
     calls: &CallContext,
     client: &StreamsClient,

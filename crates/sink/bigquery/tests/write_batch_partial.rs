@@ -668,3 +668,22 @@ async fn insert_requests_are_cut_by_size_and_oversized_rows_fail_alone() {
     assert!(e.contains("row 1") && e.contains("nothing was sent"), "{e}");
     assert_eq!(server.received_requests().await.unwrap().len(), sent_before);
 }
+
+/// An oversized row's failure outcome is not a sent request: when the next
+/// request fails with nothing accepted yet, the page fails as a whole.
+#[tokio::test]
+async fn an_oversized_first_row_does_not_count_as_a_settled_chunk() {
+    let server = MockServer::start().await;
+    mount_token_endpoint(&server).await;
+    Mock::given(method("POST"))
+        .and(path(insert_path()))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"code": 400, "message": "nope", "status": "INVALID_ARGUMENT"}
+        })))
+        .mount(&server)
+        .await;
+    let (sink, _sa_file) = build_sink(&server, 0).await;
+    let huge = "y".repeat(9 * 1024 * 1024);
+    let records = vec![json!({"id": 1, "name": huge}), json!({"id": 2})];
+    assert!(sink.write_batch_partial(&records).await.is_err());
+}
