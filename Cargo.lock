@@ -5788,6 +5788,7 @@ dependencies = [
  "faucet-common-sql",
  "faucet-conformance",
  "faucet-core",
+ "metrics",
  "schemars 1.2.1",
  "serde",
  "serde_json",

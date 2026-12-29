@@ -469,12 +469,28 @@ fn bind_params(stmt: &Statement<'_>) -> Vec<DuckValue> {
         .collect()
 }
 
+/// Where a blocking write stands relative to the call that awaits it (R243).
+/// The async side abandons a `PENDING` write when its call is cut short
+/// (timeout or cancel); the worker moves to `COMMITTING` immediately before
+/// `COMMIT`, after which the async side waits for the real outcome instead of
+/// reporting a timeout for a page that committed.
+const WRITE_PENDING: u8 = 0;
+const WRITE_COMMITTING: u8 = 1;
+const WRITE_ABANDONED: u8 = 2;
+
+fn abandoned() -> FaucetError {
+    FaucetError::Cancelled {
+        operation: "duckdb write (abandoned before commit)".into(),
+    }
+}
+
 /// Apply the whole batch inside one `BEGIN`/`COMMIT` transaction, re-chunking
 /// into `batch_size` multi-row INSERTs. Any error rolls the transaction back.
 fn write_all_blocking(
     conn: &Arc<Mutex<Connection>>,
     config: &DuckdbSinkConfig,
     records: &[Value],
+    state: &std::sync::atomic::AtomicU8,
 ) -> Result<usize, FaucetError> {
     let guard = conn
         .lock()
@@ -488,7 +504,12 @@ fn write_all_blocking(
 
     let mut attempt = 1;
     loop {
-        match write_transaction(&guard, config, records, chunk) {
+        // A write still waiting for the connection when its call was cut short
+        // must not run once it gets it.
+        if state.load(std::sync::atomic::Ordering::SeqCst) == WRITE_ABANDONED {
+            return Err(abandoned());
+        }
+        match write_transaction(&guard, config, records, chunk, state) {
             Err(e) if attempt < CONFLICT_ATTEMPTS && lost_catalog_race(&e) => {
                 tracing::debug!(attempt, error = %e, "duckdb write lost a catalog race; retrying");
                 pause_after_conflict(attempt);
@@ -505,7 +526,9 @@ fn write_transaction(
     config: &DuckdbSinkConfig,
     records: &[Value],
     chunk: usize,
+    state: &std::sync::atomic::AtomicU8,
 ) -> Result<usize, FaucetError> {
+    use std::sync::atomic::Ordering::SeqCst;
     guard
         .execute_batch("BEGIN TRANSACTION")
         .map_err(|e| FaucetError::Sink(format!("DuckDB begin failed: {e}")))?;
@@ -513,6 +536,9 @@ fn write_transaction(
     let applied = (|| -> Result<usize, FaucetError> {
         let mut total = 0usize;
         for c in records.chunks(chunk) {
+            if state.load(SeqCst) == WRITE_ABANDONED {
+                return Err(abandoned());
+            }
             total += match &config.column_mapping {
                 DuckdbColumnMapping::Json { column } => {
                     insert_json(guard, &config.table_name, column, c)?
@@ -526,6 +552,16 @@ fn write_transaction(
     })();
 
     match applied {
+        // Decide before COMMIT: once this wins the exchange the async side no
+        // longer abandons the write and waits for the real outcome.
+        Ok(_)
+            if state
+                .compare_exchange(WRITE_PENDING, WRITE_COMMITTING, SeqCst, SeqCst)
+                .is_err() =>
+        {
+            let _ = guard.execute_batch("ROLLBACK");
+            Err(abandoned())
+        }
         Ok(total) => match guard.execute_batch("COMMIT") {
             Ok(()) => Ok(total),
             Err(e) => {
@@ -720,21 +756,48 @@ impl DuckdbDriver {
         let conn = self.conn.clone();
         let config = self.config.clone();
         let owned = records.to_vec();
-        let task = tokio::task::spawn_blocking(move || write_all_blocking(&conn, &config, &owned));
-        let n = calls
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(WRITE_PENDING));
+        let worker_state = Arc::clone(&state);
+        let mut task = tokio::task::spawn_blocking(move || {
+            write_all_blocking(&conn, &config, &owned, &worker_state)
+        });
+        let called = calls
             .call_once("write", async {
-                task.await
+                (&mut task)
+                    .await
                     .map_err(|e| FaucetError::Sink(format!("duckdb write task panicked: {e}")))?
             })
-            .await
-            .inspect_err(|e| {
-                if matches!(
-                    e,
-                    FaucetError::Timeout { .. } | FaucetError::Cancelled { .. }
-                ) {
+            .await;
+        let n = match called {
+            Ok(n) => n,
+            Err(e @ (FaucetError::Timeout { .. } | FaucetError::Cancelled { .. })) => {
+                use std::sync::atomic::Ordering::SeqCst;
+                if state
+                    .compare_exchange(WRITE_PENDING, WRITE_ABANDONED, SeqCst, SeqCst)
+                    .is_ok()
+                {
+                    // Not committed and now never to be: stop a running
+                    // statement; a write still queued for the connection sees
+                    // the flag and gives up.
                     self.interrupt.interrupt();
+                    tracing::warn!("duckdb write abandoned before commit");
+                    metrics::counter!("faucet_duckdb_writes_abandoned_total").increment(1);
+                    return Err(e);
                 }
-            })?;
+                // The worker is committing: report what actually happened, so a
+                // timeout is never shown for a page that landed.
+                match tokio::time::timeout(std::time::Duration::from_secs(30), &mut task).await {
+                    Ok(Ok(result)) => result?,
+                    Ok(Err(join)) => {
+                        return Err(FaucetError::Sink(format!(
+                            "duckdb write task panicked: {join}"
+                        )));
+                    }
+                    Err(_) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        };
         tracing::info!(
             table = %self.config.table_name,
             rows = n,
@@ -1051,6 +1114,41 @@ mod tests {
         )
         .await;
         drop(guards);
+    }
+
+    /// R243: a write still queued for the connection when its call timed out
+    /// must not run once it gets it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_queued_behind_the_connection_never_runs_after_its_timeout() {
+        let sink = sink_with_table(
+            "CREATE TABLE t (id BIGINT)",
+            "t",
+            DuckdbColumnMapping::AutoMap,
+        )
+        .await;
+        // The run's deadline ends the second write while it waits on the lock.
+        sink.set_call_context(
+            faucet_core::CallContext::new()
+                .without_retry()
+                .with_deadline(
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(1500),
+                ),
+        );
+        sink.write_batch(&[json!({"id": 0})]).await.unwrap();
+        let conn = Arc::clone(&sink.conn);
+        let held = conn.lock().unwrap();
+        let err = sink.write_batch(&[json!({"id": 1})]).await.unwrap_err();
+        assert!(matches!(err, FaucetError::Timeout { .. }), "{err}");
+        drop(held);
+        // Let the abandoned blocking task acquire the lock and give up.
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            count(&sink, "t"),
+            1,
+            "only the first row: the late write did not run"
+        );
     }
 
     #[test]
