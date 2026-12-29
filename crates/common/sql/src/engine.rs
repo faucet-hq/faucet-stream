@@ -340,6 +340,14 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
 
     // ── planning ────────────────────────────────────────────────────────
 
+    fn ordered_plans<'a>(&self, records: &'a [Value]) -> Vec<WritePlanRef<'a>> {
+        if self.dialect.preserves_key_types() {
+            faucet_core::write_mode::plan_writes_typed_ordered_borrowed(records, &self.write)
+        } else {
+            faucet_core::plan_writes_ordered_borrowed(records, &self.write)
+        }
+    }
+
     /// The page's keyed write groups in page order, failing on the first row
     /// whose key could not be read.
     pub fn plan_keyed(&self, records: &[Value]) -> Result<Vec<WritePlan>, FaucetError> {
@@ -360,10 +368,7 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
                 self.write.write_mode.as_str()
             )));
         }
-        Ok(faucet_core::plan_writes_ordered_borrowed(
-            records,
-            &self.write,
-        ))
+        Ok(self.ordered_plans(records))
     }
 
     /// The page's keyed write groups in page order, plus a per-row failure
@@ -395,10 +400,7 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
                 )
             })
             .collect();
-        (
-            faucet_core::plan_writes_ordered_borrowed(records, &self.write),
-            failed,
-        )
+        (self.ordered_plans(records), failed)
     }
 
     /// The `CREATE TABLE` for a target inferred from `records`, or `None`

@@ -504,6 +504,18 @@ have stored them in (the text, the number it spells, `1` / `0` for `true` /
 cookbook](https://faucet-hq.github.io/faucet-stream/cookbook/rollback/).
 Before-image lookup preserves quoted column names.
 
+SQLite journal keys follow the destination's affinity and unique-key collation.
+In an untyped column, integer `7` and text `'7'` retain separate before-images.
+Equivalent spellings share the first before-image of the run. Later touches
+from another journaled run can block rollback even when that run started
+earlier or the row is now absent.
+
+Upgrade writers sharing the database before creating new journals. Older
+journals can still be rolled back when each entry resolves to one key. SQLite
+refuses ambiguous legacy entries, including under `--force`, and leaves the
+destination and journal intact. A run with a legacy journal cannot add new
+journaled pages after upgrading.
+
 Before-images are exact: REAL values are journaled with 17 significant digits
 and BLOBs as hex, and the restore reads them back from the journal in SQL, so
 neither passes through a rounded text form. The first overwrite of a table that

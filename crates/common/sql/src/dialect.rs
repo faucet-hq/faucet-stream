@@ -106,6 +106,11 @@ pub trait SqlDialect: Send + Sync {
     /// How a record field is compared with a column name.
     fn column_matching(&self) -> ColumnMatching;
 
+    #[doc(hidden)]
+    fn preserves_key_types(&self) -> bool {
+        false
+    }
+
     /// The column type a created or added column of base type `t` gets.
     fn type_name(&self, t: SqlBaseType) -> &'static str;
 
