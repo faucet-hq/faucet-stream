@@ -1139,6 +1139,25 @@ pub trait Sink: Send + Sync {
         Ok(())
     }
 
+    /// The watermark an earlier release stored for `scope` under the
+    /// **unqualified** key, on a sink whose watermark key is now qualified by its
+    /// destination (R321). Default `None` (no qualified key, or no legacy row).
+    /// The pipeline reads it once, before resuming, to decide whether to adopt it
+    /// ([`adopt_legacy_token`](Self::adopt_legacy_token)), refuse the run, or
+    /// ignore it.
+    async fn legacy_committed_token(&self, scope: &str) -> Result<Option<String>, FaucetError> {
+        let _ = scope;
+        Ok(None)
+    }
+
+    /// Copy `legacy_token` into this sink's **qualified** watermark key,
+    /// advance-only (insert when absent, replace only a lower token). The legacy
+    /// row is never deleted, so a rolling downgrade stays safe. Default: no-op.
+    async fn adopt_legacy_token(&self, scope: &str, legacy_token: &str) -> Result<(), FaucetError> {
+        let _ = (scope, legacy_token);
+        Ok(())
+    }
+
     /// Rewind the exactly-once watermark for `scope` to `token` (`None` clears
     /// it), so a rolled-back run's pages are not skipped on the next run.
     /// Default: a typed "unsupported" error.

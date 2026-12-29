@@ -159,6 +159,9 @@ pub struct Pipeline<'a, So: Source + ?Sized, Si: Sink + ?Sized> {
     state_store: Option<Arc<dyn StateStore>>,
     name: Option<String>,
     metric_name: Option<String>,
+    /// Whether the sink destination is static (no run-time tokens or params),
+    /// which is what makes a legacy watermark's owner unambiguous (R321).
+    destination_static: bool,
     row: Option<String>,
     run_id: Option<String>,
     dlq: Option<DlqConfig>,
@@ -281,6 +284,7 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
             state_store: None,
             name: None,
             metric_name: None,
+            destination_static: false,
             row: None,
             run_id: None,
             dlq: None,
@@ -413,6 +417,17 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
     /// envelopes keep the name.
     pub fn with_metric_name(mut self, name: impl Into<String>) -> Self {
         self.metric_name = Some(name.into());
+        self
+    }
+
+    /// Declare the sink destination static: its config holds no run-time tokens
+    /// (`${now.*}`, `${backfill.*}`, parent fields) and no `params:`, so a legacy
+    /// (pre-qualification) watermark one page ahead of the state store can only
+    /// be this destination's own crash-window page. Default `false`
+    /// (conservative: such a watermark then stops the run instead of being
+    /// adopted).
+    pub fn with_destination_static(mut self, is_static: bool) -> Self {
+        self.destination_static = is_static;
         self
     }
 
@@ -933,6 +948,20 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
             // boundaries (which log-positional sources like Kafka cannot
             // promise). Tokens written before bookmarks were embedded parse
             // with no bookmark and fall back to the skip-on-resume path.
+            // A watermark an earlier release stored under the unqualified key is
+            // adopted, ignored or refused before either token read below.
+            if self.delivery == crate::idempotency::DeliveryMode::ExactlyOnce
+                && wrapped_sink.supports_idempotent_writes()
+                && let Some(key) = state_key.as_ref()
+            {
+                crate::idempotency::adopt_legacy_watermark(
+                    &wrapped_sink,
+                    key,
+                    start_seq,
+                    self.destination_static,
+                )
+                .await?;
+            }
             if self.delivery == crate::idempotency::DeliveryMode::ExactlyOnce
                 && wrapped_sink.supports_idempotent_writes()
                 && wrapped_source.replay_guarantee()

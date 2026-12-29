@@ -1069,6 +1069,38 @@ macro_rules! forward_sink {
                 self.$inner.rewind_commit_token(scope, token)
             }
         });
+        $crate::__faucet_forward_filter!(legacy_committed_token [$($skip)*] {
+            fn legacy_committed_token<'life0, 'life1, 'async_trait>(
+                &'life0 self,
+                scope: &'life1 str,
+            ) -> $crate::forward::__forward::Fut<'async_trait, $crate::forward::__forward::Res<::core::option::Option<::std::string::String>>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                Self: 'async_trait,
+            {
+                #[allow(unused_imports)]
+                use $crate::Sink as _;
+                self.$inner.legacy_committed_token(scope)
+            }
+        });
+        $crate::__faucet_forward_filter!(adopt_legacy_token [$($skip)*] {
+            fn adopt_legacy_token<'life0, 'life1, 'life2, 'async_trait>(
+                &'life0 self,
+                scope: &'life1 str,
+                legacy_token: &'life2 str,
+            ) -> $crate::forward::__forward::Fut<'async_trait, $crate::forward::__forward::Res<()>>
+            where
+                'life0: 'async_trait,
+                'life1: 'async_trait,
+                'life2: 'async_trait,
+                Self: 'async_trait,
+            {
+                #[allow(unused_imports)]
+                use $crate::Sink as _;
+                self.$inner.adopt_legacy_token(scope, legacy_token)
+            }
+        });
         $crate::__faucet_forward_filter!(readback_source [$($skip)*] {
             fn readback_source(
                 &self,
@@ -1295,6 +1327,8 @@ macro_rules! __faucet_forward_filter {
     (rollback_run [rollback_run $($rest:ident)*] $item:tt) => {};
     (forget_run [forget_run $($rest:ident)*] $item:tt) => {};
     (rewind_commit_token [rewind_commit_token $($rest:ident)*] $item:tt) => {};
+    (legacy_committed_token [legacy_committed_token $($rest:ident)*] $item:tt) => {};
+    (adopt_legacy_token [adopt_legacy_token $($rest:ident)*] $item:tt) => {};
     (readback_source [readback_source $($rest:ident)*] $item:tt) => {};
     (abort_overwrite [abort_overwrite $($rest:ident)*] $item:tt) => {};
     (complete_run [complete_run $($rest:ident)*] $item:tt) => {};
@@ -1385,6 +1419,8 @@ macro_rules! __faucet_forward_known {
     (@sink [rollback_run $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
     (@sink [forget_run $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
     (@sink [rewind_commit_token $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
+    (@sink [legacy_committed_token $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
+    (@sink [adopt_legacy_token $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
     (@sink [readback_source $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
     (@sink [abort_overwrite $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };
     (@sink [complete_run $($rest:ident)*]) => { $crate::__faucet_forward_known!(@sink [$($rest)*]); };

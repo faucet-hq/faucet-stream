@@ -135,6 +135,40 @@ pub trait CommitTokenDriver: Send + Sync {
         scope: &str,
     ) -> Result<Option<String>, FaucetError>;
 
+    /// What qualifies this destination's watermark key (R321): the stored key is
+    /// `token_store_scope(scope, qualifier)`, so two runs sharing one pipeline
+    /// scope but writing different destinations (a `${now.*}`-templated table)
+    /// never share a watermark. `last_token` / `write_with_token` receive the
+    /// **unqualified** scope and derive the key themselves; data-side uses of
+    /// the scope stay on the raw value. Default `None` (the key is the scope).
+    fn token_qualifier(&self) -> Option<String> {
+        None
+    }
+
+    /// The token an earlier release stored under the unqualified key (including
+    /// any fallback key that release read). Default `None`.
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        let _ = (calls, scope);
+        Ok(None)
+    }
+
+    /// Copy `legacy_token` into the qualified key, advance-only (insert when
+    /// absent, replace only a lower token; tokens are fixed width, so text
+    /// order is sequence order). Default: no-op.
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        let _ = (calls, scope, legacy_token);
+        Ok(())
+    }
+
     /// Write `rows` and record `token` under `scope` atomically: both land or
     /// neither does. Store the token opaquely (it may carry a bookmark).
     async fn write_with_token(
@@ -737,6 +771,20 @@ impl<D: SinkDriver> Sink for DriverSink<D> {
         match self.driver.commit_tokens() {
             Some(c) => c.last_token(&self.calls, scope).await,
             None => Ok(None),
+        }
+    }
+
+    async fn legacy_committed_token(&self, scope: &str) -> Result<Option<String>, FaucetError> {
+        match self.driver.commit_tokens() {
+            Some(c) if c.token_qualifier().is_some() => c.legacy_token(&self.calls, scope).await,
+            _ => Ok(None),
+        }
+    }
+
+    async fn adopt_legacy_token(&self, scope: &str, legacy_token: &str) -> Result<(), FaucetError> {
+        match self.driver.commit_tokens() {
+            Some(c) => c.adopt_token(&self.calls, scope, legacy_token).await,
+            None => Ok(()),
         }
     }
 
