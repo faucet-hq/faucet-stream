@@ -117,10 +117,23 @@ impl Cursor {
 
     /// Record `o` as fired, and forget objects that fell out of the window.
     pub fn commit(&mut self, o: &ListedObject) {
+        self.record(o);
+        self.prune();
+    }
+
+    /// Record `o` as fired without forgetting anything: a poll records every
+    /// object it fired, then calls [`Cursor::prune`] once, so a large batch
+    /// costs one scan of the remembered objects rather than one per object
+    /// (#1168 R428).
+    pub fn record(&mut self, o: &ListedObject) {
         if self.is_newest(o) {
             self.watermark = Some(o.last_modified);
         }
         self.seen.insert(identity(o), o.last_modified);
+    }
+
+    /// Forget fired objects that fell out of the look-back window.
+    pub fn prune(&mut self) {
         if let Some(h) = self.horizon() {
             self.seen.retain(|_, lm| *lm >= h);
         }
@@ -200,8 +213,11 @@ pub struct ObjectArrivalWatcher {
     mode: ArrivalMode,
     poll: Duration,
     cursor: Cursor,
-    /// Whether the stored cursor has been read (once, on the first poll).
+    /// Whether the stored cursor has been read, and a fresh one stored
+    /// (once, before the first fire).
     resumed: bool,
+    /// The last cursor write failed: every poll retries it, an empty one too.
+    unsaved: bool,
     compiled: Arc<super::compiled::CompiledTrigger>,
     /// Limit on the whole poll (`poll_timeout_secs`); `None` = unbounded.
     poll_timeout: Option<Duration>,
@@ -293,6 +309,7 @@ impl ObjectArrivalWatcher {
             poll,
             cursor,
             resumed: false,
+            unsaved: false,
             compiled,
             poll_timeout: None,
             page_timeout: super::watcher::default_poll_timeout(poll),
@@ -325,6 +342,11 @@ impl ObjectArrivalWatcher {
     /// Resume from the cursor a previous process stored, so objects that
     /// arrived while the server was down are still fired (`start_at: now`
     /// applies to the first start only) and fired ones are not fired again.
+    ///
+    /// A fresh cursor is stored before anything fires: until its start floor
+    /// is durable a restart would take a later one and skip the objects that
+    /// arrived in between, so a failed write fails the poll and the next poll
+    /// tries again, keeping the floor taken at construction (#1168 R424).
     async fn resume(&mut self, state: &ServerState) -> Result<(), String> {
         if self.resumed {
             return Ok(());
@@ -336,26 +358,42 @@ impl ObjectArrivalWatcher {
             .map_err(|e| format!("reading the stored cursor: {e}"))?;
         match stored.and_then(|s| serde_json::from_str::<StoredCursor>(&s).ok()) {
             Some(c) if c.bucket == self.bucket && c.prefix == self.prefix => self.cursor.restore(c),
-            _ => self.save(state).await,
+            _ => {
+                if !self.save(state).await {
+                    return Err(
+                        "storing the new cursor failed; nothing fires until its start is durable"
+                            .into(),
+                    );
+                }
+            }
         }
         self.resumed = true;
         Ok(())
     }
 
-    /// Store the cursor. A failure is logged: the cursor is still held in
-    /// memory, and a restart before the next good write re-fires (replay-safe
-    /// through the idempotency keys) rather than skips.
-    async fn save(&self, state: &ServerState) {
+    /// Store the cursor; `false` when the write failed. A failure is logged
+    /// and remembered, so every later poll retries it: the cursor is still
+    /// held in memory, and a restart before the next good write re-fires
+    /// (replay-safe through the idempotency keys) rather than skips.
+    async fn save(&mut self, state: &ServerState) -> bool {
         let stored = self.cursor.to_stored(&self.bucket, self.prefix.as_deref());
         let Ok(text) = serde_json::to_string(&stored) else {
-            return;
+            return false;
         };
-        if let Err(e) = state
+        match state
             .history()
             .meta_put(&cursor_key(&self.name), &text)
             .await
         {
-            tracing::warn!(trigger = %self.name, error = %e, "could not store the object_arrival cursor");
+            Ok(()) => {
+                self.unsaved = false;
+                true
+            }
+            Err(e) => {
+                tracing::warn!(trigger = %self.name, error = %e, "could not store the object_arrival cursor");
+                self.unsaved = true;
+                false
+            }
         }
     }
 
@@ -511,6 +549,9 @@ impl Watcher for ObjectArrivalWatcher {
 
     async fn poll(&mut self, state: &ServerState) -> Result<bool, super::watcher::PollError> {
         self.resume(state).await?;
+        if self.unsaved {
+            self.save(state).await;
+        }
         let mut new = self.list_new().await?;
         if new.is_empty() {
             return Ok(false);
@@ -541,7 +582,7 @@ impl Watcher for ObjectArrivalWatcher {
                     };
                     match enqueue::fire(state, &self.compiled, event, &fired_at).await {
                         outcome if outcome.committed() => {
-                            self.cursor.commit(&o);
+                            self.cursor.record(&o);
                             fired = true;
                         }
                         FireOutcome::Failed(e) | FireOutcome::Refused(e) => {
@@ -551,7 +592,7 @@ impl Watcher for ObjectArrivalWatcher {
                                 error = %e,
                                 "object skipped: its run cannot start"
                             );
-                            self.cursor.commit(&o);
+                            self.cursor.record(&o);
                             problem = Some(format!("object '{}' skipped: {e}", o.key));
                         }
                         FireOutcome::Error(e) => {
@@ -581,7 +622,7 @@ impl Watcher for ObjectArrivalWatcher {
                 match enqueue::fire(state, &self.compiled, event, &fired_at).await {
                     outcome if outcome.committed() => {
                         for o in &new {
-                            self.cursor.commit(o);
+                            self.cursor.record(o);
                         }
                         fired = true;
                     }
@@ -593,7 +634,7 @@ impl Watcher for ObjectArrivalWatcher {
                             "batch skipped: its run cannot start"
                         );
                         for o in &new {
-                            self.cursor.commit(o);
+                            self.cursor.record(o);
                         }
                         problem = Some(format!("batch of {} skipped: {e}", new.len()));
                     }
@@ -603,6 +644,7 @@ impl Watcher for ObjectArrivalWatcher {
             }
         }
         if fired || problem.is_some() {
+            self.cursor.prune();
             self.save(state).await;
         }
         match problem {
@@ -647,6 +689,32 @@ mod cursor_tests {
         }
         // After commit, none are new.
         assert!(c.new_objects(&listing).is_empty());
+    }
+
+    /// Recording a batch and pruning once leaves the cursor exactly as
+    /// committing each object did, including what falls out of the window.
+    #[test]
+    fn recording_a_batch_then_pruning_once_matches_committing_each() {
+        let lookback = Duration::from_secs(1_000);
+        let batch: Vec<ListedObject> = (0..5_000).map(|i| obj(&format!("k{i}"), i)).collect();
+        let mut each = Cursor::starting_beginning().with_lookback(lookback);
+        for o in &batch {
+            each.commit(o);
+        }
+        let mut once = Cursor::starting_beginning().with_lookback(lookback);
+        for o in &batch {
+            once.record(o);
+        }
+        assert_eq!(
+            once.seen.len(),
+            5_000,
+            "nothing is forgotten before the prune"
+        );
+        once.prune();
+        assert_eq!(once.watermark, each.watermark);
+        assert_eq!(once.seen, each.seen);
+        assert_eq!(once.seen.len(), 1_001, "only the look-back window is kept");
+        assert!(once.new_objects(&batch[4_000..]).is_empty());
     }
 
     #[test]
@@ -784,6 +852,123 @@ mod listing_tests {
             xml.push_str("</ListBucketResult>");
             wiremock::ResponseTemplate::new(200).set_body_string(xml)
         }
+    }
+
+    type HErr = crate::serve::history::HistoryError;
+
+    /// A memory history whose settings writes fail while `fail` is set.
+    struct WritesFail {
+        inner: crate::serve::history::memory::MemoryHistory,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl crate::serve::history::RunHistory for WritesFail {
+        async fn claim_idempotency(
+            &self,
+            key: &str,
+            fingerprint: &str,
+            run_id: &str,
+            window: Duration,
+        ) -> Result<crate::serve::history::Claim, HErr> {
+            self.inner
+                .claim_idempotency(key, fingerprint, run_id, window)
+                .await
+        }
+        async fn upsert(&self, rec: &crate::serve::history::RunRecord) -> Result<(), HErr> {
+            self.inner.upsert(rec).await
+        }
+        async fn get(&self, id: &str) -> Result<Option<crate::serve::history::RunRecord>, HErr> {
+            self.inner.get(id).await
+        }
+        async fn list(
+            &self,
+            filter: &crate::serve::history::ListFilter,
+        ) -> Result<crate::serve::history::ListPage, HErr> {
+            self.inner.list(filter).await
+        }
+        async fn delete(&self, id: &str) -> Result<crate::serve::history::DeleteOutcome, HErr> {
+            self.inner.delete(id).await
+        }
+        async fn purge_expired(&self, retain_for: Duration) -> Result<usize, HErr> {
+            self.inner.purge_expired(retain_for).await
+        }
+        async fn recover_orphans(&self) -> Result<usize, HErr> {
+            self.inner.recover_orphans().await
+        }
+        fn degraded(&self) -> bool {
+            false
+        }
+        async fn meta_get(&self, key: &str) -> Result<Option<String>, HErr> {
+            self.inner.meta_get(key).await
+        }
+        async fn meta_put(&self, key: &str, value: &str) -> Result<(), HErr> {
+            if self.fail.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(HErr::Unreachable("connection refused".into()));
+            }
+            self.inner.meta_put(key, value).await
+        }
+    }
+
+    /// The first start's floor must be durable before the watcher counts as
+    /// started: a failed write fails the poll, and the retry stores the floor
+    /// taken at construction, not a later one a restart would take (R424).
+    #[tokio::test]
+    async fn a_new_cursor_is_stored_before_the_watcher_starts() {
+        use crate::serve::history::RunHistory as _;
+        let history = Arc::new(WritesFail {
+            inner: crate::serve::history::memory::MemoryHistory::new(Duration::from_secs(60)),
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let config = crate::serve::test_support::test_config();
+        let state = ServerState::new(
+            &config,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            history.clone(),
+            crate::serve::logs::LogHub::new(),
+            None,
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        let floor = chrono::Utc::now() - chrono::Duration::hours(1);
+        let mut watcher = ObjectArrivalWatcher::new(
+            compiled(),
+            Arc::new(object_store::memory::InMemory::new()),
+            "b".into(),
+            None,
+            ArrivalMode::PerObject,
+            Duration::from_secs(30),
+            StartAt::Now,
+            floor,
+        );
+        let err = watcher.poll(&state).await.unwrap_err();
+        assert!(
+            err.message.contains("storing the new cursor failed"),
+            "{err}"
+        );
+        assert!(!watcher.resumed);
+        assert!(
+            history
+                .meta_get(&cursor_key("drop"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        history
+            .fail
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert!(!watcher.poll(&state).await.unwrap());
+        assert!(watcher.resumed && !watcher.unsaved);
+        let stored: StoredCursor = serde_json::from_str(
+            &history
+                .meta_get(&cursor_key("drop"))
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.floor, Some(floor), "the floor taken at construction");
     }
 
     fn compiled() -> Arc<super::super::compiled::CompiledTrigger> {

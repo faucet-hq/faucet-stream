@@ -306,6 +306,12 @@ fn is_deterministic(e: &crate::serve::error::ServeError) -> bool {
 /// Fold per-tenant outcomes into one: any drop wins (a poller must retry;
 /// the per-tenant keys make the retry replay-safe), then any error, else
 /// the enqueued run ids.
+///
+/// A tenant whose `queue_depth` edge key already started its run has that
+/// crossing: it is not an error of the aggregate, so a transient error of
+/// another tenant is still reported and retried rather than read as "the
+/// edge already fired" (#1168 R425). Only when no tenant failed otherwise
+/// and none started a new run is the aggregate itself "already fired".
 pub fn combine(outcomes: Vec<FireOutcome>) -> FireOutcome {
     if outcomes.len() == 1 {
         return outcomes.into_iter().next().expect("one outcome");
@@ -318,6 +324,7 @@ pub fn combine(outcomes: Vec<FireOutcome>) -> FireOutcome {
     }
     let errors: Vec<String> = outcomes
         .iter()
+        .filter(|o| !o.edge_already_fired())
         .filter_map(|o| match o {
             FireOutcome::Error(e) => Some(e.clone()),
             _ => None,
@@ -326,6 +333,10 @@ pub fn combine(outcomes: Vec<FireOutcome>) -> FireOutcome {
     if !errors.is_empty() {
         return FireOutcome::Error(errors.join("; "));
     }
+    let already_fired = outcomes.iter().find_map(|o| match o {
+        FireOutcome::Error(e) if o.edge_already_fired() => Some(e.clone()),
+        _ => None,
+    });
     let ids: Vec<String> = outcomes
         .into_iter()
         .filter_map(|o| match o {
@@ -333,10 +344,10 @@ pub fn combine(outcomes: Vec<FireOutcome>) -> FireOutcome {
             _ => None,
         })
         .collect();
-    if ids.is_empty() {
-        FireOutcome::Coalesced
-    } else {
-        FireOutcome::Enqueued(ids.join(","))
+    match (ids.is_empty(), already_fired) {
+        (true, Some(e)) => FireOutcome::Error(e),
+        (true, None) => FireOutcome::Coalesced,
+        (false, _) => FireOutcome::Enqueued(ids.join(",")),
     }
 }
 
@@ -667,6 +678,38 @@ mod tests {
             Enqueued(ref ids) if ids == "a,b"
         ));
         assert!(matches!(combine(vec![Coalesced, Coalesced]), Coalesced));
+    }
+
+    /// A tenant that already ran this crossing does not hide another tenant's
+    /// transient error: the aggregate is that error, not "already fired".
+    #[test]
+    fn a_fan_out_retry_is_not_confirmed_by_one_tenant_s_used_edge_key() {
+        use FireOutcome::*;
+        let used = || {
+            Error(format!(
+                "{EDGE_KEY_USED} for a different run, not committing: x"
+            ))
+        };
+        let mixed = combine(vec![used(), Error("history unreachable".into())]);
+        assert!(!mixed.edge_already_fired(), "{mixed:?}");
+        assert!(
+            matches!(&mixed, Error(e) if e == "history unreachable"),
+            "{mixed:?}"
+        );
+        // The order of the tenants does not matter.
+        let mixed = combine(vec![Error("history unreachable".into()), used()]);
+        assert!(
+            matches!(&mixed, Error(e) if e == "history unreachable"),
+            "{mixed:?}"
+        );
+        // Every tenant already has its run: the crossing fired.
+        assert!(combine(vec![used(), used()]).edge_already_fired());
+        assert!(combine(vec![used(), Coalesced]).edge_already_fired());
+        // A tenant that started a new run now makes it a fire.
+        assert!(matches!(
+            combine(vec![used(), Enqueued("r2".into())]),
+            Enqueued(ref ids) if ids == "r2"
+        ));
     }
 
     #[cfg(feature = "templates")]
