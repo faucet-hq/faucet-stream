@@ -293,7 +293,16 @@ impl DataApiClient {
             Effect::Write => calls.call_once("submit", submit()).await?,
             Effect::Read => calls.call("submit", submit).await?,
         };
-        match Box::pin(self.wait(calls, client, &id)).await {
+        // If the caller drops this future while it waits (a cancelled run drops
+        // the stream), the statement is cancelled on a spawned task rather than
+        // left running; every return below disarms it first.
+        let mut guard = {
+            let (c, i) = (client.clone(), id.clone());
+            faucet_core::io::AbandonGuard::new(move || cancel_detached(c, i))
+        };
+        let waited = Box::pin(self.wait(calls, client, &id)).await;
+        guard.disarm();
+        match waited {
             Ok(done) => Ok(done),
             Err(Waited::Finished(e)) => Err(e),
             // The statement may still run: ask the service to cancel it.

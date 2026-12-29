@@ -79,6 +79,37 @@ pub fn fate_of_http(e: &crate::FaucetError) -> OutcomeFate {
     }
 }
 
+/// Runs a cleanup closure when dropped unless [`disarm`](Self::disarm)ed: the
+/// generic form of "cancel the remote statement if this future is dropped while
+/// waiting for it" (a cancelled run drops the stream, so no `await` after the
+/// wait ever runs). The closure must not block: spawn the work on the runtime
+/// (it does nothing outside one).
+pub struct AbandonGuard {
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl AbandonGuard {
+    /// Arm a guard running `cleanup` on drop.
+    pub fn new(cleanup: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            cleanup: Some(Box::new(cleanup)),
+        }
+    }
+
+    /// The remote work finished or was cancelled explicitly: do nothing on drop.
+    pub fn disarm(&mut self) {
+        self.cleanup = None;
+    }
+}
+
+impl Drop for AbandonGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.cleanup.take() {
+            f();
+        }
+    }
+}
+
 /// Count a write whose outcome is unknown
 /// (`faucet_sink_unknown_outcome_total{connector}`).
 pub fn record_unknown_outcome(connector: &'static str) {
@@ -1430,6 +1461,28 @@ mod tests {
         assert_eq!(
             fate_of_http(&FaucetError::Sink("lost".into())),
             OutcomeFate::Unknown
+        );
+    }
+
+    #[test]
+    fn an_abandon_guard_runs_unless_disarmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        drop(AbandonGuard::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let h = hits.clone();
+        let mut g = AbandonGuard::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        });
+        g.disarm();
+        drop(g);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a disarmed guard does nothing"
         );
     }
 }
