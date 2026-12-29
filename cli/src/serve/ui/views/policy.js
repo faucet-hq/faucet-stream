@@ -166,15 +166,22 @@ export function renderPolicy(host, params) {
     if (st.tab === "Refusals" || st.tab.startsWith("Refusals")) loadRefusals();
   }
 
+  let refusalsSeq = 0;
   async function loadRefusals() {
+    // Only the newest request may fill the pane: an older one answering last
+    // would show another filter's refusals under the current one.
+    const mine = ++refusalsSeq;
     const q = new URLSearchParams({ since: new Date(Date.now() - 7 * 86400000).toISOString() });
     if (st.tenant) q.set("tenant", st.tenant);
     if (st.refTenant) q.set("tenant", st.refTenant);
+    let got;
     try {
-      refusals = await api(`/v1/policy/refusals?${q}`);
+      got = await api(`/v1/policy/refusals?${q}`);
     } catch (e) {
-      refusals = { error: e };
+      got = { error: e };
     }
+    if (mine !== refusalsSeq) return;
+    refusals = got;
     render();
   }
 

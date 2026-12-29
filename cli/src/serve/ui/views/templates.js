@@ -154,7 +154,17 @@ export async function renderTemplates(host, params) {
   async function loadDetail(id, force = false) {
     if (C.details.has(id) && !force) return C.details.get(id);
     try {
-      const d = await api(`/v1/templates/${enc(id)}?version=newest`);
+      let d;
+      try {
+        d = await api(`/v1/templates/${enc(id)}?version=newest`);
+      } catch (e) {
+        // `newest` skips deprecated versions, so it resolves to nothing when
+        // every version is retired; open the highest registered version
+        // instead, where an administrator can revive one.
+        const summary = (C.all || []).find((t) => t.id === id);
+        if (!summary || !Number.isInteger(summary.version)) throw e;
+        d = await api(`/v1/templates/${enc(id)}?version=${summary.version}`).catch(() => { throw e; });
+      }
       C.details.set(id, d);
       C.detailErr.delete(id);
       return d;

@@ -68,12 +68,23 @@ export async function renderUsage(host, params) {
   let off = false;
   let gen = 0;
 
+  function dayAfter(day) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return day;
+    const d = new Date(`${day}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) return day;
+    d.setUTCDate(d.getUTCDate() + 1);
+    return d.toISOString().slice(0, 10);
+  }
+  // The API counts at most its listing limit of invocations, newest first.
+  const partialAlert = () => (report && report.truncated ? alert("These totals are partial.", `Only the newest ${fmtInt(report.records || 0)} invocations in this window were counted; older ones are left out. Narrow the dates for exact figures.`, "warn") : "");
   function apiQuery(extra = {}) {
     const p = new URLSearchParams({ by: state.by });
     // Drilling into a pipeline keeps every pipeline in the table, the drilled one selected.
     if (state.pipeline && !(state.by === "pipeline" && !("by" in extra))) p.set("pipeline", state.pipeline);
     if (state.since) p.set("since", state.since);
-    if (state.until) p.set("until", state.until);
+    // The date field is inclusive; the API's `until` is an exclusive instant
+    // (a date means its midnight UTC), so ask for the day after.
+    if (state.until) p.set("until", dayAfter(state.until));
     if (state.tenant) p.set("tenant", state.tenant); else withTenant(p);
     for (const [k, x] of Object.entries(extra)) p.set(k, x);
     return p;
@@ -190,10 +201,10 @@ export async function renderUsage(host, params) {
     const label = (groups().find(([g]) => g === state.by) || [state.by, state.by])[1];
     const drilling = state.by === "pipeline" && state.pipeline;
     const main = card({ icon: "usage", title: drilling ? "All pipelines" : `By ${label.toLowerCase()}`, aside: windowText(), right: "click a column to sort", body: table(state.pipeline), note: NOTE });
-    if (drilling && !(report.rows || []).some((x) => x.key === state.pipeline)) return html`${alert(`No usage for ${state.pipeline} in this window.`, "The name must match a pipeline exactly; pick one below.", "warn")}${statRow()}${main}`;
-    if (state.by === "day") return html`${statRow()}${dayBars(report.rows)}${main}`;
-    if (state.by === "pipeline" && state.pipeline && (report.rows || []).some((x) => x.key === state.pipeline)) return html`${drillCards()}${main}`;
-    return html`${statRow()}${main}`;
+    if (drilling && !(report.rows || []).some((x) => x.key === state.pipeline)) return html`${alert(`No usage for ${state.pipeline} in this window.`, "The name must match a pipeline exactly; pick one below.", "warn")}${partialAlert()}${statRow()}${main}`;
+    if (state.by === "day") return html`${partialAlert()}${statRow()}${dayBars(report.rows)}${main}`;
+    if (state.by === "pipeline" && state.pipeline && (report.rows || []).some((x) => x.key === state.pipeline)) return html`${partialAlert()}${drillCards()}${main}`;
+    return html`${partialAlert()}${statRow()}${main}`;
   }
 
   function urlState() {
@@ -246,7 +257,8 @@ export async function renderUsage(host, params) {
     const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `faucet-usage-by-${state.by}${state.since ? `-${state.since}` : ""}${state.until ? `-${state.until}` : ""}.csv`;
+    // A capped listing exports partial totals; the file name says so.
+    a.download = `faucet-usage-by-${state.by}${state.since ? `-${state.since}` : ""}${state.until ? `-${state.until}` : ""}${report.truncated ? "-partial" : ""}.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }

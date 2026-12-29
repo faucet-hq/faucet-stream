@@ -105,3 +105,49 @@ export function sortedLabels(labels) {
     .map(([k, v]) => [k, String(v), isProvenanceLabel(k)])
     .sort((a, b) => (a[2] - b[2]) || a[0].localeCompare(b[0]));
 }
+
+/** Re-indent JSON `text` the way `JSON.stringify(value, null, indent)` would,
+ *  without turning its values into JavaScript values: a number keeps the
+ *  exact digits it was sent with (a parse and re-serialise rounds integers
+ *  past 2^53). Throws on text that is not JSON. */
+export function prettyJson(text, indent = 2) {
+  JSON.parse(text); // the syntax check; the value itself is not used
+  const pad = (d) => `\n${" ".repeat(d * indent)}`;
+  const ws = (c) => c === " " || c === "\n" || c === "\r" || c === "\t";
+  let out = "";
+  let depth = 0;
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (ws(c)) { i += 1; continue; }
+    if (c === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === "{" || c === "[") {
+      let j = i + 1;
+      while (ws(text[j])) j += 1;
+      if (text[j] === (c === "{" ? "}" : "]")) { out += c + text[j]; i = j + 1; continue; }
+      depth += 1;
+      out += c + pad(depth);
+      i += 1;
+    } else if (c === "}" || c === "]") {
+      depth -= 1;
+      out += pad(depth) + c;
+      i += 1;
+    } else if (c === ",") {
+      out += `,${pad(depth)}`;
+      i += 1;
+    } else if (c === ":") {
+      out += ": ";
+      i += 1;
+    } else {
+      let j = i;
+      while (j < text.length && !ws(text[j]) && !",:{}[]\"".includes(text[j])) j += 1;
+      out += text.slice(i, j);
+      i = j;
+    }
+  }
+  return out;
+}

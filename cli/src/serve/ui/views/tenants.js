@@ -361,8 +361,10 @@ export async function renderTenants(host, params) {
         refreshBadges(true);
       } catch (err) { toast(err.message, "bad"); }
     } else if (f.id === "tn-limits") {
-      const next = {};
-      for (const [k] of LIMITS) { const val = f.elements[k].value.trim(); if (val) next[k] = Number(val); }
+      // The server replaces the whole limits object: keep the limits this
+      // form does not show (schedules, feeds, ingest, storage) as they are.
+      const next = { ...(t.limits || {}) };
+      for (const [k] of LIMITS) { delete next[k]; const val = f.elements[k].value.trim(); if (val) next[k] = Number(val); }
       try {
         await api(`/v1/tenants/${encodeURIComponent(t.id)}`, { method: "PATCH", body: { limits: next } });
         toast("Limits saved", "ok");
