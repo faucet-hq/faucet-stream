@@ -598,7 +598,11 @@ instead — skipping that would let a broken graph pass). No network, no data, n
 sink, which is what makes it cheap enough to run on every change. The
 *behavioural* tier feeds fixture records through the real pipeline via the
 [`faucet test`](/faucet-stream/cookbook/testing/) harness, reusing its matchers rather than
-reimplementing them.
+reimplementing them. A behavioural case's `expect` must assert at least one of
+`records`, `dlq`, `records_written`, `dlq_count` or `error` (an empty `expect`
+would pass any run), and its name must differ from every other case's. A
+fixture for a named row masks with the rules that row's destination applies
+(`applies_to`), as the run does.
 
 **Case origins.** Every case is labelled `explicit`, `combine`, `auto`, or
 `behavioral` in the report, because a red case nobody wrote is otherwise a
@@ -688,8 +692,11 @@ every case runs at a fixed clock (`2000-01-01T00:00:00Z` unless the fixture sets
 `clock:`), and a `secret: true` param only ever gets a placeholder — its default
 is never resolved, and a case that names a value for one fails, saying so. A flaky test is a bug in the test;
 `retries` must be written into the case. Each case has a 60-second limit, a run a
-10-minute budget, and a `tests:` block may be at most 1 MiB; hitting a limit
-records a failure with the reason.
+10-minute budget, and a `tests:` block may be at most 1 MiB — for a registered
+version and a local Hub file alike; hitting a limit records a failure with the
+reason (a case the budget never let start reports 0 attempts). Reports show
+each case's attempts and duration. A required shared suite that runs no case
+fails the bundle rather than appearing in a passing result.
 
 A **deployment** overlay's bundle is structural: naming its `source` and `sink`
 is enough, and the run composes the three and checks the result validates and
@@ -1205,18 +1212,24 @@ tags: [staging]       # assignable channels to point at the pulled version
 | Body unchanged | nothing — re-pulling is free and never inflates the version counter |
 | Unchanged, but `stable` lags the policy (`always`, or a sidecar flipped `launch`) and that version was never launched | `launch` the existing version |
 | Unchanged, but an operator rolled back off it (the launch log already holds it) or the version is retired | nothing — a pull never undoes a rollback; a new body is a new version and is launched as usual |
+| Unchanged, and the sidecar names a channel that is not set at all (an earlier pull failed to assign it, or the sidecar gained it) | `promote` that channel to the version; a channel set on any version is never moved, so an operator's move stays |
+| Unchanged, and the catalog no longer retires a version this origin retired | the version's retirement is lifted (`revive`), then the launch policy applies; a retirement a person placed stays |
 | File removed | `prune: keep` → reported as orphaned; `prune: deprecate` → deprecated |
 | Removed file returns | under `prune: deprecate` the deprecation the origin placed is lifted; a deprecation a person placed is left alone, and nothing is launched into that template until they lift it |
-| Bad id / unparseable body / bad or unreadable sidecar / ambiguous stem / a file that could not be read this pull | skipped and reported — one broken file never blocks the origin, and it still counts as upstream, so `prune: deprecate` never retires it |
+| Bad id / unparseable body / bad or unreadable sidecar / two sidecars for one stem / ambiguous stem / a file that could not be read this pull | skipped and reported — one broken file never blocks the origin, and it still counts as upstream, so `prune: deprecate` never retires it |
 
 A pull **only appends**: nothing is overwritten and nothing is deleted (a delete
 would cascade to the launch log and silently repoint `stable`). Under the default
 `launch: ignore` a pull moves nobody — exactly like a manual `register`;
 `follow` lets the sidecar decide; `always` is GitOps mode, where merging upstream
 is the release. Every register is attributed (`created_by: sync:<origin>`, or the
-principal who called the HTTP endpoint). Pulls of one origin are serialized in a
-process, and a body another pull registered since the plan was made is not
-registered again, so a rollback always has a different version to land on.
+principal who called the HTTP endpoint); a version retirement a catalog asks for
+is recorded as the origin's (`sync:<origin>`), so a later pull can lift it.
+Pulls of one origin are serialized in a process and, across a cluster sharing a
+registry, by a lease the pull renews while it runs; a pull that loses its lease
+stops applying before its next change. A body another pull registered since the
+plan was made is not registered again, so a rollback always has a different
+version to land on.
 
 `${env:…}` / `${file:…}` / `${secret:…}` in the sync file resolve inside each
 value after it is parsed — an environment value can never add keys. A value that

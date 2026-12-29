@@ -69,6 +69,18 @@ pub struct Entry {
     /// The next tick could not be computed (#1111): the entry does not tick
     /// until a reload computes one again.
     compute_error: Option<String>,
+    /// The latest tick a settle skipped (`catch_up: false`), for the durable
+    /// tick record (#1168 R347).
+    skipped_through: Option<DateTime<Utc>>,
+    /// The tick a settle chose to run as the catch-up, until its outcome is
+    /// final (#1168 R349).
+    catching_up: Option<DateTime<Utc>>,
+    /// A paused entry has written its paused tick record (#1168 R348).
+    pause_recorded: bool,
+    /// The due tick is held by `overlap: queue` for an earlier run. It is
+    /// pending, not stale, so a later occurrence falling due does not settle
+    /// it away; it fires once the earlier run ends.
+    waiting: bool,
 }
 
 /// What identifies a definition: a change rebuilds the entry.
@@ -101,6 +113,10 @@ impl Entry {
             noted_tzdata_hold: None,
             period: None,
             compute_error: None,
+            skipped_through: None,
+            catching_up: None,
+            pause_recorded: false,
+            waiting: false,
         };
         entry.next = entry.next_of(now);
         entry
@@ -214,12 +230,17 @@ impl Entry {
         now: DateTime<Utc>,
         why: &str,
     ) -> MissedRange {
+        self.waiting = false;
         let more = if missed >= MAX_SCAN { "at least " } else { "" };
         let skipped = if self.spec.catch_up {
             self.next = Some(latest);
+            self.catching_up = Some(latest);
+            self.skipped_through = None;
             format!("running the latest ({latest}) once")
         } else {
             self.next = self.next_of(now);
+            self.catching_up = None;
+            self.skipped_through = Some(latest);
             "catch_up is off, skipping them".to_string()
         };
         let never_ran = missed - u64::from(self.spec.catch_up);
@@ -239,6 +260,7 @@ impl Entry {
     fn advance(&mut self, fired: DateTime<Utc>, now: DateTime<Utc>) -> Option<MissedRange> {
         self.retry_at = None;
         self.attempts = 0;
+        self.waiting = false;
         match self.latest_due(fired, now) {
             (Some(latest), missed) if missed > 1 => {
                 Some(self.settle_missed(fired, latest, missed, now, "while the server was behind"))
@@ -278,6 +300,29 @@ impl Entry {
         ))
     }
 
+    /// The due tick, when later occurrences have also fallen due (the server
+    /// fell behind, e.g. a slow step): settle them before anything fires, so
+    /// a stale tick never runs ahead of the collapse and `catch_up: false`
+    /// never runs one (#1168 R346). Schedules tick at most every five
+    /// minutes, so a later occurrence already due is not dispatch latency.
+    fn settle_behind(&mut self, now: DateTime<Utc>) -> Option<MissedRange> {
+        if self.waiting {
+            return None;
+        }
+        let tick = self.due(now)?;
+        let (latest, later) = self.latest_due(tick, now);
+        let latest = latest.filter(|_| later > 0)?;
+        self.retry_at = None;
+        self.attempts = 0;
+        Some(self.settle_missed(
+            tick - chrono::Duration::seconds(1),
+            latest,
+            later + 1,
+            now,
+            "while the server was behind",
+        ))
+    }
+
     /// Back off before retrying the same tick.
     fn back_off(&mut self, now: DateTime<Utc>) {
         self.attempts += 1;
@@ -296,6 +341,20 @@ impl Entry {
         let Some(last) = status::read_tick(history, &self.spec.name).await? else {
             return Ok(None);
         };
+        // Paused since its last tick: the pause is not downtime (#1168 R348).
+        // Record the unpause now, so a restart before the first tick counts
+        // downtime from here rather than reading the record as still paused.
+        if last.paused {
+            status::reset_tick(
+                history,
+                &self.spec.name,
+                &self.spec.cron,
+                &self.spec.timezone,
+                now,
+            )
+            .await;
+            return Ok(None);
+        }
         if last.cron != self.spec.cron || last.timezone != self.spec.timezone {
             return Ok(None);
         }
@@ -316,6 +375,7 @@ impl Entry {
             cron: self.spec.cron.clone(),
             timezone: self.spec.timezone.clone(),
             tick,
+            paused: false,
         }
     }
 }
@@ -401,7 +461,13 @@ impl Scheduler {
         let due: Vec<&String> = self
             .entries
             .iter()
-            .filter(|(_, e)| !e.spec.paused && (e.due(now).is_some() || !e.resumed))
+            .filter(|(_, e)| {
+                if e.spec.paused {
+                    !e.pause_recorded && e.retry_at.is_none_or(|r| r <= now)
+                } else {
+                    e.due(now).is_some() || !e.resumed
+                }
+            })
             .map(|(n, _)| n)
             .collect();
         let split = match &self.last_started {
@@ -575,12 +641,12 @@ async fn hold_for_tzdata(
                 )),
             )
             .await;
-            if let Some(range) = entry.advance(tick, now)
-                && let Err(e) =
-                    status::update(&*history, &name, |d| d.add_missed(range.clone())).await
-            {
-                tracing::warn!(schedule = %name, error = %e, "could not record missed ticks");
+            // A peer ran it: a catch-up chosen for this tick did run.
+            if entry.catching_up == Some(tick) {
+                entry.catching_up = None;
             }
+            let range = entry.advance(tick, now);
+            record_settled(&*history, entry, range).await;
             TzdataStep::Done
         }
         super::tzdata::Decision::Hold { until } => {
@@ -631,9 +697,66 @@ async fn record_late(
     }
 }
 
+/// Record a settled range of missed ticks and, when the settle skipped them,
+/// move the durable tick record past them so a restart neither counts nor
+/// runs them again (#1168 R347).
+async fn record_settled(history: &dyn RunHistory, entry: &mut Entry, range: Option<MissedRange>) {
+    let name = entry.spec.name.clone();
+    if let Some(range) = range
+        && let Err(e) = status::update(history, &name, |d| d.add_missed(range.clone())).await
+    {
+        tracing::warn!(schedule = %name, error = %e, "could not record missed ticks");
+    }
+    if let Some(skipped) = entry.skipped_through.take() {
+        status::record_tick(history, &name, &entry.last_tick(skipped)).await;
+    }
+}
+
+/// The catch-up tick did not start: it is missed too, in the metric and in
+/// the range that chose it (#1168 R349).
+async fn catch_up_missed(history: &dyn RunHistory, name: &str, tick: DateTime<Utc>) {
+    metrics::missed(name, 1);
+    if let Err(e) = status::update(history, name, |d| d.catch_up_missed(tick)).await {
+        tracing::warn!(schedule = %name, error = %e, "could not record a missed catch-up tick");
+    }
+}
+
+/// Settle the catch-up chosen for `tick`, now that its outcome is final.
+async fn settle_catch_up(
+    history: &dyn RunHistory,
+    entry: &mut Entry,
+    tick: DateTime<Utc>,
+    started: bool,
+) {
+    if entry.catching_up == Some(tick) {
+        entry.catching_up = None;
+        if !started {
+            catch_up_missed(history, &entry.spec.name, tick).await;
+        }
+    }
+}
+
 /// Fire `entry`'s due tick (if any) and fold the outcome in.
 pub async fn step(state: &ServerState, entry: &mut Entry, now: DateTime<Utc>) {
     let history = state.history();
+    if entry.spec.paused {
+        // A paused schedule runs nothing; it records once that it is paused,
+        // so a restart does not read the pause as downtime (#1168 R348).
+        if !entry.pause_recorded && !history.degraded() {
+            entry.pause_recorded = status::mark_paused(
+                &*history,
+                &entry.spec.name,
+                &entry.spec.cron,
+                &entry.spec.timezone,
+                now,
+            )
+            .await;
+            if !entry.pause_recorded {
+                entry.back_off(now);
+            }
+        }
+        return;
+    }
     if history.degraded() {
         if !entry.resumed || entry.due(now).is_some() {
             hold(entry, now);
@@ -644,14 +767,7 @@ pub async fn step(state: &ServerState, entry: &mut Entry, now: DateTime<Utc>) {
         match entry.resume_from(&*history, now).await {
             Ok(missed) => {
                 entry.resumed = true;
-                if let Some(range) = missed {
-                    let name = entry.spec.name.clone();
-                    if let Err(e) =
-                        status::update(&*history, &name, |d| d.add_missed(range.clone())).await
-                    {
-                        tracing::warn!(schedule = %name, error = %e, "could not record missed ticks");
-                    }
-                }
+                record_settled(&*history, entry, missed).await;
             }
             Err(_) if history.degraded() => {
                 hold(entry, now);
@@ -668,12 +784,10 @@ pub async fn step(state: &ServerState, entry: &mut Entry, now: DateTime<Utc>) {
     if entry.due(now).is_none() {
         return;
     }
-    if let Some(range) = entry.settle_held(now) {
-        let name = entry.spec.name.clone();
-        if let Err(e) = status::update(&*history, &name, |d| d.add_missed(range.clone())).await {
-            tracing::warn!(schedule = %name, error = %e, "could not record missed ticks");
-        }
-    }
+    let held = entry.settle_held(now);
+    record_settled(&*history, entry, held).await;
+    let behind = entry.settle_behind(now);
+    record_settled(&*history, entry, behind).await;
     let Some(tick) = entry.due(now) else {
         return;
     };
@@ -692,11 +806,9 @@ pub async fn step(state: &ServerState, entry: &mut Entry, now: DateTime<Utc>) {
         status::record_tick(&*history, &name, &entry.last_tick(tick)).await;
         status::record(&*history, &name, tick, Outcome::NeedsApproval(why)).await;
         entry.noted_tzdata_hold = None;
-        if let Some(range) = entry.advance(tick, now)
-            && let Err(e) = status::update(&*history, &name, |d| d.add_missed(range.clone())).await
-        {
-            tracing::warn!(schedule = %name, error = %e, "could not record missed ticks");
-        }
+        settle_catch_up(&*history, entry, tick, false).await;
+        let range = entry.advance(tick, now);
+        record_settled(&*history, entry, range).await;
         return;
     }
     let late = match hold_for_tzdata(state, entry, tick, now).await {
@@ -735,6 +847,7 @@ pub async fn step(state: &ServerState, entry: &mut Entry, now: DateTime<Utc>) {
             // `overlap: queue`: hold the tick and look again shortly.
             tracing::debug!(schedule = %name, %tick, reason = %why, "tick held for an earlier run");
             entry.retry_at = Some(now + chrono::Duration::from_std(WAIT_POLL).unwrap_or_default());
+            entry.waiting = true;
             status::record_with_targets(&*history, &name, tick, outcome, &targets).await;
             return;
         }
@@ -759,13 +872,11 @@ pub async fn step(state: &ServerState, entry: &mut Entry, now: DateTime<Utc>) {
     if late && !matches!(outcome, Outcome::Retrying(_) | Outcome::Waiting(_)) {
         record_late(&*history, &name, tick, now).await;
     }
+    settle_catch_up(&*history, entry, tick, matches!(outcome, Outcome::Started)).await;
     status::record_tick(&*history, &name, &entry.last_tick(tick)).await;
     status::record_with_targets(&*history, &name, tick, outcome, &targets).await;
-    if let Some(range) = entry.advance(tick, now)
-        && let Err(e) = status::update(&*history, &name, |d| d.add_missed(range.clone())).await
-    {
-        tracing::warn!(schedule = %name, error = %e, "could not record missed ticks");
-    }
+    let range = entry.advance(tick, now);
+    record_settled(&*history, entry, range).await;
 }
 
 /// The longest one schedule's step may take before it is cut off and its
@@ -780,10 +891,19 @@ enum Stepped {
 }
 
 /// Step one entry on its own task, bounded by `limit`.
-async fn step_task(state: ServerState, mut entry: Entry, limit: Duration) -> (String, Stepped) {
+async fn step_task(state: ServerState, entry: Entry, limit: Duration) -> (String, Stepped) {
+    step_task_at(state, entry, limit, Utc::now()).await
+}
+
+/// [`step_task`] at a given instant, so a test can hold the clock.
+async fn step_task_at(
+    state: ServerState,
+    mut entry: Entry,
+    limit: Duration,
+    now: DateTime<Utc>,
+) -> (String, Stepped) {
     use futures::FutureExt as _;
     let name = entry.spec.name.clone();
-    let now = Utc::now();
     let stepped = tokio::time::timeout(
         limit,
         std::panic::AssertUnwindSafe(step(&state, &mut entry, now)).catch_unwind(),
@@ -1341,7 +1461,12 @@ mod tests {
             #[cfg(feature = "triggers")]
             crate::serve::triggers::health::TriggersHandle::empty(),
         );
-        let (_, stepped) = step_task(hung, e, Duration::from_millis(20)).await;
+        // Just after the hold's poll (TZDATA_POLL), still before the next
+        // occurrence. On the wall clock every later occurrence would be due
+        // too and the step would settle them (#1168 R346) instead of hanging
+        // in the tzdata check this test is about.
+        let polled = tick + chrono::Duration::seconds(45);
+        let (_, stepped) = step_task_at(hung, e, Duration::from_millis(20), polled).await;
         let Stepped::TimedOut(mut e) = stepped else {
             panic!("the step should time out");
         };
@@ -1564,9 +1689,163 @@ mod tests {
         e.resumed = true;
         step(&state, &mut e, at("2026-09-26T14:30:00Z")).await;
         let st = status::read(&*state.history(), "nightly").await;
-        assert_eq!(st.last_outcome.as_deref(), Some("needs_approval"));
+        // With catch_up off the stale ticks are skipped before any is tried
+        // (#1168 R346), so none reaches the approval check.
+        assert_eq!(st.last_outcome, None);
         assert_eq!(st.missed.len(), 1, "{:?}", st.missed);
         assert!(st.missed_since(at("2026-09-26T00:00:00Z")) >= 2);
+        assert_eq!(e.next, Some(at("2026-09-26T15:00:00Z")));
+    }
+
+    /// A tick `overlap: queue` holds for an earlier run is pending, not
+    /// stale: the next occurrence falling due does not settle it away, so it
+    /// still fires when the earlier run ends.
+    #[test]
+    fn a_queued_tick_survives_the_next_occurrence_falling_due() {
+        let mut e = entry_with("0 * * * *", false, at("2026-09-26T10:30:00Z"));
+        let now = at("2026-09-26T12:10:00Z");
+        assert_eq!(e.due(now), Some(at("2026-09-26T11:00:00Z")));
+        e.waiting = true;
+        assert!(e.settle_behind(now).is_none());
+        assert_eq!(e.due(now), Some(at("2026-09-26T11:00:00Z")));
+        assert_eq!(e.skipped_through, None);
+
+        // Once the held tick fires, the entry moves on and stops waiting.
+        e.advance(at("2026-09-26T11:00:00Z"), now);
+        assert!(!e.waiting);
+    }
+
+    /// A step that finds later occurrences already due settles them before
+    /// firing: the latest runs once with catch_up, nothing runs without it
+    /// (#1168 R346).
+    #[test]
+    fn a_late_step_settles_the_backlog_before_firing() {
+        let mut e = entry("0 * * * *", at("2026-09-26T10:30:00Z"));
+        let now = at("2026-09-26T14:30:00Z");
+        assert_eq!(e.due(now), Some(at("2026-09-26T11:00:00Z")));
+        let range = e.settle_behind(now).unwrap();
+        assert_eq!(
+            (range.from, range.to, range.count, range.caught_up),
+            (
+                at("2026-09-26T11:00:00Z"),
+                at("2026-09-26T14:00:00Z"),
+                4,
+                true
+            )
+        );
+        assert_eq!(e.due(now), Some(at("2026-09-26T14:00:00Z")));
+        assert_eq!(e.catching_up, Some(at("2026-09-26T14:00:00Z")));
+        assert!(e.settle_behind(now).is_none(), "nothing later is due now");
+
+        let mut off = entry_with("0 * * * *", false, at("2026-09-26T10:30:00Z"));
+        let range = off.settle_behind(now).unwrap();
+        assert!(!range.caught_up);
+        assert_eq!(off.due(now), None);
+        assert_eq!(off.skipped_through, Some(at("2026-09-26T14:00:00Z")));
+        // One due tick with nothing after it is just late: it fires.
+        let mut late = entry("0 * * * *", at("2026-09-26T10:30:00Z"));
+        assert!(late.settle_behind(at("2026-09-26T11:20:00Z")).is_none());
+    }
+
+    /// The stale tick is never fired: a late step tries the latest only, and
+    /// a catch-up that does not start counts as missed (#1168 R346, R349).
+    #[tokio::test]
+    async fn a_late_step_fires_the_latest_tick_and_counts_a_catch_up_that_did_not_start() {
+        let state = crate::serve::test_support::test_state();
+        let labels = BTreeMap::from([(fire::LABEL_SCHEDULE.to_string(), "nightly".to_string())]);
+        let earlier = crate::serve::history::RunRecord::queued(
+            "earlier".into(),
+            None,
+            labels,
+            None,
+            Utc::now(),
+        );
+        state.history().upsert(&earlier).await.unwrap();
+        let mut e = overlapping("skip");
+        step(&state, &mut e, at("2026-09-26T14:30:00Z")).await;
+        let st = status::read(&*state.history(), "nightly").await;
+        assert_eq!(st.last_tick, Some(at("2026-09-26T14:00:00Z")), "{st:?}");
+        assert_eq!(st.last_outcome.as_deref(), Some("skipped"));
+        assert_eq!(st.missed.len(), 1);
+        assert!(!st.missed[0].caught_up, "the catch-up was skipped");
+        assert_eq!(st.missed_since(at("2026-09-26T00:00:00Z")), 4);
+        assert_eq!(e.catching_up, None);
+        assert_eq!(e.next, Some(at("2026-09-26T15:00:00Z")));
+    }
+
+    /// Ticks skipped with catch_up off move the durable tick record past
+    /// them, so a restart neither counts them again nor, with catch_up turned
+    /// on meanwhile, runs one (#1168 R347).
+    #[tokio::test]
+    async fn skipped_ticks_are_not_found_again_after_a_restart() {
+        let state = crate::serve::test_support::test_state();
+        let h = state.history();
+        let old = entry("0 * * * *", at("2026-09-26T10:30:00Z"));
+        status::record_tick(&*h, "nightly", &old.last_tick(at("2026-09-26T11:00:00Z"))).await;
+        let now = at("2026-09-26T15:30:00Z");
+        let mut off = entry_with("0 * * * *", false, now);
+        step(&state, &mut off, now).await;
+        assert!(off.resumed);
+        assert_eq!(
+            status::read_tick(&*h, "nightly")
+                .await
+                .unwrap()
+                .unwrap()
+                .tick,
+            at("2026-09-26T15:00:00Z")
+        );
+        let restart = at("2026-09-26T15:40:00Z");
+        let mut on = entry("0 * * * *", restart);
+        assert!(on.resume_from(&*h, restart).await.unwrap().is_none());
+        assert_eq!(on.next, Some(at("2026-09-26T16:00:00Z")));
+    }
+
+    /// A paused schedule records once that it is paused; a restart with it
+    /// unpaused starts from now instead of running a tick from the pause
+    /// (#1168 R348).
+    #[tokio::test]
+    async fn a_paused_interval_is_not_read_as_downtime() {
+        let state = crate::serve::test_support::test_state();
+        let h = state.history();
+        let old = entry("0 * * * *", at("2026-09-26T10:30:00Z"));
+        status::record_tick(&*h, "nightly", &old.last_tick(at("2026-09-26T11:00:00Z"))).await;
+        let paused_at = at("2026-09-26T11:30:00Z");
+        let mut paused = entry("0 * * * *", paused_at);
+        paused.spec.paused = true;
+        let mut s = Scheduler::default();
+        s.entries.insert("nightly".into(), paused);
+        assert_eq!(s.due_in_turn(paused_at), vec!["nightly".to_string()]);
+        let mut paused = s.take("nightly").unwrap();
+        step(&state, &mut paused, paused_at).await;
+        assert!(paused.pause_recorded && !paused.resumed);
+        assert!(
+            status::read_tick(&*h, "nightly")
+                .await
+                .unwrap()
+                .unwrap()
+                .paused
+        );
+        s.finish("nightly", Some(paused));
+        assert!(s.due_in_turn(at("2026-09-26T13:00:00Z")).is_empty());
+
+        let now = at("2026-09-26T15:30:00Z");
+        let mut back = entry("0 * * * *", now);
+        assert!(back.resume_from(&*h, now).await.unwrap().is_none());
+        assert_eq!(back.next, Some(at("2026-09-26T16:00:00Z")));
+        assert!(status::read(&*h, "nightly").await.missed.is_empty());
+
+        // The unpause is recorded, so a restart before the first tick counts
+        // the downtime since then as missed.
+        let unpaused = status::read_tick(&*h, "nightly").await.unwrap().unwrap();
+        assert!(!unpaused.paused);
+        assert_eq!(unpaused.tick, now);
+        let later = at("2026-09-26T18:30:00Z");
+        let mut again = entry("0 * * * *", later);
+        let range = again.resume_from(&*h, later).await.unwrap().unwrap();
+        assert_eq!(
+            (range.from, range.to, range.count),
+            (at("2026-09-26T16:00:00Z"), at("2026-09-26T18:00:00Z"), 3)
+        );
     }
 
     #[test]
@@ -1895,8 +2174,15 @@ mod tests {
             .find(|m| m.reason == "while the run history was unreachable")
             .expect("the outage's ticks are recorded");
         assert_eq!(outage.count, 5);
-        assert!(outage.caught_up);
-        assert!(st.last_outcome.is_some(), "the latest tick fired");
+        // The latest tick was tried as the catch-up, but template `t` is not
+        // registered here, so it failed to start: the range is not caught up
+        // (#1168 R349). This used to assert `caught_up`, which was the defect.
+        assert_eq!(
+            st.last_outcome.as_deref(),
+            Some("failed"),
+            "the latest tick was tried"
+        );
+        assert!(!outage.caught_up);
     }
 
     #[tokio::test]

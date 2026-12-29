@@ -57,7 +57,7 @@ export async function renderOverview(host, params) {
       api(`/v1/overview?${new URLSearchParams({ ...Object.fromEntries(t), since: range, bucket: range === "24h" ? "hour" : "day" })}`).catch((e) => (e.status === 404 ? null : Promise.reject(e))),
       otherOverview(t, other),
       safe(api(`/v1/runs?${withTenant(new URLSearchParams({ status: ACTIVE, limit: "6" }))}`)),
-      safe(api(`/v1/runs?${withTenant(new URLSearchParams({ status: "failed", since: runSince, limit: "5" }))}`)),
+      safe(api(`/v1/runs?${withTenant(new URLSearchParams({ status: "failed", since: runSince, limit: "5", counts: "true" }))}`)),
       safe(api(`/v1/runs?${withTenant(new URLSearchParams({ limit: "1", counts: "true" }))}`)),
       safe(api(`/v1/changes?${withTenant(new URLSearchParams({ limit: "3" }))}`)),
       safe(api("/v1/templates")),
@@ -104,6 +104,8 @@ export async function renderOverview(host, params) {
   function attentionItems() {
     const out = [];
     const ov = data.ov;
+    // A request that failed is said so, never shown as an empty queue.
+    if (data.failed === null) out.push({ tone: "warn", what: "Couldn’t load the failed runs; retried on the next refresh", where: "run", at: null, go: btn("Runs", { cls: "sm", href: href.runs({ status: "failed" }) }) });
     for (const r of (data.failed && data.failed.runs) || []) {
       out.push({ tone: "bad", what: html`${lnk(runTitle(r), href.run(r.run_id))} failed · ${clip(errorCode(r), 40)}`, where: "run", at: r.finished_at || r.submitted_at, go: btn("Open", { cls: "sm", href: href.run(r.run_id) }) });
     }
@@ -127,15 +129,33 @@ export async function renderOverview(host, params) {
     const rank = { bad: 0, warn: 1 };
     return out.sort((x, y) => rank[x.tone] - rank[y.tone] || Date.parse(y.at || 0) - Date.parse(x.at || 0));
   }
+  /** How many things need attention: each group's full count, not the few
+   *  items fetched to show. `more` when a count is itself a lower bound. */
+  function attentionCount(items) {
+    const failedRuns = (data.failed && data.failed.runs) || [];
+    const failedTotal = data.failed && data.failed.counts && data.failed.counts.failed != null ? data.failed.counts.failed : failedRuns.length;
+    let n = items.length - failedRuns.length + failedTotal;
+    let more = !(data.failed && data.failed.counts) && failedRuns.length >= 5;
+    const a = (data.ov && data.ov.attention) || {};
+    for (const g of [a.failing_templates, a.pending_changes, a.unhealthy_triggers, a.connections_needing_reauth]) {
+      if (!g) continue;
+      n += (g.count ?? (g.items || []).length) - (g.items || []).length;
+      if (g.more) more = true;
+    }
+    return { n, more };
+  }
   function attention(items) {
     const shown = items.slice(0, 6);
-    return card({ icon: "alert", title: "Needs attention", right: fmtInt(items.length), cls: "ov-att",
+    const { n, more } = attentionCount(items);
+    return card({ icon: "alert", title: "Needs attention", right: `${fmtInt(n)}${more ? "+" : ""}`, cls: "ov-att",
       body: shown.length
         ? tbl(["", "What", "Where", ["Since", "num"], ""], shown.map((i) => [html`<span class="${i.tone}">●</span>`, i.what, i.where, i.at ? since(i.at) : html`<span class="faint">now</span>`, i.go]))
         : html`<div class="empty-line">Nothing needs attention. Failed runs, stale datasets, pending changes and failing templates show up here.</div>` });
   }
 
+  const unavailable = (what) => html`<div class="empty-line">Couldn’t load ${what}; it is retried on the next refresh.</div>`;
   function running() {
+    if (data.active === null) return card({ icon: "runs", title: "Running now", right: lnk("All runs", href.runs({ status: ACTIVE })), body: unavailable("the running runs") });
     const rs = (data.active && data.active.runs) || [];
     const body = rs.length
       ? html`<div class="ov-rows">${rs.slice(0, 4).map((r) => {
@@ -160,6 +180,7 @@ export async function renderOverview(host, params) {
   }
 
   function changes() {
+    if (data.changes === null) return card({ icon: "changes", title: "Change requests", right: lnk("Changes", href.changes()), body: unavailable("the change requests") });
     const raw0 = data.changes;
     const cs = Array.isArray(raw0) ? raw0 : (raw0 && raw0.changes) || [];
     const tone = { pending: ["warn", "hollow"], approved: ["info", "half"], executed: ["ok", ""], rejected: ["bad", ""], failed: ["bad", ""], invalidated: ["bad", "hollow"], expired: ["", "hollow"] };
@@ -232,7 +253,9 @@ export async function renderOverview(host, params) {
     const everRan = data.any && ((data.any.runs || []).length || (data.any.counts && Object.values(data.any.counts).some(Boolean)));
     const ts = data.templates && (data.templates.templates || data.templates);
     const hasTemplates = Array.isArray(ts) && ts.length;
-    if (!everRan && !hasTemplates && !(data.ov && data.ov.freshness && data.ov.freshness.datasets)) {
+    const cs0 = Array.isArray(data.changes) ? data.changes : (data.changes && data.changes.changes) || [];
+    const awaiting = cs0.length || ((data.ov && data.ov.attention && data.ov.attention.pending_changes && data.ov.attention.pending_changes.count) || 0);
+    if (!everRan && !hasTemplates && !awaiting && !(data.ov && data.ov.freshness && data.ov.freshness.datasets)) {
       patch(L.detail, firstRun());
       return;
     }
@@ -240,8 +263,9 @@ export async function renderOverview(host, params) {
     const me = whoami();
     const name = me && me.principal && me.principal !== "anonymous" ? `, ${me.principal}` : "";
     const ident = me && me.tenant ? `${me.tenant} · tenant console` : cl.enabled ? `${location.host} · ${fmtInt(cl.instances || 0)} replicas` : location.host;
+    const { n: need, more: needMore } = attentionCount(items);
     patch(L.detail, html`${dhead(dtabs([["Today", "", "24h"], ["This week", "", "7d"]], range, { hrefFor: (r) => hashFor("#/overview", { range: r === "24h" ? "" : r }) }), btn("Submit a run", { icon: "submit", href: href.submit(), perm: "config_submit" }))}
-      ${head(`${greeting()}${name}`, [html`<span>${ident}</span>`, html`<span>${items.length ? `${fmtInt(items.length)} thing${items.length === 1 ? "" : "s"} need${items.length === 1 ? "s" : ""} attention` : "nothing needs attention"}</span>`])}
+      ${head(`${greeting()}${name}`, [html`<span>${ident}</span>`, html`<span>${need ? `${fmtInt(need)}${needMore ? "+" : ""} thing${need === 1 && !needMore ? "" : "s"} need${need === 1 && !needMore ? "s" : ""} attention` : "nothing needs attention"}</span>`])}
       ${err ? errorAlert("the latest figures", err) : ""}
       ${activity()}
       <div class="two">${attention(items)}${running()}</div>

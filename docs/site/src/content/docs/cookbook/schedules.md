@@ -124,7 +124,12 @@ the health gauge is left alone — the outage shows through
 `faucet_serve_history_degraded`. Once the history answers, a held tick runs;
 if later ticks fell due meanwhile, `catch_up: true` runs the latest once and
 counts the rest as missed, and `catch_up: false` drops the stale tick and
-waits for the next one.
+waits for the next one. The same collapse happens before anything fires when
+the server falls behind (a slow step finds later ticks already due): a stale
+tick never runs ahead of it. Ticks `catch_up: false` skipped are recorded as
+handled, so a restart neither counts them again nor runs one. A catch-up tick
+that does not start (an earlier run still going, a refusal) is counted as
+missed too.
 
 ### Rolling upgrades across a tzdata change
 
@@ -169,7 +174,9 @@ the overlap rule). It leaves the next scheduled tick unchanged. Under
 `--require-approval run` it is refused (see [Trust and approvals](#trust-and-approvals)).
 
 **Pause** stops ticks until resumed; ticks skipped while paused are not run
-later, and the count is logged in the schedule's history.
+later, and the count is logged in the schedule's history. This holds for a
+`--schedules` file schedule too: a server that restarts with it unpaused does
+not treat the paused interval as downtime.
 
 ## Tenants
 

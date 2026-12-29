@@ -1230,6 +1230,8 @@ pub struct Stmts {
     pub usage_delete_run: String,
     pub usage_delete_tenant: String,
     pub tenant_upsert: String,
+    /// Insert a tenant only when its id is free. Params: id, updated_at, body.
+    pub tenant_insert_new: String,
     /// Replace a tenant's body only while it still equals the expected one.
     /// Params: updated_at, new body, id, expected body.
     pub tenant_replace: String,
@@ -2348,6 +2350,9 @@ impl Stmts {
                 VALUES ($1,$2,$3) \
                 ON CONFLICT (id) DO UPDATE SET updated_at=excluded.updated_at, body=excluded.body"
                 .into(),
+            tenant_insert_new: "INSERT INTO faucet_tenants (id, updated_at, body) \
+                VALUES ($1,$2,$3) ON CONFLICT (id) DO NOTHING"
+                .into(),
             tenant_replace: "UPDATE faucet_tenants SET updated_at=$1, body=$2 \
                 WHERE id=$3 AND body=$4"
                 .into(),
@@ -3137,6 +3142,9 @@ impl Stmts {
             tenant_upsert: "INSERT INTO faucet_tenants (id, updated_at, body) \
                 VALUES (?,?,?) \
                 ON CONFLICT (id) DO UPDATE SET updated_at=excluded.updated_at, body=excluded.body"
+                .into(),
+            tenant_insert_new: "INSERT INTO faucet_tenants (id, updated_at, body) \
+                VALUES (?,?,?) ON CONFLICT (id) DO NOTHING"
                 .into(),
             tenant_replace: "UPDATE faucet_tenants SET updated_at=?, body=? \
                 WHERE id=? AND body=?"
@@ -7868,6 +7876,23 @@ macro_rules! impl_sql_history {
                 Ok(())
             }
 
+            async fn tenant_insert(
+                &self,
+                tenant: &$crate::serve::history::tenants::TenantRecord,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                use $crate::serve::history::sql;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let n = sqlx::query(&self.stmts.tenant_insert_new)
+                    .bind(&tenant.id)
+                    .bind(sql::fmt_ts(tenant.updated_at))
+                    .bind(sql::encode_json(tenant, "tenant")?)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(backend)?
+                    .rows_affected();
+                Ok(n > 0)
+            }
+
             async fn tenant_replace(
                 &self,
                 expected: &$crate::serve::history::tenants::TenantRecord,
@@ -8496,7 +8521,7 @@ macro_rules! impl_sql_history {
                 let backend = $crate::serve::history::sql::classify_backend_error;
                 sqlx::query(&self.stmts.state_ref_insert)
                     .bind(&state_ref.tenant)
-                    .bind(&state_ref.key)
+                    .bind(state_ref.ledger_key())
                     .bind(sql::encode_json(state_ref, "tenant state ref")?)
                     .execute(&self.pool)
                     .await
@@ -9060,57 +9085,16 @@ macro_rules! impl_sql_history {
                 version: Option<u32>,
             ) -> Result<usize, $crate::serve::history::HistoryError> {
                 let backend = $crate::serve::history::sql::classify_backend_error;
-                let result = match version {
-                    Some(v) => {
-                        // One write transaction behind the version's row lock, so
-                        // a launch or channel move cannot land between the
-                        // cascade and the version delete and leave a pointer at a
-                        // version that no longer exists.
-                        let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
-                        let vs = v.to_string();
-                        sqlx::query(&self.stmts.template_lock_version)
-                            .bind(id)
-                            .bind(&vs)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(backend)?;
-                        for stmt in [
-                            &self.stmts.template_delete_tags_for_version,
-                            &self.stmts.template_delete_launches_for_version,
-                            &self.stmts.template_delete_version_deprecation,
-                            &self.stmts.template_delete_tests_version,
-                        ] {
-                            sqlx::query(stmt)
-                                .bind(id)
-                                .bind(&vs)
-                                .execute(&mut *tx)
-                                .await
-                                .map_err(backend)?;
-                        }
-                        let deleted = sqlx::query(&self.stmts.template_delete_version)
-                            .bind(id)
-                            .bind(&vs)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(backend)?;
-                        // The last version: the template-level deprecation goes too,
-                        // as a whole-template delete would remove it.
-                        let remaining = sqlx::query(&self.stmts.template_versions)
-                            .bind(id)
-                            .fetch_all(&mut *tx)
-                            .await
-                            .map_err(backend)?;
-                        if remaining.is_empty() {
-                            sqlx::query(&self.stmts.template_delete_deprecation)
-                                .bind(id)
-                                .execute(&mut *tx)
-                                .await
-                                .map_err(backend)?;
-                        }
-                        tx.commit().await.map_err(backend)?;
-                        Ok(deleted)
-                    }
+                match version {
+                    Some(v) => Ok(self
+                        .delete_template_version(id, v, false)
+                        .await?
+                        .unwrap_or(0) as usize),
                     None => {
+                        // One write transaction: an interrupted delete must not
+                        // leave version bodies without their channels, launch
+                        // log and deprecations (#1168 R235).
+                        let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
                         for stmt in [
                             &self.stmts.template_delete_tags_all,
                             &self.stmts.template_delete_launches_all,
@@ -9120,18 +9104,30 @@ macro_rules! impl_sql_history {
                         ] {
                             sqlx::query(stmt)
                                 .bind(id)
-                                .execute(&self.pool)
+                                .execute(&mut *tx)
                                 .await
                                 .map_err(backend)?;
                         }
-                        sqlx::query(&self.stmts.template_delete_all)
+                        let deleted = sqlx::query(&self.stmts.template_delete_all)
                             .bind(id)
-                            .execute(&self.pool)
+                            .execute(&mut *tx)
                             .await
+                            .map_err(backend)?;
+                        tx.commit().await.map_err(backend)?;
+                        Ok(deleted.rows_affected() as usize)
                     }
                 }
-                .map_err(backend)?;
-                Ok(result.rows_affected() as usize)
+            }
+
+            async fn template_prune_version(
+                &self,
+                id: &str,
+                version: u32,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                Ok(self
+                    .delete_template_version(id, version, true)
+                    .await?
+                    .is_some_and(|removed| removed > 0))
             }
 
             async fn template_set_tag(
@@ -9829,6 +9825,107 @@ macro_rules! impl_sql_history {
         }
 
         impl $name {
+            /// Delete one template version with its channels, launch entries,
+            /// version deprecation and test results, in one write transaction
+            /// behind the version's row lock, so a launch or channel move
+            /// cannot land between the cascade and the version delete and
+            /// leave a pointer at a version that no longer exists. With
+            /// `keep_labelled`, a version a channel, the launched version or
+            /// the rollback target names is kept instead (`None`): the check
+            /// runs under the same lock, after any promotion that committed
+            /// first (#1168 R234).
+            async fn delete_template_version(
+                &self,
+                id: &str,
+                v: u32,
+                keep_labelled: bool,
+            ) -> Result<Option<u64>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
+                let vs = v.to_string();
+                sqlx::query(&self.stmts.template_lock_version)
+                    .bind(id)
+                    .bind(&vs)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+                if keep_labelled {
+                    // An unreadable stored number names no version we can
+                    // prove free, so it keeps the version too.
+                    let names = |raw: &str| raw.parse::<u32>().map_or(true, |n| n == v);
+                    let tags = sqlx::query(&self.stmts.template_select_tag_records)
+                        .bind(id)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                    for r in &tags {
+                        let pointed: String = r.try_get("version").map_err(backend)?;
+                        if names(&pointed) {
+                            tx.rollback().await.map_err(backend)?;
+                            return Ok(None);
+                        }
+                    }
+                    let rows = sqlx::query(&self.stmts.template_select_launches)
+                        .bind(id)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                    let mut launched = Vec::with_capacity(rows.len());
+                    for r in &rows {
+                        let raw: String = r.try_get("version").map_err(backend)?;
+                        match raw.parse::<u32>() {
+                            Ok(n) => launched.push(n),
+                            Err(_) => {
+                                tx.rollback().await.map_err(backend)?;
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    let stable = launched.first().copied();
+                    let previous = stable.and_then(|s| launched.iter().copied().find(|n| *n != s));
+                    if stable == Some(v) || previous == Some(v) {
+                        tx.rollback().await.map_err(backend)?;
+                        return Ok(None);
+                    }
+                }
+                for stmt in [
+                    &self.stmts.template_delete_tags_for_version,
+                    &self.stmts.template_delete_launches_for_version,
+                    &self.stmts.template_delete_version_deprecation,
+                    &self.stmts.template_delete_tests_version,
+                ] {
+                    sqlx::query(stmt)
+                        .bind(id)
+                        .bind(&vs)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                }
+                let deleted = sqlx::query(&self.stmts.template_delete_version)
+                    .bind(id)
+                    .bind(&vs)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+                // The last version: the template-level deprecation goes too,
+                // as a whole-template delete would remove it.
+                let remaining = sqlx::query(&self.stmts.template_versions)
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+                if remaining.is_empty() {
+                    sqlx::query(&self.stmts.template_delete_deprecation)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
+                }
+                tx.commit().await.map_err(backend)?;
+                Ok(Some(deleted.rows_affected()))
+            }
+
             /// Every catalog lineage edge, newest activity first (#279).
             async fn catalog_all_edges(
                 &self,

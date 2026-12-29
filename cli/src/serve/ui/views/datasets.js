@@ -106,7 +106,8 @@ function howDerived(into, from) {
 
 // ── data ─────────────────────────────────────────────────────────────────────
 
-async function fetchAllDatasets() {
+/** Every catalogued dataset, following the listing's cursor. */
+export async function fetchAllDatasets() {
   const acc = [];
   const seen = new Set();
   let cursor = null;
@@ -137,7 +138,17 @@ async function runsWriting(id) {
 
 const runTone = (s) => ({ running: "info", sharded: "info", queued: "", pending: "", completed: "ok", failed: "bad", cancelled: "warn" })[s] || "";
 const runDot = (s) => html`<span class="${runTone(s)}" style="white-space:nowrap">● ${s}</span>`;
-const runRows = (r, id) => (r.invocations || []).filter((i) => !id || (i.usage && i.usage.dataset_id === id)).reduce((n, i) => n + (i.records_written || 0), 0) || r.records_written || 0;
+/** Rows a run wrote, to dataset `id` when given. A zero for the dataset is
+ *  zero: the whole-run count is used only when the run reports no
+ *  per-dataset usage at all. */
+function runRows(r, id) {
+  const inv = r.invocations || [];
+  const sum = (xs) => xs.reduce((n, i) => n + (i.records_written || 0), 0);
+  if (!id) return sum(inv) || r.records_written || 0;
+  const mine = inv.filter((i) => i.usage && i.usage.dataset_id === id);
+  if (mine.length) return sum(mine);
+  return inv.some((i) => i.usage) ? 0 : r.records_written || 0;
+}
 
 // ── local outputs (also used server-wide from the catalogue) ─────────────────
 

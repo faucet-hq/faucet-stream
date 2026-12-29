@@ -670,7 +670,11 @@ faucet run --source acme/erp@3 --sink faucet-hq/bigquery …        # pinned —
 
 A version whose body is not the snapshot's is fetched from the catalog at that
 commit and cached, so a pinned run composes the same document every time. A
-local directory hub has no history: selectors are an error there.
+local directory hub has no history: selectors are an error there. An
+`index.json` that cannot be read or parsed is an error rather than a missing
+index, and an entry without version history refuses a selector, or an unpinned
+run when it names a stable version other than the file's — the checkout's file
+is never used in place of a version it is not.
 
 #### Retiring a version
 

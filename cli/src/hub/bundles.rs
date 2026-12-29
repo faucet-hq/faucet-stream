@@ -159,10 +159,37 @@ pub async fn run_parsed(
     hub: &Path,
     filter: Option<&str>,
 ) -> BundleOutcome {
+    // The limits a registered version's run installs hold for a local file
+    // too: the `tests:` block size cap and the aggregate time budget
+    // (#1168 R421).
+    let limits = crate::template_tests::trust::limits();
+    let bytes = crate::yaml::from_str::<Value>(text)
+        .ok()
+        .and_then(|doc| {
+            doc.get("tests")
+                .map(|t| serde_json::to_vec(t).map_or(usize::MAX, |v| v.len()))
+        })
+        .unwrap_or(0);
+    if bytes > limits.max_bundle_bytes {
+        return BundleOutcome {
+            error: Some(format!(
+                "the `tests:` block is {bytes} bytes, over the {}-byte limit for a test run — \
+                 move shared cases into a `kind: test-suite` and require it",
+                limits.max_bundle_bytes
+            )),
+            ..Default::default()
+        };
+    }
     let prepared = document_target(kind, text, bundle, hub)
         .and_then(|t| hub_shared(bundle, hub).map(|s| (t, s)));
     match prepared {
-        Ok((t, shared)) => run_bundle(bundle, &t, &shared, filter).await,
+        Ok((t, shared)) => {
+            Box::pin(crate::template_tests::runner::with_run_limits(
+                limits,
+                run_bundle(bundle, &t, &shared, filter),
+            ))
+            .await
+        }
         Err(e) => BundleOutcome {
             error: Some(e.to_string()),
             ..Default::default()
@@ -276,6 +303,27 @@ suite:
             e.contains("rest-conformance") && e.contains(">=1.0,<2"),
             "{e}"
         );
+    }
+
+    /// A local bundle obeys the `tests:` size cap a registered run does
+    /// (#1168 R421).
+    #[tokio::test]
+    async fn an_oversized_local_bundle_is_a_failed_outcome() {
+        let dir = hub();
+        let padding = "x".repeat(crate::template_tests::trust::limits().max_bundle_bytes);
+        let text = SINK.replace(
+            r#"input: [{ "id": 1 }]"#,
+            &format!(r#"input: [{{ "id": 1, "pad": "{padding}" }}]"#),
+        );
+        assert_ne!(text, SINK, "the fixture input was padded");
+        let doc: Value = crate::yaml::from_str(&text).unwrap();
+        let bundle = bundle_of(&doc, TemplateKind::SinkTemplate)
+            .unwrap()
+            .expect("has a bundle");
+        let out = run_parsed(TemplateKind::SinkTemplate, &text, &bundle, dir.path(), None).await;
+        let e = out.error.expect("over the cap");
+        assert!(e.contains("over the 1048576-byte limit"), "{e}");
+        assert!(out.cases.is_empty());
     }
 
     #[tokio::test]

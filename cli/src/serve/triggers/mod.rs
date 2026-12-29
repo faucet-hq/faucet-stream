@@ -196,7 +196,16 @@ pub fn spawn_watchers(
                 threshold,
                 poll_interval_secs,
                 poll_timeout_secs,
-            } => match queue_depth::build_probe(queue) {
+            } => match queue_depth::build_probe(
+                queue,
+                queue_depth::probe_budget(
+                    poll_timeout_secs
+                        .map(Duration::from_secs)
+                        .unwrap_or_else(|| {
+                            watcher::default_poll_timeout(Duration::from_secs(*poll_interval_secs))
+                        }),
+                ),
+            ) {
                 Ok(probe) => {
                     let w = queue_depth::QueueDepthWatcher::new(
                         Arc::new(t.clone()),

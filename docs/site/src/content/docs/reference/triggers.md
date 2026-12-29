@@ -99,6 +99,11 @@ lookback_secs: 86400        # how far behind the newest fired object a late-list
 poll_timeout_secs: null     # optional limit on one whole poll (default: none — see below)
 ```
 
+With `start_at: now` the watcher stores where it starts before it fires
+anything: until that write lands, each poll fails and retries it (the start
+stays the moment the server first started the watcher), so a restart never
+takes a later start and skips objects that arrived in between.
+
 An object is fired once, identified by its key, ETag and last-modified time
 (a rewritten object fires again). Object stores list an object only once it is
 complete, stamped with when it started — a multipart upload — or an earlier
@@ -362,6 +367,13 @@ poll_timeout_secs: 60       # a poll taking longer counts as failed (default max
 ```
 
 Redis requires the `triggers-redis` feature; Kafka requires `triggers-kafka`.
+
+The crossing is shared by every replica on the history: whichever replica sees
+the depth drop below `threshold` re-arms it, so the next crossing fires a new
+run even when another replica fired the previous one. A Kafka lag probe
+(metadata, committed offsets and every partition's watermarks) shares 90 % of
+the poll's limit; a probe still running when the next poll comes (a broker that
+stopped answering) is not started twice — the poll fails until it ends.
 
 **`${trigger.*}` tokens:**
 

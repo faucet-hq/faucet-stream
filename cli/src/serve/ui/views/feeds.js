@@ -3,7 +3,7 @@ import { api } from "../api.js";
 import { html, ic, row, ring, sect, tabs, ibtn, stats, empty, skelRows, skelCards, head, card, grid, kv, tbl, pill, chip, tag, code, btn, dhead, dtabs, lnk, alert, field, input, select, check, toggle, diff, join, menu, dotText, spark, bar, legend, meter, cpi, shortId } from "../components.js";
 import { layout, setQuery, patch, poll, errorAlert, hashFor, ago, dialog, toast } from "../page.js";
 import { setCrumbs, refreshBadges } from "../shell.js";
-import { fmtInt, fmtAge } from "../utils.js";
+import { fmtInt, fmtAge, prettyJson } from "../utils.js";
 import { formatTs, getTz } from "../tz.js";
 import { href } from "../links.js";
 import { can, whoami } from "../access.js";
@@ -689,7 +689,9 @@ feeds:
     else {
       let text = e.payload || "";
       let lang = "text";
-      try { text = JSON.stringify(JSON.parse(text), null, 2); lang = "json"; } catch { /* shown as it was sent */ }
+      // Re-indented without converting values, so large or exact numbers show
+      // as they were sent.
+      try { text = prettyJson(text); lang = "json"; } catch { /* shown as it was sent */ }
       payload = code(text, { lang });
     }
     const hs = Object.entries(e.headers || {});
@@ -832,11 +834,17 @@ feeds:
       const r = await api(`/v1/templates/${enc(id)}?version=${enc(dver(d) || "stable")}`);
       if (d.template !== id) return;
       const ps = { ...(r.params || {}) };
-      if (d.sink) {
+      // The sink and deployment overlay params come from the versions the
+      // delivery is pinned to, so an edit keeps the values it was saved with.
+      const pinned = d.edit && d.orig && d.orig.template && d.orig.template.id === id ? d.orig.template : {};
+      const companions = [];
+      if (d.sink) companions.push([d.sink, d.sink === pinned.sink ? pinned.sink_version : null]);
+      if (pinned.overlay) companions.push([pinned.overlay, pinned.overlay_version]);
+      for (const [cid, cver] of companions) {
         try {
-          const x = await api(`/v1/templates/${enc(d.sink)}?version=stable`);
+          const x = await api(`/v1/templates/${enc(cid)}?version=${enc(cver || "stable")}`);
           for (const [k, p] of Object.entries(x.params || {})) if (!(k in ps)) ps[k] = p;
-        } catch { /* the form still works without them */ }
+        } catch { /* the form still works without them; saved values are kept below */ }
       }
       d.declared = ps;
       d.resolved = r.version ?? null;
@@ -888,6 +896,11 @@ feeds:
       if (ver && ver !== "stable") tpl.version = ver; else delete tpl.version;
       if (kindOf(tplOf(d.template)) === "source-template" && d.sink) tpl.sink = d.sink; else delete tpl.sink;
       const ps = {};
+      // A saved value whose declaration could not be loaded (a pinned sink or
+      // overlay version that did not answer) is kept, not dropped.
+      if (d.edit && from.template && from.template.id === d.template) {
+        for (const [k, val] of Object.entries(from.template.params || {})) if (!(k in (d.declared || {}))) ps[k] = val;
+      }
       for (const [k, p] of Object.entries(d.declared || {})) {
         const val = d.params[k];
         if (val === undefined || val === "") continue;

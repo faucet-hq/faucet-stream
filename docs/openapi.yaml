@@ -4788,6 +4788,8 @@ components:
         errors_total: { type: integer, description: Failed polls and fires since the server started. }
         methods: { type: array, items: { type: string }, description: "Webhook: the accepted HTTP methods." }
         debounce_secs: { type: integer, description: "Webhook: the leading-edge debounce window." }
+        dedupe_header: { type: string, description: "Webhook: the request header whose value names the run; a repeated value starts no second run." }
+        content_types: { type: array, items: { type: string }, description: "Webhook: the request body media types it accepts." }
         poll_interval_secs: { type: integer, description: "Object arrival / queue depth: seconds between polls." }
         threshold: { type: integer, description: "Queue depth: the depth that fires." }
         template: { type: string, description: "The template it triggers, `id` or `id@version`." }
@@ -5799,7 +5801,7 @@ components:
             type: object
             required: [action]
             properties:
-              action: { type: string, enum: [register, launch, revive, unchanged, orphaned, deprecate, skipped] }
+              action: { type: string, enum: [register, launch, revive, promote, revive_version, unchanged, orphaned, deprecate, deprecate_version, skipped] }
               id: { type: string }
               version: { type: integer }
               launch: { type: boolean }
@@ -5820,6 +5822,17 @@ components:
               items: { type: object, properties: { id: { type: string }, version: { type: integer }, launched: { type: boolean } } }
             revived: { type: array, items: { type: string } }
             deprecated: { type: array, items: { type: string } }
+            deprecated_versions:
+              type: array
+              items: { type: object, properties: { id: { type: string }, version: { type: integer }, launched: { type: boolean } } }
+            promoted:
+              type: array
+              description: Versions given sidecar channels that were not set.
+              items: { type: object, properties: { id: { type: string }, version: { type: integer }, launched: { type: boolean } } }
+            revived_versions:
+              type: array
+              description: Versions whose catalog retirement was lifted upstream.
+              items: { type: object, properties: { id: { type: string }, version: { type: integer }, launched: { type: boolean } } }
             unchanged: { type: integer }
             orphaned: { type: array, items: { type: string } }
             skipped:

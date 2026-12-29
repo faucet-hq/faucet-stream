@@ -299,6 +299,8 @@ pub async fn overview(
 ) -> Result<Json<OverviewResponse>, ServeError> {
     let params = OverviewParams::parse(raw.as_deref())?;
     let tenant = actor.tenant_filter(params.tenant.clone())?;
+    // Attention follows the same tenant scope as the figures (#1168 R457).
+    let scope = tenant.clone();
     let mut q = params.into_query(Utc::now(), tenant)?;
     let catalog_visible = cfg!(feature = "catalog")
         && actor.tenant.is_none()
@@ -314,7 +316,7 @@ pub async fn overview(
     if !cfg!(feature = "catalog") {
         aggregates.cost = None;
     }
-    let attention = attention(&state, &actor).await;
+    let attention = attention(&state, &actor, scope.as_deref()).await;
     Ok(Json(OverviewResponse {
         since: q.since,
         until: q.until,
@@ -336,13 +338,16 @@ fn soft<T>(group: &str, r: Result<Option<T>, ServeError>) -> Option<T> {
     })
 }
 
-async fn attention(state: &ServerState, actor: &AuthContext) -> Attention {
+#[cfg_attr(not(feature = "triggers"), allow(unused_variables))]
+/// `tenant` is the overview's effective tenant: a scoped principal's own, or
+/// the one an unscoped caller selected (`None` = the whole server).
+async fn attention(state: &ServerState, actor: &AuthContext, tenant: Option<&str>) -> Attention {
     #[cfg_attr(
         not(any(feature = "triggers", feature = "templates", feature = "tenants")),
         allow(unused_mut)
     )]
     let mut out = Attention {
-        pending_changes: soft("pending_changes", pending_changes(state, actor).await),
+        pending_changes: soft("pending_changes", pending_changes(state, tenant).await),
         ..Default::default()
     };
     #[cfg(feature = "triggers")]
@@ -372,7 +377,7 @@ async fn attention(state: &ServerState, actor: &AuthContext) -> Attention {
     {
         out.connections_needing_reauth = soft(
             "connections_needing_reauth",
-            reauth_connections(state, actor).await,
+            reauth_connections(state, tenant).await,
         );
     }
     out
@@ -380,13 +385,13 @@ async fn attention(state: &ServerState, actor: &AuthContext) -> Attention {
 
 async fn pending_changes(
     state: &ServerState,
-    actor: &AuthContext,
+    tenant: Option<&str>,
 ) -> Result<Option<AttentionGroup<PendingChange>>, ServeError> {
     let pending = crate::serve::changes::list(
         state,
         &crate::serve::changes::ChangeListFilter {
             status: Some(crate::serve::changes::ChangeStatus::Pending),
-            tenant: actor.tenant.clone(),
+            tenant: tenant.map(str::to_string),
             limit: ATTENTION_LIMIT * 5,
             ..Default::default()
         },
@@ -461,12 +466,12 @@ async fn failing_templates(
 #[cfg(feature = "tenants")]
 async fn reauth_connections(
     state: &ServerState,
-    actor: &AuthContext,
+    tenant: Option<&str>,
 ) -> Result<Option<AttentionGroup<ReauthConnection>>, ServeError> {
     let history = state.history();
     let internal = |e: crate::serve::history::HistoryError| ServeError::from(e);
-    let tenants: Vec<String> = match &actor.tenant {
-        Some(t) => vec![t.clone()],
+    let tenants: Vec<String> = match tenant {
+        Some(t) => vec![t.to_string()],
         None => history
             .tenant_list()
             .await
@@ -516,6 +521,62 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-10-30T12:34:56Z")
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    fn pending(id: &str, tenant: Option<&str>) -> crate::serve::changes::ChangeRequest {
+        use crate::serve::changes::*;
+        let now = Utc::now();
+        ChangeRequest {
+            id: id.into(),
+            kind: ChangeKind::Run,
+            status: ChangeStatus::Pending,
+            requester: "bob".into(),
+            requester_role: crate::serve::rbac::Role::Operator,
+            reason: None,
+            payload: serde_json::json!({}),
+            plan: None,
+            budget: None,
+            required_approvals: 1,
+            approvals: Vec::new(),
+            rejection: None,
+            created_at: now,
+            updated_at: now,
+            expires_at: now + TimeDelta::hours(1),
+            run_id: None,
+            template: None,
+            error: None,
+            tenant: tenant.map(str::to_string),
+            trusted_config: false,
+            caller_params: Default::default(),
+            deferred: false,
+        }
+    }
+
+    /// Pending approvals in Attention follow the tenant the overview is
+    /// scoped to, not the caller's whole scope (#1168 R457).
+    #[tokio::test]
+    async fn pending_approvals_follow_the_selected_tenant() {
+        let state = crate::serve::test_support::test_state();
+        for (id, tenant) in [("c-a", Some("acme")), ("c-b", Some("other")), ("c-s", None)] {
+            state
+                .history()
+                .change_upsert(&pending(id, tenant))
+                .await
+                .unwrap();
+        }
+        let ids = |g: Option<AttentionGroup<PendingChange>>| {
+            let mut ids: Vec<String> = g.unwrap().items.into_iter().map(|c| c.id).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(
+            ids(pending_changes(&state, Some("acme")).await.unwrap()),
+            ["c-a"]
+        );
+        assert_eq!(
+            ids(pending_changes(&state, None).await.unwrap()),
+            ["c-a", "c-b", "c-s"]
+        );
     }
 
     #[test]

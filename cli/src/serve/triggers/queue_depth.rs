@@ -26,7 +26,6 @@ pub struct QueueDepthWatcher {
     name: String,
     probe: Box<dyn DepthProbe>,
     threshold: u64,
-    known_armed: bool,
     /// The latest crossing this watcher saw committed (its own fire, or a
     /// replay of another instance's).
     confirmed: Option<u64>,
@@ -47,7 +46,6 @@ impl QueueDepthWatcher {
             name: compiled.name().to_string(),
             probe,
             threshold,
-            known_armed: false,
             confirmed: None,
             poll,
             compiled,
@@ -86,16 +84,17 @@ impl Watcher for QueueDepthWatcher {
         let depth = self.probe.depth().await?;
         let history = state.history();
         if depth < self.threshold {
-            if !self.known_armed {
-                history
-                    .trigger_edge_rearm(&self.name)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                self.known_armed = true;
-            }
+            // Re-arm on every drained poll: the edge is shared, and another
+            // replica may have risen it since this one last re-armed, so a
+            // locally remembered "armed" would leave it disarmed when only
+            // this replica sees the drain (#1168 R426). The statement is a
+            // conditional update, a no-op on an armed edge.
+            history
+                .trigger_edge_rearm(&self.name)
+                .await
+                .map_err(|e| e.to_string())?;
             return Ok(false);
         }
-        self.known_armed = false;
         let (edge, refire) = match history
             .trigger_edge_rise(&self.name)
             .await
@@ -154,8 +153,17 @@ fn uncommitted_result(outcome: FireOutcome) -> Result<bool, super::watcher::Poll
     }
 }
 
-/// Build the depth probe for a queue spec (feature-gated backends).
-pub fn build_probe(queue: &QueueSpec) -> Result<Box<dyn DepthProbe>, String> {
+/// How long one depth probe may take inside a poll bounded by `poll_timeout`:
+/// most of it, so a slow backend fails the probe with its own error before
+/// the poll's limit cuts it off.
+pub fn probe_budget(poll_timeout: Duration) -> Duration {
+    poll_timeout.mul_f64(0.9)
+}
+
+/// Build the depth probe for a queue spec (feature-gated backends). `budget`
+/// bounds one probe end to end ([`probe_budget`] of the watcher's poll limit).
+#[cfg_attr(not(feature = "triggers-kafka"), allow(unused_variables))]
+pub fn build_probe(queue: &QueueSpec, budget: Duration) -> Result<Box<dyn DepthProbe>, String> {
     match queue {
         #[cfg(feature = "triggers-redis")]
         QueueSpec::Redis { url, key, kind } => Ok(Box::new(redis_probe::RedisProbe::new(
@@ -176,6 +184,7 @@ pub fn build_probe(queue: &QueueSpec) -> Result<Box<dyn DepthProbe>, String> {
             brokers.clone(),
             topic.clone(),
             group.clone(),
+            budget,
         ))),
         #[cfg(not(feature = "triggers-kafka"))]
         QueueSpec::Kafka { .. } => {
@@ -249,6 +258,43 @@ mod kafka_probe {
         (high - from).max(0)
     }
 
+    /// The broker calls share one budget: each gets what is left (at most
+    /// the per-call limit), and none left is an error naming the budget.
+    #[cfg(test)]
+    #[test]
+    fn broker_calls_share_one_budget() {
+        let budget = Duration::from_secs(54);
+        let far = std::time::Instant::now() + budget;
+        assert_eq!(remaining(far, budget, "metadata").unwrap(), CALL_LIMIT);
+        let near = std::time::Instant::now() + Duration::from_secs(2);
+        assert!(remaining(near, budget, "metadata").unwrap() <= Duration::from_secs(2));
+        let past = std::time::Instant::now() - Duration::from_secs(1);
+        let err = remaining(past, budget, "partition watermarks").unwrap_err();
+        assert!(
+            err.contains("54s budget before partition watermarks"),
+            "{err}"
+        );
+    }
+
+    /// A probe whose blocking task is still running refuses to start a
+    /// second one beside it, without touching a broker.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn a_probe_still_running_is_not_started_twice() {
+        let probe = KafkaProbe::new(
+            "127.0.0.1:1".into(),
+            "t".into(),
+            "g".into(),
+            Duration::from_secs(5),
+        );
+        probe.busy.store(true, std::sync::atomic::Ordering::Release);
+        let err = probe.depth().await.unwrap_err();
+        assert!(err.contains("still running"), "{err}");
+        assert!(probe.busy.load(std::sync::atomic::Ordering::Acquire));
+        drop(Busy(probe.busy.clone()));
+        assert!(!probe.busy.load(std::sync::atomic::Ordering::Acquire));
+    }
+
     #[cfg(test)]
     #[test]
     fn lag_starts_at_the_low_watermark_without_a_commit() {
@@ -260,28 +306,75 @@ mod kafka_probe {
         assert_eq!(partition_lag(0, 50, Offset::Offset(60)), 0);
     }
 
+    /// Longest single broker request.
+    const CALL_LIMIT: Duration = Duration::from_secs(10);
+
+    /// What is left of `budget` before `deadline`, at most [`CALL_LIMIT`];
+    /// an error naming the budget once none is left.
+    pub(super) fn remaining(
+        deadline: std::time::Instant,
+        budget: Duration,
+        step: &str,
+    ) -> Result<Duration, String> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(format!(
+                "kafka lag probe ran out of its {}s budget before {step}",
+                budget.as_secs_f64()
+            ));
+        }
+        Ok(left.min(CALL_LIMIT))
+    }
+
     pub struct KafkaProbe {
         brokers: String,
         topic: String,
         group: String,
+        /// One probe end to end: metadata, committed offsets and every
+        /// partition's watermarks share it (#1168 R427).
+        budget: Duration,
+        /// A probe task still running: its blocking work cannot be stopped
+        /// when a poll times out, so the next probe waits for it rather than
+        /// starting a second one beside it.
+        busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
     impl KafkaProbe {
-        pub fn new(brokers: String, topic: String, group: String) -> Self {
+        pub fn new(brokers: String, topic: String, group: String, budget: Duration) -> Self {
             Self {
                 brokers,
                 topic,
                 group,
+                budget,
+                busy: Default::default(),
             }
+        }
+    }
+
+    /// Clears the probe's busy flag when its blocking task ends, a panic too.
+    struct Busy(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Busy {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
         }
     }
     #[async_trait]
     impl DepthProbe for KafkaProbe {
         async fn depth(&self) -> Result<u64, String> {
             // rdkafka is sync; run on a blocking thread.
+            if self.busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return Err(
+                    "the previous kafka lag probe is still running; not starting another".into(),
+                );
+            }
+            let busy = Busy(self.busy.clone());
             let brokers = self.brokers.clone();
             let topic = self.topic.clone();
             let group = self.group.clone();
+            let budget = self.budget;
             tokio::task::spawn_blocking(move || -> Result<u64, String> {
+                let _busy = busy;
+                let deadline = std::time::Instant::now() + budget;
                 let consumer: BaseConsumer = ClientConfig::new()
                     .set("bootstrap.servers", &brokers)
                     .set("group.id", &group)
@@ -289,7 +382,7 @@ mod kafka_probe {
                     .create()
                     .map_err(|e| format!("kafka consumer: {e}"))?;
                 let meta = consumer
-                    .fetch_metadata(Some(&topic), Duration::from_secs(10))
+                    .fetch_metadata(Some(&topic), remaining(deadline, budget, "metadata")?)
                     .map_err(|e| format!("kafka metadata: {e}"))?;
                 let parts: Vec<i32> = meta
                     .topics()
@@ -308,12 +401,16 @@ mod kafka_probe {
                     tpl.add_partition(&topic, *p);
                 }
                 let committed = consumer
-                    .committed_offsets(tpl, Duration::from_secs(10))
+                    .committed_offsets(tpl, remaining(deadline, budget, "committed offsets")?)
                     .map_err(|e| format!("kafka committed: {e}"))?;
                 let mut lag: i64 = 0;
                 for p in &parts {
                     let (low, high) = consumer
-                        .fetch_watermarks(&topic, *p, Duration::from_secs(10))
+                        .fetch_watermarks(
+                            &topic,
+                            *p,
+                            remaining(deadline, budget, "partition watermarks")?,
+                        )
                         .map_err(|e| format!("kafka watermarks: {e}"))?;
                     let committed_off = committed
                         .find_partition(&topic, *p)
@@ -355,19 +452,25 @@ mod tests {
         for i in 0..2 {
             let _: String = conn.xadd("events", "*", &[("n", i)]).await.unwrap();
         }
-        let list = build_probe(&QueueSpec::Redis {
-            url: url.clone(),
-            key: "jobs".into(),
-            kind: RedisQueueKind::List,
-        })
+        let list = build_probe(
+            &QueueSpec::Redis {
+                url: url.clone(),
+                key: "jobs".into(),
+                kind: RedisQueueKind::List,
+            },
+            Duration::from_secs(30),
+        )
         .unwrap();
         assert_eq!(list.depth().await.unwrap(), 3);
         assert_eq!(list.queue_label(), "jobs");
-        let stream = build_probe(&QueueSpec::Redis {
-            url,
-            key: "events".into(),
-            kind: RedisQueueKind::Stream,
-        })
+        let stream = build_probe(
+            &QueueSpec::Redis {
+                url,
+                key: "events".into(),
+                kind: RedisQueueKind::Stream,
+            },
+            Duration::from_secs(30),
+        )
         .unwrap();
         assert_eq!(stream.depth().await.unwrap(), 2);
     }
@@ -389,6 +492,82 @@ mod tests {
         h.trigger_edge_retract("q", 2).await.unwrap();
         assert_eq!(h.trigger_edge_rise("q").await.unwrap(), Some(2), "retried");
         h.trigger_edge_rearm("other").await.unwrap();
+    }
+
+    struct Fixed(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+    #[async_trait]
+    impl DepthProbe for Fixed {
+        async fn depth(&self) -> Result<u64, String> {
+            Ok(self.0.load(std::sync::atomic::Ordering::Acquire))
+        }
+        fn queue_label(&self) -> String {
+            "jobs".into()
+        }
+    }
+
+    fn trigger() -> std::sync::Arc<super::super::compiled::CompiledTrigger> {
+        use crate::serve::triggers::spec::{RunTemplate, TriggerKind, TriggerSpec};
+        std::sync::Arc::new(super::super::compiled::CompiledTrigger {
+            spec: TriggerSpec {
+                name: "q".into(),
+                enabled: true,
+                config: None,
+                template: None,
+                tenants: None,
+                run: RunTemplate {
+                    name: None,
+                    labels: Default::default(),
+                    timeout_secs: None,
+                    selection: None,
+                    depends_on: None,
+                    pool: None,
+                },
+                kind: TriggerKind::Webhook {
+                    methods: vec!["POST".into()],
+                    dedupe_header: None,
+                    debounce_secs: 0,
+                    content_types: super::super::spec::default_webhook_content_types(),
+                },
+            },
+            webhook_path: None,
+        })
+    }
+
+    /// A replica that sees the queue drain re-arms the shared edge even after
+    /// it re-armed it before and a peer has since risen it, so the next
+    /// crossing gets a new ordinal (R426).
+    #[tokio::test]
+    async fn a_drain_this_replica_sees_re_arms_an_edge_a_peer_rose() {
+        let state = crate::serve::test_support::test_state();
+        let depth = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut replica = QueueDepthWatcher::new(
+            trigger(),
+            Box::new(Fixed(depth.clone())),
+            10,
+            Duration::from_secs(30),
+        );
+        let history = state.history();
+        assert!(!replica.poll(&state).await.unwrap());
+        // A peer saw the crossing and rose the edge.
+        let first = history.trigger_edge_rise("q").await.unwrap();
+        assert!(first.is_some());
+        // Only this replica sees the queue drain.
+        assert!(!replica.poll(&state).await.unwrap());
+        let next = history.trigger_edge_rise("q").await.unwrap();
+        assert!(
+            next.is_some_and(|n| Some(n) > first),
+            "the next crossing has a new ordinal: {first:?} then {next:?}"
+        );
+    }
+
+    #[test]
+    fn a_probe_gets_most_of_the_poll_limit() {
+        assert_eq!(
+            probe_budget(Duration::from_secs(60)),
+            Duration::from_secs(54)
+        );
+        assert!(probe_budget(Duration::from_secs(1)) < Duration::from_secs(1));
     }
 
     #[test]

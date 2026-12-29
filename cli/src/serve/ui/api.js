@@ -31,9 +31,15 @@ export function authHeaders(extra = {}) {
   return t ? { Authorization: `Bearer ${t}`, ...extra } : { ...extra };
 }
 
-export async function api(path, { method = "GET", body, headers } = {}) {
+/** `body` is sent as JSON; `rawBody` (a string) is sent exactly as given,
+ *  with `contentType` (default JSON) — for text the caller wrote, whose
+ *  numbers a parse and re-serialise would round. */
+export async function api(path, { method = "GET", body, rawBody, contentType, headers } = {}) {
   const opts = { method, headers: authHeaders(headers || {}) };
-  if (body !== undefined) {
+  if (rawBody !== undefined) {
+    opts.headers["Content-Type"] = contentType || "application/json";
+    opts.body = rawBody;
+  } else if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }

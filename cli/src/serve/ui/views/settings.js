@@ -48,6 +48,7 @@ export async function renderSettings(host, params) {
   let ready = null;
   let running = null;
   let reload = null; // { path, at, by } after a reload in this session
+  let reloading = false; // a reload request is in flight
 
   const me = whoami();
   const identity = () => {
@@ -76,13 +77,20 @@ export async function renderSettings(host, params) {
   const tokenCard = () => card({ icon: "key", title: "Access token", aside: "sent as a bearer token on every API call",
     body: html`<div class="form one">${field("Token", html`<div style="display:flex;gap:8px"><label class="input" style="flex:1"><input type="password" value="${token.get() ? "•".repeat(24) : ""}" placeholder="No token: anonymous" readonly aria-label="Stored token"></label>${btn(token.get() ? "Replace" : "Add a token", { data: { act: "token" } })}${token.get() ? btn("Clear", { kind: "quiet", data: { act: "clear-token" } }) : ""}</div>`, { help: "Kept in this browser only. Clearing it signs you out." })}</div>` });
 
+  /** The history backend `/readyz` reports (`history.kind`; older servers
+   *  sent `history_backend`), with whether it survives a restart. */
+  const historyKind = (r) => {
+    const h = r && r.history;
+    if (h && typeof h === "object" && h.kind) return h.persistent === false ? `${h.kind} · not persistent` : h.kind;
+    return (r && r.history_backend) || "";
+  };
   const server = () => {
     const r = ready;
     const cl = (r && r.cluster) || {};
     const members = cl.members || [];
     const facts = r
       ? [
-          kv("History", r.history_ok ? html`<span class="ok">healthy</span>` : html`<span class="bad">degraded</span>`, r.history_backend || ""),
+          kv("History", r.history_ok ? html`<span class="ok">healthy</span>` : html`<span class="bad">degraded</span>`, historyKind(r)),
           kv("Run queue", r.queue_ok === false ? html`<span class="warn">full</span>` : html`<span class="ok">accepting</span>`, running != null ? `${fmtInt(running)} running` : ""),
           kv("Draining", r.draining ? html`<span class="warn">yes</span>` : "no"),
           kv("Cluster", cl.enabled ? `${fmtInt(cl.instances || members.length)} replicas` : "single server", (cl.pools || []).length ? `pools ${(cl.pools || []).join(", ")}` : ""),
@@ -92,13 +100,17 @@ export async function renderSettings(host, params) {
       body: html`${grid(4, facts)}${members.length ? tbl(["Replica", "Listens on", "Pools", ["Running", "num"], ["Max", "num"]], members.map((m) => [html`<span class="mono" title="${m.instance_id}">${String(m.instance_id || "").slice(0, 12)}</span>`, html`<span class="mono">${m.listen || "—"}</span>`, (m.pools || ["default"]).join(", "), fmtInt(m.in_flight ?? 0), fmtInt(m.max_concurrent ?? 0)])) : ""}` });
   };
 
-  const admin = () => card({ icon: "refresh", title: "Default config", aside: "the merge base every submitted config starts from", right: btn("Reload", { icon: "refresh", perm: "reload", data: { act: "reload" } }),
+  // A reload is answered by the one replica that received it.
+  const clustered = () => !!(ready && ready.cluster && ready.cluster.enabled);
+  const admin = () => card({ icon: "refresh", title: "Default config", aside: "the merge base every submitted config starts from", right: btn(reloading ? "Reloading…" : "Reload", { icon: "refresh", perm: "reload", data: { act: "reload" }, disabled: reloading }),
     body: grid(3, [
       kv("File", reload && reload.path ? html`<span class="mono">${reload.path}</span>` : reload && reload.none ? "none" : html`<span class="muted">—</span>`, reload && reload.none ? "this server has no --default-config" : reload ? "" : "shown after a reload"),
       kv("Loaded", reload && reload.none ? "—" : reload ? "just now" : "at startup", reload && !reload.none ? `by ${me ? me.principal : "you"}` : ""),
       kv("Runs in flight", running != null ? fmtInt(running) : "—", "keep the config they started with"),
     ]),
-    note: reload && !reload.none ? html`<span class="ok">Reloaded.</span> The new defaults apply to runs submitted from now on.` : reload && reload.none ? "Start the server with --default-config to give every submitted config a shared base." : "Reload re-reads and validates the file; an invalid file is refused and the current one stays." });
+    note: reload && !reload.none ? (clustered()
+      ? html`<span class="ok">Reloaded on the replica that answered.</span> Its new defaults apply to runs it accepts from now on; the other replicas keep theirs until each is reloaded or restarted.`
+      : html`<span class="ok">Reloaded.</span> The new defaults apply to runs submitted from now on.`) : reload && reload.none ? "Start the server with --default-config to give every submitted config a shared base." : clustered() ? "Reload re-reads and validates the file on the replica that answers; each replica reloads on its own." : "Reload re-reads and validates the file; an invalid file is refused and the current one stays." });
 
   const keys = () => card({ icon: "key", title: "Keyboard", body: html`<table class="set-kbd"><tbody>${KEYS.map(([k, d]) => html`<tr><td>${k}</td><td>${d}</td></tr>`)}</tbody></table>` });
 
@@ -120,6 +132,8 @@ export async function renderSettings(host, params) {
     else if (a.dataset.act === "clear-token") {
       if (await confirmAction("Clear the access token?", "The console signs out and asks for a token on the next call that needs one.", { label: "Clear token", danger: true })) { token.clear(); location.reload(); }
     } else if (a.dataset.act === "reload") {
+      if (reloading) return;
+      reloading = true;
       a.disabled = true;
       try {
         const res = await api("/v1/reload", { method: "POST" });
@@ -133,6 +147,7 @@ export async function renderSettings(host, params) {
       } catch (err) {
         toast(`Reload refused: ${err.message}`, "bad");
       }
+      reloading = false;
       paint();
     }
   });
@@ -148,19 +163,31 @@ export async function renderSettings(host, params) {
       if (top) top.value = e.target.value;
     } else if (n === "tenant") {
       setTenant(e.target.value);
+      loadRunning();
     } else if (n === "sidebar") {
       document.getElementById("expand-btn").click();
       e.target.closest(".toggle").classList.toggle("on", e.target.checked);
     }
   });
 
+  // The running count follows the tenant scope, re-read when it changes.
+  let runningSeq = 0;
+  async function loadRunning(repaint = true) {
+    const mine = ++runningSeq;
+    running = null;
+    if (repaint) paint();
+    const runs = await api(`/v1/runs?${withTenant(new URLSearchParams({ status: "running,sharded", limit: "100", counts: "true" }))}`).catch(() => null);
+    if (mine !== runningSeq) return;
+    running = runs ? (runs.counts ? (runs.counts.running || 0) + (runs.counts.sharded || 0) : (runs.runs || []).length) : null;
+    if (repaint) paint();
+  }
+
   paint();
-  const [r, runs] = await Promise.all([
+  const [r] = await Promise.all([
     fetch("/readyz").then((x) => x.json()).catch(() => null),
-    api(`/v1/runs?${withTenant(new URLSearchParams({ status: "running,sharded", limit: "100", counts: "true" }))}`).catch(() => null),
+    loadRunning(false),
   ]);
   ready = r;
-  running = runs ? (runs.counts ? (runs.counts.running || 0) + (runs.counts.sharded || 0) : (runs.runs || []).length) : null;
   paint();
   if (params.query.get("token") === "1") {
     setQuery({ token: "" }, { replace: true });

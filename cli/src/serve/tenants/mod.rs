@@ -302,18 +302,48 @@ fn connection_provider(
         return Ok(shared);
     }
     SHARED.retain(|_, w| w.strong_count() > 0);
-    let inner = build_connection_inner(state, tenant, name, spec)?;
-    let watch = Arc::new(ReauthWatch {
-        statuses: inner.reauth_statuses().to_vec(),
-        inner: std::sync::RwLock::new(inner),
-        refreshes: spec.get("type").and_then(Value::as_str) == Some("oauth2_refresh"),
-        state: state.clone(),
-        tenant: tenant.to_string(),
-        name: name.to_string(),
-        fired: AtomicBool::new(false),
-    });
-    SHARED.insert(key, Arc::downgrade(&watch));
-    Ok(watch)
+    // Look up and build under the entry's lock: two runs starting together
+    // must not build two providers, each with its own refresh lock, for one
+    // rotating grant (#1168 R268). Building is synchronous, so the lock is
+    // never held across an await.
+    let build = || -> Result<Arc<ReauthWatch>, FaucetError> {
+        let inner = build_connection_inner(state, tenant, name, spec)?;
+        Ok(Arc::new(ReauthWatch {
+            statuses: inner.reauth_statuses().to_vec(),
+            inner: std::sync::RwLock::new(inner),
+            built_from: std::sync::RwLock::new(spec_digest(spec)),
+            refreshes: spec.get("type").and_then(Value::as_str) == Some("oauth2_refresh"),
+            state: state.clone(),
+            tenant: tenant.to_string(),
+            name: name.to_string(),
+            fired: AtomicBool::new(false),
+        }))
+    };
+    match SHARED.entry(key) {
+        dashmap::mapref::entry::Entry::Occupied(mut e) => {
+            if let Some(shared) = e.get().upgrade() {
+                return Ok(shared);
+            }
+            let watch = build()?;
+            e.insert(Arc::downgrade(&watch));
+            Ok(watch)
+        }
+        dashmap::mapref::entry::Entry::Vacant(e) => {
+            let watch = build()?;
+            e.insert(Arc::downgrade(&watch));
+            Ok(watch)
+        }
+    }
+}
+
+/// A connection spec's digest: which stored credentials a provider was
+/// built from.
+fn spec_digest(spec: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(spec.to_string().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn build_connection_inner(
@@ -331,6 +361,12 @@ fn build_connection_inner(
                     state: state.clone(),
                     tenant: tenant.to_string(),
                     name: name.to_string(),
+                    last: std::sync::Mutex::new(
+                        config
+                            .get("refresh_token")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    ),
                 }),
                 "refresh_token",
             ),
@@ -340,10 +376,38 @@ fn build_connection_inner(
     }
 }
 
+/// A state store's identity without its credentials: secret-looking keys
+/// dropped and URI credentials redacted, then fingerprinted. The fingerprint
+/// only tells stores apart in the tenant's state-key ledger; it is not a
+/// secret, so a fast non-cryptographic 128-bit hash (FNV-1a) is enough.
+fn store_identity(spec: &Value) -> String {
+    fn strip(v: &Value) -> Value {
+        match v {
+            Value::Object(m) => Value::Object(
+                m.iter()
+                    .filter(|(k, _)| !is_secret_key(k))
+                    .map(|(k, v)| (k.clone(), strip(v)))
+                    .collect(),
+            ),
+            Value::Array(a) => Value::Array(a.iter().map(strip).collect()),
+            Value::String(s) => Value::String(faucet_core::redact_uri_credentials(s)),
+            other => other.clone(),
+        }
+    }
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let hash = strip(spec)
+        .to_string()
+        .bytes()
+        .fold(OFFSET, |h, b| (h ^ u128::from(b)).wrapping_mul(PRIME));
+    format!("{hash:032x}")
+}
+
 fn state_key_hook(state: ServerState, tenant: String) -> crate::executor::StateKeyHook {
     Arc::new(move |spec, key| {
         let rt = state.tenants();
         let spec_value = serde_json::to_value(spec).unwrap_or(Value::Null);
+        let store = Some(store_identity(&spec_value));
         let stored = match &rt.vault {
             Some(v) => Some(v.seal_for(&spec_value, &state_context(&tenant))),
             // Without a vault only a store with no credentials in its spec is
@@ -358,13 +422,18 @@ fn state_key_hook(state: ServerState, tenant: String) -> crate::executor::StateK
                 Some(_) => format!("sealed:{s}"),
                 None => format!("plain:{s}"),
             }),
+            store,
         };
         let history = state.history();
-        tokio::spawn(async move {
-            if let Err(e) = history.tenant_state_ref_add(&state_ref).await {
-                tracing::warn!(tenant = %state_ref.tenant, error = %e, "could not record a tenant state key");
-            }
-        });
+        // Recorded before the run writes the key, and a failure refuses the
+        // run: a key the ledger lacks would survive the tenant's deletion
+        // (#1168 R267).
+        Box::pin(async move {
+            history
+                .tenant_state_ref_add(&state_ref)
+                .await
+                .map_err(|e| e.to_string())
+        })
     })
 }
 
@@ -499,6 +568,9 @@ struct ConnectionTokenStore {
     state: ServerState,
     tenant: String,
     name: String,
+    /// The refresh token this provider last read or stored: what an
+    /// unconditional `put` may replace (#1168 R265).
+    last: std::sync::Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for ConnectionTokenStore {
@@ -560,6 +632,10 @@ impl ConnectionTokenStore {
         .await
     }
 
+    fn remember(&self, token: &str) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(token.to_string());
+    }
+
     async fn load(&self) -> Result<Option<(ConnectionRecord, Value)>, FaucetError> {
         let Some(rec) = self
             .state
@@ -588,21 +664,38 @@ impl ConnectionTokenStore {
 #[faucet_core::async_trait]
 impl StateStore for ConnectionTokenStore {
     async fn get(&self, _key: &str) -> Result<Option<Value>, FaucetError> {
-        Ok(self.load().await?.and_then(|(_, spec)| {
+        let token = self.load().await?.and_then(|(_, spec)| {
             spec.pointer("/config/refresh_token")
                 .and_then(Value::as_str)
-                .map(|t| serde_json::json!({ "refresh_token": t }))
-        }))
+                .map(str::to_string)
+        });
+        if let Some(t) = &token {
+            self.remember(t);
+        }
+        Ok(token.map(|t| serde_json::json!({ "refresh_token": t })))
     }
 
-    async fn put(&self, _key: &str, value: &Value) -> Result<(), FaucetError> {
-        let Some((rec, spec)) = self.load().await? else {
-            return Ok(());
-        };
+    /// An unconditional store, which the provider makes when it could not
+    /// read the store before refreshing. It replaces only the grant this
+    /// provider last saw: a reconnect that stored a new grant meanwhile (or
+    /// another holder's newer rotation) is kept rather than overwritten with
+    /// this provider's token (#1168 R265).
+    async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
         if value.get("refresh_token").and_then(Value::as_str).is_none() {
             return Ok(());
         }
-        if !self.store_rotated(rec, spec, value).await? {
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let stored = match last {
+            Some(t) => {
+                self.compare_and_put(key, Some(&serde_json::json!({ "refresh_token": t })), value)
+                    .await?
+            }
+            None => match self.load().await? {
+                Some((rec, spec)) => self.store_rotated(rec, spec, value).await?,
+                None => return Ok(()),
+            },
+        };
+        if !stored {
             tracing::info!(
                 tenant = %self.tenant,
                 connection = %self.name,
@@ -632,7 +725,11 @@ impl StateStore for ConnectionTokenStore {
         if stored != wanted {
             return Ok(false);
         }
-        self.store_rotated(rec, spec, value).await
+        let done = self.store_rotated(rec, spec, value).await?;
+        if done && let Some(t) = value.get("refresh_token").and_then(Value::as_str) {
+            self.remember(t);
+        }
+        Ok(done)
     }
 
     async fn delete(&self, _key: &str) -> Result<(), FaucetError> {
@@ -709,6 +806,9 @@ pub fn is_revoked(err: &FaucetError) -> bool {
 /// the old one `invalid_grant` without the grant being gone.
 struct ReauthWatch {
     inner: std::sync::RwLock<SharedAuthProvider>,
+    /// [`spec_digest`] of the stored spec `inner` was built from: a revoked
+    /// grant marks the connection only while it still holds that spec.
+    built_from: std::sync::RwLock<String>,
     statuses: Vec<u16>,
     refreshes: bool,
     state: ServerState,
@@ -752,6 +852,7 @@ impl ReauthWatch {
         match build_connection_inner(&self.state, &self.tenant, &self.name, &spec) {
             Ok(p) => {
                 *self.inner.write().expect("reauth watch lock poisoned") = p;
+                *self.built_from.write().expect("reauth watch lock poisoned") = spec_digest(&spec);
                 true
             }
             Err(_) => false,
@@ -764,7 +865,19 @@ impl ReauthWatch {
             && !self.fired.swap(true, Ordering::SeqCst)
         {
             let reason = crate::secrets::registry::redact(&e.to_string()).into_owned();
-            mark_needs_reauth(&self.state, &self.tenant, &self.name, &reason).await;
+            let built_from = self
+                .built_from
+                .read()
+                .expect("reauth watch lock poisoned")
+                .clone();
+            mark_failed_grant(
+                &self.state,
+                &self.tenant,
+                &self.name,
+                &reason,
+                Some(&built_from),
+            )
+            .await;
         }
         r
     }
@@ -829,7 +942,23 @@ impl AuthProvider for ReauthWatch {
 /// tenant. Best-effort: a store failure is logged — the run already failed
 /// with the provider's own error.
 pub async fn mark_needs_reauth(state: &ServerState, tenant: &str, name: &str, reason: &str) {
+    mark_failed_grant(state, tenant, name, reason, None).await;
+}
+
+/// [`mark_needs_reauth`] for the grant a provider built from the stored spec
+/// with digest `built_from` failed with. When the stored connection now holds
+/// other credentials (a repair completed before the failed request was
+/// reported), the repaired connection is left as it is (#1168 R264). A stored
+/// spec that cannot be opened is marked as before.
+async fn mark_failed_grant(
+    state: &ServerState,
+    tenant: &str,
+    name: &str,
+    reason: &str,
+    built_from: Option<&str>,
+) {
     let history = state.history();
+    let rt = state.tenants();
     let rec = match history.connection_get(tenant, name).await {
         Ok(Some(r)) => r,
         Ok(None) => return,
@@ -845,6 +974,12 @@ pub async fn mark_needs_reauth(state: &ServerState, tenant: &str, name: &str, re
     // read wins, rather than being overwritten with the revoked ones.
     let marked = replace_retrying(history.as_ref(), rec, |mut rec, _| {
         if rec.status == ConnectionStatus::NeedsReauth {
+            return Ok(None);
+        }
+        if let Some(built) = built_from
+            && let Ok((stored, _)) = open_connection(&rt, &rec)
+            && spec_digest(&stored) != built
+        {
             return Ok(None);
         }
         rec.status = ConnectionStatus::NeedsReauth;
@@ -1150,13 +1285,10 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
             .usage_delete_tenant(tenant)
             .await
             .map_err(store_err)?;
+    // Everything keyed by a run goes before the run records themselves: a
+    // retry after a failure here enumerates the runs again, so it still finds
+    // their logs, shipping state and catalog entries (#1168 R266).
     for id in &run_ids {
-        if matches!(
-            history.delete(id).await.map_err(store_err)?,
-            crate::serve::history::DeleteOutcome::Deleted
-        ) {
-            report.runs += 1;
-        }
         history
             .delete_run_logs_through(id, u64::MAX - 1)
             .await
@@ -1174,6 +1306,15 @@ pub async fn delete_tenant(state: &ServerState, tenant: &str) -> Result<DeleteRe
     report.catalog_datasets = purged.datasets;
     report.catalog_edges = purged.edges;
     report.catalog_config_snapshots = purged.config_snapshots;
+
+    for id in &run_ids {
+        if matches!(
+            history.delete(id).await.map_err(store_err)?,
+            crate::serve::history::DeleteOutcome::Deleted
+        ) {
+            report.runs += 1;
+        }
+    }
 
     let changes = history
         .change_list(&crate::serve::changes::ChangeListFilter {
@@ -1493,6 +1634,7 @@ mod tests {
             state: state.clone(),
             tenant: "acme".into(),
             name: "crm".into(),
+            last: Default::default(),
         };
         store
             .put("k", &serde_json::json!({"refresh_token": "rt2"}))
@@ -1520,6 +1662,7 @@ mod tests {
             state: state.clone(),
             tenant: "acme".into(),
             name: "crm".into(),
+            last: Default::default(),
         };
         store
             .put("k", &serde_json::json!({"refresh_token": "rt2"}))
@@ -1684,6 +1827,7 @@ mod tests {
             state: state.clone(),
             tenant: "acme".into(),
             name: "crm".into(),
+            last: Default::default(),
         }
     }
 
@@ -1984,6 +2128,24 @@ mod tests {
         }
     }
 
+    /// A create inserts only a free id, and a PATCH-style replace of a
+    /// tenant deleted after its read does not recreate it (#1168 R263).
+    #[tokio::test]
+    async fn tenant_insert_is_exclusive_and_replace_never_recreates() {
+        use crate::serve::history::RunHistory as _;
+        let h =
+            crate::serve::history::memory::MemoryHistory::new(std::time::Duration::from_secs(60));
+        let t = tenant("acme");
+        assert!(h.tenant_insert(&t).await.unwrap());
+        let mut other = t.clone();
+        other.name = Some("other".into());
+        assert!(!h.tenant_insert(&other).await.unwrap(), "id taken");
+        assert_eq!(h.tenant_get("acme").await.unwrap().unwrap(), t);
+        h.tenant_delete("acme").await.unwrap();
+        assert!(!h.tenant_replace(&t, &other).await.unwrap());
+        assert!(h.tenant_get("acme").await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn tenant_replace_writes_only_over_the_expected_record() {
         use crate::serve::history::RunHistory as _;
@@ -2073,6 +2235,135 @@ mod tests {
         )
         .unwrap();
         assert!(st.credential().await.is_ok());
+    }
+
+    /// A failure of the grant a provider was built from does not mark a
+    /// connection a repair has since given other credentials; a failure of
+    /// the stored grant still marks it (#1168 R264).
+    #[tokio::test]
+    async fn a_stale_failure_never_marks_a_repaired_connection() {
+        let (state, v) = state_with_vault();
+        state
+            .history()
+            .tenant_upsert(&tenant("acme"))
+            .await
+            .unwrap();
+        let old = serde_json::json!({"type": "static", "config": {"token": "old"}});
+        let repaired = serde_json::json!({"type": "static", "config": {"token": "new"}});
+        state
+            .history()
+            .connection_upsert(&conn(&v, "acme", "crm", repaired.clone()))
+            .await
+            .unwrap();
+        mark_failed_grant(
+            &state,
+            "acme",
+            "crm",
+            "invalid_grant",
+            Some(&spec_digest(&old)),
+        )
+        .await;
+        let rec = state
+            .history()
+            .connection_get("acme", "crm")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.status, ConnectionStatus::Active);
+        mark_failed_grant(
+            &state,
+            "acme",
+            "crm",
+            "invalid_grant",
+            Some(&spec_digest(&repaired)),
+        )
+        .await;
+        let rec = state
+            .history()
+            .connection_get("acme", "crm")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.status, ConnectionStatus::NeedsReauth);
+    }
+
+    /// A blind store (the provider could not read before refreshing) replaces
+    /// only the grant the provider last saw: a reconnect's new grant stays
+    /// (#1168 R265).
+    #[tokio::test]
+    async fn a_blind_token_store_never_overwrites_a_new_grant() {
+        let (state, v) = state_with_vault();
+        state
+            .history()
+            .tenant_upsert(&tenant("acme"))
+            .await
+            .unwrap();
+        let spec = |rt: &str| {
+            serde_json::json!({"type": "oauth2_refresh", "config": {
+                "token_url": "https://idp.invalid/token",
+                "client_id": "c", "client_secret": "s", "refresh_token": rt
+            }})
+        };
+        let store = ConnectionTokenStore {
+            state: state.clone(),
+            tenant: "acme".into(),
+            name: "crm".into(),
+            last: std::sync::Mutex::new(Some("r0".into())),
+        };
+        async fn stored_token(state: &ServerState) -> Value {
+            let rec = state
+                .history()
+                .connection_get("acme", "crm")
+                .await
+                .unwrap()
+                .unwrap();
+            open_connection(&state.tenants(), &rec).unwrap().0["config"]["refresh_token"].clone()
+        }
+        // A reconnect stored another grant meanwhile: kept.
+        state
+            .history()
+            .connection_upsert(&conn(&v, "acme", "crm", spec("fresh")))
+            .await
+            .unwrap();
+        store
+            .put("refresh_token", &serde_json::json!({"refresh_token": "r1"}))
+            .await
+            .unwrap();
+        assert_eq!(stored_token(&state).await, "fresh");
+        // The grant this provider holds: rotated.
+        state
+            .history()
+            .connection_upsert(&conn(&v, "acme", "crm", spec("r0")))
+            .await
+            .unwrap();
+        store
+            .put("refresh_token", &serde_json::json!({"refresh_token": "r1"}))
+            .await
+            .unwrap();
+        assert_eq!(stored_token(&state).await, "r1");
+        assert_eq!(store.last.lock().unwrap().as_deref(), Some("r1"));
+    }
+
+    /// Runs starting together share one provider per connection version
+    /// (#1168 R268).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_cold_starts_share_one_provider() {
+        let (state, _v) = state_with_vault();
+        let spec = serde_json::json!({"type": "static", "config": {"token": "shared-cold-start"}});
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let (state, spec, barrier) = (state.clone(), spec.clone(), Arc::clone(&barrier));
+            handles.push(tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                connection_provider(&state, "acme", "cold", &spec).unwrap()
+            }));
+        }
+        let mut providers = Vec::new();
+        for h in handles {
+            providers.push(h.await.unwrap());
+        }
+        assert!(providers.iter().all(|p| Arc::ptr_eq(p, &providers[0])));
     }
 
     #[tokio::test]
@@ -2419,6 +2710,182 @@ mod tests {
         ));
     }
 
+    /// A history whose catalog purge fails once, delegating the rest of a
+    /// tenant deletion to a memory store.
+    struct FailPurgeOnce(
+        crate::serve::history::memory::MemoryHistory,
+        std::sync::atomic::AtomicBool,
+    );
+
+    #[faucet_core::async_trait]
+    impl crate::serve::history::RunHistory for FailPurgeOnce {
+        async fn claim_idempotency(
+            &self,
+            k: &str,
+            f: &str,
+            r: &str,
+            w: std::time::Duration,
+        ) -> Result<crate::serve::history::Claim, crate::serve::history::HistoryError> {
+            self.0.claim_idempotency(k, f, r, w).await
+        }
+        async fn upsert(&self, rec: &RunRecord) -> Result<(), crate::serve::history::HistoryError> {
+            self.0.upsert(rec).await
+        }
+        async fn get(
+            &self,
+            id: &str,
+        ) -> Result<Option<RunRecord>, crate::serve::history::HistoryError> {
+            self.0.get(id).await
+        }
+        async fn list(
+            &self,
+            f: &crate::serve::history::ListFilter,
+        ) -> Result<crate::serve::history::ListPage, crate::serve::history::HistoryError> {
+            self.0.list(f).await
+        }
+        async fn delete(
+            &self,
+            id: &str,
+        ) -> Result<crate::serve::history::DeleteOutcome, crate::serve::history::HistoryError>
+        {
+            self.0.delete(id).await
+        }
+        async fn purge_expired(
+            &self,
+            d: std::time::Duration,
+        ) -> Result<usize, crate::serve::history::HistoryError> {
+            self.0.purge_expired(d).await
+        }
+        async fn recover_orphans(&self) -> Result<usize, crate::serve::history::HistoryError> {
+            Ok(0)
+        }
+        fn degraded(&self) -> bool {
+            false
+        }
+        async fn tenant_upsert(
+            &self,
+            t: &TenantRecord,
+        ) -> Result<(), crate::serve::history::HistoryError> {
+            self.0.tenant_upsert(t).await
+        }
+        async fn tenant_get(
+            &self,
+            id: &str,
+        ) -> Result<Option<TenantRecord>, crate::serve::history::HistoryError> {
+            self.0.tenant_get(id).await
+        }
+        async fn tenant_delete(
+            &self,
+            id: &str,
+        ) -> Result<bool, crate::serve::history::HistoryError> {
+            self.0.tenant_delete(id).await
+        }
+        async fn tenant_run_link(
+            &self,
+            run_id: &str,
+            tenant: &str,
+        ) -> Result<(), crate::serve::history::HistoryError> {
+            self.0.tenant_run_link(run_id, tenant).await
+        }
+        async fn record_run_logs(
+            &self,
+            run_id: &str,
+            lines: &[crate::serve::history::RunLogLine],
+        ) -> Result<(), crate::serve::history::HistoryError> {
+            self.0.record_run_logs(run_id, lines).await
+        }
+        async fn list_run_logs(
+            &self,
+            run_id: &str,
+            after: Option<u64>,
+            limit: usize,
+        ) -> Result<crate::serve::history::RunLogPage, crate::serve::history::HistoryError>
+        {
+            self.0.list_run_logs(run_id, after, limit).await
+        }
+        async fn delete_run_logs_through(
+            &self,
+            run_id: &str,
+            through: u64,
+        ) -> Result<usize, crate::serve::history::HistoryError> {
+            self.0.delete_run_logs_through(run_id, through).await
+        }
+        async fn catalog_purge(
+            &self,
+            prefix: &str,
+            run_ids: &[String],
+        ) -> Result<
+            crate::serve::history::catalog::CatalogPurgeReport,
+            crate::serve::history::HistoryError,
+        > {
+            if !self.1.swap(true, Ordering::SeqCst) {
+                return Err(crate::serve::history::HistoryError::Backend(
+                    "catalog down".into(),
+                ));
+            }
+            self.0.catalog_purge(prefix, run_ids).await
+        }
+    }
+
+    /// A tenant deletion that fails after its runs' logs went still finds the
+    /// runs on retry, because run records are deleted last (#1168 R266).
+    #[tokio::test]
+    async fn a_retried_tenant_delete_still_finds_its_runs() {
+        use crate::serve::history::RunHistory as _;
+        let history = Arc::new(FailPurgeOnce(
+            crate::serve::history::memory::MemoryHistory::new(std::time::Duration::from_secs(60)),
+            std::sync::atomic::AtomicBool::new(false),
+        ));
+        let state = ServerState::new(
+            &crate::serve::test_support::test_config(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            history.clone() as Arc<dyn crate::serve::history::RunHistory>,
+            crate::serve::logs::LogHub::new(),
+            None,
+            #[cfg(feature = "triggers")]
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        history.tenant_upsert(&tenant("acme")).await.unwrap();
+        let mut rec = RunRecord::queued("r1".into(), None, BTreeMap::new(), None, Utc::now());
+        rec.tenant = Some("acme".into());
+        rec.status = crate::serve::history::RunStatus::Completed;
+        history.upsert(&rec).await.unwrap();
+        history.tenant_run_link("r1", "acme").await.unwrap();
+        history
+            .record_run_logs(
+                "r1",
+                &[crate::serve::history::RunLogLine {
+                    seq: 1,
+                    ts: "2026-01-01T00:00:00Z".into(),
+                    level: "INFO".into(),
+                    line: "hello".into(),
+                    attrs: Default::default(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(
+            delete_tenant(&state, "acme").await.is_err(),
+            "the purge failed"
+        );
+        assert!(
+            history.get("r1").await.unwrap().is_some(),
+            "the run stays for the retry"
+        );
+        let report = delete_tenant(&state, "acme").await.unwrap();
+        assert_eq!(report.runs, 1);
+        assert!(history.get("r1").await.unwrap().is_none());
+        assert!(
+            history
+                .list_run_logs("r1", None, 10)
+                .await
+                .unwrap()
+                .lines
+                .is_empty()
+        );
+    }
+
     /// A delete waits for an admission already in progress and then sees the
     /// run it admitted; once a delete has begun, new admissions are refused.
     #[tokio::test]
@@ -2470,6 +2937,7 @@ mod tests {
             state: state.clone(),
             tenant: "acme".into(),
             name: "crm".into(),
+            last: Default::default(),
         };
         assert_eq!(store.get("k").await.unwrap(), None);
         store
@@ -2515,6 +2983,7 @@ mod tests {
             state: state.clone(),
             tenant: "acme".into(),
             name: "crm".into(),
+            last: Default::default(),
         };
         assert!(store.supports_compare_and_put());
         let rt = |t: &str| serde_json::json!({"refresh_token": t});
@@ -2633,11 +3102,11 @@ mod tests {
             serde_json::json!({"type": "redis", "config": {"url": "redis://u:p@h"}}),
         )
         .unwrap();
-        hook(&file, "acme::p::a");
-        hook(&redis, "acme::p::b");
+        hook(&file, "acme::p::a").await.unwrap();
+        hook(&redis, "acme::p::b").await.unwrap();
         let (vstate, _) = state_with_vault();
         let vhook = state_key_hook(vstate.clone(), "acme".into());
-        vhook(&redis, "acme::p::c");
+        vhook(&redis, "acme::p::c").await.unwrap();
         let mut refs = Vec::new();
         for _ in 0..100 {
             refs = state.history().tenant_state_refs("acme").await.unwrap();
@@ -2655,6 +3124,40 @@ mod tests {
         assert!(refs.iter().any(|r| r.spec.is_none()));
     }
 
+    /// The ledger records a key once per state store it is used in, so a
+    /// key a migrated store also holds is deleted from both, and the store
+    /// identity carries no credentials (#1168 R267).
+    #[tokio::test]
+    async fn a_key_in_two_stores_is_recorded_for_each() {
+        let state = crate::serve::test_support::test_state();
+        let hook = state_key_hook(state.clone(), "acme".into());
+        let spec = |path: &str| -> crate::config::StateStoreSpec {
+            serde_json::from_value(serde_json::json!({"type": "file", "config": {"path": path}}))
+                .unwrap()
+        };
+        hook(&spec("/tmp/old"), "acme::p::a").await.unwrap();
+        hook(&spec("/tmp/new"), "acme::p::a").await.unwrap();
+        hook(&spec("/tmp/new"), "acme::p::a").await.unwrap();
+        let refs = state.history().tenant_state_refs("acme").await.unwrap();
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert!(
+            refs.iter()
+                .all(|r| r.key == "acme::p::a" && r.store.is_some())
+        );
+        let with_password = serde_json::json!({"type": "redis", "config": {"url": "redis://u:secret@h", "password": "p1"}});
+        let other_password = serde_json::json!({"type": "redis", "config": {"url": "redis://u:other@h", "password": "p2"}});
+        assert_eq!(
+            store_identity(&with_password),
+            store_identity(&other_password)
+        );
+        let at = |path: &str| {
+            store_identity(&serde_json::json!({"type": "file", "config": {"path": path}}))
+        };
+        assert_ne!(at("/tmp/a"), at("/tmp/b"), "different stores differ");
+        assert_eq!(at("/tmp/a").len(), 32);
+        assert!(at("/tmp/a").chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
     #[tokio::test]
     async fn delete_reports_keys_it_cannot_delete() {
         let (state, _) = state_with_vault();
@@ -2669,6 +3172,7 @@ mod tests {
                 tenant: "acme".into(),
                 key: "acme::p::r".into(),
                 spec: None,
+                store: None,
             })
             .await
             .unwrap();
@@ -2822,6 +3326,7 @@ mod tests {
             tenant: "acme".into(),
             key: key.into(),
             spec: Some(format!("plain:{spec}")),
+            store: None,
         };
         delete_state_key(None, &r).await.unwrap();
         for k in [

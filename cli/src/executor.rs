@@ -98,8 +98,34 @@ type CollectedDims = Arc<Mutex<HashMap<String, crate::discovery_matrix::Collecte
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-/// Called with the store spec and key of every state key an invocation uses.
-pub type StateKeyHook = Arc<dyn Fn(&crate::config::StateStoreSpec, &str) + Send + Sync>;
+/// Called with the store spec and key of every state key an invocation uses,
+/// before it writes there. The returned future records the key; an error
+/// refuses the invocation, so no state is written that the key's owner
+/// (a tenant deletion) could not find again (#1168 R267).
+pub type StateKeyHook = Arc<
+    dyn Fn(
+            &crate::config::StateStoreSpec,
+            &str,
+        ) -> futures::future::BoxFuture<'static, Result<(), String>>
+        + Send
+        + Sync,
+>;
+
+/// Record `key` through the scope's hook, refusing the invocation when it
+/// cannot be recorded.
+async fn record_state_key(
+    hook: &StateKeyHook,
+    spec: &crate::config::StateStoreSpec,
+    key: &str,
+) -> CliResult<()> {
+    // A dependency failure (the owner's ledger is unreachable), not
+    // contention: `StateBusy` would read as another run holding the lease.
+    hook(spec, key).await.map_err(|e| {
+        CliError::Faucet(faucet_core::FaucetError::State(format!(
+            "could not record state key '{key}' for its owner ({e}); not writing state there"
+        )))
+    })
+}
 
 /// Where a run's state keys live (#709). A tenant run sets `namespace` to the
 /// tenant id so its keys read `{tenant}::{pipeline}::{row}`, and `on_key` so
@@ -2708,7 +2734,7 @@ async fn run_unit(
                     )));
                 }
                 if let (Some(hook), Some(spec)) = (&opts.state_scope.on_key, &node.state) {
-                    hook(spec, &handoff::key(&unit.state_key));
+                    record_state_key(hook, spec, &handoff::key(&unit.state_key)).await?;
                 }
                 Some(Arc::new(handoff::HeldBookmark::default()))
             }
@@ -4031,7 +4057,7 @@ async fn run_one_invocation(
         && !opts.dry_run
         && opts.limit.is_none()
     {
-        hook(spec, &effective_state_key);
+        record_state_key(hook, spec, &effective_state_key).await?;
     }
     // Rollback (#706): record what the bookmark and watermark were before this
     // run writes, so undoing it can rewind them. Never fails the run — a run
@@ -9359,6 +9385,29 @@ matrix:
             .unwrap();
         assert_eq!(n, 1);
         assert_eq!(*captured.lock().await, vec![json!({"id": 7})]);
+    }
+
+    /// A state key whose owner cannot record it refuses the invocation
+    /// before any state is written (#1168 R267).
+    #[tokio::test]
+    async fn an_unrecorded_state_key_refuses_the_invocation() {
+        let hook: StateKeyHook =
+            Arc::new(|_, _| Box::pin(async { Err("ledger down".to_string()) }));
+        let spec: crate::config::StateStoreSpec =
+            serde_json::from_value(json!({"type": "memory"})).unwrap();
+        let err = record_state_key(&hook, &spec, "t::p::r").await.unwrap_err();
+        assert!(
+            !matches!(err, CliError::StateBusy(_)),
+            "a ledger outage is not lease contention: {err:?}"
+        );
+        let err = err.to_string();
+        assert!(
+            err.contains("could not record state key 't::p::r'"),
+            "{err}"
+        );
+        assert!(err.contains("ledger down"), "{err}");
+        let ok: StateKeyHook = Arc::new(|_, _| Box::pin(async { Ok(()) }));
+        record_state_key(&ok, &spec, "t::p::r").await.unwrap();
     }
 
     /// A durable parent fan-out refuses every mode that could hand off rows

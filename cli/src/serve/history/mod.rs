@@ -2164,6 +2164,18 @@ pub trait RunHistory: Send + Sync {
         ))
     }
 
+    /// Insert a tenant only when no tenant with its id exists; returns
+    /// whether it was inserted. A create must never overwrite a tenant a
+    /// concurrent create made (#1168 R263). The default reads then writes
+    /// (not atomic); the built-in backends insert in one step.
+    async fn tenant_insert(&self, tenant: &tenants::TenantRecord) -> Result<bool, HistoryError> {
+        if self.tenant_get(&tenant.id).await?.is_some() {
+            return Ok(false);
+        }
+        self.tenant_upsert(tenant).await?;
+        Ok(true)
+    }
+
     /// Replace tenant `expected.id` with `new` only while the stored record
     /// is still exactly `expected`; returns whether it was replaced. The
     /// default reads then writes (not atomic); the built-in backends compare
@@ -2451,6 +2463,16 @@ pub trait RunHistory: Send + Sync {
     async fn template_delete(&self, id: &str, version: Option<u32>) -> Result<usize, HistoryError> {
         let _ = (id, version);
         Ok(0)
+    }
+
+    /// Delete one version for retention pruning, unless a channel, the
+    /// launched version or the rollback target names it. The check runs
+    /// atomically with the delete, so a promotion or launch that commits after
+    /// pruning read its protected set keeps the version instead of being
+    /// cascaded away (#1168 R234). Returns whether the version was deleted.
+    /// Default: an unconditional [`template_delete`](Self::template_delete).
+    async fn template_prune_version(&self, id: &str, version: u32) -> Result<bool, HistoryError> {
+        Ok(self.template_delete(id, Some(version)).await? > 0)
     }
 
     /// Point a named channel (`dev`, `prod`, …) at an existing version, moving it
@@ -2897,7 +2919,12 @@ pub trait RunHistory: Send + Sync {
             );
         }
         for stale in stale {
-            self.template_delete(id, Some(stale)).await?;
+            if !self.template_prune_version(id, stale).await? {
+                tracing::debug!(
+                    template = %id, version = stale,
+                    "a version labelled or launched since the prune began is kept"
+                );
+            }
         }
         Ok(())
     }
@@ -3753,6 +3780,7 @@ mod tests {
             tenant: "acme".into(),
             key: "k".into(),
             spec: None,
+            store: None,
         };
         h.tenant_state_ref_add(&r).await.unwrap();
         assert!(h.tenant_state_refs("acme").await.unwrap().is_empty());
@@ -3814,6 +3842,9 @@ mod tests {
         ) -> Result<Option<tenants::TenantRecord>, HistoryError> {
             self.0.tenant_get(id).await
         }
+        async fn tenant_upsert(&self, tenant: &tenants::TenantRecord) -> Result<(), HistoryError> {
+            self.0.tenant_upsert(tenant).await
+        }
         async fn connection_get(
             &self,
             tenant: &str,
@@ -3827,6 +3858,38 @@ mod tests {
         ) -> Result<(), HistoryError> {
             self.0.connection_upsert(connection).await
         }
+    }
+
+    /// The defaulted `tenant_insert` writes only a free id (#1168 R263), and
+    /// the defaulted `template_prune_version` is a plain version delete
+    /// (#1168 R234): what a backend without its own statements gets.
+    #[tokio::test]
+    async fn default_tenant_insert_keeps_an_existing_tenant_and_prune_deletes() {
+        let h = DefaultConnectionWrites(memory::MemoryHistory::new(Duration::from_secs(60)));
+        let now = Utc::now();
+        let t = |name: &str| tenants::TenantRecord {
+            id: "acme".into(),
+            name: Some(name.into()),
+            labels: BTreeMap::new(),
+            limits: Default::default(),
+            notifications: Vec::new(),
+            notifications_sealed: None,
+            suspended: false,
+            created_at: now,
+            updated_at: now,
+            created_by: "x".into(),
+        };
+        assert!(h.tenant_insert(&t("first")).await.unwrap());
+        assert!(
+            !h.tenant_insert(&t("second")).await.unwrap(),
+            "already there"
+        );
+        let stored = h.0.tenant_get("acme").await.unwrap().unwrap();
+        assert_eq!(stored.name.as_deref(), Some("first"));
+        assert!(
+            !h.template_prune_version("t", 1).await.unwrap(),
+            "nothing to delete"
+        );
     }
 
     #[tokio::test]

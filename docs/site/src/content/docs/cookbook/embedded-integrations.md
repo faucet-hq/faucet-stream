@@ -325,13 +325,16 @@ versions, its
 Data Movement Catalog rows (a tenant run records its datasets, lineage and
 config snapshot under the `<tenant>::<pipeline>` name, like its state keys;
 a dataset another pipeline also reads or writes is kept), every
-state key its runs used (recorded as each run starts, with its store spec
-sealed under the vault key) and their markers, its connections and pending
+state key its runs used (recorded before a run writes it, once per state store
+it lives in, with its store spec sealed under the vault key — a run whose key
+cannot be recorded is refused) and their markers, its connections and pending
 connect sessions, and its [feeds](/faucet-stream/cookbook/feeds/) with their
 tokens, events and positions (`feeds` in the report). It is refused while a run is queued or running. Destination
 data is never touched — faucet does not own it. A key the server could not
 record safely (no vault key, a state store with credentials in its spec) is
-listed under `state_keys_not_deleted` instead.
+listed under `state_keys_not_deleted` instead. A delete that fails part-way
+can be retried: run records are removed last, so a retry still finds their
+logs and catalog entries.
 
 ## The console
 

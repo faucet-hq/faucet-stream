@@ -10,7 +10,7 @@ import { setCrumbs } from "../shell.js";
 import { fmtInt, fmtCompact, fmtAge } from "../utils.js";
 import { href, datasetName } from "../links.js";
 import { navigate } from "../router.js";
-import { catalogUnavailable } from "./datasets.js";
+import { catalogUnavailable, fetchAllDatasets } from "./datasets.js";
 
 const W = 210, H = 46, CW = 470, RG = 34, PAD = 40;
 const BW = 210, ROW = 20, MAXCOLS = 10;
@@ -26,18 +26,38 @@ function layoutGraph(ids, edges, heightOf = () => H) {
   const preds = new Map(ids.map((i) => [i, []]));
   const succs = new Map(ids.map((i) => [i, []]));
   for (const e of edges) { if (preds.has(e.dst_id) && succs.has(e.src_id)) { preds.get(e.dst_id).push(e.src_id); succs.get(e.src_id).push(e.dst_id); } }
+  // Layers come from the graph without the edges that close a cycle (a
+  // depth-first walk's back edges), so a cyclic catalog still layers.
+  const back = new Set();
+  const state = new Map();
+  for (const root of [...ids].sort()) {
+    if (state.has(root)) continue;
+    const stack = [[root, 0]];
+    state.set(root, 1);
+    while (stack.length) {
+      const top = stack[stack.length - 1];
+      const next = succs.get(top[0])[top[1]++];
+      if (next === undefined) { state.set(top[0], 2); stack.pop(); continue; }
+      if (state.get(next) === 1) back.add(`${top[0]}\u0000${next}`);
+      else if (!state.has(next)) { state.set(next, 1); stack.push([next, 0]); }
+    }
+  }
+  const forward = edges.filter((e) => preds.has(e.dst_id) && succs.has(e.src_id) && !back.has(`${e.src_id}\u0000${e.dst_id}`));
   const layer = new Map(ids.map((i) => [i, 0]));
   for (let pass = 0; pass < ids.length; pass++) {
     let moved = false;
-    for (const e of edges) {
-      if (!layer.has(e.src_id) || !layer.has(e.dst_id)) continue;
+    for (const e of forward) {
       const want = layer.get(e.src_id) + 1;
-      if (want > layer.get(e.dst_id) && want < ids.length) { layer.set(e.dst_id, want); moved = true; }
+      if (want > layer.get(e.dst_id)) { layer.set(e.dst_id, want); moved = true; }
     }
     if (!moved) break;
   }
-  const cols = [];
-  for (const i of ids) { const l = layer.get(i); (cols[l] = cols[l] || []).push(i); }
+  // Dense layer numbers: no empty column between two used ones.
+  const used = [...new Set(layer.values())].sort((a, b) => a - b);
+  const dense = new Map(used.map((l, k) => [l, k]));
+  for (const i of ids) layer.set(i, dense.get(layer.get(i)));
+  const cols = used.map(() => []);
+  for (const i of ids) cols[layer.get(i)].push(i);
   const order = new Map();
   cols.forEach((c) => c.sort().forEach((i, k) => order.set(i, k)));
   for (let it = 0; it < 3; it++) {
@@ -61,11 +81,14 @@ function layoutGraph(ids, edges, heightOf = () => H) {
 /** Datasets within `depth` hops of `root` (up, down or both). */
 function neighbourhood(edges, root, depth, dir) {
   const keep = new Set([root]);
+  // Each direction keeps its own visited set: a dataset reached upstream is
+  // still walked through downstream.
   const walk = (from, next) => {
+    const seen = new Set([from]);
     let frontier = [from];
     for (let d = 0; d < depth && frontier.length; d++) {
       const nf = [];
-      for (const n of frontier) for (const x of next(n)) if (!keep.has(x)) { keep.add(x); nf.push(x); }
+      for (const n of frontier) for (const x of next(n)) if (!seen.has(x)) { seen.add(x); keep.add(x); nf.push(x); }
       frontier = nf;
     }
   };
@@ -117,6 +140,7 @@ export async function renderLineage(host, params) {
   let fitVb = null;
   let graph = null; // { pos, bounds, ids, shown edges, trace }
   let canvasEl = null;
+  let pendingCentre = null; // a search hit to centre once its selection renders
 
   function read(p) {
     const s = p.query;
@@ -146,10 +170,12 @@ export async function renderLineage(host, params) {
     const traceNode = q.col ? q.sel || q.root : "";
     let trace = null;
     if (traceNode) {
-      trace = traceColumn(edges, traceNode, q.col);
+      // The trace follows only the edges the focus, depth, direction and
+      // kind controls show, so the drawing never contradicts them.
+      trace = traceColumn(shown, traceNode, q.col);
       const tn = new Set([traceNode, ...[...trace.cells].map((k) => k.split("\u0000")[0])]);
       ids = [...tn];
-      shown = edges.filter((e) => tn.has(e.src_id) && tn.has(e.dst_id));
+      shown = shown.filter((e) => tn.has(e.src_id) && tn.has(e.dst_id));
     }
     const colList = (id) => {
       const all = colsOf(id);
@@ -384,6 +410,7 @@ export async function renderLineage(host, params) {
     fitVb = fitTo();
     if (!vb || refit || !sameShape || wasOpen !== open) vb = openingView();
     applyVb();
+    if (pendingCentre && q.sel === pendingCentre) { centreOn(pendingCentre); pendingCentre = null; }
     wireCanvas();
   }
   function showPanel(on) {
@@ -471,7 +498,9 @@ export async function renderLineage(host, params) {
     if (e.target.name === "q" && e.key === "Enter") {
       const s = e.target.value.toLowerCase();
       const hit = graph && graph.ids.find((id) => `${uriOf(id)} ${name(id)}`.toLowerCase().includes(s));
-      if (hit) { centreOn(hit); setQuery({ sel: hit, edge: "" }); }
+      // Centred after the render the selection causes (opening the panel
+      // refits the view).
+      if (hit) { pendingCentre = hit; centreOn(hit); setQuery({ sel: hit, edge: "" }); }
     }
   });
   L.detail.addEventListener("change", (e) => {
@@ -497,9 +526,9 @@ export async function renderLineage(host, params) {
     edges = null;
     renderAll();
     try {
-      const [lin, ds] = await Promise.all([api("/v1/catalog/lineage"), api("/v1/catalog/datasets?limit=1000").catch(() => ({ datasets: [] }))]);
+      const [lin, ds] = await Promise.all([api("/v1/catalog/lineage"), fetchAllDatasets().catch(() => [])]);
       edges = lin.edges || [];
-      meta = new Map((ds.datasets || []).map((d) => [d.id, d]));
+      meta = new Map(ds.map((d) => [d.id, d]));
     } catch (e) {
       err = e;
     }

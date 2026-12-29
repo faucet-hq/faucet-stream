@@ -1089,10 +1089,35 @@ pub struct IndexVersion {
 }
 
 impl IndexVersions {
-    /// `<hub>/index.json`, when the catalog ships one.
+    /// `<hub>/index.json`, when the catalog ships one and it reads. For
+    /// display only (rankings, listings); resolving a version goes through
+    /// [`IndexVersions::load_checked`].
     pub fn load(hub: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(hub.join("index.json")).ok()?;
-        serde_json::from_str(&text).ok()
+        Self::load_checked(hub).ok().flatten()
+    }
+
+    /// `<hub>/index.json`: `None` when the catalog ships none, an error when
+    /// it ships one that cannot be read or parsed. An unreadable index must
+    /// not read as an absent one: the checkout's file can be newer than the
+    /// stable version the index names (#1168 R239).
+    pub fn load_checked(hub: &Path) -> CliResult<Option<Self>> {
+        let path = hub.join("index.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(CliError::Config(format!(
+                    "hub index '{}' could not be read ({e}); refusing to pick a version without it",
+                    path.display()
+                )));
+            }
+        };
+        serde_json::from_str(&text).map(Some).map_err(|e| {
+            CliError::Config(format!(
+                "hub index '{}' is not valid ({e}); refusing to pick a version without it",
+                path.display()
+            ))
+        })
     }
 
     pub fn entry(&self, subdir: &str, id: &str) -> Option<&IndexEntry> {
@@ -1212,9 +1237,26 @@ pub async fn locate(locator: &str, hub: &Path, subdir: &str) -> CliResult<PathBu
     let head = resolve_locator(given, hub, subdir);
     let id = canonical_id(given, head.as_deref().ok(), hub, subdir);
     let id = id.as_str();
-    let index = IndexVersions::load(hub);
+    let index = IndexVersions::load_checked(hub)?;
     let entry = index.as_ref().and_then(|i| i.entry(subdir, id));
     let target = match (entry, sel) {
+        // An entry without version history cannot honour a selector, and the
+        // checkout's file is not the stable version when the entry names a
+        // different one (#1168 R239).
+        (Some(e), Some(_)) if e.versions.is_empty() => {
+            return Err(CliError::Config(format!(
+                "hub locator '{locator}': the index records no version history for '{id}' — drop the `@…` to use the file as-is"
+            )));
+        }
+        (Some(e), None)
+            if e.versions.is_empty() && e.stable.is_some_and(|s| Some(s) != e.newest) =>
+        {
+            return Err(CliError::Config(format!(
+                "hub template '{id}': the index names v{} as stable but records no version history to fetch it, and the checkout holds v{}; pin a version or use a catalog whose index records versions",
+                e.stable.unwrap_or_default(),
+                e.newest.map_or_else(|| "?".to_string(), |n| n.to_string())
+            )));
+        }
         (Some(e), sel) => e.commit_for(sel.unwrap_or(HubVersion::Stable))?,
         (None, Some(_)) => {
             return Err(CliError::Config(format!(
@@ -1927,6 +1969,71 @@ mod tests {
             .to_string();
         assert!(
             err.contains("old000") || err.contains("hub-remote"),
+            "{err}"
+        );
+    }
+
+    /// An index the hub ships but the process cannot read (here a
+    /// directory in its place) refuses, as an unparseable one does; only a
+    /// missing file reads as no index (#1168 R239).
+    #[test]
+    fn an_index_that_cannot_be_read_refuses_and_a_missing_one_is_none() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(IndexVersions::load_checked(d.path()).unwrap().is_none());
+        std::fs::create_dir(d.path().join("index.json")).unwrap();
+        let err = IndexVersions::load_checked(d.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("could not be read"), "{err}");
+        assert!(
+            IndexVersions::load(d.path()).is_none(),
+            "display stays lenient"
+        );
+    }
+
+    /// An index that exists but cannot be parsed refuses rather than
+    /// reading as no index, and a legacy entry without version history
+    /// refuses a selector and a stable it cannot fetch (#1168 R239).
+    #[tokio::test]
+    async fn an_unreadable_or_historyless_index_never_substitutes_the_checkout() {
+        let d = hub();
+        std::fs::write(d.path().join("index.json"), "{ not json").unwrap();
+        let err = locate("acme", d.path(), catalog::SOURCE_DIR)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not valid"), "{err}");
+        assert!(
+            IndexVersions::load(d.path()).is_none(),
+            "display stays lenient"
+        );
+
+        let legacy = |stable: u32, newest: u32| {
+            serde_json::json!({
+                "sources": [{"id": "acme", "name": "acme", "stable": stable, "newest": newest}],
+                "sinks": []
+            })
+            .to_string()
+        };
+        std::fs::write(d.path().join("index.json"), legacy(2, 2)).unwrap();
+        assert!(
+            locate("acme", d.path(), catalog::SOURCE_DIR)
+                .await
+                .unwrap()
+                .ends_with("acme.yaml")
+        );
+        let err = locate("acme@2", d.path(), catalog::SOURCE_DIR)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("records no version history"), "{err}");
+        std::fs::write(d.path().join("index.json"), legacy(1, 2)).unwrap();
+        let err = locate("acme", d.path(), catalog::SOURCE_DIR)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("names v1 as stable") && err.contains("holds v2"),
             "{err}"
         );
     }

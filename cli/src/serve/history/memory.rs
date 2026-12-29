@@ -146,6 +146,127 @@ type LogWriters = std::collections::HashMap<String, (u64, DateTime<Utc>)>;
 const MEMORY_OWNER: &str = "memory";
 
 impl MemoryHistory {
+    /// Delete one version (`Some`) or every version (`None`) of a template.
+    /// With `keep_labelled`, a version a channel, the launched version or the
+    /// rollback target names is kept (`None` returned), decided under the same
+    /// locks as the delete so a promotion cannot land in between (#1168 R234).
+    fn delete_template(
+        &self,
+        id: &str,
+        version: Option<u32>,
+        keep_labelled: bool,
+    ) -> Result<Option<usize>, HistoryError> {
+        let mut store = self
+            .templates
+            .lock()
+            .map_err(|_| HistoryError::Backend("template lock poisoned".into()))?;
+        let mut tags = self
+            .template_tags
+            .lock()
+            .map_err(|_| HistoryError::Backend("template tag lock poisoned".into()))?;
+        let mut launches = self
+            .template_launches
+            .lock()
+            .map_err(|_| HistoryError::Backend("template launch lock poisoned".into()))?;
+        if keep_labelled && let Some(v) = version {
+            let labelled = tags
+                .get(id)
+                .is_some_and(|t| t.values().any(|pointed| *pointed == v));
+            let released = launches.get(id).is_some_and(|log| {
+                templates::stable_version(log) == Some(v)
+                    || templates::previous_version(log) == Some(v)
+            });
+            if labelled || released {
+                return Ok(None);
+            }
+        }
+        let mut retired = self.template_version_deprecations.lock().map_err(|_| {
+            HistoryError::Backend("template version deprecation lock poisoned".into())
+        })?;
+        let mut tests = self
+            .template_tests
+            .lock()
+            .map_err(|_| HistoryError::Backend("template test lock poisoned".into()))?;
+        match version {
+            Some(v) => {
+                if let Some(r) = tests.get_mut(id) {
+                    r.retain(|t| t.version != v);
+                }
+            }
+            None => {
+                tests.remove(id);
+            }
+        }
+        let mut proofs = self
+            .template_tag_evidence
+            .lock()
+            .map_err(|_| HistoryError::Backend("template evidence lock poisoned".into()))?;
+        match version {
+            None => {
+                tags.remove(id);
+                launches.remove(id);
+                retired.remove(id);
+                proofs.remove(id);
+                self.template_deprecations
+                    .lock()
+                    .map_err(|_| {
+                        HistoryError::Backend("template deprecation lock poisoned".into())
+                    })?
+                    .remove(id);
+                Ok(Some(store.remove(id).map(|v| v.len()).unwrap_or(0)))
+            }
+            Some(v) => {
+                let Some(versions) = store.get_mut(id) else {
+                    return Ok(Some(0));
+                };
+                let removed = versions.remove(&v).is_some() as usize;
+                if let Some(r) = retired.get_mut(id) {
+                    r.remove(&v);
+                    if r.is_empty() {
+                        retired.remove(id);
+                    }
+                }
+                if versions.is_empty() {
+                    // The last version: cascade exactly as a whole-template delete.
+                    store.remove(id);
+                    tags.remove(id);
+                    launches.remove(id);
+                    proofs.remove(id);
+                    tests.remove(id);
+                    self.template_deprecations
+                        .lock()
+                        .map_err(|_| {
+                            HistoryError::Backend("template deprecation lock poisoned".into())
+                        })?
+                        .remove(id);
+                } else {
+                    if let Some(p) = proofs.get_mut(id) {
+                        p.retain(|_, (pointed, _)| *pointed != v);
+                        if p.is_empty() {
+                            proofs.remove(id);
+                        }
+                    }
+                    if let Some(t) = tags.get_mut(id) {
+                        // A channel must never dangle at a deleted version.
+                        t.retain(|_, pointed| *pointed != v);
+                        if t.is_empty() {
+                            tags.remove(id);
+                        }
+                    }
+                    // Likewise the launch log: a `stable` / `previous` pointer must
+                    // never resolve to a version that no longer exists.
+                    if let Some(log) = launches.get_mut(id) {
+                        log.retain(|l| l.version != v);
+                        if log.is_empty() {
+                            launches.remove(id);
+                        }
+                    }
+                }
+                Ok(Some(removed))
+            }
+        }
+    }
+
     fn log_ship_guard(
         &self,
     ) -> Result<
@@ -1002,6 +1123,15 @@ impl RunHistory for MemoryHistory {
         Ok(())
     }
 
+    async fn tenant_insert(&self, tenant: &tenants::TenantRecord) -> Result<bool, HistoryError> {
+        let mut st = self.tenant_state()?;
+        if st.tenants.contains_key(&tenant.id) {
+            return Ok(false);
+        }
+        st.tenants.insert(tenant.id.clone(), tenant.clone());
+        Ok(true)
+    }
+
     async fn tenant_replace(
         &self,
         expected: &tenants::TenantRecord,
@@ -1157,7 +1287,7 @@ impl RunHistory for MemoryHistory {
     ) -> Result<(), HistoryError> {
         self.tenant_state()?
             .state_refs
-            .entry((state_ref.tenant.clone(), state_ref.key.clone()))
+            .entry((state_ref.tenant.clone(), state_ref.ledger_key()))
             .or_insert_with(|| state_ref.clone());
         Ok(())
     }
@@ -1712,103 +1842,13 @@ impl RunHistory for MemoryHistory {
     }
 
     async fn template_delete(&self, id: &str, version: Option<u32>) -> Result<usize, HistoryError> {
-        let mut store = self
-            .templates
-            .lock()
-            .map_err(|_| HistoryError::Backend("template lock poisoned".into()))?;
-        let mut tags = self
-            .template_tags
-            .lock()
-            .map_err(|_| HistoryError::Backend("template tag lock poisoned".into()))?;
-        let mut launches = self
-            .template_launches
-            .lock()
-            .map_err(|_| HistoryError::Backend("template launch lock poisoned".into()))?;
-        let mut retired = self.template_version_deprecations.lock().map_err(|_| {
-            HistoryError::Backend("template version deprecation lock poisoned".into())
-        })?;
-        let mut tests = self
-            .template_tests
-            .lock()
-            .map_err(|_| HistoryError::Backend("template test lock poisoned".into()))?;
-        match version {
-            Some(v) => {
-                if let Some(r) = tests.get_mut(id) {
-                    r.retain(|t| t.version != v);
-                }
-            }
-            None => {
-                tests.remove(id);
-            }
-        }
-        let mut proofs = self
-            .template_tag_evidence
-            .lock()
-            .map_err(|_| HistoryError::Backend("template evidence lock poisoned".into()))?;
-        match version {
-            None => {
-                tags.remove(id);
-                launches.remove(id);
-                retired.remove(id);
-                proofs.remove(id);
-                self.template_deprecations
-                    .lock()
-                    .map_err(|_| {
-                        HistoryError::Backend("template deprecation lock poisoned".into())
-                    })?
-                    .remove(id);
-                Ok(store.remove(id).map(|v| v.len()).unwrap_or(0))
-            }
-            Some(v) => {
-                let Some(versions) = store.get_mut(id) else {
-                    return Ok(0);
-                };
-                let removed = versions.remove(&v).is_some() as usize;
-                if let Some(r) = retired.get_mut(id) {
-                    r.remove(&v);
-                    if r.is_empty() {
-                        retired.remove(id);
-                    }
-                }
-                if versions.is_empty() {
-                    // The last version: cascade exactly as a whole-template delete.
-                    store.remove(id);
-                    tags.remove(id);
-                    launches.remove(id);
-                    proofs.remove(id);
-                    tests.remove(id);
-                    self.template_deprecations
-                        .lock()
-                        .map_err(|_| {
-                            HistoryError::Backend("template deprecation lock poisoned".into())
-                        })?
-                        .remove(id);
-                } else {
-                    if let Some(p) = proofs.get_mut(id) {
-                        p.retain(|_, (pointed, _)| *pointed != v);
-                        if p.is_empty() {
-                            proofs.remove(id);
-                        }
-                    }
-                    if let Some(t) = tags.get_mut(id) {
-                        // A channel must never dangle at a deleted version.
-                        t.retain(|_, pointed| *pointed != v);
-                        if t.is_empty() {
-                            tags.remove(id);
-                        }
-                    }
-                    // Likewise the launch log: a `stable` / `previous` pointer must
-                    // never resolve to a version that no longer exists.
-                    if let Some(log) = launches.get_mut(id) {
-                        log.retain(|l| l.version != v);
-                        if log.is_empty() {
-                            launches.remove(id);
-                        }
-                    }
-                }
-                Ok(removed)
-            }
-        }
+        Ok(self.delete_template(id, version, false)?.unwrap_or(0))
+    }
+
+    async fn template_prune_version(&self, id: &str, version: u32) -> Result<bool, HistoryError> {
+        Ok(self
+            .delete_template(id, Some(version), true)?
+            .is_some_and(|removed| removed > 0))
     }
 
     async fn template_set_tag(
@@ -2473,6 +2513,39 @@ mod tests {
             "a pin across ids"
         );
         assert_eq!(h.template_pins("other").await.unwrap().len(), 0);
+    }
+
+    /// Pruning re-checks labels under the delete's locks: a channel or launch
+    /// added after the protected-set read keeps the version (#1168 R234).
+    #[tokio::test]
+    async fn pruning_keeps_a_version_labelled_after_the_protected_read() {
+        use crate::serve::history::templates::{TemplateDraft, TemplateId};
+        let h = MemoryHistory::new(Duration::from_secs(60));
+        let draft = TemplateDraft {
+            id: TemplateId::parse("orders").unwrap(),
+            name: None,
+            description: None,
+            body: "version: 1\n".into(),
+            format: crate::serve::load::ConfigFormat::Yaml,
+            params: Default::default(),
+            created_by: None,
+            kind: crate::hub::TemplateKind::Pipeline,
+        };
+        for _ in 0..4 {
+            h.template_register(&draft).await.unwrap();
+        }
+        h.template_set_tag("orders", "prod", 1, None).await.unwrap();
+        h.template_launch("orders", 2, None, None).await.unwrap();
+        h.template_launch("orders", 3, None, None).await.unwrap();
+        for v in [1, 2, 3] {
+            assert!(
+                !h.template_prune_version("orders", v).await.unwrap(),
+                "v{v}"
+            );
+        }
+        assert!(h.template_prune_version("orders", 4).await.unwrap());
+        assert_eq!(h.template_versions("orders").await.unwrap(), vec![3, 2, 1]);
+        assert_eq!(h.template_tags("orders").await.unwrap()["prod"], 1);
     }
 
     #[test]

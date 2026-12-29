@@ -124,6 +124,7 @@ pub async fn run_bundle(
     for s in shared {
         let source = s.source();
         let prefix = format!("{}@{}:", s.suite.id(), s.suite.release);
+        let before = out.cases.len();
         if !s.suite.suite.is_empty() {
             match run_suite(&s.suite.suite, target, filter, None, &prefix).await {
                 Ok(part) => collect(&mut out, part, &source),
@@ -135,6 +136,15 @@ pub async fn run_bundle(
             run_fixtures(&s.suite.fixtures, target, filter, &prefix).await,
             &source,
         );
+        // A required suite listed in the provenance must have run a case:
+        // other cases passing must not stand in for it (#1168 R419). A filter
+        // may legitimately select none of its cases.
+        if filter.is_none() && out.cases.len() == before {
+            errors.push(format!(
+                "{source}: the required suite ran no case; it is listed in the result's \
+                 provenance, so it must run at least one"
+            ));
+        }
     }
     if !errors.is_empty() {
         out.error = Some(errors.join("; "));
@@ -268,6 +278,40 @@ fixtures:
         assert!(names.contains(&"conf@1.0.0:rows"), "{names:?}");
         assert!(out.cases.iter().any(|c| c.source == "suite:conf@1.0.0"));
         assert_eq!(out.suites[0].version, Some(7));
+    }
+
+    /// A required suite that generates no case fails the bundle instead of
+    /// appearing in the provenance of a passing result (#1168 R419).
+    #[tokio::test]
+    async fn a_required_suite_that_runs_no_case_fails_the_bundle() {
+        let bundle: TestBundle = crate::yaml::from_str(
+            r#"
+fixtures:
+  - name: through-the-template
+    input: [{ "id": 1 }]
+    expect: { records: [{ "id": 1, "tagged": true }] }
+"#,
+        )
+        .unwrap();
+        // Enum coverage over a template with no closed param set: no case.
+        let empty = parse_test_suite(serde_json::json!({
+            "kind": "test-suite",
+            "name": "conf",
+            "release": "1.0.0",
+            "suite": {"auto": {"enum_coverage": true}},
+        }))
+        .unwrap();
+        let shared = vec![pick(&req(">=1"), vec![(None, empty)]).unwrap()];
+        let out = run_bundle(&bundle, &doc_target(), &shared, None).await;
+        assert!(!out.passed(), "{out:#?}");
+        let e = out.error.as_deref().unwrap_or_default();
+        assert!(
+            e.contains("suite:conf@1.0.0: the required suite ran no case"),
+            "{e}"
+        );
+        // Under a filter that selects none of its cases it is not an error.
+        let out = run_bundle(&bundle, &doc_target(), &shared, Some("through-*")).await;
+        assert!(out.passed(), "{out:#?}");
     }
 
     /// #862 M-029: a bundle of inline-pipeline fixtures still checks that the
