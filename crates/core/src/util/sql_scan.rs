@@ -229,7 +229,11 @@ pub fn replace_code_token(
         while let Some(p) = text[at..].find(token) {
             let start = at + p;
             let end = start + token.len();
-            let boundary = !word_end || text.as_bytes().get(end).is_none_or(|b| !is_ident_byte(*b));
+            let boundary = !word_end
+                || text
+                    .as_bytes()
+                    .get(end)
+                    .is_none_or(|b| !is_ident_byte(*b) && *b != b'$');
             out.push_str(&text[at..start]);
             if boundary {
                 out.push_str(&replacement(count));

@@ -165,7 +165,19 @@ impl MysqlSource {
             return Ok(false);
         }
         let text = self.text_columns(inner, binds).await?;
-        Ok(!text.iter().any(|t| t.eq_ignore_ascii_case(column)))
+        let binary = !text.iter().any(|t| t.eq_ignore_ascii_case(column));
+        if binary
+            && let Some(b64) = bookmark.as_str()
+            && base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).is_err()
+        {
+            // FROM_BASE64 of non-base64 text is NULL and `col >= NULL` matches
+            // nothing: refuse instead of reading an empty result.
+            return Err(FaucetError::Config(format!(
+                "mysql: the incremental cursor column {column:?} is binary, so its bookmark / \
+                 initial_value must be base64 text, and {b64:?} is not"
+            )));
+        }
+        Ok(binary)
     }
 
     /// The value `column` is compared with: `start`, or for a FLOAT column
@@ -278,8 +290,12 @@ impl MysqlSource {
                 }),
             )
             .await;
-        let Ok(described) = described else {
-            return Ok(Default::default());
+        let described = match described {
+            Ok(d) => d,
+            // A timeout or cancel must fail the read: swallowing it would render
+            // binary-collation text as base64 for this run only.
+            Err(e) if is_hard_failure(&e) => return Err(e),
+            Err(_) => return Ok(Default::default()),
         };
         let flagged: Vec<String> = described
             .columns()
@@ -315,6 +331,7 @@ impl MysqlSource {
             // The probe itself fails for a BLOB column (`MAX(blob)` is not
             // allowed), so a failed probe cannot be a read error: those
             // columns stay base64. Say so, with the cast that avoids it (R366).
+            Err(e) if is_hard_failure(&e) => return Err(e),
             Err(e) => {
                 let fixes = flagged
                     .iter()
@@ -659,6 +676,15 @@ pub(crate) fn bytes_to_json(bytes: Vec<u8>, is_text: bool) -> Value {
     Value::String(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
+/// A describe failure that must fail the read (the server did not answer in time,
+/// or the run was cancelled), as opposed to "this statement cannot be described".
+fn is_hard_failure(e: &FaucetError) -> bool {
+    matches!(
+        e,
+        FaucetError::Timeout { .. } | FaucetError::Cancelled { .. }
+    )
+}
+
 impl MysqlSource {
     /// Bound a metadata or planning round trip (describe, charset probe,
     /// catalog, shard bounds, digest) by `secs` seconds (`0` = no limit): the
@@ -675,10 +701,11 @@ impl MysqlSource {
         tokio::time::timeout(std::time::Duration::from_secs(secs), fut)
             .await
             .unwrap_or_else(|_| {
-                Err(FaucetError::Source(format!(
-                    "MySQL metadata query timed out after {secs}s waiting for the server \
-                     (read_timeout_secs / metadata_timeout_secs)"
-                )))
+                Err(FaucetError::Timeout {
+                    operation: "mysql metadata query (read_timeout_secs / metadata_timeout_secs)"
+                        .into(),
+                    after: std::time::Duration::from_secs(secs),
+                })
             })
     }
 }
@@ -744,42 +771,16 @@ fn bind_bookmark(
 }
 
 /// `query` with every `@bookmark` token replaced by `with` — only where the
-/// token is not part of a longer identifier (`@bookmark_2`) and not inside a
-/// quoted string or identifier.
+/// token is code: not part of a longer identifier (`@bookmark_2`) and not inside
+/// a string, quoted identifier or comment (consistent with validation).
 fn replace_bookmark_token(query: &str, with: &str) -> String {
-    let mut out = String::with_capacity(query.len());
-    let mut quote: Option<char> = None;
-    let mut rest = query;
-    while let Some(c) = rest.chars().next() {
-        if let Some(q) = quote {
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
-            if c == '\\' && q != '`' {
-                if let Some(n) = rest.chars().next() {
-                    out.push(n);
-                    rest = &rest[n.len_utf8()..];
-                }
-            } else if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(c, '\'' | '"' | '`') {
-            quote = Some(c);
-        } else if let Some(after) = rest.strip_prefix(BOOKMARK_TOKEN)
-            && !after
-                .chars()
-                .next()
-                .is_some_and(|n| n.is_alphanumeric() || matches!(n, '_' | '$'))
-        {
-            out.push_str(with);
-            rest = after;
-            continue;
-        }
-        out.push(c);
-        rest = &rest[c.len_utf8()..];
-    }
-    out
+    faucet_core::util::sql_scan::replace_code_token(
+        query,
+        BOOKMARK_TOKEN,
+        faucet_core::util::sql_scan::Lex::Mysql,
+        |_| with.to_string(),
+    )
+    .0
 }
 
 /// `inner` filtered to `column >= ?`.
@@ -1224,8 +1225,10 @@ impl faucet_core::Source for MysqlSource {
                 }),
             )
             .await;
-        let Ok(described) = described else {
-            return Ok(None);
+        let described = match described {
+            Ok(d) => d,
+            Err(e) if is_hard_failure(&e) => return Err(e),
+            Err(_) => return Ok(None),
         };
         let flagged = described
             .columns()
@@ -1921,6 +1924,33 @@ mod tests {
                 .contains("mysql: primary-key discovery failed"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn only_timeouts_and_cancels_fail_a_describe() {
+        assert!(is_hard_failure(&FaucetError::Timeout {
+            operation: "x".into(),
+            after: std::time::Duration::from_secs(1)
+        }));
+        assert!(is_hard_failure(&FaucetError::Cancelled {
+            operation: "x".into()
+        }));
+        assert!(!is_hard_failure(&FaucetError::Source(
+            "cannot describe".into()
+        )));
+    }
+
+    #[test]
+    fn a_bookmark_token_in_a_comment_is_not_bound() {
+        let ctx = std::collections::HashMap::new();
+        let (q, binds) = bind_bookmark(
+            "SELECT * /* @bookmark */ FROM t -- @bookmark\nWHERE ts >= @bookmark",
+            &ctx,
+            &serde_json::json!(5),
+            false,
+        );
+        assert_eq!(binds, vec![serde_json::json!(5)], "{q}");
+        assert!(q.contains("/* @bookmark */") && q.ends_with(">= ?"), "{q}");
     }
 
     #[test]

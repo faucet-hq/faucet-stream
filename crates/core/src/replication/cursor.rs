@@ -468,12 +468,16 @@ fn canonical(v: &Value, out: &mut Hash2) {
 /// `TIMESTAMP …`, `to_timestamp(…)` and `…::type`; a match must end on an
 /// identifier boundary (`@bookmark` does not match `@bookmark_old`).
 pub fn strict_comparison_in(query: &str, token: &str, lex: crate::util::sql_scan::Lex) -> bool {
-    strict_comparison(&crate::util::sql_scan::mask_non_code(query, lex), token)
+    strict_comparison_masked(&crate::util::sql_scan::mask_non_code(query, lex), token)
 }
 
 /// [`strict_comparison`] over a query of unknown dialect: literals,
 /// quoted identifiers and comments are ignored (R363) before the scan.
 pub fn strict_comparison(query: &str, token: &str) -> bool {
+    strict_comparison_in(query, token, crate::util::sql_scan::Lex::Generic)
+}
+
+fn strict_comparison_masked(query: &str, token: &str) -> bool {
     if token.is_empty() {
         return false;
     }
@@ -707,6 +711,16 @@ mod tests {
             t,
             Lex::Postgres
         ));
+    }
+
+    #[test]
+    fn the_plain_check_masks_literals_and_comments_too() {
+        // Oracle, Redshift, ClickHouse, Databricks and Spanner use it.
+        let t = ":bookmark";
+        assert!(!strict_comparison("ts >= :bookmark /* > */", t));
+        assert!(!strict_comparison("ts >= :bookmark -- > later", t));
+        assert!(!strict_comparison("note = 'a > :bookmark'", t));
+        assert!(strict_comparison("ts > :bookmark", t));
     }
 
     #[test]

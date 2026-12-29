@@ -205,3 +205,23 @@ async fn binary_cursors_resume_at_their_decoded_bytes() {
     let done = all.last().unwrap().bookmark.clone().unwrap();
     assert!(ids(&resumed(cfg, &done).await).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_cursor_refuses_an_initial_value_that_is_not_base64() {
+    let (_c, url) = start_mysql().await;
+    exec(
+        &url,
+        &[
+            "CREATE TABLE bk2 (id INT, k VARBINARY(8) NOT NULL)",
+            "INSERT INTO bk2 VALUES (1, 0x01)",
+        ],
+    )
+    .await;
+    let cfg = MysqlSourceConfig::new(&url, "SELECT id, k FROM bk2")
+        .incremental("k", json!("not base64!"));
+    let source = MysqlSource::new(cfg).await.unwrap();
+    let ctx = HashMap::new();
+    let mut stream = source.stream_pages(&ctx, 0);
+    let err = stream.next().await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("base64"), "{err}");
+}
