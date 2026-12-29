@@ -531,6 +531,10 @@ mod tests {
         );
         assert!(marker_summary(&entry("p::r::__rollback__::x", json!({}))).contains("run x"));
         assert!(marker_summary(&entry("p::r::__status__", json!({}))).contains("never"));
+        let fan_out = faucet_core::StateKey::invocation("p", "r")
+            .with_suffix(faucet_core::KeySuffix::FanOut)
+            .render();
+        assert!(marker_summary(&entry(&fan_out, json!({}))).contains("pending parent records"));
         let live = json!({"run_id": "r", "pid": 1, "acquired_at": Utc::now(), "expires_at": Utc::now() + chrono::Duration::seconds(60)});
         assert!(marker_summary(&entry("p::r::__lease__", live)).contains("in flight"));
         let dead = json!({"run_id": "r", "pid": 1, "acquired_at": Utc::now(), "expires_at": Utc::now() - chrono::Duration::seconds(60)});

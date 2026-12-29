@@ -2115,8 +2115,8 @@ impl OverwriteMember {
                 metrics.map_or(0, |m| m.duration_ms),
                 record,
                 OutcomeExtras {
-                    batches: metrics.and_then(|m| m.batches.clone()),
-                    lag: metrics.and_then(|m| m.source_lag.clone()),
+                    batches: metrics.and_then(|m| m.batches),
+                    lag: metrics.and_then(|m| m.source_lag),
                 },
             )
             .await;
@@ -9359,6 +9359,81 @@ matrix:
             .unwrap();
         assert_eq!(n, 1);
         assert_eq!(*captured.lock().await, vec![json!({"id": 7})]);
+    }
+
+    /// A durable parent fan-out refuses every mode that could hand off rows
+    /// a restart cannot replay or a commit it cannot settle, naming the mode.
+    #[cfg(all(feature = "source-sqlite", feature = "sink-file"))]
+    #[test]
+    fn durable_fan_out_refuses_unsafe_modes_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = |write_mode: &str| {
+            format!(
+                r#"version: 1
+name: handoff
+pipeline:
+  sources:
+    rows: {{ type: sqlite, config: {{ database_url: "sqlite::memory:", query: "SELECT 1 AS id" }} }}
+  sinks:
+    parent: {{ type: file, config: {{ path: "{dir}/parent.jsonl"{write_mode} }} }}
+    kids: {{ type: file, config: {{ path: "{dir}/kid-${{parent.id}}.jsonl" }} }}
+  state: {{ type: file, config: {{ path: "{dir}/state" }} }}
+matrix:
+  - id: parent
+    source: {{ ref: rows }}
+    sink: {{ ref: parent }}
+  - id: kid
+    parent: parent
+    parent_key: id
+    source: {{ ref: rows }}
+    sink: {{ ref: kids }}
+"#,
+                dir = dir.path().display(),
+            )
+        };
+        let graph = |write_mode: &str| {
+            let cfg = crate::config::PipelineConfig::from_text(
+                &yaml(write_mode),
+                std::path::Path::new("handoff.yaml"),
+            )
+            .unwrap();
+            let nodes: HashMap<String, ExpandedNode> = crate::expand::expand(&cfg)
+                .unwrap()
+                .into_iter()
+                .map(|node| (node.id.clone(), node))
+                .collect();
+            let children_of: HashMap<String, Vec<String>> =
+                [("parent".to_string(), vec!["kid".to_string()])].into();
+            (nodes, children_of)
+        };
+        let refusal = |nodes: &HashMap<String, ExpandedNode>,
+                       children: &HashMap<String, Vec<String>>,
+                       opts: &ExecuteOptions| {
+            check_handoff_modes(nodes, children, opts)
+                .unwrap_err()
+                .to_string()
+        };
+
+        let (nodes, children) = graph("");
+        check_handoff_modes(&nodes, &children, &ExecuteOptions::for_tests("handoff")).unwrap();
+        let mut sharded = ExecuteOptions::for_tests("handoff");
+        sharded.shard = Some(faucet_core::ShardSpec::whole());
+        assert!(refusal(&nodes, &children, &sharded).contains("source sharding"));
+        let mut rolled_back = ExecuteOptions::for_tests("handoff");
+        rolled_back.rollback = Some(crate::rollback::RollbackSpec::default());
+        assert!(refusal(&nodes, &children, &rolled_back).contains("run rollback"));
+        // A preview never hands off, so it is never refused.
+        let mut limited = ExecuteOptions::for_tests("handoff");
+        limited.limit = Some(1);
+        limited.shard = Some(faucet_core::ShardSpec::whole());
+        check_handoff_modes(&nodes, &children, &limited).unwrap();
+
+        let (nodes, children) = graph(", write_mode: overwrite");
+        let err = refusal(&nodes, &children, &ExecuteOptions::for_tests("handoff"));
+        assert!(
+            err.contains("matrix row 'parent': durable parent fan-out cannot run with an overwrite destination"),
+            "{err}"
+        );
     }
 
     /// A sink that says its skipped rows are the page's last ones (an output

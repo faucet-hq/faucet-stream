@@ -548,8 +548,19 @@ async fn holder_gone(key: &str, held: &RunLease) -> bool {
     }
 }
 
+/// How long before a lease's stored expiry its holder already treats it as
+/// lost. A peer may take the lease once it has expired by its own clock, which
+/// can run ahead of ours, so the holder stops admitting writes and checkpoints
+/// this much earlier (#1168 R106). Renewals every [`RENEW_EVERY`] still fit
+/// twice inside the shortened window.
+const EXPIRY_MARGIN: Duration = Duration::from_secs(10);
+
 fn renewal_deadline(expires_at: DateTime<Utc>) -> tokio::time::Instant {
-    tokio::time::Instant::now() + (expires_at - Utc::now()).to_std().unwrap_or_default()
+    tokio::time::Instant::now()
+        + (expires_at - Utc::now())
+            .to_std()
+            .unwrap_or_default()
+            .saturating_sub(EXPIRY_MARGIN)
 }
 
 #[allow(clippy::disallowed_methods)] // a runtime timer, not a connector backend call
@@ -855,6 +866,76 @@ mod tests {
             .unwrap();
         release_lease(&store, &key, &lease).await;
         assert!(store.get(&key).await.unwrap().is_none());
+    }
+
+    /// The holder gives up a lease a margin before its stored expiry, so a
+    /// peer taking it at expiry never overlaps a write this holder admitted.
+    #[test]
+    fn the_renewal_deadline_leaves_a_margin_before_expiry() {
+        let ttl = chrono::Duration::from_std(LEASE_TTL).unwrap();
+        let deadline = renewal_deadline(Utc::now() + ttl);
+        let left = deadline - tokio::time::Instant::now();
+        assert!(left <= LEASE_TTL - EXPIRY_MARGIN, "{left:?}");
+        assert!(
+            left > LEASE_TTL - EXPIRY_MARGIN - Duration::from_secs(5),
+            "{left:?}"
+        );
+        assert!(RENEW_EVERY * 2 < LEASE_TTL - EXPIRY_MARGIN);
+        // An expiry inside the margin is already past the deadline.
+        let soon = renewal_deadline(Utc::now() + chrono::Duration::seconds(3));
+        assert!(soon <= tokio::time::Instant::now());
+    }
+
+    /// A namespace reserved by state administration refuses a run with its
+    /// own message, and an unreadable lease is an error to a strict read.
+    #[tokio::test]
+    async fn a_reservation_and_an_unreadable_lease_are_named() {
+        let reserved = LeaseHeld(RunLease::new("state-admin-1", Utc::now()));
+        let message = reserved.message("p");
+        assert!(
+            message.starts_with("'p' is reserved for state administration (lease expires "),
+            "{message}"
+        );
+        let store = MemoryStateStore::new();
+        store
+            .put(&lease_key("p::r"), &json_value("not a lease"))
+            .await
+            .unwrap();
+        let err = read_strict(&store, "p::r").await.unwrap_err().to_string();
+        assert!(err.contains("lease for 'p::r' is unreadable"), "{err}");
+    }
+
+    fn json_value(text: &str) -> Value {
+        Value::String(text.into())
+    }
+
+    /// A run lease needs atomic compare-and-put; a store without it is refused
+    /// rather than leased by a racy plain write.
+    #[tokio::test]
+    async fn requiring_a_lease_refuses_a_store_without_compare_and_put() {
+        struct PlainOnly(MemoryStateStore);
+
+        #[faucet_core::async_trait]
+        impl StateStore for PlainOnly {
+            async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+                self.0.get(key).await
+            }
+            async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+                self.0.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+                self.0.delete(key).await
+            }
+        }
+
+        let store: Arc<dyn StateStore> = Arc::new(PlainOnly(MemoryStateStore::new()));
+        let err = require(store.clone(), "p::r", "run-1", false)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("requires atomic compare-and-put"), "{err}");
+        assert!(store.get(&lease_key("p::r")).await.unwrap().is_none());
     }
 
     /// A store with compare-and-put but no compare-and-delete releases a
@@ -1555,7 +1636,10 @@ mod tests {
             in_cas: Arc::clone(&in_cas),
         });
         let mut lease = RunLease::new("r", Utc::now());
-        lease.expires_at = Utc::now() + chrono::Duration::milliseconds(30);
+        // The confirmed deadline is the stored expiry less the safety margin.
+        lease.expires_at = Utc::now()
+            + chrono::Duration::from_std(EXPIRY_MARGIN).unwrap()
+            + chrono::Duration::milliseconds(30);
         let key = lease_key("p::r");
         let value = serde_json::to_value(&lease).unwrap();
         store.put(&key, &value).await.unwrap();

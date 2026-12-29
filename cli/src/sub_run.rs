@@ -229,6 +229,63 @@ pub(crate) fn derive(node: &ExpandedNode, purpose: SubRun, id: String) -> Expand
 mod tests {
     use super::*;
 
+    /// A store with only plain writes, or with a lease value it cannot read,
+    /// refuses a derived run's write admission instead of running unleased.
+    #[tokio::test]
+    async fn write_admission_refuses_a_store_it_cannot_lease() {
+        struct PlainOnly(faucet_core::MemoryStateStore);
+
+        #[faucet_core::async_trait]
+        impl StateStore for PlainOnly {
+            async fn get(
+                &self,
+                key: &str,
+            ) -> Result<Option<serde_json::Value>, faucet_core::FaucetError> {
+                self.0.get(key).await
+            }
+            async fn put(
+                &self,
+                key: &str,
+                value: &serde_json::Value,
+            ) -> Result<(), faucet_core::FaucetError> {
+                self.0.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), faucet_core::FaucetError> {
+                self.0.delete(key).await
+            }
+        }
+
+        let node = root();
+        let plain: Arc<dyn StateStore> = Arc::new(PlainOnly(faucet_core::MemoryStateStore::new()));
+        let err = WriteAdmission::acquire(&node, "p", plain)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("requires atomic compare-and-put"), "{err}");
+
+        let store: Arc<dyn StateStore> = Arc::new(faucet_core::MemoryStateStore::new());
+        let scope = faucet_core::StateKey::pipeline("p")
+            .with_row(node.id.as_str())
+            .render();
+        store
+            .put(
+                &crate::pipeline_state::keys::lease_key(&scope),
+                &serde_json::json!("not a lease"),
+            )
+            .await
+            .unwrap();
+        let err = WriteAdmission::acquire(&node, "p", store)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("could not acquire the original run lease"),
+            "{err}"
+        );
+    }
+
     fn root() -> ExpandedNode {
         let cfg = crate::config::parse_with_extension(
             r#"version: 1

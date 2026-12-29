@@ -340,4 +340,310 @@ mod tests {
         assert!(store.get(&key(base)).await.unwrap().is_none());
         assert_eq!(store.get(base).await.unwrap(), Some(json!(2)));
     }
+
+    fn spec() -> CaptureSpec {
+        CaptureSpec {
+            projection: Projection::Full,
+            children: vec![("child".into(), "id".into())],
+        }
+    }
+
+    fn clock() -> DateTime<FixedOffset> {
+        "2026-12-28T00:00:00Z".parse().unwrap()
+    }
+
+    /// A store that answers like [`MemoryStateStore`] but cannot delete
+    /// conditionally.
+    struct NoConditionalDelete(MemoryStateStore);
+
+    #[async_trait]
+    impl StateStore for NoConditionalDelete {
+        async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+            self.0.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+            self.0.delete(key).await
+        }
+        fn supports_compare_and_put(&self) -> bool {
+            true
+        }
+        async fn compare_and_put(
+            &self,
+            key: &str,
+            expected: Option<&Value>,
+            value: &Value,
+        ) -> Result<bool, FaucetError> {
+            self.0.compare_and_put(key, expected, value).await
+        }
+    }
+
+    #[test]
+    fn a_store_without_conditional_deletes_cannot_hold_a_handoff() {
+        let store: Arc<dyn StateStore> = Arc::new(NoConditionalDelete(MemoryStateStore::new()));
+        let err = Journal::new(store, "p::parent")
+            .check_backend()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("needs atomic conditional state writes and deletes"),
+            "{err}"
+        );
+        let memory: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        Journal::new(memory, "p::parent").check_backend().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_handoff_is_refused() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        store
+            .put(&key("p::parent"), &json!("garbage"))
+            .await
+            .unwrap();
+        let err = Journal::new(store, "p::parent")
+            .load(Some(&spec()))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("fan-out handoff for 'p::parent' is unreadable"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_moved_bookmark_conflicts_with_the_handoff() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let base = "p::parent";
+        let held = HeldBookmark::default();
+        held.hold(Some(json!(1))).await;
+        held.put(base, &json!(2)).await.unwrap();
+        store.put(base, &json!(9)).await.unwrap();
+        let journal = Journal::new(store.clone(), base);
+        let err = journal
+            .publish(spec(), "g", clock(), &held, vec![json!({"id": 1})])
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("changed concurrently"), "{err}");
+        assert!(store.get(&key(base)).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_second_publication_conflicts_with_the_first() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let base = "p::parent";
+        let held = HeldBookmark::default();
+        let journal = Journal::new(store.clone(), base);
+        journal
+            .publish(spec(), "g1", clock(), &held, vec![json!({"id": 1})])
+            .await
+            .unwrap();
+        let err = journal
+            .publish(spec(), "g2", clock(), &held, vec![json!({"id": 2})])
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("changed concurrently"), "{err}");
+        let (pending, _) = journal.load(Some(&spec())).await.unwrap().unwrap();
+        assert_eq!(pending.generation, "g1");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_handoff_is_refused_before_it_is_stored() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let base = "p::parent";
+        let big = "x".repeat(MAX_JOURNAL_BYTES as usize + 1);
+        let err = Journal::new(store.clone(), base)
+            .publish(
+                spec(),
+                "g",
+                clock(),
+                &HeldBookmark::default(),
+                vec![json!({ "id": big })],
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                &err,
+                FaucetError::BudgetExceeded { budget, limit, actual }
+                    if budget == "fan-out handoff bytes"
+                        && *limit == MAX_JOURNAL_BYTES
+                        && *actual > MAX_JOURNAL_BYTES
+            ),
+            "{err}"
+        );
+        assert!(store.get(&key(base)).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn the_size_counter_flushes_and_names_the_serialization_failure() {
+        use std::io::Write as _;
+        let mut size = JournalSize(0);
+        size.write_all(b"abc").unwrap();
+        size.flush().unwrap();
+        assert_eq!(size.0, 3);
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let err = Journal::new(store, "p::parent")
+            .serialization_error()
+            .to_string();
+        assert!(err.contains("cannot be serialized"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_held_bookmark_cannot_be_deleted() {
+        let held = HeldBookmark::default();
+        held.hold(Some(json!(1))).await;
+        assert_eq!(held.get("k").await.unwrap(), Some(json!(1)));
+        let err = held.delete("k").await.unwrap_err().to_string();
+        assert!(
+            err.contains("cannot delete a held fan-out bookmark"),
+            "{err}"
+        );
+    }
+
+    /// Publish a handoff whose bookmark moves from `previous` to `next`, and
+    /// return a settlement for it.
+    async fn settlement(
+        store: &Arc<dyn StateStore>,
+        previous: Option<Value>,
+        next: Option<Value>,
+    ) -> Settlement {
+        let base = "p::parent";
+        if let Some(previous) = &previous {
+            store.put(base, previous).await.unwrap();
+        }
+        let held = HeldBookmark::default();
+        held.hold(previous).await;
+        if let Some(next) = &next {
+            held.put(base, next).await.unwrap();
+        }
+        let journal = Journal::new(store.clone(), base);
+        let (pending, raw) = journal
+            .publish(spec(), "g", clock(), &held, vec![json!({"id": 1})])
+            .await
+            .unwrap();
+        let lease = crate::pipeline_state::lease::try_acquire(store.clone(), base, "settle", false)
+            .await
+            .unwrap()
+            .unwrap();
+        Settlement::new(("parent".into(), None), journal, pending, raw, lease, None)
+    }
+
+    async fn conflict_of(settlement: Settlement, cancel: &CancellationToken) -> String {
+        let err = settlement.settle(cancel).await.unwrap_err().to_string();
+        settlement.release().await;
+        err
+    }
+
+    #[tokio::test]
+    async fn settlement_refuses_a_replaced_handoff() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let s = settlement(&store, Some(json!(1)), Some(json!(2))).await;
+        store
+            .put(&key("p::parent"), &json!({"other": true}))
+            .await
+            .unwrap();
+        let err = conflict_of(s, &CancellationToken::new()).await;
+        assert!(err.contains("changed concurrently"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn settlement_stops_when_the_run_is_cancelled() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let s = settlement(&store, Some(json!(1)), Some(json!(2))).await;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = conflict_of(s, &cancel).await;
+        assert!(err.contains("changed concurrently"), "{err}");
+        assert_eq!(store.get("p::parent").await.unwrap(), Some(json!(1)));
+        assert!(store.get(&key("p::parent")).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn settlement_refuses_a_bookmark_another_writer_moved() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let s = settlement(&store, Some(json!(1)), Some(json!(2))).await;
+        store.put("p::parent", &json!(7)).await.unwrap();
+        let err = conflict_of(s, &CancellationToken::new()).await;
+        assert!(err.contains("changed concurrently"), "{err}");
+        assert_eq!(store.get("p::parent").await.unwrap(), Some(json!(7)));
+    }
+
+    #[tokio::test]
+    async fn settlement_without_a_new_bookmark_requires_the_old_one() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let s = settlement(&store, Some(json!(1)), None).await;
+        store.put("p::parent", &json!(7)).await.unwrap();
+        let err = conflict_of(s, &CancellationToken::new()).await;
+        assert!(err.contains("changed concurrently"), "{err}");
+
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let s = settlement(&store, Some(json!(1)), None).await;
+        s.settle(&CancellationToken::new()).await.unwrap();
+        s.release().await;
+        assert_eq!(store.get("p::parent").await.unwrap(), Some(json!(1)));
+        assert!(store.get(&key("p::parent")).await.unwrap().is_none());
+    }
+
+    /// A store whose conditional delete never matches, as when another
+    /// writer replaced the handoff between the read and the delete.
+    struct DeleteAlwaysLoses(MemoryStateStore);
+
+    #[async_trait]
+    impl StateStore for DeleteAlwaysLoses {
+        async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+            self.0.get(key).await
+        }
+        async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+            self.0.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+            self.0.delete(key).await
+        }
+        fn supports_compare_and_put(&self) -> bool {
+            true
+        }
+        async fn compare_and_put(
+            &self,
+            key: &str,
+            expected: Option<&Value>,
+            value: &Value,
+        ) -> Result<bool, FaucetError> {
+            self.0.compare_and_put(key, expected, value).await
+        }
+        fn supports_compare_and_delete(&self) -> bool {
+            true
+        }
+        async fn compare_and_delete(
+            &self,
+            key: &str,
+            expected: &Value,
+        ) -> Result<bool, FaucetError> {
+            if key.ends_with(&key_suffix()) {
+                return Ok(false);
+            }
+            self.0.compare_and_delete(key, expected).await
+        }
+    }
+
+    fn key_suffix() -> String {
+        key("p::parent").trim_start_matches("p::parent").to_string()
+    }
+
+    #[tokio::test]
+    async fn settlement_reports_a_lost_retirement() {
+        let store: Arc<dyn StateStore> = Arc::new(DeleteAlwaysLoses(MemoryStateStore::new()));
+        let s = settlement(&store, Some(json!(1)), Some(json!(2))).await;
+        let err = conflict_of(s, &CancellationToken::new()).await;
+        assert!(err.contains("changed concurrently"), "{err}");
+        assert_eq!(store.get("p::parent").await.unwrap(), Some(json!(2)));
+    }
 }

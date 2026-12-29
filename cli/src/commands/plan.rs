@@ -1522,4 +1522,123 @@ pipeline:
         refuse_side_effecting_live_read("rest").unwrap();
         refuse_side_effecting_live_read("postgres").unwrap();
     }
+
+    fn plan_args(config: std::path::PathBuf, limit: usize) -> PlanArgs {
+        PlanArgs {
+            config: Some(config),
+            row: None,
+            sample: None,
+            live: true,
+            limit,
+            json: false,
+            diff: false,
+            impact: false,
+            depth: 5,
+            resolve_secrets: false,
+            profile: None,
+            policy: None,
+            env_file: None,
+            no_env_file: true,
+            param: vec![],
+            param_env: vec![],
+        }
+    }
+
+    /// `faucet plan --live` pulls a capped sample through `run`, with the
+    /// final page clipped or the source exhausted first, and renders it; a
+    /// stdout sink reports no destination schema (schemaless).
+    #[cfg(all(feature = "source-sqlite", feature = "sink-stdout"))]
+    #[tokio::test]
+    async fn live_plan_runs_end_to_end_with_a_schemaless_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.yaml");
+        std::fs::write(
+            &path,
+            r#"version: 1
+pipeline:
+  source:
+    type: sqlite
+    config:
+      database_url: "sqlite::memory:"
+      query: "SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4"
+      batch_size: 2
+  sink: { type: stdout, config: {} }
+"#,
+        )
+        .unwrap();
+        // Clipped: three of four rows; exhausted: the stream ends first.
+        run(plan_args(path.clone(), 3)).await.unwrap();
+        run(plan_args(path.clone(), 10)).await.unwrap();
+
+        let cfg = crate::config::PipelineConfig::from_path(&path, None).unwrap();
+        let nodes = expand::expand(&cfg).unwrap();
+        let live = load_live_sample(&plan_args(path, 10), &nodes[0], &Default::default())
+            .await
+            .unwrap();
+        assert!(!live.clipped_page);
+        assert_eq!(live.pages.iter().map(|p| p.records.len()).sum::<usize>(), 4);
+        let sink =
+            crate::registry::build_sink("stdout", serde_json::json!({}), &Default::default())
+                .await
+                .unwrap();
+        let (schema, status, error) = read_sink_schema(sink.as_ref()).await;
+        assert!(schema.is_none() && error.is_none());
+        assert_eq!(status, SchemaDeltaStatus::Schemaless);
+    }
+
+    #[test]
+    fn an_invalid_sample_array_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.json");
+        std::fs::write(&path, "[{\"id\": 1},").unwrap();
+        let err = read_sample_file(&path).unwrap_err().to_string();
+        assert!(err.contains("invalid --sample JSON array"), "{err}");
+        assert!(err.contains("bad.json"), "{err}");
+    }
+
+    /// The human report names every way a sink delta can be missing, and the
+    /// destination schema error.
+    #[cfg(all(feature = "source-sqlite", feature = "sink-stdout"))]
+    #[test]
+    fn human_report_names_each_missing_delta() {
+        let cfg = crate::config::PipelineConfig::from_text(
+            r#"version: 1
+pipeline:
+  source: { type: sqlite, config: { database_url: "sqlite::memory:", query: "SELECT 1 AS id" } }
+  sink: { type: stdout, config: {} }
+"#,
+            std::path::Path::new("plan.yaml"),
+        )
+        .unwrap();
+        let nodes = expand::expand(&cfg).unwrap();
+        for status in [
+            SchemaDeltaStatus::Compared,
+            SchemaDeltaStatus::Schemaless,
+            SchemaDeltaStatus::Unavailable,
+            SchemaDeltaStatus::Unreported,
+            SchemaDeltaStatus::EmptySample,
+            SchemaDeltaStatus::SampleFailed,
+        ] {
+            let mut report = build_plan_report(&nodes[0]);
+            report.sample = Some(SampleReport {
+                source: "fixture".into(),
+                input_records: 1,
+                output_records: 1,
+                dlq_records: 0,
+                inferred_schema: serde_json::json!({}),
+                sink_schema: None,
+                schema_delta: SchemaDeltaReport {
+                    schemaless_sink: false,
+                    status,
+                    schema_error: Some("schema service unavailable".into()),
+                    additions: vec!["a".into()],
+                    widenings: Vec::new(),
+                    incompatible: vec!["b".into()],
+                    droppable_required: Vec::new(),
+                },
+                error: Some("sample run failed".into()),
+            });
+            render_human(&report);
+        }
+    }
 }

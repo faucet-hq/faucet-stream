@@ -745,6 +745,42 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn marker_json(state_key: &str, run_id: &str) -> Value {
+        json!({
+            "run_id": run_id,
+            "pipeline": "p",
+            "row": "r",
+            "state_key": state_key,
+            "started_at": "2026-01-01T00:00:00Z",
+            "clock": "2026-01-01T00:00:00+00:00",
+            "sink_kind": "sqlite",
+            "sink_uri": "sqlite://dst",
+            "mode": "append",
+            "delivery": "at_least_once",
+            "run_id_column": "_faucet_run_id",
+        })
+    }
+
+    /// A marker is trusted only at the key its own scope and run id name: a
+    /// copy under another run's key or scope is refused, not acted on.
+    #[test]
+    fn a_marker_is_read_only_at_its_own_key() {
+        let key = state::marker_key("p::r", "run-1");
+        let marker = read_marker("p::r", &key, marker_json("p::r", "run-1")).unwrap();
+        assert_eq!(marker.run_id, "run-1");
+        for (scope, value) in [
+            ("p::r", marker_json("p::r", "run-2")),
+            ("p::r", marker_json("p::other", "run-1")),
+        ] {
+            let err = read_marker(scope, &key, value).unwrap_err().to_string();
+            assert!(err.contains("marker identity does not match"), "{err}");
+        }
+        let err = read_marker("p::r", &key, json!("garbage"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("malformed marker"), "{err}");
+    }
+
     #[test]
     fn run_id_column_follows_the_prefix() {
         assert_eq!(run_id_column(None), "_faucet_run_id");
