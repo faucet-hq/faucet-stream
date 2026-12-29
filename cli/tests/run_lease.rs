@@ -99,6 +99,61 @@ async fn a_live_lease_refuses_a_second_run_until_forced() {
     other.release().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_child_lease_refuses_writes_even_when_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.jsonl");
+    std::fs::write(&input, "{\"id\":1}\n").unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let doc = json!({
+        "version": 1,
+        "name": "leased",
+        "pipeline": {
+            "source": {"type": "file", "config": {"path": input}},
+            "sink": {"type": "file", "config": {"path": dir.path().join("parent.jsonl")}},
+            "state": {"type": "file", "config": {"path": state}},
+        },
+        "matrix": [
+            {"id": "parent"},
+            {
+                "id": "child",
+                "parent": "parent",
+                "parent_key": "id",
+                "sink": {"config": {"path": dir.path().join("child-${parent.id}.jsonl")}},
+            },
+        ],
+    });
+    let cfg =
+        PipelineConfig::from_text(&doc.to_string(), std::path::Path::new("leased.json")).unwrap();
+    let store = FileStateStore::new(&state);
+    let child_key = faucet_core::StateKey::invocation("leased", "child")
+        .with_parent_value(&json!(1))
+        .render();
+    let lease_key = faucet_cli::pipeline_state::keys::lease_key(&child_key);
+    let lease_path = store.path_for(&lease_key);
+    std::fs::write(&lease_path, "damaged lease").unwrap();
+
+    for force in [false, true] {
+        let summary = run_expanded(expand(&cfg).unwrap(), opts(force))
+            .await
+            .unwrap();
+        let child = summary
+            .invocations
+            .iter()
+            .find(|row| row.row_id == "child")
+            .unwrap();
+        let error = child.error.as_deref().expect("child lease refusal");
+        assert!(error.contains("could not acquire run lease"), "{error}");
+        assert_eq!(child.records_written, 0);
+        assert!(!dir.path().join("child-1.jsonl").exists());
+        assert_eq!(
+            std::fs::read_to_string(&lease_path).unwrap(),
+            "damaged lease"
+        );
+    }
+}
+
 /// A source that never yields: the run it belongs to holds its lease until
 /// it is aborted.
 struct Stuck;
