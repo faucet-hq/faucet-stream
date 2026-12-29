@@ -102,6 +102,9 @@ pub struct ResultPage {
     pub rows: Vec<Vec<Field>>,
     /// The token of the next page, `None` on the last one.
     pub next_token: Option<String>,
+    /// Rows in the whole result (`TotalNumRows`), when the service reports a
+    /// non-negative count.
+    pub total_rows: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -411,6 +414,7 @@ impl DataApiClient {
                 .next_token()
                 .filter(|t| !t.is_empty())
                 .map(str::to_string),
+            total_rows: Some(out.total_num_rows()).filter(|n| *n >= 0),
         })
     }
 

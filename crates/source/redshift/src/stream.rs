@@ -58,7 +58,74 @@ enum Cursor<'a> {
         token: Option<String>,
         columns: Vec<DataColumn>,
         done: bool,
+        /// Evidence that the pages add up to the whole result.
+        walk: PageWalk,
     },
+}
+
+/// The most consecutive empty pages a Data API result may serve: a service
+/// that keeps issuing fresh tokens for empty pages cannot hold a read open.
+const MAX_EMPTY_PAGES: u32 = 32;
+
+/// Result-completeness evidence for a Data API read: a repeated `NextToken` is
+/// a cycle (it would duplicate rows or spin), a run of empty pages is bounded,
+/// and at the end the rows read must equal the total the service reported
+/// (`TotalNumRows`, else `DescribeStatement.ResultRows`). Pure.
+#[derive(Debug, Default)]
+struct PageWalk {
+    expected: Option<i64>,
+    rows_seen: u64,
+    empty_run: u32,
+    tokens: std::collections::HashSet<String>,
+}
+
+impl PageWalk {
+    fn new(described_rows: i64) -> Self {
+        Self {
+            expected: Some(described_rows).filter(|n| *n >= 0),
+            ..Self::default()
+        }
+    }
+
+    /// One page arrived with `rows` rows, a total (if reported) and the next
+    /// token (if any). Returns whether the result is exhausted.
+    fn page(
+        &mut self,
+        rows: usize,
+        total: Option<i64>,
+        next: Option<&str>,
+    ) -> Result<bool, FaucetError> {
+        if let Some(t) = total {
+            self.expected = Some(t);
+        }
+        self.rows_seen += rows as u64;
+        self.empty_run = if rows == 0 { self.empty_run + 1 } else { 0 };
+        let Some(token) = next else {
+            if let Some(want) = self.expected
+                && want as u64 != self.rows_seen
+            {
+                return Err(FaucetError::Source(format!(
+                    "redshift data api: the statement returned {} of {want} row(s); the result \
+                     is incomplete",
+                    self.rows_seen
+                )));
+            }
+            return Ok(true);
+        };
+        if !self.tokens.insert(token.to_string()) {
+            return Err(FaucetError::Source(
+                "redshift data api: the service repeated a result page token; reading on would \
+                 duplicate rows or never end"
+                    .into(),
+            ));
+        }
+        if self.empty_run > MAX_EMPTY_PAGES {
+            return Err(FaucetError::Source(format!(
+                "redshift data api: {MAX_EMPTY_PAGES} empty result pages in a row; stopping"
+            )));
+        }
+        Ok(false)
+    }
 }
 
 /// Incremental-read context (column + starting position).
@@ -249,6 +316,7 @@ impl RedshiftSource {
                     token: None,
                     columns: Vec::new(),
                     done: !done.has_result_set,
+                    walk: PageWalk::new(done.rows),
                 })
             }
             Conn::Wire(pool) => {
@@ -294,6 +362,7 @@ impl RedshiftSource {
                 token,
                 columns,
                 done,
+                walk,
             } => {
                 if *done {
                     return Ok((Vec::new(), true));
@@ -311,8 +380,9 @@ impl RedshiftSource {
                     .iter()
                     .map(|f| data_api::row_to_json(columns, f).map(Value::Object))
                     .collect::<Result<_, _>>()?;
+                let rows: Vec<Value> = rows;
+                *done = walk.page(rows.len(), page.total_rows, page.next_token.as_deref())?;
                 *token = page.next_token;
-                *done = token.is_none();
                 Ok((rows, *done))
             }
         }
@@ -619,4 +689,46 @@ impl Source for RedshiftSource {
 }
 
 #[cfg(test)]
-mod tests;
+mod walk_tests {
+    use super::*;
+
+    /// R229 / R224: the pages must add up to the reported total, tokens never
+    /// repeat and a run of empty pages is bounded.
+    #[test]
+    fn the_page_walk_reconciles_totals_and_refuses_cycles() {
+        // Total from the page wins over the described count; exact match passes.
+        let mut w = PageWalk::new(7);
+        assert!(!w.page(2, Some(5), Some("t1")).unwrap());
+        assert!(w.page(3, Some(5), None).unwrap());
+        // Short result.
+        let mut w = PageWalk::new(-1);
+        assert!(!w.page(2, Some(5), Some("t1")).unwrap());
+        let e = w.page(1, Some(5), None).unwrap_err().to_string();
+        assert!(e.contains("3 of 5"), "{e}");
+        // No evidence at all: nothing to compare.
+        let mut w = PageWalk::new(-1);
+        assert!(w.page(4, None, None).unwrap());
+        // Described rows are the fallback.
+        let mut w = PageWalk::new(2);
+        assert!(w.page(1, None, None).is_err());
+        // A repeated token is a cycle.
+        let mut w = PageWalk::new(-1);
+        assert!(!w.page(1, None, Some("a")).unwrap());
+        assert!(
+            w.page(1, None, Some("a"))
+                .unwrap_err()
+                .to_string()
+                .contains("repeated")
+        );
+        // Fresh tokens on endless empty pages are bounded.
+        let mut w = PageWalk::new(-1);
+        let mut err = None;
+        for i in 0..100 {
+            if let Err(e) = w.page(0, None, Some(&format!("t{i}"))) {
+                err = Some(e.to_string());
+                break;
+            }
+        }
+        assert!(err.unwrap().contains("empty result pages"));
+    }
+}
