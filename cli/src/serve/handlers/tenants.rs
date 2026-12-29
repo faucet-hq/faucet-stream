@@ -149,17 +149,6 @@ pub async fn create_tenant(
     validate_tenant_id(&body.id).map_err(ServeError::BadConfig)?;
     check_fields(&body.limits, &body.notifications)?;
     let history = state.history();
-    if history
-        .tenant_get(&body.id)
-        .await
-        .map_err(store_err)?
-        .is_some()
-    {
-        return Err(ServeError::Conflict(format!(
-            "tenant '{}' already exists",
-            body.id
-        )));
-    }
     let now = Utc::now();
     let mut rec = TenantRecord {
         id: body.id,
@@ -174,7 +163,14 @@ pub async fn create_tenant(
         created_by: actor.principal.clone(),
     };
     tenants::seal_notifications(&state.tenants(), &mut rec, body.notifications)?;
-    history.tenant_upsert(&rec).await.map_err(store_err)?;
+    // Insert only when the id is free: a concurrent create must not be
+    // overwritten (#1168 R263).
+    if !history.tenant_insert(&rec).await.map_err(store_err)? {
+        return Err(ServeError::Conflict(format!(
+            "tenant '{}' already exists",
+            rec.id
+        )));
+    }
     crate::serve::audit::write(
         &state,
         &for_tenant(&actor, &rec.id),
@@ -231,18 +227,55 @@ pub async fn patch_tenant(
     Path(tenant): Path<String>,
     Json(body): Json<PatchTenant>,
 ) -> Result<Json<TenantView>, ServeError> {
-    let mut rec = tenants::get_tenant(&state, &tenant).await?;
-    if let Some(n) = body.name {
-        rec.name = Some(n).filter(|n| !n.trim().is_empty());
-    }
-    if let Some(l) = body.labels {
-        rec.labels = l;
-    }
-    if let Some(l) = body.limits {
-        rec.limits = l;
-    }
     if let Some(n) = &body.notifications {
         tenants::validate_notifications(n).map_err(ServeError::BadConfig)?;
+    }
+    // Compare-and-replace on the record read: a concurrent edit is re-read
+    // and this patch applied over it, and a tenant deleted meanwhile is not
+    // put back (#1168 R263).
+    for _ in 0..PATCH_ATTEMPTS {
+        let read = tenants::get_tenant(&state, &tenant).await?;
+        let (rec, action) = apply_patch(&state, read.clone(), &body)?;
+        if state
+            .history()
+            .tenant_replace(&read, &rec)
+            .await
+            .map_err(store_err)?
+        {
+            crate::serve::audit::write(
+                &state,
+                &for_tenant(&actor, &tenant),
+                action,
+                None,
+                None,
+                "ok",
+            )
+            .await;
+            return Ok(Json(view(&state, rec).await?));
+        }
+    }
+    Err(ServeError::Conflict(format!(
+        "tenant '{tenant}' kept changing while it was being updated; retry"
+    )))
+}
+
+/// How many times a PATCH re-reads a tenant another write changed.
+const PATCH_ATTEMPTS: usize = 5;
+
+/// `read` with the present fields of `body` applied, and the audit action.
+fn apply_patch(
+    state: &ServerState,
+    mut rec: TenantRecord,
+    body: &PatchTenant,
+) -> Result<(TenantRecord, &'static str), ServeError> {
+    if let Some(n) = body.name.clone() {
+        rec.name = Some(n).filter(|n| !n.trim().is_empty());
+    }
+    if let Some(l) = body.labels.clone() {
+        rec.labels = l;
+    }
+    if let Some(l) = body.limits.clone() {
+        rec.limits = l;
     }
     let action = match body.suspended {
         Some(true) if !rec.suspended => "tenant.suspend",
@@ -253,25 +286,11 @@ pub async fn patch_tenant(
         rec.suspended = s;
     }
     rec.limits.validate().map_err(ServeError::BadConfig)?;
-    if let Some(n) = body.notifications {
+    if let Some(n) = body.notifications.clone() {
         tenants::seal_notifications(&state.tenants(), &mut rec, n)?;
     }
     rec.updated_at = Utc::now();
-    state
-        .history()
-        .tenant_upsert(&rec)
-        .await
-        .map_err(store_err)?;
-    crate::serve::audit::write(
-        &state,
-        &for_tenant(&actor, &tenant),
-        action,
-        None,
-        None,
-        "ok",
-    )
-    .await;
-    Ok(Json(view(&state, rec).await?))
+    Ok((rec, action))
 }
 
 pub async fn delete_tenant(

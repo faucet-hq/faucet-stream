@@ -103,6 +103,39 @@ async fn run_budget_grants_never_pass_the_ceiling() {
     assert_eq!(a.budget_spent("orphan").await.unwrap(), None);
 }
 
+/// A tenant create inserts only a free id, and a replace of a tenant
+/// deleted after its read does not recreate it (#1168 R263).
+#[cfg(feature = "tenants")]
+#[tokio::test]
+async fn tenant_insert_is_exclusive_and_replace_never_recreates() {
+    use faucet_cli::serve::history::tenants::TenantRecord;
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "tenants.db").await;
+    let now = Utc::now();
+    let t = TenantRecord {
+        id: "acme".into(),
+        name: None,
+        labels: BTreeMap::new(),
+        limits: Default::default(),
+        notifications: Vec::new(),
+        notifications_sealed: None,
+        suspended: false,
+        created_at: now,
+        updated_at: now,
+        created_by: "t".into(),
+    };
+    assert!(h.tenant_insert(&t).await.unwrap());
+    let mut other = t.clone();
+    other.name = Some("other".into());
+    assert!(!h.tenant_insert(&other).await.unwrap(), "id taken");
+    assert_eq!(h.tenant_get("acme").await.unwrap().unwrap(), t);
+    assert!(h.tenant_replace(&t, &other).await.unwrap());
+    assert!(!h.tenant_replace(&t, &other).await.unwrap(), "stale read");
+    h.tenant_delete("acme").await.unwrap();
+    assert!(!h.tenant_replace(&other, &t).await.unwrap());
+    assert!(h.tenant_get("acme").await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn insert_new_claims_an_id_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -1215,6 +1248,59 @@ mod templates {
         let st = s.template_state("legacy").await.unwrap();
         assert_eq!(st.status, TemplateStatus::Launched);
         assert!(st.deprecation.is_none());
+    }
+
+    /// Pruning re-checks, inside its delete transaction, whether a channel,
+    /// the launched version or the rollback target names the version: a
+    /// promotion that committed after pruning read its protected set keeps
+    /// the version instead of being cascaded away (#1168 R234).
+    #[tokio::test]
+    async fn pruning_keeps_a_version_labelled_after_the_protected_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "tpl-prune-race.db").await;
+        for _ in 0..4 {
+            s.template_register(&draft("orders", None)).await.unwrap();
+        }
+        // v1 promoted after the (simulated) protected-set read.
+        s.template_set_tag("orders", "prod", 1, None).await.unwrap();
+        assert!(!s.template_prune_version("orders", 1).await.unwrap());
+        assert_eq!(s.template_tags("orders").await.unwrap()["prod"], 1);
+        // v2 launched, then v3: v3 stable, v2 the rollback target.
+        s.template_launch("orders", 2, None, None).await.unwrap();
+        s.template_launch("orders", 3, None, None).await.unwrap();
+        assert!(!s.template_prune_version("orders", 2).await.unwrap());
+        assert!(!s.template_prune_version("orders", 3).await.unwrap());
+        // v4 is named by nothing: pruned.
+        assert!(s.template_prune_version("orders", 4).await.unwrap());
+        assert_eq!(s.template_versions("orders").await.unwrap(), vec![3, 2, 1]);
+    }
+
+    /// A whole-template delete is one transaction: when the version delete
+    /// fails, the channels and launch log deleted before it are restored, so
+    /// no version body is left without its release metadata (#1168 R235).
+    #[tokio::test]
+    async fn an_interrupted_whole_template_delete_keeps_its_release_metadata() {
+        use sqlx::Connection as _;
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "tpl-delete-all.db").await;
+        s.template_register(&draft("orders", None)).await.unwrap();
+        s.template_set_tag("orders", "prod", 1, None).await.unwrap();
+        s.template_launch("orders", 1, None, None).await.unwrap();
+        {
+            let url = format!("sqlite:{}", dir.path().join("tpl-delete-all.db").display());
+            let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+            sqlx::query(
+                "CREATE TRIGGER refuse_template_delete BEFORE DELETE ON faucet_templates \
+                 BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        assert!(s.template_delete("orders", None).await.is_err());
+        assert_eq!(s.template_versions("orders").await.unwrap(), vec![1]);
+        assert_eq!(s.template_tags("orders").await.unwrap()["prod"], 1);
+        assert_eq!(s.template_launches("orders").await.unwrap().len(), 1);
     }
 
     #[tokio::test]
