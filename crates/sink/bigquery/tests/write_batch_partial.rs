@@ -621,3 +621,50 @@ async fn a_later_chunk_failure_keeps_the_settled_chunks_outcomes() {
     let (sink, _sa_file) = build_sink(&server, 2).await;
     assert!(sink.write_batch_partial(&records).await.is_err());
 }
+
+/// R494: `batch_size: 0` is no row-count limit, but a request is still cut by
+/// size; a single row above the request limit fails on its own before any send.
+#[tokio::test]
+async fn insert_requests_are_cut_by_size_and_oversized_rows_fail_alone() {
+    let server = MockServer::start().await;
+    mount_token_endpoint(&server).await;
+    Mock::given(method("POST"))
+        .and(path(insert_path()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    let (sink, _sa_file) = build_sink(&server, 0).await;
+    let big = "x".repeat(5 * 1024 * 1024);
+    // Two 5 MiB rows cannot share an 8 MiB request.
+    let records = vec![json!({"id": 1, "name": big}), json!({"id": 2, "name": big})];
+    let out = sink.write_batch_partial(&records).await.unwrap();
+    assert!(out.iter().all(Result::is_ok), "{out:?}");
+    let sent = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path().ends_with("/insertAll"))
+        .count();
+    assert_eq!(sent, 2);
+
+    // One row above the limit fails alone; its neighbours are still written.
+    let before = server.received_requests().await.unwrap().len();
+    let huge = "y".repeat(9 * 1024 * 1024);
+    let records = vec![
+        json!({"id": 1}),
+        json!({"id": 2, "name": huge}),
+        json!({"id": 3}),
+    ];
+    let out = sink.write_batch_partial(&records).await.unwrap();
+    assert!(out[0].is_ok() && out[2].is_ok(), "{out:?}");
+    let e = out[1].as_ref().unwrap_err().to_string();
+    assert!(e.contains("request limit"), "{e}");
+    let after = server.received_requests().await.unwrap().len();
+    assert!(after > before);
+    // write_batch refuses the page naming the row before sending anything.
+    let sent_before = after;
+    let e = sink.write_batch(&records).await.unwrap_err().to_string();
+    assert!(e.contains("row 1") && e.contains("nothing was sent"), "{e}");
+    assert_eq!(server.received_requests().await.unwrap().len(), sent_before);
+}

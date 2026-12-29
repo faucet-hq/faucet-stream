@@ -19,6 +19,14 @@ Reach for it when you want to land events, CDC streams, or query results into a 
 - **Dead-letter queue** — surfaces per-row `insertErrors` so only the rows BigQuery actually rejected are routed to the DLQ; committed rows are never duplicated.
 - **Client built once** — the authenticated BigQuery client is constructed (and credentials validated) in `new()` and reused for every write.
 
+## Request size
+
+An `insertAll` request is cut at 8 MiB of estimated payload (BigQuery rejects over
+10 MB), in addition to `batch_size` (`0` still means no row-count limit). A single
+row that alone exceeds the limit can never be sent: `write_batch_partial` fails it
+on its own (DLQ-routable) and `write_batch` refuses the page naming the row, before
+any request. The limit is a constant that mirrors the service's own.
+
 ## Installation
 
 ```bash

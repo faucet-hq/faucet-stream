@@ -1149,6 +1149,33 @@ fn shared_client(
     Ok(cell.get_or_init(|| client).clone())
 }
 
+/// BigQuery rejects an `insertAll` request over 10 MB; a chunk is cut at 8 MiB
+/// of estimated payload so the real request (insert ids and the JSON envelope
+/// included) stays under it.
+pub(crate) const MAX_INSERT_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+
+/// Per-row envelope the estimate adds (`insertId`, `json` wrapper, separators).
+const INSERT_ROW_ENVELOPE_BYTES: usize = 64;
+
+/// Estimated bytes one row adds to an `insertAll` request.
+pub(crate) fn estimate_row_bytes(row: &Value) -> usize {
+    faucet_core::usage::estimate_json_bytes(row) as usize + INSERT_ROW_ENVELOPE_BYTES
+}
+
+/// `records` as `insertAll` chunks: at most `batch_size` rows (`0` = no row
+/// limit) and [`MAX_INSERT_REQUEST_BYTES`] of estimated payload each. Pure.
+pub(crate) fn insert_chunks(
+    records: &[Value],
+    batch_size: usize,
+) -> Vec<faucet_core::batching::BoundedChunk<'_, Value>> {
+    faucet_core::batching::chunks_bounded(
+        records,
+        batch_size,
+        MAX_INSERT_REQUEST_BYTES,
+        estimate_row_bytes,
+    )
+}
+
 /// The per-row text for the rows of an `insertAll` request that failed after
 /// earlier requests settled: a definitive client-side rejection (4xx other than
 /// 408/429) did not insert them; any other failure may have. Pure.
@@ -2361,17 +2388,23 @@ impl BigQueryDriver {
             return Ok(records.len());
         }
 
-        let chunks: Vec<&[Value]> = if self.config.batch_size == 0 {
-            // Sentinel: pass the entire upstream page through in a single
-            // insertAll call. Subject to BigQuery's ~10MB request limit.
-            vec![records]
-        } else {
-            records.chunks(self.config.batch_size).collect()
-        };
+        // `batch_size: 0` means no row-count limit, but a request is still
+        // split by size so it stays under BigQuery's 10 MB insertAll limit
+        // (a request that fails after earlier chunks were accepted is a
+        // partial write).
+        let chunks = insert_chunks(records, self.config.batch_size);
+        if let Some(big) = chunks.iter().find(|c| c.oversized) {
+            return Err(FaucetError::Sink(format!(
+                "BigQuery insertAll: row {} is ~{} bytes, above the {MAX_INSERT_REQUEST_BYTES}-byte \
+                 request limit; nothing was sent",
+                big.start,
+                estimate_row_bytes(&big.items[0])
+            )));
+        }
 
         let mut total = 0;
         for chunk in chunks {
-            total += self.insert_batch(calls, chunk).await?;
+            total += self.insert_batch(calls, chunk.items).await?;
         }
 
         let table = format!(
@@ -3087,15 +3120,22 @@ impl BigQueryDriver {
         // says. Runs without a DLQ go through `write_batch`, which does take
         // the load path (#612).
 
-        let chunks: Vec<&[Value]> = if self.config.batch_size == 0 {
-            vec![records]
-        } else {
-            records.chunks(self.config.batch_size).collect()
-        };
+        let chunks = insert_chunks(records, self.config.batch_size);
 
         let mut outcomes: Vec<faucet_core::RowOutcome> = Vec::with_capacity(records.len());
 
-        for chunk in chunks {
+        for bounded in chunks {
+            let chunk = bounded.items;
+            if bounded.oversized {
+                // One row alone is above the request limit: it can never be
+                // sent, and fails on its own (DLQ-routable).
+                outcomes.push(Err(FaucetError::Sink(format!(
+                    "BigQuery insertAll: row is ~{} bytes, above the {MAX_INSERT_REQUEST_BYTES}-byte \
+                     request limit",
+                    estimate_row_bytes(&chunk[0])
+                ))));
+                continue;
+            }
             // `skipInvalidRows=true`: BigQuery commits every valid row and
             // returns `insertErrors` only for the rejected ones. This is what
             // makes mapping the flagged indices to `Err` and the rest to
