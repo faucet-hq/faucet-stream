@@ -1,8 +1,8 @@
 //! `faucet state show|set|reset|export|import` (#735) as reusable operations —
 //! the CLI command and the `/v1/state` endpoints are thin adapters over these.
 //!
-//! Every mutation plans first (`dry_run` returns the plan without writing) and
-//! refuses to touch a row whose run lease is live unless forced. Exactly-once
+//! A writing mutation reserves the namespace before planning and applying.
+//! A dry run returns the plan without writing. Exactly-once
 //! rows keep their envelope: the committed sequence is never lowered, and it is
 //! raised to the sink's watermark when that is ahead, so a moved or reset
 //! bookmark is honoured instead of being re-anchored to the sink's position.
@@ -140,6 +140,7 @@ async fn collect_stored_keys(
     stores: &Stores,
 ) -> CliResult<Vec<(KeyEntry, usize)>> {
     let prefix = namespace_prefix(&target.pipeline);
+    let reservation_key = super::keys::lease_key(&target.pipeline);
     let classify = target.key_classifier();
     let mut keys = BTreeMap::new();
     for (index, (_, store)) in stores.all().enumerate() {
@@ -149,6 +150,9 @@ async fn collect_stored_keys(
             derived_keys(target, store.as_ref()).await?
         };
         for k in listed {
+            if k == reservation_key {
+                continue;
+            }
             let Some(key) = classify(&k) else {
                 continue;
             };
@@ -539,6 +543,64 @@ pub(crate) async fn refuse_if_running(
     Ok(warnings)
 }
 
+pub(crate) async fn reserve_admin<'a>(
+    target: &PipelineTarget,
+    stores: impl IntoIterator<Item = &'a Arc<dyn StateStore>>,
+    dry_run: bool,
+) -> CliResult<Vec<lease::LeaseGuard>> {
+    if dry_run {
+        return Ok(Vec::new());
+    }
+    let stores: Vec<_> = stores.into_iter().collect();
+    let base = &target.pipeline;
+    let mut guards = Vec::new();
+    for store in &stores {
+        if !store.supports_list() {
+            return Err(CliError::StateBusy(
+                "state administration requires a store that can enumerate live leases".into(),
+            ));
+        }
+        let owner = format!("state-admin-{}", uuid::Uuid::now_v7());
+        guards.push(
+            lease::require(Arc::clone(store), base, &owner, false)
+                .await
+                .map_err(|error| match error {
+                    CliError::LeaseHeld(message) => CliError::StateBusy(message),
+                    other => other,
+                })?,
+        );
+    }
+    let prefix = namespace_prefix(base);
+    let suffix = faucet_core::KeySuffix::Lease.tail();
+    for store in stores {
+        for key in store.list(&prefix).await? {
+            let Some(held_base) = key.strip_suffix(&suffix) else {
+                continue;
+            };
+            if held_base != base
+                && let Some(held) = lease::read_strict(store.as_ref(), held_base).await?
+                && lease::is_active(held_base, &held, Utc::now())
+            {
+                return Err(CliError::StateBusy(format!(
+                    "'{held_base}' is held by run {} — wait for it to finish",
+                    held.run_id
+                )));
+            }
+        }
+    }
+    check_admin(&guards)?;
+    Ok(guards)
+}
+
+pub(crate) fn check_admin(guards: &[lease::LeaseGuard]) -> CliResult<()> {
+    if guards.iter().any(|guard| guard.lost().is_cancelled()) {
+        return Err(CliError::StateBusy(
+            "state administration reservation was lost".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn store_for<'a>(stores: &'a Stores, row: &RowTarget) -> CliResult<&'a Arc<dyn StateStore>> {
     stores.for_row(&row.id).ok_or_else(|| {
         CliError::Config(format!(
@@ -743,15 +805,20 @@ pub async fn set(
     }
     let store = store_for(stores, row)?;
     let key = row_key(target, row, req.parent_key.as_deref())?;
-    let mut warnings = refuse_if_running(
-        store.as_ref(),
-        target,
-        &[target.base_key(&row.id), key.clone()],
-        LeaseScope::Bases,
-        req.force,
-        now,
-    )
-    .await?;
+    let reservation = reserve_admin(target, [store], req.dry_run).await?;
+    let mut warnings = if req.dry_run {
+        refuse_if_running(
+            store.as_ref(),
+            target,
+            &[target.base_key(&row.id), key.clone()],
+            LeaseScope::Bases,
+            req.force,
+            now,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
     let before = store.get(&key).await?;
     let eo = row.atomic_watermark || before.as_ref().is_some_and(is_envelope);
     let (after, exactly_once) = if eo {
@@ -763,6 +830,7 @@ pub async fn set(
     };
     let after = row_codec_with(row, req.legacy_format).encode(&after);
     if !req.dry_run {
+        check_admin(&reservation)?;
         store.put(&key, &after).await?;
     }
     Ok(SetOutcome {
@@ -832,7 +900,6 @@ pub async fn reset(
     } else {
         base.clone()
     };
-    let entries = collect_row_keys(target, stores, row, &scope).await?;
     if row.role == RowRole::Child && req.parent_key.is_none() && !store.supports_list() {
         return Err(CliError::Config(format!(
             "row '{}' is a child row and this state store cannot enumerate its per-parent \
@@ -840,6 +907,8 @@ pub async fn reset(
             row.id
         )));
     }
+    let reservation = reserve_admin(target, [store], req.dry_run).await?;
+    let entries = collect_row_keys(target, stores, row, &scope).await?;
     let wanted = |e: &KeyEntry| -> bool {
         if req.parent_key.is_some()
             && e.key.base(&target.pipeline).as_deref() != Some(scope.as_str())
@@ -873,15 +942,19 @@ pub async fn reset(
         }
     }
     bases.dedup();
-    let mut warnings = refuse_if_running(
-        store.as_ref(),
-        target,
-        &bases,
-        LeaseScope::Bases,
-        req.force,
-        now,
-    )
-    .await?;
+    let mut warnings = if req.dry_run {
+        refuse_if_running(
+            store.as_ref(),
+            target,
+            &bases,
+            LeaseScope::Bases,
+            req.force,
+            now,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
 
     let alias_count = aliases.len();
     let mut changes = aliases;
@@ -951,15 +1024,17 @@ pub async fn reset(
     let mut token_rewound = false;
     if !req.dry_run {
         for alias in &changes[..alias_count] {
+            check_admin(&reservation)?;
             store.delete(&alias.key).await?;
         }
         // Tokens go first: the state keys still name them if a rewind fails,
         // so running the reset again finishes it.
         if !rewind.is_empty() {
             let sink = build_row_sink(row, auth).await?;
-            token_rewound = rewind_tokens(sink.as_ref(), &rewind).await?;
+            token_rewound = rewind_tokens(sink.as_ref(), &rewind, &reservation).await?;
         }
         for c in &changes[alias_count..] {
+            check_admin(&reservation)?;
             match &c.after {
                 Some(v) => store.put(&c.key, v).await?,
                 None => store.delete(&c.key).await?,
@@ -978,8 +1053,13 @@ pub async fn reset(
 
 /// Rewind each key's commit token in order; a failure names the keys already
 /// rewound.
-async fn rewind_tokens(sink: &dyn faucet_core::Sink, keys: &[String]) -> CliResult<bool> {
+async fn rewind_tokens(
+    sink: &dyn faucet_core::Sink,
+    keys: &[String],
+    reservation: &[lease::LeaseGuard],
+) -> CliResult<bool> {
     for (i, key) in keys.iter().enumerate() {
+        check_admin(reservation)?;
         sink.rewind_commit_token(key, None).await.map_err(|err| {
             let done = if i == 0 {
                 "no commit token was rewound".to_string()
@@ -1067,6 +1147,8 @@ pub async fn import(
             "the config has no `state:` block — pass --to-state to choose where to import".into(),
         ));
     }
+    let reservation =
+        reserve_admin(target, stores.all().map(|(_, store)| store), req.dry_run).await?;
     let existing: Vec<_> = collect_stored_keys(target, stores)
         .await?
         .into_iter()
@@ -1082,18 +1164,20 @@ pub async fn import(
         )));
     }
     let mut warnings = Vec::new();
-    for (_, store) in stores.all() {
-        warnings.extend(
-            refuse_if_running(
-                store.as_ref(),
-                target,
-                &[],
-                LeaseScope::Namespace,
-                req.force,
-                now,
-            )
-            .await?,
-        );
+    if req.dry_run {
+        for (_, store) in stores.all() {
+            warnings.extend(
+                refuse_if_running(
+                    store.as_ref(),
+                    target,
+                    &[],
+                    LeaseScope::Namespace,
+                    req.force,
+                    now,
+                )
+                .await?,
+            );
+        }
     }
 
     // Route each key to the store its row uses.
@@ -1170,6 +1254,10 @@ pub async fn import(
     }
     for (store, entries) in &groups {
         if store.supports_atomic_batch() {
+            if let Err(error) = check_admin(&reservation) {
+                out.error = Some(error.to_string());
+                return Ok(out);
+            }
             if let Err(e) = store.put_batch(entries).await {
                 out.error = Some(e.to_string());
                 return Ok(out);
@@ -1177,6 +1265,10 @@ pub async fn import(
             out.written.extend(entries.iter().map(|(k, _)| k.clone()));
         } else {
             for (k, v) in entries {
+                if let Err(error) = check_admin(&reservation) {
+                    out.error = Some(error.to_string());
+                    return Ok(out);
+                }
                 if let Err(e) = store.put(k, v).await {
                     out.error = Some(format!("writing '{k}': {e}"));
                     return Ok(out);
@@ -1186,6 +1278,10 @@ pub async fn import(
         }
     }
     for (e, source) in stale {
+        if let Err(error) = check_admin(&reservation) {
+            out.error = Some(error.to_string());
+            return Ok(out);
+        }
         let store = &stores.stores[*source];
         if let Err(err) = store.delete(&e.key.key).await {
             out.error = Some(format!("deleting stale '{}': {err}", e.key.key));
@@ -1392,6 +1488,35 @@ matrix:
         struct RetainedAlias(MemoryStateStore);
         #[faucet_core::async_trait]
         impl StateStore for RetainedAlias {
+            fn supports_compare_and_put(&self) -> bool {
+                true
+            }
+            async fn compare_and_put(
+                &self,
+                key: &str,
+                expected: Option<&Value>,
+                value: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.0.compare_and_put(key, expected, value).await
+            }
+            fn supports_compare_and_delete(&self) -> bool {
+                true
+            }
+            async fn compare_and_delete(
+                &self,
+                key: &str,
+                expected: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.0.compare_and_delete(key, expected).await
+            }
+
+            fn supports_list(&self) -> bool {
+                true
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, faucet_core::FaucetError> {
+                self.0.list(prefix).await
+            }
+
             async fn get(&self, key: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
                 self.0.get(key).await
             }
@@ -1613,7 +1738,7 @@ matrix:
     }
 
     #[tokio::test]
-    async fn mutations_refuse_a_live_lease_unless_forced() {
+    async fn writing_mutations_refuse_a_live_lease_even_with_force() {
         let t = target("");
         let (s, store) = stores(&t).await;
         let auth = AuthCatalog::new();
@@ -1635,8 +1760,11 @@ matrix:
             .to_string();
         assert!(err.contains("held by run run-1"), "{err}");
         req.force = true;
-        let o = set(&t, &s, &auth, &req, now()).await.unwrap();
-        assert!(o.warnings.iter().any(|w| w.contains("--force")));
+        assert!(matches!(
+            set(&t, &s, &auth, &req, now()).await,
+            Err(CliError::StateBusy(_))
+        ));
+        assert!(store.get("orders::a").await.unwrap().is_none());
         let err = reset(
             &t,
             &s,
@@ -1651,6 +1779,35 @@ matrix:
         .unwrap_err();
         assert!(err.to_string().contains("held by run"));
         g.release().await;
+    }
+
+    #[tokio::test]
+    async fn reservation_blocks_new_invocations_and_releases_after_admin() {
+        let t = target("");
+        let (_, store) = stores(&t).await;
+        let reservation = reserve_admin(&t, [&store], false).await.unwrap();
+        for base in [
+            "orders::a",
+            "orders::kid::parent::shard",
+            "orders::__replication__",
+        ] {
+            for force in [false, true] {
+                let attempt = lease::try_acquire(Arc::clone(&store), base, "run", force).await;
+                assert!(
+                    attempt.is_err(),
+                    "{base} was admitted during administration"
+                );
+                assert!(lease::read(store.as_ref(), base).await.unwrap().is_none());
+            }
+        }
+        for guard in reservation {
+            guard.release().await;
+        }
+        lease::require(store, "orders::a", "after", false)
+            .await
+            .unwrap()
+            .release()
+            .await;
     }
 
     /// #789 CLI-35: a running child row, backfill unit or mirror table blocks
@@ -1994,13 +2151,16 @@ matrix:
         }
         let sink = Flaky(Default::default());
         let keys = vec!["k1".to_string(), "k2".to_string()];
-        let err = rewind_tokens(&sink, &keys).await.unwrap_err().to_string();
+        let err = rewind_tokens(&sink, &keys, &[])
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("'k2'") && err.contains("already rewound: k1"),
             "{err}"
         );
-        assert!(rewind_tokens(&sink, &keys[..1]).await.unwrap());
-        assert!(!rewind_tokens(&sink, &[]).await.unwrap());
+        assert!(rewind_tokens(&sink, &keys[..1], &[]).await.unwrap());
+        assert!(!rewind_tokens(&sink, &[], &[]).await.unwrap());
         assert_eq!(*sink.0.lock().unwrap(), vec!["k1", "k1"]);
     }
 
@@ -2116,6 +2276,35 @@ matrix:
         }
         #[faucet_core::async_trait]
         impl StateStore for Bare {
+            fn supports_compare_and_put(&self) -> bool {
+                true
+            }
+            async fn compare_and_put(
+                &self,
+                key: &str,
+                expected: Option<&Value>,
+                value: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.inner.compare_and_put(key, expected, value).await
+            }
+            fn supports_compare_and_delete(&self) -> bool {
+                true
+            }
+            async fn compare_and_delete(
+                &self,
+                key: &str,
+                expected: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.inner.compare_and_delete(key, expected).await
+            }
+
+            fn supports_list(&self) -> bool {
+                true
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, faucet_core::FaucetError> {
+                self.inner.list(prefix).await
+            }
+
             async fn get(&self, k: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
                 self.inner.get(k).await
             }
@@ -2164,6 +2353,28 @@ matrix:
         }
         #[faucet_core::async_trait]
         impl StateStore for Flaky {
+            fn supports_compare_and_put(&self) -> bool {
+                true
+            }
+            async fn compare_and_put(
+                &self,
+                key: &str,
+                expected: Option<&Value>,
+                value: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.inner.compare_and_put(key, expected, value).await
+            }
+            fn supports_compare_and_delete(&self) -> bool {
+                true
+            }
+            async fn compare_and_delete(
+                &self,
+                key: &str,
+                expected: &Value,
+            ) -> Result<bool, faucet_core::FaucetError> {
+                self.inner.compare_and_delete(key, expected).await
+            }
+
             async fn get(&self, k: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
                 self.inner.get(k).await
             }

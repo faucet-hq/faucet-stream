@@ -15,6 +15,7 @@ use crate::replication::state::{
 };
 use crate::state::build_state_store;
 use chrono::{DateTime, FixedOffset};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// Inputs for one `faucet replicate` invocation.
@@ -236,6 +237,18 @@ pub async fn run_replication(
     let store = build_state_store(state_spec).await?;
 
     let marker_k = marker_key(&opts.pipeline_name);
+    let marker_lease = crate::pipeline_state::lease::require(
+        Arc::clone(&store),
+        &marker_k,
+        &uuid::Uuid::now_v7().to_string(),
+        false,
+    )
+    .await?;
+    let store: Arc<dyn faucet_core::StateStore> =
+        Arc::new(crate::executor::LeaseCheckedStateStore {
+            inner: store,
+            lost: marker_lease.lost(),
+        });
     let cdc_k = cdc_state_key(&opts.pipeline_name);
 
     let marker = match store.get(&marker_k).await? {
@@ -281,7 +294,7 @@ pub async fn run_replication(
     // lets the sink flush at the next page boundary, instead of hard-killing
     // the process mid-write (F40). The same token feeds both the snapshot and
     // CDC runs (`faucet schedule` installs its handler up front the same way).
-    let cancel = CancellationToken::new();
+    let cancel = marker_lease.lost().child_token();
     spawn_cancel_on_signal(cancel.clone());
 
     // ── Snapshot phase (idempotent redo on resume) ───────────────────────────

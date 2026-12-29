@@ -1080,13 +1080,13 @@ namespace `{name}::…` in the `state:` store(s):
 
 Every mutation prints the plan (before / after) first and needs `--yes`, an
 interactive confirmation on a terminal, or `--dry-run` to stop at the plan.
-It refuses while a run holds the row — a live run lease in the state store, or
-a run of the pipeline in flight in the config's `catalog:` store — unless
-`--force`. Every invocation that writes a bookmark holds a lease: a row's
-fan-out children, backfill units and multi-table mirror tables included, so
-`set` / `reset` also refuse while a child of the row, a backfill or a mirror of
-the pipeline is running, and `import` refuses while any run of the pipeline
-holds a lease.
+Writing state commands reserve the pipeline namespace in each affected store
+before planning and applying the change. A live run lease blocks the change,
+including with `--force`. The flag still permits inspecting a dry-run plan
+under a lease or ignoring stale `catalog:` run history. The writing commands
+require state listing and atomic conditional writes. During a mixed-version
+upgrade, stop older writers before changing state because those writers do
+not check the reservation.
 
 ## `catalog`
 
@@ -1878,7 +1878,7 @@ faucet migrate --state orders.yaml --row cdc --json
 | `--check` | Report without writing; exits non-zero when a key is not current. |
 | `--row <id>` | Only this matrix row. |
 | `--json` | Machine-readable report (`pipeline`, `check`, `keys[]` with `row`, `key`, `owner`, `action` = `current` / `enveloped` / `migrated` / `refused`, `from_schema`, `to_schema`, `detail`). |
-| `--force` | Rewrite even while a run holds a row's lease (only when that run is gone). Without it a live run makes the command fail, so a bookmark the run persists is never overwritten with the older one. |
+| `--force` | Accepted for compatibility. Migration reserves the pipeline namespace and requires an idle pipeline. |
 | `--profile <name>` | Select a `profiles:` overlay (also `FAUCET_PROFILE`), so the deployed state store is the one migrated. |
 | `--env-file <path>` / `--no-env-file` | The `.env` used for `${env:…}` in the config. |
 

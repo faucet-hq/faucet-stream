@@ -272,6 +272,12 @@ impl LeaseHeld {
     /// The refusal shown to the operator.
     pub fn message(&self, base: &str) -> String {
         let l = &self.0;
+        if l.run_id.starts_with("state-admin-") {
+            return format!(
+                "'{base}' is reserved for state administration (lease expires {})",
+                l.expires_at.to_rfc3339(),
+            );
+        }
         format!(
             "'{base}' is already being run by run {} (pid {}{}, lease expires {}); two runs \
              of one row would start from the same bookmark and race it. Wait for it to \
@@ -290,9 +296,12 @@ impl LeaseHeld {
 /// Take the lease for `base` unconditionally (replacing a live one).
 /// Monitoring: a store error is logged and the run proceeds unleased.
 pub async fn acquire(store: Arc<dyn StateStore>, base: &str, run_id: &str) -> Option<LeaseGuard> {
-    acquire_every(store, base, run_id, RENEW_EVERY).await
+    try_acquire(store, base, run_id, true)
+        .await
+        .unwrap_or_default()
 }
 
+#[cfg(test)]
 pub(crate) async fn acquire_every(
     store: Arc<dyn StateStore>,
     base: &str,
@@ -313,7 +322,91 @@ pub async fn try_acquire(
     run_id: &str,
     force: bool,
 ) -> Result<Option<LeaseGuard>, LeaseHeld> {
-    try_acquire_every(store, base, run_id, force, RENEW_EVERY).await
+    let covering = covering_namespaces(base);
+    let mut admission = Vec::new();
+    if force && store.supports_compare_and_put() {
+        let owner = format!("state-admin-{}", uuid::Uuid::now_v7());
+        for namespace in &covering {
+            let Some(guard) =
+                try_acquire_every(Arc::clone(&store), namespace, &owner, false, RENEW_EVERY)
+                    .await?
+            else {
+                return Ok(None);
+            };
+            admission.push(guard);
+        }
+    } else if let Some(refused) = reservation_refusal(store.as_ref(), &covering).await {
+        return refused.map(|()| None);
+    }
+
+    let acquired = try_acquire_every(Arc::clone(&store), base, run_id, force, RENEW_EVERY).await;
+    if admission.is_empty()
+        && matches!(&acquired, Ok(Some(_)))
+        && let Some(refused) = reservation_refusal(store.as_ref(), &covering).await
+    {
+        return refused.map(|()| None);
+    }
+    if admission.iter().any(|gate| gate.lost().is_cancelled()) {
+        return Ok(None);
+    }
+    for guard in admission {
+        guard.release().await;
+    }
+    if acquired.as_ref().is_ok_and(|guard| {
+        guard
+            .as_ref()
+            .is_some_and(|guard| guard.lost().is_cancelled())
+    }) {
+        return Ok(None);
+    }
+    acquired
+}
+
+fn covering_namespaces(base: &str) -> Vec<&str> {
+    let separator = faucet_core::state_key::KEY_SEPARATOR;
+    base.as_bytes()
+        .windows(separator.len())
+        .enumerate()
+        .filter(|(index, pair)| *index > 0 && *pair == separator.as_bytes())
+        .map(|(index, _)| &base[..index])
+        .collect()
+}
+
+pub(crate) async fn read_strict(
+    store: &dyn StateStore,
+    base: &str,
+) -> Result<Option<RunLease>, faucet_core::FaucetError> {
+    store
+        .get(&lease_key(base))
+        .await?
+        .map(|raw| {
+            RunLease::from_value(raw).ok_or_else(|| {
+                faucet_core::FaucetError::State(format!("lease for '{base}' is unreadable"))
+            })
+        })
+        .transpose()
+}
+
+async fn reservation_refusal(
+    store: &dyn StateStore,
+    covering: &[&str],
+) -> Option<Result<(), LeaseHeld>> {
+    for namespace in covering {
+        match read_strict(store, namespace).await {
+            Ok(Some(lease))
+                if lease.run_id.starts_with("state-admin-")
+                    && is_active(namespace, &lease, Utc::now()) =>
+            {
+                return Some(Err(LeaseHeld(lease)));
+            }
+            Err(error) => {
+                tracing::warn!(namespace, %error, "state administration lease could not be read");
+                return Some(Ok(()));
+            }
+            Ok(_) => {}
+        }
+    }
+    None
 }
 
 pub(crate) async fn require(
@@ -370,7 +463,12 @@ async fn try_acquire_every(
                 return Ok(None);
             }
         };
-        if let Some(held) = current.clone().and_then(RunLease::from_value)
+        let held = current.clone().and_then(RunLease::from_value);
+        if current.is_some() && held.is_none() {
+            tracing::warn!(key, "run lease is unreadable");
+            return Ok(None);
+        }
+        if let Some(held) = held
             && (!force || protected_holder(&held))
             && held.run_id != run_id
             && held.is_live(Utc::now())
@@ -944,16 +1042,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_errors_never_fail_the_run() {
+    async fn store_errors_refuse_acquisition_but_release_is_best_effort() {
         assert!(
             acquire(flaky(true, false, false), "p::r", "r")
                 .await
                 .is_none()
         );
-        let g = acquire(flaky(false, true, false), "p::r", "r")
-            .await
-            .unwrap();
-        g.release().await;
+        assert!(
+            acquire(flaky(false, true, false), "p::r", "r")
+                .await
+                .is_none()
+        );
         let g = acquire(flaky(false, false, true), "p::r", "r")
             .await
             .unwrap();
@@ -1108,11 +1207,83 @@ mod tests {
             inner: MemoryStateStore::new(),
             holder: serde_json::to_value(&winner).unwrap(),
         });
-        match try_acquire(Arc::clone(&store), "p::r", "run", true).await {
+        match try_acquire_every(Arc::clone(&store), "p::r", "run", true, RENEW_EVERY).await {
             Err(held) => assert_eq!(held.0, winner),
             Ok(_) => panic!("a live rollback lease must retain ownership"),
         }
         assert_eq!(read(store.as_ref(), "p::r").await.unwrap(), Some(winner));
+    }
+
+    #[tokio::test]
+    async fn a_reservation_acquired_during_the_row_write_prevents_admission() {
+        struct PausedRowTake {
+            inner: MemoryStateStore,
+            started: tokio::sync::Notify,
+            proceed: tokio::sync::Notify,
+        }
+
+        #[faucet_core::async_trait]
+        impl StateStore for PausedRowTake {
+            async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+                self.inner.get(key).await
+            }
+
+            async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+                self.inner.put(key, value).await
+            }
+
+            async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+                self.inner.delete(key).await
+            }
+
+            fn supports_compare_and_put(&self) -> bool {
+                true
+            }
+
+            async fn compare_and_put(
+                &self,
+                key: &str,
+                expected: Option<&Value>,
+                value: &Value,
+            ) -> Result<bool, FaucetError> {
+                if key == lease_key("p::child") && expected.is_none() {
+                    self.started.notify_one();
+                    self.proceed.notified().await;
+                }
+                self.inner.compare_and_put(key, expected, value).await
+            }
+
+            fn supports_compare_and_delete(&self) -> bool {
+                true
+            }
+
+            async fn compare_and_delete(
+                &self,
+                key: &str,
+                expected: &Value,
+            ) -> Result<bool, FaucetError> {
+                self.inner.compare_and_delete(key, expected).await
+            }
+        }
+
+        let store = Arc::new(PausedRowTake {
+            inner: MemoryStateStore::new(),
+            started: Default::default(),
+            proceed: Default::default(),
+        });
+        let run_store: Arc<dyn StateStore> = store.clone();
+        let acquire =
+            tokio::spawn(async move { try_acquire(run_store, "p::child", "run", false).await });
+        store.started.notified().await;
+        let admin_store: Arc<dyn StateStore> = store.clone();
+        let reservation = require(admin_store, "p", "state-admin-test", false)
+            .await
+            .unwrap();
+        assert!(read(store.as_ref(), "p::child").await.unwrap().is_none());
+        store.proceed.notify_one();
+        let result = acquire.await.unwrap();
+        assert!(matches!(result, Err(LeaseHeld(held)) if held.run_id == "state-admin-test"));
+        reservation.release().await;
     }
 
     /// A process on this host that outlives the test (init / launchd).

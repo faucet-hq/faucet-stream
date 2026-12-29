@@ -2563,6 +2563,11 @@ async fn run_unit(
     // reports and what `faucet state` refuses to change under a live run.
     let cancel_seen = cancel.clone();
     let fence_rollback = matches!(node.role, NodeRole::Root);
+    let lease_base = opts.shard.as_ref().map(|shard| {
+        faucet_core::StateKey::from_rendered(&unit.state_key)
+            .with_shard(shard.id.as_str())
+            .render()
+    });
     let markers = if overwrite_member.is_some() {
         Ok(RunMarkers::default())
     } else {
@@ -2589,7 +2594,7 @@ async fn run_unit(
                     }
                     crate::pipeline_state::markers::RunMarkers::begin(
                         store,
-                        &unit.state_key,
+                        lease_base.as_deref().unwrap_or(&unit.state_key),
                         &run_id,
                         true,
                         opts.force_lease,
@@ -2630,7 +2635,7 @@ async fn run_unit(
                             );
                         }
                     }
-                    if opts.limit.is_none() {
+                    if opts.limit.is_none() && opts.shard.is_none() {
                         adopt_legacy_state(
                             store.as_ref(),
                             &unit.state_key,
@@ -2682,7 +2687,12 @@ async fn run_unit(
         };
         let journal = state
             .as_ref()
-            .filter(|_| !opts.dry_run && opts.limit.is_none() && durable_handoff_store(node, opts))
+            .filter(|_| {
+                !opts.dry_run
+                    && opts.limit.is_none()
+                    && opts.shard.is_none()
+                    && durable_handoff_store(node, opts)
+            })
             .map(|store| handoff::Journal::new(Arc::clone(store), &unit.state_key));
         let held = match (&journal, &capture) {
             (Some(journal), Some(_)) => {
@@ -2806,7 +2816,7 @@ async fn run_unit(
                     Err(e) => Err((crate::pipeline_state::markers::error_kind(e), e.to_string())),
                 },
                 duration_ms,
-                !cancel_seen.is_cancelled() && opts.limit.is_none(),
+                !cancel_seen.is_cancelled() && opts.limit.is_none() && opts.shard.is_none(),
                 crate::pipeline_state::markers::OutcomeExtras {
                     batches: observers.batch_outcomes(),
                     lag: observers.lag.last(),
@@ -3091,7 +3101,6 @@ fn markers_store<'a>(
         if !durable
             || opts.dry_run
             || (opts.limit.is_some() && !matches!(node.role, NodeRole::Root))
-            || opts.shard.is_some()
         {
             return Ok(None);
         }
@@ -5322,9 +5331,9 @@ mod xml_body_tests {
 
 // ── Adapter sinks/sources ───────────────────────────────────────────────────
 
-struct LeaseCheckedStateStore {
-    inner: Arc<dyn StateStore>,
-    lost: CancellationToken,
+pub(crate) struct LeaseCheckedStateStore {
+    pub(crate) inner: Arc<dyn StateStore>,
+    pub(crate) lost: CancellationToken,
 }
 
 impl LeaseCheckedStateStore {

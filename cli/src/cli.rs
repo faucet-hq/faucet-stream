@@ -365,8 +365,7 @@ pub struct MigrateArgs {
     /// With `--state`: emit the report as JSON.
     #[arg(long, requires = "state")]
     pub json: bool,
-    /// With `--state`: rewrite even while a run holds the pipeline's lease
-    /// (only when that run is gone).
+    /// Accepted for compatibility. State migration still requires an idle pipeline.
     #[arg(long, requires = "state")]
     pub force: bool,
     /// With `--state`: path to a `.env` file for `${env:VAR}` interpolation.
@@ -1956,8 +1955,8 @@ pub struct StateMutateArgs {
     /// Print what would change and exit without writing.
     #[arg(long)]
     pub dry_run: bool,
-    /// Proceed even though a run's lease (or the run history) says a run is
-    /// in flight — only when that run is known to be gone.
+    /// Ignore a stale run-history record or inspect a dry-run plan under a lease.
+    /// An active state-store lease still blocks writes.
     #[arg(long)]
     pub force: bool,
 }

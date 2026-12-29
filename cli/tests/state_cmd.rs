@@ -368,7 +368,7 @@ async fn verbs_round_trip_on_a_file_store() {
 }
 
 #[tokio::test]
-async fn a_live_run_lease_blocks_mutations_until_forced() {
+async fn a_live_run_lease_blocks_mutations_even_with_force() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = write_config(dir.path(), &file_state(dir.path()), "");
     let cfgs = s(&cfg);
@@ -415,6 +415,20 @@ async fn a_live_run_lease_blocks_mutations_until_forced() {
         "--force",
     ])
     .await
+    .unwrap_err();
+    assert!(store.get("orders::a").await.unwrap().is_none());
+    lease.release().await;
+    run(&[
+        "state",
+        "set",
+        &cfgs,
+        "--row",
+        "a",
+        "--bookmark",
+        "1",
+        "--yes",
+    ])
+    .await
     .unwrap();
     assert_eq!(
         store
@@ -424,7 +438,6 @@ async fn a_live_run_lease_blocks_mutations_until_forced() {
             .map(|v| faucet_core::state_version::peel_versioned(&v)),
         Some(json!(1))
     );
-    lease.release().await;
 }
 
 #[cfg(feature = "catalog")]
@@ -810,7 +823,7 @@ async fn export_is_verbatim_and_owner_only() {
     }
 }
 
-/// `migrate --state` refuses a pipeline a run holds until `--force`, and
+/// `migrate --state` refuses a pipeline a run holds, and
 /// `--profile` migrates the deployed state store, not the base one
 /// (#789 CLI-34, CLI-161).
 #[tokio::test]
@@ -841,12 +854,15 @@ async fn migrate_state_honours_the_run_lease_and_the_profile() {
         .unwrap_err();
     run(&["migrate", "--state", &cfgs, "--force", "--no-env-file"])
         .await
+        .unwrap_err();
+    lease.release().await;
+    run(&["migrate", "--state", &cfgs, "--no-env-file"])
+        .await
         .unwrap();
     assert_ne!(
         store.get("orders::a").await.unwrap(),
         Some(json!({"id": 2}))
     );
-    drop(lease);
 
     let prod_store = FileStateStore::new(&prod);
     prod_store
