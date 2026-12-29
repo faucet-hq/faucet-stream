@@ -726,6 +726,48 @@ async fn object_arrival_enqueues_one_run_per_object_and_dedupes() {
 // Compiled only with a queue backend: without one the test is absent, not
 // reported green with nothing run.
 #[cfg(any(feature = "triggers-redis", feature = "triggers-kafka"))]
+/// A queue_depth watcher spawned from the triggers file builds its probe
+/// with a budget inside the poll limit (#1168 R427), and a broker it cannot
+/// reach is recorded as a poll error rather than hanging the watcher.
+#[cfg(feature = "triggers-redis")]
+#[tokio::test]
+async fn a_spawned_queue_depth_watcher_records_an_unreachable_broker() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("in.csv");
+    std::fs::write(&csv, "a\n1\n").unwrap();
+    let out = dir.path().join("out.jsonl");
+    let inline = inline_pipeline(csv.to_str().unwrap(), out.to_str().unwrap());
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(&format!(
+        "version: 1\ntriggers:\n  - name: drain\n    type: queue_depth\n    threshold: 5\n    poll_interval_secs: 1\n    poll_timeout_secs: 2\n    queue: {{ type: redis, url: \"redis://127.0.0.1:1\", key: jobs }}\n    config: {}\n",
+        serde_json::to_string(&inline).unwrap()
+    ))
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = build_state(&compiled);
+    let shutdown = CancellationToken::new();
+    let handles =
+        faucet_cli::serve::triggers::spawn_watchers(state.clone(), &compiled, shutdown.clone());
+    assert_eq!(handles.len(), 1, "one watcher per queue_depth trigger");
+    let mut recorded = None;
+    for _ in 0..100 {
+        recorded = state
+            .triggers()
+            .snapshot()
+            .into_iter()
+            .find_map(|h| h.last_error);
+        if recorded.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    shutdown.cancel();
+    for h in handles {
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+    }
+    let err = recorded.expect("the first poll records the unreachable broker");
+    assert!(!err.is_empty());
+}
+
 #[tokio::test]
 async fn queue_depth_fires_once_on_rising_edge() {
     {

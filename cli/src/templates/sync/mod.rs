@@ -1717,6 +1717,18 @@ mod tests {
                     name: "g".into(),
                     reason: "why".into(),
                 },
+                SyncAction::Promote {
+                    id: "i".into(),
+                    version: 5,
+                    tags: vec![
+                        crate::serve::history::templates::VersionChannel::Staging,
+                        crate::serve::history::templates::VersionChannel::Prod,
+                    ],
+                },
+                SyncAction::ReviveVersion {
+                    id: "j".into(),
+                    version: 6,
+                },
             ],
             outcome: Some(ApplyOutcome {
                 failed: vec![apply::Failure {
@@ -1737,6 +1749,8 @@ mod tests {
             "orphaned   e",
             "deprecate  f",
             "skipped    g: why",
+            "promote    i v5 (staging, prod)",
+            "revive     j v6 (no longer retired upstream)",
             "warning    w1",
             "FAILED     a: boom",
         ] {

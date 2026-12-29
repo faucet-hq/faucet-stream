@@ -2080,6 +2080,65 @@ async fn an_older_member_holds_ticks_in_a_changed_zone() {
     );
 }
 
+/// A webhook trigger that fans a template out to every tenant starts one
+/// run per tenant, each as its tenant, and answers with all their ids: the
+/// per-tenant outcomes combine into one (#1168 R425).
+#[cfg(feature = "triggers")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_trigger_fans_a_template_out_to_every_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rows"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id": 1}])))
+        .mount(&rows)
+        .await;
+    let triggers = dir.path().join("triggers.yaml");
+    std::fs::write(
+        &triggers,
+        "version: 1\ntriggers:\n  - name: fan\n    type: webhook\n    template: { id: fan-sync }\n    tenants: all\n",
+    )
+    .unwrap();
+    let api = spawn_full(dir.path(), None, &rows.uri(), Some(triggers), Vec::new()).await;
+    for t in ["acme", "globex"] {
+        let (code, body) = api.post("admin-tok", "/v1/tenants", json!({"id": t})).await;
+        assert_eq!(code, 201, "{body}");
+    }
+    let body = format!(
+        "version: 1\nkind: pipeline\nname: fan-sync\npipeline:\n  source:\n    type: rest\n    config:\n      base_url: \"{}\"\n      path: /rows\n  sink:\n    type: jsonl\n    config:\n      path: \"{}/fan-${{tenant.id}}.jsonl\"\ntests:\n  suite:\n    auto: {{ defaults_baseline: true }}\n",
+        rows.uri(),
+        dir.path().display()
+    );
+    let (code, reg) = api
+        .post(
+            "admin-tok",
+            "/v1/templates",
+            json!({"config": body, "launch": true}),
+        )
+        .await;
+    assert_eq!(code, 201, "{reg}");
+
+    let (code, fired) = api.post("op-tok", "/v1/triggers/fan", json!({})).await;
+    assert_eq!(code, 202, "{fired}");
+    let ids: Vec<String> = fired["run_id"]
+        .as_str()
+        .unwrap_or_default()
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    assert_eq!(ids.len(), 2, "{fired}");
+    let mut tenants = Vec::new();
+    for id in &ids {
+        let rec = api.wait_run(id).await;
+        assert_eq!(rec["status"], "completed", "{rec}");
+        tenants.push(rec["tenant"].as_str().unwrap_or_default().to_string());
+    }
+    tenants.sort();
+    assert_eq!(tenants, ["acme", "globex"]);
+    assert_eq!(lines(&dir.path().join("fan-acme.jsonl")), 1);
+    assert_eq!(lines(&dir.path().join("fan-globex.jsonl")), 1);
+}
+
 /// #1044: a `type: schedule` trigger is refused with a pointer to
 /// `--schedules`.
 #[cfg(feature = "triggers")]

@@ -377,9 +377,10 @@ fn build_connection_inner(
 }
 
 /// A state store's identity without its credentials: secret-looking keys
-/// dropped and URI credentials redacted before hashing.
+/// dropped and URI credentials redacted, then fingerprinted. The fingerprint
+/// only tells stores apart in the tenant's state-key ledger; it is not a
+/// secret, so a fast non-cryptographic 128-bit hash (FNV-1a) is enough.
 fn store_identity(spec: &Value) -> String {
-    use sha2::{Digest, Sha256};
     fn strip(v: &Value) -> Value {
         match v {
             Value::Object(m) => Value::Object(
@@ -393,11 +394,13 @@ fn store_identity(spec: &Value) -> String {
             other => other.clone(),
         }
     }
-    Sha256::digest(strip(spec).to_string().as_bytes())
-        .iter()
-        .take(16)
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let hash = strip(spec)
+        .to_string()
+        .bytes()
+        .fold(OFFSET, |h, b| (h ^ u128::from(b)).wrapping_mul(PRIME));
+    format!("{hash:032x}")
 }
 
 fn state_key_hook(state: ServerState, tenant: String) -> crate::executor::StateKeyHook {
@@ -3147,6 +3150,12 @@ mod tests {
             store_identity(&with_password),
             store_identity(&other_password)
         );
+        let at = |path: &str| {
+            store_identity(&serde_json::json!({"type": "file", "config": {"path": path}}))
+        };
+        assert_ne!(at("/tmp/a"), at("/tmp/b"), "different stores differ");
+        assert_eq!(at("/tmp/a").len(), 32);
+        assert!(at("/tmp/a").chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[tokio::test]

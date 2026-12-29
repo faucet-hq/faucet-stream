@@ -99,6 +99,8 @@ type PolicyRecord = crate::serve::history::policies::PolicyVersionRecord;
 pub struct Flaky {
     pub inner: Arc<MemoryHistory>,
     pub down: Arc<std::sync::atomic::AtomicBool>,
+    /// While set, only settings writes (`meta_put`) fail; reads still work.
+    pub writes_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Flaky {
@@ -197,6 +199,9 @@ impl RunHistory for Flaky {
     }
     async fn meta_put(&self, key: &str, value: &str) -> Result<(), HErr> {
         self.check()?;
+        if self.writes_down.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(HErr::Unreachable("connection refused".into()));
+        }
         self.inner.meta_put(key, value).await
     }
     async fn meta_delete(&self, key: &str) -> Result<(), HErr> {
@@ -238,6 +243,7 @@ pub fn flaky_state() -> (ServerState, Arc<std::sync::atomic::AtomicBool>) {
     let flaky = Flaky {
         inner: Arc::new(MemoryHistory::new(config.idempotency_retention)),
         down: down.clone(),
+        writes_down: Default::default(),
     };
     let history = Arc::new(crate::serve::history::fallback::FallbackHistory::healthy(
         Box::new(flaky),
@@ -265,6 +271,7 @@ async fn the_flaky_history_writes_settings_only_while_up() {
     let h = Flaky {
         inner: Arc::new(MemoryHistory::new(Duration::from_secs(60))),
         down: down.clone(),
+        writes_down: Default::default(),
     };
     h.meta_put("k", "1").await.unwrap();
     assert!(h.meta_compare_and_set("k", Some("1"), "2").await.unwrap());
