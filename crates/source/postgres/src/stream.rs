@@ -152,12 +152,12 @@ impl PostgresSource {
                      the query's output"
                 ))
             })?;
-        let cast = cast_type(&type_name)?;
-        let (query, mut binds) = bind_bookmark(&self.config, context, start, &cast);
+        let cast = CursorCast::from_type(&type_name)?;
+        let (query, mut binds) = bind_bookmark_as(&self.config, context, start, &cast);
         let index = self.config.params.len() + binds.len() + 1;
-        binds.push(start.clone());
+        binds.push(cast.bind(start));
         Ok((
-            cursor_filter(&self.shard_wrap_if(query, sharded), column, index, &cast),
+            cursor_filter_as(&self.shard_wrap_if(query, sharded), column, index, &cast),
             binds,
         ))
     }
@@ -972,34 +972,93 @@ fn resolve_query_text(
 /// with the context's.
 const BOOKMARK_KEY: &str = "__faucet_bookmark";
 
+/// How a cursor bookmark is bound and compared, by the cursor column's type.
+/// The stored bookmark spelling is unchanged (R362, R364): `bytea` cursors
+/// are base64 text and `json` / `jsonb` cursors the decoded JSON value, so the
+/// comparison must decode them rather than cast their text.
+#[derive(Debug, Clone, PartialEq)]
+enum CursorCast {
+    /// `CAST(<bind> AS <type>)`.
+    Plain(String),
+    /// `decode(<bind>, 'base64')`: the bookmark is the base64 text the read
+    /// emitted, which a `CAST(… AS bytea)` would take for escape-format text.
+    Bytea,
+    /// `CAST(<bind> AS jsonb)` over the bookmark's JSON text, so a string
+    /// cursor `"1"` stays a string instead of becoming the number `1`.
+    Jsonb,
+}
+
+impl CursorCast {
+    fn from_type(name: &str) -> Result<Self, FaucetError> {
+        Ok(match name.to_ascii_uppercase().as_str() {
+            "BYTEA" => Self::Bytea,
+            "JSON" | "JSONB" => Self::Jsonb,
+            _ => Self::Plain(cast_type(name)?),
+        })
+    }
+
+    /// The comparison operand for bind placeholder `bind`.
+    fn expr(&self, bind: &str) -> String {
+        match self {
+            Self::Plain(cast) => format!("CAST({bind} AS {cast})"),
+            Self::Bytea => format!("decode({bind}, 'base64')"),
+            Self::Jsonb => format!("CAST({bind} AS jsonb)"),
+        }
+    }
+
+    /// The value to bind for the stored bookmark `value`.
+    fn bind(&self, value: &Value) -> Value {
+        match self {
+            Self::Jsonb => Value::String(value.to_string()),
+            _ => value.clone(),
+        }
+    }
+}
+
 /// The configured query with its context and `${bookmark}` tokens bound
 /// (each token as `CAST($n AS cast)`), and the bind values in marker order.
+#[cfg(test)]
 fn bind_bookmark(
     config: &PostgresSourceConfig,
     context: &std::collections::HashMap<String, Value>,
     start: &Value,
     cast: &str,
 ) -> (String, Vec<Value>) {
+    bind_bookmark_as(config, context, start, &CursorCast::Plain(cast.to_string()))
+}
+
+fn bind_bookmark_as(
+    config: &PostgresSourceConfig,
+    context: &std::collections::HashMap<String, Value>,
+    start: &Value,
+    cast: &CursorCast,
+) -> (String, Vec<Value>) {
     let mut context = context.clone();
-    context.insert(BOOKMARK_KEY.into(), start.clone());
+    context.insert(BOOKMARK_KEY.into(), cast.bind(start));
     // Only where the token is code: inside a literal or comment it would
     // consume a bind index for a placeholder the query never uses (R157).
     let (query, _) = faucet_core::util::sql_scan::replace_code_token(
         &config.query,
         BOOKMARK_TOKEN,
         faucet_core::util::sql_scan::Lex::Postgres,
-        |_| format!("CAST({{{BOOKMARK_KEY}}} AS {cast})"),
+        |_| cast.expr(&format!("{{{BOOKMARK_KEY}}}")),
     );
     resolve_query_text(&query, config.params.len(), &context)
 }
 
 /// `inner` filtered to `column >= $index`; the outer relation is `q`, so the
 /// text-cast wrapper and [`cursor_order`] address the same native column.
+#[cfg(test)]
 fn cursor_filter(inner: &str, column: &str, index: usize, cast: &str) -> String {
+    cursor_filter_as(inner, column, index, &CursorCast::Plain(cast.to_string()))
+}
+
+fn cursor_filter_as(inner: &str, column: &str, index: usize, cast: &CursorCast) -> String {
     format!(
-        "SELECT * FROM ({inner}) AS q WHERE q.{c} >= CAST(${index} AS {cast})",
+        "SELECT * FROM ({inner}) AS q WHERE q.{c} >= {bound}",
         inner = for_subquery(inner),
-        c = quote_ident(column)
+        c = quote_ident(column),
+        bound = cast.expr(&format!("${index}"))
     )
 }
 
@@ -2362,6 +2421,32 @@ mod bind_overflow_tests {
             cursor_order(&cursor_filter("SELECT 1", "ts", 4, "INT8"), "ts"),
             "SELECT * FROM (SELECT 1\n) AS q WHERE q.\"ts\" >= CAST($4 AS INT8) ORDER BY q.\"ts\""
         );
+    }
+
+    #[test]
+    fn bytea_and_json_cursors_bind_their_own_form() {
+        // R362 / R364
+        assert_eq!(CursorCast::from_type("BYTEA").unwrap(), CursorCast::Bytea);
+        assert_eq!(CursorCast::from_type("jsonb").unwrap(), CursorCast::Jsonb);
+        assert_eq!(CursorCast::from_type("JSON").unwrap(), CursorCast::Jsonb);
+        assert_eq!(CursorCast::Bytea.expr("$3"), "decode($3, 'base64')");
+        assert_eq!(CursorCast::Jsonb.expr("$3"), "CAST($3 AS jsonb)");
+        // a string cursor keeps its quotes; a number stays a number
+        assert_eq!(
+            CursorCast::Jsonb.bind(&serde_json::json!("1")),
+            serde_json::json!("\"1\"")
+        );
+        assert_eq!(
+            CursorCast::Jsonb.bind(&serde_json::json!(1)),
+            serde_json::json!("1")
+        );
+        // base64 text is bound as is
+        assert_eq!(
+            CursorCast::Bytea.bind(&serde_json::json!("AQID")),
+            serde_json::json!("AQID")
+        );
+        let sql = cursor_filter_as("SELECT 1", "b", 2, &CursorCast::Bytea);
+        assert!(sql.contains("q.\"b\" >= decode($2, 'base64')"), "{sql}");
     }
 
     #[test]
