@@ -492,6 +492,11 @@ their lease while preserving a successor's lease. Custom stores can advertise
 atomic deletion through `supports_compare_and_delete`. A store without it
 uses the CLI's conditional null marker on release.
 
+When a leased CLI invocation observes lease loss, the pipeline refuses new
+governed writes, flushes and checkpoint writes. A request already dispatched to
+a backend may still complete. Ordinary cooperative cancellation still drains
+buffered output.
+
 Runtimes that drive many pipelines build their keys with `StateKey` (#882): a
 typed key from its components (tenant, pipeline, row, parent key, shard, a
 `KeySuffix` marker) with one rendering,

@@ -92,6 +92,9 @@ of which preserves the checkpoint-ordering invariant:
   Native overwrite also skips publication on cancellation, including cancellation
   during the final source poll. A successful overwrite publishes at the terminal
   flush, including an empty replacement, then persists the last bookmark.
+  A leased matrix invocation that observes lease loss refuses new governed
+  writes, flushes and checkpoint writes. A backend request that was already
+  dispatched may still complete.
 - **Masking runs first, unconditionally**, before any sink, the DLQ, or a lineage
   sample observes the records. See [masking](./masking.md).
 

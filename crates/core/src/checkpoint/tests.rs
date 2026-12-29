@@ -13,6 +13,7 @@ struct Flushing {
     log: Log,
     failures: Mutex<u32>,
     error: fn() -> FaucetError,
+    lose_on_flush: Option<CancellationToken>,
 }
 
 impl Flushing {
@@ -22,6 +23,7 @@ impl Flushing {
             log: Arc::clone(log),
             failures: Mutex::new(0),
             error: || FaucetError::Sink("refused".into()),
+            lose_on_flush: None,
         }
     }
 
@@ -41,6 +43,9 @@ impl Sink for Flushing {
             .lock()
             .unwrap()
             .push(format!("{} flush", self.name));
+        if let Some(lost) = &self.lose_on_flush {
+            lost.cancel();
+        }
         let mut left = self.failures.lock().unwrap();
         if *left > 0 {
             *left -= 1;
@@ -98,6 +103,31 @@ async fn a_page_flushes_the_sink_then_the_dlq_then_writes_state() {
         events(&log)[2],
         format!("put {}", crate::idempotency::wrap_state(Some(&json!(2)), 4))
     );
+}
+
+#[tokio::test]
+async fn lease_loss_after_flush_refuses_checkpoint_and_unwind() {
+    let (log, sink, _, store) = fixture();
+    let lost = CancellationToken::new();
+    let dlq: Arc<dyn Sink> = Arc::new(Flushing {
+        lose_on_flush: Some(lost.clone()),
+        ..Flushing::new("dlq", &log)
+    });
+    let ck = Checkpointer::new(&sink, Some(&dlq), Some((&store, "k")), Hold::None, IDS);
+
+    crate::pipeline::with_lease_loss(Some(lost), async {
+        let error = ck.page(&json!(1), Stored::Bare).await.unwrap_err();
+        assert!(matches!(error, FaucetError::State(_)), "{error}");
+        assert!(matches!(ck.unwind(error).await, FaucetError::State(_)));
+        assert!(matches!(ck.finish(true).await, Err(FaucetError::State(_))));
+        assert!(matches!(
+            ck.persist(&json!(2)).await,
+            Err(FaucetError::State(_))
+        ));
+    })
+    .await;
+    assert_eq!(events(&log), ["sink flush", "dlq flush"]);
+    assert_eq!(store.get("k").await.unwrap(), None);
 }
 
 #[tokio::test]

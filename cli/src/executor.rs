@@ -2728,7 +2728,7 @@ async fn run_unit(
             };
             (Ok((Vec::new(), stats)), Some((pending, raw)))
         } else {
-            let result = boxed_run_one_invocation(
+            let invocation = boxed_run_one_invocation(
                 node,
                 unit.parent_record
                     .as_ref()
@@ -2746,8 +2746,9 @@ async fn run_unit(
                 observers.clone(),
                 state.clone(),
                 held.clone(),
-            )
-            .await;
+            );
+            let result =
+                faucet_core::pipeline::with_lease_loss(lease_lost.clone(), invocation).await;
             let (mut records, stats) = result?;
             let published = match (&journal, &capture, &held) {
                 (Some(journal), Some(spec), Some(held)) if !run_cancel.is_cancelled() => {

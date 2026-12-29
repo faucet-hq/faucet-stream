@@ -127,6 +127,13 @@ impl<'a, Si: Sink + ?Sized> Checkpointer<'a, Si> {
         self
     }
 
+    async fn guarded<T>(
+        future: impl Future<Output = Result<T, FaucetError>>,
+    ) -> Result<T, FaucetError> {
+        crate::pipeline::check_lease_admission()?;
+        future.await
+    }
+
     async fn retried<T, F, Fut>(&self, op: &'static str, f: F) -> Result<T, FaucetError>
     where
         F: FnMut() -> Fut,
@@ -140,9 +147,9 @@ impl<'a, Si: Sink + ?Sized> Checkpointer<'a, Si> {
                     row: self.row.to_string(),
                     op,
                 };
-                execute_with_policy_metered(r.policy, r.cancel, &m, f).await
+                execute_with_policy_metered(r.policy, r.cancel, &m, || Self::guarded(f())).await
             }
-            None => f().await,
+            None => Self::guarded(f()).await,
         }
     }
 
@@ -159,6 +166,7 @@ impl<'a, Si: Sink + ?Sized> Checkpointer<'a, Si> {
     /// Make one page durable: sink flush (unless held) → DLQ flush → state
     /// write and bookmark-lag gauges (unless held).
     pub(crate) async fn page(&self, bookmark: &Value, stored: Stored) -> Result<(), FaucetError> {
+        crate::pipeline::check_lease_admission()?;
         if self.hold == Hold::None {
             self.retried("flush", || self.sink.flush()).await?;
         }
@@ -189,7 +197,7 @@ impl<'a, Si: Sink + ?Sized> Checkpointer<'a, Si> {
     /// output was committed.
     pub(crate) async fn persist(&self, bookmark: &Value) -> Result<(), FaucetError> {
         if let Some((store, key)) = self.state {
-            store.put(key, bookmark).await?;
+            Self::guarded(store.put(key, bookmark)).await?;
         }
         self.update_lag(bookmark);
         Ok(())
@@ -204,13 +212,14 @@ impl<'a, Si: Sink + ?Sized> Checkpointer<'a, Si> {
     /// the main sink is touched), then the main sink unless a cancelled run
     /// holds its output.
     pub(crate) async fn finish(&self, cancelled: bool) -> Result<(), FaucetError> {
+        crate::pipeline::check_lease_admission()?;
         if let Some(dlq) = self.dlq {
             let _timer = crate::observability::DurationGuard::new(
                 "faucet_sink_dlq_flush_duration_seconds",
                 self.dlq_labels.clone(),
             );
             let flushed = if cancelled {
-                dlq.flush().await
+                Self::guarded(dlq.flush()).await
             } else {
                 self.retried("flush", || dlq.flush()).await
             };
@@ -220,7 +229,7 @@ impl<'a, Si: Sink + ?Sized> Checkpointer<'a, Si> {
             return Ok(());
         }
         if cancelled || self.hold == Hold::Overwrite {
-            self.sink.flush().await?;
+            Self::guarded(self.sink.flush()).await?;
         } else {
             self.retried("flush", || self.sink.flush()).await?;
         }
@@ -231,8 +240,11 @@ impl<'a, Si: Sink + ?Sized> Checkpointer<'a, Si> {
     /// Error exit: best-effort DLQ flush, then the main sink unless held; a
     /// flush failure is logged and the original error returned.
     pub(crate) async fn unwind(&self, err: FaucetError) -> FaucetError {
+        if crate::pipeline::check_lease_admission().is_err() {
+            return err;
+        }
         if let Some(dlq) = self.dlq
-            && let Err(flush_err) = dlq.flush().await
+            && let Err(flush_err) = Self::guarded(dlq.flush()).await
         {
             tracing::warn!(
                 error = %flush_err,
@@ -248,7 +260,7 @@ impl<'a, Si: Sink + ?Sized> Checkpointer<'a, Si> {
             tracing::debug!(
                 "pipeline run failed on the native path; the load session is left unfinished"
             );
-        } else if let Err(flush_err) = self.sink.flush().await {
+        } else if let Err(flush_err) = Self::guarded(self.sink.flush()).await {
             tracing::warn!(
                 error = %flush_err,
                 "sink flush failed during error unwind; original error preserved"

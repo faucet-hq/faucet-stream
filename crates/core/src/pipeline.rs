@@ -56,6 +56,31 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::Instrument as _;
 
+tokio::task_local! {
+    static LEASE_LOSS: Option<tokio_util::sync::CancellationToken>;
+}
+
+/// Refuse new governed writes and checkpoints after this invocation loses its lease.
+#[doc(hidden)]
+pub async fn with_lease_loss<F: std::future::Future>(
+    lost: Option<tokio_util::sync::CancellationToken>,
+    future: F,
+) -> F::Output {
+    LEASE_LOSS.scope(lost, future).await
+}
+
+pub(crate) fn check_lease_admission() -> Result<(), FaucetError> {
+    if LEASE_LOSS
+        .try_with(|lost| lost.as_ref().is_some_and(|token| token.is_cancelled()))
+        .unwrap_or(false)
+    {
+        return Err(FaucetError::State(
+            "run lease was lost before the write could start".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Default page size used when a caller does not specify one.
 ///
 /// Sources are free to override this from their own config when implementing
@@ -4133,6 +4158,34 @@ mod tests {
     }
 
     // ── Streaming mode tests ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn lease_loss_while_polling_refuses_the_page_and_terminal_flush() {
+        let lost = tokio_util::sync::CancellationToken::new();
+        let cooperative = tokio_util::sync::CancellationToken::new();
+        let page = Box::pin(futures::stream::once(async {
+            lost.cancel();
+            cooperative.cancel();
+            Ok(StreamPage {
+                records: vec![json!({"id": 1})],
+                bookmark: Some(json!(1)),
+            })
+        }));
+        let sink = FlushTrackingSink::new();
+
+        let result = with_lease_loss(
+            Some(lost.clone()),
+            run_stream(
+                page,
+                &sink,
+                RunStreamOptions::new().with_cancel(cooperative.clone()),
+            ),
+        )
+        .await;
+        assert!(matches!(result, Err(FaucetError::State(_))), "{result:?}");
+        assert!(sink.written().is_empty());
+        assert_eq!(sink.flush_count(), 0);
+    }
 
     #[tokio::test]
     async fn stream_pipeline_writes_pages() {
