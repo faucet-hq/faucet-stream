@@ -42,7 +42,9 @@ pub struct DatabricksStagingConfig {
     pub cleanup: StagingCleanup,
     /// Extra `COPY_OPTIONS` entries appended verbatim to the append path's
     /// `COPY INTO`, e.g. `'mergeSchema' = 'false'`. The operator owns their
-    /// correctness.
+    /// correctness, except that `force` (anything but `'false'`) is refused: it
+    /// disables the skip of already-loaded files that keeps a re-sent
+    /// statement from loading a page twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_options: Option<String>,
     /// How faucet authenticates to a cloud location when it uploads the
@@ -254,6 +256,19 @@ impl DatabricksSinkConfig {
             ));
         }
         if let Some(s) = &self.staging {
+            // A staged file name is unique per page, and `COPY INTO` skips a
+            // file it already loaded: that is what makes a re-sent submit safe.
+            // `force` turns that off, so the same file would load twice.
+            if let Some(v) = s.copy_options.as_deref().and_then(copy_options_force)
+                && v != "false"
+            {
+                return Err(FaucetError::Config(
+                    "databricks sink: `staging.copy_options` must not set `force` (a staged file \
+                     name is unique per page and `COPY INTO` skips files it already loaded, which \
+                     keeps a re-sent statement from loading twice; `force` disables that)"
+                        .into(),
+                ));
+            }
             let loc = crate::stage::StageLocation::parse(&s.location)?;
             if let Some(scheme) = loc.scheme() {
                 s.credentials.check_scheme(scheme)?;
@@ -273,6 +288,64 @@ impl DatabricksSinkConfig {
         }
         Ok(())
     }
+}
+
+/// The value of a `force` key in a `COPY_OPTIONS` text, if one is present.
+///
+/// A tolerant scan, not a parser: it looks for the word `force` (any case,
+/// bare or quoted with `'`, `"` or backticks) followed by `=` and reads the
+/// value token after it, ignoring everything else. Text it does not
+/// understand yields `None` and is left to the operator. The accepted false
+/// positive is the word `force =` inside another option's string value. Pure.
+pub(crate) fn copy_options_force(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    while i < n {
+        if !(b[i..].len() >= 5 && b[i..i + 5].eq_ignore_ascii_case(b"force")) {
+            i += 1;
+            continue;
+        }
+        // Not the tail of a longer word.
+        let mut start = i;
+        if start > 0 && is_word(b[start - 1]) {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 5;
+        if end < n && is_word(b[end]) {
+            i += 1;
+            continue;
+        }
+        // Optional closing quote after the key, optional opening quote before.
+        if end < n && matches!(b[end], b'\'' | b'"' | b'`') {
+            end += 1;
+        }
+        if start > 0 && matches!(b[start - 1], b'\'' | b'"' | b'`') {
+            start -= 1;
+        }
+        let _ = start;
+        let mut j = end;
+        while j < n && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= n || b[j] != b'=' {
+            i = end;
+            continue;
+        }
+        j += 1;
+        while j < n && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let mut k = j;
+        while k < n && !matches!(b[k], b',' | b')' | b' ' | b'\t' | b'\n' | b'\r') {
+            k += 1;
+        }
+        let value = text[j..k].trim_matches(|c| matches!(c, '\'' | '"' | '`'));
+        return Some(value.to_ascii_lowercase());
+    }
+    None
 }
 
 /// Overwrite staging-table suffix.
@@ -384,5 +457,38 @@ mod tests {
         let mut ok = base();
         ok.wait_timeout_secs = 0;
         ok.validate().unwrap();
+    }
+
+    #[test]
+    fn force_in_copy_options_is_refused_unless_false() {
+        for (text, want) in [
+            ("'force' = 'true'", Some("true")),
+            ("FORCE=TRUE", Some("true")),
+            ("  \"Force\"  =  'True' ", Some("true")),
+            ("`force` = true, 'mergeSchema' = 'false'", Some("true")),
+            ("'mergeSchema' = 'false', 'force' = 'false'", Some("false")),
+            ("'mergeSchema' = 'false'", None),
+            ("'forceful' = 'true'", None),
+            ("a_force = 'true'", None),
+            ("garbage ((", None),
+            ("", None),
+        ] {
+            assert_eq!(copy_options_force(text).as_deref(), want, "{text:?}");
+        }
+        let mut cfg = base();
+        cfg.load_method = DatabricksLoadMethod::CopyInto;
+        let staging = |opts: &str| DatabricksStagingConfig {
+            location: "/Volumes/c/s/v".into(),
+            cleanup: Default::default(),
+            copy_options: Some(opts.into()),
+            credentials: Default::default(),
+        };
+        cfg.staging = Some(staging("'force' = 'true'"));
+        let e = cfg.validate().unwrap_err().to_string();
+        assert!(e.contains("force"), "{e}");
+        cfg.staging = Some(staging("'force' = 'false'"));
+        cfg.validate().unwrap();
+        cfg.staging = Some(staging("'mergeSchema' = 'false'"));
+        cfg.validate().unwrap();
     }
 }

@@ -277,3 +277,13 @@ so repeating a prefix does not change the result: the replay converges to the
 state of one uninterrupted application (checked by the
 `replaying_a_partially_applied_page_converges` test). Readers may see the
 partial page until the replay finishes.
+
+## `staging.copy_options` and `force`
+
+`staging.copy_options` is appended to the append path's `COPY INTO`. A `force`
+entry other than `'false'` is refused at load: a staged file name is unique per
+page and `COPY INTO` skips a file it already loaded, which is what makes a
+re-sent (ambiguous) statement safe; `force` disables that and could load a page
+twice. The check is a tolerant scan, so unparseable text without a `force` key is
+passed through unchanged (the word `force =` inside another option's string value
+is refused as a false positive).
