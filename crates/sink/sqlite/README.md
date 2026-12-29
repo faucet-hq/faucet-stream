@@ -516,8 +516,7 @@ refuses ambiguous legacy entries, including under `--force`, and leaves the
 destination and journal intact. A run with a legacy journal cannot add new
 journaled pages after upgrading.
 
-Before-images are exact: REAL values are journaled with 17 significant digits
-and BLOBs as hex, and the restore reads them back from the journal in SQL, so
-neither passes through a rounded text form. The first overwrite of a table that
-did not exist keeps an empty previous copy, so rolling that run back empties the
-table it created.
+Before-images preserve finite REAL values through native SQLite reads and
+binds. BLOBs are stored as hex and decoded by SQLite during restore. The first
+overwrite of a table that did not exist keeps an empty previous copy, so rolling
+that run back empties the table it created.

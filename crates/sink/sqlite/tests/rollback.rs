@@ -1077,3 +1077,57 @@ async fn forced_rollback_deletes_only_the_typed_key_it_created() {
         [("text".into(), "'7'".into(), "separate text".into())]
     );
 }
+
+#[tokio::test]
+async fn rollback_preserves_adjacent_real_keys() {
+    let (_dir, url) =
+        fresh_db("CREATE TABLE users (id REAL PRIMARY KEY, name TEXT, _faucet_run_id TEXT)").await;
+    let pool = SqlitePoolOptions::new().connect(&url).await.unwrap();
+    let lower_bits = 8.971_135_692_166_839e-150_f64.to_bits();
+    let lower = f64::from_bits(lower_bits);
+    let upper = f64::from_bits(lower_bits + 1);
+    let created = f64::from_bits(lower_bits + 2);
+    for (id, name) in [(lower, "old lower"), (upper, "old upper")] {
+        sqlx::query("INSERT INTO users VALUES (?, ?, 'seed')")
+            .bind(id)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let sink = SqliteSink::new(upsert_config(&url, "r1")).await.unwrap();
+    sink.write_batch(&[
+        json!({"id": lower, "name": "new lower", RUN_COL: "r1"}),
+        json!({"id": upper, "name": "new upper", RUN_COL: "r1"}),
+        json!({"id": created, "name": "created", RUN_COL: "r1"}),
+    ])
+    .await
+    .unwrap();
+    sink.write_batch(&[json!({"id": lower, "name": "again", RUN_COL: "r1"})])
+        .await
+        .unwrap();
+
+    assert_eq!(journal_rows(&url).await, 3);
+    let outcome = sink
+        .rollback_run("r1", &opts(RollbackMode::Upsert))
+        .await
+        .unwrap();
+    assert!(outcome.applied);
+    assert_eq!((outcome.deleted, outcome.restored), (1, 2));
+    let rows: Vec<(f64, String, String)> =
+        sqlx::query_as("SELECT id, name, _faucet_run_id FROM users ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let restored: Vec<_> = rows
+        .iter()
+        .map(|(id, name, run)| (id.to_bits(), name.as_str(), run.as_str()))
+        .collect();
+    assert_eq!(
+        restored,
+        [
+            (lower.to_bits(), "old lower", "seed"),
+            (upper.to_bits(), "old upper", "seed")
+        ]
+    );
+}

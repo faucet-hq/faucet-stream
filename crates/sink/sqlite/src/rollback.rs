@@ -12,7 +12,7 @@ use faucet_core::rollback::{
     key_json,
 };
 use serde_json::Value;
-use sqlx::Row;
+use sqlx::{Row, TypeInfo, ValueRef};
 
 type Tx<'c> = sqlx::Transaction<'c, sqlx::Sqlite>;
 
@@ -167,7 +167,7 @@ impl JournalKeys {
             .map(|i| format!("k{i}"))
             .collect::<Vec<_>>();
         let marks = vec!["?"; self.0.len()].join(", ");
-        let expr = row_json_expr(&names);
+        let columns = names.join(", ");
         let per = (MAX_SQLITE_PARAMS / (self.0.len() + 1)).max(1);
         let mut result = Vec::with_capacity(keys.len());
         for chunk in keys.chunks(per) {
@@ -175,7 +175,7 @@ impl JournalKeys {
                 .map(|i| format!("({i}, {marks})"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let sql = format!("INSERT INTO {KEY_STAGE} VALUES {values} RETURNING pos, {expr}");
+            let sql = format!("INSERT INTO {KEY_STAGE} VALUES {values} RETURNING pos, {columns}");
             let mut q = sqlx::query(&sql);
             for key in chunk {
                 for (_, value) in &key.0 {
@@ -188,14 +188,9 @@ impl JournalKeys {
                 .map_err(|e| sink_err("normalize journal keys", e))?;
             rows.sort_by_key(|row| row.get::<i64, _>(0));
             for row in rows {
-                let raw: String = row.get(1);
-                let mut values: serde_json::Map<String, Value> = serde_json::from_str(&raw)
-                    .map_err(|_| sink_err("journal key", "invalid normalized key"))?;
                 let mut key = Vec::with_capacity(self.0.len());
-                for (name, column) in names.iter().zip(&self.0) {
-                    let mut value = values
-                        .remove(name)
-                        .ok_or_else(|| sink_err("journal key", "missing normalized key column"))?;
+                for (index, column) in self.0.iter().enumerate() {
+                    let mut value = read_key_value(&row, index + 1)?;
                     match &mut value {
                         Value::Number(n) if n.is_f64() => {
                             let f = n.as_f64().expect("real from SQLite");
@@ -212,10 +207,7 @@ impl JournalKeys {
                         Value::String(text) if column.collation == "RTRIM" => {
                             text.truncate(text.trim_end_matches(' ').len());
                         }
-                        Value::String(_) | Value::Number(_) => {}
-                        _ => {
-                            return Err(sink_err("journal key", "unsupported normalized key type"));
-                        }
+                        _ => {}
                     }
                     key.push((column.name.clone(), value));
                 }
@@ -233,7 +225,7 @@ impl JournalKeys {
         &self,
         tx: &mut sqlx::SqliteConnection,
         table: &str,
-        image: &str,
+        image: &BeforeImage,
         keys: &[faucet_core::write_mode::KeyTuple],
         delete: bool,
     ) -> Result<Vec<Option<String>>, FaucetError> {
@@ -272,8 +264,9 @@ impl JournalKeys {
         };
         let target = quote_ident_sqlite(table);
         let sql = format!(
-            "WITH v(pos, {}) AS (VALUES {values}) SELECT v.pos, {image} FROM v JOIN {target} t ON {matches}",
-            names.join(", ")
+            "WITH v(pos, {}) AS (VALUES {values}) SELECT v.pos, {} FROM v JOIN {target} t ON {matches}",
+            names.join(", "),
+            image.projection
         );
         let mut query = sqlx::query(&sql);
         for key in keys {
@@ -286,7 +279,7 @@ impl JournalKeys {
             .map_err(|e| sink_err("read before-images", e))?
         {
             let pos = row.get::<i64, _>(0) as usize;
-            if before[pos].replace(row.get(1)).is_some() {
+            if before[pos].replace(image.encode(&row)?).is_some() {
                 return Err(sink_err(
                     "journal key",
                     "comparison matched multiple destination rows",
@@ -327,6 +320,26 @@ impl JournalKeys {
     }
 }
 
+fn read_key_value(row: &sqlx::sqlite::SqliteRow, index: usize) -> Result<Value, FaucetError> {
+    let raw = row
+        .try_get_raw(index)
+        .map_err(|e| sink_err("read normalized journal key", e))?;
+    match raw.type_info().name() {
+        "INTEGER" => row.try_get::<i64, _>(index).map(Value::from),
+        "TEXT" => row.try_get::<String, _>(index).map(Value::from),
+        "REAL" => {
+            let real: f64 = row
+                .try_get(index)
+                .map_err(|e| sink_err("read normalized journal key", e))?;
+            return serde_json::Number::from_f64(real)
+                .map(Value::Number)
+                .ok_or_else(|| sink_err("journal key", "non-finite normalized REAL key"));
+        }
+        _ => return Err(sink_err("journal key", "unsupported normalized key type")),
+    }
+    .map_err(|e| sink_err("read normalized journal key", e))
+}
+
 fn typed_key_json(signature: &str, tuple: &faucet_core::write_mode::KeyTuple) -> String {
     let mut ordered = tuple.clone();
     ordered
@@ -362,51 +375,56 @@ fn sink_err(context: &str, e: impl std::fmt::Display) -> FaucetError {
 /// Marker key of a journaled BLOB value: `{"__faucet_blob_hex": "<hex>"}`.
 const BLOB_HEX_KEY: &str = "__faucet_blob_hex";
 
-/// `json_object('c1', <c1>, …)` over `columns` — the row as JSON text. REALs
-/// are printed with 17 significant digits (`json_object` keeps only 15) and
-/// BLOBs as a hex marker object (`json_object` refuses BLOBs) (#789 SQL-71).
-fn row_json_expr(columns: &[String]) -> String {
-    qualified_row_json_expr(columns, "")
+struct BeforeImage {
+    columns: Vec<String>,
+    projection: String,
 }
 
-fn qualified_row_json_expr(columns: &[String], qualifier: &str) -> String {
-    let parts: Vec<String> = columns
-        .iter()
-        .map(|c| {
-            let q = format!("{qualifier}{}", quote_ident_sqlite(c));
-            format!(
-                "'{}', CASE typeof({q}) \
-                 WHEN 'real' THEN CASE WHEN abs({q}) < 9e999 THEN json(printf('%!.17g', {q})) ELSE {q} END \
-                 WHEN 'blob' THEN json_object('{BLOB_HEX_KEY}', hex({q})) \
-                 ELSE {q} END",
-                c.replace('\'', "''")
-            )
-        })
-        .collect();
-    format!("json_object({})", parts.join(", "))
-}
+impl BeforeImage {
+    fn new(columns: Vec<String>) -> Self {
+        let mut fields = Vec::with_capacity(columns.len());
+        let mut real_columns = Vec::with_capacity(columns.len());
+        for column in &columns {
+            let name = column.replace('\'', "''");
+            let quoted = format!("t.{}", quote_ident_sqlite(column));
+            fields.push(format!(
+                "'{name}', CASE typeof({quoted}) \
+                 WHEN 'real' THEN NULL \
+                 WHEN 'blob' THEN json_object('{BLOB_HEX_KEY}', hex({quoted})) \
+                 ELSE {quoted} END"
+            ));
+            real_columns.push(format!(
+                "CASE WHEN typeof({quoted}) = 'real' THEN {quoted} END"
+            ));
+        }
+        Self {
+            columns,
+            projection: format!(
+                "json_object({}), {}",
+                fields.join(", "),
+                real_columns.join(", ")
+            ),
+        }
+    }
 
-/// Restore journaled before-images directly in SQLite to preserve REAL and BLOB values.
-fn restore_from_journal_sql(table_ref: &str, columns: &[String], key: &[String]) -> String {
-    let exprs: Vec<String> = (1..=columns.len())
-        .map(|p| {
-            format!(
-                "(SELECT CASE WHEN field.type = 'object' \
-                 THEN unhex(json_extract(field.value, '$.{BLOB_HEX_KEY}')) \
-                 ELSE field.value END FROM json_each(j.before_json) AS field WHERE field.key = ?{p})"
-            )
-        })
-        .collect();
-    let insert = format!(
-        "INSERT INTO {table_ref} ({cols}) SELECT {exprs} FROM {journal} j \
-         WHERE j.run_id = ?{r} AND j.table_name = ?{t} COLLATE NOCASE AND j.before_json IS NOT NULL",
-        cols = crate::sink::column_list(columns),
-        exprs = exprs.join(", "),
-        journal = quote_ident_sqlite(faucet_core::rollback::RUN_JOURNAL_TABLE),
-        r = columns.len() + 1,
-        t = columns.len() + 2,
-    );
-    format!("{insert} {}", crate::sink::on_conflict_clause(key, columns))
+    fn encode(&self, row: &sqlx::sqlite::SqliteRow) -> Result<String, FaucetError> {
+        let json: &str = row
+            .try_get(1)
+            .map_err(|e| sink_err("read before-image", e))?;
+        let mut fields: serde_json::Map<String, Value> =
+            serde_json::from_str(json).map_err(|e| sink_err("decode before-image", e))?;
+        for (i, column) in self.columns.iter().enumerate() {
+            let real: Option<f64> = row
+                .try_get(i + 2)
+                .map_err(|e| sink_err("read before-image REAL", e))?;
+            if let Some(real) = real {
+                let number = serde_json::Number::from_f64(real)
+                    .ok_or_else(|| sink_err("before-image", "non-finite REAL value"))?;
+                fields.insert(column.clone(), Value::Number(number));
+            }
+        }
+        Ok(Value::Object(fields).to_string())
+    }
 }
 
 impl SqliteDriver {
@@ -480,7 +498,7 @@ impl SqliteDriver {
                 "cannot extend a run with a legacy journal",
             ));
         }
-        let image = qualified_row_json_expr(&self.columns_of(tx, table).await?, "t.");
+        let image = BeforeImage::new(self.columns_of(tx, table).await?);
         let generation: i64 = sqlx::query_scalar(&format!(
             "SELECT coalesce(max(last_touch), 0) FROM {JOURNAL}"
         ))
@@ -815,7 +833,7 @@ impl SqliteDriver {
         let restored = if restores.is_empty() {
             0
         } else {
-            self.restore_images(tx, run_id, &restores).await?
+            self.restore_images(tx, &restores).await?
         };
         sqlx::query(&format!(
             "DELETE FROM {JOURNAL} WHERE run_id = ? AND table_name = ? COLLATE NOCASE"
@@ -921,14 +939,9 @@ impl SqliteDriver {
         })
     }
 
-    /// Re-insert the journaled before-images of `run_id` (upserting by key)
+    /// Re-insert the journaled before-images (upserting by key)
     /// over the columns the images carry that the target can still take.
-    async fn restore_images(
-        &self,
-        tx: &mut Tx<'_>,
-        run_id: &str,
-        images: &[Value],
-    ) -> Result<u64, FaucetError> {
+    async fn restore_images(&self, tx: &mut Tx<'_>, images: &[Value]) -> Result<u64, FaucetError> {
         let insertable = crate::sink::insertable_columns(tx, &self.config.table_name).await?;
         let columns: Vec<String> = insertable
             .into_iter()
@@ -941,22 +954,40 @@ impl SqliteDriver {
         if columns.is_empty() {
             return Ok(0);
         }
-        let sql = restore_from_journal_sql(
-            &quote_ident_sqlite(&self.config.table_name),
-            &columns,
-            &self.config.write.key,
-        );
-        let mut q = sqlx::query(&sql);
-        for c in &columns {
-            q = q.bind(c);
+        let table = quote_ident_sqlite(&self.config.table_name);
+        let cols = crate::sink::column_list(&columns);
+        let conflict = crate::sink::on_conflict_clause(&self.config.write.key, &columns);
+        let mut restored = 0;
+        for image in images {
+            let values: Vec<_> = columns
+                .iter()
+                .map(|column| image.get(column).unwrap_or(&Value::Null))
+                .collect();
+            let placeholders = values
+                .iter()
+                .map(|value| if value.is_object() { "unhex(?)" } else { "?" })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("INSERT INTO {table} ({cols}) VALUES ({placeholders}) {conflict}");
+            let mut query = sqlx::query(&sql);
+            for value in values {
+                if value.is_object() {
+                    let hex = value
+                        .get(BLOB_HEX_KEY)
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| sink_err("restore before-image", "invalid BLOB marker"))?;
+                    query = query.bind(hex);
+                } else {
+                    query = crate::sink::bind_value(query, value);
+                }
+            }
+            restored += query
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| sink_err("restore before-images", e))?
+                .rows_affected();
         }
-        let res = q
-            .bind(run_id)
-            .bind(&self.config.table_name)
-            .execute(&mut **tx)
-            .await
-            .map_err(|e| sink_err("restore before-images", e))?;
-        Ok(res.rows_affected())
+        Ok(restored)
     }
 
     /// Drop the journal rows of `run_id` for this table.
@@ -1196,32 +1227,23 @@ mod tests {
     }
 
     #[test]
-    fn row_json_expr_quotes_names_and_identifiers() {
-        let expr = row_json_expr(&["id".into(), "o'k".into()]);
+    fn before_image_projection_quotes_names_and_identifiers() {
+        let image = BeforeImage::new(vec!["id".into(), "o'k".into()]);
         assert!(
-            expr.starts_with("json_object('id', CASE typeof(`id`)"),
-            "{expr}"
+            image
+                .projection
+                .starts_with("json_object('id', CASE typeof(t.`id`)")
         );
-        assert!(expr.contains("'o''k', CASE typeof(`o'k`)"), "{expr}");
-        assert!(expr.contains("printf('%!.17g', `id`)"), "{expr}");
+        assert!(image.projection.contains("'o''k', CASE typeof(t.`o'k`)"));
         assert!(
-            expr.contains("json_object('__faucet_blob_hex', hex(`id`))"),
-            "{expr}"
+            image
+                .projection
+                .contains("json_object('__faucet_blob_hex', hex(t.`id`))")
         );
-    }
-
-    #[test]
-    fn restore_sql_reads_each_column_from_the_journal() {
-        let sql = restore_from_journal_sql("`t`", &["id".into(), "b".into()], &["id".into()]);
         assert!(
-            sql.starts_with("INSERT INTO `t` (`id`, `b`) SELECT (SELECT CASE"),
-            "{sql}"
-        );
-        assert!(sql.contains("unhex(json_extract(field.value, '$.__faucet_blob_hex'))"));
-        assert!(sql.contains("j.run_id = ?3 AND j.table_name = ?4"), "{sql}");
-        assert!(
-            sql.ends_with("ON CONFLICT(`id`) DO UPDATE SET `b` = excluded.`b`"),
-            "{sql}"
+            image
+                .projection
+                .contains("CASE WHEN typeof(t.`id`) = 'real' THEN t.`id` END")
         );
     }
 
