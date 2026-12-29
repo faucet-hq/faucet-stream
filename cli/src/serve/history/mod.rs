@@ -375,6 +375,15 @@ pub enum Fence<'a> {
 }
 
 impl<'a> Fence<'a> {
+    /// The fence for an optional claim: `None` (a single-server run, whose
+    /// row is never claimed) is [`Fence::Unclaimed`].
+    pub fn of(claim: Option<&'a ClaimToken>) -> Self {
+        match claim {
+            Some(t) => Fence::Claimed(t),
+            None => Fence::Unclaimed,
+        }
+    }
+
     /// The value bound against the row's `claim` column (`None` = NULL).
     pub fn bind(&self) -> Option<&'a str> {
         match self {

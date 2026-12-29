@@ -10,7 +10,8 @@
 use chrono::Utc;
 use faucet_cli::serve::history::postgres::PostgresHistory;
 use faucet_cli::serve::history::{
-    Claim, DeleteOutcome, ListFilter, RunHistory, RunRecord, RunStatus,
+    AdmitOutcome, Claim, DeleteOutcome, Fence, InDoubtPolicy, ListFilter, RunHistory, RunRecord,
+    RunStatus, ShardInsert, ShardOutcome,
 };
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -1489,4 +1490,219 @@ async fn postgres_claim_scans_and_completion_delivery() {
         ),
         ("failed", 1, Some("receiver rejected the event"))
     );
+}
+
+/// #1168: the claim token and its started marker are written at claim and
+/// start, and every fenced write compares them NULL-safely (`IS NOT DISTINCT
+/// FROM`): a token never matches another claim, and an unclaimed write fails
+/// closed against a claimed row. Runs and shards.
+#[tokio::test]
+async fn postgres_claim_fence_is_null_safe_for_runs_and_shards() {
+    use sqlx::Row as _;
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let h = PostgresHistory::connect(
+        &url,
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+        unique("fence"),
+    )
+    .await
+    .unwrap();
+    let raw = sqlx::PgPool::connect(&url).await.unwrap();
+    let pool = unique("pool");
+    let pools = vec![pool.clone()];
+    let run_id = unique("run");
+
+    // A run: claim writes the token, start the marker.
+    let mut pending = rec(&run_id, RunStatus::Pending);
+    pending.pool = pool.clone();
+    pending.config_body = Some("version: 1".into());
+    h.upsert(&pending).await.unwrap();
+    let claimed = h.claim_pending(1, &pools).await.unwrap().pop().unwrap();
+    let token = claimed.claim.clone().expect("a claim carries its token");
+    let cols = |id: String| {
+        let raw = raw.clone();
+        async move {
+            let r =
+                sqlx::query("SELECT claim, claim_started FROM faucet_serve_runs WHERE run_id = $1")
+                    .bind(id)
+                    .fetch_one(&raw)
+                    .await
+                    .unwrap();
+            (
+                r.get::<Option<String>, _>("claim"),
+                r.get::<Option<String>, _>("claim_started"),
+            )
+        }
+    };
+    assert_eq!(
+        cols(run_id.clone()).await,
+        (Some(token.as_str().to_string()), None)
+    );
+
+    let mut other = claimed.clone();
+    other.claim = Some(faucet_cli::serve::history::ClaimToken::mint());
+    let mut unclaimed = claimed.clone();
+    unclaimed.claim = None;
+    for stale in [&other, &unclaimed] {
+        assert!(!h.start_owned(stale).await.unwrap(), "{:?}", stale.claim);
+        let mut done = stale.clone();
+        done.status = RunStatus::Completed;
+        assert!(!h.finalize_owned(&done).await.unwrap());
+        assert!(!h.release_owned(stale).await.unwrap());
+    }
+    assert!(h.start_owned(&claimed).await.unwrap());
+    assert_eq!(
+        cols(run_id.clone()).await,
+        (Some(token.as_str().to_string()), Some("1".into()))
+    );
+    let mut done = claimed.clone();
+    done.status = RunStatus::Completed;
+    assert!(h.finalize_owned(&done).await.unwrap());
+
+    // A row with no claim (a plain upsert, or an older binary's) is matched
+    // by an unclaimed write and by nothing else.
+    let plain_id = unique("plain");
+    h.upsert(&rec(&plain_id, RunStatus::Running)).await.unwrap();
+    let plain = h.get(&plain_id).await.unwrap().unwrap();
+    assert!(h.start_owned(&plain).await.unwrap(), "NULL matches NULL");
+    let mut tokened = plain.clone();
+    tokened.claim = Some(faucet_cli::serve::history::ClaimToken::mint());
+    assert!(
+        !h.start_owned(&tokened).await.unwrap(),
+        "a token never matches NULL"
+    );
+
+    // A shard.
+    let sharded_id = unique("sharded");
+    let mut parent = rec(&sharded_id, RunStatus::Sharded);
+    parent.pool = pool.clone();
+    parent.config_body = Some("version: 1".into());
+    h.upsert(&parent).await.unwrap();
+    h.insert_shards(
+        &sharded_id,
+        &[ShardInsert {
+            shard_id: "0".into(),
+            descriptor: serde_json::Value::Null,
+            size_estimate: None,
+        }],
+    )
+    .await
+    .unwrap();
+    let shard = h.claim_shards(1, &pools).await.unwrap().pop().unwrap();
+    let scols = sqlx::query(
+        "SELECT claim, claim_started FROM faucet_serve_shards WHERE run_id = $1 AND shard_id = '0'",
+    )
+    .bind(&sharded_id)
+    .fetch_one(&raw)
+    .await
+    .unwrap();
+    assert_eq!(
+        scols.get::<Option<String>, _>("claim").as_deref(),
+        Some(shard.claim.as_str())
+    );
+    assert_eq!(scols.get::<Option<String>, _>("claim_started"), None);
+    let wrong = faucet_cli::serve::history::ClaimToken::mint();
+    for bad in [Fence::Claimed(&wrong), Fence::Unclaimed] {
+        assert!(!h.start_shard(&sharded_id, "0", bad).await.unwrap());
+        assert!(
+            !h.finalize_shard(&sharded_id, "0", ShardOutcome::Completed, bad)
+                .await
+                .unwrap()
+        );
+        assert!(!h.release_shard(&sharded_id, "0", bad).await.unwrap());
+    }
+    let ok = Fence::Claimed(&shard.claim);
+    assert!(h.start_shard(&sharded_id, "0", ok).await.unwrap());
+    assert!(
+        h.finalize_shard(&sharded_id, "0", ShardOutcome::Completed, ok)
+            .await
+            .unwrap()
+    );
+}
+
+/// #1168 (R56): the confirmation of an idempotency claim (with the run's
+/// insert) and a takeover of it lock the same row: exactly one wins, whichever
+/// order they run in, and `phase` records the confirmation.
+#[tokio::test]
+async fn postgres_idempotency_confirm_vs_takeover_lock_order() {
+    use sqlx::Row as _;
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let h = std::sync::Arc::new(
+        PostgresHistory::connect(
+            &url,
+            Duration::from_secs(3600),
+            Duration::from_secs(60),
+            unique("idem"),
+        )
+        .await
+        .unwrap(),
+    );
+    let raw = sqlx::PgPool::connect(&url).await.unwrap();
+    let window = Duration::from_secs(3600);
+    let policy = InDoubtPolicy {
+        after: Duration::from_millis(5),
+        takeover: true,
+    };
+    let mut confirm_wins = 0;
+    let mut takeover_wins = 0;
+    for i in 0..20 {
+        let key = unique(&format!("k{i}"));
+        let (run1, run2) = (unique("a"), unique("b"));
+        assert_eq!(
+            h.claim_idempotency_confirmed(&key, "fp", &run1, window, policy)
+                .await
+                .unwrap(),
+            Claim::Fresh
+        );
+        #[allow(clippy::disallowed_methods)] // lets the claim age past the in-doubt window
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (h1, h2) = (h.clone(), h.clone());
+        let (k1, k2, r1, r2) = (key.clone(), key.clone(), run1.clone(), run2.clone());
+        let confirm = tokio::spawn(async move {
+            h1.insert_new_confirming(&rec(&r1, RunStatus::Pending), Some(&k1))
+                .await
+                .unwrap()
+        });
+        let takeover = tokio::spawn(async move {
+            h2.claim_idempotency_confirmed(&k2, "fp", &r2, window, policy)
+                .await
+                .unwrap()
+        });
+        let (confirmed, took) = (confirm.await.unwrap(), takeover.await.unwrap());
+        let row = sqlx::query("SELECT run_id, phase FROM faucet_serve_idem WHERE key = $1")
+            .bind(&key)
+            .fetch_one(&raw)
+            .await
+            .unwrap();
+        let (owner, phase): (String, Option<String>) = (row.get("run_id"), row.get("phase"));
+        match (confirmed, &took) {
+            (AdmitOutcome::Inserted, Claim::Replay(r)) if *r == run1 => {
+                confirm_wins += 1;
+                assert_eq!((owner, phase.as_deref()), (run1.clone(), Some("confirmed")));
+                assert!(h.get(&run1).await.unwrap().is_some());
+            }
+            (AdmitOutcome::ClaimLost, Claim::Fresh) => {
+                takeover_wins += 1;
+                assert_eq!((owner, phase.as_deref()), (run2.clone(), Some("claimed")));
+                assert!(
+                    h.get(&run1).await.unwrap().is_none(),
+                    "no run for the loser"
+                );
+            }
+            // The takeover ran before the confirm and saw the run missing but
+            // the claim still young, or after it and saw the run: both leave
+            // the confirmed owner in place.
+            (AdmitOutcome::Inserted, Claim::InDoubt(r)) if *r == run1 => {
+                confirm_wins += 1;
+                assert_eq!(owner, run1);
+            }
+            other => panic!("two winners or none: {other:?}"),
+        }
+    }
+    assert_eq!(confirm_wins + takeover_wins, 20);
 }

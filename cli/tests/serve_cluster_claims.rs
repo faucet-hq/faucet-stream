@@ -392,3 +392,155 @@ async fn a_claim_whose_run_was_removed_is_never_taken_over() {
 fn claim_tokens_are_unique() {
     assert_ne!(ClaimToken::mint(), ClaimToken::mint());
 }
+
+// ── Mixed versions (G10): the previous release's (v10) claim, reclaim-requeue
+// and finalize SQL, verbatim, against v11 rows. ───────────────────────────────
+
+const V10_CLAIM_ONE: &str = "UPDATE faucet_serve_runs \
+    SET owner = ?, status = 'running', lease_expires_at = ?, body = ? \
+    WHERE run_id = ? AND status = 'pending'";
+const V10_RECLAIM_REQUEUE: &str = "UPDATE faucet_serve_runs \
+    SET status = 'pending', owner = NULL, lease_expires_at = NULL, \
+        body = ? \
+    WHERE run_id = ? AND status = 'running' \
+    AND (lease_expires_at IS NULL OR lease_expires_at < ?)";
+const V10_FINALIZE_OWNED: &str = "UPDATE faucet_serve_runs \
+    SET status = ?, finished_at = ?, lease_expires_at = ?, body = ? \
+    WHERE run_id = ? AND owner = ? \
+    AND status NOT IN ('completed','failed','cancelled')";
+
+const LIVE: &str = "9999-01-01T00:00:00.000000Z";
+const EXPIRED: &str = "2000-01-01T00:00:00.000000Z";
+
+async fn body_of(pool: &sqlx::SqlitePool, id: &str) -> String {
+    use sqlx::Row as _;
+    sqlx::query("SELECT body FROM faucet_serve_runs WHERE run_id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .get("body")
+}
+
+async fn v10_claim(pool: &sqlx::SqlitePool, owner: &str, id: &str) -> u64 {
+    let body = body_of(pool, id).await;
+    sqlx::query(V10_CLAIM_ONE)
+        .bind(owner)
+        .bind(LIVE)
+        .bind(body)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected()
+}
+
+async fn v10_requeue(pool: &sqlx::SqlitePool, id: &str) -> u64 {
+    let body = body_of(pool, id).await;
+    sqlx::query(V10_RECLAIM_REQUEUE)
+        .bind(body)
+        .bind(id)
+        .bind("9999-06-01T00:00:00.000000Z")
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected()
+}
+
+async fn v10_finalize(pool: &sqlx::SqlitePool, owner: &str, id: &str) -> u64 {
+    let body = body_of(pool, id).await;
+    sqlx::query(V10_FINALIZE_OWNED)
+        .bind("completed")
+        .bind(EXPIRED)
+        .bind(LIVE)
+        .bind(body)
+        .bind(id)
+        .bind(owner)
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected()
+}
+
+async fn expire(pool: &sqlx::SqlitePool, id: &str) {
+    sqlx::query("UPDATE faucet_serve_runs SET lease_expires_at = ? WHERE run_id = ?")
+        .bind(EXPIRED)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// An older member's claim, requeue and finalize against rows this binary
+/// claims: no two executions can both finalize, no row wedges, and the new
+/// reconciler never touches an older member's claim.
+#[tokio::test]
+async fn the_previous_releases_sql_and_this_one_never_both_finalize() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = store(&dir, "m.db", Duration::from_secs(3600), "new").await;
+    let pool = raw(&dir, "m.db").await;
+
+    // (a) An old member claims (no token); the new reconciler lists nothing,
+    // even though the owner id is its own.
+    new.upsert(&run("old-claimed", RunStatus::Pending))
+        .await
+        .unwrap();
+    assert_eq!(v10_claim(&pool, "new", "old-claimed").await, 1);
+    assert!(new.claims_held().await.unwrap().is_empty());
+    // A new-binary fenced write presenting a token never matches it.
+    let mut as_new = run("old-claimed", RunStatus::Running);
+    as_new.claim = Some(ClaimToken::mint());
+    assert!(!new.finalize_owned(&as_new).await.unwrap());
+    assert!(!new.release_owned(&as_new).await.unwrap());
+    // Its lapsed lease is reclaimed under the old rule (bumped), not wedged.
+    expire(&pool, "old-claimed").await;
+    let r = new.reclaim_orphans(5).await.unwrap();
+    assert_eq!(r.requeued, 1);
+    assert_eq!(new.get("old-claimed").await.unwrap().unwrap().attempt, 1);
+    // ... and claimable again by the new binary, then done.
+    let again = claim_one(&new).await;
+    assert_eq!(again.run_id, "old-claimed");
+    let mut fin = again.clone();
+    fin.status = RunStatus::Completed;
+    assert!(new.finalize_owned(&fin).await.unwrap());
+
+    // (b) New claims (T1); its lease lapses; an old member requeues the row
+    // (the token stays) and claims it as "old". The new zombie cannot finalize,
+    // the old owner can: exactly one finalizer.
+    new.upsert(&run("r", RunStatus::Pending)).await.unwrap();
+    let t1 = claim_one(&new).await;
+    assert_eq!(t1.run_id, "r");
+    expire(&pool, "r").await;
+    assert_eq!(v10_requeue(&pool, "r").await, 1);
+    assert_eq!(v10_claim(&pool, "old", "r").await, 1);
+    let mut zombie = t1.clone();
+    zombie.status = RunStatus::Completed;
+    assert!(!new.finalize_owned(&zombie).await.unwrap(), "zombie loses");
+    assert!(!new.start_owned(&t1).await.unwrap());
+    assert_eq!(v10_finalize(&pool, "old", "r").await, 1);
+    // (the v10 statement keeps the body it was given; the column is the status)
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM faucet_serve_runs WHERE run_id = 'r'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "completed");
+
+    // (c) Requeued again by an old member, re-claimed by the new binary: the
+    // fresh token wins, the earlier token and the old owner both lose.
+    new.upsert(&run("q", RunStatus::Pending)).await.unwrap();
+    let first = claim_one(&new).await;
+    expire(&pool, "q").await;
+    assert_eq!(v10_requeue(&pool, "q").await, 1);
+    let second = claim_one(&new).await;
+    assert_ne!(first.claim, second.claim);
+    assert_eq!(v10_finalize(&pool, "old", "q").await, 0, "old owner loses");
+    let mut stale = first.clone();
+    stale.status = RunStatus::Completed;
+    assert!(!new.finalize_owned(&stale).await.unwrap());
+    let mut live = second.clone();
+    live.status = RunStatus::Completed;
+    assert!(new.finalize_owned(&live).await.unwrap());
+    // Nothing is left running or wedged.
+    assert!(new.claims_held().await.unwrap().is_empty());
+}

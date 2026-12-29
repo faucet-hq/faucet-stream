@@ -2984,10 +2984,7 @@ async fn write_pending(
             claim,
             ..
         } => {
-            let fence = match claim {
-                Some(t) => Fence::Claimed(t),
-                None => Fence::Unclaimed,
-            };
+            let fence = Fence::of(claim.as_ref());
             match state
                 .history()
                 .finalize_status_owned(run_id, *status, *finished_at, error.clone(), fence)
@@ -6671,6 +6668,8 @@ mod tests {
             timed.timeout_secs = Some(0);
             resume_claimed_shard(state.clone(), claim("0", &timed), None);
             eventually(async || progress().await.failed == 1).await;
+            // The shard's guard drops its registry entry just after the write.
+            eventually(async || !state.registry().has_run_shards("r")).await;
 
             resume_claimed_shard(state.clone(), claim("1", &run), None);
             eventually(async || state.registry().has_run_shards("r")).await;

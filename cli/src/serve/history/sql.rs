@@ -2097,10 +2097,10 @@ impl Stmts {
                 AND status = 'running'"
                 .into(),
             coordinate_flip: "UPDATE faucet_serve_runs SET status = 'sharded', body = $1 \
-                WHERE run_id = $2 AND owner = $3 AND status = 'running' \
-                AND cancel_requested IS NULL"
+                WHERE run_id = $2 AND owner = $3 AND claim IS NOT DISTINCT FROM $4 \
+                AND status = 'running' AND cancel_requested IS NULL"
                 .into(),
-            coordination_state: "SELECT owner, status, cancel_requested FROM faucet_serve_runs \
+            coordination_state: "SELECT owner, status, cancel_requested, claim FROM faucet_serve_runs \
                 WHERE run_id = $1"
                 .into(),
             shards_exist: "SELECT run_id FROM faucet_serve_shards WHERE run_id = $1 LIMIT 1".into(),
@@ -2925,10 +2925,10 @@ impl Stmts {
                 AND status = 'running'"
                 .into(),
             coordinate_flip: "UPDATE faucet_serve_runs SET status = 'sharded', body = ? \
-                WHERE run_id = ? AND owner = ? AND status = 'running' \
-                AND cancel_requested IS NULL"
+                WHERE run_id = ? AND owner = ? AND claim IS ? \
+                AND status = 'running' AND cancel_requested IS NULL"
                 .into(),
-            coordination_state: "SELECT owner, status, cancel_requested FROM faucet_serve_runs \
+            coordination_state: "SELECT owner, status, cancel_requested, claim FROM faucet_serve_runs \
                 WHERE run_id = ?"
                 .into(),
             shards_exist: "SELECT run_id FROM faucet_serve_shards WHERE run_id = ? LIMIT 1".into(),
@@ -6420,6 +6420,7 @@ macro_rules! impl_sql_history {
                         .bind(&body)
                         .bind(run_id)
                         .bind(&self.instance_id)
+                        .bind(sharded.fence().bind())
                         .execute(&mut *tx)
                         .await
                         .map_err(backend)?
@@ -6438,6 +6439,11 @@ macro_rules! impl_sql_history {
                     let owner: Option<String> = row.try_get("owner").map_err(backend)?;
                     let status: String = row.try_get("status").map_err(backend)?;
                     let cancel: Option<String> = row.try_get("cancel_requested").map_err(backend)?;
+                    // Another claim of the row (even by this instance) holds it now.
+                    let stored_claim: Option<String> = row.try_get("claim").map_err(backend)?;
+                    if stored_claim.as_deref() != sharded.fence().bind() {
+                        return Ok(CoordinateOutcome::NotOwner);
+                    }
                     return Ok(sql::coordination_outcome(
                         owner.as_deref(),
                         &status,
