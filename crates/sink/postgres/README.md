@@ -586,3 +586,25 @@ Restores are exact: each journaled image is expanded server-side with
 JSON documents come back digit for digit. Generated columns are left to the
 table, and the previous copy of an overwrite is swapped back the same way the
 overwrite itself swaps (identity values kept, `DELETE` for a referenced table).
+
+## Safety notes
+
+- The overwrite swap takes `SHARE ROW EXCLUSIVE` on the target (bounded by
+  `write_timeout_secs`) and rechecks foreign keys under it, in the windowed
+  (`scope`) branch too, so a foreign key added after staging cannot cascade into
+  a child table. The role needs the privilege the swap already needs
+  (`TRUNCATE` / `DELETE`).
+- Scoped cleanup and the rollback journal bind `bytea` scope and key values
+  through `binary_encoding`, exactly as writes do.
+- `COPY` and the JSONB insert fail the page when the database reports fewer rows
+  than were sent (a `BEFORE INSERT` trigger returning NULL), so the page and its
+  token are not committed.
+
+## `allow_suppressed_inserts`
+
+Default `false`: an append whose `INSERT` / `COPY` the database acknowledges with
+fewer rows than it carried (a row-suppressing trigger or rule) fails the page and
+rolls it back. Set `true` where suppression is intended: the shortfall is logged,
+counted in `faucet_sql_suppressed_rows_total{connector}` and reported as skipped
+rows. Any shortfall between the rows offered and written then counts as skipped,
+whatever its cause. Upserts and deletes are never checked (they may affect 0 or 2 rows).

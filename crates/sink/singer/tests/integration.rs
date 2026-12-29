@@ -172,7 +172,8 @@ async fn bookmark_advances_only_after_state_echo() {
 async fn flush_on_exit_restarts_a_target_that_never_echoes() {
     let fx = Fixture::new();
     let mut cfg = fx.config(json!({"mode": "silent"}));
-    cfg.flush_on = FlushOn::Exit;
+    // R244: a target that never echoes STATE needs the explicit opt-out.
+    cfg.flush_on = FlushOn::ExitUnverified;
     cfg.args = vec!["--extra".into(), "flag".into()];
     cfg.env.insert("FAKE_TARGET_TAG".into(), "tagged".into());
     let sink = SingerSink::new(cfg).unwrap();
@@ -697,4 +698,46 @@ async fn an_aborted_overwrite_leaves_no_schema_for_a_later_commit() {
         "only the aborted writer's SCHEMA: {:?}",
         fx.events("schema")
     );
+}
+
+/// R244: under the default `exit` a clean exit alone is no evidence the target
+/// read its input.
+#[tokio::test]
+async fn a_silent_target_fails_flush_on_exit_without_the_opt_out() {
+    let fx = Fixture::new();
+    let sink = SingerSink::new(fx.config(json!({"mode": "silent"}))).unwrap();
+    sink.write_batch(&[json!({"id": 1})]).await.unwrap();
+    let err = sink.flush().await.unwrap_err().to_string();
+    assert!(err.contains("does not echo STATE"), "{err}");
+    assert!(err.contains("exit_unverified"), "{err}");
+}
+
+/// R247: an echo for another stream, a sequence never sent, a wrong nonce or
+/// an old-shape marker never confirms.
+#[tokio::test]
+async fn a_spoofed_or_stale_echo_never_confirms_a_flush() {
+    let fx = Fixture::new();
+    let mut cfg = fx.config(json!({"mode": "spoof"}));
+    cfg.flush_on = FlushOn::State;
+    cfg.flush_timeout_secs = 1;
+    let sink = SingerSink::new(cfg).unwrap();
+    sink.write_batch(&[json!({"id": 1})]).await.unwrap();
+    let err = sink.flush().await.unwrap_err().to_string();
+    assert!(err.contains("did not echo the flush STATE"), "{err}");
+}
+
+/// R248: a sink dropped with unconfirmed records must not let the target
+/// commit them at end of input.
+#[tokio::test]
+async fn dropping_a_sink_with_unconfirmed_records_kills_the_target() {
+    let fx = Fixture::new();
+    let mut cfg = fx.config(json!({"mode": "buffer"}));
+    cfg.flush_on = FlushOn::State;
+    let sink = SingerSink::new(cfg).unwrap();
+    sink.write_batch(&[json!({"id": 1}), json!({"id": 2})])
+        .await
+        .unwrap();
+    drop(sink);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(fx.records().is_empty(), "nothing was committed at EOF");
 }

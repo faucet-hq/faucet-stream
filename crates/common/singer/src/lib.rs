@@ -24,8 +24,8 @@ pub mod temp;
 
 pub use env::{BASELINE_ENV, InheritEnv};
 pub use lines::{
-    CappedLine, DEFAULT_MAX_LINE_BYTES, MAX_LOG_LINE_BYTES, read_capped_line,
-    read_capped_utf8_line, read_log_line, skip_line_rest,
+    CappedLine, DEFAULT_MAX_LINE_BYTES, MAX_LOG_LINE_BYTES, SingerLine, read_capped_line,
+    read_capped_singer_line, read_capped_utf8_line, read_log_line, skip_line_rest,
 };
 pub use message::{LineError, SingerMessage, parse_line, parse_tap_line};
 pub use redact::{Redactor, secret_like_values};

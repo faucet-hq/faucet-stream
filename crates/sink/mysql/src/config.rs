@@ -55,6 +55,15 @@ pub struct MysqlSinkConfig {
     /// the upstream `StreamPage` size is already tuned for MySQL.
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Accept an append whose `INSERT` the database acknowledges with fewer
+    /// rows than it carried (a row-suppressing trigger or rule). Default
+    /// `false`: such a page fails and rolls back, so a suppressed row can never
+    /// hide behind a committed page and token. `true` logs a warning, counts the
+    /// rows in `faucet_sql_suppressed_rows_total` and reports them as skipped.
+    /// Any shortfall between the rows offered and the rows written then counts
+    /// as skipped, whatever its cause.
+    #[serde(default)]
+    pub allow_suppressed_inserts: bool,
     /// Maximum number of connections in the pool. Defaults to 5.
     ///
     /// Bounded on purpose: a finite pool keeps a wide fan-out from exhausting
@@ -146,6 +155,7 @@ impl MysqlSinkConfig {
             table_name: table_name.into(),
             column_mapping: MysqlColumnMapping::default(),
             batch_size: DEFAULT_BATCH_SIZE,
+            allow_suppressed_inserts: false,
             max_connections: 5,
             create_table: default_create_table(),
             write: WriteSpec::default(),

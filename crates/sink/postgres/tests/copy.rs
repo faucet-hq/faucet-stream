@@ -273,3 +273,33 @@ async fn copy_with_upsert_or_delete_is_rejected_at_config_load() {
         assert!(msg.contains("write_method"), "unexpected: {msg}");
     }
 }
+
+// R63: a BEFORE INSERT trigger returning NULL drops rows with a successful
+// COPY / INSERT; the page fails unless `allow_suppressed_inserts` is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn suppressed_rows_fail_the_page_unless_allowed() {
+    let container =
+        faucet_conformance::containers::start(|| Postgres::default().with_tag("16-alpine")).await;
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    for sql in [
+        "CREATE TABLE s (id INT, v TEXT)",
+        "CREATE FUNCTION drop2() RETURNS trigger AS $$ BEGIN IF NEW.id = 2 THEN RETURN NULL; END IF; RETURN NEW; END $$ LANGUAGE plpgsql",
+        "CREATE TRIGGER t BEFORE INSERT ON s FOR EACH ROW EXECUTE FUNCTION drop2()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let page = [json!({"id": 1, "v": "a"}), json!({"id": 2, "v": "b"})];
+    for method in [PostgresWriteMethod::Copy, PostgresWriteMethod::Insert] {
+        let mut cfg = PostgresSinkConfig::new(&url, "s");
+        cfg.column_mapping = PostgresColumnMapping::AutoMap;
+        cfg.write_method = method;
+        let sink = PostgresSink::new(cfg.clone()).await.unwrap();
+        let err = sink.write_batch(&page).await.unwrap_err().to_string();
+        assert!(err.contains("suppressed"), "{method:?}: {err}");
+        cfg.allow_suppressed_inserts = true;
+        let sink = PostgresSink::new(cfg).await.unwrap();
+        assert_eq!(sink.write_batch(&page).await.unwrap(), 1, "{method:?}");
+    }
+}

@@ -67,6 +67,7 @@ async fn idempotent_upsert_updates_in_place_and_advances_token() {
     let (_dir, url) = fresh_db("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)").await;
 
     let cfg = SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         database_url: url.clone(),
         table_name: "users".to_string(),
         column_mapping: SqliteColumnMapping::AutoMap,

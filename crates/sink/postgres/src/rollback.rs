@@ -10,7 +10,7 @@
 
 use crate::config::PostgresColumnMapping;
 use crate::sink::{
-    PostgresDriver, bootstrap_lock_key, pg_bind_text, qualified_table_ref, run_bootstrap_ddl,
+    PostgresDriver, bootstrap_lock_key, pg_bind_text_with, qualified_table_ref, run_bootstrap_ddl,
 };
 use faucet_common_sql::SqlDialect;
 use faucet_common_sql::dialects::Postgres;
@@ -129,7 +129,11 @@ impl PostgresDriver {
             let mut q = sqlx::query_as::<_, (i32, String)>(&select);
             for kt in chunk {
                 for ((_, v), udt) in kt.0.iter().zip(key_udts.iter()) {
-                    q = q.bind(pg_bind_text(Some(v), udt));
+                    q = q.bind(
+                        pg_bind_text_with(Some(v), udt, self.config.binary_encoding).map_err(
+                            |e| FaucetError::Sink(format!("rollback journal: key column: {e}")),
+                        )?,
+                    );
                 }
             }
             let rows = q
@@ -292,7 +296,11 @@ impl PostgresDriver {
             let mut q = sqlx::query_scalar::<_, i64>(&count_sql);
             for e in chunk {
                 for ((_, v), udt) in e.tuple(key).0.iter().zip(key_udts.iter()) {
-                    q = q.bind(pg_bind_text(Some(v), udt));
+                    q = q.bind(
+                        pg_bind_text_with(Some(v), udt, self.config.binary_encoding).map_err(
+                            |e| FaucetError::Sink(format!("rollback journal: key column: {e}")),
+                        )?,
+                    );
                 }
             }
             if let Some((run_id, _)) = other_run {

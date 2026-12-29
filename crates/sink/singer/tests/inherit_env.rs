@@ -21,6 +21,8 @@ async fn seen(dir: &tempfile::TempDir, name: &str, inherit_env: InheritEnv) -> S
     let mut cfg = SingerSinkConfig::new(target.to_string_lossy());
     cfg.stream = Some("s".into());
     cfg.inherit_env = inherit_env;
+    // the script target never echoes STATE; the test is about its environment
+    cfg.flush_on = faucet_sink_singer::FlushOn::ExitUnverified;
     cfg.env
         .insert("DUMP".into(), dump.to_string_lossy().into_owned());
     cfg.env.insert("EXTRA".into(), "yes".into());

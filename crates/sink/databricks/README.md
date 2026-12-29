@@ -264,3 +264,16 @@ When the run's source declares its column types (a SQL query source, #955 — se
 ## Caller configs under `faucet serve`
 
 The `staging` upload authenticates with `staging.credentials` (default: the store's default chain, i.e. the server's own identity). A config submitted to `faucet serve` by a caller may use the server's identity only when the server runs with `--allow-host-credentials` (never for a tenant), so a caller names `access_key` (`s3://`), `service_account_json_file` / `service_account_json_inline` (`gs://`), or `account_key` / `sas_token` (`az://`). A `/Volumes/...` location uploads with the sink's own credentials and takes no `staging.credentials`. The same check runs when the upload store is built.
+
+## Keyed pages with weakly equal keys (exactly-once)
+
+A keyed page whose keys may be equal to the warehouse (`7` and `"7"`, `true` and
+`"true"`, a timestamp in two spellings) is applied as ordered runs, one
+statement each, with the commit token on the last run only; the statement API
+has no multi-statement transaction. A crash after run *k* leaves a partial page
+without its token, and the replay re-applies every run in order. Each run is a
+keyed `MERGE` (upserts set only the columns they carry, deletes remove the row),
+so repeating a prefix does not change the result: the replay converges to the
+state of one uninterrupted application (checked by the
+`replaying_a_partially_applied_page_converges` test). Readers may see the
+partial page until the replay finishes.

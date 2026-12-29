@@ -346,3 +346,81 @@ echo '{"type":"STATE","value":{"last_id":2}}'"#,
     assert!(err.contains("could not read"), "{err}");
     assert_eq!(store.get("singer_broken").await.unwrap(), None);
 }
+
+/// R242: a JSON-looking line that is not UTF-8 stops the run before the next
+/// STATE checkpoints past it; non-JSON byte noise is still skipped.
+#[tokio::test]
+async fn an_unreadable_json_line_fails_before_its_state_is_checkpointed() {
+    let dir = tempfile::tempdir().unwrap();
+    let tap = script(
+        &dir,
+        r#"printf 'binary \377 noise\n'
+echo '{"type":"RECORD","stream":"s","record":{"id":1}}'
+printf '{"type":"RECORD","stream":"s","record":{"id":2,"v":"\377"}}\n'
+echo '{"type":"STATE","value":{"last_id":2}}'"#,
+    );
+    let mut cfg = SingerSourceConfig::new(tap, "s");
+    cfg.state_key = Some("singer_non_utf8".into());
+    let source = SingerSource::new(cfg);
+    let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+    let err = Pipeline::new(&source, &UpsertSink::default())
+        .with_state_store(store.clone())
+        .run()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("could not read"), "{err}");
+    assert_eq!(store.get("singer_non_utf8").await.unwrap(), None);
+}
+
+/// R246: a tap that is still cleaning up after closing stdout is waited for,
+/// not signalled; one that hangs fails after `exit_timeout_secs`.
+#[tokio::test]
+async fn a_tap_finishing_its_cleanup_after_eof_is_not_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("cleaned-up");
+    let tap = script(
+        &dir,
+        &format!(
+            r#"echo '{{"type":"RECORD","stream":"s","record":{{"id":1}}}}'
+echo '{{"type":"STATE","value":{{"last_id":1}}}}'
+exec >&-
+sleep 1
+touch {}"#,
+            marker.display()
+        ),
+    );
+    let source = SingerSource::new(SingerSourceConfig::new(tap, "s"));
+    let result = Pipeline::new(&source, &UpsertSink::default())
+        .run()
+        .await
+        .expect("the tap exited on its own");
+    assert_eq!(result.records_written, 1);
+    assert!(marker.exists(), "the tap finished its cleanup");
+
+    let tap = script(
+        &dir,
+        r#"echo '{"type":"RECORD","stream":"s","record":{"id":1}}'
+exec >&-
+exec sleep 30"#,
+    );
+    let mut cfg = SingerSourceConfig::new(tap, "s");
+    cfg.exit_timeout_secs = 1;
+    let err = Pipeline::new(&SingerSource::new(cfg), &UpsertSink::default())
+        .run()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("did not exit within 1s"), "{err}");
+}
+
+/// R249: discovery output is capped instead of buffered without limit.
+#[tokio::test]
+async fn discovery_output_past_the_cap_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let tap = script(&dir, "yes '{}' | head -c 2000000");
+    let mut cfg = SingerSourceConfig::new(tap, "s");
+    cfg.discovery_max_bytes = 1024;
+    let err = faucet_source_singer::discover(&cfg).await.unwrap_err();
+    assert!(err.to_string().contains("discovery_max_bytes"), "{err}");
+}

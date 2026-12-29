@@ -147,3 +147,9 @@ Licensed under either of:
 - MIT license ([LICENSE-MIT](../../../LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
 
 at your option.
+
+## Tracked pool
+
+`TrackedPool` / `TrackedManager` / `build_tracked_pool` (additive; the stock
+`ConnectionManager` is unchanged) discard a connection released inside a
+transaction or after a cut statement and validate `@@TRANCOUNT` before reuse.

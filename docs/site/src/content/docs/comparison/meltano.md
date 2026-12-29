@@ -97,8 +97,9 @@ What carries over and what changes:
 | Meltano's state backend | faucet's `state:` block — a bookmark is saved only after the target confirms the records before it |
 
 Confirmation is `flush_on: exit` by default: at every flush the target's input
-is closed and faucet waits for a clean exit, which works with every target
-(most, including Meltano SDK targets, only emit `STATE` at end of input). For a
+is closed and faucet waits for a clean exit that echoed the flush `STATE` (most,
+including Meltano SDK targets, echo it at end of input; a target that never
+echoes needs `flush_on: exit_unverified`). For a
 target that echoes `STATE` as soon as it has persisted the preceding records,
 `flush_on: state` keeps one target running and waits for the echo. A target that
 exits non-zero fails the run with its last stderr lines. See the

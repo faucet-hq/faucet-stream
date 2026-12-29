@@ -339,3 +339,47 @@ async fn concurrent_overwrite_runs_keep_their_own_rows() {
     assert_eq!(names_ordered(&url).await, ["b1", "b2"]);
     assert!(!relation_exists(&url, &format!("kv__faucet_ovw_{b}")).await);
 }
+
+// Review finding 3: a scoped overwrite refuses only foreign keys whose delete
+// action rewrites the child (CASCADE / SET NULL / SET DEFAULT); a RESTRICT or
+// NO ACTION key keeps working when the window holds no referenced row.
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_overwrite_allows_a_restrict_key_and_refuses_cascade() {
+    let (_container, url) = start_postgres().await;
+    create_kv_table(&url).await;
+    for sql in [
+        "INSERT INTO kv (id, name) VALUES (1, 'referenced'), (15, 'old_in')",
+        "CREATE TABLE child (kid INT REFERENCES kv(id))",
+        "INSERT INTO child VALUES (1)",
+    ] {
+        seed(&url, sql).await;
+    }
+    let window = || {
+        let mut config = overwrite_config(&url);
+        config.scope = Some(OverwriteScope::Window {
+            column: "id".into(),
+            from: json!(10),
+            to: json!(20),
+        });
+        config
+    };
+    let sink = PostgresSink::new(window()).await.expect("sink");
+    sink.begin_overwrite().await.expect("begin");
+    sink.write_batch(&[json!({"id": 15, "name": "new_in"})])
+        .await
+        .expect("write");
+    sink.commit_overwrite()
+        .await
+        .expect("commit with a NO ACTION key");
+    assert_eq!(names_ordered(&url).await, vec!["referenced", "new_in"]);
+
+    for sql in [
+        "ALTER TABLE child DROP CONSTRAINT child_kid_fkey",
+        "ALTER TABLE child ADD FOREIGN KEY (kid) REFERENCES kv(id) ON DELETE CASCADE",
+    ] {
+        seed(&url, sql).await;
+    }
+    let sink = PostgresSink::new(window()).await.expect("sink");
+    let err = sink.begin_overwrite().await.unwrap_err().to_string();
+    assert!(err.contains("CASCADE"), "{err}");
+}

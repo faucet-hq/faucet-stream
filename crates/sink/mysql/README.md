@@ -549,3 +549,27 @@ A non-integer JSON number is bound as its shortest decimal text (`0.1`), which
 MySQL parses exactly into a `DECIMAL` (or a `DOUBLE`); a bound double would be
 converted from binary. Exact decimals from a source arrive as strings and are
 bound as text. See [value fidelity](https://faucet-hq.github.io/faucet-stream/reference/value-fidelity/).
+
+## Destination admission (keyed writes, exactly-once)
+
+A keyed write (`upsert` / `delete`) checks its target when the sink is built:
+the table must be on a transactional engine (InnoDB, NDB or RocksDB; a MyISAM
+table or a view is refused with the `ALTER TABLE … ENGINE=InnoDB` fix), it must
+have a PRIMARY KEY / UNIQUE index (an existing table with none is refused, not
+treated as absent), and `key` must equal one whole-column unique index — a
+prefix index such as `UNIQUE (code(3))` never counts. The `_faucet_commit_token`
+table gets the same engine check. Tables the sink creates, including the token
+table, are created `ENGINE=InnoDB` whatever the server default is.
+
+An append whose `INSERT` the database acknowledges with fewer rows than it
+carried (a row-suppressing trigger) fails the page and rolls it back instead of
+committing the page and its token.
+
+## `allow_suppressed_inserts`
+
+Default `false`: an append whose `INSERT` / `COPY` the database acknowledges with
+fewer rows than it carried (a row-suppressing trigger or rule) fails the page and
+rolls it back. Set `true` where suppression is intended: the shortfall is logged,
+counted in `faucet_sql_suppressed_rows_total{connector}` and reported as skipped
+rows. Any shortfall between the rows offered and written then counts as skipped,
+whatever its cause. Upserts and deletes are never checked (they may affect 0 or 2 rows).

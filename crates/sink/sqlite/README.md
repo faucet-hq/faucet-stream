@@ -520,3 +520,23 @@ Before-images preserve finite REAL values through native SQLite reads and
 binds. BLOBs are stored as hex and decoded by SQLite during restore. The first
 overwrite of a table that did not exist keeps an empty previous copy, so rolling
 that run back empties the table it created.
+
+## Safety notes
+
+- The overwrite swap rechecks referencing tables inside its write transaction;
+  a child table created after staging refuses the swap instead of losing rows to
+  `ON DELETE CASCADE`.
+- The scoped-cleanup key table takes the target column's own affinity
+  (`CREATE TEMP TABLE … AS SELECT … WHERE 0`), so a STRICT `ANY` key keeps `'01'`
+  and `'1'` apart.
+- An `INSERT` a trigger suppressed rows from (`RAISE(IGNORE)`) fails the page and
+  its token.
+
+## `allow_suppressed_inserts`
+
+Default `false`: an append whose `INSERT` / `COPY` the database acknowledges with
+fewer rows than it carried (a row-suppressing trigger or rule) fails the page and
+rolls it back. Set `true` where suppression is intended: the shortfall is logged,
+counted in `faucet_sql_suppressed_rows_total{connector}` and reported as skipped
+rows. Any shortfall between the rows offered and written then counts as skipped,
+whatever its cause. Upserts and deletes are never checked (they may affect 0 or 2 rows).

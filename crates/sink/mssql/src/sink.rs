@@ -15,7 +15,10 @@ use faucet_core::{CallSlot, FaucetError, RowOutcome, Sink, WriteReport};
 use serde_json::Value;
 use tiberius::ToSql;
 
-use faucet_common_mssql::{MssqlPool, MssqlPooledConnection, build_pool, quote_ident_mssql};
+use faucet_common_mssql::{
+    TrackedPool, TrackedPooledConnection as MssqlPooledConnection, build_tracked_pool,
+    quote_ident_mssql,
+};
 use faucet_common_sql::dialects::Mssql;
 use faucet_common_sql::{SqlDialect, TableTarget};
 
@@ -87,7 +90,7 @@ impl Sink for MssqlSink {
 /// The SQL Server I/O the sink driver runs on.
 pub(crate) struct MssqlDriver {
     pub(crate) config: MssqlSinkConfig,
-    pool: MssqlPool,
+    pool: TrackedPool,
     pub(crate) table_quoted: String,
     /// Pre-quoted staging table (`[schema].[table__faucet_ovw]`) used while a
     /// `write_mode: overwrite` run is in flight (#492).
@@ -146,7 +149,7 @@ impl MssqlDriver {
             config.table,
             faucet_core::idempotency::OVERWRITE_STAGING_SUFFIX
         ))?;
-        let pool = build_pool(&config.connection, config.max_connections).await?;
+        let pool = build_tracked_pool(&config.connection, config.max_connections).await?;
         let statement_timeout_secs = config.statement_timeout_secs;
 
         let sink = Self {
@@ -184,6 +187,16 @@ impl MssqlDriver {
         bounded: bool,
         f: impl AsyncFnOnce(&mut MssqlPooledConnection<'_>) -> Result<T, FaucetError>,
     ) -> Result<T, FaucetError> {
+        // A stream a cut statement left desynced must not carry another one
+        // (R66): the connection is replaced first or the operation refused.
+        if conn.is_desynced() {
+            self.recover_desynced(conn).await;
+            if conn.is_desynced() {
+                return Err(FaucetError::Sink(
+                    "MSSQL connection is desynced; the operation was not run".into(),
+                ));
+            }
+        }
         let ctx = self.calls.get();
         let ctx = if bounded { ctx } else { ctx.without_timeout() };
         let (result, cut_short) = with_call(&ctx, op, f(&mut *conn), |e| e).await;
@@ -200,16 +213,27 @@ impl MssqlDriver {
         stmt: &str,
     ) -> Result<(), FaucetError> {
         let op = control_op(stmt);
-        self.on_conn(conn, op, op != "statement", async |c| {
-            c.simple_query(stmt)
-                .await
-                .map_err(|e| FaucetError::Sink(format!("MSSQL {stmt} failed: {e}")))?
-                .into_results()
-                .await
-                .map_err(|e| FaucetError::Sink(format!("MSSQL {stmt} failed: {e}")))?;
-            Ok(())
-        })
-        .await
+        // Dirty from before `BEGIN TRAN` until its `COMMIT`/`ROLLBACK`
+        // lands: a connection released in between is discarded, not reused
+        // with the transaction still open (R66).
+        if op == "begin" {
+            conn.begin_txn();
+        }
+        let result = self
+            .on_conn(conn, op, op != "statement", async |c| {
+                c.simple_query(stmt)
+                    .await
+                    .map_err(|e| FaucetError::Sink(format!("MSSQL {stmt} failed: {e}")))?
+                    .into_results()
+                    .await
+                    .map_err(|e| FaucetError::Sink(format!("MSSQL {stmt} failed: {e}")))?;
+                Ok(())
+            })
+            .await;
+        if result.is_ok() && matches!(op, "commit" | "rollback") {
+            conn.end_txn();
+        }
+        result
     }
 
     /// Create the target at construction time when its shape does not depend
@@ -646,7 +670,7 @@ impl MssqlDriver {
     /// the connection closes (SQL-37). Swap in a fresh connection so the stale
     /// one closes now and the server rolls its transaction back.
     async fn recover_desynced(&self, conn: &mut MssqlPooledConnection<'_>) {
-        if let Err(e) = faucet_common_mssql::replace_connection_within(
+        if let Err(e) = faucet_common_mssql::replace_tracked_connection_within(
             &self.config.connection,
             conn,
             &self.calls.get(),
@@ -1082,83 +1106,20 @@ impl MssqlDriver {
 }
 
 /// The upsert/delete groups for one page. A single plan (one MERGE per kind)
-/// unless two of its keys may be equal under the column's collation (case,
-/// trailing spaces, or a non-ASCII key the check cannot fold exactly): one
-/// MERGE whose source holds two rows matching one target row fails (8672), and
-/// a delete and an upsert of one row must apply in page order. Then the page
-/// is split, in page order, into runs of one operation that never hold two
-/// collation-equal keys, so each MERGE matches a row at most once and the
-/// later record wins — under a case-sensitive collation too.
+/// unless two of its keys may be equal to the database (a different JSON type
+/// or spelling, case, trailing spaces, a numeric string): one MERGE whose
+/// source holds two rows matching one target row fails (8672), and a delete
+/// and an upsert of one row must apply in page order. Then the page is split,
+/// in page order, into runs of one operation that never hold two such keys
+/// (`faucet_core::write_mode::plan_writes_typed_ordered_with` and the dialect's key fold), so each MERGE
+/// matches a row at most once and the later record wins.
 fn page_plans(records: &[Value], spec: &faucet_core::WriteSpec) -> Vec<faucet_core::WritePlan> {
-    let single = faucet_core::plan_writes(records, spec);
-    if !collation_collision(&single, &spec.key) {
-        return vec![single];
+    use faucet_common_sql::SqlDialect as _;
+    let fold = Mssql.key_text_fold();
+    if !faucet_core::write_mode::page_has_colliding_keys_with(records, spec, fold) {
+        return vec![faucet_core::plan_writes(records, spec)];
     }
-    let mut plans = Vec::new();
-    let mut run: Vec<Value> = Vec::new();
-    let mut run_is_delete = None;
-    let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
-    for rec in records {
-        let one = faucet_core::plan_writes(std::slice::from_ref(rec), spec);
-        let Some(key) = faucet_core::write_mode::record_key(rec, &spec.key) else {
-            continue;
-        };
-        let is_delete = !one.deletes.is_empty();
-        let folded = fold_key(key.0.into_iter().map(|(_, v)| v)).0;
-        if !run.is_empty() && (run_is_delete != Some(is_delete) || seen.contains(&folded)) {
-            plans.push(faucet_core::plan_writes(&std::mem::take(&mut run), spec));
-            seen.clear();
-        }
-        run_is_delete = Some(is_delete);
-        seen.insert(folded);
-        run.push(rec.clone());
-    }
-    if !run.is_empty() {
-        plans.push(faucet_core::plan_writes(&run, spec));
-    }
-    plans
-}
-
-/// A key folded the way a case-insensitive collation compares it (trailing
-/// spaces dropped, lower-cased), and whether the fold is exact: a non-ASCII
-/// string may fold further under an accent-insensitive collation.
-fn fold_key(values: impl Iterator<Item = Value>) -> (Vec<String>, bool) {
-    let mut exact = true;
-    let folded = values
-        .map(|v| match v {
-            Value::String(s) if s.is_ascii() => s.trim_end_matches(' ').to_ascii_lowercase(),
-            Value::String(s) => {
-                exact = false;
-                s.trim_end_matches(' ').to_lowercase()
-            }
-            other => other.to_string(),
-        })
-        .collect();
-    (folded, exact)
-}
-
-/// Whether two keys of the plan may be equal under the collation: two fold
-/// equal, or a non-ASCII key sits beside the other operation (an
-/// accent-insensitive collation may equate it with one of those keys).
-fn collation_collision(plan: &faucet_core::WritePlan, key: &[String]) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    let mut inexact = false;
-    let upserted = plan.upserts.iter().map(|rec| {
-        fold_key(
-            key.iter()
-                .map(|c| rec.get(c.as_str()).cloned().unwrap_or(Value::Null)),
-        )
-    });
-    let deleted = plan
-        .deletes
-        .iter()
-        .map(|d| fold_key(d.0.iter().map(|(_, v)| v.clone())));
-    let mut equal = false;
-    for (folded, exact) in upserted.chain(deleted) {
-        inexact |= !exact;
-        equal |= !seen.insert(folded);
-    }
-    equal || (inexact && !plan.deletes.is_empty() && !plan.upserts.is_empty())
+    faucet_core::write_mode::plan_writes_typed_ordered_with(records, spec, fold)
 }
 
 /// The prepared statements and key typing a scoped cleanup runs with.
@@ -1250,6 +1211,15 @@ fn mssql_key_keyword(t: faucet_core::SqlBaseType) -> &'static str {
 #[cfg(test)]
 fn mssql_keyword(t: faucet_core::SqlBaseType) -> &'static str {
     Mssql.type_name(t)
+}
+
+/// The columns whose nullability is relaxed without also being widened (a
+/// widened column is relaxed by its own `ALTER COLUMN`).
+fn relax_only(evolution: &faucet_core::SchemaEvolution) -> impl Iterator<Item = &String> {
+    evolution
+        .relax_nullability
+        .iter()
+        .filter(|c| !evolution.widenings.iter().any(|w| &w.name == *c))
 }
 
 /// The nullability a widened column keeps: a widening that gains `null`
@@ -1881,14 +1851,21 @@ impl MssqlDriver {
             let t =
                 faucet_core::json_schema_base_type(&c.to).unwrap_or(faucet_core::SqlBaseType::Text);
             let from = c.from.as_ref().and_then(faucet_core::json_schema_base_type);
-            let nullable = widened_nullability(
-                c.from.as_ref(),
-                &c.to,
-                current
-                    .iter()
-                    .find(|i| i.name == c.name)
-                    .map(|i| i.is_nullable),
-            );
+            // A column both widened and relaxed gets both in this one ALTER:
+            // the relax loop below would otherwise re-state the pre-widening
+            // type and undo the widening (R64).
+            let nullable = if evolution.relax_nullability.contains(&c.name) {
+                Some(true)
+            } else {
+                widened_nullability(
+                    c.from.as_ref(),
+                    &c.to,
+                    current
+                        .iter()
+                        .find(|i| i.name == c.name)
+                        .map(|i| i.is_nullable),
+                )
+            };
             let sql = build_alter_type_sql(
                 &self.table_quoted,
                 &c.name,
@@ -1903,7 +1880,7 @@ impl MssqlDriver {
             // `ALTER COLUMN … NULL` must re-state the column's exact declared type
             // (length, precision, scale, collation); anything coarser rewrites the
             // column (SQL-34).
-            for col in &evolution.relax_nullability {
+            for col in relax_only(evolution) {
                 let Some(info) = current.iter().find(|c| &c.name == col) else {
                     // Column not found in the live schema — nothing to relax.
                     continue;
@@ -2366,9 +2343,22 @@ mod tests {
         ];
         assert_eq!(page_plans(&colliding, &spec).len(), 2);
         let accented = [json!({"id": "José", "op": "d"}), json!({"id": "x", "v": 1})];
-        assert_eq!(page_plans(&accented, &spec).len(), 2);
+        assert_eq!(page_plans(&accented, &spec).len(), 1);
+        // an accent-insensitive collation equates José and Jose
+        let equal = [
+            json!({"id": "José", "op": "d"}),
+            json!({"id": "Jose", "v": 1}),
+        ];
+        assert_eq!(page_plans(&equal, &spec).len(), 2);
         let numbers = [json!({"id": 1, "op": "d"}), json!({"id": 2, "v": 1})];
         assert_eq!(page_plans(&numbers, &spec).len(), 1);
+        // R59/R60: "01" and 1 address one INT row; the delete then the upsert
+        // must run in page order, as two statements.
+        let typed = [json!({"id": "01", "op": "d"}), json!({"id": 1, "v": 5})];
+        let plans = page_plans(&typed, &spec);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].deletes.len(), 1);
+        assert_eq!(plans[1].upserts[0]["v"], 5);
         // Two upserts (or deletes) equal only under a case-insensitive
         // collation go to separate MERGEs, the later one last.
         let only_upserts = [json!({"id": "a", "v": 1}), json!({"id": "A", "v": 2})];
@@ -2398,6 +2388,22 @@ mod tests {
             json!({"id": "José"}),
         ];
         assert_eq!(page_plans(&distinct, &spec).len(), 1);
+    }
+
+    #[test]
+    fn a_widened_and_relaxed_column_is_altered_once() {
+        use serde_json::json;
+        let evolution = faucet_core::SchemaEvolution {
+            widenings: vec![faucet_core::ColumnChange {
+                name: "a".into(),
+                from: Some(json!({"type": "integer"})),
+                to: json!({"type": ["number", "null"]}),
+            }],
+            relax_nullability: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        let relaxed: Vec<&String> = relax_only(&evolution).collect();
+        assert_eq!(relaxed, [&"b".to_string()]);
     }
 
     // dataset_uri test is skipped: MssqlSink::new() requires a live pool

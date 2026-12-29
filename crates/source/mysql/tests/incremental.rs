@@ -169,3 +169,59 @@ async fn bookmark_token_context_shards_and_digests() {
     .unwrap();
     assert_eq!(ids(&pages(&by_amount).await), vec![5, 6]);
 }
+
+// R364: a VARBINARY cursor resumes at the bytes its base64 bookmark names (the
+// text of the bookmark used to be compared as bytes); a `_bin` text cursor
+// keeps comparing as text.
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_cursors_resume_at_their_decoded_bytes() {
+    let (_c, url) = start_mysql().await;
+    exec(
+        &url,
+        &[
+            "CREATE TABLE bk (id INT, k VARBINARY(8) NOT NULL, t VARCHAR(8) COLLATE utf8mb4_bin NOT NULL)",
+            "INSERT INTO bk VALUES (1, 0x01, 'a'), (2, 0x0102, 'b'), (3, 0x7f, 'c'), (4, 0xff, 'd')",
+        ],
+    )
+    .await;
+    let cfg = MysqlSourceConfig::new(&url, "SELECT id, k FROM bk")
+        .with_batch_size(2)
+        .incremental("k", json!("AA=="));
+    let first = pages(&MysqlSource::new(cfg.clone()).await.unwrap()).await;
+    assert_eq!(ids(&first), vec![1, 2, 3, 4]);
+    let mid = first[0].bookmark.clone().unwrap();
+    exec(&url, &["INSERT INTO bk VALUES (5, 0x0103, 'e')"]).await;
+    let got = sorted(ids(&resumed(cfg, &mid).await));
+    assert_eq!(
+        got,
+        vec![3, 4, 5],
+        "the late row between the bookmark and 0x7f is read"
+    );
+
+    let cfg = MysqlSourceConfig::new(&url, "SELECT id, t FROM bk")
+        .with_batch_size(10)
+        .incremental("t", json!(""));
+    let all = pages(&MysqlSource::new(cfg.clone()).await.unwrap()).await;
+    let done = all.last().unwrap().bookmark.clone().unwrap();
+    assert!(ids(&resumed(cfg, &done).await).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_cursor_refuses_an_initial_value_that_is_not_base64() {
+    let (_c, url) = start_mysql().await;
+    exec(
+        &url,
+        &[
+            "CREATE TABLE bk2 (id INT, k VARBINARY(8) NOT NULL)",
+            "INSERT INTO bk2 VALUES (1, 0x01)",
+        ],
+    )
+    .await;
+    let cfg = MysqlSourceConfig::new(&url, "SELECT id, k FROM bk2")
+        .incremental("k", json!("not base64!"));
+    let source = MysqlSource::new(cfg).await.unwrap();
+    let ctx = HashMap::new();
+    let mut stream = source.stream_pages(&ctx, 0);
+    let err = stream.next().await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("base64"), "{err}");
+}

@@ -1150,7 +1150,7 @@ mod tests {
         }
         async fn execute(&mut self, stmt: &Statement<'_>) -> Result<u64, FaucetError> {
             self.0.log.lock().unwrap().push(stmt.sql.clone());
-            Ok(1)
+            Ok(stmt.expected_rows.unwrap_or(1))
         }
         async fn journal_plan(&mut self, plan: &WritePlan, _: &str) -> Result<(), FaucetError> {
             self.0

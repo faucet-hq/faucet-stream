@@ -28,6 +28,7 @@ async-stream.workspace = true
 futures.workspace = true
 url.workspace = true
 tokio.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 faucet-conformance = { workspace = true, features = ["containers"] }

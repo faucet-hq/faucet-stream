@@ -90,6 +90,7 @@ impl Source for SingerSource {
         let target_stream = self.config.stream.clone();
         let flush_on_state = self.config.flush_on_state;
         let on_malformed = self.config.on_malformed;
+        let exit_timeout_secs = self.config.exit_timeout_secs;
 
         Box::pin(async_stream::try_stream! {
             let reads = self.calls.get();
@@ -175,7 +176,9 @@ impl Source for SingerSource {
                         // Determine exit status BEFORE committing the trailing
                         // buffer, so a failed run never writes an
                         // un-checkpointed final page.
-                        process.shutdown_and_check().await?;
+                        process
+                            .finish_after_eof(std::time::Duration::from_secs(exit_timeout_secs))
+                            .await?;
                         if let Some(page) = assembler.on_eof() {
                             yield page;
                         }

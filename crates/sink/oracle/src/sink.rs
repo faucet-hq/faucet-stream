@@ -669,15 +669,37 @@ impl Inner {
         &self,
         records: &[Value],
         spec: &faucet_core::WriteSpec,
-    ) -> Result<WritePlan, FaucetError> {
-        let plan = faucet_core::plan_writes(records, spec);
-        if let Some((idx, msg)) = plan.failed.first() {
+    ) -> Result<Vec<WritePlan>, FaucetError> {
+        if let Some((idx, msg)) = faucet_core::key_failures(records, spec).first() {
             return Err(FaucetError::Sink(format!(
                 "oracle {}: row {idx}: {msg}",
                 self.config.write.write_mode.as_str()
             )));
         }
-        Ok(plan)
+        Ok(faucet_core::write_mode::plan_writes_runs_with(
+            records,
+            spec,
+            faucet_core::write_mode::text_fold_exact,
+        ))
+    }
+
+    /// Apply a page's keyed runs in page order (R59/R60): keys that the
+    /// database may treat as equal never share a run, and a delete and a later
+    /// upsert of one row run as written.
+    fn apply_plans(
+        &self,
+        conn: &Connection,
+        plans: &[WritePlan],
+        partial: bool,
+    ) -> Result<KeyedApply, FaucetError> {
+        let mut out = KeyedApply::default();
+        for plan in plans {
+            let one = self.apply_plan(conn, plan, partial)?;
+            out.affected += one.affected;
+            out.skipped += one.skipped;
+            out.failed.extend(one.failed);
+        }
+        Ok(out)
     }
 
     fn ensure_token_table(&self, conn: &Connection) -> Result<(), FaucetError> {
@@ -863,7 +885,7 @@ impl OracleDriver {
             let (records, spec) = i.fold_page(&conn, &records)?;
             if i.is_keyed() {
                 let plan = i.plan(&records, &spec)?;
-                return in_transaction(&conn, |c| i.apply_plan(c, &plan, false))
+                return in_transaction(&conn, |c| i.apply_plans(c, &plan, false))
                     .map(|o| (o.affected, o.skipped));
             }
             in_transaction(&conn, |c| {
@@ -891,10 +913,14 @@ impl OracleDriver {
                 i.ensure_table_ready(&conn, &records)?;
                 let (records, spec) = i.fold_page(&conn, &records)?;
                 if i.is_keyed() {
-                    let plan = faucet_core::plan_writes(&records, &spec);
-                    let applied = in_transaction(&conn, |c| i.apply_plan(c, &plan, true))?;
-                    let messages =
-                        keyed_messages(&records, &spec.key, plan.failed, &applied.failed);
+                    let failed = faucet_core::key_failures(&records, &spec);
+                    let plans = faucet_core::write_mode::plan_writes_runs_with(
+                        &records,
+                        &spec,
+                        faucet_core::write_mode::text_fold_exact,
+                    );
+                    let applied = in_transaction(&conn, |c| i.apply_plans(c, &plans, true))?;
+                    let messages = keyed_messages(&records, &spec.key, failed, &applied.failed);
                     return Ok((messages, applied.skipped));
                 }
                 in_transaction(&conn, |c| i.append(c, &records, true))
@@ -1158,7 +1184,12 @@ impl StagingDriver for OracleDriver {
                 }
                 Ok(())
             })?;
-            exec(&conn, &drop_table_sql(&i.staging_quoted), "drop staging")
+            // The swap committed: a failed scratch drop must not fail the run
+            // (a retry would redo a finished overwrite). The next begin drops it.
+            if let Err(e) = exec(&conn, &drop_table_sql(&i.staging_quoted), "drop staging") {
+                faucet_common_sql::note_scratch_left("oracle", &i.staging_quoted, &e);
+            }
+            Ok(())
         })
         .await
     }
@@ -1230,7 +1261,9 @@ impl CommitTokenDriver for OracleDriver {
                 };
                 in_transaction(&conn, |c| {
                     let n = match &plan {
-                        Some(p) => i.apply_plan(c, p, false).map(|o| (o.affected, o.skipped))?,
+                        Some(p) => i
+                            .apply_plans(c, p, false)
+                            .map(|o| (o.affected, o.skipped))?,
                         None if records.is_empty() => (0, 0),
                         None => i
                             .append(c, &records, false)

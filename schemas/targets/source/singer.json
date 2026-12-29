@@ -55,6 +55,21 @@
       "default": 3600,
       "x-faucet-unit": "seconds"
     },
+    "exit_timeout_secs": {
+      "description": "How long the tap may take to exit on its own after closing its stdout,\nin seconds (default 60). A tap doing normal cleanup is never signalled\nbefore this; one that hangs past it is terminated and the run fails.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 60,
+      "x-faucet-unit": "seconds"
+    },
+    "discovery_max_bytes": {
+      "description": "Largest catalog `--discover` may print, in bytes (default 64 MiB). A tap\nthat prints more is killed and discovery fails instead of buffering\nwithout limit.",
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0,
+      "default": 67108864
+    },
     "max_line_bytes": {
       "description": "Longest tap output line accepted, in bytes (default 64 MiB). A longer\nline — a huge RECORD, or binary output with no newline — fails the run\ninstead of exhausting memory.",
       "type": "integer",

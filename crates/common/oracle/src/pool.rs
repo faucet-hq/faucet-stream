@@ -167,7 +167,10 @@ where
     F: FnOnce() -> Result<T, FaucetError> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
+    // Decoding runs on this blocking thread, outside the run's task-local
+    // non-finite counter: carry it over so NaN/Inf are attributed (R163).
+    let non_finite = faucet_core::fidelity::NonFiniteCounter::current();
+    tokio::task::spawn_blocking(move || faucet_core::fidelity::propagate(&non_finite, f))
         .await
         .map_err(|e| FaucetError::Custom(format!("oracle blocking task failed: {e}").into()))?
 }

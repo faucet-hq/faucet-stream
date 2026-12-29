@@ -127,3 +127,12 @@ public type and config are unchanged.
 
 A non-integer JSON number is bound as its shortest decimal text, which DuckDB
 casts exactly into a `DECIMAL` or `DOUBLE` column. See [value fidelity](https://faucet-hq.github.io/faucet-stream/reference/value-fidelity/).
+
+## Timeouts and abandoned writes
+
+A write whose call was cut short (timeout or cancel) before the worker reached
+`COMMIT` is abandoned: the worker checks the flag after getting the connection,
+between chunks and immediately before `COMMIT`, and rolls back
+(`faucet_duckdb_writes_abandoned_total`). Once the worker is committing, the
+caller waits for the real outcome, so a timeout is never reported for a page that
+landed. Two fields of one record that map onto one column fail the row.

@@ -407,3 +407,48 @@ async fn single_connection_pool_applies_keyed_pages_in_order() {
     .expect("keyed page on a one-connection pool");
     assert_eq!(count(&pool, "dbo.t").await, 1, "the re-insert survives");
 }
+
+// R59/R60: a delete of "01" then an upsert of 1 address one INT row. The text
+// identity merged nothing, but the plan ran all upserts then all deletes, so
+// the row the page re-inserted was deleted. The page order must win, and the
+// reverse order must leave the row absent.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_then_upsert_of_an_equal_numeric_key_keeps_page_order() {
+    let _serial = SERIAL.lock().await;
+    let (_c, port) = start_mssql().await;
+    let cfg = conn_cfg(port);
+    let pool = build_pool(&cfg, 4).await.expect("pool");
+    exec(
+        &pool,
+        "CREATE TABLE dbo.t (id INT PRIMARY KEY, name NVARCHAR(255))",
+    )
+    .await;
+    let scfg = upsert_sink_cfg(
+        &cfg,
+        WriteSpec {
+            write_mode: WriteMode::Upsert,
+            key: vec!["id".to_string()],
+            delete_marker: Some(faucet_core::DeleteMarker {
+                field: "op".into(),
+                values: vec!["d".into()],
+            }),
+            rollback: None,
+        },
+    );
+    let sink = MssqlSink::new(scfg).await.expect("sink");
+    sink.write_batch(&[
+        json!({"id": "01", "op": "d"}),
+        json!({"id": 1, "name": "final"}),
+    ])
+    .await
+    .expect("delete then upsert");
+    assert_eq!(count(&pool, "dbo.t").await, 1);
+    assert_eq!(name_of(&pool, "dbo.t", 1).await, "final");
+    sink.write_batch(&[
+        json!({"id": 1, "name": "again"}),
+        json!({"id": "01", "op": "d"}),
+    ])
+    .await
+    .expect("upsert then delete");
+    assert_eq!(count(&pool, "dbo.t").await, 0, "the delete came last");
+}

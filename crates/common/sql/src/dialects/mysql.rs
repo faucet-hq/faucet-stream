@@ -67,6 +67,10 @@ impl SqlDialect for Mysql {
         PARAM_LIMIT
     }
 
+    fn key_text_fold(&self) -> faucet_core::write_mode::TextFold {
+        crate::dialect::accent_insensitive_fold
+    }
+
     fn column_matching(&self) -> ColumnMatching {
         ColumnMatching::CaseInsensitive
     }
@@ -240,10 +244,14 @@ impl SqlDialect for Mysql {
         )))
     }
 
+    fn table_options(&self) -> &'static str {
+        " ENGINE=InnoDB"
+    }
+
     fn commit_token_table_sql(&self) -> String {
         let (t, s, k) = self.commit_token_names();
         format!(
-            "CREATE TABLE IF NOT EXISTS {t} ({s} VARCHAR({SCOPE_COL_WIDTH}) PRIMARY KEY, {k} TEXT NOT NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+            "CREATE TABLE IF NOT EXISTS {t} ({s} VARCHAR({SCOPE_COL_WIDTH}) PRIMARY KEY, {k} TEXT NOT NULL, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB"
         )
     }
 

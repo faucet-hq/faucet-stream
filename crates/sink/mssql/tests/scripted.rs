@@ -357,11 +357,13 @@ async fn schema_reads_and_evolves() {
     };
     sink.evolve_schema(&evolution).await.unwrap();
     assert!(server.saw("ADD [extra]") && server.saw("ALTER COLUMN [id]"));
+    // R64: the widened-and-relaxed column is altered once; the relax pass
+    // must not re-state the pre-widening type over it.
+    assert!(!server.saw("[id] bigint NULL"));
 
     for (needle, expected) in [
         ("ADD [extra]", "MSSQL ADD COLUMN extra failed"),
         ("[id] DECIMAL(38,10)", "MSSQL ALTER COLUMN id failed"),
-        ("[id] bigint NULL", "MSSQL relax NULL id failed"),
     ] {
         server.on_times(needle, Reply::error("ddl refused"), 1);
         let err = sink

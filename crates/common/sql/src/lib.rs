@@ -54,16 +54,16 @@ pub mod overwrite;
 pub mod statement;
 pub mod temporal;
 
-pub use dialect::{SqlDialect, TableTarget};
+pub use dialect::{SqlDialect, TableTarget, accent_insensitive_fold};
 pub use driver::{InsertPath, SqlDriver, SqlEvolution, SqlFuture, SqlLayout, SqlSinkDriver};
 pub use engine::{
     EngineOptions, EvolutionStep, PageScope, SplitPage, SqlExecutor, SqlSinkEngine,
-    check_cleanup_columns, no_match_message, page_refuses, split_page,
+    check_cleanup_columns, no_match_message, page_refuses, split_page, suppressed_message,
 };
 pub use mapping::{ColumnIndex, ColumnMatching, MapError, MatchedRow, TableColumn};
 pub use overwrite::{
     bounded_staging_base, bounded_staging_table, bounded_table_name,
-    missing_overwrite_staging_error, referenced_overwrite_error,
+    missing_overwrite_staging_error, note_scratch_left, referenced_overwrite_error,
 };
 pub use statement::{Param, Statement, StatementKind};
 pub use temporal::{NaiveTemporal, naive_temporal, naive_temporal_text};

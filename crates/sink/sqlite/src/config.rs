@@ -53,6 +53,15 @@ pub struct SqliteSinkConfig {
     /// preserved exactly, no internal re-chunking is performed.
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Accept an append whose `INSERT` the database acknowledges with fewer
+    /// rows than it carried (a row-suppressing trigger or rule). Default
+    /// `false`: such a page fails and rolls back, so a suppressed row can never
+    /// hide behind a committed page and token. `true` logs a warning, counts the
+    /// rows in `faucet_sql_suppressed_rows_total` and reports them as skipped.
+    /// Any shortfall between the rows offered and the rows written then counts
+    /// as skipped, whatever its cause.
+    #[serde(default)]
+    pub allow_suppressed_inserts: bool,
     /// Maximum number of connections in the pool. Defaults to `1`.
     ///
     /// SQLite serializes writers at the file level, so a single SQLite file
@@ -119,6 +128,7 @@ impl SqliteSinkConfig {
             table_name: table_name.into(),
             column_mapping: SqliteColumnMapping::default(),
             batch_size: DEFAULT_BATCH_SIZE,
+            allow_suppressed_inserts: false,
             max_connections: default_max_connections(),
             create_table: default_create_table(),
             busy_timeout_secs: default_busy_timeout_secs(),
