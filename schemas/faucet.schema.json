@@ -28703,7 +28703,7 @@
           "default": "always"
         },
         "copy_options": {
-          "description": "Extra `COPY_OPTIONS` entries appended verbatim to the append path's\n`COPY INTO`, e.g. `'mergeSchema' = 'false'`. The operator owns their\ncorrectness.",
+          "description": "Extra `COPY_OPTIONS` entries appended verbatim to the append path's\n`COPY INTO`, e.g. `'mergeSchema' = 'false'`. The operator owns their\ncorrectness, except that `force` (anything but `'false'`) is refused: it\ndisables the skip of already-loaded files that keeps a re-sent\nstatement from loading a page twice.",
           "type": [
             "string",
             "null"
@@ -43116,7 +43116,7 @@
                           ]
                         },
                         "as_of_timestamp": {
-                          "description": "Time travel: read the snapshot that was current at this RFC 3339\ninstant (e.g. `2026-01-31T00:00:00Z`). `mode: full` only.",
+                          "description": "Time travel: read the snapshot that was current at this RFC 3339\ninstant (e.g. `2026-01-31T00:00:00Z`), according to the table's snapshot\nlog. `mode: full` only.",
                           "default": null,
                           "anyOf": [
                             {
@@ -60050,7 +60050,7 @@
                               ]
                             },
                             "as_of_timestamp": {
-                              "description": "Time travel: read the snapshot that was current at this RFC 3339\ninstant (e.g. `2026-01-31T00:00:00Z`). `mode: full` only.",
+                              "description": "Time travel: read the snapshot that was current at this RFC 3339\ninstant (e.g. `2026-01-31T00:00:00Z`), according to the table's snapshot\nlog. `mode: full` only.",
                               "default": null,
                               "anyOf": [
                                 {

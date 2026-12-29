@@ -38,7 +38,7 @@
       "default": null
     },
     "as_of_timestamp": {
-      "description": "Time travel: read the snapshot that was current at this RFC 3339\ninstant (e.g. `2026-01-31T00:00:00Z`). `mode: full` only.",
+      "description": "Time travel: read the snapshot that was current at this RFC 3339\ninstant (e.g. `2026-01-31T00:00:00Z`), according to the table's snapshot\nlog. `mode: full` only.",
       "type": [
         "string",
         "null"
