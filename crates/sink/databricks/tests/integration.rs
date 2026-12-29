@@ -564,6 +564,22 @@ async fn rewind_moves_or_clears_the_watermark() {
     let w = wh.writes();
     assert!(w[1].starts_with("MERGE INTO `sales`.`_faucet_commit_token`"));
     assert!(w[2].starts_with("DELETE FROM `sales`.`_faucet_commit_token`"));
+    // Each rewind also removes the legacy (unqualified) row, by the raw scope.
+    let deletes: Vec<_> = wh
+        .bodies()
+        .into_iter()
+        .filter(|b| {
+            b["statement"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("DELETE FROM `sales`.`_faucet_commit_token`"))
+        })
+        .collect();
+    assert_eq!(deletes.len(), 3, "{deletes:?}");
+    assert!(
+        deletes
+            .iter()
+            .any(|d| d["parameters"][0]["value"] == json!("p::r"))
+    );
 }
 
 #[tokio::test]

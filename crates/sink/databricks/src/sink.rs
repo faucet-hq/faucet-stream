@@ -1187,13 +1187,19 @@ impl RollbackDriver for DatabricksDriver {
     ) -> Result<(), FaucetError> {
         self.ensure_token_table(calls).await?;
         match token {
-            Some(t) => self.put_token(calls, scope, t).await,
+            Some(t) => self.put_token(calls, scope, t).await?,
             None => {
                 let req = StatementRequest::new(sql::token_delete_sql(&self.final_target()))
                     .param(StatementParam::string("scope", self.token_key(scope)));
-                self.run(calls, req, Replay::Safe).await.map(|_| ())
+                self.run(calls, req, Replay::Safe).await.map(|_| ())?
             }
         }
+        // An explicit rewind also removes the legacy (unqualified) row: left at
+        // its old value it would refuse the next run (state seq below it) or, for
+        // a downgraded release, anchor the position the operator just rewound.
+        let req = StatementRequest::new(sql::token_delete_sql(&self.final_target()))
+            .param(StatementParam::string("scope", scope));
+        self.run(calls, req, Replay::Safe).await.map(|_| ())
     }
 }
 

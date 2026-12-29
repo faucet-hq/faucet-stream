@@ -1134,16 +1134,21 @@ impl RollbackDriver for SqliteDriver {
         token: Option<&str>,
     ) -> Result<(), FaucetError> {
         calls
-            .call_once(
-                "rewind_commit_token",
+            .call_once("rewind_commit_token", async {
                 self.rewind_commit_token_impl(
                     &faucet_core::idempotency::token_store_scope(
                         scope,
                         Some(&faucet_common_sql::SqlDriver::dataset_uri(self)),
                     ),
                     token,
-                ),
-            )
+                )
+                .await?;
+                // An explicit rewind also removes the legacy (unqualified)
+                // row: left at its old value it would refuse the next run
+                // (state seq below it) or, for a downgraded release, anchor
+                // the position the operator just rewound.
+                self.rewind_commit_token_impl(scope, None).await
+            })
             .await
     }
 }
