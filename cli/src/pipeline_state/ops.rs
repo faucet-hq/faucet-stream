@@ -128,31 +128,44 @@ pub struct KeyEntry {
 /// Every key under the namespace, classified — listed where the stores can
 /// enumerate, derived from the config otherwise.
 pub async fn collect_keys(target: &PipelineTarget, stores: &Stores) -> CliResult<Vec<KeyEntry>> {
+    Ok(collect_stored_keys(target, stores)
+        .await?
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect())
+}
+
+async fn collect_stored_keys(
+    target: &PipelineTarget,
+    stores: &Stores,
+) -> CliResult<Vec<(KeyEntry, usize)>> {
     let prefix = namespace_prefix(&target.pipeline);
     let classify = target.key_classifier();
-    let mut keys: BTreeMap<String, ClassifiedKey> = BTreeMap::new();
-    for (_, store) in stores.all() {
+    let mut keys = BTreeMap::new();
+    for (index, (_, store)) in stores.all().enumerate() {
         let listed = if store.supports_list() {
             store.list(&prefix).await?
         } else {
             derived_keys(target, store.as_ref()).await?
         };
         for k in listed {
-            if let Some(c) = classify(&k) {
-                keys.insert(k, c);
+            let Some(key) = classify(&k) else {
+                continue;
+            };
+            let Some(value) = store.get(&k).await? else {
+                continue;
+            };
+            if keys
+                .insert(k.clone(), (KeyEntry { key, value }, index))
+                .is_some()
+            {
+                return Err(CliError::Config(format!(
+                    "state key '{k}' exists in more than one store; reconcile its copies first"
+                )));
             }
         }
     }
-    let mut out = Vec::new();
-    for (k, c) in keys {
-        let Some(store) = stores.for_key(&c) else {
-            continue;
-        };
-        if let Some(value) = store.get(&k).await? {
-            out.push(KeyEntry { key: c, value });
-        }
-    }
-    Ok(out)
+    Ok(keys.into_values().collect())
 }
 
 /// The keys a config implies, for a store that cannot list: each row's
@@ -160,22 +173,59 @@ pub async fn collect_keys(target: &PipelineTarget, stores: &Stores) -> CliResult
 async fn derived_keys(target: &PipelineTarget, store: &dyn StateStore) -> CliResult<Vec<String>> {
     let mut out = Vec::new();
     for r in &target.rows {
-        let base = target.base_key(&r.id);
-        let index = crate::rollback::state::index_key(&base);
-        if let Some(v) = store.get(&index).await? {
-            for run in crate::rollback::state::RunIndex::decode(Some(&v)).runs {
-                out.push(crate::rollback::state::marker_key(&base, &run));
-            }
-        }
-        out.push(index);
-        out.push(crate::sla::sla_state_key(&base));
-        out.push(crate::profiling::profiling_state_key(&base));
-        out.push(super::keys::status_key(&base));
-        out.push(super::keys::lease_key(&base));
-        out.push(base);
+        out.extend(derived_invocation_keys(&target.base_key(&r.id), store).await?);
     }
     out.push(crate::replication::state::marker_key(&target.pipeline));
     Ok(out)
+}
+
+async fn derived_invocation_keys(base: &str, store: &dyn StateStore) -> CliResult<Vec<String>> {
+    let index = crate::rollback::state::index_key(base);
+    let mut out = vec![
+        index.clone(),
+        crate::sla::sla_state_key(base),
+        crate::profiling::profiling_state_key(base),
+        super::keys::status_key(base),
+        super::keys::lease_key(base),
+        base.to_owned(),
+    ];
+    if let Some(v) = store.get(&index).await? {
+        for run in crate::rollback::state::RunIndex::decode(Some(&v)).runs {
+            out.push(crate::rollback::state::marker_key(base, &run));
+        }
+    }
+    Ok(out)
+}
+
+async fn collect_row_keys(
+    target: &PipelineTarget,
+    stores: &Stores,
+    row: &RowTarget,
+    base: &str,
+) -> CliResult<Vec<KeyEntry>> {
+    let Some(store) = stores.for_row(&row.id) else {
+        return Ok(Vec::new());
+    };
+    let listed = if store.supports_list() {
+        let prefix = faucet_core::StateKey::from_rendered(base).children_prefix();
+        let mut keys = store.list(&prefix).await?;
+        keys.push(base.to_owned());
+        keys
+    } else {
+        derived_invocation_keys(base, store.as_ref()).await?
+    };
+    let classify = target.key_classifier();
+    let mut entries = Vec::new();
+    for key in listed {
+        if let Some(key) = classify(&key)
+            && key.row.as_deref() == Some(row.id.as_str())
+            && let Some(value) = store.get(&key.key).await?
+        {
+            entries.push(KeyEntry { key, value });
+        }
+    }
+    entries.sort_by(|a, b| a.key.key.cmp(&b.key.key));
+    Ok(entries)
 }
 
 // ── show ────────────────────────────────────────────────────────────────────
@@ -314,7 +364,12 @@ pub async fn show(
     now: DateTime<Utc>,
 ) -> CliResult<ShowReport> {
     let selected: Vec<&RowTarget> = target.select(row)?;
-    let entries = collect_keys(target, stores).await?;
+    let entries = if let Some(row) = row {
+        let row = target.row(row)?;
+        collect_row_keys(target, stores, row, &target.base_key(&row.id)).await?
+    } else {
+        collect_keys(target, stores).await?
+    };
     let mut rows = Vec::new();
     for r in &selected {
         let base = target.base_key(&r.id);
@@ -498,7 +553,16 @@ fn row_key(
     row: &RowTarget,
     parent_key: Option<&str>,
 ) -> CliResult<String> {
-    let key = crate::executor::build_state_key(&target.pipeline, &row.id, parent_key);
+    let key = match parent_key.and_then(|key| key.strip_prefix("json:")) {
+        Some(json) => {
+            let value = serde_json::from_str(json)
+                .map_err(|e| CliError::Config(format!("invalid JSON parent key: {e}")))?;
+            faucet_core::StateKey::invocation(&target.pipeline, &row.id)
+                .with_parent_value(&value)
+                .render()
+        }
+        None => crate::executor::build_state_key(&target.pipeline, &row.id, parent_key),
+    };
     validate_state_key(&key).map_err(|e| CliError::Config(format!("state key '{key}': {e}")))?;
     Ok(key)
 }
@@ -763,11 +827,12 @@ pub async fn reset(
     let row = target.row(&req.row)?;
     let store = store_for(stores, row)?;
     let base = target.base_key(&row.id);
-    let entries: Vec<KeyEntry> = collect_keys(target, stores)
-        .await?
-        .into_iter()
-        .filter(|e| e.key.row.as_deref() == Some(&row.id))
-        .collect();
+    let scope = if let Some(parent) = req.parent_key.as_deref() {
+        row_key(target, row, Some(parent))?
+    } else {
+        base.clone()
+    };
+    let entries = collect_row_keys(target, stores, row, &scope).await?;
     if row.role == RowRole::Child && req.parent_key.is_none() && !store.supports_list() {
         return Err(CliError::Config(format!(
             "row '{}' is a child row and this state store cannot enumerate its per-parent \
@@ -776,8 +841,8 @@ pub async fn reset(
         )));
     }
     let wanted = |e: &KeyEntry| -> bool {
-        if let Some(pk) = &req.parent_key
-            && e.key.sub.as_deref() != Some(pk.as_str())
+        if req.parent_key.is_some()
+            && e.key.base(&target.pipeline).as_deref() != Some(scope.as_str())
         {
             return false;
         }
@@ -788,7 +853,7 @@ pub async fn reset(
         }
     };
     let targets: Vec<&KeyEntry> = entries.iter().filter(|e| wanted(e)).collect();
-    let mut bases: Vec<String> = vec![base.clone()];
+    let mut bases = vec![scope.clone()];
     bases.extend(targets.iter().filter_map(|e| e.key.base(&target.pipeline)));
     let mut aliases = Vec::new();
     if req.parent_key.is_none() {
@@ -822,6 +887,30 @@ pub async fn reset(
     let mut changes = aliases;
     let mut exactly_once = None;
     let mut rewind: Vec<String> = Vec::new();
+    if row.atomic_watermark
+        && (row.role == RowRole::Root
+            || row.role == RowRole::TopologySink
+            || req.parent_key.is_some())
+        && !targets.iter().any(|entry| entry.key.key == scope)
+    {
+        if req.rewind_token {
+            rewind.push(scope.clone());
+        } else {
+            let adj = envelope_seq(row, &scope, None, auth, req.skip_watermark_check).await?;
+            if adj.sink_seq.is_some() {
+                warnings.push(adj.note.clone());
+                changes.push(KeyChange {
+                    key: scope,
+                    before: Value::Null,
+                    after: Some(
+                        row_codec_with(row, req.legacy_format)
+                            .encode(&wrap_state(None, adj.written_seq)),
+                    ),
+                });
+                exactly_once = Some(adj);
+            }
+        }
+    }
     for e in targets {
         let eo_bookmark =
             e.key.kind == KeyKind::Bookmark && (row.atomic_watermark || is_envelope(&e.value));
@@ -946,7 +1035,7 @@ pub struct ImportOutcome {
     pub existing: Vec<String>,
     pub written: Vec<String>,
     pub deleted: Vec<String>,
-    /// Every store written went through one all-or-nothing batch.
+    /// The entire import is one atomic write batch or a no-op.
     pub atomic: bool,
     pub applied: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -978,12 +1067,12 @@ pub async fn import(
             "the config has no `state:` block — pass --to-state to choose where to import".into(),
         ));
     }
-    let existing: Vec<KeyEntry> = collect_keys(target, stores)
+    let existing: Vec<_> = collect_stored_keys(target, stores)
         .await?
         .into_iter()
-        .filter(|e| e.key.kind != KeyKind::Lease)
+        .filter(|(entry, _)| entry.key.kind != KeyKind::Lease)
         .collect();
-    let existing_keys: Vec<String> = existing.iter().map(|e| e.key.key.clone()).collect();
+    let existing_keys: Vec<String> = existing.iter().map(|(e, _)| e.key.key.clone()).collect();
     if !existing.is_empty() && !req.overwrite {
         return Err(CliError::Config(format!(
             "pipeline '{}' already has {} state key(s) in the target store — pass --overwrite to \
@@ -1028,17 +1117,45 @@ pub async fn import(
             None => groups.push((Arc::clone(store), vec![(key.clone(), value.clone())])),
         }
     }
-    let stale: Vec<&KeyEntry> = existing
-        .iter()
-        .filter(|e| !req.export.keys.contains_key(&e.key.key))
-        .collect();
+    let prefix = namespace_prefix(&target.pipeline);
+    let mut stale = Vec::new();
+    let mut preserved = 0;
+    for entry @ (key, source) in &existing {
+        if req.export.keys.contains_key(&key.key.key) {
+            if stores
+                .for_key(&key.key)
+                .is_some_and(|dest| !Arc::ptr_eq(dest, &stores.stores[*source]))
+            {
+                return Err(CliError::Config(format!(
+                    "state key '{}' exists in a different store from its import destination; use an explicit destination to migrate it",
+                    key.key.key
+                )));
+            }
+        } else if key
+            .key
+            .key
+            .strip_prefix(&prefix)
+            .is_some_and(|tail| !tail.contains("::"))
+        {
+            stale.push(entry);
+        } else {
+            preserved += 1;
+        }
+    }
+    if preserved > 0 {
+        warnings.push(format!(
+            "preserved {preserved} omitted descendant state key(s) whose namespace ownership cannot be inferred"
+        ));
+    }
     let mut out = ImportOutcome {
         pipeline: target.pipeline.clone(),
         keys: req.export.keys.len(),
         existing: existing_keys,
         written: Vec::new(),
         deleted: Vec::new(),
-        atomic: groups.iter().all(|(s, _)| s.supports_atomic_batch()),
+        atomic: stale.is_empty()
+            && groups.len() <= 1
+            && groups.iter().all(|(s, _)| s.supports_atomic_batch()),
         applied: !req.dry_run,
         error: None,
         warnings,
@@ -1048,7 +1165,7 @@ pub async fn import(
             .iter()
             .flat_map(|(_, e)| e.iter().map(|(k, _)| k.clone()))
             .collect();
-        out.deleted = stale.iter().map(|e| e.key.key.clone()).collect();
+        out.deleted = stale.iter().map(|(e, _)| e.key.key.clone()).collect();
         return Ok(out);
     }
     for (store, entries) in &groups {
@@ -1068,10 +1185,8 @@ pub async fn import(
             }
         }
     }
-    for e in stale {
-        let Some(store) = stores.for_key(&e.key) else {
-            continue;
-        };
+    for (e, source) in stale {
+        let store = &stores.stores[*source];
         if let Err(err) = store.delete(&e.key.key).await {
             out.error = Some(format!("deleting stale '{}': {err}", e.key.key));
             return Ok(out);
@@ -1415,6 +1530,52 @@ matrix:
             ..req("kid", json!(1))
         };
         assert!(set(&t, &s, &auth, &bad, now()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn typed_parent_keys_keep_numeric_and_string_bookmarks_distinct() {
+        let t = target("");
+        let (s, store) = stores(&t).await;
+        let auth = AuthCatalog::new();
+        let request = SetRequest {
+            row: "kid".into(),
+            parent_key: Some("json:7".into()),
+            bookmark: json!(10),
+            force: false,
+            dry_run: false,
+            skip_watermark_check: false,
+            legacy_format: true,
+        };
+        let numeric = set(&t, &s, &auth, &request, now()).await.unwrap().key;
+        let string = set(
+            &t,
+            &s,
+            &auth,
+            &SetRequest {
+                parent_key: Some(r#"json:"7""#.into()),
+                ..request
+            },
+            now(),
+        )
+        .await
+        .unwrap()
+        .key;
+        assert_ne!(numeric, string);
+        reset(
+            &t,
+            &s,
+            &auth,
+            &ResetRequest {
+                row: "kid".into(),
+                parent_key: Some("json:7".into()),
+                ..Default::default()
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+        assert!(store.get(&numeric).await.unwrap().is_none());
+        assert_eq!(store.get(&string).await.unwrap(), Some(json!(10)));
     }
 
     #[tokio::test]
@@ -1925,7 +2086,8 @@ matrix:
         assert!(err.to_string().contains("--overwrite"));
         store2.put("orders::kid::9", &json!(1)).await.unwrap();
         let o = import(&t, &s2, &req(true, false), now()).await.unwrap();
-        assert_eq!(o.deleted, vec!["orders::kid::9"]);
+        assert!(o.deleted.is_empty());
+        assert_eq!(store2.get("orders::kid::9").await.unwrap(), Some(json!(1)));
         assert_eq!(o.existing.len(), 3);
 
         let mut other = exp.clone();
@@ -2064,11 +2226,7 @@ matrix:
             batch_fails: false,
         };
         flaky.inner.put("orders::a", &json!(0)).await.unwrap();
-        flaky
-            .inner
-            .put("orders::a::__sla__", &json!({}))
-            .await
-            .unwrap();
+        flaky.inner.put("orders::stale", &json!({})).await.unwrap();
         let store: Arc<dyn StateStore> = Arc::new(flaky);
         let s = Stores::build(&t, Some(Arc::clone(&store))).await.unwrap();
         let lease = json!({"run_id": "r", "pid": 1, "acquired_at": now(), "expires_at": now()});
@@ -2086,8 +2244,53 @@ matrix:
         assert_eq!(o.written, vec!["orders::a"], "the lease is never imported");
         assert!(store.get("orders::a::__lease__").await.unwrap().is_none());
         assert_eq!(store.get("orders::a").await.unwrap(), Some(json!(9)));
+        assert!(!o.atomic);
         let err = o.error.expect("the stale delete fails");
-        assert!(err.contains("deleting stale 'orders::a::__sla__'"), "{err}");
+        assert!(err.contains("deleting stale 'orders::stale'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_row_reset_does_not_read_unrelated_bookmarks() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = target("  - id: unrelated\n");
+        let state: Arc<dyn StateStore> = Arc::new(faucet_core::FileStateStore::new(dir.path()));
+        let stores = Stores::build(&t, Some(Arc::clone(&state))).await.unwrap();
+        state.put("orders::a", &json!(7)).await.unwrap();
+        std::fs::write(dir.path().join("orders%3A%3Aunrelated.json"), b"{").unwrap();
+        let report = show(&t, &stores, Some("a"), now()).await.unwrap();
+        assert_eq!(report.rows[0].bookmark, Some(json!(7)));
+        reset(
+            &t,
+            &stores,
+            &AuthCatalog::new(),
+            &ResetRequest {
+                row: "a".into(),
+                ..Default::default()
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+        assert!(state.get("orders::a").await.unwrap().is_none());
+        assert!(state.get("orders::unrelated").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn export_includes_keys_listed_only_by_their_previous_store() {
+        let t = target("");
+        let (mut stores, current) = stores(&t).await;
+        let previous: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        stores.specs.push(StateStoreSpec {
+            kind: "memory".into(),
+            config: json!({}),
+        });
+        stores.stores.push(Arc::clone(&previous));
+        previous.put("orders::a", &json!(1)).await.unwrap();
+        let entries = collect_keys(&t, &stores).await.unwrap();
+        assert_eq!(entries[0].value, json!(1));
+        current.put("orders::a", &json!(2)).await.unwrap();
+        let error = collect_keys(&t, &stores).await.unwrap_err();
+        assert!(error.to_string().contains("more than one store"));
     }
 
     #[tokio::test]

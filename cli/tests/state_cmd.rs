@@ -270,6 +270,7 @@ async fn verbs_round_trip_on_a_file_store() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("--overwrite"), "{err}");
+    target.put("orders::stale", &json!(1)).await.unwrap();
     target.put("orders::b::stale", &json!(1)).await.unwrap();
     run(&[
         "state",
@@ -284,7 +285,11 @@ async fn verbs_round_trip_on_a_file_store() {
     ])
     .await
     .unwrap();
-    assert!(target.get("orders::b::stale").await.unwrap().is_none());
+    assert!(target.get("orders::stale").await.unwrap().is_none());
+    assert_eq!(
+        target.get("orders::b::stale").await.unwrap(),
+        Some(json!(1))
+    );
 
     // A document for another pipeline, a future version, or garbage is refused.
     let mut other = doc.clone();
@@ -571,6 +576,9 @@ async fn exactly_once_rows_keep_a_sink_safe_sequence() {
     .await
     .unwrap();
     assert_eq!(unwrap_state(&store.get(key).await.unwrap().unwrap()).1, 3);
+
+    store.delete(key).await.unwrap();
+    assert!(sink_token(&sink_cfg, key).await.is_some());
 
     // reset keeps the envelope with a null bookmark at the sink's sequence.
     run(&["state", "reset", &cfgs, "--row", "row-0", "--yes"])

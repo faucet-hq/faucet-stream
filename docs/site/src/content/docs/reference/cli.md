@@ -1042,7 +1042,10 @@ namespace `{name}::…` in the `state:` store(s):
   sequence shown), child / shard sub-bookmarks, markers (SLA, profiling,
   rollback, run outcomes, a live run lease), plus the pipeline's
   replication / backfill markers and keys of rows the config no longer has.
-- **`set`** — move one row's bookmark (`--parent-key` for a child row). On an
+- **`set`** — move one row's bookmark (`--parent-key` for a child row). Prefix
+  a typed parent ID with `json:`, for example `--parent-key json:7` for a
+  numeric ID or `--parent-key 'json:"7"'` for a string. An unprefixed argument
+  addresses an existing rendered suffix. On an
   exactly-once row the envelope is kept: its sequence is never lowered and is
   raised to the sink's committed watermark when that is ahead, so the next run
   honours the new position instead of re-anchoring to the sink's
@@ -1065,11 +1068,15 @@ namespace `{name}::…` in the `state:` store(s):
   existing backup atomically once the new content has been written and synced.
 - **`import`** — restore an export into the config's store, or another with
   `--to-state` (`postgres://…`, `redis://…`, `file:DIR` or a directory,
-  or a `{type, config}` document for a persistent store). Refuses a namespace that already
-  holds state unless `--overwrite` (keys absent from the export are then
-  deleted), a document for another pipeline, and a newer document version.
-  Redis, Postgres and memory stores write all-or-nothing; a file store writes
-  key by key and reports exactly which keys landed before a failure.
+  or a `{type, config}` document for a persistent store). Import refuses a
+  namespace that already holds state unless `--overwrite` is set. It also
+  refuses a document for another pipeline or a newer format version.
+  Overwrite deletes omitted keys directly under the pipeline namespace.
+  It preserves omitted descendant keys because the prefix may also belong
+  to another pipeline.
+  A write to one atomic-batch store is all-or-nothing when no stale keys
+  need deleting. Imports spanning stores or deleting stale keys report the
+  changes each store acknowledged before a failure.
 
 Every mutation prints the plan (before / after) first and needs `--yes`, an
 interactive confirmation on a terminal, or `--dry-run` to stop at the plan.
