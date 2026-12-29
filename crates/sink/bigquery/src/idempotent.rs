@@ -315,6 +315,19 @@ pub fn build_select_token(project: &str, dataset: &str) -> String {
     )
 }
 
+/// Advance-only adoption of a legacy token under `@scope`: insert the row, or
+/// raise a lower token; never lower one.
+pub fn build_adopt_token(project: &str, dataset: &str) -> String {
+    format!(
+        "MERGE {t} T USING (SELECT @scope AS {scope}, @token AS {token}) S ON T.{scope} = S.{scope} \
+WHEN MATCHED AND T.{token} < S.{token} THEN UPDATE SET {token} = S.{token}, updated_at = CURRENT_TIMESTAMP() \
+WHEN NOT MATCHED THEN INSERT ({scope}, {token}, updated_at) VALUES (S.{scope}, S.{token}, CURRENT_TIMESTAMP())",
+        t = commit_table_ref(project, dataset),
+        scope = COMMIT_TOKEN_SCOPE_COL,
+        token = COMMIT_TOKEN_TOKEN_COL,
+    )
+}
+
 /// Parameterized upsert of the watermark row (one row per `scope`).
 pub fn build_merge_token(project: &str, dataset: &str) -> String {
     format!(

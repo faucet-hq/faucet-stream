@@ -1044,6 +1044,21 @@ pub fn token_merge_sql(target: &TableRef) -> String {
     )
 }
 
+/// Advance-only adoption of a legacy token: insert the row, or raise a lower
+/// token; never lower one. Binds `:scope` and `:token`.
+pub fn token_adopt_sql(target: &TableRef) -> String {
+    let scope = quote_ident(COMMIT_TOKEN_SCOPE_COL);
+    let token = quote_ident(COMMIT_TOKEN_TOKEN_COL);
+    let at = quote_ident(UPDATED_AT_COL);
+    format!(
+        "MERGE INTO {t} AS t USING (SELECT :scope AS {scope}, :token AS {token}) AS s \
+         ON t.{scope} = s.{scope} \
+         WHEN MATCHED AND t.{token} < s.{token} THEN UPDATE SET t.{token} = s.{token}, t.{at} = current_timestamp() \
+         WHEN NOT MATCHED THEN INSERT ({scope}, {token}, {at}) VALUES (s.{scope}, s.{token}, current_timestamp())",
+        t = token_table(target).sql(),
+    )
+}
+
 /// Delete the watermark row for a scope. Binds `:scope`.
 pub fn token_delete_sql(target: &TableRef) -> String {
     format!(

@@ -1375,23 +1375,21 @@ impl SinkDriver for SnowflakeDriver {
     }
 }
 
-#[async_trait]
-impl CommitTokenDriver for SnowflakeDriver {
-    /// Read the last durably-committed token for `scope` from the watermark
-    /// table, so the pipeline can skip already-committed pages on resume.
-    ///
-    /// The token string is treated as **opaque** — it may carry a `#` + JSON
-    /// bookmark suffix appended by core; this sink never parses or validates
-    /// its format.
-    async fn last_token(
+impl SnowflakeDriver {
+    /// The watermark row key for `scope` on this destination (R321).
+    pub(crate) fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
+    /// Read the token stored under the row key `key`.
+    async fn read_token_row(
         &self,
         calls: &CallSlot,
-        scope: &str,
+        key: &str,
     ) -> Result<Option<String>, FaucetError> {
         self.ensure_commit_table(calls).await?;
-
         let sql = idempotent::build_select_token(&self.config.database, &self.config.schema);
-        let bindings = json!({ "1": { "type": "TEXT", "value": scope } });
+        let bindings = json!({ "1": { "type": "TEXT", "value": key } });
         let resp = self
             .execute_statement(calls, &sql, Some(bindings), None)
             .await?;
@@ -1416,6 +1414,54 @@ impl CommitTokenDriver for SnowflakeDriver {
                 ))),
             },
         }
+    }
+}
+
+#[async_trait]
+impl CommitTokenDriver for SnowflakeDriver {
+    /// Read the last durably-committed token for `scope` from the watermark
+    /// table, so the pipeline can skip already-committed pages on resume.
+    ///
+    /// The token string is treated as **opaque** — it may carry a `#` + JSON
+    /// bookmark suffix appended by core; this sink never parses or validates
+    /// its format.
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
+    async fn last_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, &self.token_key(scope)).await
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, scope).await
+    }
+
+    /// Advance-only: one `MERGE` that inserts the qualified row or raises a
+    /// lower token (tokens are fixed width, so text order is sequence order).
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        self.ensure_commit_table(calls).await?;
+        let sql = idempotent::build_adopt_token(&self.config.database, &self.config.schema);
+        let bindings = json!({
+            "1": { "type": "TEXT", "value": self.token_key(scope) },
+            "2": { "type": "TEXT", "value": legacy_token },
+        });
+        self.execute_statement(calls, &sql, Some(bindings), None)
+            .await
+            .map(|_| ())
     }
 
     /// Atomically write `records` and record `token` for `scope` in one
@@ -1448,7 +1494,7 @@ impl CommitTokenDriver for SnowflakeDriver {
             let sql = idempotent::build_guarded_commit_only_statement_inline(
                 &self.config.database,
                 &self.config.schema,
-                scope,
+                &self.token_key(scope),
                 token,
             );
             (sql, idempotent::GUARDED_COMMIT_ONLY_STATEMENT_COUNT)
@@ -1461,7 +1507,7 @@ impl CommitTokenDriver for SnowflakeDriver {
                 &inserts,
                 &self.config.database,
                 &self.config.schema,
-                scope,
+                &self.token_key(scope),
                 token,
             );
             (

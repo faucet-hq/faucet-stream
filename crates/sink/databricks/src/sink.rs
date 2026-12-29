@@ -753,6 +753,28 @@ impl DatabricksDriver {
         Ok(())
     }
 
+    /// The watermark row key for `scope` on this destination (R321).
+    fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
+    /// Read the token stored under the row key `key`.
+    async fn read_token_row(
+        &self,
+        calls: &CallSlot,
+        key: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.ensure_token_table(calls).await?;
+        let req = StatementRequest::new(sql::token_select_sql(&self.final_target()))
+            .param(StatementParam::string("scope", key));
+        let resp = self.run(calls, req, Replay::Safe).await?;
+        Ok(resp
+            .string_rows()
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten()))
+    }
+
     async fn put_token(
         &self,
         calls: &CallSlot,
@@ -760,7 +782,7 @@ impl DatabricksDriver {
         token: &str,
     ) -> Result<(), FaucetError> {
         let req = StatementRequest::new(sql::token_merge_sql(&self.final_target()))
-            .param(StatementParam::string("scope", scope))
+            .param(StatementParam::string("scope", self.token_key(scope)))
             .param(StatementParam::string("token", token));
         self.run(calls, req, Replay::Safe).await.map(|_| ())
     }
@@ -1034,20 +1056,42 @@ impl SinkDriver for DatabricksDriver {
 
 #[async_trait]
 impl CommitTokenDriver for DatabricksDriver {
+    /// The destination qualifies the token table's row key (R321). Only that
+    /// key: the `_faucet_scope` / `_faucet_seq` data columns and the staged
+    /// exactly-once file name keep the raw scope.
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
     async fn last_token(
         &self,
         calls: &CallSlot,
         scope: &str,
     ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, &self.token_key(scope)).await
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, scope).await
+    }
+
+    /// Advance-only: one `MERGE` that inserts the qualified row or raises a
+    /// lower token (tokens are fixed width, so text order is sequence order).
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
         self.ensure_token_table(calls).await?;
-        let req = StatementRequest::new(sql::token_select_sql(&self.final_target()))
-            .param(StatementParam::string("scope", scope));
-        let resp = self.run(calls, req, Replay::Safe).await?;
-        Ok(resp
-            .string_rows()
-            .into_iter()
-            .next()
-            .and_then(|r| r.into_iter().next().flatten()))
+        let req = StatementRequest::new(sql::token_adopt_sql(&self.final_target()))
+            .param(StatementParam::string("scope", self.token_key(scope)))
+            .param(StatementParam::string("token", legacy_token));
+        self.run(calls, req, Replay::Safe).await.map(|_| ())
     }
 
     async fn write_with_token(
@@ -1146,7 +1190,7 @@ impl RollbackDriver for DatabricksDriver {
             Some(t) => self.put_token(calls, scope, t).await,
             None => {
                 let req = StatementRequest::new(sql::token_delete_sql(&self.final_target()))
-                    .param(StatementParam::string("scope", scope));
+                    .param(StatementParam::string("scope", self.token_key(scope)));
                 self.run(calls, req, Replay::Safe).await.map(|_| ())
             }
         }

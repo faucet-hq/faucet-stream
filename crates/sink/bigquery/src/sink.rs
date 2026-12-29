@@ -2893,7 +2893,7 @@ impl BigQueryDriver {
             &self.config.table_id,
         );
         if let Some((scope, tok)) = token {
-            params.push(Self::string_param("scope", scope));
+            params.push(Self::string_param("scope", &self.token_key(scope)));
             params.push(Self::string_param("token", tok));
         }
         let mut req = QueryRequest::new(sql);
@@ -3258,7 +3258,7 @@ impl BigQueryDriver {
         req.request_id = Some(idempotent::build_request_id(scope, token));
         req.query_parameters = Some(vec![
             Self::string_param("payload", &payload),
-            Self::string_param("scope", scope),
+            Self::string_param("scope", &self.token_key(scope)),
             Self::string_param("token", token),
         ]);
 
@@ -3846,14 +3846,16 @@ impl CleanupDriver for BigQueryDriver {
     }
 }
 
-#[async_trait]
-impl CommitTokenDriver for BigQueryDriver {
-    /// Read the last durably-committed token for `scope` from the watermark
-    /// table, so the pipeline can skip already-committed pages on resume.
-    async fn last_token(
+impl BigQueryDriver {
+    /// The watermark row key for `scope` on this destination (R321).
+    pub(crate) fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
+    async fn read_token_row(
         &self,
         calls: &CallSlot,
-        scope: &str,
+        key: &str,
     ) -> Result<Option<String>, FaucetError> {
         self.ensure_commit_table(calls).await?;
         let mut req = QueryRequest::new(idempotent::build_select_token(
@@ -3862,7 +3864,7 @@ impl CommitTokenDriver for BigQueryDriver {
         ));
         req.use_legacy_sql = false;
         req.parameter_mode = Some("NAMED".to_string());
-        req.query_parameters = Some(vec![Self::string_param("scope", scope)]);
+        req.query_parameters = Some(vec![Self::string_param("scope", key)]);
 
         self.roundtrips.record("query");
 
@@ -3902,6 +3904,56 @@ impl CommitTokenDriver for BigQueryDriver {
         } else {
             Ok(None)
         }
+    }
+}
+
+#[async_trait]
+impl CommitTokenDriver for BigQueryDriver {
+    /// The destination qualifies the watermark key (R321).
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
+    /// Read the last durably-committed token for `scope` from the watermark
+    /// table, so the pipeline can skip already-committed pages on resume.
+    async fn last_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, &self.token_key(scope)).await
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, scope).await
+    }
+
+    /// Advance-only: one `MERGE` that inserts the qualified row or raises a
+    /// lower token (tokens are fixed width, so text order is sequence order).
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        self.ensure_commit_table(calls).await?;
+        let mut req = QueryRequest::new(idempotent::build_adopt_token(
+            &self.config.project_id,
+            &self.config.dataset_id,
+        ));
+        req.use_legacy_sql = false;
+        req.parameter_mode = Some("NAMED".to_string());
+        req.query_parameters = Some(vec![
+            Self::string_param("scope", &self.token_key(scope)),
+            Self::string_param("token", legacy_token),
+        ]);
+        self.run_transaction(calls, req, "BigQuery watermark adoption")
+            .await
+            .map(|_| ())
     }
 
     async fn write_with_token(
