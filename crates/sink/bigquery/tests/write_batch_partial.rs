@@ -561,3 +561,63 @@ async fn write_batch_keeps_all_or_nothing_skip_invalid_rows_false() {
         "the non-DLQ write_batch path must stay all-or-nothing (skipInvalidRows=false)"
     );
 }
+
+/// R76: a request failure after earlier chunks settled keeps their outcomes
+/// (including per-row `insertErrors`); only the failed and unsent chunks fail.
+#[tokio::test]
+async fn a_later_chunk_failure_keeps_the_settled_chunks_outcomes() {
+    let server = MockServer::start().await;
+    mount_token_endpoint(&server).await;
+    // Chunk 1: row 1 rejected by BigQuery, row 0 accepted.
+    Mock::given(method("POST"))
+        .and(path(insert_path()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "insertErrors": [{"index": 1, "errors": [{"message": "bad value"}]}]
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    // Chunk 2: the request itself fails (a 400 is a definitive rejection).
+    Mock::given(method("POST"))
+        .and(path(insert_path()))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"code": 400, "message": "request too large", "status": "INVALID_ARGUMENT"}
+        })))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+
+    let (sink, _sa_file) = build_sink(&server, 2).await;
+    let records: Vec<_> = (0..5).map(|i| json!({"id": i})).collect();
+    let out = sink.write_batch_partial(&records).await.unwrap();
+    assert_eq!(out.len(), 5);
+    assert!(out[0].is_ok(), "settled and accepted: {out:?}");
+    assert!(
+        out[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("bad value"),
+        "settled and rejected: {out:?}"
+    );
+    for o in &out[2..4] {
+        let e = o.as_ref().unwrap_err().to_string();
+        assert!(e.contains("insertAll request"), "{e}");
+    }
+    let last = out[4].as_ref().unwrap_err().to_string();
+    assert!(last.contains("not sent"), "{last}");
+
+    // A first-chunk failure with nothing settled is still the page's error.
+    let server = MockServer::start().await;
+    mount_token_endpoint(&server).await;
+    Mock::given(method("POST"))
+        .and(path(insert_path()))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"code": 400, "message": "nope", "status": "INVALID_ARGUMENT"}
+        })))
+        .mount(&server)
+        .await;
+    let (sink, _sa_file) = build_sink(&server, 2).await;
+    assert!(sink.write_batch_partial(&records).await.is_err());
+}

@@ -1149,6 +1149,23 @@ fn shared_client(
     Ok(cell.get_or_init(|| client).clone())
 }
 
+/// The per-row text for the rows of an `insertAll` request that failed after
+/// earlier requests settled: a definitive client-side rejection (4xx other than
+/// 408/429) did not insert them; any other failure may have. Pure.
+pub(crate) fn unsettled_chunk_text(e: &FaucetError) -> String {
+    let rejected = matches!(
+        e,
+        FaucetError::HttpStatus { status, .. } if (400..500).contains(status) && !matches!(status, 408 | 429)
+    );
+    if rejected {
+        format!("BigQuery insertAll request was rejected: {e}")
+    } else {
+        format!(
+            "BigQuery insertAll request failed ({e}); these rows may or may not have been inserted"
+        )
+    }
+}
+
 impl BigQuerySink {
     /// Create a new BigQuery sink from the given configuration.
     ///
@@ -3085,7 +3102,30 @@ impl BigQueryDriver {
             // `Ok(())` correct — the unflagged rows really were committed, so
             // the DLQ router quarantines only the bad rows and the bookmark
             // advances over genuinely-persisted data.
-            let response = self.insert_chunk_raw(calls, chunk, true).await?;
+            let response = match self.insert_chunk_raw(calls, chunk, true).await {
+                Ok(response) => response,
+                // Nothing has settled yet: the page failed as a whole and the
+                // run's batch policy decides, as before.
+                Err(e) if outcomes.is_empty() => return Err(e),
+                // Earlier chunks were accepted (some rows with their own
+                // `insertErrors`): their outcomes are real and must survive.
+                // This chunk's rows may or may not have been inserted, and the
+                // later chunks were never sent; reporting the whole page failed
+                // would quarantine rows BigQuery already took.
+                Err(e) => {
+                    let remaining = records.len() - outcomes.len();
+                    let first = chunk.len();
+                    for k in 0..remaining {
+                        outcomes.push(Err(FaucetError::Sink(if k < first {
+                            unsettled_chunk_text(&e)
+                        } else {
+                            "BigQuery insertAll: not sent: an earlier insertAll request failed"
+                                .to_string()
+                        })));
+                    }
+                    return Ok(outcomes);
+                }
+            };
 
             // Build a set of failed row indices → first error message.
             let failed: HashMap<usize, String> = response
