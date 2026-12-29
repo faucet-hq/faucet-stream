@@ -2789,6 +2789,33 @@ impl BigQueryDriver {
     /// The caller must have already validated `plan.failed` is empty (and, for
     /// the exactly-once path, ensured the commit table exists). Returns the
     /// number of rows applied (upserts + deletes).
+    /// Run a keyed page as ordered runs (R59/R60): each run is one MERGE-then-
+    /// DELETE script that never holds two keys the database may treat as equal,
+    /// so a delete and a later upsert of one row apply in page order. The
+    /// exactly-once token rides on the last run only; a replay re-runs the
+    /// earlier (idempotent) runs.
+    async fn run_upsert_runs(
+        &self,
+        calls: &CallSlot,
+        records: &[Value],
+        token: Option<(&str, &str)>,
+    ) -> Result<usize, FaucetError> {
+        let plans = faucet_core::write_mode::plan_writes_typed_ordered(records, &self.config.write);
+        let last = plans.len().saturating_sub(1);
+        let mut total = 0;
+        for (i, plan) in plans.iter().enumerate() {
+            total += self
+                .run_upsert_script(calls, plan, if i == last { token } else { None })
+                .await?;
+        }
+        if plans.is_empty() && token.is_some() {
+            total += self
+                .run_upsert_script(calls, &faucet_core::WritePlan::default(), token)
+                .await?;
+        }
+        Ok(total)
+    }
+
     async fn run_upsert_script(
         &self,
         calls: &CallSlot,
@@ -2957,14 +2984,14 @@ impl BigQueryDriver {
             faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
         ) {
             self.ensure_table_ready(calls, records).await?;
-            let plan = faucet_core::plan_writes(records, &self.config.write);
-            if let Some((idx, msg)) = plan.failed.first() {
+            if let Some((idx, msg)) = faucet_core::key_failures(records, &self.config.write).first()
+            {
                 return Err(FaucetError::Sink(format!(
                     "bigquery {}: row {idx}: {msg}",
                     self.config.write.write_mode.as_str()
                 )));
             }
-            return self.run_upsert_script(calls, &plan, None).await;
+            return self.run_upsert_runs(calls, records, None).await;
         }
 
         // Overwrite: load the page into the staging table via the buffer-free
@@ -3060,9 +3087,9 @@ impl BigQueryDriver {
                     kept.push(r.clone());
                 }
             }
-            let plan = faucet_core::plan_writes(&kept, &self.config.write);
-            self.run_upsert_script(calls, &plan, None).await?;
-            for (idx, msg) in &plan.failed {
+            let failed = faucet_core::key_failures(&kept, &self.config.write);
+            self.run_upsert_runs(calls, &kept, None).await?;
+            for (idx, msg) in &failed {
                 outcomes[kept_at[*idx]] = Err(FaucetError::Sink(format!("bigquery {mode}: {msg}")));
             }
             return Ok(outcomes);
@@ -3148,15 +3175,15 @@ impl BigQueryDriver {
         self.ensure_table_ready(calls, records).await?;
 
         if !matches!(self.config.write.write_mode, faucet_core::WriteMode::Append) {
-            let plan = faucet_core::plan_writes(records, &self.config.write);
-            if let Some((idx, msg)) = plan.failed.first() {
+            if let Some((idx, msg)) = faucet_core::key_failures(records, &self.config.write).first()
+            {
                 return Err(FaucetError::Sink(format!(
                     "bigquery {}: row {idx}: {msg}",
                     self.config.write.write_mode.as_str()
                 )));
             }
             return self
-                .run_upsert_script(calls, &plan, Some((scope, token)))
+                .run_upsert_runs(calls, records, Some((scope, token)))
                 .await;
         }
 

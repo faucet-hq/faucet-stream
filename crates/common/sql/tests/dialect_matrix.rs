@@ -250,6 +250,54 @@ fn matrix_dedup() {
     every_dialect!(duplicate_keys_coalesce_last_write_wins);
 }
 
+/// R59/R60: keys the database may treat as equal never share a statement and
+/// execute in page order; distinct keys with different carried columns still
+/// group.
+fn weakly_equal_keys_run_in_page_order<D: SqlDialect>(d: D) {
+    let name = d.name();
+    let engine = SqlSinkEngine::new(d, spec(WriteMode::Upsert, &["id"]));
+    let page = vec![
+        json!({"id": 1, "v": "a"}),
+        json!({"id": 1.0, "v": "b"}),
+        json!({"id": "1", "v": "c"}),
+    ];
+    let plans = engine.plan_keyed(&page).unwrap();
+    let order: Vec<&Value> = plans
+        .iter()
+        .flat_map(|p| p.upserts.iter().map(|r| &r["v"]))
+        .collect();
+    assert_eq!(plans.len(), 3, "{name}");
+    assert_eq!(order, [&json!("a"), &json!("b"), &json!("c")], "{name}");
+
+    let cases = vec![
+        json!({"id": "abc", "v": 1}),
+        json!({"id": "ABC", "v": 2, "extra": true}),
+        json!({"id": "Abc", "v": 3}),
+    ];
+    let plans = engine.plan_keyed(&cases).unwrap();
+    let order: Vec<i64> = plans
+        .iter()
+        .flat_map(|p| p.upserts.iter().map(|r| r["v"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        order,
+        [1, 2, 3],
+        "{name}: page order is the execution order"
+    );
+
+    let distinct = vec![
+        json!({"id": 1, "v": 1}),
+        json!({"id": 2, "v": 2, "extra": true}),
+        json!({"id": 3, "v": 3}),
+    ];
+    assert_eq!(engine.plan_keyed(&distinct).unwrap().len(), 1, "{name}");
+}
+
+#[test]
+fn matrix_weak_key_identity() {
+    every_keyed_dialect!(weakly_equal_keys_run_in_page_order);
+}
+
 fn groups_run_in_page_order_with_journal_first<D: SqlDialect>(d: D) {
     let mut s = spec(WriteMode::Upsert, &["id"]);
     s.delete_marker = Some(faucet_core::DeleteMarker {

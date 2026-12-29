@@ -57,10 +57,6 @@ impl SqlDialect for Sqlite {
         PARAM_LIMIT
     }
 
-    fn preserves_key_types(&self) -> bool {
-        true
-    }
-
     fn column_matching(&self) -> ColumnMatching {
         ColumnMatching::CaseInsensitive
     }

@@ -418,11 +418,13 @@ fn plan_writes_by<'a>(
 /// destination's collation (`"Bob"` / `"bob"`), that order deletes the row the
 /// page re-inserted. Rows with no usable key are left out — the caller reports
 /// them from its own [`plan_writes`] over the page.
+///
+/// Identity for de-duplication is typed and JSON-exact (`7`, `7.0` and `"7"`
+/// are three keys); a run is also cut wherever a row's key is *weakly* equal
+/// ([`weak_key_identity`]) to an earlier, typed-different key of the same run,
+/// so keys the database may treat as one never share a statement.
 pub fn plan_writes_ordered(page: &[Value], spec: &WriteSpec) -> Vec<WritePlan> {
-    plan_writes_ordered_borrowed(page, spec)
-        .into_iter()
-        .map(WritePlanRef::into_owned)
-        .collect()
+    plan_writes_typed_ordered(page, spec)
 }
 
 /// [`plan_writes_ordered`] without copying a run the plan would only repeat
@@ -431,19 +433,185 @@ pub fn plan_writes_ordered_borrowed<'a>(
     page: &'a [Value],
     spec: &WriteSpec,
 ) -> Vec<WritePlanRef<'a>> {
-    plan_ordered_by(page, spec, canonical)
+    plan_writes_typed_ordered_borrowed(page, spec)
+}
+
+/// Owned twin of [`plan_writes_typed_ordered_borrowed`].
+pub fn plan_writes_typed_ordered(page: &[Value], spec: &WriteSpec) -> Vec<WritePlan> {
+    plan_writes_typed_ordered_borrowed(page, spec)
+        .into_iter()
+        .map(WritePlanRef::into_owned)
+        .collect()
 }
 
 /// Plan consecutive keyed operations without merging distinct JSON storage
-/// types. The backend resolves any additional key equivalence during writes.
+/// types, cutting a new run where keys may be equal to the database.
 #[doc(hidden)]
 pub fn plan_writes_typed_ordered_borrowed<'a>(
     page: &'a [Value],
     spec: &WriteSpec,
 ) -> Vec<WritePlanRef<'a>> {
-    plan_ordered_by(page, spec, |key| {
-        let values: Vec<&Value> = key.0.iter().map(|(_, value)| value).collect();
-        serde_json::to_string(&values).expect("JSON key serializes")
+    plan_ordered_by(page, spec, typed_identity)
+}
+
+fn typed_identity(key: &KeyTuple) -> String {
+    let values: Vec<&Value> = key.0.iter().map(|(_, value)| value).collect();
+    serde_json::to_string(&values).expect("JSON key serializes")
+}
+
+/// A superset of any database's key equality, used only to decide which keys
+/// must not share one statement. Per component: numbers and numeric strings
+/// fold to one canonical decimal text (`"01"`, `1`, `1.0`), booleans to
+/// `1`/`0`, ASCII strings are lower-cased with trailing spaces trimmed, and
+/// every non-ASCII string maps to one shared token (accent-insensitive
+/// collations). Two identities are returned: the exact fold and a fold through
+/// `f64`, so integers that a DOUBLE key column cannot tell apart also collide.
+/// Two keys are weakly equal when they share either.
+pub fn weak_key_identity(key: &KeyTuple) -> Vec<String> {
+    weak_parts(key).0
+}
+
+/// [`weak_key_identity`] plus whether the key holds a non-ASCII string, which
+/// an accent-insensitive collation may fold onto any other string.
+fn weak_parts(key: &KeyTuple) -> (Vec<String>, bool) {
+    let wild = key
+        .0
+        .iter()
+        .any(|(_, v)| matches!(v, Value::String(s) if !s.is_ascii()));
+    let mut exact = Vec::with_capacity(key.0.len());
+    let mut approx = Vec::with_capacity(key.0.len());
+    for (_, v) in &key.0 {
+        let (e, a) = weak_component(v);
+        exact.push(e);
+        approx.push(a);
+    }
+    (
+        vec![
+            serde_json::to_string(&exact).expect("strings serialize"),
+            format!(
+                "~{}",
+                serde_json::to_string(&approx).expect("strings serialize")
+            ),
+        ],
+        wild,
+    )
+}
+
+/// Keys seen so far in one statement group, to find a key the database may
+/// treat as equal to an earlier, typed-different one.
+#[derive(Default)]
+struct Collisions {
+    /// weak identity -> typed identity of the key that first claimed it
+    weak: HashMap<String, String>,
+    typed: std::collections::HashSet<String>,
+    wild: std::collections::HashSet<String>,
+}
+
+impl Collisions {
+    fn collides(&self, typed: &str, identities: &[String], wild: bool) -> bool {
+        identities
+            .iter()
+            .any(|w| self.weak.get(w).is_some_and(|t| t != typed))
+            || self.wild.iter().any(|t| t != typed)
+            || (wild && self.typed.iter().any(|t| t != typed))
+    }
+
+    fn insert(&mut self, typed: &str, identities: Vec<String>, wild: bool) {
+        for w in identities {
+            self.weak.entry(w).or_insert_with(|| typed.to_owned());
+        }
+        self.typed.insert(typed.to_owned());
+        if wild {
+            self.wild.insert(typed.to_owned());
+        }
+    }
+
+    fn clear(&mut self) {
+        self.weak.clear();
+        self.typed.clear();
+        self.wild.clear();
+    }
+}
+
+/// Whether any two keys of a keyed page differ in JSON type or spelling yet
+/// may be equal to the database ([`weak_key_identity`]). When none do, the
+/// order of a page's upserts and deletes is immaterial and one plan per kind
+/// is exact.
+pub fn page_has_colliding_keys(page: &[Value], spec: &WriteSpec) -> bool {
+    let mut seen = Collisions::default();
+    for rec in page {
+        let Ok(key) = extract_key(rec, &spec.key) else {
+            continue;
+        };
+        let typed = typed_identity(&key);
+        let (identities, wild) = weak_parts(&key);
+        if seen.collides(&typed, &identities, wild) {
+            return true;
+        }
+        seen.insert(&typed, identities, wild);
+    }
+    false
+}
+
+fn weak_component(v: &Value) -> (String, String) {
+    let text = match v {
+        Value::Bool(b) => return ((u8::from(*b)).to_string(), (u8::from(*b)).to_string()),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => {
+            let t = crate::util::canonical_json(other);
+            return (t.clone(), t);
+        }
+    };
+    if let Some(dec) = decimal_text(text.trim()) {
+        let approx = dec
+            .parse::<f64>()
+            .map(|f| format!("{f:e}"))
+            .unwrap_or_else(|_| dec.clone());
+        return (dec, approx);
+    }
+    if text.is_ascii() {
+        let t = text.trim_end_matches(' ').to_ascii_lowercase();
+        (t.clone(), t)
+    } else {
+        ("\u{1}non-ascii".to_owned(), "\u{1}non-ascii".to_owned())
+    }
+}
+
+/// `text` as canonical decimal text when it is a plain decimal or float
+/// literal (`+01.50` -> `1.5`, `1e3` -> `1e3`), else `None`.
+fn decimal_text(text: &str) -> Option<String> {
+    let (sign, rest) = match text.as_bytes().first()? {
+        b'-' => ("-", &text[1..]),
+        b'+' => ("", &text[1..]),
+        _ => ("", text),
+    };
+    let (mantissa, exp) = match rest.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (rest, None),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if (int.is_empty() && frac.is_empty()) || !digits(int) || !digits(frac) {
+        return None;
+    }
+    if let Some(e) = exp {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        if e.is_empty() || !digits(e) {
+            return None;
+        }
+        // Exponent forms are compared through the f64 identity only.
+        return Some(format!("{sign}{}e", rest.to_ascii_lowercase()));
+    }
+    let int = int.trim_start_matches('0');
+    let frac = frac.trim_end_matches('0');
+    let int = if int.is_empty() { "0" } else { int };
+    let negative = sign == "-" && !(int == "0" && frac.is_empty());
+    let sign = if negative { "-" } else { "" };
+    Some(if frac.is_empty() {
+        format!("{sign}{int}")
+    } else {
+        format!("{sign}{int}.{frac}")
     })
 }
 
@@ -455,29 +623,35 @@ fn plan_ordered_by<'a>(
     let mut plans = Vec::new();
     let mut run_start: Option<usize> = None;
     let mut run_is_delete = false;
+    let mut seen = Collisions::default();
     let flush = |start: usize, end: usize, plans: &mut Vec<WritePlanRef<'a>>| {
         let mut plan = plan_writes_by(&page[start..end], spec, &identity);
         plan.failed.clear();
         plans.push(plan);
     };
     for (i, rec) in page.iter().enumerate() {
-        if key_error(rec, &spec.key).is_some() {
+        let Ok(key) = extract_key(rec, &spec.key) else {
             continue;
-        }
+        };
         let is_delete = match spec.write_mode {
             WriteMode::Delete => true,
             WriteMode::Upsert => is_delete_marked(rec, spec.delete_marker.as_ref()),
             WriteMode::Append | WriteMode::Overwrite => false,
         };
+        let typed = identity(&key);
+        let (identities, wild) = weak_parts(&key);
+        let collides = seen.collides(&typed, &identities, wild);
         match run_start {
-            Some(start) if is_delete != run_is_delete => {
+            Some(start) if is_delete != run_is_delete || collides => {
                 flush(start, i, &mut plans);
                 run_start = Some(i);
+                seen.clear();
             }
             Some(_) => {}
             None => run_start = Some(i),
         }
         run_is_delete = is_delete;
+        seen.insert(&typed, identities, wild);
     }
     if let Some(start) = run_start {
         flush(start, page.len(), &mut plans);
@@ -1436,5 +1610,85 @@ mod tests {
         };
         let plan = plan_writes(&[json!({"id": 1}), json!({"id": 1})], &spec);
         assert_eq!(plan.deletes.len(), 1);
+    }
+
+    fn key_of(v: Value) -> KeyTuple {
+        KeyTuple(vec![("id".into(), v)])
+    }
+
+    fn weakly_equal(a: Value, b: Value) -> bool {
+        let (a, b) = (weak_key_identity(&key_of(a)), weak_key_identity(&key_of(b)));
+        a.iter().any(|x| b.contains(x))
+    }
+
+    #[test]
+    fn weak_identity_folds_what_a_database_may_treat_as_equal() {
+        assert!(weakly_equal(json!("01"), json!(1)));
+        assert!(weakly_equal(json!(1.0), json!(1)));
+        assert!(weakly_equal(json!("1.0"), json!(1)));
+        assert!(weakly_equal(json!(true), json!(1)));
+        assert!(weakly_equal(json!("ABC"), json!("abc ")));
+        assert!(weakly_equal(json!("é"), json!("É")));
+        // integers a DOUBLE column cannot tell apart
+        assert!(weakly_equal(
+            json!(9_007_199_254_740_993_i64),
+            json!(9_007_199_254_740_992_i64)
+        ));
+        assert!(!weakly_equal(json!("a"), json!("b")));
+        assert!(!weakly_equal(json!(1), json!(2)));
+        assert!(!weakly_equal(json!("-0"), json!("-1")));
+    }
+
+    #[test]
+    fn ordered_planning_cuts_a_run_on_weak_but_not_typed_equality() {
+        let spec = upsert_spec(&["id"]);
+        let page = vec![
+            json!({"id": 1, "v": 1}),
+            json!({"id": 1.0, "v": 2}),
+            json!({"id": "1", "v": 3}),
+            json!({"id": 2, "v": 4}),
+        ];
+        let plans = plan_writes_typed_ordered(&page, &spec);
+        let seen: Vec<Vec<i64>> = plans
+            .iter()
+            .map(|p| p.upserts.iter().map(|r| r["v"].as_i64().unwrap()).collect())
+            .collect();
+        assert_eq!(seen, vec![vec![1], vec![2], vec![3, 4]]);
+    }
+
+    #[test]
+    fn ordered_planning_still_dedups_typed_equal_repeats_and_keeps_deletes_in_order() {
+        let spec = WriteSpec {
+            write_mode: WriteMode::Upsert,
+            key: vec!["id".into()],
+            delete_marker: Some(DeleteMarker {
+                field: "op".into(),
+                values: vec!["d".into()],
+            }),
+            ..WriteSpec::default()
+        };
+        let page = vec![
+            json!({"id": 7, "v": 1}),
+            json!({"id": 7, "v": 2}),
+            json!({"id": "01", "op": "d"}),
+            json!({"id": 1, "v": 9}),
+        ];
+        let plans = plan_writes_typed_ordered(&page, &spec);
+        assert_eq!(plans.len(), 3);
+        assert_eq!(plans[0].upserts.len(), 1);
+        assert_eq!(plans[0].upserts[0]["v"], 2);
+        assert_eq!(plans[1].deletes.len(), 1);
+        assert_eq!(plans[2].upserts[0]["v"], 9);
+    }
+
+    #[test]
+    fn case_variants_of_a_key_never_share_a_run() {
+        let spec = upsert_spec(&["id"]);
+        let page = vec![
+            json!({"id": "abc", "v": 1}),
+            json!({"id": "ABC", "v": 2, "extra": 1}),
+            json!({"id": "Abc", "v": 3}),
+        ];
+        assert_eq!(plan_writes_typed_ordered(&page, &spec).len(), 3);
     }
 }

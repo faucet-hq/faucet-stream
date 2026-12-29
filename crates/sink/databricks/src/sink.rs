@@ -633,6 +633,30 @@ impl DatabricksDriver {
     }
 
     /// Apply an upsert/delete plan with `MERGE`.
+    /// A keyed page as ordered runs (R59/R60): a run never holds two keys the
+    /// database may treat as equal, and a delete and a later upsert of one row
+    /// apply in page order. The exactly-once token rides on the last run only;
+    /// a replay re-runs the earlier (idempotent) runs.
+    async fn write_keyed_runs(
+        &self,
+        calls: &CallSlot,
+        records: &[Value],
+        cols: &[TableColumn],
+        eo: Option<(&str, u64)>,
+    ) -> Result<(), FaucetError> {
+        let plans = faucet_core::write_mode::plan_writes_typed_ordered(records, &self.config.write);
+        let last = plans.len().saturating_sub(1);
+        for (i, plan) in plans.iter().enumerate() {
+            self.write_keyed(calls, plan, cols, if i == last { eo } else { None })
+                .await?;
+        }
+        if plans.is_empty() && eo.is_some() {
+            self.write_keyed(calls, &WritePlan::default(), cols, eo)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn write_keyed(
         &self,
         calls: &CallSlot,
@@ -740,7 +764,7 @@ impl DatabricksDriver {
             if let Some(e) = Self::first_failure(&plan) {
                 return Err(e);
             }
-            self.write_keyed(calls, &plan, &cols, None).await?;
+            self.write_keyed_runs(calls, records, &cols, None).await?;
         } else {
             self.write_rows(calls, records, &cols, None).await?;
         }
@@ -763,7 +787,7 @@ impl DatabricksDriver {
         if plan.failed.len() < records.len()
             && let Some(cols) = self.ensure_table(calls, records, false).await?
         {
-            self.write_keyed(calls, &plan, &cols, None).await?;
+            self.write_keyed_runs(calls, records, &cols, None).await?;
         }
         let mut out: Vec<RowOutcome> = records.iter().map(|_| Ok(())).collect();
         for (i, msg) in &plan.failed {
@@ -991,7 +1015,7 @@ impl CommitTokenDriver for DatabricksDriver {
                     let Some(cols) = self.ensure_table(calls, records, false).await? else {
                         return Err(self.no_columns_error());
                     };
-                    self.write_keyed(calls, &plan, &cols, Some((scope, seq)))
+                    self.write_keyed_runs(calls, records, &cols, Some((scope, seq)))
                         .await?;
                 }
             }

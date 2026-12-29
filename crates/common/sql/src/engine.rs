@@ -341,11 +341,7 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
     // ── planning ────────────────────────────────────────────────────────
 
     fn ordered_plans<'a>(&self, records: &'a [Value]) -> Vec<WritePlanRef<'a>> {
-        if self.dialect.preserves_key_types() {
-            faucet_core::write_mode::plan_writes_typed_ordered_borrowed(records, &self.write)
-        } else {
-            faucet_core::plan_writes_ordered_borrowed(records, &self.write)
-        }
+        faucet_core::write_mode::plan_writes_typed_ordered_borrowed(records, &self.write)
     }
 
     /// The page's keyed write groups in page order, failing on the first row

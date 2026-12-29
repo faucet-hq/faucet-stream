@@ -153,7 +153,7 @@ pub fn plan_pk_shards(key: &str, min: i64, max: i64, target: usize) -> Vec<Shard
             // Exactly one shard (the last) owns the NULL-key rows.
             "include_null": is_last,
         });
-        let size = (hi - lo).max(0) as u64 + if is_last { 1 } else { 0 };
+        let size = u64::try_from((hi - lo).max(0) + i128::from(is_last)).unwrap_or(u64::MAX);
         shards.push(ShardSpec::new(i.to_string(), descriptor).with_size(size));
         if is_last {
             break;
@@ -715,6 +715,13 @@ mod tests {
             assert_eq!(s.descriptor["index"], i);
             assert_eq!(s.id, i.to_string());
         }
+    }
+
+    #[test]
+    fn a_full_i64_range_in_one_shard_does_not_overflow_its_size() {
+        let shards = plan_pk_shards("id", i64::MIN, i64::MAX, 1);
+        assert_eq!(shards.len(), 1);
+        assert_eq!(shards[0].size_estimate, Some(u64::MAX));
     }
 
     #[test]

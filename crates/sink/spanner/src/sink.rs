@@ -854,23 +854,28 @@ impl SpannerDriver {
             )))
         })?;
         let spec = self.keyed_spec(meta);
-        let plan = faucet_core::plan_writes(&records, &spec);
-        if let Some((idx, msg)) = plan.failed.first() {
+        if let Some((idx, msg)) = faucet_core::key_failures(&records, &spec).first() {
             return Err(FaucetError::Sink(format!(
                 "spanner {}: row {idx}: {msg}",
                 self.config.write.write_mode.as_str()
             )));
         }
-        let mut planned = Vec::with_capacity(plan.upserts.len() + plan.deletes.len());
-        for record in &plan.upserts {
-            let p = build_row_mutation(table, record, meta, WriteOp::InsertOrUpdate, &mut warned)
-                .map_err(|msg| FaucetError::Sink(format!("spanner upsert: {msg}")))?;
-            planned.push(p);
-        }
-        for key_tuple in &plan.deletes {
-            let p = build_delete_mutation(table, key_tuple, meta)
-                .map_err(|msg| FaucetError::Sink(format!("spanner delete: {msg}")))?;
-            planned.push(p);
+        // Mutations of one commit apply in list order, so the list follows the
+        // page's ordered runs (R59/R60).
+        let plans = faucet_core::write_mode::plan_writes_typed_ordered(&records, &spec);
+        let mut planned = Vec::with_capacity(records.len());
+        for plan in &plans {
+            for record in &plan.upserts {
+                let p =
+                    build_row_mutation(table, record, meta, WriteOp::InsertOrUpdate, &mut warned)
+                        .map_err(|msg| FaucetError::Sink(format!("spanner upsert: {msg}")))?;
+                planned.push(p);
+            }
+            for key_tuple in &plan.deletes {
+                let p = build_delete_mutation(table, key_tuple, meta)
+                    .map_err(|msg| FaucetError::Sink(format!("spanner delete: {msg}")))?;
+                planned.push(p);
+            }
         }
         let count = planned.len();
         Ok((planned, count))
@@ -1598,7 +1603,8 @@ impl SpannerDriver {
             }
         } else {
             validate_key_matches_pk(&self.config.write.key, &meta.pk, table)?;
-            let plan = faucet_core::plan_writes(records, &spec);
+            let plan_failed = faucet_core::key_failures(records, &spec);
+            let plans = faucet_core::write_mode::plan_writes_typed_ordered(records, &spec);
             let mut failed_keys: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             {
@@ -1606,29 +1612,32 @@ impl SpannerDriver {
                     .warned_fields
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                for record in &plan.upserts {
-                    match build_row_mutation(
-                        table,
-                        record,
-                        &meta,
-                        WriteOp::InsertOrUpdate,
-                        &mut warned,
-                    ) {
-                        Ok(p) => planned.push(p),
-                        Err(msg) => {
-                            if let Some(k) = faucet_core::write_mode::record_key(record, &spec.key)
-                            {
-                                failed_keys.insert(faucet_core::key_to_doc_id(&k, ""), msg);
+                for plan in &plans {
+                    for record in &plan.upserts {
+                        match build_row_mutation(
+                            table,
+                            record,
+                            &meta,
+                            WriteOp::InsertOrUpdate,
+                            &mut warned,
+                        ) {
+                            Ok(p) => planned.push(p),
+                            Err(msg) => {
+                                if let Some(k) =
+                                    faucet_core::write_mode::record_key(record, &spec.key)
+                                {
+                                    failed_keys.insert(faucet_core::key_to_doc_id(&k, ""), msg);
+                                }
                             }
                         }
                     }
-                }
-            }
-            for key_tuple in &plan.deletes {
-                match build_delete_mutation(table, key_tuple, &meta) {
-                    Ok(p) => planned.push(p),
-                    Err(msg) => {
-                        failed_keys.insert(faucet_core::key_to_doc_id(key_tuple, ""), msg);
+                    for key_tuple in &plan.deletes {
+                        match build_delete_mutation(table, key_tuple, &meta) {
+                            Ok(p) => planned.push(p),
+                            Err(msg) => {
+                                failed_keys.insert(faucet_core::key_to_doc_id(key_tuple, ""), msg);
+                            }
+                        }
                     }
                 }
             }
@@ -1641,7 +1650,7 @@ impl SpannerDriver {
                     }
                 }
             }
-            for (idx, msg) in &plan.failed {
+            for (idx, msg) in &plan_failed {
                 outcomes[*idx] = Err(FaucetError::Sink(format!("spanner {mode}: {msg}")));
             }
         }

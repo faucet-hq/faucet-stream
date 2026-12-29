@@ -1082,83 +1082,18 @@ impl MssqlDriver {
 }
 
 /// The upsert/delete groups for one page. A single plan (one MERGE per kind)
-/// unless two of its keys may be equal under the column's collation (case,
-/// trailing spaces, or a non-ASCII key the check cannot fold exactly): one
-/// MERGE whose source holds two rows matching one target row fails (8672), and
-/// a delete and an upsert of one row must apply in page order. Then the page
-/// is split, in page order, into runs of one operation that never hold two
-/// collation-equal keys, so each MERGE matches a row at most once and the
-/// later record wins — under a case-sensitive collation too.
+/// unless two of its keys may be equal to the database (a different JSON type
+/// or spelling, case, trailing spaces, a numeric string): one MERGE whose
+/// source holds two rows matching one target row fails (8672), and a delete
+/// and an upsert of one row must apply in page order. Then the page is split,
+/// in page order, into runs of one operation that never hold two such keys
+/// (`faucet_core::write_mode::plan_writes_typed_ordered`), so each MERGE
+/// matches a row at most once and the later record wins.
 fn page_plans(records: &[Value], spec: &faucet_core::WriteSpec) -> Vec<faucet_core::WritePlan> {
-    let single = faucet_core::plan_writes(records, spec);
-    if !collation_collision(&single, &spec.key) {
-        return vec![single];
+    if !faucet_core::write_mode::page_has_colliding_keys(records, spec) {
+        return vec![faucet_core::plan_writes(records, spec)];
     }
-    let mut plans = Vec::new();
-    let mut run: Vec<Value> = Vec::new();
-    let mut run_is_delete = None;
-    let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
-    for rec in records {
-        let one = faucet_core::plan_writes(std::slice::from_ref(rec), spec);
-        let Some(key) = faucet_core::write_mode::record_key(rec, &spec.key) else {
-            continue;
-        };
-        let is_delete = !one.deletes.is_empty();
-        let folded = fold_key(key.0.into_iter().map(|(_, v)| v)).0;
-        if !run.is_empty() && (run_is_delete != Some(is_delete) || seen.contains(&folded)) {
-            plans.push(faucet_core::plan_writes(&std::mem::take(&mut run), spec));
-            seen.clear();
-        }
-        run_is_delete = Some(is_delete);
-        seen.insert(folded);
-        run.push(rec.clone());
-    }
-    if !run.is_empty() {
-        plans.push(faucet_core::plan_writes(&run, spec));
-    }
-    plans
-}
-
-/// A key folded the way a case-insensitive collation compares it (trailing
-/// spaces dropped, lower-cased), and whether the fold is exact: a non-ASCII
-/// string may fold further under an accent-insensitive collation.
-fn fold_key(values: impl Iterator<Item = Value>) -> (Vec<String>, bool) {
-    let mut exact = true;
-    let folded = values
-        .map(|v| match v {
-            Value::String(s) if s.is_ascii() => s.trim_end_matches(' ').to_ascii_lowercase(),
-            Value::String(s) => {
-                exact = false;
-                s.trim_end_matches(' ').to_lowercase()
-            }
-            other => other.to_string(),
-        })
-        .collect();
-    (folded, exact)
-}
-
-/// Whether two keys of the plan may be equal under the collation: two fold
-/// equal, or a non-ASCII key sits beside the other operation (an
-/// accent-insensitive collation may equate it with one of those keys).
-fn collation_collision(plan: &faucet_core::WritePlan, key: &[String]) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    let mut inexact = false;
-    let upserted = plan.upserts.iter().map(|rec| {
-        fold_key(
-            key.iter()
-                .map(|c| rec.get(c.as_str()).cloned().unwrap_or(Value::Null)),
-        )
-    });
-    let deleted = plan
-        .deletes
-        .iter()
-        .map(|d| fold_key(d.0.iter().map(|(_, v)| v.clone())));
-    let mut equal = false;
-    for (folded, exact) in upserted.chain(deleted) {
-        inexact |= !exact;
-        equal |= !seen.insert(folded);
-    }
-    equal || (inexact && !plan.deletes.is_empty() && !plan.upserts.is_empty())
+    faucet_core::write_mode::plan_writes_typed_ordered(records, spec)
 }
 
 /// The prepared statements and key typing a scoped cleanup runs with.
@@ -2369,6 +2304,13 @@ mod tests {
         assert_eq!(page_plans(&accented, &spec).len(), 2);
         let numbers = [json!({"id": 1, "op": "d"}), json!({"id": 2, "v": 1})];
         assert_eq!(page_plans(&numbers, &spec).len(), 1);
+        // R59/R60: "01" and 1 address one INT row; the delete then the upsert
+        // must run in page order, as two statements.
+        let typed = [json!({"id": "01", "op": "d"}), json!({"id": 1, "v": 5})];
+        let plans = page_plans(&typed, &spec);
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[0].deletes.len(), 1);
+        assert_eq!(plans[1].upserts[0]["v"], 5);
         // Two upserts (or deletes) equal only under a case-insensitive
         // collation go to separate MERGEs, the later one last.
         let only_upserts = [json!({"id": "a", "v": 1}), json!({"id": "A", "v": 2})];
@@ -2397,7 +2339,9 @@ mod tests {
             json!({"id": "b"}),
             json!({"id": "José"}),
         ];
-        assert_eq!(page_plans(&distinct, &spec).len(), 1);
+        // A non-ASCII key may equal any text key under an accent-insensitive
+        // collation, so it never shares a MERGE with another key.
+        assert_eq!(page_plans(&distinct, &spec).len(), 2);
     }
 
     // dataset_uri test is skipped: MssqlSink::new() requires a live pool
