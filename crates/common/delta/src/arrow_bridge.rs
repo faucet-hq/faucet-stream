@@ -129,6 +129,67 @@ fn source_bridge_error(what: &str, detail: &dyn std::fmt::Display) -> FaucetErro
     FaucetError::Source(format!("delta: arrow bridge could not {what}: {detail}"))
 }
 
+/// A batch shaped like the table's schema, as the JSON decoder shapes rows: for
+/// each table field take the batch column of the same name (exact, else the
+/// single ASCII-case match), fill a missing nullable field with nulls, refuse a
+/// missing non-nullable one, and drop batch columns the table lacks (a one-shot
+/// WARN per name through `warned`). deltalake's columnar writer rejects extra
+/// columns for an unpartitioned table and silently drops them for a partitioned
+/// one; this makes both behave like the row path.
+pub fn project_to_schema(
+    batch: &delta_arrow::record_batch::RecordBatch,
+    table_schema: &delta_arrow::datatypes::SchemaRef,
+    warned: &mut std::collections::HashSet<String>,
+) -> Result<delta_arrow::record_batch::RecordBatch, FaucetError> {
+    let schema = batch.schema();
+    let mut used = vec![false; schema.fields().len()];
+    let mut columns = Vec::with_capacity(table_schema.fields().len());
+    for field in table_schema.fields() {
+        let exact = schema.index_of(field.name()).ok();
+        let idx = exact.or_else(|| {
+            let hits: Vec<usize> = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.name().eq_ignore_ascii_case(field.name()))
+                .map(|(i, _)| i)
+                .collect();
+            (hits.len() == 1).then(|| hits[0])
+        });
+        match idx {
+            Some(i) => {
+                used[i] = true;
+                columns.push(batch.column(i).clone());
+            }
+            None if field.is_nullable() => columns.push(delta_arrow::array::new_null_array(
+                field.data_type(),
+                batch.num_rows(),
+            )),
+            None => {
+                return Err(FaucetError::Sink(format!(
+                    "delta: the batch has no column `{}` and the table requires it",
+                    field.name()
+                )));
+            }
+        }
+    }
+    for (i, f) in schema.fields().iter().enumerate() {
+        if !used[i] && warned.insert(f.name().clone()) {
+            tracing::warn!(
+                field = %f.name(),
+                "delta sink: dropping field not present in the table schema"
+            );
+        }
+    }
+    delta_arrow::record_batch::RecordBatch::try_new_with_options(
+        table_schema.clone(),
+        columns,
+        &delta_arrow::record_batch::RecordBatchOptions::new()
+            .with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|e| bridge_error("project batch", &e))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -288,5 +349,41 @@ mod tests {
             .unwrap();
         assert_eq!(ids.values(), &[2]);
         assert!(delta.column(1).is_null(0));
+    }
+
+    /// R85: the batch is shaped like the table: table order, exact then
+    /// case-insensitive names, nulls for a missing nullable field, extras dropped.
+    #[test]
+    fn a_batch_is_projected_onto_the_table_schema() {
+        use delta_arrow::array::{ArrayRef, Int64Array, StringArray};
+        use delta_arrow::datatypes::{DataType, Field, Schema};
+        use std::sync::Arc;
+        let batch = delta_arrow::record_batch::RecordBatch::try_from_iter([
+            ("ID", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+            (
+                "extra",
+                Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let table = Arc::new(Schema::new(vec![
+            Field::new("note", DataType::Utf8, true),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        let mut warned = std::collections::HashSet::new();
+        let out = project_to_schema(&batch, &table, &mut warned).unwrap();
+        assert_eq!(out.schema(), table);
+        assert_eq!(out.column(0).null_count(), 2);
+        assert_eq!(out.num_rows(), 2);
+        assert!(warned.contains("extra"));
+        let strict = Arc::new(Schema::new(vec![Field::new(
+            "missing",
+            DataType::Int64,
+            false,
+        )]));
+        let e = project_to_schema(&batch, &strict, &mut warned)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("requires it"), "{e}");
     }
 }
