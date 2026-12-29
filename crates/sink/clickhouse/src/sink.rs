@@ -37,6 +37,8 @@ pub(crate) struct ClickHouseDriver {
     pub(crate) pending: tokio::sync::Mutex<faucet_core::PageAccumulator>,
     /// The target's columns (name → type), loaded once; `Some(None)` when
     /// the table could not be described.
+    /// Set once a statement's outcome is unknown (see `commit_or_restore`).
+    poisoned: std::sync::OnceLock<String>,
     known_columns: tokio::sync::Mutex<Option<Option<ColumnTypes>>>,
     pub(crate) config: ClickHouseSinkConfig,
     pub(crate) client: faucet_core::http::Client,
@@ -262,6 +264,25 @@ impl ClickHouseDriver {
         Ok(())
     }
 
+    /// Record that an earlier statement's outcome is unknown (once per sink).
+    fn poison(&self, e: &FaucetError) {
+        if self.poisoned.set(e.to_string()).is_ok() {
+            tracing::warn!(error = %e, "clickhouse: a statement's outcome is unknown; its rows were not retried so they cannot be duplicated");
+            faucet_core::io::record_unknown_outcome("clickhouse");
+        }
+    }
+
+    /// Fail fast after an unknown outcome (the accumulator path only).
+    fn check_poison(&self) -> Result<(), FaucetError> {
+        match self.poisoned.get() {
+            Some(e) => Err(FaucetError::Sink(format!(
+                "clickhouse: an earlier statement's outcome is unknown ({e}); its rows were not \
+                 retried so they cannot be duplicated; check the destination"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Commit a group the accumulator handed out; on failure put back the
     /// uncommitted rows of earlier pages (`rows[..keep_end]`), so a retried
     /// write or `flush` commits them instead of dropping them.
@@ -272,6 +293,14 @@ impl ClickHouseDriver {
         keep_end: usize,
     ) -> Result<(), FaucetError> {
         if let Err((done, e)) = self.commit_group(calls, &rows).await {
+            // A failure that may have been applied must not put its rows back:
+            // the unwind flush would commit them a second time. They are left
+            // to the next run (the bookmark never advanced) and the sink
+            // refuses further accumulator writes.
+            if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
+                self.poison(&e);
+                return Err(e);
+            }
             if done < keep_end {
                 let mut rows = rows;
                 rows.truncate(keep_end);
@@ -422,6 +451,7 @@ impl ClickHouseDriver {
         Ok(Self {
             table_ready: std::sync::atomic::AtomicBool::new(false),
             declared: faucet_core::DeclaredSlot::new(),
+            poisoned: std::sync::OnceLock::new(),
             known_columns: tokio::sync::Mutex::new(None),
             pending: tokio::sync::Mutex::new(faucet_core::PageAccumulator::bounded(
                 config.commit_rows,
@@ -554,6 +584,7 @@ impl ClickHouseDriver {
     /// advances — records left in the accumulator after a "successful" run
     /// would be data loss with a green exit code.
     async fn flush_pending(&self, calls: &CallSlot) -> Result<(), FaucetError> {
+        self.check_poison()?;
         let group = {
             let mut open = self.pending.lock().await;
             open.finish()
@@ -587,8 +618,16 @@ impl ClickHouseDriver {
         }
         match self.commit_group(calls, records).await {
             Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
-            Err((0, e)) => Err(e),
+            Err((0, e)) => {
+                if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
+                    self.poison(&e);
+                }
+                Err(e)
+            }
             Err((done, e)) => {
+                if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
+                    self.poison(&e);
+                }
                 let message = e.to_string();
                 Ok((0..records.len())
                     .map(|i| {
@@ -614,6 +653,7 @@ impl ClickHouseDriver {
         if records.is_empty() {
             return Ok(0);
         }
+        self.check_poison()?;
         self.ensure_table_ready(calls, records).await?;
         self.ensure_columns(calls, records).await?;
         let encoded = self.encode_nested(records).await;
@@ -1092,4 +1132,10 @@ mod tests {
         assert!(cfg.create_table);
         assert!(!cfg.with_create_table(false).create_table);
     }
+}
+
+/// Whether a failed ClickHouse request may have been applied: a 4xx refusal is
+/// definitive; a lost answer, timeout, 5xx or cancel is not. Pure.
+pub(crate) fn clickhouse_fate(e: &FaucetError) -> faucet_core::io::OutcomeFate {
+    faucet_core::io::fate_of_http(e)
 }

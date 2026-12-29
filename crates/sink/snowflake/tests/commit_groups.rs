@@ -144,3 +144,43 @@ async fn landed_rows_are_not_restored_and_a_clean_page_reports_all_rows() {
         .expect("all rows land");
     assert!(outcomes.iter().all(Result::is_ok));
 }
+
+/// R496: a failure whose outcome is unknown (here a 500: the statement may have
+/// run) does not put its rows back, so the unwind flush cannot commit them a
+/// second time; the accumulator path then refuses further writes.
+#[tokio::test]
+async fn an_unknown_outcome_is_not_restored_and_poisons_the_accumulator_path() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .and(body_string_contains("flaky-row"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("lost"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/statements"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": "090001", "message": "ok"
+        })))
+        .with_priority(5)
+        .mount(&server)
+        .await;
+    let sink = SnowflakeSink::new(config())
+        .unwrap()
+        .with_endpoint(format!("{}/api/v2/statements", server.uri()));
+    sink.write_batch(&[json!({"id": "flaky-row"})])
+        .await
+        .expect("buffered");
+    sink.write_batch(&[json!({"id": "current-row"})])
+        .await
+        .expect_err("the group commit fails");
+    let sent = bodies_with(&server, "flaky-row").await;
+    let e = sink.flush().await.expect_err("poisoned").to_string();
+    assert!(e.contains("outcome is unknown"), "{e}");
+    assert_eq!(
+        bodies_with(&server, "flaky-row").await,
+        sent,
+        "the unwind flush must not re-send the ambiguous rows"
+    );
+    assert!(sink.write_batch(&[json!({"id": "x"})]).await.is_err());
+}
