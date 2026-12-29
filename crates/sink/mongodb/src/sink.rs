@@ -97,14 +97,40 @@ fn hello_supports_bulk_write(reply: &Document) -> bool {
     version >= BULK_WRITE_WIRE_VERSION
 }
 
+/// The comparison fold for a MongoDB collection whose collation is unknown: ASCII
+/// case and trailing spaces fold, and every non-ASCII key text is one token
+/// (a collation may equate accented and cased letters), so keys that might be
+/// equal never share a run. Conservative: it only ever cuts more runs.
+pub(crate) fn mongo_fold(s: &str) -> String {
+    if s.is_ascii() {
+        faucet_core::write_mode::text_fold_ascii_ci(s)
+    } else {
+        "\u{1}non-ascii".to_string()
+    }
+}
+
+/// A typed identity of a key tuple (distinct JSON types stay distinct).
+fn typed_key_id(k: &faucet_core::KeyTuple) -> String {
+    let values: Vec<&Value> = k.0.iter().map(|(_, v)| v).collect();
+    serde_json::to_string(&values).unwrap_or_default()
+}
+
+/// What applying one plan did.
+struct PlanOutcome {
+    applied: usize,
+    /// `(op position in the plan, message)` of every refused op.
+    refused: Vec<(usize, String)>,
+}
+
 /// How one failed `bulkWrite` of planned ops ends.
 enum BulkFailure {
     /// The server does not take the command (the driver's version check, or
     /// the server refusing it as unknown or unsupported); nothing was written.
     Unsupported(mongodb::error::Error),
-    /// The op at this page-plan position was refused, with the error a
-    /// single-document write would have returned.
-    Op(usize, mongodb::error::Error),
+    /// The lowest op at this page-plan position that was refused, with the
+    /// error a single-document write would have returned, and every refused
+    /// op (position, message) so a partial result can name them all.
+    Op(usize, mongodb::error::Error, Box<[(usize, String)]>),
     /// The command failed as a whole.
     Command(mongodb::error::Error),
 }
@@ -125,9 +151,19 @@ fn classify_bulk_error(error: mongodb::error::Error) -> BulkFailure {
             else {
                 return BulkFailure::Command(error);
             };
+            let all: Vec<(usize, String)> = {
+                let mut v: Vec<(usize, String)> = bulk
+                    .write_errors
+                    .iter()
+                    .map(|(i, e)| (*i, e.message.clone()))
+                    .collect();
+                v.sort_by_key(|(i, _)| *i);
+                v
+            };
             BulkFailure::Op(
                 index,
                 ErrorKind::Write(WriteFailure::WriteError(write_error)).into(),
+                all.into_boxed_slice(),
             )
         }
         _ => BulkFailure::Command(error),
@@ -1114,6 +1150,7 @@ impl MongoDriver {
 
     /// One `bulkWrite` command for a planned page (split by the driver at the
     /// server's batch limits), inside `session` when given.
+    #[allow(clippy::result_large_err)] // the driver's own error type dominates the size
     async fn bulk_apply(
         &self,
         ops: Vec<PlannedOp>,
@@ -1160,28 +1197,133 @@ impl MongoDriver {
     /// and a later upsert of one document apply in page order (R59/R60).
     async fn apply_runs(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let mut applied = 0;
-        for plan in faucet_core::write_mode::plan_writes_runs(records, &self.config.write) {
+        for plan in
+            faucet_core::write_mode::plan_writes_runs_with(records, &self.config.write, mongo_fold)
+        {
             applied += self.apply_plan(&plan).await?;
         }
         Ok(applied)
     }
 
-    async fn apply_plan(&self, plan: &faucet_core::WritePlan) -> Result<usize, FaucetError> {
-        let ops = self.build_plan_ops(plan)?;
-        let applied = ops.len();
+    /// Apply a keyed page as ordered runs and report, per key (typed identity),
+    /// the message of every op the server refused. An op whose key may equal
+    /// (weakly) a key that already failed is not attempted: applying it would
+    /// reorder it ahead of the failed write. A failure of a command as a whole
+    /// fails every op not yet known to have landed (the run it hit and all
+    /// later ones). The outer `Err` means nothing was sent.
+    async fn apply_runs_partial(
+        &self,
+        records: &[Value],
+    ) -> Result<std::collections::HashMap<String, String>, FaucetError> {
+        use faucet_core::write_mode::{plan_writes_runs_with, record_key, weak_key_identity_with};
+        let key = &self.config.write.key;
+        let mut failed: std::collections::HashMap<String, String> = Default::default();
+        let mut blocked: std::collections::HashSet<String> = Default::default();
+        let mut sent = false;
+        let plans = plan_writes_runs_with(records, &self.config.write, mongo_fold);
+        for (n, mut plan) in plans.into_iter().enumerate() {
+            let weak = |k: &faucet_core::KeyTuple| weak_key_identity_with(k, mongo_fold);
+            let is_blocked =
+                |k: &faucet_core::KeyTuple, blocked: &std::collections::HashSet<String>| {
+                    weak(k).iter().any(|w| blocked.contains(w))
+                };
+            let mut keys: Vec<faucet_core::KeyTuple> = Vec::new();
+            let mut upserts = Vec::new();
+            for row in std::mem::take(&mut plan.upserts) {
+                let k = record_key(&row, key);
+                match k {
+                    Some(k) if is_blocked(&k, &blocked) => {
+                        failed.insert(
+                            typed_key_id(&k),
+                            "not attempted: an earlier operation on the same key failed".into(),
+                        );
+                    }
+                    Some(k) => {
+                        keys.push(k);
+                        upserts.push(row);
+                    }
+                    None => upserts.push(row),
+                }
+            }
+            plan.upserts = upserts;
+            let mut deletes = Vec::new();
+            for k in std::mem::take(&mut plan.deletes) {
+                if is_blocked(&k, &blocked) {
+                    failed.insert(
+                        typed_key_id(&k),
+                        "not attempted: an earlier operation on the same key failed".into(),
+                    );
+                } else {
+                    keys.push(k.clone());
+                    deletes.push(k);
+                }
+            }
+            plan.deletes = deletes;
+            let out = match self.apply_plan_outcome(&plan).await {
+                Ok(out) => out,
+                Err(e) if !sent && n == 0 => return Err(e),
+                Err(e) => {
+                    // The command's outcome is unknown: its keys fail as such.
+                    let msg = format!("{e} (outcome unknown)");
+                    for k in &keys {
+                        failed.insert(typed_key_id(k), msg.clone());
+                    }
+                    return Ok(failed);
+                }
+            };
+            sent = true;
+            for (i, msg) in out.refused {
+                if let Some(k) = keys.get(i) {
+                    for w in weak(k) {
+                        blocked.insert(w);
+                    }
+                    failed.insert(typed_key_id(k), msg);
+                }
+            }
+        }
+        Ok(failed)
+    }
 
-        let ops = if applied > 0 && self.uses_bulk_write().await {
+    async fn apply_plan(&self, plan: &faucet_core::WritePlan) -> Result<usize, FaucetError> {
+        let out = self.apply_plan_outcome(plan).await?;
+        match out.refused.first() {
+            None => Ok(out.applied),
+            Some((_, first)) => Err(FaucetError::Sink(if out.refused.len() > 1 {
+                format!("{first} ({} operations were refused)", out.refused.len())
+            } else {
+                first.clone()
+            })),
+        }
+    }
+
+    /// Apply one plan and say which of its ops the server refused. The outer
+    /// `Err` is a failure of the command as a whole (what landed is unknown).
+    async fn apply_plan_outcome(
+        &self,
+        plan: &faucet_core::WritePlan,
+    ) -> Result<PlanOutcome, FaucetError> {
+        let ops = self.build_plan_ops(plan)?;
+        let total = ops.len();
+        let mut refused: Vec<(usize, String)> = Vec::new();
+
+        let ops = if total > 0 && self.uses_bulk_write().await {
             match self.bulk_apply(ops, false, None).await {
                 Ok(()) => None,
                 Err((BulkFailure::Unsupported(_), _)) => Some(self.build_plan_ops(plan)?),
-                Err((BulkFailure::Op(index, e), upserts)) => {
-                    return Err(FaucetError::Sink(
-                        if upserts.get(index).copied().unwrap_or(true) {
-                            format!("MongoDB replace_one (upsert) failed: {e}")
+                Err((BulkFailure::Op(index, e, all), upserts)) => {
+                    let text = |i: usize, detail: &str| {
+                        if upserts.get(i).copied().unwrap_or(true) {
+                            format!("MongoDB replace_one (upsert) failed: {detail}")
                         } else {
-                            format!("MongoDB delete_one failed: {e}")
-                        },
-                    ));
+                            format!("MongoDB delete_one failed: {detail}")
+                        }
+                    };
+                    refused.push((index, text(index, &e.to_string())));
+                    for (i, msg) in all.iter().filter(|(i, _)| *i != index) {
+                        refused.push((*i, text(*i, msg)));
+                    }
+                    refused.sort_by_key(|(i, _)| *i);
+                    None
                 }
                 Err((BulkFailure::Command(e), _)) => {
                     return Err(FaucetError::Sink(format!("MongoDB bulk_write failed: {e}")));
@@ -1191,11 +1333,21 @@ impl MongoDriver {
             Some(ops)
         };
         if let Some(ops) = ops {
-            self.apply_ops_one_by_one(ops).await?;
+            for (i, r) in self.apply_ops_one_by_one(ops).await.into_iter().enumerate() {
+                if let Err(e) = r {
+                    refused.push((
+                        i,
+                        match e {
+                            FaucetError::Sink(m) => m,
+                            other => other.to_string(),
+                        },
+                    ));
+                }
+            }
         }
 
         tracing::info!(
-            applied,
+            applied = total - refused.len(),
             upserts = plan.upserts.len(),
             deletes = plan.deletes.len(),
             database = %self.config.database,
@@ -1203,12 +1355,15 @@ impl MongoDriver {
             "MongoDB upsert/delete write complete"
         );
 
-        Ok(applied)
+        Ok(PlanOutcome {
+            applied: total - refused.len(),
+            refused,
+        })
     }
 
     /// One `replace_one(upsert)` / `delete_one` per planned op, up to
     /// [`APPLY_CONCURRENCY`] at a time.
-    async fn apply_ops_one_by_one(&self, ops: Vec<PlannedOp>) -> Result<(), FaucetError> {
+    async fn apply_ops_one_by_one(&self, ops: Vec<PlannedOp>) -> Vec<Result<(), FaucetError>> {
         let collection = self
             .client
             .database(&self.config.database)
@@ -1234,12 +1389,9 @@ impl MongoDriver {
                 }
             }
         }))
-        .buffer_unordered(APPLY_CONCURRENCY)
+        .buffered(APPLY_CONCURRENCY)
         .collect::<Vec<Result<(), FaucetError>>>()
         .await
-        .into_iter()
-        .collect::<Result<Vec<()>, FaucetError>>()?;
-        Ok(())
     }
 
     /// Convert a planned page ([`faucet_core::WritePlan`]) into pre-converted
@@ -1409,7 +1561,7 @@ impl MongoDriver {
                 let n = ops.len();
                 match self.bulk_apply(ops, true, Some(&mut *session)).await {
                     Ok(()) => {}
-                    Err((BulkFailure::Op(index, e), upserts)) => {
+                    Err((BulkFailure::Op(index, e, _), upserts)) => {
                         return Err(classify_transaction_error(
                             if upserts.get(index).copied().unwrap_or(true) {
                                 "MongoDB replace_one (exactly-once upsert) failed"
@@ -1860,11 +2012,26 @@ impl MongoDriver {
         }
 
         let failed = faucet_core::key_failures(records, &self.config.write);
-        calls
-            .call_once("write_batch_partial", self.apply_runs(records))
+        let refused = calls
+            .call_once("write_batch_partial", self.apply_runs_partial(records))
             .await?;
 
         let mut outcomes: Vec<faucet_core::RowOutcome> = records.iter().map(|_| Ok(())).collect();
+        // Rows whose key a refused op addressed fail with that op's message;
+        // rows coalesced into the op share its outcome.
+        if !refused.is_empty() {
+            let key = &self.config.write.key;
+            for (i, rec) in records.iter().enumerate() {
+                if let Some(k) = faucet_core::write_mode::record_key(rec, key)
+                    && let Some(msg) = refused.get(&typed_key_id(&k))
+                {
+                    outcomes[i] = Err(FaucetError::Sink(format!(
+                        "mongodb {}: {msg}",
+                        self.config.write.write_mode.as_str()
+                    )));
+                }
+            }
+        }
         for (idx, msg) in &failed {
             outcomes[*idx] = Err(FaucetError::Sink(format!(
                 "mongodb {}: {msg}",
@@ -1927,9 +2094,11 @@ impl MongoDriver {
                         // Ordered runs: keys a collection collation may equate
                         // apply in page order (R59/R60).
                         let mut ops = Vec::new();
-                        for plan in
-                            faucet_core::write_mode::plan_writes_runs(records, &self.config.write)
-                        {
+                        for plan in faucet_core::write_mode::plan_writes_runs_with(
+                            records,
+                            &self.config.write,
+                            mongo_fold,
+                        ) {
                             ops.extend(self.build_plan_ops(&plan)?);
                         }
                         PreparedWrite::Planned(ops)
@@ -2117,7 +2286,7 @@ mod tests {
         let single: mongodb::error::Error =
             ErrorKind::Write(WriteFailure::WriteError(write_error(11000, "dup key"))).into();
         match classify_bulk_error(ErrorKind::BulkWrite(bulk).into()) {
-            BulkFailure::Op(index, e) => {
+            BulkFailure::Op(index, e, _) => {
                 assert_eq!(index, 2);
                 assert_eq!(e.to_string(), single.to_string());
             }
