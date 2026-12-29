@@ -307,7 +307,16 @@ pub async fn admit(
     if gates.policy {
         refuse_while_unavailable(state)?;
     }
-    let mut loaded = load(state, principal, sub).await?;
+    let loaded = load(state, principal, sub).await?;
+    admit_loaded(state, principal, loaded, gates).await
+}
+
+async fn admit_loaded(
+    state: &ServerState,
+    principal: &Principal,
+    mut loaded: LoadedSubmission,
+    gates: Gates,
+) -> Result<Admitted, ServeError> {
     if gates.policy {
         // A refusal is the run's tenant's, whoever submitted it.
         let mut actor = principal.actor();
@@ -1045,6 +1054,7 @@ async fn persist_local_cancel(state: &ServerState, id: &str) {
 fn cli_to_serve(e: crate::error::CliError) -> ServeError {
     match e {
         crate::error::CliError::Config(m) => ServeError::BadConfig(m),
+        crate::error::CliError::LeaseHeld(m) => ServeError::Conflict(m),
         other => ServeError::Internal(other.to_string()),
     }
 }
@@ -1182,22 +1192,46 @@ pub async fn doctor(
 
 // ── Writing operations ───────────────────────────────────────────────────────
 
-/// Verify a config's destination against its source by content (#701); with
-/// `repair` (and not `dry_run`), every writing gate runs first and the
-/// repair writes through the sink. Audited as `verify`.
+fn original_pipeline_namespace(loaded: &LoadedSubmission) -> String {
+    loaded
+        .tenant
+        .as_ref()
+        .map(|t| t.state_scope())
+        .unwrap_or_default()
+        .prefix(loaded.cfg.name.as_deref().unwrap_or("serve"))
+}
+
+/// Verify a config's destination against its source by content (#701); a
+/// writing repair passes the writing gates and is audited as `verify`.
 pub async fn verify(
     state: &ServerState,
     principal: &Principal,
     req: crate::serve::handlers::verify::VerifyRequest,
 ) -> Result<Value, ServeError> {
-    let writes = req.repair && !req.dry_run;
-    if writes {
+    let requested_write = req.repair && !req.dry_run;
+    if requested_write {
         runner::refuse_unapproved_write(state, "verify repair")?;
     }
-    let admitted = admit(
+    let loaded = load(
         state,
         principal,
         Submission::new(&req.config, req.config_format.into()),
+    )
+    .await?;
+    let mut spec = loaded.cfg.verify.clone().unwrap_or_default();
+    if let Some(n) = req.max_differences {
+        spec.max_differences = n;
+    }
+    let writes = (req.repair || spec.repair) && !req.dry_run;
+    if writes && !requested_write {
+        runner::refuse_unapproved_write(state, "verify repair")?;
+    }
+    let Admitted {
+        loaded, admission, ..
+    } = admit_loaded(
+        state,
+        principal,
+        loaded,
         if writes {
             Gates::writing()
         } else {
@@ -1205,17 +1239,9 @@ pub async fn verify(
         },
     )
     .await?;
-    let loaded = &admitted.loaded;
     let permit = runner::inline_permit(state)?;
     let auth = loaded.auth_catalog().map_err(cli_to_serve)?;
-    let pipeline_name = crate::exec_metrics::pipeline_label(
-        loaded.tenant.as_deref().map(|t| t.values.id.as_str()),
-        loaded.cfg.name.as_deref().unwrap_or("verify"),
-    );
-    let mut spec = loaded.cfg.verify.clone().unwrap_or_default();
-    if let Some(n) = req.max_differences {
-        spec.max_differences = n;
-    }
+    let pipeline_name = original_pipeline_namespace(&loaded);
     let (run_as, cfg) = (principal.clone(), loaded.cfg.clone());
     let inputs = crate::verify::VerifyInputs {
         row: req.row,
@@ -1231,7 +1257,7 @@ pub async fn verify(
     // audit record is written with it, whatever the outcome.
     let (audit_state, actor) = (state.clone(), principal.actor());
     let outcome = detached(None, async move {
-        let _permit = permit;
+        let (_permit, _admission) = (permit, admission);
         let outcome = caught("verify", super::local::verify(&run_as, &cfg, &spec, inputs)).await;
         match &outcome {
             Ok(o) => {
@@ -1387,12 +1413,7 @@ pub async fn rollback(
     let auth = loaded
         .auth_catalog()
         .map_err(|e| ServeError::BadConfig(e.to_string()))?;
-    let pipeline_name = loaded
-        .tenant
-        .as_ref()
-        .map(|t| t.state_scope())
-        .unwrap_or_default()
-        .prefix(loaded.cfg.name.as_deref().unwrap_or("serve"));
+    let pipeline_name = original_pipeline_namespace(loaded);
     let inputs = crate::rollback::RollbackInputs {
         run_id: invocation_id,
         row: req.row,
@@ -1521,11 +1542,7 @@ pub async fn replay_dlq(
     } = admitted;
     let permit = runner::inline_permit(state)?;
     let auth = loaded.auth_catalog().map_err(cli_to_serve)?;
-    let pipeline_name = loaded
-        .cfg
-        .name
-        .clone()
-        .unwrap_or_else(|| "dlq-replay".to_string());
+    let pipeline_name = original_pipeline_namespace(&loaded);
     let id = req
         .id
         .clone()

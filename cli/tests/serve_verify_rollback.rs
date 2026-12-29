@@ -535,6 +535,188 @@ async fn rollback_finds_a_run_whose_config_has_no_name() {
     assert_eq!(count(&dst, "SELECT count(*) FROM dst").await, 0);
 }
 
+fn inline_router(dir: &std::path::Path, require_approval: Vec<String>) -> axum::Router {
+    use faucet_cli::serve::{self, history::memory::MemoryHistory, state::ServerState};
+    let auth_path = dir.join("auth.yaml");
+    std::fs::write(&auth_path, AUTH_CONFIG).unwrap();
+    let mut args = serve_args(0, auth_path);
+    args.require_approval = require_approval;
+    let config = serve::ServeConfig::from_args(args).unwrap();
+    let state = ServerState::new(
+        &config,
+        None,
+        Default::default(),
+        std::sync::Arc::new(MemoryHistory::new(config.idempotency_retention)),
+        serve::logs::LogHub::new(),
+        None,
+        #[cfg(feature = "triggers")]
+        serve::triggers::health::TriggersHandle::empty(),
+    );
+    serve::server::build_router(state, &config, &Default::default())
+}
+
+async fn post_inline(app: &axum::Router, route: &str, token: &str, body: Value) -> (u16, Value) {
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt as _;
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(route)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+    (status, body)
+}
+
+#[tokio::test]
+async fn config_driven_verify_repair_obeys_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = format!("sqlite://{}?mode=rwc", dir.path().join("src.db").display());
+    let dst = format!("sqlite://{}?mode=rwc", dir.path().join("dst.db").display());
+    exec(&src, "CREATE TABLE src (id INTEGER PRIMARY KEY, name TEXT)").await;
+    exec(&src, "INSERT INTO src VALUES (1, 'one')").await;
+    exec(&dst, "CREATE TABLE dst (id INTEGER PRIMARY KEY, name TEXT)").await;
+    let state = dir.path().join("state");
+    let cfg = config_yaml(&src, &dst, &state, "verify: { repair: true }");
+    let app = inline_router(dir.path(), vec!["run".into()]);
+    let verify = |config: &str, dry_run| {
+        post_inline(
+            &app,
+            "/v1/verify",
+            "op-tok",
+            json!({ "config": config, "dry_run": dry_run }),
+        )
+    };
+    let (status, denied) = verify(&cfg, false).await;
+    assert_eq!(status, 403, "{denied}");
+    assert!(
+        denied
+            .to_string()
+            .contains("requires an approved change request"),
+        "{denied}"
+    );
+
+    let readonly = cfg.replace("repair: true", "repair: false");
+    for (cfg, dry_run) in [(&readonly, false), (&cfg, true)] {
+        let (status, report) = verify(cfg, dry_run).await;
+        assert_eq!(status, 200, "{report}");
+        assert_eq!(
+            report["differences"].as_array().unwrap().len(),
+            1,
+            "{report}"
+        );
+    }
+    assert_eq!(count(&dst, "SELECT count(*) FROM dst").await, 0);
+}
+
+#[tokio::test]
+async fn unnamed_verify_and_dlq_replay_share_the_original_server_lease() {
+    test_server_derived_write_lease(None).await;
+}
+
+#[cfg(feature = "tenants")]
+#[tokio::test]
+async fn tenant_dlq_replay_shares_its_original_server_lease() {
+    test_server_derived_write_lease(Some("acme")).await;
+}
+
+async fn test_server_derived_write_lease(tenant: Option<&str>) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = format!("sqlite://{}?mode=rwc", dir.path().join("src.db").display());
+    let dst = format!("sqlite://{}?mode=rwc", dir.path().join("dst.db").display());
+    exec(&src, "CREATE TABLE src (id INTEGER PRIMARY KEY, name TEXT)").await;
+    exec(&src, "INSERT INTO src VALUES (1, 'one')").await;
+    exec(&dst, "CREATE TABLE dst (id INTEGER PRIMARY KEY, name TEXT)").await;
+    let state = dir.path().join("state");
+    let dlq = dir.path().join("replay.jsonl");
+    std::fs::write(
+        &dlq,
+        format!(
+            "{}\n",
+            faucet_core::build_envelope(
+                &json!({"id": 1, "name": "one"}),
+                &faucet_core::FaucetError::Sink("test fixture".into()),
+                faucet_core::DlqReason::Partial,
+                "sqlite",
+                "mirror",
+                "row-0",
+                0,
+            )
+        ),
+    )
+    .unwrap();
+    let mut cfg = config_yaml(&src, &dst, &state, "");
+    let scope = if let Some(tenant) = tenant {
+        format!("{tenant}::mirror::row-0")
+    } else {
+        cfg = cfg.replace("name: mirror\n", "");
+        "serve::row-0".into()
+    };
+    let app = inline_router(dir.path(), Vec::new());
+    if let Some(tenant) = tenant {
+        let (status, created) =
+            post_inline(&app, "/v1/tenants", "admin-tok", json!({ "id": tenant })).await;
+        assert_eq!(status, 201, "{created}");
+    }
+    let held = faucet_cli::pipeline_state::lease::try_acquire(
+        std::sync::Arc::new(faucet_core::FileStateStore::new(&state)),
+        &scope,
+        "active-run",
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let verify = |dry_run| {
+        post_inline(
+            &app,
+            "/v1/verify",
+            "op-tok",
+            json!({ "config": cfg, "repair": true, "dry_run": dry_run }),
+        )
+    };
+    let replay = |dry_run| {
+        post_inline(
+            &app,
+            "/v1/dlq/replay",
+            "op-tok",
+            json!({ "config": cfg, "from": dlq, "tenant": tenant, "dry_run": dry_run }),
+        )
+    };
+    if tenant.is_none() {
+        let (status, report) = verify(true).await;
+        assert_eq!(status, 200, "{report}");
+        let (status, blocked) = verify(false).await;
+        assert_eq!(status, 409, "{blocked}");
+        let msg = blocked.to_string();
+        assert!(msg.contains(&scope) && msg.contains("active-run"), "{msg}");
+    }
+    let (status, preview) = replay(true).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["candidates"], 1, "{preview}");
+    let (status, blocked) = replay(false).await;
+    assert_eq!(status, 409, "{blocked}");
+    let msg = blocked.to_string();
+    assert!(msg.contains(&scope) && msg.contains("active-run"), "{msg}");
+    assert_eq!(count(&dst, "SELECT count(*) FROM dst").await, 0);
+
+    held.release().await;
+    let (status, report) = replay(false).await;
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["records_written"], 1, "{report}");
+    assert_eq!(count(&dst, "SELECT count(*) FROM dst").await, 1);
+}
+
 /// In cluster mode the run's config is stored with it, so rollback needs no
 /// `config` in the request: it loads the stored body as the run was executed.
 #[cfg(feature = "serve-history-sqlite")]
