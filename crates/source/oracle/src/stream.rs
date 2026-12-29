@@ -81,7 +81,7 @@ fn run_query(
         return Err(cancelled());
     }
     let conn = std::sync::Arc::new(checkout(&job.pool, Side::Source, job.timeout)?);
-    *handle.conn.lock().expect("run handle") = Some(conn.clone());
+    handle.slot.lock().expect("run handle").conn = Some(conn.clone());
     // The connection leaves the handle (under its lock, so a concurrent break
     // has finished) before it returns to the pool: a reused session never
     // receives a stray break.
@@ -135,17 +135,48 @@ fn cancelled() -> FaucetError {
 #[derive(Default)]
 struct RunHandle {
     stop: std::sync::atomic::AtomicBool,
-    conn: Mutex<Option<std::sync::Arc<faucet_common_oracle::oracle::Connection>>>,
+    slot: Mutex<Slot>,
+}
+
+/// The session a run holds and whether a statement is executing on it. A break
+/// is sent only while `executing`, under the lock, so none can reach a session
+/// that has no active call or has gone back to the pool.
+#[derive(Default)]
+struct Slot {
+    conn: Option<std::sync::Arc<faucet_common_oracle::oracle::Connection>>,
+    executing: bool,
 }
 
 impl RunHandle {
     fn cancel(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(conn) = self.conn.lock().expect("run handle").as_ref()
+        let slot = self.slot.lock().expect("run handle");
+        if slot.executing
+            && let Some(conn) = slot.conn.as_ref()
             && let Err(e) = conn.break_execution()
         {
             tracing::debug!(error = %e, "oracle: break_execution failed");
         }
+    }
+
+    /// Mark a statement as executing, unless the run was cancelled first (the
+    /// check and the flag share the lock `cancel` takes).
+    fn begin_execution(&self) -> Result<Executing<'_>, FaucetError> {
+        let mut slot = self.slot.lock().expect("run handle");
+        if self.stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(cancelled());
+        }
+        slot.executing = true;
+        Ok(Executing(self))
+    }
+}
+
+/// Ends the executing window (under the lock) when the statement is done.
+struct Executing<'a>(&'a RunHandle);
+
+impl Drop for Executing<'_> {
+    fn drop(&mut self) {
+        self.0.slot.lock().expect("run handle").executing = false;
     }
 }
 
@@ -162,7 +193,9 @@ struct ReleaseConn<'a>(&'a RunHandle);
 
 impl Drop for ReleaseConn<'_> {
     fn drop(&mut self) {
-        self.0.conn.lock().expect("run handle").take();
+        let mut slot = self.0.slot.lock().expect("run handle");
+        slot.executing = false;
+        slot.conn.take();
     }
 }
 
@@ -213,6 +246,9 @@ fn run_query_on(
         .iter()
         .map(|(n, b)| (n.as_str(), as_tosql(b)))
         .collect();
+    // Cancel can break the statement only from here on; one that arrived while
+    // the session was being checked out stops the run before it executes.
+    let _executing = handle.begin_execution().map_err(plain)?;
     let rows = stmt.query_named(&named).map_err(|e| {
         let raw = e.to_string();
         classify(query_error(&raw), &raw)
