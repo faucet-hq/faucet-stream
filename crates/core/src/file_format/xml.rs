@@ -491,12 +491,10 @@ fn parse(
                     check_encoding(&decl, encoding)?;
                 }
             }
-            Event::DocType(_) => {
-                if root_seen || std::mem::replace(&mut doctype_seen, true) {
-                    return Err(FaucetError::Source(
-                        "xml: document type must occur once before the document element".into(),
-                    ));
-                }
+            Event::DocType(_) if root_seen || std::mem::replace(&mut doctype_seen, true) => {
+                return Err(FaucetError::Source(
+                    "xml: document type must occur once before the document element".into(),
+                ));
             }
             _ => {}
         }

@@ -723,7 +723,8 @@ sink:\n  type: jsonl\n  config: { path: out.jsonl }\n";
     }
 
     /// A store where a run persists a newer bookmark just before the
-    /// migration writes — the first write only.
+    /// migration writes it — the first write to the bookmark key only (the
+    /// migration's own lease and reservation keys are written as usual).
     struct RunPersistsFirst {
         inner: faucet_core::MemoryStateStore,
         newer: serde_json::Value,
@@ -733,7 +734,7 @@ sink:\n  type: jsonl\n  config: { path: out.jsonl }\n";
     impl RunPersistsFirst {
         async fn race(&self, key: &str) {
             use faucet_core::StateStore as _;
-            if !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if key == "orders::a" && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 self.inner.put(key, &self.newer).await.unwrap();
             }
         }

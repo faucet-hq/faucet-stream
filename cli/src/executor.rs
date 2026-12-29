@@ -1867,7 +1867,11 @@ fn check_handoff_modes(
     let mut parents: Vec<_> = children_of.keys().collect();
     parents.sort();
     for id in parents {
-        let node = &nodes[id];
+        // A parent missing from the node set is reported by the executor's
+        // deadlock guard; nothing hands off from it.
+        let Some(node) = nodes.get(id) else {
+            continue;
+        };
         if !durable_handoff_store(node, opts) {
             continue;
         }
@@ -5628,16 +5632,22 @@ impl CapturingSink {
             .map_or(len, |left| left.load(Ordering::Relaxed).min(len))
     }
 
+    /// Record the leading `take` rows of the page for the children when the
+    /// sink represented them all. When it represented fewer, the rows it
+    /// wrote are known only if it says its skipped rows are the page's last
+    /// ones (an output cap); otherwise children could fan out over a row that
+    /// never landed, so the page fails.
     async fn capture(
         &self,
         records: &[Value],
         take: usize,
         represented: usize,
+        trailing_skips: bool,
     ) -> Result<(), FaucetError> {
         if represented == 0 {
             return Ok(());
         }
-        if represented < take {
+        if represented < take && !trailing_skips {
             return Err(FaucetError::Sink(format!(
                 "fan-out parent sink '{}' reported {represented} of {take} rows without identifying them",
                 self.inner.connector_name()
@@ -5646,10 +5656,26 @@ impl CapturingSink {
         self.captured.lock().await.extend(
             records
                 .iter()
-                .take(take)
+                .take(take.min(represented))
                 .map(|record| project_record(record, &self.projection)),
         );
         Ok(())
+    }
+
+    /// [`Self::capture`] for a sink's [`WriteReport`](faucet_core::WriteReport).
+    async fn capture_report(
+        &self,
+        records: &[Value],
+        take: usize,
+        report: &faucet_core::WriteReport,
+    ) -> Result<(), FaucetError> {
+        self.capture(
+            records,
+            take,
+            report.accepted.saturating_add(report.coalesced),
+            report.skips_are_trailing(),
+        )
+        .await
     }
 
     fn wrap(
@@ -5689,12 +5715,7 @@ impl Sink for CapturingSink {
         let take = self.within_cap(records.len());
         self.admit(take).await?;
         let report = self.inner.write_batch_reported(records).await?;
-        self.capture(
-            records,
-            take,
-            report.accepted.saturating_add(report.coalesced),
-        )
-        .await?;
+        self.capture_report(records, take, &report).await?;
         Ok(report)
     }
 
@@ -5705,12 +5726,7 @@ impl Sink for CapturingSink {
         let take = self.within_cap(page.len());
         self.admit(take).await?;
         let report = self.inner.write_governed(page).await?;
-        self.capture(
-            page.records(),
-            take,
-            report.accepted.saturating_add(report.coalesced),
-        )
-        .await?;
+        self.capture_report(page.records(), take, &report).await?;
         Ok(report)
     }
 
@@ -5718,7 +5734,7 @@ impl Sink for CapturingSink {
         let take = self.within_cap(records.len());
         self.admit(take).await?;
         let written = self.inner.write_batch(records).await?;
-        self.capture(records, take, written).await?;
+        self.capture(records, take, written, false).await?;
         Ok(written)
     }
     // The per-row path: only rows the inner sink accepted are captured for
@@ -5754,7 +5770,7 @@ impl Sink for CapturingSink {
             .inner
             .write_batch_idempotent(records, scope, token)
             .await?;
-        self.capture(records, take, written).await?;
+        self.capture(records, take, written, false).await?;
         Ok(written)
     }
     #[allow(deprecated)] // drives the 1.x lifecycle hook until faucet-core 2.0 (RFC 0014)
@@ -5770,12 +5786,7 @@ impl Sink for CapturingSink {
             .inner
             .write_batch_idempotent_reported(records, scope, token)
             .await?;
-        self.capture(
-            records,
-            take,
-            report.accepted.saturating_add(report.coalesced),
-        )
-        .await?;
+        self.capture_report(records, take, &report).await?;
         Ok(report)
     }
 }
@@ -9348,6 +9359,38 @@ matrix:
             .unwrap();
         assert_eq!(n, 1);
         assert_eq!(*captured.lock().await, vec![json!({"id": 7})]);
+    }
+
+    /// A sink that says its skipped rows are the page's last ones (an output
+    /// cap) fans out over exactly the leading rows it wrote.
+    #[tokio::test]
+    async fn fan_out_captures_the_leading_rows_of_a_trailing_skip() {
+        struct Capped;
+        #[async_trait]
+        impl Sink for Capped {
+            async fn write_batch(&self, _: &[Value]) -> Result<usize, FaucetError> {
+                Ok(1)
+            }
+            async fn write_batch_reported(
+                &self,
+                _: &[Value],
+            ) -> Result<faucet_core::WriteReport, FaucetError> {
+                Ok(faucet_core::WriteReport::accepted(1)
+                    .with_skipped(1)
+                    .with_trailing_skips())
+            }
+        }
+
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let sink = CapturingSink::wrap(
+            Box::new(Capped),
+            Arc::clone(&held),
+            Arc::new(Projection::Full),
+        );
+        let page = [json!({"id": "written"}), json!({"id": "past-cap"})];
+        let report = sink.write_batch_reported(&page).await.unwrap();
+        assert_eq!(report.accepted, 1);
+        assert_eq!(*held.lock().await, vec![json!({"id": "written"})]);
     }
 
     #[tokio::test]

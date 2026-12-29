@@ -379,6 +379,8 @@ pub(crate) async fn read_strict(
     store
         .get(&lease_key(base))
         .await?
+        // `null` is a lease released on a store without compare-and-delete.
+        .filter(|raw| !raw.is_null())
         .map(|raw| {
             RunLease::from_value(raw).ok_or_else(|| {
                 faucet_core::FaucetError::State(format!("lease for '{base}' is unreadable"))
@@ -464,7 +466,9 @@ async fn try_acquire_every(
             }
         };
         let held = current.clone().and_then(RunLease::from_value);
-        if current.is_some() && held.is_none() {
+        // A store without compare-and-delete releases a lease by writing
+        // `null` over it: that is a free lease, not an unreadable one.
+        if current.as_ref().is_some_and(|raw| !raw.is_null()) && held.is_none() {
             tracing::warn!(key, "run lease is unreadable");
             return Ok(None);
         }
@@ -851,6 +855,56 @@ mod tests {
             .unwrap();
         release_lease(&store, &key, &lease).await;
         assert!(store.get(&key).await.unwrap().is_none());
+    }
+
+    /// A store with compare-and-put but no compare-and-delete releases a
+    /// lease by writing `null`; the next run takes the lease rather than
+    /// reading the `null` as an unreadable lease.
+    #[tokio::test]
+    async fn a_lease_released_as_null_is_free_again() {
+        struct NoCompareDelete(MemoryStateStore);
+
+        #[faucet_core::async_trait]
+        impl StateStore for NoCompareDelete {
+            async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+                self.0.get(key).await
+            }
+            async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+                self.0.put(key, value).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+                self.0.delete(key).await
+            }
+            fn supports_compare_and_put(&self) -> bool {
+                true
+            }
+            async fn compare_and_put(
+                &self,
+                key: &str,
+                expected: Option<&Value>,
+                value: &Value,
+            ) -> Result<bool, FaucetError> {
+                self.0.compare_and_put(key, expected, value).await
+            }
+        }
+
+        let store: Arc<dyn StateStore> = Arc::new(NoCompareDelete(MemoryStateStore::new()));
+        let first = acquire(Arc::clone(&store), "p::r", "run-1").await.unwrap();
+        first.release().await;
+        assert_eq!(
+            store.get(&lease_key("p::r")).await.unwrap(),
+            Some(Value::Null)
+        );
+        assert!(read_strict(store.as_ref(), "p::r").await.unwrap().is_none());
+        let second = try_acquire(Arc::clone(&store), "p::r", "run-2", false)
+            .await
+            .unwrap()
+            .expect("a released lease is free");
+        assert_eq!(
+            read(store.as_ref(), "p::r").await.unwrap().unwrap().run_id,
+            "run-2"
+        );
+        second.release().await;
     }
 
     #[tokio::test]

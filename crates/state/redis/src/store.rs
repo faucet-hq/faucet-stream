@@ -184,10 +184,13 @@ impl RedisStateStore {
             if let Some(value) = replacement {
                 call.arg(value);
             }
+            let operation = if replacement.is_some() {
+                "compare-and-set"
+            } else {
+                "compare-and-delete"
+            };
             let swapped: i64 = call.invoke_async(&mut conn).await.map_err(|e| {
-                FaucetError::State(format!(
-                    "Redis conditional state update for key '{key}' failed: {e}"
-                ))
+                FaucetError::State(format!("Redis {operation} for key '{key}' failed: {e}"))
             })?;
             if swapped == 1 {
                 return Ok(true);

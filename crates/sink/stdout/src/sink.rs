@@ -187,8 +187,14 @@ impl SinkDriver for StdoutDriver {
         let (n, failed) = self.write_records(records, policy).await?;
         let skipped = records.len().saturating_sub(n + failed.len());
         Ok(
-            PageWrite::reported(faucet_core::WriteReport::accepted(n).with_skipped(skipped))
-                .with_failures(failed),
+            // Writing stops at the cap or the closed pipe, so the skipped rows
+            // are always the page's last ones.
+            PageWrite::reported(
+                faucet_core::WriteReport::accepted(n)
+                    .with_skipped(skipped)
+                    .with_trailing_skips(),
+            )
+            .with_failures(failed),
         )
     }
 
@@ -538,6 +544,20 @@ mod tests {
         let n2 = sink.write_batch(&[json!({"id": 4})]).await.unwrap();
         assert_eq!(n2, 0);
         assert_eq!(capture.as_str().lines().count(), 2);
+    }
+
+    /// The rows past the cap are the page's last ones, and the report says so,
+    /// so a caller can tell which rows were written.
+    #[tokio::test]
+    async fn rows_past_the_cap_are_reported_as_trailing_skips() {
+        let (sink, _capture) = sink_with(StdoutSinkConfig::new().max_records(2));
+        let report = sink
+            .write_batch_reported(&[json!({"id": 1}), json!({"id": 2}), json!({"id": 3})])
+            .await
+            .unwrap();
+        assert_eq!(report.accepted, 2);
+        assert_eq!(report.skipped, 1);
+        assert!(report.skips_are_trailing());
     }
 
     #[tokio::test]
