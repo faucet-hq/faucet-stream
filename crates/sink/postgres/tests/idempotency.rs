@@ -314,3 +314,33 @@ async fn check_passes_against_live_server_and_metadata_methods() {
     // A Value::Null record contributes nothing under JSONB unnest semantics but
     // the call still succeeds; assert the empty fast-path explicitly above.
 }
+
+/// R321: the watermark key is qualified by destination; a legacy row under the
+/// bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_watermark_is_adopted_refused_or_ignored() {
+    let (_container, url) = start_postgres().await;
+    create_jsonb_table(&url).await;
+    let sink = PostgresSink::new(PostgresSinkConfig::new(&url, "events").with_batch_size(0))
+        .await
+        .expect("sink new");
+    // Creates the watermark table.
+    sink.last_committed_token("warm").await.expect("warm");
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let url = url.clone();
+        async move {
+            let pool = sqlx::PgPool::connect(&url).await.expect("pool connect");
+            let sql = format!(
+                "INSERT INTO \"{COMMIT_TOKEN_TABLE}\" (\"{COMMIT_TOKEN_SCOPE_COL}\", \"{COMMIT_TOKEN_TOKEN_COL}\") VALUES ($1, $2)"
+            );
+            sqlx::query(&sql)
+                .bind(scope)
+                .bind(token)
+                .execute(&pool)
+                .await
+                .expect("seed legacy token");
+            pool.close().await;
+        }
+    })
+    .await;
+}

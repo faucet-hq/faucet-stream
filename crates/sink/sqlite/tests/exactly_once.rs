@@ -128,3 +128,51 @@ async fn crash_between_write_and_bookmark_yields_no_duplicates() {
         "id=2 written once"
     );
 }
+
+/// R321: the watermark key is qualified by destination; a legacy row under the
+/// bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test]
+#[allow(deprecated)] // drives the 1.x lifecycle hooks directly (RFC 0014)
+async fn legacy_watermark_is_adopted_refused_or_ignored() {
+    use faucet_core::Sink;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy.db");
+    let url = format!("sqlite://{}", db.display());
+    {
+        let pool = sqlx::SqlitePool::connect(&format!("{url}?mode=rwc"))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE events (data TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let cfg = SqliteSinkConfig {
+        allow_suppressed_inserts: false,
+        column_mapping: SqliteColumnMapping::Json {
+            column: "data".into(),
+        },
+        ..SqliteSinkConfig::new(&url, "events")
+    };
+    let sink = SqliteSink::new(cfg).await.unwrap();
+    // Creates the watermark table.
+    sink.last_committed_token("warm").await.unwrap();
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let url = format!("{url}?mode=rwc");
+        async move {
+            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+            sqlx::query(&format!(
+                "INSERT INTO {} ({}, {}) VALUES (?, ?)",
+                faucet_core::idempotency::COMMIT_TOKEN_TABLE,
+                faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
+                faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL
+            ))
+            .bind(scope)
+            .bind(token)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    })
+    .await;
+}
