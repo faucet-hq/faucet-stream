@@ -200,8 +200,8 @@ impl ProjectionAcc {
         self.records += records.len();
         for rec in records {
             let matches = match &self.path {
-                None => vec![rec.clone()],
-                Some(p) => faucet_core::util::extract_records(rec, Some(p)).unwrap_or_default(),
+                None => vec![rec],
+                Some(p) => faucet_core::util::query_records(rec, p).unwrap_or_default(),
             };
             let mut any = false;
             for v in matches {
@@ -209,16 +209,22 @@ impl ProjectionAcc {
                     continue;
                 }
                 any = true;
-                let key = faucet_core::util::canonical_json(&v);
+                let bytes = value_bytes(v);
+                if limit != usize::MAX && bytes > MAX_DISCOVERY_BYTES {
+                    return Err(crate::error::CliError::Config(format!(
+                        "fan_out discovery value exceeds the {MAX_DISCOVERY_BYTES}-byte limit"
+                    )));
+                }
+                let key = faucet_core::util::canonical_json(v);
                 if !self.seen.contains(&key) {
                     if self.out.len() >= limit {
                         return Err(crate::error::CliError::Config(format!(
                             "fan_out discovery exceeds the {limit}-value limit"
                         )));
                     }
-                    reserve(value_bytes(&v).saturating_add(key.len()))?;
+                    reserve(bytes.saturating_add(key.len()))?;
                     self.seen.insert(key);
-                    self.out.push(v);
+                    self.out.push(v.clone());
                 }
             }
             if !any {
@@ -636,6 +642,18 @@ mod tests {
             .unwrap();
         assert!(projection.try_push(&[json!(2)], 1, |_| Ok(())).is_err());
         assert_eq!(projection.finish().values, vec![json!(1)]);
+    }
+
+    #[test]
+    fn projection_stops_before_retaining_an_over_budget_match() {
+        let mut projection = ProjectionAcc::new("$.values[*]");
+        let input = [json!({"values": ["first", "second", "third"]})];
+        let mut remaining = value_bytes(&json!("first")) + json!("first").to_string().len();
+        let error = projection.try_push(&input, 10, |bytes| {
+            reserve_context_bytes(&mut remaining, bytes)
+        });
+        assert!(error.is_err());
+        assert_eq!(projection.finish().values, vec![json!("first")]);
     }
 
     #[test]

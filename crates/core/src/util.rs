@@ -68,17 +68,18 @@ pub fn quote_ident(name: &str) -> String {
 ///   individual records, objects/scalars are returned as a single-element vec.
 pub fn extract_records(body: &Value, path: Option<&str>) -> Result<Vec<Value>, FaucetError> {
     match path {
-        Some(p) => {
-            let results = body
-                .query(p)
-                .map_err(|e| FaucetError::JsonPath(format!("invalid JSONPath '{p}': {e}")))?;
-            Ok(results.into_iter().cloned().collect())
-        }
+        Some(p) => Ok(query_records(body, p)?.into_iter().cloned().collect()),
         None => match body {
             Value::Array(arr) => Ok(arr.clone()),
             other => Ok(vec![other.clone()]),
         },
     }
+}
+
+/// Query a JSONPath and borrow its matches from the input.
+pub fn query_records<'a>(body: &'a Value, path: &str) -> Result<Vec<&'a Value>, FaucetError> {
+    body.query(path)
+        .map_err(|e| FaucetError::JsonPath(format!("invalid JSONPath '{path}': {e}")))
 }
 
 /// [`extract_records`] over an owned body: a plain path (`$.a.b`, `$.a.b[*]`)

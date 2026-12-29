@@ -1104,3 +1104,6 @@ stripe buffers before the output is checked.
 ## License
 
 Licensed under either of [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT license](https://opensource.org/licenses/MIT) at your option.
+
+`util::query_records` borrows JSONPath matches from the input so callers can
+apply limits before copying selected records.
