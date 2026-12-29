@@ -124,7 +124,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # stage then installs it when the binary has an Oracle connector. Instant
 # Client is redistributable under the Oracle Free Use Terms and Conditions
 # license.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS oracle-client
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS oracle-client
 ARG TARGETARCH
 ARG ORACLE_CLIENT
 ARG SOURCES
@@ -169,7 +169,7 @@ RUN set -eu; \
     rm -rf /tmp/ic /tmp/ic.zip /var/lib/apt/lists/*
 
 ########################  runtime  ########################
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 LABEL org.opencontainers.image.title="faucet-stream" \
       org.opencontainers.image.description="Config-driven data-movement platform (faucet CLI + serve control plane)" \
