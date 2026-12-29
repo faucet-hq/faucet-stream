@@ -12,6 +12,11 @@ use wiremock::matchers::{body_string_contains, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SCOPE: &str = "pipeline::row1";
+
+/// The watermark row key: the scope qualified by the destination (R321).
+fn token_key(sink: &SnowflakeSink) -> String {
+    faucet_core::idempotency::token_store_scope(SCOPE, Some(&faucet_core::Sink::dataset_uri(sink)))
+}
 const TOKEN: &str = "00000000000000000007";
 
 fn make_records(n: usize) -> Vec<Value> {
@@ -102,7 +107,8 @@ async fn write_batch_idempotent_sends_one_atomic_multi_statement_transaction() {
         "sql: {tx_sql}"
     );
     assert!(tx_sql.contains(&format!(
-        "SELECT '{SCOPE}' AS \"scope\", '{TOKEN}' AS \"token\""
+        "SELECT '{}' AS \"scope\", '{TOKEN}' AS \"token\"",
+        token_key(&sink)
     )));
 }
 
@@ -206,7 +212,8 @@ async fn empty_page_still_commits_the_token() {
     assert_eq!(tx["parameters"]["MULTI_STATEMENT_COUNT"], "5");
     assert!(tx.get("bindings").is_none(), "body: {tx}");
     assert!(tx_sql.contains(&format!(
-        "SELECT '{SCOPE}' AS \"scope\", '{TOKEN}' AS \"token\""
+        "SELECT '{}' AS \"scope\", '{TOKEN}' AS \"token\"",
+        token_key(&sink)
     )));
 }
 
@@ -245,7 +252,7 @@ async fn last_committed_token_returns_the_stored_token() {
         "sql: {}",
         select["statement"]
     );
-    assert_eq!(select["bindings"]["1"]["value"], SCOPE);
+    assert_eq!(select["bindings"]["1"]["value"], token_key(&sink).as_str());
 }
 
 #[tokio::test]

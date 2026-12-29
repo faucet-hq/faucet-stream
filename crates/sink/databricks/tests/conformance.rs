@@ -177,6 +177,15 @@ struct Warehouse {
 }
 
 impl Warehouse {
+    /// Store `token` under the bare (unqualified) key `scope`, the way a
+    /// release before destination-qualified watermarks left it.
+    fn seed_token(&self, scope: &str, token: &str) {
+        self.tokens
+            .lock()
+            .unwrap()
+            .insert(scope.to_string(), token.to_string());
+    }
+
     fn len(&self) -> usize {
         self.rows.lock().unwrap().len()
     }
@@ -385,4 +394,23 @@ async fn a_zero_row_overwrite_creates_the_declared_staging() {
         assert!(ddl.contains("`orders__faucet_ovw`"), "{ddl}");
         assert!(ddl.contains("DECIMAL(12,2)"), "{ddl}");
     }
+}
+
+/// R321: the watermark key is qualified by destination; a legacy row under the
+/// bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test]
+async fn legacy_watermark_is_adopted_refused_or_ignored() {
+    let server = MockServer::start().await;
+    let wh = Warehouse::default();
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(wh.clone())
+        .mount(&server)
+        .await;
+    let sink = DatabricksSink::new(config(&server.uri())).unwrap();
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let wh = wh.clone();
+        async move { wh.seed_token(&scope, &token) }
+    })
+    .await;
 }

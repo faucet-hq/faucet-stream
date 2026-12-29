@@ -94,6 +94,17 @@ struct Warehouse {
     tokens: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
 }
 
+impl Warehouse {
+    /// Store `token` under the bare (unqualified) key `scope`, the way a
+    /// release before destination-qualified watermarks left it.
+    fn seed_token(&self, scope: &str, token: &str) {
+        self.tokens
+            .lock()
+            .unwrap()
+            .insert(scope.to_string(), token.to_string());
+    }
+}
+
 const POISON: &str = "__poison__";
 
 fn json_array_len(text: &str) -> usize {
@@ -149,8 +160,11 @@ impl wiremock::Respond for Warehouse {
             *self.rows.lock().unwrap() += n;
         }
         if sql.contains("MERGE INTO") && sql.contains("_faucet_commit_token") {
-            let scope = quoted_before(sql, "AS \"scope\"");
-            let token = quoted_before(sql, "AS \"token\"");
+            // The inline exactly-once statements carry literals; the adoption
+            // `MERGE` binds `?` placeholders.
+            let bound = |n: &str| body["bindings"][n]["value"].as_str().map(str::to_string);
+            let scope = quoted_before(sql, "AS \"scope\"").or_else(|| bound("1"));
+            let token = quoted_before(sql, "AS \"token\"").or_else(|| bound("2"));
             if let (Some(scope), Some(token)) = (scope, token) {
                 self.tokens.lock().unwrap().insert(scope, token);
             }
@@ -289,5 +303,17 @@ async fn conformance_declared_types_create() {
         ],
         || std::future::ready(wh.columns()),
     )
+    .await;
+}
+
+/// R321: the watermark key is qualified by destination; a legacy row under the
+/// bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test]
+async fn legacy_watermark_is_adopted_refused_or_ignored() {
+    let (_server, wh, sink) = warehouse_sink(1000).await;
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let wh = wh.clone();
+        async move { wh.seed_token(&scope, &token) }
+    })
     .await;
 }

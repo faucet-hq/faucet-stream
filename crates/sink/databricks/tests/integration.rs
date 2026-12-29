@@ -440,6 +440,10 @@ async fn exactly_once_append_replaces_by_scope_and_sequence() {
     assert!(w[5].starts_with("MERGE INTO `sales`.`_faucet_commit_token`"));
     let merge_body = wh.bodies().last().unwrap().clone();
     assert_eq!(merge_body["parameters"][1]["value"], json!(token));
+    // The watermark row is keyed by the scope qualified by the destination
+    // (R321); the data predicate above keeps the raw scope.
+    let key = merge_body["parameters"][0]["value"].as_str().unwrap();
+    assert!(key.starts_with("p::r\u{1f}databricks://"), "{key}");
 
     // A replayed page issues the same idempotent statements (no DDL again).
     wh.clear();
