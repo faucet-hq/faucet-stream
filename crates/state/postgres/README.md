@@ -188,7 +188,7 @@ The pipeline reads the bookmark **before** fetching and writes it **only after t
 
 ### Health check
 
-`check()` runs a real upsert → select → delete round-trip on a sentinel key (`__faucet_doctor__`), so `faucet doctor` verifies connectivity, credentials, table existence, and read/write permissions through the actual code path — and leaves no residue.
+`check()` runs a real upsert → select → delete round-trip on a sentinel key (`__faucet_doctor__`), so `faucet doctor` verifies connectivity, credentials, table existence, and read/write permissions through the actual code path. The probe attempts cleanup even if readback fails and reports a failed deletion.
 
 ## Feature flags
 

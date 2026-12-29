@@ -209,6 +209,21 @@ async fn verbs_round_trip_on_a_file_store() {
     assert!(doc["keys"]["orders::a"].is_object());
     assert!(doc["keys"]["orders::a::__status__"].is_object());
 
+    for target in ["memory", "{type: memory, config: {}}"] {
+        let error = run(&[
+            "state",
+            "import",
+            &cfgs,
+            &s(&backup),
+            "--to-state",
+            target,
+            "--yes",
+        ])
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("requires a persistent store"));
+    }
+
     let moved = dir.path().join("moved");
     let to = format!("file:{}", s(&moved));
     run(&[
@@ -765,6 +780,11 @@ async fn export_is_verbatim_and_owner_only() {
     .await
     .unwrap();
     let backup = dir.path().join("backup.json");
+    #[cfg(unix)]
+    let mut previous = {
+        std::fs::write(&backup, "previous backup").unwrap();
+        std::fs::File::open(&backup).unwrap()
+    };
     run(&["state", "export", &cfgs, "-o", &s(&backup)])
         .await
         .unwrap();
@@ -772,7 +792,11 @@ async fn export_is_verbatim_and_owner_only() {
     assert!(text.contains("orders-topic-name"), "{text}");
     #[cfg(unix)]
     {
+        use std::io::Read as _;
         use std::os::unix::fs::PermissionsExt as _;
+        let mut original = String::new();
+        previous.read_to_string(&mut original).unwrap();
+        assert_eq!(original, "previous backup");
         let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }

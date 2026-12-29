@@ -2084,9 +2084,8 @@ pub struct StateImportArgs {
     pub config: PathBuf,
     /// The export document (`faucet state export` output).
     pub file: PathBuf,
-    /// Import into this store instead of the config's: `postgres://…`,
-    /// `redis://…`, `file:DIR` (or a directory path), `memory`, or a
-    /// `{type, config}` document.
+    /// Use a different persistent store for the import. Accepts `postgres://…`,
+    /// `redis://…`, `file:DIR`, a directory path, or a `{type, config}` document.
     #[arg(long)]
     pub to_state: Option<String>,
     /// Replace a namespace that already holds state: keys absent from the

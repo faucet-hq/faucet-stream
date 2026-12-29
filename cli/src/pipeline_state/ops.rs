@@ -1084,36 +1084,40 @@ pub async fn import(
 // ── --to-state ──────────────────────────────────────────────────────────────
 
 /// Parse `--to-state`: a `{type, config}` document, a `postgres://` /
-/// `redis://` URL, `memory`, or a directory (`file:PATH` or a bare path).
+/// `redis://` URL, or a directory (`file:PATH` or a bare path).
 pub fn parse_state_target(raw: &str) -> CliResult<StateStoreSpec> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(CliError::Config("--to-state must not be empty".into()));
-    }
-    if raw.starts_with('{') {
-        return crate::yaml::from_str::<StateStoreSpec>(raw)
-            .map_err(|e| CliError::Config(format!("--to-state: {e}")));
     }
     let lower = raw.to_ascii_lowercase();
     let spec = |kind: &str, config: Value| StateStoreSpec {
         kind: kind.to_string(),
         config,
     };
-    Ok(
-        if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
-            spec(
-                "postgres",
-                serde_json::json!({ "url": raw, "ensure_table": true }),
-            )
-        } else if lower.starts_with("redis://") || lower.starts_with("rediss://") {
-            spec("redis", serde_json::json!({ "url": raw }))
-        } else if lower == "memory" {
-            spec("memory", serde_json::json!({}))
-        } else {
-            let path = raw.strip_prefix("file:").unwrap_or(raw);
-            spec("file", serde_json::json!({ "path": path }))
-        },
-    )
+    let target = if raw.starts_with('{') {
+        crate::yaml::from_str::<StateStoreSpec>(raw)
+            .map_err(|e| CliError::Config(format!("--to-state: {e}")))?
+    } else if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+        spec(
+            "postgres",
+            serde_json::json!({ "url": raw, "ensure_table": true }),
+        )
+    } else if lower.starts_with("redis://") || lower.starts_with("rediss://") {
+        spec("redis", serde_json::json!({ "url": raw }))
+    } else if lower == "memory" {
+        spec("memory", serde_json::json!({}))
+    } else {
+        let path = raw.strip_prefix("file:").unwrap_or(raw);
+        spec("file", serde_json::json!({ "path": path }))
+    };
+    if target.kind == "memory" {
+        return Err(CliError::Config(
+            "--to-state requires a persistent store; memory would lose the imported state on exit"
+                .into(),
+        ));
+    }
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -2183,7 +2187,6 @@ matrix:
             ("postgres", Some(true))
         );
         assert_eq!(parse_state_target("REDIS://h:6379").unwrap().kind, "redis");
-        assert_eq!(parse_state_target("memory").unwrap().kind, "memory");
         let f = parse_state_target("file:./st").unwrap();
         assert_eq!(
             (f.kind.as_str(), f.config["path"].as_str()),
@@ -2198,6 +2201,10 @@ matrix:
         assert_eq!(doc.config["namespace"], "n");
         assert!(parse_state_target("  ").is_err());
         assert!(parse_state_target("{type: [").is_err());
+        for target in ["memory", "MEMORY", "{type: memory, config: {}}"] {
+            let error = parse_state_target(target).unwrap_err();
+            assert!(error.to_string().contains("requires a persistent store"));
+        }
     }
 
     #[test]

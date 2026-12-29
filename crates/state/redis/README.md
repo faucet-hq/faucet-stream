@@ -163,7 +163,7 @@ The three `StateStore` methods map directly onto Redis commands on a namespaced 
 
 - **State keys** are validated by [`faucet_core::state::validate_state_key`] — ASCII alphanumerics plus `_ - : .`, max 256 characters, no leading dot.
 - **Namespaces** are validated at construction: non-empty, and the same character set minus `:` (since the namespace itself becomes a key prefix). An invalid namespace or URL fails fast as `FaucetError::Config`.
-- **`faucet doctor`** exercises a real put → get → delete round-trip on a sentinel key, so the preflight validates connectivity, auth, and read/write permissions through the actual code path and leaves no residue.
+- **`faucet doctor`** exercises a real put → get → delete round-trip on a sentinel key, so the preflight validates connectivity, auth, and read/write permissions through the actual code path. The probe attempts cleanup even if readback fails and reports a failed deletion.
 
 ## Feature flags
 

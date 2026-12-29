@@ -198,7 +198,10 @@ faucet state export orders.yaml -o orders-state.json
 
 Every key under the namespace, exactly as stored (run leases excluded — they
 describe a process, not a position) — values are written verbatim, never run
-through log redaction, and `-o` creates the file owner-only (`0600`). The format is versioned; a frozen v1
+through log redaction. On Unix, `-o` writes an owner-only file (`0600`). An
+existing backup is atomically replaced once the new export has been written
+and synced. If the output path is a symlink, the export replaces the link
+itself. The format is versioned. A frozen v1
 document is part of the release compatibility suite, and an import of a newer
 version is refused rather than half-read.
 
@@ -222,10 +225,10 @@ faucet state import orders.yaml orders-state.json --yes
 as exported), and a document for another pipeline. Redis, Postgres and memory
 stores import all-or-nothing; a file store writes key by key and, on a
 failure, lists exactly which keys landed. `--to-state` accepts
-`postgres://…`, `redis://…`, `file:DIR` (or a directory path), `memory`, or a
-`{type, config}` document.
+`postgres://…`, `redis://…`, `file:DIR` (or a directory path), or a
+`{type, config}` document for a persistent store.
 
-The next run on the target store resumes from the same position — including
+With a persistent target store, the next run resumes from the same position — including
 the exactly-once sequence — which the reliability suite checks for both
 delivery modes.
 

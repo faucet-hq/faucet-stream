@@ -689,6 +689,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 yaml_serde.workspace = true
 semver = "1"
 toml_edit = "0.25"
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "fs", "sync", "time"] }
 tracing.workspace = true
@@ -764,7 +765,6 @@ faucet-conformance = { workspace = true, features = ["containers"] }
 syn = { version = "3", default-features = false, features = ["full", "parsing", "visit", "clone-impls"] }
 
 tokio = { workspace = true, features = ["test-util"] }
-tempfile = "3"
 # `faucet schema config` composed-schema tests (#213): validate the shipped
 # example configs against the emitted top-level JSON Schema.
 jsonschema = { workspace = true }

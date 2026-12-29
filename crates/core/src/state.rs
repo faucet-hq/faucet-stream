@@ -302,6 +302,25 @@ pub fn doctor_sentinel_key() -> String {
     format!("{DOCTOR_SENTINEL_KEY}.{}", uuid::Uuid::new_v4().simple())
 }
 
+/// Exercise a state store's write, readback and cleanup for a health probe.
+#[doc(hidden)]
+pub async fn probe_state_roundtrip(store: &dyn StateStore) -> Result<(), FaucetError> {
+    let probe = serde_json::json!({ "faucet_doctor": true });
+    let key = doctor_sentinel_key();
+    let readback = async {
+        store.put(&key, &probe).await?;
+        store.get(&key).await
+    }
+    .await;
+    let cleanup = store.delete(&key).await;
+    match readback? {
+        Some(value) if value == probe => cleanup,
+        _ => Err(FaucetError::State(
+            "sentinel readback did not match what was written".into(),
+        )),
+    }
+}
+
 /// Reject keys that could escape the storage namespace or break filename
 /// rules on common filesystems. Allowed: ASCII letters, digits, `_`, `-`,
 /// `:`, `.`. Empty keys are rejected.
@@ -1295,18 +1314,7 @@ impl FileStateStore {
     /// Write, read back, and delete a sentinel key — the body of the `check()`
     /// probe, factored out so the happy path stays linear.
     async fn sentinel_roundtrip(&self) -> Result<(), FaucetError> {
-        let probe = serde_json::json!({ "faucet_doctor": true });
-        let key = doctor_sentinel_key();
-        self.put(&key, &probe).await?;
-        let got = self.get(&key).await?;
-        // Best-effort cleanup regardless of the read result.
-        let _ = self.delete(&key).await;
-        match got {
-            Some(v) if v == probe => Ok(()),
-            _ => Err(FaucetError::State(
-                "sentinel readback did not match what was written".into(),
-            )),
-        }
+        probe_state_roundtrip(self).await
     }
 }
 
@@ -2072,6 +2080,70 @@ mod tests {
         assert_ne!(a, doctor_sentinel_key());
         assert!(a.starts_with(DOCTOR_SENTINEL_KEY));
         validate_state_key(&a).unwrap();
+    }
+
+    #[tokio::test]
+    async fn doctor_sentinel_attempts_cleanup_and_reports_failures() {
+        struct ProbeStore {
+            put_fails_after_write: bool,
+            read_fails: bool,
+            delete_fails: bool,
+            inner: MemoryStateStore,
+        }
+
+        #[async_trait]
+        impl StateStore for ProbeStore {
+            async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+                if self.read_fails {
+                    return Err(FaucetError::State("read failed".into()));
+                }
+                self.inner.get(key).await
+            }
+
+            async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+                self.inner.put(key, value).await?;
+                if self.put_fails_after_write {
+                    return Err(FaucetError::State("write failed after publication".into()));
+                }
+                Ok(())
+            }
+
+            async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+                self.inner.delete(key).await?;
+                if self.delete_fails {
+                    return Err(FaucetError::State("cleanup failed".into()));
+                }
+                Ok(())
+            }
+        }
+
+        for (put_fails_after_write, read_fails, delete_fails, expected) in [
+            (false, false, false, None),
+            (true, false, false, Some("write failed after publication")),
+            (false, true, false, Some("read failed")),
+            (false, true, true, Some("read failed")),
+            (false, false, true, Some("cleanup failed")),
+        ] {
+            let store = ProbeStore {
+                put_fails_after_write,
+                read_fails,
+                delete_fails,
+                inner: MemoryStateStore::new(),
+            };
+            let result = probe_state_roundtrip(&store).await;
+            match expected {
+                Some(expected) => assert!(result.unwrap_err().to_string().contains(expected)),
+                None => result.unwrap(),
+            }
+            assert!(
+                store
+                    .inner
+                    .list(DOCTOR_SENTINEL_KEY)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     /// True if any `.json.tmp` residue remains in `dir`. Temp names are unique

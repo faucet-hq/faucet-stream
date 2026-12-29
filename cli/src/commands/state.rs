@@ -146,20 +146,29 @@ pub async fn run(args: StateArgs) -> CliResult<()> {
 /// Write `bytes` to `path`, readable only by its owner on Unix.
 fn write_private(path: &Path, bytes: &[u8]) -> CliResult<()> {
     use std::io::Write as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
+    let parent_dir = std::fs::File::open(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    parent_dir.sync_all().map_err(|e| {
+        CliError::Config(format!(
+            "replaced export {}, but could not sync its directory: {e}",
+            path.display()
+        ))
+    })?;
     Ok(())
 }
 

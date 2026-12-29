@@ -1061,10 +1061,11 @@ namespace `{name}::…` in the `state:` store(s):
   running; `PUT` / `DELETE /v1/state` choose it the same way the server's runs
   do.
 - **`export`** — the versioned document `{version: 1, pipeline, exported_at,
-  keys}` (run leases excluded) on stdout or `-o FILE`.
+  keys}` (run leases excluded) on stdout or `-o FILE`. File exports replace an
+  existing backup atomically once the new content has been written and synced.
 - **`import`** — restore an export into the config's store, or another with
   `--to-state` (`postgres://…`, `redis://…`, `file:DIR` or a directory,
-  `memory`, or a `{type, config}` document). Refuses a namespace that already
+  or a `{type, config}` document for a persistent store). Refuses a namespace that already
   holds state unless `--overwrite` (keys absent from the export are then
   deleted), a document for another pipeline, and a newer document version.
   Redis, Postgres and memory stores write all-or-nothing; a file store writes
