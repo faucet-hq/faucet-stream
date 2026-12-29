@@ -109,10 +109,38 @@ pub(crate) fn mongo_fold(s: &str) -> String {
     }
 }
 
+/// Exact key identity: a collection on the default (binary) collation compares
+/// key text byte for byte, so only identical keys share an identity and a page
+/// of distinct keys stays one run.
+pub(crate) fn exact_fold(s: &str) -> String {
+    s.to_string()
+}
+
 /// A typed identity of a key tuple (distinct JSON types stay distinct).
 fn typed_key_id(k: &faucet_core::KeyTuple) -> String {
     let values: Vec<&Value> = k.0.iter().map(|(_, v)| v).collect();
     serde_json::to_string(&values).unwrap_or_default()
+}
+
+/// Fail the keys of every plan that was never sent because an earlier command
+/// failed as a whole, so a later run is never reported as written.
+fn fail_unsent(
+    later: impl Iterator<Item = faucet_core::WritePlan>,
+    key: &[String],
+    cause: &str,
+    failed: &mut std::collections::HashMap<String, String>,
+) {
+    let msg = format!("not sent: an earlier command failed ({cause})");
+    for plan in later {
+        for row in &plan.upserts {
+            if let Some(k) = faucet_core::write_mode::record_key(row, key) {
+                failed.insert(typed_key_id(&k), msg.clone());
+            }
+        }
+        for k in &plan.deletes {
+            failed.insert(typed_key_id(k), msg.clone());
+        }
+    }
 }
 
 /// What applying one plan did.
@@ -693,6 +721,9 @@ pub(crate) struct MongoDriver {
     /// Set when a server refused `bulkWrite` after `hello` advertised it (a
     /// failover to an older member): keyed pages go row by row from then on.
     bulk_refused: std::sync::atomic::AtomicBool,
+    /// Whether the destination collection carries a collation (read once from
+    /// `listCollections`). Without one, keys compare by exact identity.
+    has_collation: tokio::sync::OnceCell<bool>,
 }
 
 impl MongoSink {
@@ -756,6 +787,7 @@ impl MongoDriver {
             overwrite_run: None,
             bulk_write: tokio::sync::OnceCell::new(),
             bulk_refused: std::sync::atomic::AtomicBool::new(false),
+            has_collation: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -1136,6 +1168,37 @@ impl MongoDriver {
     /// Whether keyed pages go through the client-level `bulkWrite` command:
     /// the server's `hello` reply advertises MongoDB 8.0+ and no member has
     /// refused the command since. A failed `hello` reads as "no".
+    /// The key comparison fold for this collection: exact identity on the
+    /// default binary collation, the conservative [`mongo_fold`] when the
+    /// collection has a collation (which may equate cased or accented text) or
+    /// its options cannot be read.
+    async fn key_fold(&self) -> fn(&str) -> String {
+        let has = self
+            .has_collation
+            .get_or_try_init(|| async {
+                let listed = self
+                    .client
+                    .database(&self.config.database)
+                    .run_command(bson::doc! {
+                        "listCollections": 1,
+                        "filter": { "name": &self.config.collection },
+                    })
+                    .await?;
+                Ok::<bool, mongodb::error::Error>(
+                    first_batch(&listed)
+                        .into_iter()
+                        .next()
+                        .and_then(|spec| spec.get_document("options").ok().cloned())
+                        .is_some_and(|o| o.contains_key("collation")),
+                )
+            })
+            .await;
+        match has {
+            Ok(false) => exact_fold,
+            _ => mongo_fold,
+        }
+    }
+
     async fn uses_bulk_write(&self) -> bool {
         if self.bulk_refused.load(std::sync::atomic::Ordering::Relaxed) {
             return false;
@@ -1202,8 +1265,9 @@ impl MongoDriver {
     /// and a later upsert of one document apply in page order (R59/R60).
     async fn apply_runs(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let mut applied = 0;
+        let fold = self.key_fold().await;
         for plan in
-            faucet_core::write_mode::plan_writes_runs_with(records, &self.config.write, mongo_fold)
+            faucet_core::write_mode::plan_writes_runs_with(records, &self.config.write, fold)
         {
             applied += self.apply_plan(&plan).await?;
         }
@@ -1225,9 +1289,11 @@ impl MongoDriver {
         let mut failed: std::collections::HashMap<String, String> = Default::default();
         let mut blocked: std::collections::HashSet<String> = Default::default();
         let mut sent = false;
-        let plans = plan_writes_runs_with(records, &self.config.write, mongo_fold);
-        for (n, mut plan) in plans.into_iter().enumerate() {
-            let weak = |k: &faucet_core::KeyTuple| weak_key_identity_with(k, mongo_fold);
+        let fold = self.key_fold().await;
+        let plans = plan_writes_runs_with(records, &self.config.write, fold);
+        let mut remaining = plans.into_iter().enumerate();
+        while let Some((n, mut plan)) = remaining.next() {
+            let weak = |k: &faucet_core::KeyTuple| weak_key_identity_with(k, fold);
             let is_blocked =
                 |k: &faucet_core::KeyTuple, blocked: &std::collections::HashSet<String>| {
                     weak(k).iter().any(|w| blocked.contains(w))
@@ -1273,6 +1339,9 @@ impl MongoDriver {
                     for k in &keys {
                         failed.insert(typed_key_id(k), msg.clone());
                     }
+                    // Every later run was never sent: its keys fail too, never
+                    // reported as written.
+                    fail_unsent(remaining.map(|(_, p)| p), key, &e.to_string(), &mut failed);
                     return Ok(failed);
                 }
             };
@@ -2158,10 +2227,11 @@ impl MongoDriver {
                         // Ordered runs: keys a collection collation may equate
                         // apply in page order (R59/R60).
                         let mut ops = Vec::new();
+                        let fold = self.key_fold().await;
                         for plan in faucet_core::write_mode::plan_writes_runs_with(
                             records,
                             &self.config.write,
-                            mongo_fold,
+                            fold,
                         ) {
                             ops.extend(self.build_plan_ops(&plan)?);
                         }
@@ -2237,6 +2307,56 @@ pub(crate) fn collection_uri(connection_uri: &str, database: &str, collection: &
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_failed_command_fails_every_later_run_as_not_sent() {
+        let key = vec!["id".to_string()];
+        let run = |ids: &[i64], del: &[i64]| faucet_core::WritePlan {
+            upserts: ids.iter().map(|i| json!({"id": i})).collect(),
+            deletes: del
+                .iter()
+                .map(|i| faucet_core::KeyTuple(vec![("id".to_string(), json!(i))]))
+                .collect(),
+            failed: Vec::new(),
+        };
+        // Run 2 of 3 failed as a whole: run 3 (an upsert and a delete) was
+        // never sent and must not be reported written.
+        let mut failed = std::collections::HashMap::new();
+        super::fail_unsent(
+            vec![run(&[30], &[31])].into_iter(),
+            &key,
+            "connection reset",
+            &mut failed,
+        );
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert!(
+            failed.values().all(|m| m.starts_with("not sent")),
+            "{failed:?}"
+        );
+        assert!(failed.contains_key("[30]") && failed.contains_key("[31]"));
+    }
+
+    #[test]
+    fn the_default_collation_keeps_distinct_non_ascii_keys_in_one_run() {
+        let spec = faucet_core::WriteSpec {
+            write_mode: faucet_core::WriteMode::Upsert,
+            key: vec!["id".to_string()],
+            delete_marker: None,
+            rollback: None,
+        };
+        let records: Vec<Value> = (0..1000)
+            .map(|i| json!({"id": format!("\u{e9}clair-{i}")}))
+            .collect();
+        let exact =
+            faucet_core::write_mode::plan_writes_runs_with(&records, &spec, super::exact_fold);
+        assert_eq!(exact.len(), 1, "one bulkWrite on the default collation");
+        assert_eq!(exact[0].upserts.len(), 1000);
+        // A collection with a collation keeps the conservative fold, which
+        // cuts these keys into runs.
+        let folded =
+            faucet_core::write_mode::plan_writes_runs_with(&records, &spec, super::mongo_fold);
+        assert!(folded.len() > 1);
+    }
     use super::*;
     use serde_json::json;
 
