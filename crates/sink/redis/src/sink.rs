@@ -192,18 +192,36 @@ impl RedisDriver {
                 })),
                 Err(e) if n == 0 => return Err(e),
                 Err(e) => {
-                    let msg = e.to_string();
-                    out.resize_with(commands.len(), || {
-                        Some(FaucetError::Sink(format!(
-                            "{msg} (the command may have been applied)"
-                        )))
-                    });
+                    fail_from_chunk(&mut out, n, chunk, commands.len(), &e.to_string());
                     return Ok(out);
                 }
             }
         }
         Ok(out)
     }
+}
+
+/// Outcomes for a pipeline that failed at chunk `n`: the failed chunk's commands
+/// may have been applied (the answer was lost), the later chunks were never
+/// sent. `out` already holds the earlier chunks' per-command results. Pure.
+fn fail_from_chunk(
+    out: &mut Vec<Option<FaucetError>>,
+    n: usize,
+    chunk: usize,
+    total: usize,
+    msg: &str,
+) {
+    let failed_chunk_end = ((n + 1) * chunk).min(total);
+    out.resize_with(failed_chunk_end, || {
+        Some(FaucetError::Sink(format!(
+            "{msg} (the command may have been applied)"
+        )))
+    });
+    out.resize_with(total, || {
+        Some(FaucetError::Sink(
+            "not sent: an earlier pipeline chunk failed".to_string(),
+        ))
+    });
 }
 
 #[async_trait]
@@ -774,5 +792,36 @@ mod tests {
             }
             _ => panic!("expected a batch_size Config error"),
         }
+    }
+
+    /// R342: only the failed chunk may have been applied; later chunks were
+    /// never sent.
+    #[test]
+    fn a_pipeline_failure_marks_later_chunks_not_sent() {
+        let ok_first_chunk = || -> Vec<Option<FaucetError>> { vec![None, None] };
+        let mut out = ok_first_chunk();
+        fail_from_chunk(&mut out, 1, 2, 7, "boom");
+        assert_eq!(out.len(), 7);
+        assert!(
+            out[..2].iter().all(Option::is_none),
+            "earlier chunk keeps its results"
+        );
+        for e in &out[2..4] {
+            assert!(
+                e.as_ref()
+                    .unwrap()
+                    .to_string()
+                    .contains("may have been applied")
+            );
+        }
+        for e in &out[4..] {
+            let t = e.as_ref().unwrap().to_string();
+            assert!(t.contains("not sent") && !t.contains("applied"), "{t}");
+        }
+        // The failed chunk is the last one, and short.
+        let mut out = vec![None, None];
+        fail_from_chunk(&mut out, 1, 2, 3, "boom");
+        assert_eq!(out.len(), 3);
+        assert!(out[2].as_ref().unwrap().to_string().contains("applied"));
     }
 }
