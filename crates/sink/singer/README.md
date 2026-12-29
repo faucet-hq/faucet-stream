@@ -43,12 +43,16 @@ The pipeline persists a bookmark only after the sink's `flush` returns, and
 `flush` returns only after the target has confirmed everything written so far:
 
 - **`exit` (default)** — the sink sends the flush `STATE`, closes the target's
-  stdin and waits for it to exit `0`; the next page starts a fresh target (and
-  a fresh `SCHEMA`). Works with every target: most (including Meltano SDK
-  targets and `target-jsonl`) drain and emit `STATE` only at end of input. A
-  target that reports `STATE` at all must echo the flush marker before exiting
-  — one that exits `0` having echoed only some other state evidently did not
-  read all of its input, and the flush fails.
+  stdin and waits for it to exit `0` **and** to have echoed the flush marker;
+  the next page starts a fresh target (and a fresh `SCHEMA`). Most targets
+  (including Meltano SDK targets and `target-jsonl`) drain and echo `STATE` at
+  end of input. A target that exits `0` without echoing the marker may not have
+  read its input, so the flush fails. The marker carries a per-process nonce:
+  an echo for another stream, a sequence never sent or an older process never
+  confirms.
+- **`exit_unverified`** — like `exit`, but a clean exit alone confirms the
+  flush. For a target known never to echo `STATE`; records can be lost with a
+  green run if it exits without reading its input. `faucet validate` warns.
 - **`state`** — one long-lived target; the sink sends the flush `STATE` and
   waits for the target to echo it back (the Singer "everything before this
   state is persisted" signal). For targets that echo `STATE` as soon as the
@@ -110,7 +114,7 @@ is the target's job, so faucet does not treat this sink as key-deduplicating
 | `stream` | string | row id / pipeline name (`faucet` for library callers) | Singer stream name |
 | `schema` | object | contract, else inferred | JSON Schema for the `SCHEMA` message |
 | `key_properties` | string[] | `key` under upsert | `SCHEMA` `key_properties` |
-| `flush_on` | `exit` \| `state` | `exit` | See [Durability](#durability--flush_on) |
+| `flush_on` | `exit` \| `state` \| `exit_unverified` | `exit` | See [Durability](#durability--flush_on) |
 | `flush_timeout_secs` | int | `600` | Max wait for the echo / exit at a flush, and for one write to a target that stopped reading its stdin (the target is then terminated and its stderr tail reported) |
 | `write_mode` | `append` \| `upsert` \| `overwrite` | `append` | See above |
 | `key` | string[] | `[]` | Upsert key (becomes `key_properties`) |

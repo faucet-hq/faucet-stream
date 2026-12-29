@@ -11,14 +11,17 @@ use serde::{Deserialize, Serialize};
 
 /// When the sink treats written records as durably persisted by the target.
 ///
-/// Most Singer targets (including the Meltano SDK ones) emit `STATE` only when
-/// they drain their buffers — usually at end of input — so `exit` is the
-/// default: it works with every target.
+/// Most Singer targets (including the Meltano SDK ones) echo `STATE` only when
+/// they drain their buffers — usually at end of input — so `exit` (the
+/// default) closes the target at every flush and requires the echoed flush
+/// `STATE` as evidence it read its input. A target that never echoes `STATE`
+/// needs `exit_unverified`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FlushOn {
-    /// Send a `STATE`, close the target's stdin and wait for a successful exit;
-    /// the next write starts a fresh target process (default).
+    /// Send a `STATE`, close the target's stdin and wait for a successful exit
+    /// that also echoed the `STATE`; the next write starts a fresh target
+    /// process (default).
     #[default]
     Exit,
     /// Keep one long-lived target: send a `STATE` and wait for the target to
@@ -26,6 +29,20 @@ pub enum FlushOn {
     /// persisted". For targets that echo `STATE` as soon as the preceding
     /// records are persisted.
     State,
+    /// Like `exit`, but a clean exit alone confirms the flush: the target need
+    /// not echo the flush `STATE`. Accepts a target that exits without having
+    /// read its input, so records can be lost with a green run; use only for a
+    /// target known not to echo `STATE`.
+    ExitUnverified,
+}
+
+impl FlushOn {
+    /// Whether a confirmation needs the target to echo the flush `STATE`.
+    /// This single match decides the default strictness: `exit` requires the
+    /// echo (R244); swap the `Exit` arm to `false` to restore the old default.
+    pub fn requires_echo(self) -> bool {
+        matches!(self, FlushOn::Exit | FlushOn::State)
+    }
 }
 
 /// Configuration for the Singer target bridge sink.
@@ -85,8 +102,10 @@ pub struct SingerSinkConfig {
     pub key_properties: Option<Vec<String>>,
 
     /// When written records count as persisted: `exit` (default) closes the
-    /// target at every flush and waits for a clean exit; `state` keeps it
-    /// running and waits for it to echo a `STATE`.
+    /// target at every flush and waits for a clean exit that echoed the flush
+    /// `STATE`; `state` keeps it running and waits for the echo;
+    /// `exit_unverified` accepts a clean exit alone (no evidence the target
+    /// read its input).
     #[serde(default)]
     pub flush_on: FlushOn,
 
@@ -158,6 +177,12 @@ impl SingerSinkConfig {
             return Err(FaucetError::Config(
                 "singer sink: `flush_timeout_secs` must be greater than 0".into(),
             ));
+        }
+        if self.flush_on == FlushOn::ExitUnverified {
+            tracing::warn!(
+                "singer sink: `flush_on: exit_unverified` accepts a clean exit without evidence \
+                 the target read its input; records can be lost with a successful run"
+            );
         }
         if let Some(schema) = &self.schema
             && !schema.is_object()
@@ -254,6 +279,16 @@ mod tests {
             json!({"target_command": "t", "write_mode": "overwrite", "_activate_version": 42}),
         );
         assert_eq!(c.activate_version, Some(42));
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn flush_on_requires_the_echo_unless_unverified() {
+        assert!(FlushOn::Exit.requires_echo());
+        assert!(FlushOn::State.requires_echo());
+        assert!(!FlushOn::ExitUnverified.requires_echo());
+        let c = parse(json!({"target_command": "t", "flush_on": "exit_unverified"}));
+        assert_eq!(c.flush_on, FlushOn::ExitUnverified);
         c.validate().unwrap();
     }
 

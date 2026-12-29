@@ -252,6 +252,27 @@ impl CallContext {
         self.inner.cancel.as_ref().is_some_and(|c| c.is_cancelled())
     }
 
+    /// Fail with [`FaucetError::Cancelled`] / [`FaucetError::Timeout`] when the
+    /// run was cancelled or its deadline passed, before starting an operation
+    /// with side effects (spawning a child process, opening a transaction)
+    /// that [`call`](Self::call) would otherwise have refused.
+    pub fn ensure_live(&self, op: &str) -> Result<(), FaucetError> {
+        if self.is_cancelled() {
+            return Err(FaucetError::Cancelled {
+                operation: op.to_string(),
+            });
+        }
+        if let Some(deadline) = self.inner.deadline
+            && Instant::now() >= deadline
+        {
+            return Err(FaucetError::Timeout {
+                operation: op.to_string(),
+                after: Duration::ZERO,
+            });
+        }
+        Ok(())
+    }
+
     /// The round-trip recorder, when one is set.
     pub fn recorder(&self) -> Option<&Arc<RoundtripRecorder>> {
         self.inner.recorder.as_ref()

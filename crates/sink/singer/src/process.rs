@@ -41,9 +41,40 @@ pub fn flush_marker(stream: &str, seq: u64) -> Value {
     serde_json::json!({ FLUSH_MARKER_KEY: { "stream": stream, "seq": seq } })
 }
 
+/// [`flush_marker`] carrying the sending process's `nonce`, so an echo that
+/// was not produced by this target process for this stream (a stale or
+/// spoofed one) is never mistaken for a confirmation (R247).
+pub fn marker_for(stream: &str, nonce: &str, seq: u64) -> Value {
+    serde_json::json!({ FLUSH_MARKER_KEY: { "stream": stream, "seq": seq, "nonce": nonce } })
+}
+
 /// The flush sequence carried by an echoed `STATE` value, if it is one of ours.
 pub fn marker_seq(value: &Value) -> Option<u64> {
     value.get(FLUSH_MARKER_KEY)?.get("seq")?.as_u64()
+}
+
+/// The sequence of an echoed marker that matches `stream` and `nonce`.
+fn marker_seq_for(value: &Value, stream: &str, nonce: &str) -> Option<u64> {
+    let marker = value.get(FLUSH_MARKER_KEY)?;
+    if marker.get("stream")?.as_str()? != stream || marker.get("nonce")?.as_str()? != nonce {
+        return None;
+    }
+    marker.get("seq")?.as_u64()
+}
+
+fn fresh_nonce() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!(
+        "{:x}-{:x}-{:x}",
+        std::process::id(),
+        nanos,
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// What the stdout reader has seen so far.
@@ -71,6 +102,14 @@ pub struct TargetProcess {
     stdout_task: Option<JoinHandle<()>>,
     /// Longest a write to (or flush of) the target's stdin may block.
     write_timeout: Duration,
+    stream: String,
+    nonce: String,
+    /// Highest flush marker sequence this process was sent.
+    sent: Arc<std::sync::atomic::AtomicU64>,
+    /// Records were written that no confirmed echo or clean exit has covered
+    /// yet: dropping the process now kills it instead of letting it commit a
+    /// prefix the pipeline never confirmed (R248).
+    unconfirmed: bool,
 }
 
 impl TargetProcess {
@@ -135,7 +174,12 @@ impl TargetProcess {
 
         let (tx, rx) = watch::channel(Echo::default());
         let max_line = faucet_common_singer::DEFAULT_MAX_LINE_BYTES;
+        let stream_name = cfg.stream_name().to_string();
+        let nonce = fresh_nonce();
+        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let reader_identity = (stream_name.clone(), nonce.clone(), Arc::clone(&sent));
         let stdout_task = tokio::spawn(async move {
+            let (stream, nonce, sent) = reader_identity;
             let mut reader = BufReader::new(stdout);
             loop {
                 let line = match faucet_common_singer::read_capped_utf8_line(&mut reader, max_line)
@@ -164,8 +208,19 @@ impl TargetProcess {
                 match parse_line(&line) {
                     Ok(SingerMessage::State { value }) => tx.send_modify(|e| {
                         e.states += 1;
-                        if let Some(seq) = marker_seq(&value) {
-                            e.confirmed = e.confirmed.max(seq);
+                        match marker_seq_for(&value, &stream, &nonce) {
+                            Some(seq) if seq <= sent.load(std::sync::atomic::Ordering::SeqCst) => {
+                                e.confirmed = e.confirmed.max(seq);
+                            }
+                            Some(_) => tracing::trace!(
+                                target: "faucet_sink_singer::target",
+                                "ignoring a flush echo for a sequence that was never sent"
+                            ),
+                            None if marker_seq(&value).is_some() => tracing::trace!(
+                                target: "faucet_sink_singer::target",
+                                "ignoring a flush echo for another stream or process"
+                            ),
+                            None => {}
                         }
                     }),
                     _ => tracing::trace!(target: "faucet_sink_singer::target", "stdout: {line}"),
@@ -209,7 +264,19 @@ impl TargetProcess {
             _config_file: config_file,
             stdout_task: Some(stdout_task),
             write_timeout: Duration::from_secs(cfg.flush_timeout_secs),
+            stream: stream_name,
+            nonce,
+            sent,
+            unconfirmed: false,
         })
+    }
+
+    /// The flush marker `STATE` for sequence `seq`, bound to this process;
+    /// only an echo of it confirms a flush (R247).
+    pub fn marker(&self, seq: u64) -> Value {
+        self.sent
+            .fetch_max(seq, std::sync::atomic::Ordering::SeqCst);
+        marker_for(&self.stream, &self.nonce, seq)
     }
 
     /// Write already-encoded Singer lines. Awaits the pipe (back-pressure); a
@@ -219,6 +286,7 @@ impl TargetProcess {
             .stdin
             .as_mut()
             .ok_or_else(|| FaucetError::Sink("singer target stdin is already closed".into()))?;
+        self.unconfirmed = true;
         match tokio::time::timeout(self.write_timeout, stdin.write_all(bytes)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(self.failure(&format!("closed its stdin ({e})")).await),
@@ -268,7 +336,10 @@ impl TargetProcess {
         })
         .await;
         match waited {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {
+                self.unconfirmed = false;
+                Ok(())
+            }
             Ok(Err(())) => Err(self.failure("exited before echoing the flush STATE").await),
             Err(_) => {
                 let err = FaucetError::Sink(format!(
@@ -288,24 +359,42 @@ impl TargetProcess {
     /// flush marker `seq`: a target that reports `STATE` at all must have
     /// echoed that last marker — otherwise it exited without reading all of
     /// its input. A target that never emits `STATE` is confirmed by its clean
-    /// exit alone.
-    pub async fn finish_confirmed(
+    /// exit alone ([`finish_confirmed_with`](Self::finish_confirmed_with) with
+    /// `require_echo: false`).
+    pub async fn finish_confirmed(self, seq: u64, timeout: Duration) -> Result<(), FaucetError> {
+        self.finish_confirmed_with(seq, timeout, false).await
+    }
+
+    /// [`finish_confirmed`](Self::finish_confirmed), optionally requiring the
+    /// echoed marker as evidence the target read its input (R244): a clean
+    /// exit alone proves nothing for a target that exits without reading.
+    pub async fn finish_confirmed_with(
         mut self,
         seq: u64,
         timeout: Duration,
+        require_echo: bool,
     ) -> Result<(), FaucetError> {
         self.finish(timeout).await?;
         if let Some(task) = self.stdout_task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
         let echo = self.echo.borrow().clone();
-        if echo.states > 0 && echo.confirmed < seq {
-            return Err(self.status_error(&format!(
-                "exited without echoing the final flush STATE (it reported STATE {} time(s), \
-                 but not the last one sent), so it may not have read all of its input",
-                echo.states
-            )));
+        if echo.confirmed < seq && (require_echo || echo.states > 0) {
+            let detail = if echo.states > 0 {
+                format!(
+                    "exited without echoing the final flush STATE (it reported STATE {} time(s), \
+                     but not the last one sent), so it may not have read all of its input",
+                    echo.states
+                )
+            } else {
+                "exited without echoing the flush STATE: the target does not echo STATE, so a \
+                 clean exit is no evidence it read its input (use `flush_on: exit_unverified` \
+                 to accept a clean exit without that evidence)"
+                    .to_string()
+            };
+            return Err(self.status_error(&detail));
         }
+        self.unconfirmed = false;
         Ok(())
     }
 
@@ -431,6 +520,23 @@ impl Drop for TargetProcess {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        if self.unconfirmed {
+            // Records were written that nothing confirmed: closing stdin
+            // would let the target commit them at EOF although the pipeline
+            // never checkpointed them. Kill it (R248).
+            tracing::warn!(
+                target_command = %self.redactor.redact(&self.command),
+                "singer target killed with unconfirmed records"
+            );
+            drop(stdin);
+            let _ = child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
+            return;
+        }
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
