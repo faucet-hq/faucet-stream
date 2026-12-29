@@ -31,6 +31,7 @@ function norm(t) {
     config: t.config || null,
     tenants: t.tenants || null,
     dedupe: t.dedupe_header || "",
+    contentTypes: Array.isArray(t.content_types) && t.content_types.length ? t.content_types : null,
     debounce: t.debounce_secs ?? null,
     error: t.error || t.last_error || (t.consecutive_failures ? `${t.consecutive_failures} failed polls in a row` : ""),
     detail: t,
@@ -43,6 +44,21 @@ function what(t, legacy = false) {
   if (t.type === "queue_depth") return [[d.queue_kind || "", d.queue || d.key || d.topic || ""].filter(Boolean).join(" "), !t.healthy ? "error backoff" : d.threshold != null ? `threshold ${fmtInt(d.threshold)}` : ""];
   return [t.healthy ? "healthy" : "unhealthy"];
 }
+/** The media type a console fire sends: JSON when the webhook takes it (or
+ *  says nothing, as older servers), else the first type it accepts. */
+function bodyType(t) {
+  const types = t.contentTypes;
+  if (!types) return "application/json";
+  if (types.some((x) => x === "application/json" || x === "*/*" || x === "application/*")) return "application/json";
+  const concrete = types.find((x) => !x.includes("*"));
+  if (concrete) return concrete;
+  // Only patterns: fill the wildcard with a name the pattern accepts.
+  const first = types[0];
+  if (first.endsWith("/*+json")) return first.replace("*+json", "vnd.faucet+json");
+  if (first === "text/*") return "text/plain";
+  return "application/octet-stream";
+}
+const isJson = (type) => type === "application/json" || /\+json$/.test(type);
 const movedHint = html`<div class="muted" style="font-size:12px;padding:10px 14px">Looking for cron schedules? They moved to ${lnk("Schedules", href.schedules())}.</div>`;
 const tplParts = (x) => (typeof x === "string" ? x.split("@") : [x.id, x.version]);
 const runsTarget = (t) => (t.template ? html`template ${lnk(tplParts(t.template)[0], href.template(tplParts(t.template)[0]))}${tplParts(t.template)[1] ? html` <span class="mono">${tplParts(t.template)[1]}</span>` : ""}` : t.config ? html`config <span class="mono">${typeof t.config === "string" ? t.config : "inline"}</span>` : "");
@@ -90,7 +106,8 @@ export async function renderTriggers(host, params) {
 
   const curl = (t) => {
     const hdr = t.dedupe ? `\n  -H "${t.dedupe}: <unique id>" \\` : "";
-    return `curl -X ${t.methods[0] || "POST"} ${location.origin}/v1/triggers/${encodeURIComponent(t.name)} \\\n  -H "Authorization: Bearer $FAUCET_TOKEN" \\${hdr}\n  -H "Content-Type: application/json" \\\n  -d '{}'`;
+    const type = bodyType(t);
+    return `curl -X ${t.methods[0] || "POST"} ${location.origin}/v1/triggers/${encodeURIComponent(t.name)} \\\n  -H "Authorization: Bearer $FAUCET_TOKEN" \\${hdr}\n  -H "Content-Type: ${type}" \\\n  -d '${isJson(type) ? "{}" : "<body>"}'`;
   };
 
   function runsTable(list, limit) {
@@ -126,7 +143,9 @@ triggers:
     const back = { href: hashFor(href.triggers(), { tab: state.tab !== "All" ? state.tab : "" }), label: "Triggers" };
     if (!t) return html`${dhead("", "", back)}${empty(`No trigger named “${state.name}”`, "It is not in this server’s triggers file.", { icon: "trig", btns: btn("All triggers", { href: href.triggers() }) })}`;
     const webhook = t.type === "webhook";
-    const actions = webhook
+    // A disabled webhook has no route on the server, so it offers no fire.
+    const callable = webhook && t.enabled;
+    const actions = callable
       ? html`${btn("Copy curl", { icon: "copy", data: { copy: curl(t) } })}${btn("Fire", { icon: "play", kind: "primary", perm: "trigger_fire", data: { act: "fire" } })}`
       : btn("Copy name", { icon: "copy", data: { copy: t.name } });
     const tabsHtml = dtabs(["Overview", ["Runs", runs.name === t.name && runs.total != null ? runs.total : ""]], state.dtab, { hrefFor: (val) => hashFor(href.trigger(t.name), { tab: state.tab !== "All" ? state.tab : "", dtab: val === "Overview" ? "" : val }) });
@@ -169,7 +188,7 @@ triggers:
     return html`${dhead(tabsHtml, actions, back)}${head(t.name, sub)}
       ${!t.healthy ? alert("The watcher is in error backoff.", t.error ? html`Its last error is below. It keeps retrying; runs already queued are unaffected.` : "It keeps retrying; runs already queued are unaffected.", "bad") : ""}
       ${card({ icon: "trig", title, aside, right: legacy ? "" : "from the triggers file", body: grid(4, facts), note })}
-      ${webhook ? card({ icon: "code", title: "Fire it from anywhere", aside: "needs a token with trigger_fire", body: code(curl(t), { box: false, lang: "text" }) }) : ""}
+      ${callable ? card({ icon: "code", title: "Fire it from anywhere", aside: "needs a token with trigger_fire", body: code(curl(t), { box: false, lang: "text" }) }) : ""}
       ${card({ icon: "runs", title: "Runs started by this trigger", right: allRuns, body: runsTable(runs.name === t.name ? runs.list : null, 5) })}`;
   }
 
@@ -207,7 +226,7 @@ triggers:
   async function fire(t) {
     const r = await dialog(`Fire ${t.name}`,
       html`<span>Starts one run${runsTarget(t) ? html` of ${runsTarget(t)}` : ""} now, exactly as a caller’s ${t.methods[0] || "POST"} would.</span>
-        ${field("Request body", html`<textarea class="area mono" name="body" rows="5" spellcheck="false" placeholder="{}" style="height:110px"></textarea>`, { help: html`Optional JSON, available to the config as <code>\${trigger.body}</code>` })}
+        ${field("Request body", html`<textarea class="area mono" name="body" rows="5" spellcheck="false" placeholder="${isJson(bodyType(t)) ? "{}" : ""}" style="height:110px"></textarea>`, { help: html`Optional ${isJson(bodyType(t)) ? "JSON" : html`<span class="mono">${bodyType(t)}</span>`}, available to the config as <code>\${trigger.body}</code>` })}
         ${t.dedupe ? field("Dedupe key", input(`console-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}`, { mono: true, name: "dedupe" }), { help: html`Sent as ${t.dedupe}; firing again with the same key does nothing` }) : ""}
         <div class="help bad" data-err hidden></div>`,
       html`${btn("Cancel", { kind: "quiet", data: { act: "cancel" } })}${btn("Fire", { icon: "play", kind: "primary", data: { act: "fire", keep: "1" } })}`,
@@ -215,15 +234,21 @@ triggers:
         el.querySelector('[data-act="fire"]').addEventListener("click", async (e) => {
           const b = e.currentTarget;
           const err = el.querySelector("[data-err]");
+          const type = bodyType(t);
           const raw = el.querySelector("[name=body]").value.trim();
-          let body;
-          try { body = raw ? JSON.parse(raw) : {}; } catch (x) { err.hidden = false; err.textContent = `The body is not valid JSON: ${x.message}`; return; }
+          // The text is sent as written: parsing it only checks the syntax,
+          // so a large integer is never rounded on the way.
+          let rawBody = raw;
+          if (isJson(type)) {
+            if (!raw) rawBody = "{}";
+            else { try { JSON.parse(raw); } catch (x) { err.hidden = false; err.textContent = `The body is not valid JSON: ${x.message}`; return; } }
+          }
           const headers = {};
           const dk = el.querySelector("[name=dedupe]");
           if (t.dedupe && dk && dk.value.trim()) headers[t.dedupe] = dk.value.trim();
           b.disabled = true;
           try {
-            const res = await api(`/v1/triggers/${encodeURIComponent(t.name)}`, { method: t.methods.includes("POST") || !t.methods.length ? "POST" : t.methods[0], body, headers });
+            const res = await api(`/v1/triggers/${encodeURIComponent(t.name)}`, { method: t.methods.includes("POST") || !t.methods.length ? "POST" : t.methods[0], rawBody, contentType: type, headers });
             el.querySelector('[data-act="cancel"]').click();
             if (res && res.run_id) toast(html`Fired <b>${t.name}</b> · run queued`, "ok", { href: href.run(res.run_id), label: "open run" });
             else toast(html`Fired <b>${t.name}</b> · coalesced with a run already started for this key`, "info");
@@ -240,9 +265,10 @@ triggers:
   }
 
   L.list.addEventListener("click", (e) => {
+    if (e.target.closest("[data-retry]")) { load(); return; }
     const tb = e.target.closest("[data-tab]");
     if (tb) setQuery({ tab: tb.dataset.tab === "All" ? "" : tb.dataset.tab });
-    if (e.target.closest("[data-reload]")) load();
+    if (e.target.closest("[data-reload]")) { load(); loadRuns(); }
   });
   L.list.addEventListener("sect-toggle", (e) => secs.toggle(e.detail.id));
   L.detail.addEventListener("click", (e) => {
@@ -253,7 +279,9 @@ triggers:
   paint();
   await load();
   loadRuns();
-  const stop = poll(async () => { triggers = await fetchTriggers(); paint(); }, 15000);
+  // Each tick refreshes the list and the selected trigger's runs (fires from
+  // outside the console start runs too); a good answer clears an old error.
+  const stop = poll(async () => { triggers = await fetchTriggers(); loadErr = null; paint(); loadRuns(); }, 15000);
   return {
     teardown: stop,
     update(p) {
