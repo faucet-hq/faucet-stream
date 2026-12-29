@@ -1119,6 +1119,9 @@ mod tests {
     /// R243: a write still queued for the connection when its call timed out
     /// must not run once it gets it.
     #[tokio::test(flavor = "multi_thread")]
+    // The held guard is the point: it stands in for a busy connection while the
+    // write's deadline passes; the sleep paces the abandoned worker.
+    #[allow(clippy::await_holding_lock, clippy::disallowed_methods)]
     async fn a_write_queued_behind_the_connection_never_runs_after_its_timeout() {
         let sink = sink_with_table(
             "CREATE TABLE t (id BIGINT)",

@@ -50,10 +50,10 @@ pub fn scan(q: &str, lex: Lex) -> Vec<(Range<usize>, Kind)> {
     let mut spans: Vec<(Range<usize>, Kind)> = Vec::new();
     let mut code_start = 0usize;
     let mut i = 0usize;
-    let mut push = |spans: &mut Vec<(Range<usize>, Kind)>,
-                    code_start: &mut usize,
-                    r: Range<usize>,
-                    k: Kind| {
+    let push = |spans: &mut Vec<(Range<usize>, Kind)>,
+                code_start: &mut usize,
+                r: Range<usize>,
+                k: Kind| {
         if *code_start < r.start {
             spans.push((*code_start..r.start, Kind::Code));
         }

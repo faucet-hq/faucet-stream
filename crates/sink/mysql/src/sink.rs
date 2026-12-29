@@ -2551,7 +2551,7 @@ mod tests {
         let prefix: std::collections::BTreeSet<String> =
             ["code(3) [prefix index]".to_string()].into();
         assert!(!key_matches_unique_index(
-            &[prefix.clone()],
+            std::slice::from_ref(&prefix),
             &keyvec(&["code"])
         ));
         assert_eq!(
