@@ -624,7 +624,7 @@ mod tests {
             vec![serde_json::json!({"id": "1", "column_2": "kept"})]
         );
 
-        let error = pages.next().await.unwrap().err().expect("collision");
+        let error = pages.next().await.unwrap().expect_err("collision");
         assert!(matches!(error, FaucetError::Source(_)));
         assert!(error.to_string().contains("line 3"));
         assert!(error.to_string().contains("`column_2`"));
