@@ -568,7 +568,11 @@ impl SnowflakeDriver {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = faucet_core::http::bounded_error_text(
+                resp,
+                faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN,
+            )
+            .await;
             return Err(FaucetError::Sink(format!(
                 "Snowflake SQL API returned HTTP {status}: {body_text}"
             )));
@@ -679,7 +683,11 @@ impl SnowflakeDriver {
                 continue;
             }
             if !status.is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
+                let body_text = faucet_core::http::bounded_error_text(
+                    resp,
+                    faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN,
+                )
+                .await;
                 return Err(FaucetError::Sink(format!(
                     "Snowflake poll returned HTTP {status}: {body_text}"
                 )));

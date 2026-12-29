@@ -397,7 +397,11 @@ impl SnowflakeSource {
         let status = resp.status();
         let async_pending = status.as_u16() == 202;
         if !status.is_success() && !async_pending {
-            let text = resp.text().await.unwrap_or_default();
+            let text = faucet_core::http::bounded_error_text(
+                resp,
+                faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN,
+            )
+            .await;
             return Err(FaucetError::Source(format!(
                 "Snowflake SQL API returned HTTP {status}: {text}"
             )));
@@ -461,7 +465,11 @@ impl SnowflakeSource {
                 continue;
             }
             if !status.is_success() {
-                let text = resp.text().await.unwrap_or_default();
+                let text = faucet_core::http::bounded_error_text(
+                    resp,
+                    faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN,
+                )
+                .await;
                 return Err(FaucetError::Source(format!(
                     "Snowflake poll returned HTTP {status}: {text}"
                 )));
@@ -507,7 +515,11 @@ impl SnowflakeSource {
                     return Err(FaucetError::HttpStatus {
                         status: status.as_u16(),
                         url: String::new(),
-                        body: resp.text().await.unwrap_or_default(),
+                        body: faucet_core::http::bounded_error_text(
+                            resp,
+                            faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN,
+                        )
+                        .await,
                     });
                 }
                 reading.store(true, Ordering::Relaxed);
@@ -850,7 +862,11 @@ impl faucet_core::Source for SnowflakeSource {
             if status.is_success() || status.as_u16() == 202 {
                 Ok::<Probe, Probe>(Probe::pass("query", start.elapsed()))
             } else {
-                let text = resp.text().await.unwrap_or_default();
+                let text = faucet_core::http::bounded_error_text(
+                    resp,
+                    faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN,
+                )
+                .await;
                 Err(Probe::fail_hint(
                     "query",
                     start.elapsed(),
