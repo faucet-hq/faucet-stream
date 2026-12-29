@@ -1221,6 +1221,65 @@ mod tests {
     use super::*;
     use crate::config::{DatabricksAuth, DatabricksStagingConfig};
 
+    /// A keyed page is several statements (one per ordered run) with the commit
+    /// token on the last. This models the table (upsert sets the carried
+    /// columns, keeps the rest; delete removes the row) and shows that a crash
+    /// after any run, followed by the replay of the whole page, converges to the
+    /// state of one uninterrupted application, so a partial page without its
+    /// token is repaired by the replay the missing token forces.
+    #[test]
+    fn replaying_a_partially_applied_page_converges() {
+        use std::collections::BTreeMap;
+        type Table = BTreeMap<String, BTreeMap<String, Value>>;
+        fn apply(table: &mut Table, plan: &WritePlan) {
+            for row in &plan.upserts {
+                let obj = row.as_object().unwrap();
+                let id = obj["id"].to_string();
+                let entry = table.entry(id).or_default();
+                for (k, v) in obj {
+                    entry.insert(k.clone(), v.clone());
+                }
+            }
+            for k in &plan.deletes {
+                table.remove(&k.0[0].1.to_string());
+            }
+        }
+        let spec: faucet_core::WriteSpec = serde_json::from_value(serde_json::json!({
+            "write_mode": "upsert", "key": ["id"],
+            "delete_marker": {"field": "op", "values": ["d"]}
+        }))
+        .unwrap();
+        let page = vec![
+            serde_json::json!({"id": 1, "a": 1}),
+            serde_json::json!({"id": "1", "op": "d"}),
+            serde_json::json!({"id": 1.0, "b": 2}),
+            serde_json::json!({"id": 2, "a": 5}),
+            serde_json::json!({"id": 3, "a": 9}),
+            serde_json::json!({"id": 3, "op": "d"}),
+        ];
+        let plans = faucet_core::write_mode::plan_writes_typed_ordered_with(
+            &page,
+            &spec,
+            faucet_core::write_mode::text_fold_exact,
+        );
+        assert!(plans.len() > 1, "the page needs several runs");
+        let start: Table = BTreeMap::from([(
+            "1".to_string(),
+            BTreeMap::from([("z".to_string(), serde_json::json!(7))]),
+        )]);
+        let mut whole = start.clone();
+        plans.iter().for_each(|p| apply(&mut whole, p));
+        for crash_after in 0..plans.len() {
+            let mut table = start.clone();
+            plans[..crash_after]
+                .iter()
+                .for_each(|p| apply(&mut table, p));
+            // no token was written: the next run replays the whole page
+            plans.iter().for_each(|p| apply(&mut table, p));
+            assert_eq!(table, whole, "crash after run {crash_after}");
+        }
+    }
+
     fn cfg() -> DatabricksSinkConfig {
         DatabricksSinkConfig::new(
             "https://x.cloud.databricks.com/",

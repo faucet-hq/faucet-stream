@@ -67,7 +67,19 @@ pub(crate) fn build_merge_upsert(
     dataset: &str,
     table: &str,
 ) -> String {
-    let src = build_merge_source(columns, key, "@payload");
+    build_merge_upsert_with(columns, key, project, dataset, table, "@payload")
+}
+
+/// [`build_merge_upsert`] over the page parameter `payload_param`.
+pub(crate) fn build_merge_upsert_with(
+    columns: &[FieldSpec],
+    key: &[String],
+    project: &str,
+    dataset: &str,
+    table: &str,
+    payload_param: &str,
+) -> String {
+    let src = build_merge_source(columns, key, payload_param);
     let on = key
         .iter()
         .map(|k| format!("T.{q} = S.{q}", q = quote_ident(k)))
@@ -116,6 +128,18 @@ pub(crate) fn build_delete_by_keys(
     dataset: &str,
     table: &str,
 ) -> String {
+    build_delete_by_keys_with(columns, key, project, dataset, table, "@deletes")
+}
+
+/// [`build_delete_by_keys`] over the keys parameter `deletes_param`.
+pub(crate) fn build_delete_by_keys_with(
+    columns: &[FieldSpec],
+    key: &[String],
+    project: &str,
+    dataset: &str,
+    table: &str,
+    deletes_param: &str,
+) -> String {
     let preds = key
         .iter()
         .map(|k| {
@@ -131,7 +155,7 @@ pub(crate) fn build_delete_by_keys(
         .collect::<Vec<_>>()
         .join(" AND ");
     format!(
-        "DELETE FROM {t} T WHERE EXISTS (SELECT 1 FROM UNNEST(JSON_QUERY_ARRAY(@deletes)) AS d WHERE {preds})",
+        "DELETE FROM {t} T WHERE EXISTS (SELECT 1 FROM UNNEST(JSON_QUERY_ARRAY({deletes_param})) AS d WHERE {preds})",
         t = table_ref(project, dataset, table),
     )
 }
@@ -182,6 +206,62 @@ pub(crate) fn build_upsert_idempotent_sql(
         stmts.push(build_delete_by_keys(columns, key, project, dataset, table));
     }
     stmts.push(build_merge_token(project, dataset));
+    wrap_transaction(&stmts)
+}
+
+/// The parameter names of run `i` of a page: the first run keeps `payload` /
+/// `deletes`, later runs `payload_<i>` / `deletes_<i>`.
+pub(crate) fn run_param_names(i: usize) -> (String, String) {
+    if i == 0 {
+        ("payload".into(), "deletes".into())
+    } else {
+        (format!("payload_{i}"), format!("deletes_{i}"))
+    }
+}
+
+/// One transaction for a whole page: each run's `[MERGE] [DELETE]` in page
+/// order, and — for exactly-once — the watermark guard first and the token
+/// `MERGE` last, so rows and token commit together however many runs the page
+/// needed. `runs` holds `(has_upserts, has_deletes)` per run.
+pub(crate) fn build_upsert_runs_sql(
+    columns: &[FieldSpec],
+    key: &[String],
+    runs: &[(bool, bool)],
+    exactly_once: bool,
+    project: &str,
+    dataset: &str,
+    table: &str,
+) -> String {
+    let mut stmts = Vec::new();
+    if exactly_once {
+        stmts.push(build_watermark_guard(project, dataset));
+    }
+    for (i, (has_upserts, has_deletes)) in runs.iter().enumerate() {
+        let (payload, deletes) = run_param_names(i);
+        if *has_upserts {
+            stmts.push(build_merge_upsert_with(
+                columns,
+                key,
+                project,
+                dataset,
+                table,
+                &format!("@{payload}"),
+            ));
+        }
+        if *has_deletes {
+            stmts.push(build_delete_by_keys_with(
+                columns,
+                key,
+                project,
+                dataset,
+                table,
+                &format!("@{deletes}"),
+            ));
+        }
+    }
+    if exactly_once {
+        stmts.push(build_merge_token(project, dataset));
+    }
     wrap_transaction(&stmts)
 }
 
@@ -330,6 +410,41 @@ pub(crate) fn build_cleanup_delete(
 mod tests {
     use super::*;
     use crate::idempotent::{BqType, FieldSpec};
+
+    #[test]
+    fn a_multi_run_page_is_one_transaction_with_the_token_last() {
+        let cols = vec![scalar("id", BqType::Int64), scalar("v", BqType::String)];
+        let key = vec!["id".to_string()];
+        let sql = build_upsert_runs_sql(
+            &cols,
+            &key,
+            &[(false, true), (true, false)],
+            true,
+            "p",
+            "d",
+            "t",
+        );
+        assert_eq!(sql.matches("BEGIN TRANSACTION").count(), 1, "{sql}");
+        assert_eq!(sql.matches("COMMIT TRANSACTION").count(), 1, "{sql}");
+        let delete = sql.find("DELETE FROM").unwrap();
+        let merge = sql
+            .find("MERGE INTO `p.d.t`")
+            .or_else(|| sql.find("MERGE INTO"))
+            .unwrap();
+        assert!(delete < merge, "run order is page order: {sql}");
+        assert!(
+            sql.contains("@deletes") && sql.contains("@payload_1"),
+            "{sql}"
+        );
+        let token = sql.find("MERGE `p.d._faucet_commit_token`").unwrap();
+        assert!(
+            token > merge,
+            "the watermark MERGE is the last statement: {sql}"
+        );
+        // one run keeps the original parameter names
+        let one = build_upsert_runs_sql(&cols, &key, &[(true, true)], false, "p", "d", "t");
+        assert!(one.contains("@payload") && !one.contains("payload_1"));
+    }
 
     fn scalar(name: &str, ty: BqType) -> FieldSpec {
         FieldSpec {

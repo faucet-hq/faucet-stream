@@ -631,3 +631,11 @@ page (CDC, Kafka, Kinesis) makes the first flush commit the run's load job, and
 later appends then stream through `tabledata.insertAll` (see
 [Streaming & batching](#streaming--batching)), so all but the first page of such
 a run is billed at the streaming-insert rate and reported as `bytes_streamed`.
+
+## Keyed pages with weakly equal keys
+
+A keyed page whose keys may be equal to BigQuery (`7` and `"7"`, `true` and
+`"true"`, two spellings of a timestamp) is applied as ordered runs inside one
+multi-statement transaction; with `delivery: exactly_once` the watermark guard
+comes first and the token `MERGE` last, so the whole page and its token commit
+together.

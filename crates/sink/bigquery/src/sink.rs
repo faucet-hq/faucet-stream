@@ -2789,11 +2789,11 @@ impl BigQueryDriver {
     /// The caller must have already validated `plan.failed` is empty (and, for
     /// the exactly-once path, ensured the commit table exists). Returns the
     /// number of rows applied (upserts + deletes).
-    /// Run a keyed page as ordered runs (R59/R60): each run is one MERGE-then-
-    /// DELETE script that never holds two keys the database may treat as equal,
-    /// so a delete and a later upsert of one row apply in page order. The
-    /// exactly-once token rides on the last run only; a replay re-runs the
-    /// earlier (idempotent) runs.
+    /// Run a keyed page as ordered runs (R59/R60) in ONE multi-statement
+    /// transaction: each run is a MERGE-then-DELETE that never holds two keys the
+    /// database may treat as equal, so a delete and a later upsert of one row
+    /// apply in page order, and for exactly-once the watermark guard and token
+    /// commit with every run (no partial page is ever visible or tokenless).
     async fn run_upsert_runs(
         &self,
         calls: &CallSlot,
@@ -2805,85 +2805,46 @@ impl BigQueryDriver {
             &self.config.write,
             faucet_core::write_mode::text_fold_exact,
         );
-        let last = plans.len().saturating_sub(1);
-        let mut total = 0;
-        for (i, plan) in plans.iter().enumerate() {
-            total += self
-                .run_upsert_script(calls, plan, if i == last { token } else { None })
-                .await?;
-        }
-        if plans.is_empty() && token.is_some() {
-            total += self
-                .run_upsert_script(calls, &faucet_core::WritePlan::default(), token)
-                .await?;
-        }
-        Ok(total)
-    }
-
-    async fn run_upsert_script(
-        &self,
-        calls: &CallSlot,
-        plan: &faucet_core::WritePlan,
-        token: Option<(&str, &str)>,
-    ) -> Result<usize, FaucetError> {
         let columns = self.target_schema(calls).await?;
         merge::validate_keys_present(&columns, &self.config.write.key)?;
-        let upserts = idempotent::canonical_records(&columns, &plan.upserts);
-        self.reject_unknown_fields(&columns, &upserts)?;
-
-        let has_upserts = !plan.upserts.is_empty();
-        let has_deletes = !plan.deletes.is_empty();
-        if !has_upserts && !has_deletes {
-            // Nothing planned; for the exactly-once path the bookmark still
-            // needs its token, so emit the watermark MERGE alone.
-            if token.is_none() {
-                return Ok(0);
+        let mut runs = Vec::with_capacity(plans.len());
+        let mut params = Vec::new();
+        let mut total = 0;
+        for (i, plan) in plans.iter().enumerate() {
+            let upserts = idempotent::canonical_records(&columns, &plan.upserts);
+            self.reject_unknown_fields(&columns, &upserts)?;
+            let (payload_name, deletes_name) = merge::run_param_names(i);
+            if !plan.upserts.is_empty() {
+                let payload = serde_json::to_string(&*upserts).map_err(|e| {
+                    FaucetError::Sink(format!("bigquery upsert: serialize payload: {e}"))
+                })?;
+                params.push(Self::string_param(&payload_name, &payload));
             }
+            if !plan.deletes.is_empty() {
+                params.push(Self::string_param(
+                    &deletes_name,
+                    &deletes_to_payload(&plan.deletes),
+                ));
+            }
+            runs.push((!plan.upserts.is_empty(), !plan.deletes.is_empty()));
+            total += plan.upserts.len() + plan.deletes.len();
         }
-
-        let key = &self.config.write.key;
-        let (project, dataset, table) = (
+        if total == 0 && token.is_none() {
+            return Ok(0);
+        }
+        let sql = merge::build_upsert_runs_sql(
+            &columns,
+            &self.config.write.key,
+            &runs,
+            token.is_some(),
             &self.config.project_id,
             &self.config.dataset_id,
             &self.config.table_id,
         );
-        let sql = match token {
-            Some(_) => merge::build_upsert_idempotent_sql(
-                &columns,
-                key,
-                has_upserts,
-                has_deletes,
-                project,
-                dataset,
-                table,
-            ),
-            None => merge::build_upsert_transaction_sql(
-                &columns,
-                key,
-                has_upserts,
-                has_deletes,
-                project,
-                dataset,
-                table,
-            ),
-        };
-
-        let mut params = Vec::new();
-        if has_upserts {
-            let payload = serde_json::to_string(&*upserts).map_err(|e| {
-                FaucetError::Sink(format!("bigquery upsert: serialize payload: {e}"))
-            })?;
-            params.push(Self::string_param("payload", &payload));
-        }
-        if has_deletes {
-            let deletes = deletes_to_payload(&plan.deletes);
-            params.push(Self::string_param("deletes", &deletes));
-        }
         if let Some((scope, tok)) = token {
             params.push(Self::string_param("scope", scope));
             params.push(Self::string_param("token", tok));
         }
-
         let mut req = QueryRequest::new(sql);
         req.use_legacy_sql = false;
         req.parameter_mode = Some("NAMED".to_string());
@@ -2894,11 +2855,9 @@ impl BigQueryDriver {
             req.request_id = Some(idempotent::build_request_id(scope, tok));
         }
         req.query_parameters = Some(params);
-
         self.run_transaction(calls, req, "bigquery upsert write")
             .await?;
-
-        Ok(plan.upserts.len() + plan.deletes.len())
+        Ok(total)
     }
 
     /// Delete rows in `scope` whose key was not written by this run (#478).
