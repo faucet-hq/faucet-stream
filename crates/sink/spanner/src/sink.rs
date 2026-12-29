@@ -1661,6 +1661,9 @@ impl SpannerDriver {
         let records: &[Value] = &canonical;
         let spec = self.keyed_spec(&meta);
         let mut planned: Vec<Planned> = Vec::with_capacity(records.len());
+        // The input rows each planned mutation stands for, in `planned` order
+        // (a keyed page coalesces rows sharing a key into one mutation).
+        let mut covers: Vec<Vec<usize>> = Vec::with_capacity(records.len());
         if matches!(self.config.write.write_mode, faucet_core::WriteMode::Append) {
             let mut warned = self
                 .warned_fields
@@ -1669,7 +1672,10 @@ impl SpannerDriver {
             for (idx, record) in records.iter().enumerate() {
                 match build_row_mutation(table, record, &meta, WriteOp::InsertOrUpdate, &mut warned)
                 {
-                    Ok(p) => planned.push(p),
+                    Ok(p) => {
+                        planned.push(p);
+                        covers.push(vec![idx]);
+                    }
                     Err(msg) => {
                         outcomes[idx] = Err(FaucetError::Sink(format!("spanner append: {msg}")));
                     }
@@ -1683,6 +1689,16 @@ impl SpannerDriver {
                 &spec,
                 faucet_core::write_mode::text_fold_exact,
             );
+            let mut rows_by_key: std::collections::HashMap<String, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (idx, record) in records.iter().enumerate() {
+                if let Some(k) = faucet_core::write_mode::record_key(record, &spec.key) {
+                    rows_by_key
+                        .entry(faucet_core::key_to_doc_id(&k, ""))
+                        .or_default()
+                        .push(idx);
+                }
+            }
             let mut failed_keys: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             {
@@ -1699,7 +1715,17 @@ impl SpannerDriver {
                             WriteOp::InsertOrUpdate,
                             &mut warned,
                         ) {
-                            Ok(p) => planned.push(p),
+                            Ok(p) => {
+                                planned.push(p);
+                                covers.push(
+                                    faucet_core::write_mode::record_key(record, &spec.key)
+                                        .and_then(|k| {
+                                            rows_by_key.get(&faucet_core::key_to_doc_id(&k, ""))
+                                        })
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                );
+                            }
                             Err(msg) => {
                                 if let Some(k) =
                                     faucet_core::write_mode::record_key(record, &spec.key)
@@ -1711,7 +1737,15 @@ impl SpannerDriver {
                     }
                     for key_tuple in &plan.deletes {
                         match build_delete_mutation(table, key_tuple, &meta) {
-                            Ok(p) => planned.push(p),
+                            Ok(p) => {
+                                planned.push(p);
+                                covers.push(
+                                    rows_by_key
+                                        .get(&faucet_core::key_to_doc_id(key_tuple, ""))
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                );
+                            }
                             Err(msg) => {
                                 failed_keys.insert(faucet_core::key_to_doc_id(key_tuple, ""), msg);
                             }
@@ -1735,12 +1769,42 @@ impl SpannerDriver {
         for (idx, msg) in ambiguous {
             outcomes[idx] = Err(FaucetError::Sink(format!("spanner {mode}: {msg}")));
         }
-        for chunk in chunk_by_cells(planned, self.config.batch_size, CELL_BUDGET) {
-            self.client
-                .apply(chunk)
-                .within(calls, "commit")
-                .await?
-                .map_err(|e| sink_err("commit", e))?;
+        let chunks = chunk_by_cells(planned, self.config.batch_size, CELL_BUDGET);
+        let mut covers = covers.into_iter();
+        let mut committed = false;
+        let mut cut: Option<(FaucetError, Vec<usize>)> = None;
+        for chunk in chunks {
+            let rows: Vec<usize> = covers.by_ref().take(chunk.len()).flatten().collect();
+            if cut.is_some() {
+                // Not sent: an earlier chunk already failed.
+                if let Some((_, later)) = cut.as_mut() {
+                    later.extend(rows);
+                }
+                continue;
+            }
+            let sent = match self.client.apply(chunk).within(calls, "commit").await {
+                Ok(r) => r.map_err(|e| sink_err("commit", e)),
+                Err(e) => Err(e),
+            };
+            match sent {
+                Ok(_) => committed = true,
+                Err(e) => cut = Some((e, rows)),
+            }
+        }
+        if let Some((cause, rows)) = cut {
+            if !committed {
+                // Nothing landed: the page fails as a whole, as before.
+                return Err(cause);
+            }
+            // Earlier chunks committed and keep their outcomes; the cut chunk
+            // and every later one fail (outcome unknown or not sent).
+            let mut failed = faucet_core::driver::RowOutcomes::new();
+            failed.fail_undecided(rows, &cause, "spanner");
+            for (idx, outcome) in failed.into_map() {
+                if outcomes[idx].is_ok() {
+                    outcomes[idx] = outcome;
+                }
+            }
         }
         Ok(outcomes)
     }
