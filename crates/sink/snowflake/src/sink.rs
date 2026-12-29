@@ -584,10 +584,12 @@ impl SnowflakeDriver {
         // the statement completes (#78/#17).
         let is_async = status.as_u16() == 202;
 
-        let sf_resp: SnowflakeResponse = resp
-            .json()
-            .await
-            .map_err(|e| FaucetError::Sink(format!("failed to parse Snowflake response: {e}")))?;
+        let sf_resp: SnowflakeResponse = faucet_core::http::read_json_limited(
+            resp,
+            Some(faucet_core::http::DEFAULT_MAX_RESPONSE_BYTES),
+        )
+        .await
+        .map_err(|e| FaucetError::Sink(format!("failed to parse Snowflake response: {e}")))?;
 
         if is_async {
             let handle = sf_resp.statement_handle.ok_or_else(|| {
@@ -693,7 +695,12 @@ impl SnowflakeDriver {
                 )));
             }
             guard.disarm();
-            let sf_resp: SnowflakeResponse = resp.json().await.map_err(|e| {
+            let sf_resp: SnowflakeResponse = faucet_core::http::read_json_limited(
+                resp,
+                Some(faucet_core::http::DEFAULT_MAX_RESPONSE_BYTES),
+            )
+            .await
+            .map_err(|e| {
                 FaucetError::Sink(format!("failed to parse Snowflake poll response: {e}"))
             })?;
             check_statement_code(&sf_resp)?;
