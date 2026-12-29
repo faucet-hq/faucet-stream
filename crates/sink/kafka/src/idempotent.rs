@@ -147,6 +147,7 @@ pub(crate) async fn read_last_token(
     config: &KafkaSinkConfig,
     base: &ClientConfig,
     scope: &str,
+    with_legacy: bool,
 ) -> Result<Option<String>, FaucetError> {
     let mut cfg = base.clone();
     cfg.set("group.id", "faucet-commit-token-reader");
@@ -162,7 +163,11 @@ pub(crate) async fn read_last_token(
     let topic = spec.commit_token_topic;
     let prefix = spec.transactional_id_prefix;
     let key = token_key(prefix.as_deref(), scope);
-    let legacy = (prefix.is_some() && spec.migrate_unprefixed_token).then(|| scope.to_string());
+    // The unprefixed-key migration applies to the legacy read only: a
+    // destination-qualified key (R321) has no older spelling to fall back to,
+    // and falling back would skip the adoption refusal rule.
+    let legacy = (with_legacy && prefix.is_some() && spec.migrate_unprefixed_token)
+        .then(|| scope.to_string());
     let timeout = config.message_timeout;
 
     tokio::task::spawn_blocking(move || {
