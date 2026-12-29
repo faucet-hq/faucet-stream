@@ -293,6 +293,34 @@ fn weakly_equal_keys_run_in_page_order<D: SqlDialect>(d: D) {
     assert_eq!(engine.plan_keyed(&distinct).unwrap().len(), 1, "{name}");
 }
 
+fn d_is_upper_fold<D: SqlDialect>(e: &SqlSinkEngine<D>) -> bool {
+    e.dialect().column_matching() == ColumnMatching::UpperFold
+}
+
+/// R245: two fields of one record mapping onto one column fail the row for
+/// every dialect that folds names; exact dialects write both columns.
+fn two_fields_on_one_column_fail_the_row<D: SqlDialect>(d: D) {
+    let name = d.name();
+    let folds = d.column_matching() != ColumnMatching::Exact;
+    let engine = SqlSinkEngine::new(d, spec(WriteMode::Append, &[]));
+    let t = target(engine.dialect(), "t");
+    let upper = d_is_upper_fold(&engine);
+    let columns = vec![TableColumn::new(if upper { "ABC" } else { "abc" }, "int")];
+    let page = vec![json!({"abc": 1, "ABC": 2})];
+    let got = engine.map_page(&t, &columns, &page);
+    if folds {
+        let err = got.expect_err(name).to_string();
+        assert!(err.contains("both map to column"), "{name}: {err}");
+    } else {
+        assert!(got.is_ok(), "{name}");
+    }
+}
+
+#[test]
+fn matrix_field_collision() {
+    every_dialect!(two_fields_on_one_column_fail_the_row);
+}
+
 #[test]
 fn matrix_weak_key_identity() {
     every_keyed_dialect!(weakly_equal_keys_run_in_page_order);

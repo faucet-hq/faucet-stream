@@ -451,6 +451,14 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
             if cells.is_empty() {
                 return Err(self.no_match_error(index, obj, columns, &target.name));
             }
+            if let Some((field, column)) = index_of.collision(obj, cells.len()) {
+                return Err(FaucetError::Sink(collision_message(
+                    &self.dialect,
+                    index,
+                    &field,
+                    &column,
+                )));
+            }
             self.warn_unmatched(obj, &index_of, &target.name);
             rows.push(MatchedRow { index, cells });
         }
@@ -1086,6 +1094,21 @@ pub fn split_page<D: SqlDialect + ?Sized>(
     }
 }
 
+/// The refusal for a record with two fields on one column (R245): writing
+/// either would silently drop the other.
+fn collision_message<D: SqlDialect + ?Sized>(
+    dialect: &D,
+    index: usize,
+    field: &str,
+    column: &str,
+) -> String {
+    format!(
+        "{} row {index}: field '{field}' and another field of the record both map to column \
+         '{column}'; rename one of them (the destination matches names ignoring case)",
+        dialect.name()
+    )
+}
+
 /// Why [`split_page`] fails the record at `idx`, if it does.
 #[allow(clippy::too_many_arguments)]
 fn row_refusal<D: SqlDialect + ?Sized>(
@@ -1102,6 +1125,9 @@ fn row_refusal<D: SqlDialect + ?Sized>(
     let cells = index.match_record(obj);
     if require_match && cells.is_empty() {
         return Some(no_match_message(dialect, idx, obj, columns, table));
+    }
+    if let Some((field, column)) = index.collision(obj, cells.len()) {
+        return Some(collision_message(dialect, idx, &field, &column));
     }
     cells
         .iter()

@@ -221,6 +221,71 @@ impl<'c> ColumnIndex<'c> {
         cells
     }
 
+    /// Two fields of `obj` that map onto one column (`abc` and `ABC` under a
+    /// case-insensitive match), as `(field, column)` of the second one found.
+    /// `cells_len` is the number of cells [`match_record`](Self::match_record)
+    /// returned for `obj`: when every field produced a cell no two can share a
+    /// column, so the check costs nothing on the common path.
+    pub fn collision(
+        &self,
+        obj: &Map<String, Value>,
+        cells_len: usize,
+    ) -> Option<(String, String)> {
+        if self.matching == ColumnMatching::Exact || cells_len >= obj.len() {
+            return None;
+        }
+        let unmatched = obj.keys().filter(|k| self.unmatched_fields_one(k)).count();
+        if cells_len + unmatched >= obj.len() {
+            return None;
+        }
+        let mut taken: HashMap<&str, &str> = HashMap::new();
+        for k in obj.keys() {
+            if self.unmatched_fields_one(k) {
+                continue;
+            }
+            let column = if self.exact.contains(k.as_str()) {
+                k.as_str()
+            } else {
+                let found = match self.matching {
+                    ColumnMatching::UpperFold => self
+                        .columns
+                        .iter()
+                        .find(|c| c.name == k.to_uppercase())
+                        .map(|c| c.name.as_str()),
+                    _ => {
+                        let lk = k.to_ascii_lowercase();
+                        self.lower
+                            .iter()
+                            .position(|l| *l == lk)
+                            .map(|i| self.columns[i].name.as_str())
+                    }
+                };
+                match found {
+                    Some(c) => c,
+                    None => continue,
+                }
+            };
+            if let Some(first) = taken.insert(column, k.as_str()) {
+                let _ = first;
+                return Some((k.clone(), column.to_owned()));
+            }
+        }
+        None
+    }
+
+    fn unmatched_fields_one(&self, k: &str) -> bool {
+        match self.matching {
+            ColumnMatching::Exact => !self.exact.contains(k),
+            ColumnMatching::CaseInsensitive => !self.folded.contains_key(&k.to_ascii_lowercase()),
+            ColumnMatching::FoldUnique => {
+                !self.exact.contains(k) && self.folded.get(&k.to_ascii_lowercase()) != Some(&1)
+            }
+            ColumnMatching::UpperFold => {
+                column_for_field(k, &self.upper, ColumnMatching::UpperFold).is_none()
+            }
+        }
+    }
+
     /// `obj`'s fields under their folded names, for the columns no field
     /// names exactly.
     fn alternate<'a>(&self, obj: &'a Map<String, Value>) -> HashMap<String, &'a Value> {
@@ -417,6 +482,36 @@ mod tests {
 
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn two_fields_on_one_column_are_a_collision() {
+        let c = cols(&["abc", "id"]);
+        let o = obj(json!({"abc": 1, "ABC": 2, "id": 3}));
+        for m in [ColumnMatching::CaseInsensitive, ColumnMatching::FoldUnique] {
+            let idx = ColumnIndex::new(&c, m);
+            let cells = idx.match_record(&o);
+            let (field, column) = idx.collision(&o, cells.len()).expect("collision");
+            assert_eq!(column, "abc", "{m:?}");
+            assert!(field.eq_ignore_ascii_case("abc"), "{m:?}");
+        }
+        let c = cols(&["ABC"]);
+        let o = obj(json!({"abc": 1, "ABC": 2}));
+        let idx = ColumnIndex::new(&c, ColumnMatching::UpperFold);
+        let cells = idx.match_record(&o);
+        assert!(idx.collision(&o, cells.len()).is_some());
+    }
+
+    #[test]
+    fn an_unknown_extra_field_is_not_a_collision() {
+        let c = cols(&["abc"]);
+        let o = obj(json!({"abc": 1, "zzz": 2}));
+        let idx = ColumnIndex::new(&c, ColumnMatching::CaseInsensitive);
+        let cells = idx.match_record(&o);
+        assert!(idx.collision(&o, cells.len()).is_none());
+        let exact = ColumnIndex::new(&c, ColumnMatching::Exact);
+        let o = obj(json!({"abc": 1, "ABC": 2}));
+        assert!(exact.collision(&o, 1).is_none());
     }
 
     #[test]
