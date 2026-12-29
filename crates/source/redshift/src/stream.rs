@@ -70,7 +70,8 @@ const MAX_EMPTY_PAGES: u32 = 32;
 /// Result-completeness evidence for a Data API read: a repeated `NextToken` is
 /// a cycle (it would duplicate rows or spin), a run of empty pages is bounded,
 /// and at the end the rows read must equal the total the service reported
-/// (`TotalNumRows`, else `DescribeStatement.ResultRows`). Pure.
+/// (`GetStatementResult.TotalNumRows`; `DescribeStatement.ResultRows` is not used: the
+/// API documents it as rows returned *or affected*). Pure.
 #[derive(Debug, Default)]
 struct PageWalk {
     expected: Option<i64>,
@@ -80,13 +81,6 @@ struct PageWalk {
 }
 
 impl PageWalk {
-    fn new(described_rows: i64) -> Self {
-        Self {
-            expected: Some(described_rows).filter(|n| *n >= 0),
-            ..Self::default()
-        }
-    }
-
     /// One page arrived with `rows` rows, a total (if reported) and the next
     /// token (if any). Returns whether the result is exhausted.
     fn page(
@@ -316,7 +310,7 @@ impl RedshiftSource {
                     token: None,
                     columns: Vec::new(),
                     done: !done.has_result_set,
-                    walk: PageWalk::new(done.rows),
+                    walk: PageWalk::default(),
                 })
             }
             Conn::Wire(pool) => {
@@ -697,22 +691,19 @@ mod walk_tests {
     #[test]
     fn the_page_walk_reconciles_totals_and_refuses_cycles() {
         // Total from the page wins over the described count; exact match passes.
-        let mut w = PageWalk::new(7);
+        let mut w = PageWalk::default();
         assert!(!w.page(2, Some(5), Some("t1")).unwrap());
         assert!(w.page(3, Some(5), None).unwrap());
         // Short result.
-        let mut w = PageWalk::new(-1);
+        let mut w = PageWalk::default();
         assert!(!w.page(2, Some(5), Some("t1")).unwrap());
         let e = w.page(1, Some(5), None).unwrap_err().to_string();
         assert!(e.contains("3 of 5"), "{e}");
         // No evidence at all: nothing to compare.
-        let mut w = PageWalk::new(-1);
+        let mut w = PageWalk::default();
         assert!(w.page(4, None, None).unwrap());
-        // Described rows are the fallback.
-        let mut w = PageWalk::new(2);
-        assert!(w.page(1, None, None).is_err());
         // A repeated token is a cycle.
-        let mut w = PageWalk::new(-1);
+        let mut w = PageWalk::default();
         assert!(!w.page(1, None, Some("a")).unwrap());
         assert!(
             w.page(1, None, Some("a"))
@@ -721,7 +712,7 @@ mod walk_tests {
                 .contains("repeated")
         );
         // Fresh tokens on endless empty pages are bounded.
-        let mut w = PageWalk::new(-1);
+        let mut w = PageWalk::default();
         let mut err = None;
         for i in 0..100 {
             if let Err(e) = w.page(0, None, Some(&format!("t{i}"))) {

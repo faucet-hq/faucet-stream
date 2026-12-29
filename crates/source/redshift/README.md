@@ -35,7 +35,7 @@ target: `redshift://workgroup:<name>/<database>`).
 ## Completeness checks (Data API)
 
 A Data API read compares the rows it received with the total the service
-reports (`TotalNumRows`, else the statement's `ResultRows`) and fails on a
+reports (`TotalNumRows`; `ResultRows` is not trusted because the API defines it as rows returned or affected) and fails on a
 mismatch. A repeated `NextToken` fails the read (it would duplicate rows or never
 end), and more than 32 empty pages in a row stop it. A total the service does not
 report is not checked.
