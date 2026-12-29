@@ -48,6 +48,13 @@ pub struct MysqlSourceConfig {
     #[serde(default = "default_read_timeout_secs")]
     #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub read_timeout_secs: u64,
+    /// Longest a planning or metadata query (catalog discovery, primary keys,
+    /// shard bounds, range digests) may take, in seconds (default 300; `0` =
+    /// no limit). These legitimately scan, so they are not bound by
+    /// `read_timeout_secs`; the describe and charset probes are.
+    #[serde(default = "default_metadata_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
+    pub metadata_timeout_secs: u64,
     /// What to do with a number inside a JSON column that a 64-bit float
     /// cannot represent exactly (more than about 17 significant digits, or
     /// beyond the `u64` / `i64` range): `fail` (default) fails the read with
@@ -127,6 +134,10 @@ pub struct ShardConfig {
     pub key: String,
 }
 
+fn default_metadata_timeout_secs() -> u64 {
+    300
+}
+
 fn default_read_timeout_secs() -> u64 {
     3600
 }
@@ -162,6 +173,7 @@ impl MysqlSourceConfig {
             batch_size: DEFAULT_BATCH_SIZE,
             shard: None,
             read_timeout_secs: default_read_timeout_secs(),
+            metadata_timeout_secs: default_metadata_timeout_secs(),
             json_big_numbers: faucet_core::JsonBigNumbers::Fail,
             net_write_timeout_secs: default_read_timeout_secs(),
             replication: MysqlReplication::Full,

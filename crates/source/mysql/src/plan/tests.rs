@@ -167,7 +167,7 @@ async fn the_plan_decodes_every_type_as_the_cascade_does() {
     config.json_big_numbers = faucet_core::JsonBigNumbers::String;
     let source = MysqlSource::new(config).await.expect("source");
     let query = "SELECT * FROM every_type WHERE id <> 3 ORDER BY id";
-    let text_columns = source.text_columns(query, &[]).await;
+    let text_columns = source.text_columns(query, &[]).await.unwrap();
     let json = source.json_context();
     let rows = sqlx::query(query).fetch_all(&pool).await.expect("rows");
     let cascade: Vec<Result<Value, String>> = rows

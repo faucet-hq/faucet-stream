@@ -144,14 +144,17 @@ impl MysqlSource {
         };
         let described = self
             .calls
-            .call_once("describe", async {
-                (&self.pool).describe(inner).await.map_err(|e| {
-                    FaucetError::Source(format!(
-                        "mysql: could not describe the incremental query to read the type of \
+            .call_once(
+                "describe",
+                self.timed(self.config.read_timeout_secs, async {
+                    (&self.pool).describe(inner).await.map_err(|e| {
+                        FaucetError::Source(format!(
+                            "mysql: could not describe the incremental query to read the type of \
                          cursor column {column:?}: {e}"
-                    ))
-                })
-            })
+                        ))
+                    })
+                }),
+            )
             .await?;
         let mut matches = described
             .columns()
@@ -222,19 +225,22 @@ impl MysqlSource {
         &self,
         query: &str,
         bind_values: &[Value],
-    ) -> std::collections::HashSet<String> {
+    ) -> Result<std::collections::HashSet<String>, FaucetError> {
         use sqlx::{Executor, TypeInfo};
         let described = self
             .calls
-            .call_once("describe", async {
-                (&self.pool)
-                    .describe(query)
-                    .await
-                    .map_err(|e| FaucetError::Source(e.to_string()))
-            })
+            .call_once(
+                "describe",
+                self.timed(self.config.read_timeout_secs, async {
+                    (&self.pool)
+                        .describe(query)
+                        .await
+                        .map_err(|e| FaucetError::Source(e.to_string()))
+                }),
+            )
             .await;
         let Ok(described) = described else {
-            return Default::default();
+            return Ok(Default::default());
         };
         let flagged: Vec<String> = described
             .columns()
@@ -243,7 +249,7 @@ impl MysqlSource {
             .map(|c| c.name().to_string())
             .collect();
         if flagged.is_empty() {
-            return Default::default();
+            return Ok(Default::default());
         }
         let all: Vec<String> = described
             .columns()
@@ -251,25 +257,41 @@ impl MysqlSource {
             .map(|c| c.name().to_string())
             .collect();
         let Some(probe) = charset_probe_query(query, &all) else {
-            return Default::default();
+            return Ok(Default::default());
         };
         let probed = self
             .calls
-            .call_once("describe", async {
-                bind_params(sqlx::query(&probe), bind_values)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|e| FaucetError::Source(e.to_string()))
-            })
+            .call_once(
+                "describe",
+                self.timed(self.config.read_timeout_secs, async {
+                    bind_params(sqlx::query(&probe), bind_values)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(|e| FaucetError::Source(e.to_string()))
+                }),
+            )
             .await;
         let row = match probed {
             Ok(row) => row,
+            // The probe itself fails for a BLOB column (`MAX(blob)` is not
+            // allowed), so a failed probe cannot be a read error: those
+            // columns stay base64. Say so, with the cast that avoids it (R366).
             Err(e) => {
-                tracing::debug!(error = %e, "mysql: charset probe failed; binary-collation text stays base64");
-                return Default::default();
+                let fixes = flagged
+                    .iter()
+                    .map(|c| format!("CAST(`{c}` AS CHAR CHARACTER SET utf8mb4) AS `{c}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tracing::warn!(
+                    error = %e,
+                    "mysql: could not read the character set of binary-flagged column(s) {flagged:?}; \
+                     they are emitted as base64. For text, cast it: {fixes}"
+                );
+                return Ok(Default::default());
             }
         };
-        all.iter()
+        Ok(all
+            .iter()
             .enumerate()
             .filter(|(i, name)| {
                 flagged.contains(name)
@@ -280,7 +302,7 @@ impl MysqlSource {
                         .is_some_and(|cs| !cs.eq_ignore_ascii_case("binary"))
             })
             .map(|(_, name)| name.clone())
-            .collect()
+            .collect())
     }
 
     pub(crate) fn json_context(&self) -> JsonContext<'_> {
@@ -596,6 +618,30 @@ pub(crate) fn bytes_to_json(bytes: Vec<u8>, is_text: bool) -> Value {
         bytes
     };
     Value::String(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+impl MysqlSource {
+    /// Bound a metadata or planning round trip (describe, charset probe,
+    /// catalog, shard bounds, digest) by `secs` seconds (`0` = no limit): the
+    /// row-read timeout never covered them, so a server that stopped answering
+    /// hung the run before its first row (R154).
+    async fn timed<T>(
+        &self,
+        secs: u64,
+        fut: impl std::future::Future<Output = Result<T, FaucetError>>,
+    ) -> Result<T, FaucetError> {
+        if secs == 0 {
+            return fut.await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(secs), fut)
+            .await
+            .unwrap_or_else(|_| {
+                Err(FaucetError::Source(format!(
+                    "MySQL metadata query timed out after {secs}s waiting for the server \
+                     (read_timeout_secs / metadata_timeout_secs)"
+                )))
+            })
+    }
 }
 
 /// Await a server read, failing it after `secs` seconds (`0` = no limit), so a
@@ -926,7 +972,7 @@ impl faucet_core::Source for MysqlSource {
         }
         let (query_str, bind_values) = resolve_query(&self.config, context);
         let query_str = self.shard_wrap(query_str);
-        let text_columns = self.text_columns(&query_str, &bind_values).await;
+        let text_columns = self.text_columns(&query_str, &bind_values).await?;
         let query = bind_params(sqlx::query(&query_str), &bind_values);
 
         let rows = self
@@ -972,7 +1018,7 @@ impl faucet_core::Source for MysqlSource {
 
         Box::pin(async_stream::try_stream! {
             let (query_str, bind_values, mut tracker) = self.plan_fetch(context).await?;
-            let text_columns = self.text_columns(&query_str, &bind_values).await;
+            let text_columns = self.text_columns(&query_str, &bind_values).await?;
             let query = bind_params(sqlx::query(&query_str), &bind_values);
 
             let calls = self.calls.get();
@@ -1107,12 +1153,15 @@ impl faucet_core::Source for MysqlSource {
         let (query, binds, _) = self.plan_fetch(context).await?;
         let described = self
             .calls
-            .call_once("describe", async {
-                (&self.pool)
-                    .describe(query.as_str())
-                    .await
-                    .map_err(|e| FaucetError::Source(e.to_string()))
-            })
+            .call_once(
+                "describe",
+                self.timed(self.config.read_timeout_secs, async {
+                    (&self.pool)
+                        .describe(query.as_str())
+                        .await
+                        .map_err(|e| FaucetError::Source(e.to_string()))
+                }),
+            )
             .await;
         let Ok(described) = described else {
             return Ok(None);
@@ -1122,7 +1171,7 @@ impl faucet_core::Source for MysqlSource {
             .iter()
             .any(|c| BINARY_FLAGGED.contains(&c.type_info().name()));
         let text = if flagged {
-            self.text_columns(&query, &binds).await
+            self.text_columns(&query, &binds).await?
         } else {
             Default::default()
         };
@@ -1167,11 +1216,14 @@ impl faucet_core::Source for MysqlSource {
              ORDER BY c.table_name, c.ordinal_position";
         let rows = self
             .calls
-            .call_once("discover", async {
-                sqlx::query(sql).fetch_all(&self.pool).await.map_err(|e| {
-                    FaucetError::Source(format!("mysql: catalog discovery failed: {e}"))
-                })
-            })
+            .call_once(
+                "discover",
+                self.timed(self.config.metadata_timeout_secs, async {
+                    sqlx::query(sql).fetch_all(&self.pool).await.map_err(|e| {
+                        FaucetError::Source(format!("mysql: catalog discovery failed: {e}"))
+                    })
+                }),
+            )
             .await?;
 
         let catalog: Vec<CatalogRow> = rows
@@ -1195,7 +1247,10 @@ impl faucet_core::Source for MysqlSource {
 
         let keys = self
             .calls
-            .call_once("discover", primary_keys(&self.pool))
+            .call_once(
+                "discover",
+                self.timed(self.config.metadata_timeout_secs, primary_keys(&self.pool)),
+            )
             .await?;
         Ok(faucet_core::attach_primary_keys(
             descriptors_from_catalog(catalog),
@@ -1227,18 +1282,21 @@ impl faucet_core::Source for MysqlSource {
         let bounds_sql = pk_bounds_query(&base, &quote_ident_mysql(&shard_cfg.key), "SIGNED");
         let row = self
             .calls
-            .call_once("query", async {
-                bind_params(sqlx::query(&bounds_sql), &binds)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|e| {
-                        FaucetError::Source(format!(
-                            "mysql: failed to compute shard bounds for key {:?} \
+            .call_once(
+                "query",
+                self.timed(self.config.metadata_timeout_secs, async {
+                    bind_params(sqlx::query(&bounds_sql), &binds)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(|e| {
+                            FaucetError::Source(format!(
+                                "mysql: failed to compute shard bounds for key {:?} \
                      (it must be an integer-typed column): {e}",
-                            shard_cfg.key
-                        ))
-                    })
-            })
+                                shard_cfg.key
+                            ))
+                        })
+                }),
+            )
             .await?;
 
         let lo: Option<i64> = row
@@ -1283,12 +1341,17 @@ impl faucet_core::Source for MysqlSource {
         let sql = digest_query(&inner, key, columns);
         let row = self
             .calls
-            .call_once("query", async {
-                bind_params(sqlx::query(&sql), &binds)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|e| FaucetError::Source(format!("mysql: range digest failed: {e}")))
-            })
+            .call_once(
+                "query",
+                self.timed(self.config.metadata_timeout_secs, async {
+                    bind_params(sqlx::query(&sql), &binds)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(|e| {
+                            FaucetError::Source(format!("mysql: range digest failed: {e}"))
+                        })
+                }),
+            )
             .await?;
         let rows: i64 = row
             .try_get("rows")
