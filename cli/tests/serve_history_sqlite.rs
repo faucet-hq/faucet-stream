@@ -2565,17 +2565,19 @@ async fn release_shard_is_owner_fenced_and_requeues() {
         size_estimate: None,
     };
     a.insert_shards("r", &[shard]).await.unwrap();
-    assert_eq!(
-        a.claim_shards(1, &faucet_cli::serve::pools::default_only())
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(!b.release_shard("r", "0").await.unwrap(), "not b's shard");
-    assert!(a.release_shard("r", "0").await.unwrap());
+    let held = a
+        .claim_shards(1, &faucet_cli::serve::pools::default_only())
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    let fence = faucet_cli::serve::history::Fence::Claimed(&held[0].claim);
     assert!(
-        !a.release_shard("r", "0").await.unwrap(),
+        !b.release_shard("r", "0", fence).await.unwrap(),
+        "not b's shard"
+    );
+    assert!(a.release_shard("r", "0", fence).await.unwrap());
+    assert!(
+        !a.release_shard("r", "0", fence).await.unwrap(),
         "no longer running"
     );
     let progress = a.shard_progress("r").await.unwrap();
@@ -3054,7 +3056,7 @@ async fn a_v9_database_gains_the_v10_table_and_column() {
             .fetch_one(&mut conn)
             .await
             .unwrap();
-    assert_eq!(version, "10");
+    assert_eq!(version, "11");
     let (readable,): (String,) =
         sqlx::query_as("SELECT version FROM faucet_serve_schema WHERE id='min_readable'")
             .fetch_one(&mut conn)

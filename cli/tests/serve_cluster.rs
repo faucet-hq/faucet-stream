@@ -79,7 +79,8 @@ async fn failover_reassigns_a_dead_instances_run_without_double_claim() {
         .await
         .unwrap();
     assert_eq!(claimed_b.len(), 1);
-    let mut term = b.get("r1").await.unwrap().unwrap();
+    // The record the claim returned carries b's claim token.
+    let mut term = claimed_b[0].clone();
     term.status = RunStatus::Completed;
     assert!(b.finalize_owned(&term).await.unwrap(), "owner b finalizes");
     assert_eq!(
@@ -345,13 +346,11 @@ async fn cancelling_a_sharded_run_stops_its_pending_shards_and_ends_cancelled() 
             .len(),
         1
     );
-    assert_eq!(
-        a.claim_shards(1, &faucet_cli::serve::pools::default_only())
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    let a_shard = a
+        .claim_shards(1, &faucet_cli::serve::pools::default_only())
+        .await
+        .unwrap();
+    assert_eq!(a_shard.len(), 1);
     a.request_cancel("big").await.unwrap();
 
     let p = a.shard_progress("big").await.unwrap();
@@ -380,9 +379,14 @@ async fn cancelling_a_sharded_run_stops_its_pending_shards_and_ends_cancelled() 
     );
 
     assert!(
-        a.finalize_shard("big", "1", ShardOutcome::Cancelled)
-            .await
-            .unwrap()
+        a.finalize_shard(
+            "big",
+            "1",
+            ShardOutcome::Cancelled,
+            faucet_cli::serve::history::Fence::Claimed(&a_shard[0].claim),
+        )
+        .await
+        .unwrap()
     );
     let p = a.shard_progress("big").await.unwrap();
     assert!(p.all_terminal());

@@ -832,14 +832,23 @@ async fn postgres_lease_statements_are_bounded_and_batched() {
     );
     assert_eq!(a.renew_shard_leases().await.unwrap(), 0);
 
-    let keys = vec![
+    let keys: Vec<_> = [
         mine.clone(),
         other.clone(),
         unique("run-missing"),
         format!("{mine}::0"),
-    ];
+    ]
+    .into_iter()
+    .map(faucet_cli::serve::history::LeaseKey::unclaimed)
+    .collect();
     assert!(a.leases_lost(&keys).await.unwrap().is_empty());
-    let mut lost = b.leases_lost(&keys).await.unwrap();
+    let mut lost: Vec<String> = b
+        .leases_lost(&keys)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| l.key)
+        .collect();
     lost.sort();
     let mut expected = vec![mine.clone(), other.clone()];
     expected.sort();

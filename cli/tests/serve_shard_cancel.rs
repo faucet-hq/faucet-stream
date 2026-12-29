@@ -123,17 +123,19 @@ async fn cancel_stops_unstarted_shards_and_the_run_ends_cancelled() {
         })
         .collect();
     ghost.insert_shards("big", &shards).await.unwrap();
-    assert_eq!(
-        ghost
-            .claim_shards(1, &faucet_cli::serve::pools::default_only())
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    let ghost_shard = ghost
+        .claim_shards(1, &faucet_cli::serve::pools::default_only())
+        .await
+        .unwrap();
+    assert_eq!(ghost_shard.len(), 1);
     assert!(
         ghost
-            .finalize_shard("big", "0", ShardOutcome::Completed)
+            .finalize_shard(
+                "big",
+                "0",
+                ShardOutcome::Completed,
+                faucet_cli::serve::history::Fence::Claimed(&ghost_shard[0].claim),
+            )
             .await
             .unwrap()
     );

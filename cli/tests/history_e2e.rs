@@ -75,6 +75,7 @@ fn record(id: &str, row_id: &str) -> RunRecord {
         tzdata: None,
         feed: None,
         pipeline_name_suffix: None,
+        claim: None,
     }
 }
 

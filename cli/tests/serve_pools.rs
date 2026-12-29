@@ -365,6 +365,9 @@ async fn two_pools_share_one_history_and_never_run_each_others_work() {
     ghost.upsert(&orphan).await.unwrap();
     let held = ghost.claim_pending(4, &["a".to_string()]).await.unwrap();
     assert_eq!(held.len(), 1, "the ghost holds the orphan");
+    // It crashed mid-run: the start was recorded (a claim that never started
+    // is requeued without spending an attempt, #1168).
+    assert!(ghost.start_owned(&held[0]).await.unwrap());
     let rec = wait_terminal(&a, "orphan").await;
     assert_eq!(rec["status"], "completed", "{rec}");
     assert_eq!(rec["pool"], "a");
