@@ -1388,7 +1388,77 @@ impl CommitTokenDriver for SpannerDriver {
         scope: &str,
     ) -> Result<Option<String>, FaucetError> {
         calls
+            .call_once("query", self.read_committed_token(&self.token_key(scope)))
+            .await
+    }
+
+    /// The destination qualifies the watermark row key (R321).
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        calls
             .call_once("query", self.read_committed_token(scope))
+            .await
+    }
+
+    /// Advance-only: a read-write transaction reads the qualified row and
+    /// writes the legacy token only when none is stored or it is lower.
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        self.ensure_token_table(calls).await?;
+        let key = self.token_key(scope);
+        let token = legacy_token.to_string();
+        let read_sql = format!(
+            "SELECT {tok} FROM {table} WHERE {scope_col} = @scope",
+            tok = faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL,
+            table = SPANNER_COMMIT_TOKEN_TABLE,
+            scope_col = faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
+        );
+        calls
+            .call_once("adopt", async {
+                self.client
+                    .read_write_transaction(move |tx| {
+                        let read_sql = read_sql.clone();
+                        let key = key.clone();
+                        let token = token.clone();
+                        Box::pin(async move {
+                            let mut stmt = Statement::new(read_sql);
+                            stmt.add_param("scope", &key);
+                            let stored: Option<String> = {
+                                let mut iter = tx.query(stmt).await?;
+                                match iter.next().await? {
+                                    Some(row) => Some(row.column::<String>(0)?),
+                                    None => None,
+                                }
+                            };
+                            if stored.as_deref().is_none_or(|s| s < token.as_str()) {
+                                tx.buffer_write(vec![insert_or_update(
+                                    SPANNER_COMMIT_TOKEN_TABLE,
+                                    &[
+                                        faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
+                                        faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL,
+                                        "updated_at",
+                                    ],
+                                    &[&key, &token, &CommitTimestamp::new()],
+                                )]);
+                            }
+                            Ok::<(), gcloud_spanner::client::Error>(())
+                        })
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| sink_err("adopt legacy token", e))
+            })
             .await
     }
 
@@ -1707,7 +1777,12 @@ enum Verdict {
 }
 
 impl SpannerDriver {
-    /// Read the last committed watermark token for `scope`.
+    /// The watermark row key for `scope` on this destination (R321).
+    fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
+    /// Read the last committed watermark token stored under the row key `scope`.
     async fn read_committed_token(&self, scope: &str) -> Result<Option<String>, FaucetError> {
         let mut tx = self
             .client
@@ -1757,7 +1832,7 @@ impl SpannerDriver {
         let (planned, count) = self.plan_page(records, &meta, WriteOp::Insert)?;
 
         let mut mutations: Vec<Mutation> = planned.into_iter().map(|p| p.mutation).collect();
-        let scope_owned = scope.to_string();
+        let scope_owned = self.token_key(scope);
         // The token may carry a `#<bookmark>` suffix — stored verbatim,
         // never parsed.
         let token_owned = token.to_string();
