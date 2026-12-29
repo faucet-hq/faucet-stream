@@ -1581,7 +1581,42 @@ pipeline:
             crate::registry::build_sink("stdout", serde_json::json!({}), &Default::default())
                 .await
                 .unwrap();
+        // stdout reports no schema and does not declare itself schemaless.
         let (schema, status, error) = read_sink_schema(sink.as_ref()).await;
+        assert!(schema.is_none() && error.is_none());
+        assert_eq!(status, SchemaDeltaStatus::Unreported);
+    }
+
+    /// A sink that declares itself schemaless and reports no schema has no
+    /// delta to compute, rather than an unreported one.
+    #[tokio::test]
+    async fn a_declared_schemaless_sink_has_no_delta() {
+        struct Schemaless;
+
+        #[async_trait::async_trait]
+        impl faucet_core::Sink for Schemaless {
+            async fn write_batch(
+                &self,
+                records: &[Value],
+            ) -> Result<usize, faucet_core::FaucetError> {
+                Ok(records.len())
+            }
+
+            fn capabilities(&self) -> faucet_core::Capabilities {
+                faucet_core::Capabilities::of_sink(self)
+                    .to_builder()
+                    .schema_report(faucet_core::SchemaReport::Schemaless)
+                    .build()
+            }
+        }
+
+        assert_eq!(
+            faucet_core::Sink::write_batch(&Schemaless, &[])
+                .await
+                .unwrap(),
+            0
+        );
+        let (schema, status, error) = read_sink_schema(&Schemaless).await;
         assert!(schema.is_none() && error.is_none());
         assert_eq!(status, SchemaDeltaStatus::Schemaless);
     }
