@@ -3,7 +3,7 @@
 //! conditional item-by-item writes.
 
 use crate::config::{DynamoDbSinkConfig, OnConditionFailure};
-use crate::plan::{Item, Op, OpKind, canonical_number, chunk_ops, plan_as, request_canon};
+use crate::plan::{Op, OpKind, chunk_ops, plan_as, request_canon};
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::types::AttributeValue;
 use faucet_common_dynamodb::{
@@ -15,8 +15,18 @@ use faucet_core::{FaucetError, RowOutcome, WriteMode};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// What a successful op did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Applied {
+    /// The item was written or deleted.
+    Written,
+    /// A failed condition was skipped by `on_condition_failure: skip`: the
+    /// destination was not changed.
+    Skipped,
+}
+
 /// Per-op outcome; the message is copied onto every row the op stands for.
-type OpOutcome = (Vec<usize>, Result<(), String>);
+type OpOutcome = (Vec<usize>, Result<Applied, String>);
 
 const WRITE_MODES: &[WriteMode] = &[WriteMode::Append, WriteMode::Upsert, WriteMode::Delete];
 
@@ -45,13 +55,40 @@ pub(crate) fn check_key(configured: &[String], table: &[String]) -> Result<(), F
     }
 }
 
+/// Rows that were skipped by a failed condition, and rows coalesced into
+/// another row's op, in a page of `offered` rows: `(skipped, coalesced)`
+/// given how many rows were written. Pure.
+pub(crate) fn skipped_rows(ops: &[OpOutcome]) -> usize {
+    ops.iter()
+        .filter(|(_, r)| matches!(r, Ok(Applied::Skipped)))
+        .map(|(rows, _)| rows.len())
+        .sum()
+}
+
+/// The accounting of the ops that succeeded: one accepted row per written op,
+/// the other rows of a written op coalesced into it, and the rows of a skipped
+/// op (a failed condition under `skip`) skipped, not written. Pure.
+pub(crate) fn op_report(ops: &[OpOutcome]) -> faucet_core::WriteReport {
+    let mut written = 0usize;
+    let mut coalesced = 0usize;
+    for (rows, result) in ops {
+        if matches!(result, Ok(Applied::Written)) {
+            written += 1;
+            coalesced += rows.len().saturating_sub(1);
+        }
+    }
+    faucet_core::WriteReport::accepted(written)
+        .with_coalesced(coalesced)
+        .with_skipped(skipped_rows(ops))
+}
+
 /// Spread op outcomes onto rows and merge with the planning failures.
 pub(crate) fn row_outcomes(
     len: usize,
     mut failures: BTreeMap<usize, FaucetError>,
     ops: Vec<OpOutcome>,
 ) -> Vec<RowOutcome> {
-    let mut by_row: HashMap<usize, Result<(), String>> = HashMap::new();
+    let mut by_row: HashMap<usize, Result<Applied, String>> = HashMap::new();
     for (rows, result) in ops {
         for r in rows {
             by_row.insert(r, result.clone());
@@ -195,7 +232,7 @@ impl DynamoDbDriver {
 
     /// [`Self::single_write`] with a request failure reported against the op's
     /// rows, so a page never loses the outcomes of rows that already landed.
-    async fn single_write_outcome(&self, calls: &CallSlot, op: &Op) -> Result<(), String> {
+    async fn single_write_outcome(&self, calls: &CallSlot, op: &Op) -> Result<Applied, String> {
         match Box::pin(self.single_write(calls, op)).await {
             Ok(result) => result,
             Err(e) => Err(e.to_string()),
@@ -208,7 +245,7 @@ impl DynamoDbDriver {
         &self,
         calls: &CallSlot,
         op: &Op,
-    ) -> Result<Result<(), String>, FaucetError> {
+    ) -> Result<Result<Applied, String>, FaucetError> {
         let table = &self.config.table_name;
         let what = format!("write to '{table}'");
         let on_fail = self.config.on_condition_failure;
@@ -255,43 +292,25 @@ impl DynamoDbDriver {
                     };
                     if matches!(&sent, Err((code, _)) if outcome_unknown(code.as_deref())) {
                         ambiguous.store(true, std::sync::atomic::Ordering::Relaxed);
-                    } else if on_fail == OnConditionFailure::Fail
-                        && is_condition_failure(&sent)
+                    } else if is_condition_failure(&sent)
                         && ambiguous.load(std::sync::atomic::Ordering::Relaxed)
-                        && self.earlier_attempt_applied(op).await?
                     {
-                        return Ok(Ok(()));
+                        // An earlier attempt of this write may have been applied
+                        // (its answer was lost), and that is what failed the
+                        // condition now. Absence of a put item or a deleted key
+                        // proves nothing about which write did it, so this is
+                        // never read back and never skipped: it stays unknown.
+                        return Ok(Err(
+                            "dynamodb: the condition failed after an attempt whose \
+                             outcome was unknown; whether this write applied cannot be \
+                             determined"
+                                .to_string(),
+                        ));
                     }
                     classify_single(sent, on_fail)
                 },
             )
             .await
-    }
-
-    /// After an attempt whose outcome is unknown, whether it landed: a
-    /// consistent read finds the put item unchanged, or the deleted key gone.
-    async fn earlier_attempt_applied(&self, op: &Op) -> Result<bool, (Option<String>, String)> {
-        let key: Item = match &op.kind {
-            OpKind::Delete(key) => key.clone(),
-            OpKind::Put(item) => match self.keys.get() {
-                Some((_, names)) => item
-                    .iter()
-                    .filter(|(k, _)| names.contains(k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                None => return Ok(false),
-            },
-        };
-        let found = self
-            .client
-            .get_item()
-            .table_name(&self.config.table_name)
-            .set_key(Some(key))
-            .consistent_read(true)
-            .send()
-            .await
-            .map_err(|e| sdk_error_parts(&e))?;
-        Ok(applied_by_earlier_attempt(&op.kind, found.item()))
     }
 
     /// Send one chunk, retrying unprocessed items; a validation failure falls
@@ -332,7 +351,7 @@ impl DynamoDbDriver {
                         .map(|reqs| reqs.iter().filter_map(|r| request_canon(r, keys)).collect())
                         .unwrap_or_default();
                     let (done, left) = split_unprocessed(pending, &unprocessed);
-                    outcomes.extend(done.into_iter().map(|op| (op.rows, Ok(()))));
+                    outcomes.extend(done.into_iter().map(|op| (op.rows, Ok(Applied::Written))));
                     if left.is_empty() {
                         return Ok(outcomes);
                     }
@@ -393,13 +412,22 @@ impl DynamoDbDriver {
         use futures::StreamExt;
         let mut outcomes = Vec::with_capacity(ops.len());
         if self.config.condition_expression.is_some() {
-            let mut stream = futures::stream::iter(ops.into_iter().map(|op| async move {
-                let result = self.single_write_outcome(calls, &op).await;
-                (op.rows, result)
-            }))
-            .buffer_unordered(self.config.concurrency);
+            // Each key is a chain: its ops run strictly in page order, every
+            // condition evaluated against what the previous op left. Chains of
+            // different keys run concurrently. A failed condition does not stop
+            // its chain: every op has its own row and its own outcome.
+            let mut stream =
+                futures::stream::iter(chains(ops).into_iter().map(|chain| async move {
+                    let mut done = Vec::with_capacity(chain.len());
+                    for op in chain {
+                        let result = self.single_write_outcome(calls, &op).await;
+                        done.push((op.rows, result));
+                    }
+                    done
+                }))
+                .buffer_unordered(self.config.concurrency);
             while let Some(r) = stream.next().await {
-                outcomes.push(r);
+                outcomes.extend(r);
             }
             return Ok(outcomes);
         }
@@ -417,6 +445,23 @@ impl DynamoDbDriver {
     }
 }
 
+/// Group ops by key, keeping page order inside each chain and first-seen order
+/// between chains. Pure.
+pub(crate) fn chains(ops: Vec<Op>) -> Vec<Vec<Op>> {
+    let mut slot: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<Vec<Op>> = Vec::new();
+    for op in ops {
+        match slot.get(&op.canon) {
+            Some(&i) => out[i].push(op),
+            None => {
+                slot.insert(op.canon.clone(), out.len());
+                out.push(vec![op]);
+            }
+        }
+    }
+    out
+}
+
 /// Map a single-item write result: a failed condition per
 /// `on_condition_failure`, a validation error as a row failure, anything
 /// else back to the retry loop.
@@ -424,60 +469,15 @@ fn is_condition_failure(sent: &Result<(), (Option<String>, String)>) -> bool {
     matches!(sent, Err((Some(code), _)) if code == "ConditionalCheckFailedException")
 }
 
-/// Whether the item read back shows an earlier attempt of `kind` landed.
-pub(crate) fn applied_by_earlier_attempt(kind: &OpKind, found: Option<&Item>) -> bool {
-    match kind {
-        OpKind::Put(item) => found.is_some_and(|f| items_equal(item, f)),
-        OpKind::Delete(_) => found.is_none(),
-    }
-}
-
-/// Item equality as DynamoDB stores it: numbers by value (it re-renders
-/// `2.0` as `2`), sets without order, lists and maps recursively.
-fn items_equal(a: &Item, b: &Item) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .all(|(k, v)| b.get(k).is_some_and(|w| attr_equal(v, w)))
-}
-
-fn attr_equal(a: &AttributeValue, b: &AttributeValue) -> bool {
-    use AttributeValue as A;
-    match (a, b) {
-        (A::N(x), A::N(y)) => number_key(x) == number_key(y),
-        (A::Ns(x), A::Ns(y)) => same_set(
-            x.iter().map(|n| number_key(n)),
-            y.iter().map(|n| number_key(n)),
-        ),
-        (A::Ss(x), A::Ss(y)) => same_set(x.iter().cloned(), y.iter().cloned()),
-        (A::Bs(x), A::Bs(y)) => same_set(
-            x.iter().map(|b| b.as_ref().to_vec()),
-            y.iter().map(|b| b.as_ref().to_vec()),
-        ),
-        (A::L(x), A::L(y)) => x.len() == y.len() && x.iter().zip(y).all(|(v, w)| attr_equal(v, w)),
-        (A::M(x), A::M(y)) => items_equal(x, y),
-        _ => a == b,
-    }
-}
-
-fn number_key(raw: &str) -> String {
-    canonical_number(raw).unwrap_or_else(|| raw.to_string())
-}
-
-fn same_set<T: Ord>(x: impl Iterator<Item = T>, y: impl Iterator<Item = T>) -> bool {
-    let x: std::collections::BTreeSet<T> = x.collect();
-    let y: std::collections::BTreeSet<T> = y.collect();
-    x == y
-}
-
 pub(crate) fn classify_single(
     sent: Result<(), (Option<String>, String)>,
     on_fail: OnConditionFailure,
-) -> Result<Result<(), String>, (Option<String>, String)> {
+) -> Result<Result<Applied, String>, (Option<String>, String)> {
     match sent {
-        Ok(()) => Ok(Ok(())),
+        Ok(()) => Ok(Ok(Applied::Written)),
         Err((Some(code), message)) if code == "ConditionalCheckFailedException" => {
             Ok(match on_fail {
-                OnConditionFailure::Skip => Ok(()),
+                OnConditionFailure::Skip => Ok(Applied::Skipped),
                 OnConditionFailure::Fail => {
                     Err(format!("dynamodb: condition_expression not met: {message}"))
                 }
@@ -525,17 +525,15 @@ impl SinkDriver for DynamoDbDriver {
         policy: RowPolicy,
     ) -> Result<PageWrite, FaucetError> {
         match policy {
-            RowPolicy::PerRow => Ok(PageWrite::from_outcomes(
-                self.write_rows(calls, records).await?,
-            )),
-            _ => {
-                let n = self.write_records(calls, records).await?;
-                Ok(PageWrite::reported(if self.dedups_by_key() {
-                    faucet_core::WriteReport::keyed(records.len(), n)
-                } else {
-                    faucet_core::WriteReport::accepted(n)
-                }))
+            RowPolicy::PerRow => {
+                let (outcomes, report) = self.write_rows(calls, records).await?;
+                let mut write = PageWrite::from_outcomes(outcomes);
+                write.report = report;
+                Ok(write)
             }
+            _ => Ok(PageWrite::reported(
+                self.write_records(calls, records).await?,
+            )),
         }
     }
 
@@ -587,12 +585,18 @@ impl DynamoDbDriver {
         &self,
         calls: &CallSlot,
         records: &[Value],
-    ) -> Result<usize, FaucetError> {
+    ) -> Result<faucet_core::WriteReport, FaucetError> {
         if records.is_empty() {
-            return Ok(0);
+            return Ok(faucet_core::WriteReport::accepted(0));
         }
         let (keys, names) = self.table_keys(calls).await?;
-        let planned = plan_as(records, &self.config.write, keys, self.config.value_format);
+        let planned = plan_as(
+            records,
+            &self.config.write,
+            keys,
+            self.config.value_format,
+            self.config.condition_expression.is_some(),
+        );
         if let Some((row, e)) = planned.failures.iter().next() {
             return Err(FaucetError::Sink(format!(
                 "dynamodb: row {row} of {}: {e}",
@@ -600,6 +604,7 @@ impl DynamoDbDriver {
             )));
         }
         let outcomes = self.execute(calls, planned.ops, names).await?;
+        let report = op_report(&outcomes);
         let failed: Vec<&String> = outcomes
             .iter()
             .filter_map(|(_, r)| r.as_ref().err())
@@ -612,7 +617,7 @@ impl DynamoDbDriver {
         }
         tracing::debug!(table = %self.config.table_name, records = records.len(),
             "dynamodb sink write complete");
-        Ok(records.len())
+        Ok(report)
     }
 
     /// Per-row outcomes: unkeyed / non-object / oversized rows, items
@@ -625,14 +630,24 @@ impl DynamoDbDriver {
         &self,
         calls: &CallSlot,
         records: &[Value],
-    ) -> Result<Vec<RowOutcome>, FaucetError> {
+    ) -> Result<(Vec<RowOutcome>, faucet_core::WriteReport), FaucetError> {
         if records.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), faucet_core::WriteReport::accepted(0)));
         }
         let (keys, names) = self.table_keys(calls).await?;
-        let planned = plan_as(records, &self.config.write, keys, self.config.value_format);
+        let planned = plan_as(
+            records,
+            &self.config.write,
+            keys,
+            self.config.value_format,
+            self.config.condition_expression.is_some(),
+        );
         let outcomes = self.execute(calls, planned.ops, names).await?;
-        Ok(row_outcomes(records.len(), planned.failures, outcomes))
+        let report = op_report(&outcomes);
+        Ok((
+            row_outcomes(records.len(), planned.failures, outcomes),
+            report,
+        ))
     }
 }
 
@@ -693,7 +708,10 @@ mod tests {
         let out = row_outcomes(
             5,
             failures,
-            vec![(vec![0, 2], Ok(())), (vec![1], Err("rejected".into()))],
+            vec![
+                (vec![0, 2], Ok(Applied::Written)),
+                (vec![1], Err("rejected".into())),
+            ],
         );
         assert!(out[0].is_ok() && out[2].is_ok() && out[4].is_ok());
         assert!(
@@ -711,14 +729,14 @@ mod tests {
         let c = |code: &str| Err((Some(code.to_string()), "m".to_string()));
         assert_eq!(
             classify_single(Ok(()), OnConditionFailure::Fail),
-            Ok(Ok(()))
+            Ok(Ok(Applied::Written))
         );
         assert_eq!(
             classify_single(
                 c("ConditionalCheckFailedException"),
                 OnConditionFailure::Skip
             ),
-            Ok(Ok(()))
+            Ok(Ok(Applied::Skipped))
         );
         assert!(matches!(
             classify_single(c("ConditionalCheckFailedException"), OnConditionFailure::Fail),
@@ -946,7 +964,10 @@ mod tests {
         cfg.write.key = vec!["pk".into()];
         cfg.condition_expression = Some("attribute_exists(pk)".into());
         let sink = mock_sink(&server.uri(), cfg.clone());
-        assert_eq!(sink.write_batch(&rows()).await.unwrap(), 2);
+        // The second delete fails its condition and is skipped by the default
+        // policy: the destination was not changed, so it is not a written row.
+        let report = sink.write_batch_reported(&rows()).await.unwrap();
+        assert_eq!((report.accepted, report.skipped), (1, 1), "{report:?}");
 
         let server = MockServer::start().await;
         on(&server, DELETE, err(400, "ResourceNotFoundException"), 2).await;
@@ -971,50 +992,33 @@ mod tests {
 
     const GET: &str = "DynamoDB_20120810.GetItem";
 
+    /// An attempt whose answer was lost followed by a failed condition: the
+    /// condition may have been failed by that very attempt, and a read-back
+    /// cannot tell (an absent key or an equal item proves nothing). It is a
+    /// failure whatever `on_condition_failure` says, and nothing is read.
     #[tokio::test]
-    async fn a_condition_failure_after_a_lost_response_that_landed_is_success() {
-        let server = MockServer::start().await;
-        on(&server, PUT, garbled(), 1).await;
-        on(&server, PUT, err(400, "ConditionalCheckFailedException"), 1).await;
-        on(&server, GET, ok(json!({"Item": {"pk": {"S": "a"}}})), 1).await;
-        let sink = conditional_fail_sink(&server.uri());
-        let out = sink
-            .write_batch_partial(&[json!({"pk": "a"})])
-            .await
-            .unwrap();
-        assert!(out[0].is_ok(), "{out:?}");
-        let gets = server
-            .received_requests()
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|r| r.headers.get("x-amz-target").is_some_and(|v| v == GET))
-            .collect::<Vec<_>>();
-        assert_eq!(gets.len(), 1);
-        let body: Value = serde_json::from_slice(&gets[0].body).unwrap();
-        assert_eq!(body["ConsistentRead"], json!(true));
-        assert_eq!(body["Key"], json!({"pk": {"S": "a"}}));
-    }
-
-    #[tokio::test]
-    async fn a_condition_failure_after_a_lost_response_that_did_not_land_fails_the_row() {
-        let server = MockServer::start().await;
-        on(&server, PUT, garbled(), 1).await;
-        on(&server, PUT, err(400, "ConditionalCheckFailedException"), 1).await;
-        on(
-            &server,
-            GET,
-            ok(json!({"Item": {"pk": {"S": "a"}, "v": {"N": "9"}}})),
-            1,
-        )
-        .await;
-        let sink = conditional_fail_sink(&server.uri());
-        let out = sink
-            .write_batch_partial(&[json!({"pk": "a"})])
-            .await
-            .unwrap();
-        let e = out[0].as_ref().unwrap_err().to_string();
-        assert!(e.contains("condition_expression not met"), "{e}");
+    async fn a_condition_failure_after_a_lost_response_stays_unknown_and_is_never_read_back() {
+        for policy in [OnConditionFailure::Fail, OnConditionFailure::Skip] {
+            let server = MockServer::start().await;
+            on(&server, PUT, garbled(), 1).await;
+            on(&server, PUT, err(400, "ConditionalCheckFailedException"), 1).await;
+            let mut cfg = DynamoDbSinkConfig::new("t");
+            cfg.condition_expression = Some("attribute_not_exists(pk)".into());
+            cfg.on_condition_failure = policy;
+            let sink = mock_sink(&server.uri(), cfg);
+            let out = sink
+                .write_batch_partial(&[json!({"pk": "a"})])
+                .await
+                .unwrap();
+            let e = out[0].as_ref().unwrap_err().to_string();
+            assert!(e.contains("outcome was unknown"), "{policy:?}: {e}");
+            let reqs = server.received_requests().await.unwrap();
+            assert!(
+                reqs.iter()
+                    .all(|r| r.headers.get("x-amz-target").is_none_or(|v| v != GET)),
+                "no read-back"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1034,109 +1038,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn earlier_attempt_detection() {
-        let item: Item = [("pk".to_string(), AttributeValue::S("a".into()))].into();
-        let other: Item = [("pk".to_string(), AttributeValue::S("b".into()))].into();
-        assert!(applied_by_earlier_attempt(
-            &OpKind::Put(item.clone()),
-            Some(&item)
-        ));
-        assert!(!applied_by_earlier_attempt(
-            &OpKind::Put(item.clone()),
-            Some(&other)
-        ));
-        assert!(!applied_by_earlier_attempt(
-            &OpKind::Put(item.clone()),
-            None
-        ));
-        assert!(applied_by_earlier_attempt(
-            &OpKind::Delete(item.clone()),
-            None
-        ));
-        assert!(!applied_by_earlier_attempt(
-            &OpKind::Delete(item),
-            Some(&other)
-        ));
-    }
-
-    #[test]
-    fn earlier_attempt_detection_compares_as_dynamodb_stores() {
-        use AttributeValue as A;
-        let item = |pairs: Vec<(&str, AttributeValue)>| -> Item {
-            pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
-        };
-        let landed = |sent: Item, stored: Item| {
-            applied_by_earlier_attempt(&OpKind::Put(sent), Some(&stored))
-        };
-        assert!(landed(
-            item(vec![
-                ("pk", A::S("a".into())),
-                ("price", A::N("2.0".into()))
-            ]),
-            item(vec![("pk", A::S("a".into())), ("price", A::N("2".into()))]),
-        ));
-        assert!(landed(
-            item(vec![("n", A::N("1e300".into()))]),
-            item(vec![("n", A::N("1E+300".into()))]),
-        ));
-        assert!(landed(
-            item(vec![("tags", A::Ss(vec!["x".into(), "y".into()]))]),
-            item(vec![("tags", A::Ss(vec!["y".into(), "x".into()]))]),
-        ));
-        assert!(landed(
-            item(vec![("ns", A::Ns(vec!["1.50".into(), "2".into()]))]),
-            item(vec![("ns", A::Ns(vec!["2".into(), "1.5".into()]))]),
-        ));
-        assert!(landed(
-            item(vec![(
-                "bs",
-                A::Bs(vec![
-                    aws_sdk_dynamodb::primitives::Blob::new(vec![1]),
-                    aws_sdk_dynamodb::primitives::Blob::new(vec![2]),
-                ])
-            )]),
-            item(vec![(
-                "bs",
-                A::Bs(vec![
-                    aws_sdk_dynamodb::primitives::Blob::new(vec![2]),
-                    aws_sdk_dynamodb::primitives::Blob::new(vec![1]),
-                ])
-            )]),
-        ));
-        assert!(landed(
-            item(vec![(
-                "nested",
-                A::M(item(vec![("l", A::L(vec![A::N("10.0".into())]))]))
-            )]),
-            item(vec![(
-                "nested",
-                A::M(item(vec![("l", A::L(vec![A::N("10".into())]))]))
-            )]),
-        ));
-        // Different values, list order and extra attributes still differ.
-        assert!(!landed(
-            item(vec![("price", A::N("2.0".into()))]),
-            item(vec![("price", A::N("2.01".into()))]),
-        ));
-        assert!(!landed(
-            item(vec![("l", A::L(vec![A::N("1".into()), A::N("2".into())]))]),
-            item(vec![("l", A::L(vec![A::N("2".into()), A::N("1".into())]))]),
-        ));
-        assert!(!landed(
-            item(vec![("a", A::S("1".into()))]),
-            item(vec![("a", A::S("1".into())), ("b", A::S("2".into()))]),
-        ));
-        assert!(!landed(
-            item(vec![("a", A::S("2".into()))]),
-            item(vec![("a", A::N("2".into()))]),
-        ));
-        assert!(!landed(
-            item(vec![("ss", A::Ss(vec!["x".into()]))]),
-            item(vec![("ss", A::Ss(vec!["x".into(), "y".into()]))]),
-        ));
-    }
-
     #[tokio::test]
     async fn describe_without_a_table_errors() {
         let server = MockServer::start().await;
@@ -1145,5 +1046,64 @@ mod tests {
         sink.inner.driver_mut().keys = tokio::sync::OnceCell::new();
         let e = sink.write_batch(&rows()).await.unwrap_err().to_string();
         assert!(e.contains("returned no table"), "{e}");
+    }
+
+    #[test]
+    fn chains_group_by_key_in_page_order() {
+        let ops = vec![
+            op("k1", vec![0]),
+            op("k2", vec![1]),
+            op("k1", vec![2]),
+            op("k1", vec![3]),
+        ];
+        let c = chains(ops);
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            c[0].iter().map(|o| o.rows[0]).collect::<Vec<_>>(),
+            vec![0, 2, 3]
+        );
+        assert_eq!(c[1][0].rows, vec![1]);
+    }
+
+    #[test]
+    fn the_report_separates_written_coalesced_and_skipped() {
+        let r = op_report(&[
+            (vec![0, 1, 2], Ok(Applied::Written)),
+            (vec![3], Ok(Applied::Skipped)),
+            (vec![4], Err("x".into())),
+        ]);
+        assert_eq!((r.accepted, r.coalesced, r.skipped), (1, 2, 1));
+    }
+
+    /// A conditional page names one key twice: both rows are sent, in order,
+    /// each judged against what the previous one left (the create-only
+    /// condition passes for the first and fails for the second), exactly as
+    /// two pages would.
+    #[tokio::test]
+    async fn a_conditional_page_does_not_coalesce_rows_of_one_key() {
+        let server = MockServer::start().await;
+        on(&server, PUT, ok(json!({})), 1).await;
+        on(&server, PUT, err(400, "ConditionalCheckFailedException"), 1).await;
+        let mut cfg = DynamoDbSinkConfig::new("t");
+        cfg.condition_expression = Some("attribute_not_exists(pk)".into());
+        cfg.on_condition_failure = OnConditionFailure::Skip;
+        let sink = mock_sink(&server.uri(), cfg);
+        let report = sink
+            .write_batch_reported(&[json!({"pk": "a", "v": 1}), json!({"pk": "a", "v": 2})])
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.accepted, report.coalesced, report.skipped),
+            (1, 0, 1),
+            "{report:?}"
+        );
+        let puts = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.headers.get("x-amz-target").is_some_and(|v| v == PUT))
+            .count();
+        assert_eq!(puts, 2);
     }
 }

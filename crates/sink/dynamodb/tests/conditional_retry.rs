@@ -94,7 +94,7 @@ async fn an_unconditional_write_is_retried() {
 }
 
 #[tokio::test]
-async fn a_landed_write_whose_number_dynamodb_re_rendered_is_success() {
+async fn a_condition_failure_after_an_unknown_attempt_is_never_inferred_from_a_read_back() {
     let server = MockServer::start().await;
     mount_describe(&server).await;
     let reply = |status: u16, body: serde_json::Value| {
@@ -140,5 +140,8 @@ async fn a_landed_write_whose_number_dynamodb_re_rendered_is_success() {
         .write_batch_partial(&[json!({"pk": "a", "price": 2.0})])
         .await
         .unwrap();
-    assert!(out[0].is_ok(), "{out:?}");
+    // The stored item looks like what was sent, but an identical earlier item
+    // proves nothing about which write put it there: the outcome stays unknown.
+    let e = out[0].as_ref().unwrap_err().to_string();
+    assert!(e.contains("outcome was unknown"), "{e}");
 }

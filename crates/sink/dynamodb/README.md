@@ -37,7 +37,8 @@ sink:
 `PutItem` replaces a whole item, so `append` and `upsert` both write puts;
 `delete` writes `DeleteItem`s with only the key attributes. Every mode dedups
 the page by the table key, last write wins — `BatchWriteItem` rejects a request
-that names one key twice, and sequential puts converge to the last anyway.
+that names one key twice, and sequential puts converge to the last anyway. With a
+`condition_expression` nothing is coalesced (see Conditional writes).
 Key attributes are written as the table's declared type (from `DescribeTable`):
 a `B` key accepts the base64 string the DynamoDB source emits, an `N` key a JSON
 number or a decimal string (exact, as the source emits numbers beyond `f64`), an
@@ -53,8 +54,9 @@ both the DynamoDB source and this sink and records carry DynamoDB's attribute
 JSON (`{"pk": {"S": "a"}, "tags": {"SS": ["x"]}, "blob": {"B": "AQ=="}}`),
 written exactly as given. In `typed` mode every attribute must be a typed
 value — a plain value fails its row — key attributes must carry the table's
-declared type (`S` / `N` / `B`), and a `delete_marker` field may be either
-`{"S": "d"}` or a plain string.
+declared type (`S` / `N` / `B`), and a `delete_marker` field must be `{"S": "d"}`.
+In `plain` mode it must be a plain string: a map such as `{"S": "d"}` is data,
+never a marker.
 `overwrite` is not supported (no atomic table swap). `dedups_by_key()` is true
 for `upsert` / `delete` with a `key`, so `delivery: exactly_once` is satisfied by
 the keyed-upsert mechanism.
@@ -79,15 +81,22 @@ sink writes item by item (still `concurrency`-bounded). A failed condition is
 skipped by default, which makes re-delivery idempotent with conditions like
 `attribute_not_exists(pk)` or `attribute_not_exists(pk) OR #v < :v`.
 
+A conditional page is not coalesced: a condition is judged against the item
+the previous write left, so rows of one key run strictly in page order (as two
+pages would), while different keys run concurrently. A failed condition does not
+stop the rest of its key's rows; each row has its own outcome.
+
+A skipped row (failed condition under `skip`) is reported as skipped, not as
+written, in the row accounting.
+
 A conditional write is retried only by the sink's own retry loop (the AWS SDK's
 built-in retries are turned off for it), so the sink always knows when an
 earlier attempt's outcome was unknown: a transport failure, an unreadable reply,
-or an internal server error. With `on_condition_failure: fail`, a condition
-that then fails on the retry is checked with a consistent `GetItem`: when the
-item already equals the put item (or a deleted key is gone), the earlier
-attempt landed and the row succeeds; otherwise the row fails. The comparison
-follows how DynamoDB stores values: numbers by value (`2.0` matches the stored
-`2`), sets in any order, lists and maps element by element.
+or an internal server error. A condition that then fails on a retry may have
+been failed by that earlier attempt itself, and a read-back cannot tell (an
+absent key or an equal item proves nothing about which write produced it). The
+row therefore always fails, under `skip` as well as `fail`: "the condition failed
+after an attempt whose outcome was unknown". It is never inferred to be applied.
 
 ## Preflight
 
