@@ -68,6 +68,16 @@ cursors, so the next run reads the table again (a scan is a snapshot). Throttlin
 (`ProvisionedThroughputExceededException` and friends) backs off and retries;
 consumed capacity is logged per segment.
 
+The cursors carry a fingerprint of the request that produced them (mode, table,
+index, key condition, filter, projection, expression names and values, direction
+and `consistent_read`; not `page_limit`, `max_concurrency` or `batch_size`). A
+resume with a different request, or with a bookmark written before the
+fingerprint existed, restarts the scan (a WARN names the cause) instead of
+resuming at cursors that mean nothing for the new request. A restart re-reads
+everything, which at-least-once delivery tolerates. Segments are read by a pool
+of `max_concurrency` workers pulling from one queue, so a table with up to a
+million segments does not create a task per segment.
+
 ### Cluster sharding
 
 `mode: scan` is shardable: `enumerate_shards` returns one shard per segment
@@ -138,6 +148,21 @@ TTL expirations arrive as `op: "d"` with `user_identity.principal_id =
   and converges.
 - **Delivery** — at-least-once (`supports_exactly_once` is `false`, like the
   Kinesis source). Pair with an upsert sink keyed on the table key.
+
+## Streams: recovery and refresh details
+
+- After `on_gap: resnapshot` the retained window is replayed over the fresh
+  table image. `max_messages` is not honoured until every shard has read past the
+  moment recovery began (or reported itself caught up), so a capped run cannot
+  stop mid-replay with an old event applied over the snapshot.
+- A quiet shard that was opened but yielded nothing resumes from its trim
+  horizon with a creation-time floor taken from its verification time, so records
+  older than that are not replayed (no bookmark format change).
+- If looking for the children of a finished shard (`DescribeStream`) still fails
+  after three attempts, the run fails instead of ending "successfully" with a
+  child unread. The bookmark already lists the parent as finished, so the next
+  run discovers the child, provided that run starts within DynamoDB's 24-hour
+  stream retention.
 
 ## Source lag
 

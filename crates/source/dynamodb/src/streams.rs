@@ -75,6 +75,34 @@ pub(crate) async fn describe_shards(
 
 /// Enumerate every shard of a stream (paged `DescribeStream`), each page a
 /// `describe_stream` call through `calls`.
+/// Attempts a shard refresh makes before the run fails.
+const REFRESH_ATTEMPTS: u32 = 3;
+
+/// [`describe_shards_in`] retried a few times with a short pause: a transient
+/// `DescribeStream` failure after a parent shard finished must not decide
+/// whether its children are read. The last error is returned.
+pub(crate) async fn refresh_shards(
+    calls: &CallContext,
+    client: &StreamsClient,
+    stream_arn: &str,
+) -> Result<Vec<ShardInfo>, FaucetError> {
+    let mut attempt = 0;
+    loop {
+        match describe_shards_in(calls, client, stream_arn).await {
+            Ok(shards) => return Ok(shards),
+            Err(e) => {
+                attempt += 1;
+                if attempt >= REFRESH_ATTEMPTS || matches!(e, FaucetError::Cancelled { .. }) {
+                    return Err(e);
+                }
+                calls
+                    .wait(std::time::Duration::from_millis(200 * u64::from(attempt)))
+                    .await?;
+            }
+        }
+    }
+}
+
 pub(crate) async fn describe_shards_in(
     calls: &CallContext,
     client: &StreamsClient,
@@ -615,6 +643,34 @@ mod tests {
         assert!(describe_shards(&c, "arn").await.unwrap().is_empty());
         let e = describe_shards(&c, "arn").await.unwrap_err().to_string();
         assert!(e.contains("DescribeStream"), "{e}");
+    }
+
+    /// R336: a shard refresh survives a transient failure and, when it keeps
+    /// failing, returns the error (the caller then fails the run).
+    #[tokio::test]
+    async fn a_shard_refresh_is_retried_then_reported() {
+        let server = MockServer::start().await;
+        on(&server, DESCRIBE, err(500, "InternalServerError"), 2).await;
+        on(
+            &server,
+            DESCRIBE,
+            ok(json!({"StreamDescription": {"Shards": [{"ShardId": "child"}]}})),
+            1,
+        )
+        .await;
+        let calls = CallContext::new();
+        let c = streams(&server.uri());
+        let shards = refresh_shards(&calls, &c, "arn").await.unwrap();
+        assert_eq!(shards[0].id, "child");
+
+        let down = MockServer::start().await;
+        on(&down, DESCRIBE, err(500, "InternalServerError"), 10).await;
+        let e = refresh_shards(&calls, &streams(&down.uri()), "arn")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("DescribeStream"), "{e}");
+        assert_eq!(down.received_requests().await.unwrap().len(), 3);
     }
 
     #[tokio::test]
