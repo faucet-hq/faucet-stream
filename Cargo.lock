@@ -5121,6 +5121,7 @@ dependencies = [
  "bb8",
  "chrono",
  "faucet-core",
+ "metrics",
  "percent-encoding",
  "schemars 1.2.1",
  "serde",

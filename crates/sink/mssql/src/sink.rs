@@ -15,7 +15,10 @@ use faucet_core::{CallSlot, FaucetError, RowOutcome, Sink, WriteReport};
 use serde_json::Value;
 use tiberius::ToSql;
 
-use faucet_common_mssql::{MssqlPool, MssqlPooledConnection, build_pool, quote_ident_mssql};
+use faucet_common_mssql::{
+    TrackedPool, TrackedPooledConnection as MssqlPooledConnection, build_tracked_pool,
+    quote_ident_mssql,
+};
 use faucet_common_sql::dialects::Mssql;
 use faucet_common_sql::{SqlDialect, TableTarget};
 
@@ -87,7 +90,7 @@ impl Sink for MssqlSink {
 /// The SQL Server I/O the sink driver runs on.
 pub(crate) struct MssqlDriver {
     pub(crate) config: MssqlSinkConfig,
-    pool: MssqlPool,
+    pool: TrackedPool,
     pub(crate) table_quoted: String,
     /// Pre-quoted staging table (`[schema].[table__faucet_ovw]`) used while a
     /// `write_mode: overwrite` run is in flight (#492).
@@ -146,7 +149,7 @@ impl MssqlDriver {
             config.table,
             faucet_core::idempotency::OVERWRITE_STAGING_SUFFIX
         ))?;
-        let pool = build_pool(&config.connection, config.max_connections).await?;
+        let pool = build_tracked_pool(&config.connection, config.max_connections).await?;
         let statement_timeout_secs = config.statement_timeout_secs;
 
         let sink = Self {
@@ -184,6 +187,16 @@ impl MssqlDriver {
         bounded: bool,
         f: impl AsyncFnOnce(&mut MssqlPooledConnection<'_>) -> Result<T, FaucetError>,
     ) -> Result<T, FaucetError> {
+        // A stream a cut statement left desynced must not carry another one
+        // (R66): the connection is replaced first or the operation refused.
+        if conn.is_desynced() {
+            self.recover_desynced(conn).await;
+            if conn.is_desynced() {
+                return Err(FaucetError::Sink(
+                    "MSSQL connection is desynced; the operation was not run".into(),
+                ));
+            }
+        }
         let ctx = self.calls.get();
         let ctx = if bounded { ctx } else { ctx.without_timeout() };
         let (result, cut_short) = with_call(&ctx, op, f(&mut *conn), |e| e).await;
@@ -200,16 +213,27 @@ impl MssqlDriver {
         stmt: &str,
     ) -> Result<(), FaucetError> {
         let op = control_op(stmt);
-        self.on_conn(conn, op, op != "statement", async |c| {
-            c.simple_query(stmt)
-                .await
-                .map_err(|e| FaucetError::Sink(format!("MSSQL {stmt} failed: {e}")))?
-                .into_results()
-                .await
-                .map_err(|e| FaucetError::Sink(format!("MSSQL {stmt} failed: {e}")))?;
-            Ok(())
-        })
-        .await
+        // Dirty from before `BEGIN TRAN` until its `COMMIT`/`ROLLBACK`
+        // lands: a connection released in between is discarded, not reused
+        // with the transaction still open (R66).
+        if op == "begin" {
+            conn.begin_txn();
+        }
+        let result = self
+            .on_conn(conn, op, op != "statement", async |c| {
+                c.simple_query(stmt)
+                    .await
+                    .map_err(|e| FaucetError::Sink(format!("MSSQL {stmt} failed: {e}")))?
+                    .into_results()
+                    .await
+                    .map_err(|e| FaucetError::Sink(format!("MSSQL {stmt} failed: {e}")))?;
+                Ok(())
+            })
+            .await;
+        if result.is_ok() && matches!(op, "commit" | "rollback") {
+            conn.end_txn();
+        }
+        result
     }
 
     /// Create the target at construction time when its shape does not depend
@@ -646,7 +670,7 @@ impl MssqlDriver {
     /// the connection closes (SQL-37). Swap in a fresh connection so the stale
     /// one closes now and the server rolls its transaction back.
     async fn recover_desynced(&self, conn: &mut MssqlPooledConnection<'_>) {
-        if let Err(e) = faucet_common_mssql::replace_connection_within(
+        if let Err(e) = faucet_common_mssql::replace_tracked_connection_within(
             &self.config.connection,
             conn,
             &self.calls.get(),

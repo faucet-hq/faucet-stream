@@ -24,6 +24,7 @@ tokio-util = { workspace = true, features = ["compat"] }
 url.workspace = true
 percent-encoding.workspace = true
 tracing.workspace = true
+metrics.workspace = true
 # TCP keepalive on pooled connections (half-open detection).
 socket2 = "0.6"
 
