@@ -235,17 +235,6 @@ fn json_to_duck(v: &Value) -> DuckValue {
     }
 }
 
-/// DuckDB types whose Arrow export loses information, so the source casts them
-/// to `VARCHAR`: `UHUGEINT` arrives as a signed 128-bit decimal (values from
-/// 2^127 up turn negative), `BIT` / `BIGNUM` as DuckDB's internal bytes and
-/// `TIMETZ` without its offset.
-fn needs_text_cast(duck_type: &str) -> bool {
-    matches!(
-        duck_type.to_ascii_uppercase().as_str(),
-        "UHUGEINT" | "BIT" | "BITSTRING" | "BIGNUM" | "VARINT" | "TIMETZ" | "TIME WITH TIME ZONE"
-    )
-}
-
 /// The query as it will run: the user's text with trailing `;` removed, and,
 /// when a column needs a text cast, wrapped in a projection applying it.
 #[derive(Debug, PartialEq)]
@@ -268,8 +257,20 @@ fn plan_from_description(query: &str, columns: &[(String, String)]) -> Result<Pl
         }
     }
     let query = trimmed(query);
+    // Each column's cast target (lossy leaves, nested ones included, as
+    // VARCHAR); a type text the parser cannot read fails the read instead of
+    // exporting it through the lossy default (R221).
+    let mut targets = Vec::with_capacity(columns.len());
+    for (name, t) in columns {
+        targets.push(crate::typecast::text_cast_target(t).map_err(|e| {
+            FaucetError::Source(format!(
+                "DuckDB column {name:?} has type `{t}`, which faucet could not interpret ({e}); \
+                 cast it to a plain type in the query"
+            ))
+        })?);
+    }
     let duck_types = columns.iter().map(|(_, t)| t.clone()).collect();
-    if !columns.iter().any(|(_, t)| needs_text_cast(t)) {
+    if targets.iter().all(Option::is_none) {
         return Ok(Plan {
             sql: query.to_string(),
             duck_types,
@@ -277,12 +278,12 @@ fn plan_from_description(query: &str, columns: &[(String, String)]) -> Result<Pl
     }
     let projection = columns
         .iter()
-        .map(|(name, t)| {
+        .zip(&targets)
+        .map(|((name, _), target)| {
             let q = faucet_core::util::quote_ident(name);
-            if needs_text_cast(t) {
-                format!("CAST({q} AS VARCHAR) AS {q}")
-            } else {
-                q
+            match target {
+                Some(target) => format!("CAST({q} AS {target}) AS {q}"),
+                None => q,
             }
         })
         .collect::<Vec<_>>()
@@ -291,13 +292,8 @@ fn plan_from_description(query: &str, columns: &[(String, String)]) -> Result<Pl
         sql: format!("SELECT {projection} FROM (\n{query}\n) AS __faucet_q"),
         duck_types: columns
             .iter()
-            .map(|(_, t)| {
-                if needs_text_cast(t) {
-                    "VARCHAR".to_string()
-                } else {
-                    t.clone()
-                }
-            })
+            .zip(targets)
+            .map(|((_, t), target)| target.unwrap_or_else(|| t.clone()))
             .collect(),
     })
 }
@@ -944,6 +940,47 @@ mod tests {
         assert_eq!(rows[0]["x"], Value::Null);
         assert_eq!(counter.count(), 1);
         assert_eq!(faucet_core::fidelity::unscoped_non_finite(), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn lossy_types_nested_in_containers_arrive_as_exact_text() {
+        // R221: Arrow cannot carry unsigned 128-bit or offset times; the same
+        // types inside STRUCT / LIST / MAP / UNION children were exported
+        // through the lossy default.
+        let source = memory_source(
+            "",
+            "SELECT \
+               {'n': 340282366920938463463374607431768211455::UHUGEINT, 'bit': 1} AS s, \
+               [340282366920938463463374607431768211455::UHUGEINT] AS l, \
+               MAP {'k': TIMETZ '10:00:00+05'} AS m, \
+               union_value(x := 340282366920938463463374607431768211455::UHUGEINT) AS u, \
+               [{'big': 170141183460469231731687303715884105727::HUGEINT}] AS h",
+        )
+        .await;
+        let rows = source.fetch_with_context(&HashMap::new()).await.unwrap();
+        let row = &rows[0];
+        assert_eq!(
+            row["s"]["n"],
+            json!("340282366920938463463374607431768211455")
+        );
+        assert_eq!(
+            row["l"][0],
+            json!("340282366920938463463374607431768211455")
+        );
+        assert!(
+            row["m"].to_string().contains("10:00:00+05"),
+            "offset kept: {}",
+            row["m"]
+        );
+        assert!(
+            row["u"]
+                .to_string()
+                .contains("340282366920938463463374607431768211455")
+        );
+        assert_eq!(
+            row["h"][0]["big"],
+            json!("170141183460469231731687303715884105727")
+        );
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@
 pub mod config;
 mod convert;
 pub mod stream;
+mod typecast;
 
 pub use faucet_core::{FaucetError, Source};
 
