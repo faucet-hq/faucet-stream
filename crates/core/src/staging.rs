@@ -511,11 +511,12 @@ fn serialize_jsonl(records: &[Value]) -> Result<Vec<u8>, FaucetError> {
     Ok(out)
 }
 
-/// CSV with a header row. The column set is the union of top-level keys across
-/// the page, in first-seen order, so a jagged page still produces a rectangular
-/// file (missing and null cells are bare empty fields; an empty string is
-/// `""`). Nested objects/arrays are JSON-encoded.
-fn serialize_csv(records: &[Value]) -> Result<Vec<u8>, FaucetError> {
+/// The union of top-level keys across a page of JSON-object records, in
+/// first-seen order: the column order of a staged CSV file. A loader that maps
+/// the file to a table by position (ClickHouse `INSERT … SELECT FROM s3()`)
+/// must name the columns in this order. Errors on a record that is not an
+/// object. Pure.
+pub fn page_columns(records: &[Value]) -> Result<Vec<String>, FaucetError> {
     let mut columns: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for r in records {
@@ -531,6 +532,15 @@ fn serialize_csv(records: &[Value]) -> Result<Vec<u8>, FaucetError> {
             ));
         }
     }
+    Ok(columns)
+}
+
+/// CSV with a header row. The column set is the union of top-level keys across
+/// the page, in first-seen order, so a jagged page still produces a rectangular
+/// file (missing and null cells are bare empty fields; an empty string is
+/// `""`). Nested objects/arrays are JSON-encoded.
+fn serialize_csv(records: &[Value]) -> Result<Vec<u8>, FaucetError> {
+    let columns = page_columns(records)?;
     let mut out = String::new();
     out.push_str(
         &columns

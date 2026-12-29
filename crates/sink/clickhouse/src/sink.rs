@@ -316,6 +316,29 @@ impl ClickHouseDriver {
         Ok(())
     }
 
+    /// The destination's column types for a staged load, read fresh (a table
+    /// created or altered since the cache was filled is seen). A table that
+    /// cannot be described fails the load before anything is uploaded: the
+    /// staged statement needs the types to type the file.
+    pub(crate) async fn destination_column_types(
+        &self,
+        calls: &CallSlot,
+    ) -> Result<ColumnTypes, FaucetError> {
+        let body = self
+            .query_text(calls, &columns_query(&self.config.table))
+            .await?;
+        let cols = parse_columns(&body);
+        let mut known = self.known_columns.lock().await;
+        *known = Some((!cols.is_empty()).then(|| cols.clone()));
+        if cols.is_empty() {
+            return Err(FaucetError::Sink(format!(
+                "clickhouse: could not describe table {}; the staged load needs its column types",
+                self.config.table
+            )));
+        }
+        Ok(cols)
+    }
+
     /// Make every field of `records` a column before the page is buffered:
     /// with `create_table` a missing one is added (typed from the page),
     /// without it the write fails naming the fields.
@@ -424,9 +447,23 @@ impl ClickHouseDriver {
         uploader: &faucet_core::staging::StageUploader,
         records: &[Value],
         staging: &crate::config::ClickHouseStagingConfig,
+        types: &ColumnTypes,
     ) -> Result<(faucet_core::staging::StagedFile, String), FaucetError> {
-        use crate::staged::{clickhouse_stage_insert_sql, staged_https_url};
+        use crate::staged::{clickhouse_stage_insert_sql_typed, staged_https_url};
         use std::sync::atomic::Ordering;
+
+        // The columns of the file, in its order, each with the destination's
+        // type. A page column the table lacks fails before anything is uploaded.
+        let columns = faucet_core::staging::page_columns(records)?
+            .into_iter()
+            .map(|name| match types.get(&name) {
+                Some(ty) => Ok((name, ty.clone())),
+                None => Err(FaucetError::Sink(format!(
+                    "clickhouse: table {} has no column `{name}` for a staged load",
+                    self.config.table
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let loc = uploader.location().clone();
         let seq = self.stage_seq.fetch_add(1, Ordering::Relaxed);
@@ -452,12 +489,13 @@ impl ClickHouseDriver {
             .access_key
             .as_deref()
             .zip(staging.secret_key.as_deref());
-        let sql = clickhouse_stage_insert_sql(
+        let sql = clickhouse_stage_insert_sql_typed(
             &quote_table(&self.config.table),
             loc.scheme,
             &url,
             creds,
             staging.spec.format,
+            &columns,
         )?;
         Ok((staged, sql))
     }
@@ -494,10 +532,11 @@ impl ClickHouseSink {
         uploader: &faucet_core::staging::StageUploader,
         records: &[Value],
         staging: &crate::config::ClickHouseStagingConfig,
+        types: &ColumnTypes,
     ) -> Result<(faucet_core::staging::StagedFile, String), FaucetError> {
         self.inner
             .driver()
-            .stage_and_build_sql(uploader, records, staging)
+            .stage_and_build_sql(uploader, records, staging, types)
             .await
     }
 }
@@ -753,13 +792,26 @@ mod staging_tests {
         let cfg = staging("s3://bucket/stage");
 
         let records = vec![json!({"id": 1}), json!({"id": 2})];
+        let types: ColumnTypes = [("id".to_string(), "Int64".to_string())].into();
         let (staged, sql) = sink
-            .stage_and_build_sql(&uploader, &records, &cfg)
+            .stage_and_build_sql(&uploader, &records, &cfg, &types)
             .await
             .unwrap();
 
         assert_eq!(staged.rows, 2);
-        assert!(sql.starts_with("INSERT INTO \"db\".\"events\" SELECT * FROM s3("));
+        // Columns are named on both sides and typed by the destination: no
+        // positional `SELECT *`, no inference from the file (R72).
+        assert!(sql.starts_with("INSERT INTO \"db\".\"events\" ("), "{sql}");
+        assert!(!sql.contains("SELECT *"), "{sql}");
+        assert!(sql.contains("Int64"), "{sql}");
+
+        // A page column the table lacks fails before anything is uploaded.
+        let e = sink
+            .stage_and_build_sql(&uploader, &[json!({"nope": 1})], &cfg, &types)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no column `nope`"), "{e}");
         assert!(sql.contains("s3.us-east-1.amazonaws.com"));
         assert!(sql.contains("'AKIA', 'secret'"));
         assert!(sql.contains("'JSONEachRow'"));

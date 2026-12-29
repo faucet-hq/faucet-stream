@@ -53,6 +53,18 @@ default) so the request is only acknowledged once the batch is durably accepted,
 preserving faucet's at-least-once contract (the bookmark advances only after the
 write is confirmed).
 
+## Staged loads map columns by name
+
+The staged `INSERT … SELECT FROM s3()/gcs()` names the columns on both sides, in
+the file's column order, and gives the file's structure explicitly from the
+destination's `system.columns` types, e.g.
+`INSERT INTO t (b, a) SELECT b, a FROM s3(url, 'CSVWithNames', 'b String, a Nullable(Int64)')`.
+It never uses `SELECT *` (ClickHouse maps that by position, so a page whose
+columns are in a different order than the table's would land in the wrong
+columns) and never infers types from the file (`"007"` stays text for a
+`String` column). A destination that cannot be described fails the load before
+anything is uploaded, and so does a page column the table lacks.
+
 ## Staged bulk load (`staging`)
 
 With the `staging` feature and a `staging:` block, each page is uploaded to an

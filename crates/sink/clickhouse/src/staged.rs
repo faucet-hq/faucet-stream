@@ -91,6 +91,7 @@ fn encode_key(key: &str) -> String {
 /// by the caller (`quote_table`). Credentials are optional (omitted → the
 /// server's own IAM / configured access is used). URL and credentials are
 /// single-quote-escaped for the SQL string literal.
+#[cfg(test)]
 pub fn clickhouse_stage_insert_sql(
     quoted_table: &str,
     scheme: StagingScheme,
@@ -111,6 +112,58 @@ pub fn clickhouse_stage_insert_sql(
     };
     Ok(format!(
         "INSERT INTO {quoted_table} SELECT * FROM {func}({args})"
+    ))
+}
+
+/// [`clickhouse_stage_insert_sql`] with the destination's column types: the
+/// statement names the columns on both sides and gives the file's structure
+/// explicitly (`'name Type, ..'`), so the load maps by name, not by position,
+/// and the file is typed by the destination rather than inferred from its
+/// contents (`"007"` stays text for a `String` column). `columns` is
+/// `(name, ClickHouse type)` in the file's column order; the table and column
+/// names are quoted with the dialect's identifier quoting, the types are
+/// verbatim.
+pub fn clickhouse_stage_insert_sql_typed(
+    quoted_table: &str,
+    scheme: StagingScheme,
+    url: &str,
+    creds: Option<(&str, &str)>,
+    format: StagingFormat,
+    columns: &[(String, String)],
+) -> Result<String, FaucetError> {
+    if columns.is_empty() {
+        return Err(FaucetError::Sink(
+            "clickhouse staging: the page has no columns to load".into(),
+        ));
+    }
+    let func = match scheme {
+        StagingScheme::Gcs => "gcs",
+        _ => "s3",
+    };
+    let fmt = sql_quote(clickhouse_format(format)?);
+    let url = sql_quote(url);
+    let structure = sql_quote(
+        &columns
+            .iter()
+            .map(|(n, t)| format!("{} {t}", faucet_common_clickhouse::quote_ident(n)))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    let args = match creds {
+        Some((k, s)) => format!(
+            "'{url}', '{}', '{}', '{fmt}', '{structure}'",
+            sql_quote(k),
+            sql_quote(s)
+        ),
+        None => format!("'{url}', '{fmt}', '{structure}'"),
+    };
+    let names = columns
+        .iter()
+        .map(|(n, _)| faucet_common_clickhouse::quote_ident(n))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(format!(
+        "INSERT INTO {quoted_table} ({names}) SELECT {names} FROM {func}({args})"
     ))
 }
 
@@ -271,5 +324,53 @@ mod tests {
         )
         .unwrap();
         assert!(sql.contains("'ab\\'c'"));
+    }
+
+    #[test]
+    fn the_typed_statement_names_columns_and_gives_the_structure() {
+        let cols = vec![
+            ("b".to_string(), "String".to_string()),
+            ("a".to_string(), "Nullable(Int64)".to_string()),
+        ];
+        let sql = clickhouse_stage_insert_sql_typed(
+            "\"db\".\"t\"",
+            StagingScheme::S3,
+            "https://buk.s3.amazonaws.com/k",
+            Some(("AK", "SK")),
+            StagingFormat::Csv,
+            &cols,
+        )
+        .unwrap();
+        let q = faucet_common_clickhouse::quote_ident;
+        assert_eq!(
+            sql,
+            format!(
+                "INSERT INTO \"db\".\"t\" ({b}, {a}) SELECT {b}, {a} FROM s3('https://buk.s3.amazonaws.com/k', 'AK', 'SK', 'CSVWithNames', '{b} String, {a} Nullable(Int64)')",
+                b = q("b"),
+                a = q("a")
+            )
+        );
+        assert!(!sql.contains("SELECT *"));
+        let none = clickhouse_stage_insert_sql_typed(
+            "t",
+            StagingScheme::Gcs,
+            "u",
+            None,
+            StagingFormat::Jsonl,
+            &cols,
+        )
+        .unwrap();
+        assert!(none.contains("FROM gcs('u', 'JSONEachRow', '"));
+        assert!(
+            clickhouse_stage_insert_sql_typed(
+                "t",
+                StagingScheme::S3,
+                "u",
+                None,
+                StagingFormat::Csv,
+                &[]
+            )
+            .is_err()
+        );
     }
 }
