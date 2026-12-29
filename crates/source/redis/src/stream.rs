@@ -67,6 +67,13 @@ impl Decoding {
         }
     }
 
+    /// Whether `bytes` come out as base64 text under this decoding (non-UTF-8
+    /// with `binary: base64`): the record then says so, because the text is
+    /// otherwise indistinguishable from a literal key or value of that text.
+    fn is_base64(self, bytes: &[u8]) -> bool {
+        matches!(self.binary, RedisBinary::Base64) && std::str::from_utf8(bytes).is_err()
+    }
+
     fn text(self, text: &str) -> Value {
         let parse = match self.parse_json {
             RedisJsonParsing::None => false,
@@ -160,27 +167,123 @@ impl RedisSource {
     }
 }
 
-/// Convert a single XRANGE stream entry into the JSON record shape.
-fn stream_entry_to_json(
-    id: &str,
-    map: &std::collections::HashMap<String, redis::Value>,
+/// One stream entry as the server sent it: the id and the fields in arrival
+/// order. A field name that repeats (`XADD s * a 1 a 2`) appears twice here;
+/// redis-rs' `StreamId.map` is a `HashMap` and would collapse it.
+#[derive(Debug, Clone, PartialEq)]
+struct RawEntry {
+    id: String,
+    fields: Vec<(String, redis::Value)>,
+}
+
+fn raw_text(v: &redis::Value) -> Option<String> {
+    match v {
+        redis::Value::BulkString(b) => Some(String::from_utf8_lossy(b).into_owned()),
+        redis::Value::SimpleString(s) => Some(s.clone()),
+        redis::Value::VerbatimString { text, .. } => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// Pair a flat `[f1, v1, f2, v2, ..]` list, or a RESP3 map, into ordered
+/// `(name, value)` pairs.
+fn field_pairs(
+    fields: &redis::Value,
+    key: &str,
+) -> Result<Vec<(String, redis::Value)>, FaucetError> {
+    let bad =
+        |what: &str| FaucetError::Source(format!("XRANGE on '{key}': malformed reply ({what})"));
+    let name = |v: &redis::Value| raw_text(v).ok_or_else(|| bad("field name is not a string"));
+    match fields {
+        redis::Value::Nil => Ok(Vec::new()),
+        redis::Value::Array(items) => {
+            if items.len() % 2 != 0 {
+                return Err(bad("odd number of field items"));
+            }
+            items
+                .chunks(2)
+                .map(|kv| Ok((name(&kv[0])?, kv[1].clone())))
+                .collect()
+        }
+        redis::Value::Map(pairs) => pairs
+            .iter()
+            .map(|(k, v)| Ok((name(k)?, v.clone())))
+            .collect(),
+        _ => Err(bad("fields are not a list")),
+    }
+}
+
+/// Decode a raw `XRANGE` reply (RESP2 arrays or RESP3 maps) into entries.
+/// Pure.
+fn parse_stream_entries(reply: redis::Value, key: &str) -> Result<Vec<RawEntry>, FaucetError> {
+    let bad =
+        |what: &str| FaucetError::Source(format!("XRANGE on '{key}': malformed reply ({what})"));
+    let one = |id: &redis::Value, fields: &redis::Value| {
+        Ok(RawEntry {
+            id: raw_text(id).ok_or_else(|| bad("entry id is not a string"))?,
+            fields: field_pairs(fields, key)?,
+        })
+    };
+    match reply {
+        redis::Value::Nil => Ok(Vec::new()),
+        redis::Value::Array(entries) => entries
+            .iter()
+            .map(|e| match e {
+                redis::Value::Array(parts) if parts.len() == 2 => one(&parts[0], &parts[1]),
+                _ => Err(bad("entry is not [id, fields]")),
+            })
+            .collect(),
+        redis::Value::Map(entries) => entries.iter().map(|(id, f)| one(id, f)).collect(),
+        _ => Err(bad("reply is not a list")),
+    }
+}
+
+fn field_value_to_json(
+    name: &str,
+    v: &redis::Value,
     decoding: Decoding,
 ) -> Result<Value, FaucetError> {
+    Ok(match v {
+        redis::Value::BulkString(bytes) => decoding.value(bytes, name)?,
+        redis::Value::SimpleString(s) => decoding.text(s),
+        redis::Value::Int(n) => json!(n),
+        redis::Value::Double(n) => json!(n),
+        redis::Value::Boolean(b) => json!(b),
+        redis::Value::Nil => Value::Null,
+        other => Value::String(format!("{other:?}")),
+    })
+}
+
+/// Convert one stream entry into the JSON record shape. A field that occurs
+/// once stays a scalar; one that repeats becomes an array of its values in
+/// arrival order, so no value is dropped.
+fn stream_entry_to_json(entry: &RawEntry, decoding: Decoding) -> Result<Value, FaucetError> {
+    // Group by name first, so a field whose value is itself an array is never
+    // mistaken for a repeated field.
+    let mut order: Vec<&str> = Vec::new();
+    let mut values: std::collections::HashMap<&str, Vec<Value>> = std::collections::HashMap::new();
+    for (field_name, field_value) in &entry.fields {
+        let val = field_value_to_json(field_name, field_value, decoding)?;
+        values
+            .entry(field_name.as_str())
+            .or_insert_with(|| {
+                order.push(field_name.as_str());
+                Vec::new()
+            })
+            .push(val);
+    }
     let mut fields = serde_json::Map::new();
-    for (field_name, field_value) in map {
-        let val = match field_value {
-            redis::Value::BulkString(bytes) => decoding.value(bytes, field_name)?,
-            redis::Value::SimpleString(s) => decoding.text(s),
-            redis::Value::Int(n) => json!(n),
-            redis::Value::Double(n) => json!(n),
-            redis::Value::Boolean(b) => json!(b),
-            redis::Value::Nil => Value::Null,
-            other => Value::String(format!("{other:?}")),
+    for name in order {
+        let mut all = values.remove(name).unwrap_or_default();
+        let v = if all.len() == 1 {
+            all.remove(0)
+        } else {
+            Value::Array(all)
         };
-        fields.insert(field_name.clone(), val);
+        fields.insert(name.to_string(), v);
     }
     Ok(json!({
-        "id": id,
+        "id": entry.id,
         "fields": Value::Object(fields),
     }))
 }
@@ -389,11 +492,12 @@ fn stream_list<'a>(
 ) -> impl Stream<Item = Result<StreamPage, FaucetError>> + 'a {
     async_stream::try_stream! {
         if batch_size == 0 {
-            let values = calls.call_once("lrange", lrange(conn, key, 0, -1)).await?;
-            let mut records = decode_all(&values, key, decoding)?;
+            let mut values = calls.call_once("lrange", lrange(conn, key, 0, -1)).await?;
+            // Elements past the cap are never decoded.
             if let Some(max) = max_records {
-                records.truncate(max);
+                values.truncate(max);
             }
+            let records = decode_all(&values, key, decoding)?;
             yield StreamPage { records, bookmark: None };
             return;
         }
@@ -402,20 +506,21 @@ fn stream_list<'a>(
         let mut emitted: usize = 0;
         loop {
             let stop: isize = start + batch_size as isize - 1;
-            let values = calls.call_once("lrange", lrange(conn, key, start, stop)).await?;
+            let mut values = calls.call_once("lrange", lrange(conn, key, start, stop)).await?;
             if values.is_empty() {
                 break;
             }
-            let mut records = decode_all(&values, key, decoding)?;
-            let returned = records.len();
-            // Respect max_records — truncate the final page and stop.
+            let returned = values.len();
+            // Respect max_records — truncate the final page (before decoding,
+            // so an element past the cap cannot fail the read) and stop.
             let mut stop_after_yield = false;
             if let Some(max) = max_records
-                && emitted + records.len() >= max
+                && emitted + values.len() >= max
             {
-                records.truncate(max - emitted);
+                values.truncate(max - emitted);
                 stop_after_yield = true;
             }
+            let records = decode_all(&values, key, decoding)?;
             emitted += records.len();
             yield StreamPage { records, bookmark: None };
             if stop_after_yield || returned < batch_size {
@@ -461,24 +566,28 @@ fn stream_xrange<'a>(
     max_records: Option<usize>,
     decoding: Decoding,
 ) -> impl Stream<Item = Result<StreamPage, FaucetError>> + 'a {
-    use redis::AsyncCommands as _;
     async_stream::try_stream! {
         if batch_size == 0 {
-            let reply: redis::streams::StreamRangeReply = calls
+            let reply: redis::Value = calls
                 .call_once("xrange", async {
-                    conn.xrange_all(key)
+                    redis::cmd("XRANGE")
+                        .arg(key)
+                        .arg("-")
+                        .arg("+")
+                        .query_async(&mut *conn)
                         .await
                         .map_err(|e| FaucetError::Source(format!("XRANGE failed on '{key}': {e}")))
                 })
                 .await?;
-            let mut records: Vec<Value> = reply
-                .ids
-                .iter()
-                .map(|entry| stream_entry_to_json(&entry.id, &entry.map, decoding))
-                .collect::<Result<_, _>>()?;
+            let mut entries = parse_stream_entries(reply, key)?;
+            // Entries past the cap are never decoded.
             if let Some(max) = max_records {
-                records.truncate(max);
+                entries.truncate(max);
             }
+            let records: Vec<Value> = entries
+                .iter()
+                .map(|entry| stream_entry_to_json(entry, decoding))
+                .collect::<Result<_, _>>()?;
             yield StreamPage { records, bookmark: None };
             return;
         }
@@ -486,40 +595,44 @@ fn stream_xrange<'a>(
         let mut start: String = "-".to_string();
         let mut emitted: usize = 0;
         loop {
-            let reply: redis::streams::StreamRangeReply = calls
+            let reply: redis::Value = calls
                 .call_once("xrange", async {
-                    conn.xrange_count(key, &start, "+", batch_size)
+                    redis::cmd("XRANGE")
+                        .arg(key)
+                        .arg(&start)
+                        .arg("+")
+                        .arg("COUNT")
+                        .arg(batch_size)
+                        .query_async(&mut *conn)
                         .await
                         .map_err(|e| FaucetError::Source(format!("XRANGE failed on '{key}': {e}")))
                 })
                 .await?;
+            let mut entries = parse_stream_entries(reply, key)?;
 
-            if reply.ids.is_empty() {
+            if entries.is_empty() {
                 break;
             }
 
-            // Capture the last returned ID before consuming the reply so we
-            // can advance the cursor (`next_stream_id`) without re-emitting it.
-            let last_id = reply
-                .ids
+            // Capture the last returned ID before truncating so we can advance
+            // the cursor (`next_stream_id`) without re-emitting it.
+            let last_id = entries
                 .last()
                 .expect("non-empty checked above")
                 .id
                 .clone();
-            let returned = reply.ids.len();
-            let mut records: Vec<Value> = reply
-                .ids
-                .into_iter()
-                .map(|entry| stream_entry_to_json(&entry.id, &entry.map, decoding))
-                .collect::<Result<_, _>>()?;
-
+            let returned = entries.len();
             let mut stop_after_yield = false;
             if let Some(max) = max_records
-                && emitted + records.len() >= max
+                && emitted + entries.len() >= max
             {
-                records.truncate(max - emitted);
+                entries.truncate(max - emitted);
                 stop_after_yield = true;
             }
+            let records: Vec<Value> = entries
+                .iter()
+                .map(|entry| stream_entry_to_json(entry, decoding))
+                .collect::<Result<_, _>>()?;
             emitted += records.len();
             yield StreamPage { records, bookmark: None };
 
@@ -602,13 +715,18 @@ fn stream_keys<'a>(
             }
         }
 
-        // Trailing partial page (and the single page in the batch_size==0 case).
-        if emitted < cap && !buffer.is_empty() {
-            let take = (cap - emitted).min(buffer.len());
+        // Trailing pages (and the single page in the batch_size==0 case). The
+        // cap counts records, so a key that was deleted or is not a string
+        // frees its slot for the next buffered key.
+        while emitted < cap && !buffer.is_empty() {
+            let take = chunk_size.min(cap - emitted).min(buffer.len());
             let page_keys: Vec<Vec<u8>> = buffer.drain(..take).collect();
             let (records, other) = mget_records(calls, conn, &page_keys, decoding).await?;
             skipped += other;
-            yield StreamPage { records, bookmark: None };
+            emitted += records.len();
+            if !records.is_empty() {
+                yield StreamPage { records, bookmark: None };
+            }
         }
         if seen.full {
             tracing::warn!(
@@ -730,7 +848,16 @@ fn collect_kv_records(
         if let Some(v) = value {
             let name = decoding.key_name(key)?;
             let label = String::from_utf8_lossy(key);
-            out.push(json!({ "key": name, "value": decoding.value(&v, &label)? }));
+            let mut record = json!({ "key": name, "value": decoding.value(&v, &label)? });
+            // A base64 rendering is marked, so it cannot be mistaken for (and
+            // collide with) a literal key or value of the same text.
+            if decoding.is_base64(key) {
+                record["key_encoding"] = json!("base64");
+            }
+            if decoding.is_base64(&v) {
+                record["value_encoding"] = json!("base64");
+            }
+            out.push(record);
         }
     }
     Ok(out)
@@ -885,7 +1012,10 @@ mod tests {
             Decoding::of(&config),
         )
         .unwrap();
-        assert_eq!(out, vec![json!({"key": "/2s=", "value": 1})]);
+        assert_eq!(
+            out,
+            vec![json!({"key": "/2s=", "value": 1, "key_encoding": "base64"})]
+        );
         config.binary = RedisBinary::Lossy;
         let out = collect_kv_records(
             std::slice::from_ref(&key),
@@ -1039,15 +1169,99 @@ mod tests {
 
     #[test]
     fn stream_entry_to_json_extracts_id_and_fields() {
-        let mut map = std::collections::HashMap::new();
-        map.insert(
-            "field1".to_string(),
-            redis::Value::BulkString(b"value1".to_vec()),
-        );
-        map.insert("field2".to_string(), redis::Value::Int(42));
-        let json = stream_entry_to_json("100-0", &map, Decoding::of(&cfg())).unwrap();
+        let entry = RawEntry {
+            id: "100-0".into(),
+            fields: vec![
+                (
+                    "field1".into(),
+                    redis::Value::BulkString(b"value1".to_vec()),
+                ),
+                ("field2".into(), redis::Value::Int(42)),
+            ],
+        };
+        let json = stream_entry_to_json(&entry, Decoding::of(&cfg())).unwrap();
         assert_eq!(json["id"], "100-0");
         assert_eq!(json["fields"]["field1"], "value1");
         assert_eq!(json["fields"]["field2"], 42);
+    }
+
+    fn bulk(s: &str) -> redis::Value {
+        redis::Value::BulkString(s.as_bytes().to_vec())
+    }
+
+    /// R339: a repeated field name keeps every value, in arrival order; a
+    /// field holding a JSON array is still one value.
+    #[test]
+    fn a_repeated_stream_field_becomes_an_array_of_its_values() {
+        let mut config = cfg();
+        config.parse_json = RedisJsonParsing::Containers;
+        let entry = RawEntry {
+            id: "1-0".into(),
+            fields: vec![
+                ("a".into(), bulk("1")),
+                ("b".into(), bulk("[1,2]")),
+                ("a".into(), bulk("2")),
+                ("a".into(), bulk("3")),
+            ],
+        };
+        let json = stream_entry_to_json(&entry, Decoding::of(&config)).unwrap();
+        assert_eq!(json["fields"]["a"], json!(["1", "2", "3"]));
+        assert_eq!(json["fields"]["b"], json!([1, 2]));
+    }
+
+    #[test]
+    fn the_raw_reply_parses_in_resp2_and_resp3_shapes() {
+        let resp2 = redis::Value::Array(vec![redis::Value::Array(vec![
+            bulk("1-0"),
+            redis::Value::Array(vec![bulk("a"), bulk("1"), bulk("a"), bulk("2")]),
+        ])]);
+        let e = parse_stream_entries(resp2, "s").unwrap();
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].id, "1-0");
+        assert_eq!(e[0].fields.len(), 2);
+        // RESP3 map for the field list (pairs keep duplicates)...
+        let fields_map = redis::Value::Map(vec![(bulk("a"), bulk("1")), (bulk("a"), bulk("2"))]);
+        let resp3 = redis::Value::Array(vec![redis::Value::Array(vec![bulk("2-0"), fields_map])]);
+        assert_eq!(parse_stream_entries(resp3, "s").unwrap()[0].fields.len(), 2);
+        // ...and for the whole reply.
+        let whole = redis::Value::Map(vec![(
+            bulk("3-0"),
+            redis::Value::Array(vec![bulk("x"), bulk("y")]),
+        )]);
+        assert_eq!(parse_stream_entries(whole, "s").unwrap()[0].id, "3-0");
+        assert!(
+            parse_stream_entries(redis::Value::Nil, "s")
+                .unwrap()
+                .is_empty()
+        );
+        for bad in [
+            redis::Value::Int(1),
+            redis::Value::Array(vec![redis::Value::Int(1)]),
+            redis::Value::Array(vec![redis::Value::Array(vec![
+                bulk("1-0"),
+                redis::Value::Array(vec![bulk("odd")]),
+            ])]),
+        ] {
+            let e = parse_stream_entries(bad, "s").unwrap_err().to_string();
+            assert!(e.contains("malformed reply"), "{e}");
+        }
+    }
+
+    /// R340: a base64 key or value is marked; a literal one of the same text
+    /// is not.
+    #[test]
+    fn base64_keys_and_values_are_marked() {
+        let cfg = cfg();
+        let out = collect_kv_records(
+            &[vec![0xff_u8, b'k'], b"/2s=".to_vec()],
+            vec![Some(vec![0xfe_u8]), Some(b"v".to_vec())],
+            Decoding::of(&cfg),
+        )
+        .unwrap();
+        assert_eq!(out[0]["key"], out[1]["key"], "the texts collide");
+        assert_eq!(out[0]["key_encoding"], "base64");
+        assert_eq!(out[0]["value_encoding"], "base64");
+        assert!(out[1].get("key_encoding").is_none());
+        assert!(out[1].get("value_encoding").is_none());
     }
 }

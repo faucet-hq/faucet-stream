@@ -464,7 +464,7 @@ async fn a_non_utf8_key_name_is_read_not_fatal() {
     let records = source.fetch_all().await.expect("fetch_all ok");
     assert_eq!(
         records,
-        vec![serde_json::json!({"key": "/2s=", "value": 1})]
+        vec![serde_json::json!({"key": "/2s=", "value": 1, "key_encoding": "base64"})]
     );
 }
 
@@ -617,4 +617,118 @@ async fn fetch_with_context_substitutes_keys_pattern_and_respects_max_records() 
             "every key matches the resolved pattern"
         );
     }
+}
+
+/// R82: the cap counts records, so a key that is not a string frees its slot
+/// for the next readable key, in full pages and in the trailing partial page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keys_cap_is_counted_in_records_not_keys() {
+    let (_container, url) = start_redis().await;
+    let mut conn = open_conn(&url).await;
+    let _: () = conn.hset("cap:a-hash", "f", "v").await.unwrap();
+    let _: () = conn.set("cap:s1", "1").await.unwrap();
+    let _: () = conn.set("cap:s2", "2").await.unwrap();
+    let _: () = conn.set("cap:s3", "3").await.unwrap();
+    for batch_size in [0, 2, 10] {
+        let mut cfg = RedisSourceConfig::new(
+            &url,
+            RedisSourceType::Keys {
+                pattern: "cap:*".into(),
+            },
+        )
+        .max_records(2);
+        cfg.batch_size = batch_size;
+        let source = RedisSource::new(cfg).unwrap();
+        let records = source.fetch_all().await.expect("ok");
+        assert_eq!(records.len(), 2, "batch_size {batch_size}: {records:?}");
+        assert!(
+            records
+                .iter()
+                .all(|r| r["key"].as_str().unwrap() != "cap:a-hash"),
+            "{records:?}"
+        );
+    }
+}
+
+/// R339: a repeated stream field keeps every value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_stream_field_is_an_array_in_both_read_paths() {
+    let (_container, url) = start_redis().await;
+    let mut conn = open_conn(&url).await;
+    let _: String = conn
+        .xadd("dup", "*", &[("a", "1"), ("a", "2"), ("b", "x")])
+        .await
+        .unwrap();
+    for batch_size in [0, 1] {
+        let mut cfg = RedisSourceConfig::new(
+            &url,
+            RedisSourceType::Stream {
+                key: "dup".into(),
+                group: None,
+                consumer: None,
+                count: None,
+            },
+        );
+        cfg.batch_size = batch_size;
+        let source = RedisSource::new(cfg).unwrap();
+        let records = source.fetch_all().await.expect("ok");
+        assert_eq!(records[0]["fields"]["a"], serde_json::json!([1, 2]));
+        assert_eq!(records[0]["fields"]["b"], "x");
+    }
+}
+
+/// R340: a binary key's base64 text is marked and cannot be confused with a
+/// literal key of the same text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_base64_key_is_distinguishable_from_a_literal_key() {
+    let (_container, url) = start_redis().await;
+    let mut conn = open_conn(&url).await;
+    let _: () = redis::cmd("SET")
+        .arg(&[0xff_u8, b'k'][..])
+        .arg("bin")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let _: () = conn.set("/2s=", "lit").await.unwrap();
+    let mut cfg = RedisSourceConfig::new(
+        &url,
+        RedisSourceType::Keys {
+            pattern: "*".into(),
+        },
+    );
+    cfg.binary = faucet_source_redis::RedisBinary::Base64;
+    let records = RedisSource::new(cfg).unwrap().fetch_all().await.unwrap();
+    let marked: Vec<_> = records
+        .iter()
+        .filter(|r| r.get("key_encoding").is_some())
+        .collect();
+    assert_eq!(marked.len(), 1, "{records:?}");
+    assert_eq!(marked[0]["key_encoding"], "base64");
+    assert_eq!(marked[0]["value"], "bin");
+}
+
+/// R341: an entry past the cap is never decoded, so one that cannot be decoded
+/// does not fail a capped read.
+#[tokio::test(flavor = "multi_thread")]
+async fn entries_past_the_cap_are_not_decoded() {
+    let (_container, url) = start_redis().await;
+    let mut conn = open_conn(&url).await;
+    let _: () = conn.rpush("poison", "ok").await.unwrap();
+    let _: () = redis::cmd("RPUSH")
+        .arg("poison")
+        .arg(&[0xff_u8, 0xfe][..])
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let source = RedisSource::new(
+        RedisSourceConfig::new(
+            &url,
+            RedisSourceType::List {
+                key: "poison".into(),
+            },
+        )
+        .max_records(1),
+    )
+    .unwrap();
+    assert_eq!(source.fetch_all().await.unwrap().len(), 1);
 }

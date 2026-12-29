@@ -234,6 +234,23 @@ The trait-level `batch_size` argument passed to `stream_pages` is **ignored** in
 
 Every emitted page carries `bookmark: None` — the Redis source has no incremental-replication / resume mode today, so it is **not resumable** and does not support effectively-once delivery.
 
+## Record details
+
+- `max_records` counts records. In `Keys` mode a key that was deleted or is not
+  a string frees its slot for the next readable key (in full pages and in the
+  trailing page alike); `List` and `Stream` entries past the cap are never
+  decoded, so an undecodable entry beyond it cannot fail the read.
+- A stream entry that repeats a field name (`XADD s * a 1 a 2`) keeps every
+  value: the field becomes an array in arrival order (`"a": ["1","2"]`). A
+  field that occurs once stays a scalar, so a column can be a scalar in most
+  records and an array in some. The raw reply is decoded locally because the
+  redis-rs `StreamId.map` collapses repeated names; remove this when redis-rs
+  exposes the fields in order (upstream request filed against redis-rs).
+- With `binary: base64`, a `Keys` record whose key (or value) is not UTF-8 carries
+  `key_encoding: "base64"` (or `value_encoding: "base64"`), so it cannot be
+  mistaken for a literal key of the same text. `binary: lossy` is not
+  identity-preserving.
+
 ## Config loading
 
 ```rust
