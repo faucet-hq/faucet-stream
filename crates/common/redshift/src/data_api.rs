@@ -103,7 +103,7 @@ pub struct ResultPage {
     /// The token of the next page, `None` on the last one.
     pub next_token: Option<String>,
     /// Rows in the whole result (`TotalNumRows`), when the service reports a
-    /// non-negative count.
+    /// positive count (an omitted total reads as 0 and is treated as absent).
     pub total_rows: Option<i64>,
 }
 
@@ -414,7 +414,10 @@ impl DataApiClient {
                 .next_token()
                 .filter(|t| !t.is_empty())
                 .map(str::to_string),
-            total_rows: Some(out.total_num_rows()).filter(|n| *n >= 0),
+            // The SDK reports `TotalNumRows` as a plain i64 that reads 0 when the
+            // service omitted it, so only a positive value is evidence; a real
+            // empty result needs no reconciliation.
+            total_rows: Some(out.total_num_rows()).filter(|n| *n > 0),
         })
     }
 

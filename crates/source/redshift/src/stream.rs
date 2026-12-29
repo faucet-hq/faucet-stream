@@ -683,6 +683,9 @@ impl Source for RedshiftSource {
 }
 
 #[cfg(test)]
+mod tests;
+
+#[cfg(test)]
 mod walk_tests {
     use super::*;
 

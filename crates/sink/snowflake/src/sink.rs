@@ -1474,6 +1474,24 @@ impl faucet_core::driver::ColumnarDriver for SnowflakeDriver {
         self.ensure_table_ready(calls, &sample).await?;
         self.ensure_columns(calls, &sample).await?;
 
+        // `MATCH_BY_COLUMN_NAME = CASE_SENSITIVE` never meets a field spelled
+        // differently from its column (it loads NULL). The preflight above
+        // accepts a case-folded match, so the fields take the table's spelling
+        // before the file is written.
+        let table_names: Vec<String> = self
+            .columns
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.as_ref()
+                    .filter(|c| c.known)
+                    .map(|c| c.names.iter().cloned().collect())
+            })
+            .unwrap_or_default();
+        let batch = faucet_core::columns::canonical_batch(batch, &table_names)
+            .map_err(|e| FaucetError::Sink(format!("snowflake bulk load: {e}")))?;
+        let batch = &batch;
+
         // Parquet encode is CPU-bound — keep it off the async runtime.
         let batch_owned = batch.clone();
         let bytes = tokio::task::spawn_blocking(move || crate::bulk::encode_parquet(&batch_owned))

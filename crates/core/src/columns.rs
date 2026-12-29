@@ -131,6 +131,68 @@ pub(crate) fn resolve_fields<'r, 'c>(
 /// `obj` keyed the way the destination sees it: each written field under its
 /// column's spelling, an unmatched field under its own name, and a field
 /// shadowed by an exactly-named twin dropped.
+/// Rename the fields of a `RecordBatch` to the destination's column spelling:
+/// an exact match keeps its name, otherwise the single column that matches
+/// ignoring ASCII case is used. A field that matches several columns, or two
+/// fields that land on one column, is refused; a field with no column keeps its
+/// own name (the caller's missing-column check owns that case). A loader that
+/// matches Parquet fields to columns by exact name (Snowflake
+/// `MATCH_BY_COLUMN_NAME = CASE_SENSITIVE`) then loads every value instead of
+/// NULLs.
+#[cfg(feature = "arrow")]
+pub fn canonical_batch(
+    batch: &arrow::array::RecordBatch,
+    columns: &[String],
+) -> Result<arrow::array::RecordBatch, crate::FaucetError> {
+    use arrow::datatypes::{Field, Schema};
+    let mut taken: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut fields: Vec<Field> = Vec::with_capacity(batch.num_columns());
+    let mut changed = false;
+    for f in batch.schema().fields() {
+        let name = f.name();
+        let target = if columns.iter().any(|c| c == name) {
+            name.clone()
+        } else {
+            let hits: Vec<&String> = columns
+                .iter()
+                .filter(|c| c.eq_ignore_ascii_case(name))
+                .collect();
+            match hits.len() {
+                0 => name.clone(),
+                1 => hits[0].clone(),
+                _ => {
+                    return Err(crate::FaucetError::Sink(format!(
+                        "field `{name}` matches several columns ({}) ignoring case",
+                        hits.iter()
+                            .map(|h| h.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
+            }
+        };
+        if let Some(prev) = taken.insert(target.clone(), name.clone()) {
+            return Err(crate::FaucetError::Sink(format!(
+                "fields `{prev}` and `{name}` both map to column `{target}`"
+            )));
+        }
+        changed |= target != *name;
+        fields.push(
+            Field::new(target, f.data_type().clone(), f.is_nullable())
+                .with_metadata(f.metadata().clone()),
+        );
+    }
+    if !changed {
+        return Ok(batch.clone());
+    }
+    let schema = std::sync::Arc::new(Schema::new_with_metadata(
+        fields,
+        batch.schema().metadata().clone(),
+    ));
+    arrow::array::RecordBatch::try_new(schema, batch.columns().to_vec())
+        .map_err(|e| crate::FaucetError::Sink(format!("renaming batch fields: {e}")))
+}
+
 pub fn canonical_record(
     obj: &Map<String, Value>,
     columns: &[String],

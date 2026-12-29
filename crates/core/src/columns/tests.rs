@@ -237,3 +237,57 @@ fn ambiguous_folds_are_found_like_a_scan_of_every_column() {
     let exact = obj(json!({"UserId": 1, "userid": 2, "USERID": 3}));
     assert_eq!(resolver.ambiguous_fold(&exact), None);
 }
+
+#[cfg(feature = "arrow")]
+mod canonical_batch_tests {
+    use super::super::canonical_batch;
+    use arrow::array::{ArrayRef, Int64Array, RecordBatch};
+    use std::sync::Arc;
+
+    fn batch(names: &[&str]) -> RecordBatch {
+        let cols: Vec<(String, ArrayRef)> = names
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+                )
+            })
+            .collect();
+        RecordBatch::try_from_iter(cols).unwrap()
+    }
+
+    fn cols(c: &[&str]) -> Vec<String> {
+        c.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn fields_take_the_tables_spelling() {
+        let out =
+            canonical_batch(&batch(&["id", "value", "extra"]), &cols(&["ID", "VALUE"])).unwrap();
+        let names: Vec<_> = out
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        assert_eq!(names, vec!["ID", "VALUE", "extra"]);
+        // An exact match wins over a case twin.
+        let out = canonical_batch(&batch(&["id"]), &cols(&["id", "ID"])).unwrap();
+        assert_eq!(out.schema().field(0).name(), "id");
+    }
+
+    #[test]
+    fn ambiguous_and_colliding_fields_are_refused() {
+        let e = canonical_batch(&batch(&["Id"]), &cols(&["ID", "id"]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("matches several"), "{e}");
+        let e = canonical_batch(&batch(&["id", "ID2"]), &cols(&["ID", "id2"]));
+        assert!(e.is_ok());
+        let e = canonical_batch(&batch(&["Id", "iD"]), &cols(&["ID"]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("both map to column"), "{e}");
+    }
+}

@@ -141,6 +141,8 @@ pub use columnar::{
     ColumnarPage, binary_values_for_arrow_json, check_integral, infer_arrow_schema,
     record_batch_to_values, values_to_record_batch, values_to_record_batch_inferred,
 };
+#[cfg(feature = "arrow")]
+pub use columns::canonical_batch;
 pub use columns::{ColumnMatching, canonical_record, column_for_field, field_for_column};
 pub use create_table::{
     DeclaredFit, PlannedColumn, missing_target_error, plan_columns, plan_columns_declared,
