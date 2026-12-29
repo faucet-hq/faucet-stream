@@ -953,9 +953,36 @@ impl<D: SqlDriver> StagingDriver for SqlSinkDriver<D> {
     }
 }
 
+impl<D: SqlDriver> SqlSinkDriver<D> {
+    /// The watermark row key for `scope` on this destination (R321).
+    pub fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&self.driver.dataset_uri()))
+    }
+}
+
 #[faucet_core::async_trait]
 impl<D: SqlDriver> CommitTokenDriver for SqlSinkDriver<D> {
+    /// The destination (table) qualifies the watermark key, so two destinations
+    /// sharing one pipeline scope never share a row (R321).
+    fn token_qualifier(&self) -> Option<String> {
+        Some(self.driver.dataset_uri())
+    }
+
     async fn last_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        let key = self.token_key(scope);
+        self.op(calls, "last_committed_token", async {
+            self.ensure_token_table().await?;
+            self.driver.read_token(&key).await
+        })
+        .await
+    }
+
+    /// The row an earlier release wrote under the plain scope.
+    async fn legacy_token(
         &self,
         calls: &CallSlot,
         scope: &str,
@@ -963,6 +990,33 @@ impl<D: SqlDriver> CommitTokenDriver for SqlSinkDriver<D> {
         self.op(calls, "last_committed_token", async {
             self.ensure_token_table().await?;
             self.driver.read_token(scope).await
+        })
+        .await
+    }
+
+    /// Copy the legacy token into the qualified key unless that key already
+    /// holds an equal or higher one (tokens are fixed width, so text order is
+    /// sequence order). A scope has one writer, so the read and the write need
+    /// no lock; the legacy row stays.
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        let key = self.token_key(scope);
+        self.op(calls, "write_batch_idempotent", async {
+            self.ensure_token_table().await?;
+            if let Some(current) = self.driver.read_token(&key).await?
+                && current.as_str() >= legacy_token
+            {
+                return Ok(());
+            }
+            let mut conn = self.driver.begin().await?;
+            self.driver
+                .write_token(&mut conn, &key, legacy_token)
+                .await?;
+            self.driver.commit(conn).await
         })
         .await
     }
@@ -978,6 +1032,7 @@ impl<D: SqlDriver> CommitTokenDriver for SqlSinkDriver<D> {
         scope: &str,
         token: &str,
     ) -> Result<WriteReport, FaucetError> {
+        let key = self.token_key(scope);
         self.op(calls, "write_batch_idempotent", async {
             self.ensure_table_ready(rows).await?;
             self.ensure_token_table().await?;
@@ -1002,7 +1057,7 @@ impl<D: SqlDriver> CommitTokenDriver for SqlSinkDriver<D> {
                         .await?
                 }
             };
-            self.driver.write_token(&mut conn, scope, token).await?;
+            self.driver.write_token(&mut conn, &key, token).await?;
             self.driver.commit(conn).await?;
             Ok(match &plans {
                 Some(plans) => self.report_keyed(rows.len(), written, plans),

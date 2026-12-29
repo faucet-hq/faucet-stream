@@ -839,6 +839,11 @@ impl Sink for OracleSink {
 }
 
 impl OracleDriver {
+    /// The watermark row key for `scope` on this destination (R321).
+    fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
     /// Whether records land whole in one JSON column (no per-field columns,
     /// so no schema to report, evolve or key on).
     fn json_column(&self) -> bool {
@@ -1218,7 +1223,26 @@ impl StagingDriver for OracleDriver {
 
 #[async_trait]
 impl CommitTokenDriver for OracleDriver {
+    /// The destination qualifies the watermark key (R321).
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
     async fn last_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        let scope = self.token_key(scope);
+        self.run(calls, "last_committed_token", move |i| {
+            let conn = i.conn()?;
+            i.ensure_token_table(&conn)?;
+            i.read_token(&conn, &scope)
+        })
+        .await
+    }
+
+    async fn legacy_token(
         &self,
         calls: &CallSlot,
         scope: &str,
@@ -1232,6 +1256,28 @@ impl CommitTokenDriver for OracleDriver {
         .await
     }
 
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        let (key, legacy) = (self.token_key(scope), legacy_token.to_string());
+        self.run(calls, "write_batch_idempotent", move |i| {
+            let conn = i.conn()?;
+            i.ensure_token_table(&conn)?;
+            if let Some(current) = i.read_token(&conn, &key)?
+                && current.as_str() >= legacy.as_str()
+            {
+                return Ok(());
+            }
+            i.write_token(&conn, &key, &legacy)?;
+            conn.commit()
+                .map_err(|e| sink_err("watermark adopt commit", &e))
+        })
+        .await
+    }
+
     async fn write_with_token(
         &self,
         calls: &CallSlot,
@@ -1241,7 +1287,7 @@ impl CommitTokenDriver for OracleDriver {
     ) -> Result<WriteReport, FaucetError> {
         let offered = rows.len();
         let records = self.cased(rows);
-        let (scope, token) = (scope.to_string(), token.to_string());
+        let (scope, token) = (self.token_key(scope), token.to_string());
         let n = self
             .run(calls, "write_batch_idempotent", move |i| {
                 let conn = i.conn()?;

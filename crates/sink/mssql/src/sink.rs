@@ -2053,6 +2053,11 @@ impl MssqlDriver {
 /// the adapter keeps in step with the run's context; the slot each primitive
 /// receives carries the same context.
 impl MssqlDriver {
+    /// The watermark row key for `scope` on this destination (R321).
+    fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
     fn auto_columns(&self) -> bool {
         matches!(
             self.config.column_mapping,
@@ -2262,12 +2267,51 @@ impl StagingDriver for MssqlDriver {
 
 #[async_trait]
 impl CommitTokenDriver for MssqlDriver {
+    /// The destination qualifies the watermark key (R321).
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
     async fn last_token(
         &self,
         _calls: &CallSlot,
         scope: &str,
     ) -> Result<Option<String>, FaucetError> {
+        self.last_token_impl(&self.token_key(scope)).await
+    }
+
+    async fn legacy_token(
+        &self,
+        _calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
         self.last_token_impl(scope).await
+    }
+
+    async fn adopt_token(
+        &self,
+        _calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        let key = self.token_key(scope);
+        if let Some(current) = self.last_token_impl(&key).await?
+            && current.as_str() >= legacy_token
+        {
+            return Ok(());
+        }
+        let mut conn = self.checkout().await?;
+        self.ensure_commit_table(&mut conn).await?;
+        let merge = Mssql.commit_token_upsert_sql();
+        let (scope_owned, token_owned) = (scope_key(&key), legacy_token.to_string());
+        let refs: Vec<&dyn ToSql> = vec![&scope_owned, &token_owned];
+        self.on_conn(&mut conn, "merge", true, async |c| {
+            c.execute(merge.as_str(), &refs)
+                .await
+                .map_err(|e| FaucetError::Sink(format!("MSSQL token adopt failed: {e}")))
+        })
+        .await
+        .map(|_| ())
     }
 
     async fn write_with_token(
@@ -2277,7 +2321,9 @@ impl CommitTokenDriver for MssqlDriver {
         scope: &str,
         token: &str,
     ) -> Result<WriteReport, FaucetError> {
-        let n = self.write_with_token_impl(rows, scope, token).await?;
+        let n = self
+            .write_with_token_impl(rows, &self.token_key(scope), token)
+            .await?;
         Ok(self.report(rows.len(), n))
     }
 }

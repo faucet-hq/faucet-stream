@@ -1749,7 +1749,13 @@ impl RollbackDriver for PostgresDriver {
                 bounded(
                     self.config.write_timeout_secs,
                     "rewind_commit_token",
-                    self.rewind_commit_token_impl(scope, token),
+                    self.rewind_commit_token_impl(
+                        &faucet_core::idempotency::token_store_scope(
+                            scope,
+                            Some(&faucet_common_sql::SqlDriver::dataset_uri(self)),
+                        ),
+                        token,
+                    ),
                 ),
             )
             .await
