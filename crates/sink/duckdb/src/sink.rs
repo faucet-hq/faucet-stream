@@ -477,6 +477,8 @@ fn bind_params(stmt: &Statement<'_>) -> Vec<DuckValue> {
 const WRITE_PENDING: u8 = 0;
 const WRITE_COMMITTING: u8 = 1;
 const WRITE_ABANDONED: u8 = 2;
+/// The worker holds the connection and is running statements.
+const WRITE_STARTED: u8 = 3;
 
 fn abandoned() -> FaucetError {
     FaucetError::Cancelled {
@@ -502,10 +504,21 @@ fn write_all_blocking(
         config.batch_size
     };
 
+    // A write still waiting for the connection when its call was cut short
+    // must not run once it gets it.
+    if state
+        .compare_exchange(
+            WRITE_PENDING,
+            WRITE_STARTED,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Err(abandoned());
+    }
     let mut attempt = 1;
     loop {
-        // A write still waiting for the connection when its call was cut short
-        // must not run once it gets it.
         if state.load(std::sync::atomic::Ordering::SeqCst) == WRITE_ABANDONED {
             return Err(abandoned());
         }
@@ -556,7 +569,7 @@ fn write_transaction(
         // longer abandons the write and waits for the real outcome.
         Ok(_)
             if state
-                .compare_exchange(WRITE_PENDING, WRITE_COMMITTING, SeqCst, SeqCst)
+                .compare_exchange(WRITE_STARTED, WRITE_COMMITTING, SeqCst, SeqCst)
                 .is_err() =>
         {
             let _ = guard.execute_batch("ROLLBACK");
@@ -772,14 +785,21 @@ impl DuckdbDriver {
             Ok(n) => n,
             Err(e @ (FaucetError::Timeout { .. } | FaucetError::Cancelled { .. })) => {
                 use std::sync::atomic::Ordering::SeqCst;
-                if state
+                // Never started: it is queued behind another holder of the
+                // connection, which must not be interrupted; the worker sees the
+                // flag and gives up when it gets the connection.
+                let queued = state
                     .compare_exchange(WRITE_PENDING, WRITE_ABANDONED, SeqCst, SeqCst)
-                    .is_ok()
-                {
-                    // Not committed and now never to be: stop a running
-                    // statement; a write still queued for the connection sees
-                    // the flag and gives up.
-                    self.interrupt.interrupt();
+                    .is_ok();
+                // Started: stop its running statement; it rolls back.
+                let running = !queued
+                    && state
+                        .compare_exchange(WRITE_STARTED, WRITE_ABANDONED, SeqCst, SeqCst)
+                        .is_ok();
+                if queued || running {
+                    if running {
+                        self.interrupt.interrupt();
+                    }
                     tracing::warn!("duckdb write abandoned before commit");
                     metrics::counter!("faucet_duckdb_writes_abandoned_total").increment(1);
                     return Err(e);
@@ -793,7 +813,15 @@ impl DuckdbDriver {
                             "duckdb write task panicked: {join}"
                         )));
                     }
-                    Err(_) => return Err(e),
+                    // The commit did not report in time and may still land: the
+                    // outcome is unknown. A timeout here would be retried as an
+                    // append and duplicate the page, so fail the run instead.
+                    Err(_) => {
+                        return Err(FaucetError::Sink(format!(
+                            "duckdb write outcome unknown: the commit did not finish within 30s \
+                             after {e}; it may still land, so the page is not retried"
+                        )));
+                    }
                 }
             }
             Err(e) => return Err(e),
