@@ -9,6 +9,7 @@ use serde_json::Value;
 // ── SQL Utilities ───────────────────────────────────────────────────────────
 
 mod positional;
+pub mod sql_scan;
 pub use positional::{CONTEXT_MARK, SqlLexing, check_no_context_mark, order_positional_bindings};
 
 /// Refuse a result whose columns repeat a name: a record keeps one value per

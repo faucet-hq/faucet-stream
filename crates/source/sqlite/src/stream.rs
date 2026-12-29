@@ -88,7 +88,14 @@ impl SqliteSource {
     /// Apply the currently-set shard (if any) to a resolved query string.
     fn shard_wrap(&self, query: String) -> String {
         match &*self.applied_shard.lock().expect("shard mutex poisoned") {
-            Some(bounds) => bounds.wrap(&query, quote_ident_sqlite),
+            // A trailing `;` or `-- comment` would break the derived table (R162).
+            Some(bounds) => bounds.wrap(
+                &faucet_core::util::sql_scan::terminate_for_subquery(
+                    &query,
+                    faucet_core::util::sql_scan::Lex::Sqlite,
+                ),
+                quote_ident_sqlite,
+            ),
             None => query,
         }
     }
@@ -314,6 +321,10 @@ fn descriptors_from_catalog(rows: Vec<CatalogRow>) -> Vec<faucet_core::DatasetDe
 /// is `text` or `blob` exactly when the key holds a value that is not a
 /// number.
 fn shard_bounds_query(query: &str, quoted_key: &str) -> String {
+    let query = faucet_core::util::sql_scan::terminate_for_subquery(
+        query,
+        faucet_core::util::sql_scan::Lex::Sqlite,
+    );
     format!(
         "SELECT CAST(MIN({quoted_key}) AS INTEGER) AS lo, \
          CAST(MAX({quoted_key}) AS INTEGER) AS hi, \
@@ -617,6 +628,24 @@ impl faucet_core::Source for SqliteSource {
 
 #[cfg(test)]
 mod tests {
+    use super::shard_bounds_query;
+
+    #[test]
+    fn a_trailing_semicolon_or_comment_does_not_break_the_bounds_query() {
+        // R162
+        for q in [
+            "SELECT id FROM t;",
+            "SELECT id FROM t -- note",
+            "SELECT id FROM t ; /* c */",
+        ] {
+            let sql = shard_bounds_query(q, "`id`");
+            assert!(
+                sql.contains("FROM (SELECT id FROM t\n) AS _faucet_bounds"),
+                "{sql}"
+            );
+        }
+    }
+
     /// #662 — a failure *mid-query* is a runtime fault, not a configuration
     /// one. The distinction is load-bearing: `Config` means "your YAML is
     /// wrong", so an operator seeing it during a database incident goes to

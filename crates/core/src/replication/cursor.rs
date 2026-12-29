@@ -171,6 +171,9 @@ pub struct CursorTracker {
     boundary_rows: usize,
     missing: usize,
     overflow_warned: bool,
+    /// Compare cursor values and find the cursor column the way a
+    /// case-insensitive collation does (MySQL, SQL Server).
+    collation: bool,
 }
 
 impl CursorTracker {
@@ -187,6 +190,36 @@ impl CursorTracker {
             start: start.value,
             missing: 0,
             overflow_warned: false,
+            collation: false,
+        }
+    }
+
+    /// For a source whose database compares text case-insensitively and
+    /// answers a column name in any case: two cursor values that differ only
+    /// by case or trailing spaces count as one value (so the boundary rows of
+    /// both spellings stay in one set and a resumed `>=` read drops them all,
+    /// R156), and a cursor column the result returns under another case is
+    /// adopted instead of never moving the bookmark (R155). Only ever
+    /// enlarges the boundary set: a row is still dropped only on an identical
+    /// whole-row fingerprint.
+    pub fn with_collation_equality(mut self) -> Self {
+        self.collation = true;
+        self
+    }
+
+    fn same_value(&self, a: &Value, b: &Value) -> bool {
+        if a == b {
+            return true;
+        }
+        if !self.collation {
+            return false;
+        }
+        match (a, b) {
+            (Value::String(x), Value::String(y)) => {
+                x.trim_end_matches(' ').to_lowercase() == y.trim_end_matches(' ').to_lowercase()
+            }
+            (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+            _ => false,
         }
     }
 
@@ -194,12 +227,21 @@ impl CursorTracker {
     /// value are refused, up to the number emitted; a row without a cursor
     /// value is kept (and counted) without moving the position.
     pub fn admit(&mut self, row: &Value) -> bool {
+        if self.collation
+            && let Some(obj) = row.as_object()
+            && !obj.contains_key(&self.column)
+        {
+            let mut found = obj.keys().filter(|k| k.eq_ignore_ascii_case(&self.column));
+            if let (Some(k), None) = (found.next(), found.next()) {
+                self.column = k.clone();
+            }
+        }
         let Some(v) = row.get(&self.column).filter(|v| !v.is_null()) else {
             self.missing += 1;
             return true;
         };
         let fingerprint = fingerprint(row);
-        if *v == self.start
+        if self.same_value(v, &self.start)
             && let Some(left) = self
                 .start_boundary
                 .as_mut()
@@ -209,7 +251,9 @@ impl CursorTracker {
             *left -= 1;
             return false;
         }
-        if *v == self.value {
+        if self.same_value(v, &self.value) {
+            // the bookmark keeps the spelling of the last row emitted
+            self.value = v.clone();
             if let Some(b) = self.boundary.as_mut() {
                 *b.rows.entry(fingerprint).or_insert(0) += 1;
                 self.boundary_rows += 1;
@@ -350,6 +394,12 @@ fn canonical(v: &Value, out: &mut Hash2) {
 /// its predicate, looking through wrappers such as `CAST(… AS t)`, `(…)`,
 /// `TIMESTAMP …`, `to_timestamp(…)` and `…::type`; a match must end on an
 /// identifier boundary (`@bookmark` does not match `@bookmark_old`).
+pub fn strict_comparison_in(query: &str, token: &str, lex: crate::util::sql_scan::Lex) -> bool {
+    strict_comparison(&crate::util::sql_scan::mask_non_code(query, lex), token)
+}
+
+/// [`strict_comparison`] over a query of unknown dialect: literals,
+/// quoted identifiers and comments are ignored (R363) before the scan.
 pub fn strict_comparison(query: &str, token: &str) -> bool {
     if token.is_empty() {
         return false;
@@ -476,6 +526,63 @@ mod tests {
         let mut fed = super::Hash2 { a: 1, b: 2 };
         fed.feed(b"abc");
         assert_eq!((hash.a, hash.b), (fed.a, fed.b));
+    }
+
+    #[test]
+    fn collation_equality_keeps_one_boundary_across_spellings() {
+        let row = |v: &str, id: i64| json!({"ts": v, "id": id});
+        let mut t =
+            CursorTracker::new("ts", CursorBookmark::initial(json!("A"))).with_collation_equality();
+        assert!(t.admit(&row("Abc", 1)));
+        assert!(t.admit(&row("abc", 2)));
+        let bookmark = t.bookmark();
+        assert_eq!(bookmark.value, json!("abc"));
+        assert_eq!(bookmark.boundary.as_ref().unwrap().len(), 2);
+        // resumed from the last spelling, both rows are dropped, a new one kept
+        let mut t = CursorTracker::new("ts", bookmark).with_collation_equality();
+        assert!(!t.admit(&row("Abc", 1)));
+        assert!(!t.admit(&row("abc", 2)));
+        assert!(t.admit(&row("ABC", 3)));
+        // without the flag the spellings are different values
+        let mut plain = CursorTracker::new("ts", CursorBookmark::initial(json!("A")));
+        assert!(plain.admit(&row("Abc", 1)));
+        assert!(plain.admit(&row("abc", 2)));
+        assert_eq!(plain.bookmark().boundary.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_cursor_column_returned_in_another_case_is_adopted() {
+        let mut t = CursorTracker::new("updatedat", CursorBookmark::initial(json!(0)))
+            .with_collation_equality();
+        assert!(t.admit(&json!({"UpdatedAt": 5, "id": 1})));
+        assert_eq!(t.bookmark().value, json!(5));
+        assert_eq!(t.missing(), 0);
+        let mut exact = CursorTracker::new("updatedat", CursorBookmark::initial(json!(0)));
+        assert!(exact.admit(&json!({"UpdatedAt": 5})));
+        assert_eq!(exact.missing(), 1);
+    }
+
+    #[test]
+    fn strict_comparison_in_ignores_literals_and_comments() {
+        use crate::util::sql_scan::Lex;
+        let t = "${bookmark}";
+        assert!(!strict_comparison_in(
+            "ts >= ${bookmark} -- or > than later",
+            t,
+            Lex::Postgres
+        ));
+        assert!(!strict_comparison_in(
+            "ts >= /* > */ ${bookmark}",
+            t,
+            Lex::Postgres
+        ));
+        assert!(strict_comparison_in("ts > ${bookmark}", t, Lex::Postgres));
+        // a token only inside a literal is not a token
+        assert!(!strict_comparison_in(
+            "note = 'ts > ${bookmark}'",
+            t,
+            Lex::Postgres
+        ));
     }
 
     #[test]

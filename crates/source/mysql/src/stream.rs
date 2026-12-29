@@ -188,7 +188,7 @@ impl MysqlSource {
                 (
                     cursor_order(&base, &column),
                     binds,
-                    Some(CursorTracker::new(column, start)),
+                    Some(CursorTracker::new(column, start).with_collation_equality()),
                 )
             }
         })
@@ -300,7 +300,13 @@ impl MysqlSource {
 
     fn shard_wrap(&self, query: String) -> String {
         match &*self.applied_shard.lock().expect("shard mutex poisoned") {
-            Some(bounds) => bounds.wrap(&query, quote_ident_mysql),
+            Some(bounds) => bounds.wrap(
+                &faucet_core::util::sql_scan::terminate_for_subquery(
+                    &query,
+                    faucet_core::util::sql_scan::Lex::Mysql,
+                ),
+                quote_ident_mysql,
+            ),
             None => query,
         }
     }
@@ -897,6 +903,12 @@ fn charset_probe_query(query: &str, columns: &[String]) -> Option<String> {
         .iter()
         .map(|c| format!("CAST(CHARSET(MAX(q.{0})) AS CHAR)", quote_ident_mysql(c)))
         .collect();
+    // A trailing `-- comment` or `;` would swallow the closing parentheses
+    // (R366).
+    let query = faucet_core::util::sql_scan::terminate_for_subquery(
+        query,
+        faucet_core::util::sql_scan::Lex::Mysql,
+    );
     Some(format!(
         "SELECT {} FROM (SELECT * FROM ({query}) AS q0 LIMIT 0) AS q",
         probes.join(", ")
@@ -1470,7 +1482,7 @@ mod tests {
             charset_probe_query("SELECT a, b FROM t", &["a".into(), "b".into()]).as_deref(),
             Some(
                 "SELECT CAST(CHARSET(MAX(q.`a`)) AS CHAR), CAST(CHARSET(MAX(q.`b`)) AS CHAR) \
-                 FROM (SELECT * FROM (SELECT a, b FROM t) AS q0 LIMIT 0) AS q"
+                 FROM (SELECT * FROM (SELECT a, b FROM t\n) AS q0 LIMIT 0) AS q"
             )
         );
         assert_eq!(
@@ -1478,6 +1490,19 @@ mod tests {
             None
         );
         assert_eq!(charset_probe_query("SELECT 1", &[]), None);
+    }
+
+    #[test]
+    fn charset_probe_query_survives_a_trailing_comment_or_semicolon() {
+        // R366: a trailing `-- comment` used to swallow the closing parentheses.
+        for query in [
+            "SELECT a FROM t -- note",
+            "SELECT a FROM t;",
+            "SELECT a FROM t # c",
+        ] {
+            let sql = charset_probe_query(query, &["a".into()]).unwrap();
+            assert!(sql.contains("(SELECT a FROM t\n) AS q0"), "{sql}");
+        }
     }
 
     #[test]

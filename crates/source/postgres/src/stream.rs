@@ -126,7 +126,13 @@ impl PostgresSource {
         sharded: bool,
     ) -> Result<(String, Vec<Value>), FaucetError> {
         let probe = resolve_query_text(
-            &self.config.query.replace(BOOKMARK_TOKEN, "NULL"),
+            &faucet_core::util::sql_scan::replace_code_token(
+                &self.config.query,
+                BOOKMARK_TOKEN,
+                faucet_core::util::sql_scan::Lex::Postgres,
+                |_| "NULL".to_string(),
+            )
+            .0,
             self.config.params.len(),
             context,
         )
@@ -406,7 +412,13 @@ impl PostgresSource {
             PostgresReplication::Full => self.shard_wrap(resolve_query(&self.config, context).0),
             PostgresReplication::Incremental { .. } => {
                 resolve_query_text(
-                    &self.config.query.replace(BOOKMARK_TOKEN, "NULL"),
+                    &faucet_core::util::sql_scan::replace_code_token(
+                        &self.config.query,
+                        BOOKMARK_TOKEN,
+                        faucet_core::util::sql_scan::Lex::Postgres,
+                        |_| "NULL".to_string(),
+                    )
+                    .0,
                     self.config.params.len(),
                     context,
                 )
@@ -970,9 +982,13 @@ fn bind_bookmark(
 ) -> (String, Vec<Value>) {
     let mut context = context.clone();
     context.insert(BOOKMARK_KEY.into(), start.clone());
-    let query = config.query.replace(
+    // Only where the token is code: inside a literal or comment it would
+    // consume a bind index for a placeholder the query never uses (R157).
+    let (query, _) = faucet_core::util::sql_scan::replace_code_token(
+        &config.query,
         BOOKMARK_TOKEN,
-        &format!("CAST({{{BOOKMARK_KEY}}} AS {cast})"),
+        faucet_core::util::sql_scan::Lex::Postgres,
+        |_| format!("CAST({{{BOOKMARK_KEY}}} AS {cast})"),
     );
     resolve_query_text(&query, config.params.len(), &context)
 }

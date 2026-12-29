@@ -198,7 +198,11 @@ impl MysqlSourceConfig {
                 "mysql: incremental replication requires a non-null `initial_value`".into(),
             ));
         }
-        if faucet_core::replication::cursor::strict_comparison(&self.query, BOOKMARK_TOKEN) {
+        if faucet_core::replication::cursor::strict_comparison_in(
+            &self.query,
+            BOOKMARK_TOKEN,
+            faucet_core::util::sql_scan::Lex::Mysql,
+        ) {
             return Err(FaucetError::Config(format!(
                 "mysql: compare `{BOOKMARK_TOKEN}` with `>=`, not `>`: the source re-reads the \
                  bookmark value and drops the rows it already emitted, and a strict comparison \

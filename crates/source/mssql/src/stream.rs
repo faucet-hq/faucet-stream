@@ -124,7 +124,13 @@ impl MssqlSource {
     /// (they bind by name, not by position in the text).
     fn shard_wrap(&self, query: String) -> String {
         match &*self.applied_shard.lock().expect("shard mutex poisoned") {
-            Some(bounds) => bounds.wrap(&query, bracket_quote),
+            Some(bounds) => bounds.wrap(
+                &faucet_core::util::sql_scan::terminate_for_subquery(
+                    &query,
+                    faucet_core::util::sql_scan::Lex::Mssql,
+                ),
+                bracket_quote,
+            ),
             None => query,
         }
     }
@@ -288,7 +294,7 @@ struct IncrementalCtx {
 
 impl IncrementalCtx {
     fn tracker(&self) -> CursorTracker {
-        CursorTracker::new(self.column.clone(), self.start.clone())
+        CursorTracker::new(self.column.clone(), self.start.clone()).with_collation_equality()
     }
 }
 
@@ -355,9 +361,17 @@ fn build_query_and_params(
                 .unwrap_or_else(|| CursorBookmark::initial(initial_value.clone()));
             // Bind the cursor where the user wrote `@bookmark` too (e.g. in
             // a CTE); the outer `>=` filter always applies.
-            if query.contains(BOOKMARK_TOKEN) {
-                let idx = values.len() + 1;
-                query = query.replace(BOOKMARK_TOKEN, &format!("@P{idx}"));
+            // Only where it is code (not in a literal, comment or a longer
+            // variable such as `@bookmark_old`, R157).
+            let idx = values.len() + 1;
+            let (bound, n) = faucet_core::util::sql_scan::replace_code_token(
+                &query,
+                BOOKMARK_TOKEN,
+                faucet_core::util::sql_scan::Lex::Mssql,
+                |_| format!("@P{idx}"),
+            );
+            if n > 0 {
+                query = bound;
                 values.push(start.value.clone());
             }
             Some(IncrementalCtx {
@@ -1221,6 +1235,27 @@ mod tests {
                 start: CursorBookmark::initial(json!("1970-01-01"))
             })
         );
+    }
+
+    #[test]
+    fn a_bookmark_token_in_a_literal_or_a_longer_variable_is_not_bound() {
+        // R157
+        let cfg = MssqlSourceConfig {
+            query: "SELECT '@bookmark' AS lit, @bookmark_old AS old FROM t WHERE ts >= @bookmark"
+                .into(),
+            replication: MssqlReplication::Incremental {
+                column: "ts".into(),
+                initial_value: json!(1),
+            },
+            ..full_cfg()
+        };
+        let (q, v, _) = build_query_and_params(&cfg, &HashMap::new(), None);
+        assert!(
+            q.contains("'@bookmark'") && q.contains("@bookmark_old"),
+            "{q}"
+        );
+        assert!(q.contains("ts >= @P1"), "{q}");
+        assert_eq!(v, vec![json!(1)]);
     }
 
     #[test]
