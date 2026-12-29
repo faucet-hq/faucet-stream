@@ -304,10 +304,9 @@ partition:
 
 #[cfg(feature = "source-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stale_probe_still_reads_rows_above_it() {
-    // The probe saw MAX = 3, rows 4 and 5 arrived before the last chunk ran.
-    assert_eq!(probed_run("inclusive", "", 3, &[1, 2, 3, 4, 5]).await, 5);
-    assert_eq!(probed_run("half_open", "", 3, &[1, 2, 3, 4, 5]).await, 5);
+async fn a_probed_run_reads_only_through_the_probed_maximum() {
+    assert_eq!(probed_run("inclusive", "", 3, &[1, 2, 3, 4, 5]).await, 3);
+    assert_eq!(probed_run("half_open", "", 3, &[1, 2, 3, 4, 5]).await, 3);
 }
 
 #[cfg(feature = "source-sqlite")]

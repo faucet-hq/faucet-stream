@@ -1749,7 +1749,7 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
             local_outputs: cfg.local_outputs.clone(),
         };
 
-        if chunks.is_empty() {
+        if partition_spec.is_none() {
             for old in &base.legacy_state_ids {
                 validate_legacy_bookmark_alias(&base.id, old, old)?;
             }
@@ -6160,6 +6160,16 @@ mod partition_tests {
         let rows = "matrix:\n  - id: a\n    legacy_state_ids: [__replication__]\n    partition: { kind: integer, from: 0, to: 1, chunk_size: 1, bounds: inclusive }\n";
         let nodes = expand(&cfg(&doc(rows, SCOPED_SOURCE))).unwrap();
         assert_eq!(nodes[0].legacy_state_ids, ["__replication__::partition::0"]);
+    }
+
+    #[test]
+    fn an_empty_offset_partition_does_not_run_the_base_row() {
+        let rows = "matrix:\n  - id: empty\n    partition: { kind: offset, total: 0, chunk_size: 10 }\n  - id: sibling\n    source: { config: { path: /sibling } }\n";
+        let source = "\n    type: rest\n    config: { base_url: 'https://example.invalid', path: '/items?offset=${partition.offset}&limit=${partition.limit}' }";
+        let nodes = expand(&cfg(&doc(rows, source))).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, "sibling");
+        assert_eq!(nodes[0].source.config["path"], "/sibling");
     }
 
     #[test]

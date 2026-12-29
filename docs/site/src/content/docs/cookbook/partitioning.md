@@ -147,12 +147,13 @@ same way:
     value_path: "$.id"
 ```
 
-**`to_unbounded` defaults on when the bound is discovered.** A probed maximum is
-stale the instant it returns, so the final chunk drops its upper bound and reads
-whatever arrived since: its `${partition.end}` renders as the largest integer
-(`9223372036854775807`), so `id <= ${partition.end}` and `id <
-${partition.end}` both admit every later row. Set it explicitly to `false` for a
-range you know is closed.
+A discovered maximum bounds the final chunk. Rows above it are picked up on a
+later run. Use `to_unbounded: true` only with a literal upper bound, which
+keeps the partition boundary fixed across runs.
+
+If a previous release ran an open-ended probed tail, reconcile the destination
+with that tail before resuming. A later probe can create new partition keys for
+rows the old tail already wrote.
 
 With `bounds: half_open` a probed maximum is planned as `to = MAX + 1`, so the
 row holding the maximum is read (and a range whose `from` equals the maximum is

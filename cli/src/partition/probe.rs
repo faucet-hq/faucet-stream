@@ -7,14 +7,8 @@
 //! registry, auth catalog, and secrets. Discovery stays as source-agnostic as
 //! the substitution it feeds.
 //!
-//! ## The probe/plan race
-//!
-//! Rows inserted between the probe and the last chunk's execution sit above the
-//! discovered maximum and would never be read. `to_unbounded: true` closes that
-//! by dropping the final chunk's upper bound, so it is **defaulted on** whenever
-//! `to` is discovered — the same reason `plan_pk_shards` marks its last shard
-//! `hi_unbounded`. An explicit `to_unbounded: false` still wins, for a range the
-//! user knows is closed.
+//! A discovered maximum bounds the final chunk. A later probe can create more
+//! chunks without replaying values already included in an open-ended tail.
 //!
 //! ## Injection
 //!
@@ -31,13 +25,14 @@ use serde_json::Value;
 /// Resolve every discoverable bound in `spec`, returning a spec whose bounds are
 /// literals. A spec with no probes is returned unchanged and costs nothing.
 pub async fn resolve_bounds(spec: &PartitionSpec, auth: &AuthCatalog) -> CliResult<PartitionSpec> {
+    spec.validate()?;
     Ok(match spec {
         PartitionSpec::Integer {
             from,
             to,
             chunk_size,
             bounds,
-            to_unbounded,
+            ..
         } => match to {
             IntBound::Literal(_) => spec.clone(),
             IntBound::Discovered(p) => {
@@ -67,11 +62,7 @@ pub async fn resolve_bounds(spec: &PartitionSpec, auth: &AuthCatalog) -> CliResu
                     to: IntBound::Literal(to_value),
                     chunk_size: *chunk_size,
                     bounds: *bounds,
-                    // Default the open-ended tail ON for a probed bound: the
-                    // probe is stale the instant it returns, so rows appended
-                    // between it and the last chunk would otherwise be missed.
-                    // An explicit setting still wins.
-                    to_unbounded: Some(to_unbounded.unwrap_or(true)),
+                    to_unbounded: None,
                 }
             }
         },
@@ -114,7 +105,7 @@ pub fn placeholder_bounds(spec: &PartitionSpec) -> PartitionSpec {
             to: IntBound::Discovered(_),
             chunk_size,
             bounds,
-            to_unbounded,
+            ..
         } => PartitionSpec::Integer {
             from: *from,
             to: IntBound::Literal({
@@ -126,7 +117,7 @@ pub fn placeholder_bounds(spec: &PartitionSpec) -> PartitionSpec {
             }),
             chunk_size: *chunk_size,
             bounds: *bounds,
-            to_unbounded: to_unbounded.or(Some(true)),
+            to_unbounded: None,
         },
         PartitionSpec::Offset {
             total: CountBound::Discovered(_),
@@ -137,17 +128,6 @@ pub fn placeholder_bounds(spec: &PartitionSpec) -> PartitionSpec {
         },
         other => other.clone(),
     }
-}
-
-/// Whether a probed integer bound should default `to_unbounded` on.
-pub fn probe_implies_unbounded(spec: &PartitionSpec) -> bool {
-    matches!(
-        spec,
-        PartitionSpec::Integer {
-            to: IntBound::Discovered(_),
-            ..
-        }
-    )
 }
 
 /// Run the probe source and pull `value_path` out of its first record.
@@ -370,8 +350,6 @@ mod tests {
             to_unbounded: None,
         };
         assert!(needs_probe(&discovered));
-        assert!(probe_implies_unbounded(&discovered));
-        assert!(!probe_implies_unbounded(&literal));
 
         // A timestamp range is never probed.
         assert!(!needs_probe(&PartitionSpec::Timestamp {
@@ -437,43 +415,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_probed_bound_defaults_the_open_tail_on() {
-        // The probe is stale the instant it returns, so rows appended between it
-        // and the last chunk would be missed without an open final chunk.
+    async fn successive_probes_only_open_new_chunks_for_later_values() {
         let dir = tempfile::tempdir().unwrap();
         let csv = dir.path().join("p.csv");
         std::fs::write(&csv, "max_id\n99\n").unwrap();
         let mut p = probe();
         p.from_source.config = json!({ "path": csv.to_str().unwrap() });
-
-        let mk = |explicit: Option<bool>| PartitionSpec::Integer {
+        let mut spec = PartitionSpec::Integer {
             from: 0,
             to: IntBound::Discovered(p.clone()),
             chunk_size: 50,
             bounds: crate::chunking::Bounds::Inclusive,
-            to_unbounded: explicit,
+            to_unbounded: None,
         };
-        let unset = resolve_bounds(&mk(None), &AuthCatalog::default())
-            .await
-            .unwrap();
-        match unset {
-            PartitionSpec::Integer { to_unbounded, .. } => {
-                assert_eq!(
-                    to_unbounded,
-                    Some(true),
-                    "unset must default ON when probed"
-                )
-            }
-            o => panic!("{o:?}"),
+        let auth = AuthCatalog::default();
+        let first = super::super::plan(&resolve_bounds(&spec, &auth).await.unwrap()).unwrap();
+        std::fs::write(&csv, "max_id\n101\n").unwrap();
+        let second = super::super::plan(&resolve_bounds(&spec, &auth).await.unwrap()).unwrap();
+        assert_eq!(first, second[..2]);
+        assert_eq!(first[1].tokens["end"], "99");
+        assert_eq!(second[2].tokens["start"], "100");
+
+        if let PartitionSpec::Integer { to_unbounded, .. } = &mut spec {
+            *to_unbounded = Some(true);
         }
-        // An explicit `false` still wins — the user knows the range is closed.
-        let forced = resolve_bounds(&mk(Some(false)), &AuthCatalog::default())
-            .await
-            .unwrap();
-        match forced {
-            PartitionSpec::Integer { to_unbounded, .. } => assert_eq!(to_unbounded, Some(false)),
-            o => panic!("{o:?}"),
-        }
+        let error = resolve_bounds(&spec, &auth).await.unwrap_err();
+        assert!(error.to_string().contains("requires a literal"), "{error}");
     }
 
     #[tokio::test]
@@ -576,7 +543,7 @@ mod tests {
             to: IntBound::Discovered(p),
             chunk_size: 50,
             bounds: crate::chunking::Bounds::Inclusive,
-            to_unbounded: Some(true),
+            to_unbounded: None,
         };
         let out = resolve_bounds(&spec, &AuthCatalog::default())
             .await
