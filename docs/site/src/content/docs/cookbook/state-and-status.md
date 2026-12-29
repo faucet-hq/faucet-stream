@@ -221,10 +221,12 @@ faucet state import orders.yaml orders-state.json --yes
 ```
 
 `import` refuses a namespace that already holds state unless `--overwrite`
-(keys absent from the export are then deleted, so the namespace ends up exactly
-as exported), and a document for another pipeline. Redis, Postgres and memory
-stores import all-or-nothing; a file store writes key by key and, on a
-failure, lists exactly which keys landed. `--to-state` accepts
+is set. It also refuses a document for another pipeline. Overwrite deletes
+omitted keys directly under the pipeline namespace and preserves omitted
+descendants whose ownership is ambiguous. A write to one atomic-batch store
+is all-or-nothing when no stale keys need deleting. Imports spanning stores
+or deleting stale keys report the changes each store acknowledged before a
+failure. `--to-state` accepts
 `postgres://…`, `redis://…`, `file:DIR` (or a directory path), or a
 `{type, config}` document for a persistent store.
 
