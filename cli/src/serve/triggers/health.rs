@@ -45,6 +45,13 @@ pub struct TriggerInfo {
     /// Webhook: the leading-edge debounce window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debounce_secs: Option<u64>,
+    /// Webhook: the request header whose value names the run (a repeated
+    /// value starts no second run).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedupe_header: Option<String>,
+    /// Webhook: the request body media types it accepts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_types: Option<Vec<String>>,
     /// Object arrival / queue depth: seconds between polls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poll_interval_secs: Option<u64>,
@@ -76,6 +83,8 @@ impl TriggerInfo {
             errors_total: 0,
             methods: None,
             debounce_secs: None,
+            dedupe_header: None,
+            content_types: None,
             poll_interval_secs: None,
             threshold: None,
             template: t.spec.template.as_ref().map(|tt| match &tt.version {
@@ -95,10 +104,13 @@ impl TriggerInfo {
             TriggerKind::Webhook {
                 methods,
                 debounce_secs,
-                ..
+                dedupe_header,
+                content_types,
             } => {
                 info.methods = Some(methods.clone());
                 info.debounce_secs = Some(*debounce_secs);
+                info.dedupe_header = dedupe_header.clone();
+                info.content_types = Some(content_types.clone());
             }
             TriggerKind::ObjectArrival {
                 poll_interval_secs, ..
@@ -390,6 +402,31 @@ mod tests {
             },
             webhook_path: Some(format!("/v1/triggers/{name}")),
         }
+    }
+
+    /// The console builds its Fire request and curl from the listing: a
+    /// webhook reports its dedupe header and accepted body types (#1168 R450).
+    #[test]
+    fn a_webhook_lists_its_dedupe_header_and_body_types() {
+        let mut t = webhook("a");
+        if let TriggerKind::Webhook {
+            dedupe_header,
+            content_types,
+            ..
+        } = &mut t.spec.kind
+        {
+            *dedupe_header = Some("X-Delivery-Id".into());
+            *content_types = vec!["text/plain".into()];
+        }
+        let info = serde_json::to_value(TriggerInfo::from_compiled(&t)).unwrap();
+        assert_eq!(info["dedupe_header"], "X-Delivery-Id");
+        assert_eq!(info["content_types"], serde_json::json!(["text/plain"]));
+        let plain = serde_json::to_value(TriggerInfo::from_compiled(&webhook("b"))).unwrap();
+        assert!(plain.get("dedupe_header").is_none(), "{plain}");
+        assert_eq!(
+            plain["content_types"],
+            serde_json::json!(["application/json", "application/*+json"])
+        );
     }
 
     #[test]
