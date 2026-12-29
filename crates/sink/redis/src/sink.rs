@@ -361,7 +361,7 @@ impl CommitTokenDriver for RedisDriver {
         check_idempotent_page(&commands)?;
         let lua = redis::Script::new(IDEMPOTENT_SCRIPT);
         let mut script = lua.prepare_invoke();
-        script.key(commit_token_key(scope));
+        script.key(commit_token_key(&self.token_key(scope)));
         for key in data_keys(&commands) {
             script.key(key);
         }
@@ -397,13 +397,65 @@ impl CommitTokenDriver for RedisDriver {
         calls: &CallSlot,
         scope: &str,
     ) -> Result<Option<String>, FaucetError> {
+        self.read_token(calls, &commit_token_key(&self.token_key(scope)))
+            .await
+    }
+
+    /// The destination qualifies the watermark key (R321).
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token(calls, &commit_token_key(scope)).await
+    }
+
+    /// Advance-only: one short script that sets the key when it is absent or
+    /// holds a lower token (tokens are fixed width, so text order is sequence
+    /// order).
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        const ADOPT: &str = "local c = redis.call('GET', KEYS[1]) \
+             if (not c) or c < ARGV[1] then redis.call('SET', KEYS[1], ARGV[1]) end \
+             return 1";
         let mut conn = self.conn.clone();
-        // The token is opaque to the sink (it may carry an embedded resume
-        // bookmark after a '#'); never parse it here — just hand it back.
+        let key = commit_token_key(&self.token_key(scope));
+        calls
+            .call_once("script", async {
+                redis::Script::new(ADOPT)
+                    .key(key)
+                    .arg(legacy_token)
+                    .invoke_async::<i64>(&mut conn)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| FaucetError::Sink(format!("Redis commit-token adopt failed: {e}")))
+            })
+            .await
+    }
+}
+
+impl RedisDriver {
+    /// The watermark key suffix for `scope` on this destination (R321).
+    fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
+    /// Read the opaque token stored at the Redis key `key`. The token may carry
+    /// an embedded resume bookmark after a '#'; it is never parsed here.
+    async fn read_token(&self, calls: &CallSlot, key: &str) -> Result<Option<String>, FaucetError> {
+        let mut conn = self.conn.clone();
         calls
             .call_once("get", async {
                 redis::cmd("GET")
-                    .arg(commit_token_key(scope))
+                    .arg(key)
                     .query_async::<Option<String>>(&mut conn)
                     .await
                     .map_err(|e| FaucetError::Sink(format!("Redis commit-token read failed: {e}")))
