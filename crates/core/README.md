@@ -482,6 +482,10 @@ let result = Pipeline::new(&source, &sink)
 
 State keys are validated via `state::validate_state_key`.
 
+The file store synchronizes the directory chain on Unix before acknowledging
+the first write. Publication and deletion of long keys share the same file
+lock so their lookup sidecars stay consistent.
+
 The built-in stores support `compare_and_delete(key, expected)` to clear a
 key only while it holds the expected value. Standalone runs use it to remove
 their lease while preserving a successor's lease. Custom stores can advertise
