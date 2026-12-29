@@ -47,6 +47,10 @@ installed module bytes. An atomic replacement is eligible at the next page.
 A replacement that cannot be read, compiled, or instantiated leaves the
 previous module active.
 
+If a pipeline stops waiting for a WASM page, the stage requests a guest
+interrupt and discards the page. A run sharing the compiled module keeps its
+own cancellation state. Fuel and memory limits still apply.
+
 ## ABI (v1)
 
 The module must export:

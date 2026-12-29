@@ -1215,6 +1215,15 @@ pub(crate) fn run_blocking<T>(heavy: bool, f: impl FnOnce() -> T) -> T {
     }
 }
 
+tokio::task_local! {
+    static PAGE_JOB_CANCEL: crate::CancellationToken;
+}
+
+#[doc(hidden)]
+pub fn page_job_cancellation() -> Option<crate::CancellationToken> {
+    PAGE_JOB_CANCEL.try_with(Clone::clone).ok()
+}
+
 pub(crate) async fn run_page_job<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, FaucetError> + Send + 'static,
 ) -> Result<T, FaucetError> {
@@ -1232,10 +1241,12 @@ pub(crate) async fn run_page_job<T: Send + 'static>(
         .expect("the page job semaphore is never closed");
     let span = tracing::Span::current();
     let fidelity = crate::fidelity::NonFiniteCounter::current();
-    let work = crate::http::inherit_reference_policy(async move {
+    let cancel = crate::CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let work = crate::http::inherit_reference_policy(PAGE_JOB_CANCEL.scope(cancel, async move {
         let _permit = permit;
         span.in_scope(|| crate::fidelity::propagate(&fidelity, job))
-    });
+    }));
     match tokio::task::spawn_blocking(move || runtime.block_on(work)).await {
         Ok(result) => result,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
@@ -1351,6 +1362,22 @@ mod tests {
     #[cfg(feature = "transform-keys-case")]
     use crate::transform::KeyCaseMode;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn dropping_the_wait_cancels_the_blocking_page_job() {
+        let (started, received) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let wait = tokio::spawn(run_page_job(move || {
+            started.send(page_job_cancellation().unwrap()).unwrap();
+            let _ = released.recv_timeout(std::time::Duration::from_secs(5));
+            Ok(())
+        }));
+        let job = received.await.unwrap();
+        wait.abort();
+        assert!(wait.await.unwrap_err().is_cancelled());
+        assert!(job.is_cancelled());
+        release.send(()).unwrap();
+    }
 
     #[cfg(all(
         feature = "transform-filter",

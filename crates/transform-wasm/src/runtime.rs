@@ -56,6 +56,29 @@ impl WasmTransform {
     }
 }
 
+pub(crate) fn cancelled() -> FaucetError {
+    FaucetError::Cancelled {
+        operation: "wasm transform page".into(),
+    }
+}
+
+fn check_cancel(cancel: Option<&faucet_core::CancellationToken>) -> Result<(), FaucetError> {
+    if cancel.is_some_and(faucet_core::CancellationToken::is_cancelled) {
+        return Err(cancelled());
+    }
+    Ok(())
+}
+
+#[cfg(target_has_atomic = "64")]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(target_has_atomic = "64")]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 fn execute_page(
     engine: &Arc<Mutex<WasmEngine>>,
     on_error: WasmOnError,
@@ -65,22 +88,39 @@ fn execute_page(
     if records.is_empty() {
         return Ok(Vec::new());
     }
+    let cancel = faucet_core::stage::page_job_cancellation();
     let mut eng = engine.lock().unwrap_or_else(|e| e.into_inner());
+    check_cancel(cancel.as_ref())?;
+    #[cfg(target_has_atomic = "64")]
+    let _watch = cancel.clone().map(|cancel| {
+        let engine = eng.engine();
+        AbortOnDrop(tokio::spawn(async move {
+            cancel.cancelled().await;
+            engine.increment_epoch();
+        }))
+    });
     eng.reload_if_changed();
-    let mut inst = eng.new_page_instance()?;
+    let inst = eng.new_page_instance(cancel.as_ref());
+    check_cancel(cancel.as_ref())?;
+    let mut inst = inst?;
     let mut peak_memory = 0u64;
 
     let mut out = Vec::with_capacity(records.len());
     for rec in records {
+        check_cancel(cancel.as_ref())?;
         if inst.trapped() {
             peak_memory = peak_memory.max(inst.peak_memory());
-            inst = eng.new_page_instance()?;
+            let restarted = eng.new_page_instance(cancel.as_ref());
+            check_cancel(cancel.as_ref())?;
+            inst = restarted?;
         }
         let input = serde_json::to_vec(&rec).map_err(|e| {
             FaucetError::Transform(format!("wasm transform: serialize record: {e}"))
         })?;
         let start = Instant::now();
-        let result = inst.run(&input)?;
+        let result = inst.run(&input);
+        check_cancel(cancel.as_ref())?;
+        let result = result?;
         metrics::invocation_duration(module_label, start.elapsed().as_secs_f64());
         metrics::fuel_consumed(module_label, result.fuel_consumed);
 
@@ -153,6 +193,24 @@ mod tests {
             (global.set $bump (i32.add (global.get $bump) (local.get $len)))
             (local.get $p))
     "#;
+
+    #[cfg(target_has_atomic = "64")]
+    #[test]
+    fn a_cancelled_store_traps_without_interrupting_another_store() {
+        let (transform, _file) = build(&identity_wat(), |_| {});
+        let engine = transform.engine.lock().unwrap();
+        let token = faucet_core::CancellationToken::new();
+        let mut cancelled = engine.new_page_instance(Some(&token)).unwrap();
+        let mut live = engine.new_page_instance(None).unwrap();
+        token.cancel();
+        engine.engine().increment_epoch();
+
+        let input = br#"{"id":2}"#;
+        let stopped = cancelled.run(input).unwrap();
+        assert!(matches!(stopped.outcome, Outcome::Error(_)));
+        let unaffected = live.run(input).unwrap();
+        assert!(matches!(unaffected.outcome, Outcome::Emit(bytes) if bytes == input));
+    }
 
     /// Echoes the input JSON back verbatim (proves the ABI round-trip).
     fn identity_wat() -> String {
@@ -747,7 +805,7 @@ mod tests {
         let (t, _f) = build(&free_traps, |_| {});
         {
             let eng = t.engine.lock().unwrap();
-            let mut inst = eng.new_page_instance().unwrap();
+            let mut inst = eng.new_page_instance(None).unwrap();
             let r = inst.run(br#"{"a":1}"#).unwrap();
             assert!(matches!(r.outcome, Outcome::Error(ref msg) if msg.contains("free failed")));
             assert!(inst.trapped(), "a trap in free marks the instance");
@@ -769,7 +827,7 @@ mod tests {
         );
         let (t, _f) = build(&error_ptr_traps, |_| {});
         let eng = t.engine.lock().unwrap();
-        let mut inst = eng.new_page_instance().unwrap();
+        let mut inst = eng.new_page_instance(None).unwrap();
         let r = inst.run(br#"{"a":1}"#).unwrap();
         assert!(matches!(r.outcome, Outcome::Error(ref msg) if msg.contains("error_ptr failed")));
         assert!(inst.trapped(), "a trap in error_ptr marks the instance");
@@ -834,19 +892,19 @@ mod tests {
             let eng = t.engine.lock().unwrap();
             let half = crate::engine::MAX_LOGS_PER_RUN as u64 / 2 + 10;
             for _ in 0..2 {
-                let mut inst = eng.new_page_instance().unwrap();
+                let mut inst = eng.new_page_instance(None).unwrap();
                 for _ in 0..half {
                     inst.run(br#"{"a":1}"#).unwrap();
                 }
             }
             let dropped = 2 * half - crate::engine::MAX_LOGS_PER_RUN as u64;
-            assert_eq!(eng.new_page_instance().unwrap().dropped_logs(), dropped);
+            assert_eq!(eng.new_page_instance(None).unwrap().dropped_logs(), dropped);
             assert_eq!(eng.logs.report(), Some(dropped));
             assert_eq!(eng.logs.report(), None, "reported once per run");
         }
         let (t, _f) = build(&host_wat(), |_| {});
         let eng = t.engine.lock().unwrap();
-        let mut inst = eng.new_page_instance().unwrap();
+        let mut inst = eng.new_page_instance(None).unwrap();
         let extra = 25u64;
         for _ in 0..(crate::engine::MAX_LOGS_PER_RUN as u64 + extra) {
             let r = inst.run(br#"{"a":1}"#).unwrap();
