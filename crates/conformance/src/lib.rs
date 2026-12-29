@@ -124,6 +124,7 @@ pub mod doubles;
 pub mod fidelity;
 pub mod forwarding;
 pub mod hung;
+mod legacy_watermark;
 pub mod required;
 pub mod scripted;
 #[cfg(feature = "containers")]
@@ -173,6 +174,7 @@ pub use declared::{
 };
 pub use faucet_core::schema_quality;
 pub use faucet_core::schema_quality::assert_config_schema_quality;
+pub use legacy_watermark::assert_legacy_watermark_adoption;
 
 use std::collections::HashMap;
 
