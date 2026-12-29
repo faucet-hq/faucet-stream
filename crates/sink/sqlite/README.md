@@ -520,3 +520,14 @@ Before-images preserve finite REAL values through native SQLite reads and
 binds. BLOBs are stored as hex and decoded by SQLite during restore. The first
 overwrite of a table that did not exist keeps an empty previous copy, so rolling
 that run back empties the table it created.
+
+## Safety notes
+
+- The overwrite swap rechecks referencing tables inside its write transaction;
+  a child table created after staging refuses the swap instead of losing rows to
+  `ON DELETE CASCADE`.
+- The scoped-cleanup key table takes the target column's own affinity
+  (`CREATE TEMP TABLE … AS SELECT … WHERE 0`), so a STRICT `ANY` key keeps `'01'`
+  and `'1'` apart.
+- An `INSERT` a trigger suppressed rows from (`RAISE(IGNORE)`) fails the page and
+  its token.

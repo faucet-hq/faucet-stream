@@ -496,3 +496,14 @@ SQL Server parses exactly into a `DECIMAL` / `NUMERIC` / `MONEY` (or a float
 column); a bound `float` would be converted from binary and land as
 `0.10000000000000001`. Exact decimals from a source arrive as strings and are
 bound as text. See [value fidelity](https://faucet-hq.github.io/faucet-stream/reference/value-fidelity/).
+
+## Session hygiene
+
+The sink uses a dirty-aware pool (`faucet_common_mssql::TrackedPool`): a
+connection is discarded, never reused, when it is released inside an open
+`BEGIN TRAN` or after a statement was cut short, and `@@TRANCOUNT` is checked
+before a pooled connection is handed out. A held checkout whose stream was cut
+refuses further statements instead of sending onto a desynced stream. A page
+that holds keys the database may treat as equal (`"01"` and `1`, `abc` and `ABC`)
+is split into ordered statements so a delete and a later upsert of one row apply
+in page order.

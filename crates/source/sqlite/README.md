@@ -356,3 +356,10 @@ Licensed under either of [Apache License, Version 2.0](https://www.apache.org/li
 ## Observability
 
 Metrics emitted by this source are labelled `connector="sqlite"`.
+
+## Sharding and cancellation
+
+A query whose output names a column twice is refused when sharded too (the
+derived-table wrapper would have renamed it). A trailing `;` or `-- comment` no
+longer breaks the sharded query. Later rows of a stream honour the run's cancel
+token and deadline.

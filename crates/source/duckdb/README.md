@@ -92,3 +92,10 @@ Every query runs through the pipeline's `CallContext` (#880): the run's deadline
 ## Declared column types
 
 The source declares the query's columns and their types (`Source::declared_columns`, #955) from the describe its read makes, so a sink that creates its table types it from the source rather than from the first page's JSON values. See [Declared column types](../../../docs/site/src/content/docs/reference/value-fidelity.md#declared-column-types).
+
+## Nested lossy types
+
+`UHUGEINT`, `BIT`, `BIGNUM`, `TIMETZ` (and a nested `HUGEINT`) inside `STRUCT`,
+`LIST`, `MAP`, `UNION` and arrays are read as exact text, like the same types at
+the top level. A type text faucet cannot interpret fails the read naming the
+column.

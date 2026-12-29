@@ -466,3 +466,10 @@ cookbook](https://faucet-hq.github.io/faucet-stream/cookbook/verify/).
 ## Declared column types
 
 The source declares the query's columns and their types (`Source::declared_columns`, #955) from the describe its read makes, so a sink that creates its table types it from the source rather than from the first page's JSON values. See [Declared column types](../../../docs/site/src/content/docs/reference/value-fidelity.md#declared-column-types).
+
+## Typed cursor binds
+
+A `bytea` cursor compares as `decode($n, 'base64')` of the base64 bookmark it
+emitted, and a `json` / `jsonb` cursor binds the bookmark's JSON text (so the
+string `"1"` and the number `1` stay different). Stored bookmarks are unchanged.
+`${bookmark}` inside a string literal or comment is not a bind token.
