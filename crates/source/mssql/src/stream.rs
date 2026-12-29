@@ -384,6 +384,27 @@ fn build_query_and_params(
     (query, values, incremental)
 }
 
+fn more_than_one_result_set() -> FaucetError {
+    FaucetError::Source(
+        "mssql query returned more than one result set; faucet reads exactly one — merge them \
+         with UNION ALL or select the one you need"
+            .into(),
+    )
+}
+
+/// The only result set of a buffered read: a later set is tolerated when it
+/// is empty (a procedure's trailing status set) and refused when it holds rows.
+fn single_result_set(mut sets: Vec<Vec<tiberius::Row>>) -> Result<Vec<tiberius::Row>, FaucetError> {
+    if sets.iter().skip(1).any(|s| !s.is_empty()) {
+        return Err(more_than_one_result_set());
+    }
+    Ok(if sets.is_empty() {
+        Vec::new()
+    } else {
+        sets.swap_remove(0)
+    })
+}
+
 /// Owned bind parameter, so the borrowed `&dyn ToSql` slice handed to
 /// `tiberius` outlives nothing it shouldn't.
 enum OwnedParam {
@@ -639,6 +660,9 @@ impl Source for MssqlSource {
                 // only the first; a row read is not a round trip of its own.
                 let steps = self.calls.get().with_roundtrip_metering(false);
                 let idle = self.config.statement_timeout_secs;
+                // Result sets seen so far; a second one that yields a row is
+                // refused (the buffered path refuses it too, R158).
+                let mut sets_seen = 0usize;
                 loop {
                     let (next, cut) = self
                         .bounded(&steps, "query", next_row(&mut stream, None), || {
@@ -655,7 +679,16 @@ impl Source for MssqlSource {
                             break 'read Some(e);
                         }
                     };
-                    let QueryItem::Row(row) = item else { continue };
+                    let row = match item {
+                        QueryItem::Row(row) => row,
+                        QueryItem::Metadata(_) => {
+                            sets_seen += 1;
+                            continue;
+                        }
+                    };
+                    if sets_seen > 1 {
+                        Err(more_than_one_result_set())?;
+                    }
                     let record = row_to_json(&row)?;
                     if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
                         buffer.push(record);
@@ -1105,9 +1138,10 @@ impl MssqlSource {
                 conn.query(&query, &refs)
                     .await
                     .map_err(|e| FaucetError::Source(format!("MSSQL query failed: {e}")))?
-                    .into_first_result()
+                    .into_results()
                     .await
                     .map_err(|e| FaucetError::Source(format!("MSSQL result read failed: {e}")))
+                    .and_then(single_result_set)
             };
             {
                 let (out, cut) = self
