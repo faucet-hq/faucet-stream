@@ -108,7 +108,12 @@ async fn idempotent_write_persists_data_and_token_atomically() {
         Some(token.as_str())
     );
     assert_eq!(
-        stored_token(&url, "scope-a").await.as_deref(),
+        stored_token(
+            &url,
+            &faucet_core::idempotency::token_store_scope("scope-a", Some(&sink.dataset_uri()))
+        )
+        .await
+        .as_deref(),
         Some(token.as_str())
     );
 }

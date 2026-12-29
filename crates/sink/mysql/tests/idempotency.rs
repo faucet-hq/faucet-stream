@@ -113,7 +113,12 @@ async fn idempotent_write_persists_data_and_token_atomically() {
         Some(token.as_str())
     );
     assert_eq!(
-        stored_token(&url, "scope-a").await.as_deref(),
+        stored_token(
+            &url,
+            &faucet_core::idempotency::token_store_scope("scope-a", Some(&sink.dataset_uri()))
+        )
+        .await
+        .as_deref(),
         Some(token.as_str())
     );
 }
@@ -361,10 +366,10 @@ async fn check_passes_against_live_server_and_metadata_methods() {
     assert_eq!(sink.write_batch(&[]).await.expect("empty"), 0);
 }
 
-/// #862 M-017: a long scope's watermark written under the pre-1.13 FNV key is
-/// still found, and the next commit moves it to the current key.
+/// #862 M-017 / R321: a long scope's watermark written under the pre-1.13 FNV
+/// key is still found (as the legacy token) and adopted into the qualified key.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_watermark_under_the_legacy_scope_key_is_read_and_retired() {
+async fn a_watermark_under_the_pre_1_13_scope_key_is_adopted() {
     let (_container, url) = start_mysql().await;
     create_json_table(&url).await;
     let config = MysqlSinkConfig::new(&url, "events")
@@ -388,10 +393,21 @@ async fn a_watermark_under_the_legacy_scope_key_is_read_and_retired() {
     .await
     .expect("seed legacy watermark");
     pool.close().await;
+    // The qualified key (R321) has no row yet; the pre-1.13 row is the legacy
+    // token, found through its shortened key and adopted at state + 1.
+    assert_eq!(sink.last_committed_token(&scope).await.unwrap(), None);
+    assert_eq!(
+        sink.legacy_committed_token(&scope).await.unwrap(),
+        Some(format_token(4)),
+        "the pre-1.13 watermark is still found as the legacy token"
+    );
+    faucet_core::idempotency::adopt_legacy_watermark(&sink, &scope, 3, true)
+        .await
+        .expect("adopt");
     assert_eq!(
         sink.last_committed_token(&scope).await.unwrap(),
         Some(format_token(4)),
-        "the legacy watermark still anchors the resume"
+        "adopted into the qualified key"
     );
 
     sink.write_batch_idempotent(&[json!({"n": 5})], &scope, &format_token(5))
@@ -399,8 +415,8 @@ async fn a_watermark_under_the_legacy_scope_key_is_read_and_retired() {
         .expect("idempotent write");
     assert_eq!(
         stored_token(&url, &legacy).await,
-        None,
-        "legacy row retired"
+        Some(format_token(4)),
+        "the legacy row is never deleted (rolling downgrade stays safe)"
     );
     assert_eq!(
         sink.last_committed_token(&scope).await.unwrap(),

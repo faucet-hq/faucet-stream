@@ -787,3 +787,37 @@ async fn a_stale_exactly_once_writer_cannot_lower_the_watermark() {
     assert_eq!(n, 1);
     assert_eq!(support::count_rows(&conn, "t").await, 1);
 }
+
+/// R321: the watermark key is qualified by destination; a legacy row under the
+/// bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_watermark_is_adopted_refused_or_ignored() {
+    let (sink, conn) = sink_for("em-legacy", upsert_spec()).await;
+    // Creates the watermark table.
+    sink.write_batch_idempotent(
+        &[json!({"id": 100, "v": "warm"})],
+        "warm",
+        &faucet_core::format_token(1),
+    )
+    .await
+    .expect("warm write");
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let conn = conn.clone();
+        async move {
+            let client = conn.connect().await.expect("client");
+            client
+                .apply(vec![gcloud_spanner::mutation::insert_or_update(
+                    "faucet_commit_token",
+                    &["scope", "token", "updated_at"],
+                    &[
+                        &scope,
+                        &token,
+                        &gcloud_spanner::value::CommitTimestamp::new(),
+                    ],
+                )])
+                .await
+                .expect("seed legacy token");
+        }
+    })
+    .await;
+}
