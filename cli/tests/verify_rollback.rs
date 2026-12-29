@@ -2190,3 +2190,134 @@ async fn a_rollback_against_another_destination_is_refused() {
     assert!(err.to_string().contains("now addresses"), "{err}");
     assert_eq!(rows(&d.dst).await.len(), 4, "nothing was undone");
 }
+
+struct OverwriteBookmarkSource {
+    state: std::path::PathBuf,
+    key: String,
+    block_checkpoint: bool,
+}
+
+#[faucet_core::async_trait]
+impl faucet_core::Source for OverwriteBookmarkSource {
+    async fn fetch_with_context(
+        &self,
+        _: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<Vec<serde_json::Value>, faucet_core::FaucetError> {
+        Ok(vec![serde_json::json!({"id": 1, "name": "new"})])
+    }
+
+    fn state_key(&self) -> Option<String> {
+        Some("overwrite-fixture".into())
+    }
+
+    fn stream_pages<'a>(
+        &'a self,
+        _: &'a std::collections::HashMap<String, serde_json::Value>,
+        _: usize,
+    ) -> std::pin::Pin<
+        Box<
+            dyn faucet_core::Stream<
+                    Item = Result<faucet_core::StreamPage, faucet_core::FaucetError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(faucet_core::async_stream::try_stream! {
+            let store = std::sync::Arc::new(faucet_core::FileStateStore::new(&self.state));
+            let conflict = faucet_cli::pipeline_state::lease::try_acquire(
+                store.clone(), &self.key, "other-run", true,
+            ).await;
+            assert!(conflict.is_err(), "the original lease protects staging even from a forced run");
+            yield faucet_core::StreamPage {
+                records: vec![serde_json::json!({"id": 1, "name": "new"})],
+                bookmark: Some(serde_json::json!({"id": 1})),
+            };
+            use faucet_core::StateStore;
+            assert!(store.get(&self.key).await.unwrap().is_none(), "staging did not save the bookmark");
+            if self.block_checkpoint {
+                std::fs::create_dir(store.path_for(&self.key)).unwrap();
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn grouped_overwrite_settles_the_bookmark_only_after_publishing() {
+    use faucet_core::StateStore;
+    let d = fresh().await;
+    let cfg = load(&config_yaml(&d.src, &d.dst, &d.state, "overwrite", ""));
+    let key = faucet_core::StateKey::invocation("mirror", "row-0").render();
+    let nodes = |block_checkpoint| {
+        let mut nodes = expand(&cfg).unwrap();
+        nodes[0].source_override = Some(faucet_cli::dlq_replay::reader::SourceOverride::new(
+            Box::new(OverwriteBookmarkSource {
+                state: d.state.clone(),
+                key: key.clone(),
+                block_checkpoint,
+            }),
+        ));
+        nodes
+    };
+    let store = faucet_core::FileStateStore::new(&d.state);
+    exec(&d.dst, "INSERT INTO dst (id, name) VALUES (2, 'old')").await;
+    exec(
+        &d.dst,
+        "CREATE TRIGGER pause_insert BEFORE INSERT ON dst BEGIN SELECT RAISE(ABORT, 'publication paused'); END",
+    )
+    .await;
+    let failed = run_expanded(nodes(false), opts("mirror", &cfg))
+        .await
+        .unwrap();
+    assert!(failed.had_failures(), "{failed:?}");
+    assert_eq!(failed.invocations[0].records_written, 0);
+    assert_eq!(rows(&d.dst).await, [(2, "old".into())]);
+    assert!(store.get(&key).await.unwrap().is_none());
+    let status = faucet_cli::pipeline_state::outcome::read(&store, &key)
+        .await
+        .unwrap();
+    assert!(
+        status.last_failure.is_some() && status.last_success.is_none(),
+        "{status:?}"
+    );
+
+    exec(&d.dst, "DROP TRIGGER pause_insert").await;
+    let published = run_expanded(nodes(true), opts("mirror", &cfg))
+        .await
+        .unwrap();
+    let invocation = &published.invocations[0];
+    assert!(
+        invocation
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("was published but checkpoint settlement failed"),
+        "{invocation:?}"
+    );
+    assert_eq!(invocation.records_written, 1);
+    assert_eq!(rows(&d.dst).await, [(1, "new".into())]);
+    std::fs::remove_dir(store.path_for(&key)).unwrap();
+    assert!(store.get(&key).await.unwrap().is_none());
+    let status = faucet_cli::pipeline_state::outcome::read(&store, &key)
+        .await
+        .unwrap();
+    assert!(status.last_success.is_none(), "{status:?}");
+
+    let retried = run_expanded(nodes(false), opts("mirror", &cfg))
+        .await
+        .unwrap();
+    assert!(!retried.had_failures(), "{retried:?}");
+    assert_eq!(
+        store.get(&key).await.unwrap(),
+        Some(serde_json::json!({"id": 1}))
+    );
+    let status = faucet_cli::pipeline_state::outcome::read(&store, &key)
+        .await
+        .unwrap();
+    assert_eq!(status.last_success.unwrap().records, 1);
+    assert!(
+        faucet_cli::pipeline_state::lease::read(&store, &key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

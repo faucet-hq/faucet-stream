@@ -26,6 +26,8 @@ use crate::config::{DispatchOrder, ExecutionSpec, OnError};
 use crate::error::{CliError, CliResult};
 use crate::expand::{ExpandedNode, NodeRole};
 use crate::interpolate::interpolate_record;
+use crate::pipeline_state::lease::LeaseGuard;
+use crate::pipeline_state::markers::{OutcomeExtras, RunMarkers};
 use crate::registry::{build_sink, build_source};
 use crate::state::build_state_store;
 use async_trait::async_trait;
@@ -639,6 +641,7 @@ struct PipelineStats {
     bookmark: Option<Value>,
     /// The sink's dataset URI (credentials redacted), for the usage record.
     sink_dataset_uri: String,
+    deferred_overwrite: Option<DeferredOverwrite>,
 }
 
 /// Aggregate outcome of `run_expanded`.
@@ -1327,31 +1330,33 @@ async fn run_expanded_unredacted(
         };
         // A group whose begin fails does not run; the error becomes its
         // members' outcome rather than aborting the whole run (#789 CLI-80).
-        let mut overwrite_scopes = Vec::new();
-        overwrite_scopes.resize_with(overwrite_groups.len(), Vec::new);
+        let first_level_outcome = outcomes.len();
+        let mut overwrite_units = vec![Vec::new(); overwrite_groups.len()];
         for unit in &units {
-            if matches!(unit.node.role, NodeRole::Root)
-                && let Some(&group) = overwrite_task_group
-                    .get(&(unit.node.id.clone(), unit.parent_record_key.clone()))
+            if let Some(&group) =
+                overwrite_task_group.get(&(unit.node.id.clone(), unit.parent_record_key.clone()))
             {
-                overwrite_scopes[group].push(OverwriteScope {
-                    node: Arc::clone(&unit.node),
-                    base: unit.state_key.clone(),
-                    legacy: unit.legacy_state_keys.clone(),
-                });
+                overwrite_units[group].push(unit);
             }
         }
-        let mut begin_failed: HashMap<usize, String> = HashMap::new();
+        let mut overwrite_members = HashMap::new();
+        let mut begin_failed = HashMap::new();
         let mut admission_failed = HashSet::new();
         for (gi, group) in overwrite_groups.iter().enumerate() {
-            let leases = match lease_overwrite_scopes(&overwrite_scopes[gi], &opts).await {
-                Ok(leases) => leases,
+            match STATE_STORES
+                .scope(
+                    state_stores.clone(),
+                    Box::pin(admit_overwrite_group(&mut overwrite_units[gi], &opts)),
+                )
+                .await
+            {
+                Ok(members) => overwrite_members.extend(members),
                 Err(error) => {
-                    begin_failed.insert(gi, error.to_string());
+                    begin_failed.insert(gi, (error.to_string(), classify_error(&error)));
                     admission_failed.insert(gi);
                     continue;
                 }
-            };
+            }
             // Build a short-lived sink just for begin, then drop it (closing its
             // pool) before the invocations run — so it never contends with the
             // per-invocation sinks on a single-writer backend.
@@ -1361,11 +1366,13 @@ async fn run_expanded_unredacted(
                 Ok(sink) => sink.begin_overwrite().await.map_err(CliError::from),
                 Err(e) => Err(e),
             };
-            release_overwrite_leases(leases).await;
             if let Err(e) = begun {
                 begin_failed.insert(
                     gi,
-                    format!("overwrite: preparing destination '{}': {e}", group.dest),
+                    (
+                        format!("overwrite: preparing destination '{}': {e}", group.dest),
+                        classify_error(&e),
+                    ),
                 );
             }
         }
@@ -1405,6 +1412,7 @@ async fn run_expanded_unredacted(
         let mut task_meta: HashMap<tokio::task::Id, (String, Option<String>)> = HashMap::new();
         let mut not_run: HashSet<String> = HashSet::new();
         // A task exists only while it holds a permit.
+        drop(overwrite_units);
         let mut pending: std::collections::VecDeque<Unit> = units.into();
         let mut stop_triggered = false;
         let mut aborted = false;
@@ -1480,7 +1488,7 @@ async fn run_expanded_unredacted(
                     if let Some(gi) = overwrite_task_group.get(&group_key) {
                         unit.overwrite_run = Some(overwrite_groups[*gi].run_token.clone());
                     }
-                    if let Some(err) = overwrite_task_group
+                    if let Some((err, kind)) = overwrite_task_group
                         .get(&group_key)
                         .and_then(|gi| begin_failed.get(gi))
                     {
@@ -1490,7 +1498,7 @@ async fn run_expanded_unredacted(
                             &unit.node.id,
                             unit.parent_record_key.clone(),
                             err.clone(),
-                            InvocationErrorKind::Other,
+                            *kind,
                         ));
                         continue;
                     }
@@ -1503,7 +1511,7 @@ async fn run_expanded_unredacted(
                     // #552: a unit whose destination is part of an executor-managed
                     // overwrite group runs with its per-invocation begin/commit/abort
                     // suppressed — the group's single lifecycle is driven here instead.
-                    let suppress_overwrite = overwrite_task_group.contains_key(&meta);
+                    let overwrite_member = overwrite_members.get(&meta).cloned();
                     // A *grouped* overwrite (>1 writer → one table) must stage; a solo
                     // one loads directly. Drives the bigquery `_overwrite_staging` flag.
                     let overwrite_grouped = overwrite_task_group
@@ -1534,7 +1542,7 @@ async fn run_expanded_unredacted(
                                                     &collected,
                                                     &opts2,
                                                     unit_cancel,
-                                                    suppress_overwrite,
+                                                    overwrite_member.as_deref(),
                                                     overwrite_grouped,
                                                 )
                                                 .await
@@ -1647,40 +1655,35 @@ async fn run_expanded_unredacted(
         // destination exactly as it was. This runs once per shared destination
         // across the whole fan-out, so every parent's rows are swapped in
         // together, atomically.
-        let level_cancelled = level_cancel.is_cancelled() || cancel.is_cancelled();
-        // Groups whose swap did not happen although members succeeded: their
-        // members are reported failed below, since the destination still holds
-        // the previous data (#789 CLI-55/CLI-80).
-        let mut unswapped: HashMap<usize, String> = HashMap::new();
+        let mut members_by_group = vec![Vec::new(); overwrite_groups.len()];
+        for (index, outcome) in outcomes.iter().enumerate().skip(first_level_outcome) {
+            let key = (outcome.row_id.clone(), outcome.parent_record_key.clone());
+            if let Some(member) = overwrite_members.remove(&key) {
+                let group = overwrite_task_group[&key];
+                members_by_group[group].push((index, member));
+            }
+        }
+        let mut unswapped = HashMap::new();
         let mut published = HashSet::new();
         for (gi, group) in overwrite_groups.iter().enumerate() {
             if admission_failed.contains(&gi) {
                 continue;
             }
-            // `--limit` writes a sample: committing it would replace the whole
-            // destination with N rows (#789 CLI-05), so the staged sample is
-            // always discarded.
             if opts.limit.is_some() {
                 tracing::warn!(
                     dest = %group.dest,
-                    "--limit on a `write_mode: overwrite` row: the staged sample is discarded \
-                     and the destination is left unchanged"
+                    "--limit on a `write_mode: overwrite` row: the staged sample is discarded and the destination is left unchanged"
                 );
             }
-            let mut must_abort =
-                level_cancelled || failed_overwrite_groups.contains(&gi) || opts.limit.is_some();
-            let leases = if must_abort {
-                Vec::new()
-            } else {
-                match lease_overwrite_scopes(&overwrite_scopes[gi], &opts).await {
-                    Ok(leases) => leases,
-                    Err(error) => {
-                        must_abort = true;
-                        unswapped.insert(gi, error.to_string());
-                        Vec::new()
-                    }
-                }
-            };
+            let members = &members_by_group[gi];
+            let mut must_abort = level_cancel.is_cancelled()
+                || members.len() != group.members
+                || failed_overwrite_groups.contains(&gi)
+                || opts.limit.is_some();
+            if !must_abort && let Err(error) = recheck_overwrite_group(members).await {
+                must_abort = true;
+                unswapped.insert(gi, error.to_string());
+            }
             let mut cfg = group.cfg.clone();
             mark_overwrite_staging(&group.kind, &mut cfg, group.members > 1);
             let sink = match build_sink(&group.kind, cfg, &opts.auth).await {
@@ -1691,19 +1694,12 @@ async fn run_expanded_unredacted(
                         gi,
                         format!("overwrite: finishing destination '{}': {e}", group.dest),
                     );
-                    release_overwrite_leases(leases).await;
                     continue;
                 }
             };
-            if leases.iter().any(|lease| lease.lost().is_cancelled()) {
-                must_abort = true;
-                unswapped.insert(
-                    gi,
-                    "rollback admission: overwrite publication lease was lost".into(),
-                );
-            }
+            let level_cancelled = level_cancel.is_cancelled();
+            must_abort |= level_cancelled || members.iter().any(|(_, member)| member.lease_lost());
             if must_abort {
-                release_overwrite_leases(leases).await;
                 if let Err(e) = sink.abort_overwrite().await {
                     tracing::warn!(
                         error = %e, dest = %group.dest,
@@ -1732,12 +1728,12 @@ async fn run_expanded_unredacted(
                             group.dest
                         ),
                     );
+                } else if opts.limit.is_none() && !begin_failed.contains_key(&gi) {
+                    unswapped.entry(gi).or_insert_with(|| {
+                        format!("overwrite of '{}' discarded before publication", group.dest)
+                    });
                 }
-            } else if let Err(e) = {
-                let result = sink.commit_overwrite().await;
-                release_overwrite_leases(leases).await;
-                result
-            } {
+            } else if let Err(e) = sink.commit_overwrite().await {
                 tracing::error!(error = %e, dest = %group.dest, "overwrite: commit failed");
                 unswapped.insert(
                     gi,
@@ -1750,41 +1746,56 @@ async fn run_expanded_unredacted(
                 published.insert(gi);
             }
         }
-        if !published.is_empty() || !unswapped.is_empty() {
-            for outcome in outcomes.iter_mut().filter(|o| o.error.is_none()) {
-                let key = (outcome.row_id.clone(), outcome.parent_record_key.clone());
-                let Some(gi) = overwrite_task_group.get(&key) else {
+        for (gi, members) in members_by_group.iter().enumerate() {
+            for (index, member) in members {
+                let outcome = &mut outcomes[*index];
+                if outcome.error.is_some() {
                     continue;
-                };
-                if published.contains(gi)
-                    && let Some(rows) = outcome.metrics.as_mut().and_then(|m| m.rows.as_mut())
-                {
-                    rows.confirmed = rows.accepted;
                 }
-                let Some(msg) = unswapped.get(gi) else {
-                    continue;
-                };
-                outcome.error = Some(msg.clone());
-                outcome.error_kind = Some(InvocationErrorKind::Other);
-                had_level_failure = true;
-                nodes_with_any_failure.insert(outcome.row_id.clone());
-                #[cfg(feature = "notify")]
-                if let Some(notifier) = &opts.notifier {
-                    crate::notify::dispatch(
-                        notifier,
-                        (
-                            opts.state_scope.namespace.clone(),
-                            opts.pipeline_name.clone(),
-                            outcome.row_id.clone(),
-                        ),
-                        vec![crate::notify::NotifyEvent::run_failure(
-                            opts.pipeline_name.clone(),
-                            outcome.row_id.clone(),
-                            "overwrite_aborted",
-                            msg.clone(),
-                        )],
-                    );
+                let mut error = unswapped.get(&gi).cloned();
+                if published.contains(&gi) {
+                    if let Some(rows) = outcome.metrics.as_mut().and_then(|m| m.rows.as_mut()) {
+                        rows.confirmed = rows.accepted;
+                    }
+                    if let Err(e) = member.settle_checkpoint(members).await {
+                        error = Some(format!(
+                            "overwrite: destination '{}' was published but checkpoint settlement failed: {e}",
+                            overwrite_groups[gi].dest,
+                        ));
+                    }
                 }
+                if !published.contains(&gi) {
+                    outcome.records_written = 0;
+                }
+                if let Some(msg) = error {
+                    outcome.error_kind = Some(InvocationErrorKind::Other);
+                    had_level_failure = true;
+                    nodes_with_any_failure.insert(outcome.row_id.clone());
+                    #[cfg(feature = "notify")]
+                    if let Some(notifier) = &opts.notifier {
+                        crate::notify::dispatch(
+                            notifier,
+                            (
+                                opts.state_scope.namespace.clone(),
+                                opts.pipeline_name.clone(),
+                                outcome.row_id.clone(),
+                            ),
+                            vec![crate::notify::NotifyEvent::run_failure(
+                                opts.pipeline_name.clone(),
+                                outcome.row_id.clone(),
+                                "overwrite_settlement",
+                                msg.clone(),
+                            )],
+                        );
+                    }
+                    outcome.error = Some(msg);
+                }
+            }
+        }
+        for members in members_by_group {
+            for (index, member) in members {
+                let member = Arc::into_inner(member).expect("all overwrite writers have joined");
+                member.finish(&outcomes[index], opts.limit.is_none()).await;
             }
         }
 
@@ -2042,49 +2053,139 @@ struct OverwriteGroup {
     run_token: String,
 }
 
-struct OverwriteScope {
-    node: Arc<ExpandedNode>,
+type OverwriteMemberKey = (String, Option<String>);
+type OverwriteMembers = Vec<(OverwriteMemberKey, Arc<OverwriteMember>)>;
+
+struct DeferredOverwrite {
+    store: Arc<dyn StateStore>,
+    key: String,
+    bookmark: Option<Value>,
+    retain: Option<usize>,
+}
+
+struct OverwriteMember {
+    run_id: String,
     base: String,
     legacy: Vec<String>,
+    markers: RunMarkers,
+    aliases: Vec<LeaseGuard>,
+    deferred: std::sync::OnceLock<DeferredOverwrite>,
 }
 
-async fn lease_overwrite_scopes(
-    scopes: &[OverwriteScope],
-    opts: &ExecuteOptions,
-) -> CliResult<Vec<crate::pipeline_state::lease::LeaseGuard>> {
-    let mut leases = Vec::new();
-    let owner = uuid::Uuid::now_v7().to_string();
-    for scope in scopes {
-        let Some(store) = durable_run_store(&scope.node, opts).await? else {
-            continue;
-        };
-        let lease = crate::pipeline_state::lease::try_acquire(
-            Arc::clone(&store),
-            &scope.base,
-            &owner,
-            false,
-        )
-        .await
-        .map_err(|held| CliError::LeaseHeld(held.message(&scope.base)))?
-        .ok_or_else(|| {
-            CliError::StateBusy(format!(
-                "rollback admission: could not lease '{}'",
-                scope.base
-            ))
-        })?;
-        check_rollback_scopes(store.as_ref(), &scope.base, &scope.legacy).await?;
-        if lease.lost().is_cancelled() {
-            return Err(crate::pipeline_state::markers::RunMarkers::lease_lost_error(&scope.base));
+impl OverwriteMember {
+    fn lease_lost(&self) -> bool {
+        self.markers
+            .lease_lost()
+            .is_some_and(|lost| lost.is_cancelled())
+            || self.aliases.iter().any(|lease| lease.lost().is_cancelled())
+    }
+
+    async fn settle_checkpoint(&self, members: &[(usize, Arc<Self>)]) -> CliResult<()> {
+        if members.iter().any(|(_, member)| member.lease_lost()) {
+            return Err(RunMarkers::lease_lost_error(&self.base));
         }
-        leases.push(lease);
+        if let Some(deferred) = self.deferred.get() {
+            if let Some(bookmark) = &deferred.bookmark {
+                deferred.store.put(&deferred.key, bookmark).await?;
+            }
+            if let Some(retain) = deferred.retain {
+                crate::rollback::finish_boxed(deferred.store.as_ref(), &deferred.key, retain).await;
+            }
+        }
+        Ok(())
     }
-    Ok(leases)
+
+    async fn finish(self, outcome: &InvocationOutcome, record: bool) {
+        let record = record
+            && !self.lease_lost()
+            && outcome.error_kind != Some(InvocationErrorKind::Skipped);
+        let metrics = outcome.metrics.as_ref();
+        self.markers
+            .finish(
+                self.base,
+                self.run_id,
+                match &outcome.error {
+                    Some(error) => Err(("Overwrite".into(), error.clone())),
+                    None => Ok(outcome.records_written as u64),
+                },
+                metrics.map_or(0, |m| m.duration_ms),
+                record,
+                OutcomeExtras {
+                    batches: metrics.and_then(|m| m.batches.clone()),
+                    lag: metrics.and_then(|m| m.source_lag.clone()),
+                },
+            )
+            .await;
+        for lease in self.aliases {
+            lease.release().await;
+        }
+    }
 }
 
-async fn release_overwrite_leases(leases: Vec<crate::pipeline_state::lease::LeaseGuard>) {
-    for lease in leases {
-        lease.release().await;
+async fn admit_overwrite_group(
+    units: &mut [&Unit],
+    opts: &ExecuteOptions,
+) -> CliResult<OverwriteMembers> {
+    units.sort_unstable_by(|a, b| a.state_key.cmp(&b.state_key));
+    let mut members = Vec::with_capacity(units.len());
+    for unit in units {
+        let run_id = uuid::Uuid::now_v7().to_string();
+        let owner = format!("overwrite-{run_id}");
+        let store = durable_run_store(&unit.node, opts).await?;
+        let mut legacy = unit.legacy_state_keys.clone();
+        legacy.retain(|key| *key != unit.state_key);
+        legacy.sort_unstable();
+        legacy.dedup();
+        let mut keys = legacy.clone();
+        keys.push(unit.state_key.clone());
+        keys.sort_unstable();
+        let mut aliases = Vec::new();
+        let mut markers = RunMarkers::default();
+        if let Some(store) = store {
+            for key in keys {
+                if key == unit.state_key {
+                    markers =
+                        RunMarkers::begin(Some(store.clone()), &key, &owner, true, false).await?;
+                } else {
+                    aliases.push(
+                        crate::pipeline_state::lease::require(store.clone(), &key, &owner, false)
+                            .await?,
+                    );
+                }
+            }
+            check_rollback_scopes(store.as_ref(), &unit.state_key, &legacy).await?;
+        }
+        let member = Arc::new(OverwriteMember {
+            run_id,
+            base: unit.state_key.clone(),
+            legacy,
+            markers,
+            aliases,
+            deferred: Default::default(),
+        });
+        members.push((
+            (unit.node.id.clone(), unit.parent_record_key.clone()),
+            member,
+        ));
     }
+    for (_, member) in &members {
+        if member.lease_lost() {
+            return Err(RunMarkers::lease_lost_error(&member.base));
+        }
+    }
+    Ok(members)
+}
+
+async fn recheck_overwrite_group(members: &[(usize, Arc<OverwriteMember>)]) -> CliResult<()> {
+    for (_, member) in members {
+        if member.lease_lost() {
+            return Err(RunMarkers::lease_lost_error(&member.base));
+        }
+        if let Some(store) = &member.markers.store {
+            check_rollback_scopes(store.as_ref(), &member.base, &member.legacy).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Join a sink config to an overwrite run (see [`OverwriteGroup::run_token`]).
@@ -2407,7 +2508,7 @@ async fn run_unit(
     collected: &CollectedDims,
     opts: &ExecuteOptions,
     cancel: CancellationToken,
-    suppress_overwrite: bool,
+    overwrite_member: Option<&OverwriteMember>,
     overwrite_grouped: bool,
 ) -> InvocationOutcome {
     // A group member carries the group's overwrite run token.
@@ -2452,49 +2553,64 @@ async fn run_unit(
     // The invocation's own run id and usage meter (#704) are created here, not
     // inside `run_one_invocation`, so a failed invocation still gets a usage
     // record: what it read and wrote before failing cost something too.
-    let run_id = uuid::Uuid::now_v7().to_string();
+    let run_id = overwrite_member.map_or_else(
+        || uuid::Uuid::now_v7().to_string(),
+        |member| member.run_id.clone(),
+    );
     let observers = RunObservers::default();
     let meter = Arc::clone(&observers.meter);
     // Run lease + run-outcome marker (#732 / #735): what `faucet status`
     // reports and what `faucet state` refuses to change under a live run.
     let cancel_seen = cancel.clone();
     let fence_rollback = matches!(node.role, NodeRole::Root);
-    let markers = match markers_store(node, opts).await {
-        Ok(store) => {
-            async {
-                if opts.force_lease
-                    && let Some(store) = store.as_ref()
-                {
-                    handoff::Journal::new(Arc::clone(store), &unit.state_key)
-                        .load(None)
+    let markers = if overwrite_member.is_some() {
+        Ok(RunMarkers::default())
+    } else {
+        match markers_store(node, opts).await {
+            Ok(store) => {
+                async {
+                    if opts.force_lease
+                        && let Some(store) = store.as_ref()
+                    {
+                        handoff::Journal::new(Arc::clone(store), &unit.state_key)
+                            .load(None)
+                            .await?;
+                    }
+                    if opts.force_lease
+                        && fence_rollback
+                        && let Some(store) = store.as_ref()
+                    {
+                        check_rollback_scopes(
+                            store.as_ref(),
+                            &unit.state_key,
+                            &unit.legacy_state_keys,
+                        )
                         .await?;
+                    }
+                    crate::pipeline_state::markers::RunMarkers::begin(
+                        store,
+                        &unit.state_key,
+                        &run_id,
+                        true,
+                        opts.force_lease,
+                    )
+                    .await
                 }
-                if opts.force_lease
-                    && fence_rollback
-                    && let Some(store) = store.as_ref()
-                {
-                    check_rollback_scopes(store.as_ref(), &unit.state_key, &unit.legacy_state_keys)
-                        .await?;
-                }
-                crate::pipeline_state::markers::RunMarkers::begin(
-                    store,
-                    &unit.state_key,
-                    &run_id,
-                    true,
-                    opts.force_lease,
-                )
                 .await
             }
-            .await
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
     };
     let (mut markers, refused) = match markers {
         Ok(markers) => {
             let refusal = async {
-                if let Some(store) = markers.store.as_ref() {
+                if overwrite_member.is_some_and(OverwriteMember::lease_lost) {
+                    return Err(RunMarkers::lease_lost_error(&unit.state_key));
+                }
+                let active = overwrite_member.map_or(&markers, |m| &m.markers);
+                if let Some(store) = active.store.as_ref() {
                     if fence_rollback {
-                        let lost = markers.lease_lost().ok_or_else(|| {
+                        let lost = active.lease_lost().ok_or_else(|| {
                             CliError::StateBusy(format!(
                                 "rollback admission: could not lease '{}'",
                                 unit.state_key
@@ -2537,7 +2653,9 @@ async fn run_unit(
         }
         Err(error) => (Default::default(), Some(error)),
     };
-    let lease_lost = markers.lease_lost();
+    let lease_lost = overwrite_member
+        .map_or(&markers, |m| &m.markers)
+        .lease_lost();
     let input_clock = unit.parent_record.as_ref().and_then(|parent| parent.clock);
     let mut capture_clock = input_clock;
     let mut adjusted_opts;
@@ -2548,18 +2666,19 @@ async fn run_unit(
     } else {
         opts
     };
-    let result = async {
+    let mut result = async {
         if let Some(error) = refused {
             return Err(error);
         }
         let run_cancel = cancel.child_token();
-        let _watch = markers.stop_on_lease_loss(&run_cancel);
-        let state = match (&markers.store, &lease_lost) {
+        let active = overwrite_member.map_or(&markers, |m| &m.markers);
+        let _watch = active.stop_on_lease_loss(&run_cancel);
+        let state = match (&active.store, &lease_lost) {
             (Some(store), Some(lost)) => Some(Arc::new(LeaseCheckedStateStore {
                 inner: Arc::clone(store),
                 lost: lost.clone(),
             }) as Arc<dyn StateStore>),
-            _ => markers.store.clone(),
+            _ => active.store.clone(),
         };
         let journal = state
             .as_ref()
@@ -2595,6 +2714,7 @@ async fn run_unit(
                 dlq_count: 0,
                 bookmark: None,
                 sink_dataset_uri: String::new(),
+                deferred_overwrite: None,
             };
             (Ok((Vec::new(), stats)), Some((pending, raw)))
         } else {
@@ -2610,7 +2730,7 @@ async fn run_unit(
                     .map(|spec| Arc::new(spec.projection.clone())),
                 opts,
                 run_cancel.clone(),
-                suppress_overwrite,
+                overwrite_member.is_some(),
                 overwrite_grouped,
                 run_id.clone(),
                 observers.clone(),
@@ -2670,22 +2790,30 @@ async fn run_unit(
     }
     .await;
     let duration_ms = started.elapsed().as_millis() as u64;
-    markers
-        .finish(
-            unit.state_key.clone(),
-            run_id.clone(),
-            match &result {
-                Ok((_, stats)) => Ok(stats.records_written as u64),
-                Err(e) => Err((crate::pipeline_state::markers::error_kind(e), e.to_string())),
-            },
-            duration_ms,
-            !cancel_seen.is_cancelled() && opts.limit.is_none(),
-            crate::pipeline_state::markers::OutcomeExtras {
-                batches: observers.batch_outcomes(),
-                lag: observers.lag.last(),
-            },
-        )
-        .await;
+    if let Some(member) = overwrite_member {
+        if let Ok((_, stats)) = &mut result
+            && let Some(deferred) = stats.deferred_overwrite.take()
+        {
+            let _ = member.deferred.set(deferred);
+        }
+    } else {
+        markers
+            .finish(
+                unit.state_key.clone(),
+                run_id.clone(),
+                match &result {
+                    Ok((_, stats)) => Ok(stats.records_written as u64),
+                    Err(e) => Err((crate::pipeline_state::markers::error_kind(e), e.to_string())),
+                },
+                duration_ms,
+                !cancel_seen.is_cancelled() && opts.limit.is_none(),
+                crate::pipeline_state::markers::OutcomeExtras {
+                    batches: observers.batch_outcomes(),
+                    lag: observers.lag.last(),
+                },
+            )
+            .await;
+    }
     let row_id = node.id.clone();
     let parent_record_key = unit.parent_record_key.clone();
     let usage = build_usage_record(
@@ -3933,6 +4061,20 @@ async fn run_one_invocation(
     } else {
         state
     };
+    let overwrite_checkpoint = (suppress_overwrite && opts.limit.is_none())
+        .then(|| {
+            let retain = rollback_finish.as_ref().map(|(_, _, retain)| *retain);
+            let store = state.as_ref()?;
+            (source.state_key().is_some() || retain.is_some()).then(|| {
+                (
+                    store.clone(),
+                    effective_state_key.clone(),
+                    retain,
+                    source.state_key().is_some(),
+                )
+            })
+        })
+        .flatten();
     let source: Box<dyn Source> = if state.is_some() && source.state_key().is_some() {
         Box::new(StateKeyOverride {
             inner: source,
@@ -4210,7 +4352,8 @@ async fn run_one_invocation(
         _ => result,
     };
 
-    if let Some((store, key, retain)) = &rollback_finish
+    if !suppress_overwrite
+        && let Some((store, key, retain)) = &rollback_finish
         && result.is_ok()
         && !cancel.is_cancelled()
     {
@@ -4604,6 +4747,14 @@ async fn run_one_invocation(
             .unwrap_or(0),
         bookmark: result.bookmark.clone(),
         sink_dataset_uri,
+        deferred_overwrite: overwrite_checkpoint.map(|(store, key, retain, resumable)| {
+            DeferredOverwrite {
+                store,
+                key,
+                bookmark: if resumable { result.bookmark } else { None },
+                retain,
+            }
+        }),
     };
 
     let captured = if capture.is_some() {
@@ -7012,7 +7163,7 @@ mod tests {
             &collected,
             &o,
             CancellationToken::new(),
-            false,
+            None,
             false,
         );
         let unit_size = std::mem::size_of_val(&run_unit_fut);

@@ -335,7 +335,9 @@ pub(crate) async fn require(
 }
 
 fn protected_holder(lease: &RunLease) -> bool {
-    lease.run_id.starts_with("rollback-") || lease.run_id.starts_with("state-admin-")
+    lease.run_id.starts_with("rollback-")
+        || lease.run_id.starts_with("state-admin-")
+        || lease.run_id.starts_with("overwrite-")
 }
 
 /// Attempts at the conditional write before giving up on a contended lease.
