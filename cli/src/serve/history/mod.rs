@@ -4091,6 +4091,9 @@ mod tests {
         ) -> Result<Option<tenants::TenantRecord>, HistoryError> {
             self.0.tenant_get(id).await
         }
+        async fn tenant_upsert(&self, tenant: &tenants::TenantRecord) -> Result<(), HistoryError> {
+            self.0.tenant_upsert(tenant).await
+        }
         async fn connection_get(
             &self,
             tenant: &str,
@@ -4104,6 +4107,38 @@ mod tests {
         ) -> Result<(), HistoryError> {
             self.0.connection_upsert(connection).await
         }
+    }
+
+    /// The defaulted `tenant_insert` writes only a free id (#1168 R263), and
+    /// the defaulted `template_prune_version` is a plain version delete
+    /// (#1168 R234): what a backend without its own statements gets.
+    #[tokio::test]
+    async fn default_tenant_insert_keeps_an_existing_tenant_and_prune_deletes() {
+        let h = DefaultConnectionWrites(memory::MemoryHistory::new(Duration::from_secs(60)));
+        let now = Utc::now();
+        let t = |name: &str| tenants::TenantRecord {
+            id: "acme".into(),
+            name: Some(name.into()),
+            labels: BTreeMap::new(),
+            limits: Default::default(),
+            notifications: Vec::new(),
+            notifications_sealed: None,
+            suspended: false,
+            created_at: now,
+            updated_at: now,
+            created_by: "x".into(),
+        };
+        assert!(h.tenant_insert(&t("first")).await.unwrap());
+        assert!(
+            !h.tenant_insert(&t("second")).await.unwrap(),
+            "already there"
+        );
+        let stored = h.0.tenant_get("acme").await.unwrap().unwrap();
+        assert_eq!(stored.name.as_deref(), Some("first"));
+        assert!(
+            !h.template_prune_version("t", 1).await.unwrap(),
+            "nothing to delete"
+        );
     }
 
     #[tokio::test]

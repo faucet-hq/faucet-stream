@@ -2667,6 +2667,7 @@ mod tests {
         let history = std::sync::Arc::new(crate::serve::test_support::Flaky {
             inner: std::sync::Arc::new(MemoryHistory::new(Duration::from_secs(60))),
             down: down.clone(),
+            writes_down: Default::default(),
         });
         let state = ServerState::new(
             &crate::serve::test_support::test_config(),

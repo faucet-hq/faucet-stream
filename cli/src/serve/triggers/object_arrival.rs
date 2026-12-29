@@ -854,71 +854,18 @@ mod listing_tests {
         }
     }
 
-    type HErr = crate::serve::history::HistoryError;
-
-    /// A memory history whose settings writes fail while `fail` is set.
-    struct WritesFail {
-        inner: crate::serve::history::memory::MemoryHistory,
-        fail: std::sync::atomic::AtomicBool,
-    }
-
-    #[async_trait]
-    impl crate::serve::history::RunHistory for WritesFail {
-        async fn claim_idempotency(
-            &self,
-            key: &str,
-            fingerprint: &str,
-            run_id: &str,
-            window: Duration,
-        ) -> Result<crate::serve::history::Claim, HErr> {
-            self.inner
-                .claim_idempotency(key, fingerprint, run_id, window)
-                .await
-        }
-        async fn upsert(&self, rec: &crate::serve::history::RunRecord) -> Result<(), HErr> {
-            self.inner.upsert(rec).await
-        }
-        async fn get(&self, id: &str) -> Result<Option<crate::serve::history::RunRecord>, HErr> {
-            self.inner.get(id).await
-        }
-        async fn list(
-            &self,
-            filter: &crate::serve::history::ListFilter,
-        ) -> Result<crate::serve::history::ListPage, HErr> {
-            self.inner.list(filter).await
-        }
-        async fn delete(&self, id: &str) -> Result<crate::serve::history::DeleteOutcome, HErr> {
-            self.inner.delete(id).await
-        }
-        async fn purge_expired(&self, retain_for: Duration) -> Result<usize, HErr> {
-            self.inner.purge_expired(retain_for).await
-        }
-        async fn recover_orphans(&self) -> Result<usize, HErr> {
-            self.inner.recover_orphans().await
-        }
-        fn degraded(&self) -> bool {
-            false
-        }
-        async fn meta_get(&self, key: &str) -> Result<Option<String>, HErr> {
-            self.inner.meta_get(key).await
-        }
-        async fn meta_put(&self, key: &str, value: &str) -> Result<(), HErr> {
-            if self.fail.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(HErr::Unreachable("connection refused".into()));
-            }
-            self.inner.meta_put(key, value).await
-        }
-    }
-
     /// The first start's floor must be durable before the watcher counts as
     /// started: a failed write fails the poll, and the retry stores the floor
     /// taken at construction, not a later one a restart would take (R424).
     #[tokio::test]
     async fn a_new_cursor_is_stored_before_the_watcher_starts() {
         use crate::serve::history::RunHistory as _;
-        let history = Arc::new(WritesFail {
-            inner: crate::serve::history::memory::MemoryHistory::new(Duration::from_secs(60)),
-            fail: std::sync::atomic::AtomicBool::new(true),
+        let history = Arc::new(crate::serve::test_support::Flaky {
+            inner: Arc::new(crate::serve::history::memory::MemoryHistory::new(
+                Duration::from_secs(60),
+            )),
+            down: Default::default(),
+            writes_down: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         });
         let config = crate::serve::test_support::test_config();
         let state = ServerState::new(
@@ -956,7 +903,7 @@ mod listing_tests {
         );
 
         history
-            .fail
+            .writes_down
             .store(false, std::sync::atomic::Ordering::Release);
         assert!(!watcher.poll(&state).await.unwrap());
         assert!(watcher.resumed && !watcher.unsaved);

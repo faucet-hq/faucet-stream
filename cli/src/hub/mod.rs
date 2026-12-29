@@ -1973,6 +1973,24 @@ mod tests {
         );
     }
 
+    /// An index the hub ships but the process cannot read (here a
+    /// directory in its place) refuses, as an unparseable one does; only a
+    /// missing file reads as no index (#1168 R239).
+    #[test]
+    fn an_index_that_cannot_be_read_refuses_and_a_missing_one_is_none() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(IndexVersions::load_checked(d.path()).unwrap().is_none());
+        std::fs::create_dir(d.path().join("index.json")).unwrap();
+        let err = IndexVersions::load_checked(d.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("could not be read"), "{err}");
+        assert!(
+            IndexVersions::load(d.path()).is_none(),
+            "display stays lenient"
+        );
+    }
+
     /// An index that exists but cannot be parsed refuses rather than
     /// reading as no index, and a legacy entry without version history
     /// refuses a selector and a stable it cannot fetch (#1168 R239).

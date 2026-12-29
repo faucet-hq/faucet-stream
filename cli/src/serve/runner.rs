@@ -5096,6 +5096,7 @@ mod tests {
                     Duration::from_secs(60),
                 )),
                 down: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                writes_down: Default::default(),
             });
             let state = ServerState::new(
                 &crate::serve::test_support::test_config(),
@@ -6592,6 +6593,7 @@ mod tests {
                     Duration::from_secs(60),
                 )),
                 down: down.clone(),
+                writes_down: Default::default(),
             });
             let state = ServerState::new(
                 &crate::serve::test_support::test_config(),

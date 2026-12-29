@@ -755,6 +755,7 @@ async fn forgetting_a_delete_proof_survives_an_unreachable_history() {
             std::time::Duration::from_secs(60),
         )),
         down: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        writes_down: Default::default(),
     });
     let state = ServerState::new(
         &crate::serve::test_support::test_config(),

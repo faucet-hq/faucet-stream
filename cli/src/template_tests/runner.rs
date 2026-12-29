@@ -1270,6 +1270,24 @@ suite:
         assert!(run(&file, target, None).await.is_err());
     }
 
+    /// A behavioral case whose `expect` asserts nothing fails when it runs,
+    /// not only when its file loads: a suite assembled in code skips the
+    /// load check (#1168 R418).
+    #[tokio::test]
+    async fn a_behavioral_case_with_an_empty_expect_fails_when_run() {
+        let b: Behavioral = serde_json::from_value(serde_json::json!({
+            "name": "empty",
+            "params": {"tenant": "acme"},
+            "input": [{"id": 1}],
+            "expect": {}
+        }))
+        .unwrap();
+        let out = run_behavioral_case(&b, &doc(), None).await;
+        assert!(!out.passed);
+        let why = out.failure.unwrap_or_default();
+        assert!(why.contains("`expect` must set at least one"), "{why}");
+    }
+
     // ── the registry target ───────────────────────────────────────────────
 
     /// Register the same fixture into an in-process store so the
