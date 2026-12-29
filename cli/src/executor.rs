@@ -2257,28 +2257,13 @@ async fn run_unit(
     // reports and what `faucet state` refuses to change under a live run.
     let cancel_seen = cancel.clone();
     let fence_rollback = matches!(node.role, NodeRole::Root);
-    let markers = match markers_store(
-        node,
-        opts,
-        fence_rollback || !unit.legacy_state_keys.is_empty(),
-    )
-    .await
-    {
+    let markers = match markers_store(node, opts).await {
         Ok(store) => {
             async {
                 if opts.force_lease
                     && fence_rollback
                     && let Some(store) = store.as_ref()
                 {
-                    if let Some(lease) =
-                        crate::pipeline_state::lease::read(store.as_ref(), &unit.state_key).await?
-                        && lease.run_id.starts_with("rollback-")
-                        && lease.is_live(chrono::Utc::now())
-                    {
-                        return Err(CliError::LeaseHeld(
-                            crate::pipeline_state::lease::LeaseHeld(lease).message(&unit.state_key),
-                        ));
-                    }
                     check_rollback_scopes(store.as_ref(), &unit.state_key, &unit.legacy_state_keys)
                         .await?;
                 }
@@ -2653,7 +2638,6 @@ async fn durable_run_store(
 fn markers_store<'a>(
     node: &'a ExpandedNode,
     opts: &'a ExecuteOptions,
-    require_state: bool,
 ) -> futures::future::BoxFuture<'a, CliResult<Option<Arc<dyn StateStore>>>> {
     Box::pin(async move {
         let durable = opts.state_path_override.is_some()
@@ -2665,14 +2649,7 @@ fn markers_store<'a>(
         {
             return Ok(None);
         }
-        match build_state_for_node(node, opts.state_path_override.as_deref()).await {
-            Ok(store) => Ok(store),
-            Err(error) if require_state => Err(error),
-            Err(error) => {
-                tracing::warn!(row = %node.id, %error, "run markers skipped: state store unavailable");
-                Ok(None)
-            }
-        }
+        build_state_for_node(node, opts.state_path_override.as_deref()).await
     })
 }
 

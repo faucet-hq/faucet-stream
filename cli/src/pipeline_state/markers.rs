@@ -37,9 +37,7 @@ impl RunMarkers {
     ) -> BoxFuture<'a, Result<Self, crate::error::CliError>> {
         Box::pin(async move {
             let lease = match (&store, take_lease) {
-                (Some(s), true) => lease::try_acquire(Arc::clone(s), base, run_id, force)
-                    .await
-                    .map_err(|held| crate::error::CliError::LeaseHeld(held.message(base)))?,
+                (Some(s), true) => Some(lease::require(Arc::clone(s), base, run_id, force).await?),
                 _ => None,
             };
             Ok(Self { store, lease })

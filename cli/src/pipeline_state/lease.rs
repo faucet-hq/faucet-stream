@@ -316,6 +316,28 @@ pub async fn try_acquire(
     try_acquire_every(store, base, run_id, force, RENEW_EVERY).await
 }
 
+pub(crate) async fn require(
+    store: Arc<dyn StateStore>,
+    base: &str,
+    run_id: &str,
+    force: bool,
+) -> crate::error::CliResult<LeaseGuard> {
+    use crate::error::CliError;
+    if !store.supports_compare_and_put() {
+        return Err(CliError::StateBusy(format!(
+            "run lease for '{base}' requires atomic compare-and-put"
+        )));
+    }
+    try_acquire(store, base, run_id, force)
+        .await
+        .map_err(|held| CliError::LeaseHeld(held.message(base)))?
+        .ok_or_else(|| CliError::StateBusy(format!("could not acquire run lease for '{base}'")))
+}
+
+fn protected_holder(lease: &RunLease) -> bool {
+    lease.run_id.starts_with("rollback-") || lease.run_id.starts_with("state-admin-")
+}
+
 /// Attempts at the conditional write before giving up on a contended lease.
 const TAKE_ATTEMPTS: usize = 3;
 
@@ -332,7 +354,7 @@ async fn try_acquire_every(
     let mark = HeldMark::new(&key, run_id);
     if force && !store.supports_compare_and_put() {
         if let Err(e) = store.put(&key, &value).await {
-            tracing::warn!(key, error = %e, "run lease could not be written; continuing unleased");
+            tracing::warn!(key, error = %e, "run lease could not be written");
             return Ok(None);
         }
         mark.keep();
@@ -342,12 +364,12 @@ async fn try_acquire_every(
         let current = match store.get(&key).await {
             Ok(c) => c,
             Err(e) => {
-                tracing::warn!(key, error = %e, "run lease unreadable; continuing unleased");
+                tracing::warn!(key, error = %e, "run lease unreadable");
                 return Ok(None);
             }
         };
-        if !force
-            && let Some(held) = current.clone().and_then(RunLease::from_value)
+        if let Some(held) = current.clone().and_then(RunLease::from_value)
+            && (!force || protected_holder(&held))
             && held.run_id != run_id
             && held.is_live(Utc::now())
             && !holder_gone(&key, &held).await
@@ -361,19 +383,21 @@ async fn try_acquire_every(
             }
             Ok(false) => continue,
             Err(e) => {
-                tracing::warn!(key, error = %e, "run lease could not be written; continuing unleased");
+                tracing::warn!(key, error = %e, "run lease could not be written");
                 return Ok(None);
             }
         }
     }
     match read(store.as_ref(), base).await {
         Ok(Some(held))
-            if !force && held.run_id != run_id && is_active_key(&key, &held, Utc::now()) =>
+            if (!force || protected_holder(&held))
+                && held.run_id != run_id
+                && is_active_key(&key, &held, Utc::now()) =>
         {
             Err(LeaseHeld(held))
         }
         _ => {
-            tracing::warn!(key, "run lease kept changing under us; continuing unleased");
+            tracing::warn!(key, "run lease kept changing under us");
             Ok(None)
         }
     }
@@ -404,6 +428,10 @@ async fn holder_gone(key: &str, held: &RunLease) -> bool {
     }
 }
 
+fn renewal_deadline(expires_at: DateTime<Utc>) -> tokio::time::Instant {
+    tokio::time::Instant::now() + (expires_at - Utc::now()).to_std().unwrap_or_default()
+}
+
 #[allow(clippy::disallowed_methods)] // a runtime timer, not a connector backend call
 fn spawn_guard(
     store: Arc<dyn StateStore>,
@@ -421,41 +449,29 @@ fn spawn_guard(
         let mut lease = lease.clone();
         tokio::spawn(async move {
             let mut last = value;
-            let mut held_until = lease.expires_at;
+            let mut deadline = renewal_deadline(lease.expires_at);
             loop {
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => return,
+                    _ = tokio::time::sleep_until(deadline) => break,
                     _ = tokio::time::sleep(every) => {}
                 }
                 lease.expires_at = expiry(Utc::now());
                 let next = serde_json::to_value(&lease).unwrap_or(Value::Null);
-                match store.compare_and_put(&key, Some(&last), &next).await {
-                    Ok(true) => {
+                let renewed_deadline = renewal_deadline(lease.expires_at);
+                let renew = store.compare_and_put(&key, Some(&last), &next);
+                match tokio::time::timeout_at(deadline, renew).await {
+                    Ok(Ok(true)) if tokio::time::Instant::now() < deadline => {
                         last = next;
-                        held_until = lease.expires_at;
+                        deadline = renewed_deadline;
                     }
-                    Ok(false) => {
-                        tracing::warn!(
-                            key,
-                            "run lease was taken by another run; stopping this run"
-                        );
-                        lost.cancel();
-                        return;
-                    }
-                    Err(e) if Utc::now() >= held_until => {
-                        tracing::warn!(
-                            key,
-                            error = %e,
-                            "run lease expired while its renewals failed; another run may \
-                             take the row, so this run stops"
-                        );
-                        lost.cancel();
-                        return;
-                    }
-                    Err(e) => tracing::warn!(key, error = %e, "run lease renewal failed"),
+                    Ok(Err(e)) => tracing::warn!(key, error = %e, "run lease renewal failed"),
+                    _ => break,
                 }
             }
+            tracing::warn!(key, "run lease expired or was taken; stopping this run");
+            lost.cancel();
         })
     };
     LeaseGuard {
@@ -941,6 +957,9 @@ mod tests {
         async fn delete(&self, k: &str) -> Result<(), FaucetError> {
             self.inner.delete(k).await
         }
+        fn supports_compare_and_put(&self) -> bool {
+            true
+        }
         async fn compare_and_put(
             &self,
             k: &str,
@@ -980,6 +999,21 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn forced_acquire_respects_a_rollback_owner_observed_after_a_cas_miss() {
+        let mut winner = RunLease::new("rollback-test", Utc::now());
+        winner.host = Some("remote.invalid".into());
+        let store: Arc<dyn StateStore> = Arc::new(Racing {
+            inner: MemoryStateStore::new(),
+            holder: serde_json::to_value(&winner).unwrap(),
+        });
+        match try_acquire(Arc::clone(&store), "p::r", "run", true).await {
+            Err(held) => assert_eq!(held.0, winner),
+            Ok(_) => panic!("a live rollback lease must retain ownership"),
+        }
+        assert_eq!(read(store.as_ref(), "p::r").await.unwrap(), Some(winner));
     }
 
     /// A process on this host that outlives the test (init / launchd).
@@ -1187,6 +1221,26 @@ mod tests {
             .await
             .unwrap()
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_renewal_loses_ownership_at_the_confirmed_deadline() {
+        let in_cas = Arc::new(tokio::sync::Notify::new());
+        let store: Arc<dyn StateStore> = Arc::new(SlowCas {
+            inner: Arc::new(MemoryStateStore::new()),
+            in_cas: Arc::clone(&in_cas),
+        });
+        let mut lease = RunLease::new("r", Utc::now());
+        lease.expires_at = Utc::now() + chrono::Duration::milliseconds(30);
+        let key = lease_key("p::r");
+        let value = serde_json::to_value(&lease).unwrap();
+        store.put(&key, &value).await.unwrap();
+        let guard = spawn_guard(store, key, lease, value, Duration::from_millis(5));
+        in_cas.notified().await;
+        tokio::time::advance(Duration::from_millis(40)).await;
+        tokio::task::yield_now().await;
+        assert!(guard.lost().is_cancelled());
+        guard.release().await;
     }
 
     #[tokio::test]
