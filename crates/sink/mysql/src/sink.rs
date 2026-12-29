@@ -1879,6 +1879,14 @@ impl SqlDriver for MysqlDriver {
     /// `CREATE TABLE staging LIKE target` (columns AND indexes), after
     /// refusing a target other tables reference by foreign key.
     async fn create_staging(&self) -> Result<(), FaucetError> {
+        // Staging inherits the target's engine (`LIKE`), and the in-place
+        // replacement runs in one transaction: refuse a target that has none
+        // before any row is staged (R62).
+        if let Some(engine) = self.table_engine(&self.config.table_name).await?
+            && let Some(refusal) = engine_refusal(&self.config.table_name, engine.as_deref())
+        {
+            return Err(FaucetError::Config(refusal));
+        }
         let mut conn = self.acquire().await?;
         let deps = table_dependents(&mut conn, &self.config.table_name).await?;
         if !deps.referenced_by.is_empty() {

@@ -712,3 +712,21 @@ async fn keyed_writes_refuse_prefix_indexes_heap_tables_and_non_transactional_en
         .expect("ok table");
     sink.write_batch(&[json!({"id": 1, "v": 2})]).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overwrite_refuses_a_non_transactional_target_before_staging() {
+    let (_c, url) = start_mysql().await;
+    let pool = sqlx::MySqlPool::connect(&url).await.expect("pool");
+    exec(
+        &pool,
+        "CREATE TABLE old_engine (id INT PRIMARY KEY, v INT) ENGINE=MyISAM",
+    )
+    .await;
+    let sink = MysqlSink::new(config(&url, "old_engine", WriteMode::Overwrite, &[]))
+        .await
+        .expect("sink");
+    let err = sink.begin_overwrite().await.unwrap_err().to_string();
+    assert!(err.contains("MyISAM"), "{err}");
+    let staging = texts(&pool, "SHOW TABLES LIKE 'old_engine\\_\\_faucet%'").await;
+    assert!(staging.is_empty(), "nothing was staged: {staging:?}");
+}
