@@ -796,6 +796,30 @@ fn statement_context(kind: StatementKind) -> &'static str {
     }
 }
 
+/// Why a table on `engine` cannot back transactional (keyed, exactly-once or
+/// overwrite) writes, or `None` when it can (R62). `engine` is `None` for a
+/// view.
+fn engine_refusal(table: &str, engine: Option<&str>) -> Option<String> {
+    match engine {
+        Some(e)
+            if ["InnoDB", "NDBCLUSTER", "ROCKSDB"]
+                .iter()
+                .any(|ok| e.eq_ignore_ascii_case(ok)) =>
+        {
+            None
+        }
+        Some(e) => Some(format!(
+            "mysql sink: table '{table}' uses the {e} storage engine, which has no \
+             transactions: a failed page would leave part of its rows (and its commit \
+             token) behind. Convert it with `ALTER TABLE `{table}` ENGINE=InnoDB`"
+        )),
+        None => Some(format!(
+            "mysql sink: '{table}' is a view and cannot be the target of keyed writes \
+             or exactly-once delivery; point the sink at the base table"
+        )),
+    }
+}
+
 /// `CREATE TABLE IF NOT EXISTS` for an auto-created target (#580): key text
 /// columns get a bounded type (MySQL cannot index `LONGTEXT`) and a keyed write
 /// a PRIMARY KEY for `ON DUPLICATE KEY UPDATE` (#676).
@@ -1324,7 +1348,8 @@ impl MysqlDriver {
         // decodes as Vec<u8>; CAST to CHAR so they decode as String.
         let rows = sqlx::query(
             "SELECT CAST(INDEX_NAME AS CHAR) AS INDEX_NAME, \
-                    CAST(COLUMN_NAME AS CHAR) AS COLUMN_NAME \
+                    CAST(COLUMN_NAME AS CHAR) AS COLUMN_NAME, \
+                    CAST(SUB_PART AS SIGNED) AS SUB_PART \
              FROM INFORMATION_SCHEMA.STATISTICS \
              WHERE TABLE_NAME = ? AND TABLE_SCHEMA = DATABASE() AND NON_UNIQUE = 0 \
              ORDER BY INDEX_NAME, SEQ_IN_INDEX",
@@ -1339,7 +1364,16 @@ impl MysqlDriver {
         for row in &rows {
             let index_name: String = row.get("INDEX_NAME");
             let column_name: String = row.get("COLUMN_NAME");
-            by_index.entry(index_name).or_default().insert(column_name);
+            // A prefix index (`code(3)`) is unique only over the prefix: it can
+            // never be the conflict target of a whole-column key. Name it with
+            // its prefix so it matches no key and is listed as another unique
+            // index (R61).
+            let sub_part: Option<i64> = row.get("SUB_PART");
+            let entry = match sub_part {
+                Some(n) => format!("{column_name}({n}) [prefix index]"),
+                None => column_name,
+            };
+            by_index.entry(index_name).or_default().insert(entry);
         }
         Ok(by_index.into_values().collect())
     }
@@ -1354,7 +1388,26 @@ impl MysqlDriver {
     /// likewise returns `None` for an absent table.) The check is a guard against
     /// a *mismatched* index on an existing table, not a table-existence preflight.
     async fn assert_key_is_unique_index(&self) -> Result<(), FaucetError> {
+        let existing = self.table_engine(&self.config.table_name).await?;
+        if let Some(engine) = &existing
+            && let Some(refusal) = engine_refusal(&self.config.table_name, engine.as_deref())
+        {
+            return Err(FaucetError::Config(refusal));
+        }
         let unique_indexes = self.read_unique_indexes().await?;
+        if unique_indexes.is_empty() && existing.is_some() {
+            // An existing table with no unique index is not an absent table:
+            // `ON DUPLICATE KEY UPDATE` would never conflict and every upsert
+            // would append (R61).
+            return Err(FaucetError::Config(format!(
+                "mysql sink: write_mode {} on table '{}' needs a PRIMARY KEY or UNIQUE index \
+                 over `key` {:?}, but the table has none; `ON DUPLICATE KEY UPDATE` would \
+                 never fire and every upsert would insert a new row",
+                self.config.write.write_mode.as_str(),
+                self.config.table_name,
+                self.config.write.key,
+            )));
+        }
         if unique_indexes.is_empty() {
             tracing::warn!(
                 table = %self.config.table_name,
@@ -1399,6 +1452,20 @@ impl MysqlDriver {
             }
         }
         Ok(())
+    }
+
+    /// The storage engine of `table` in the current schema: `None` when it does
+    /// not exist, `Some(None)` for a view (no engine).
+    async fn table_engine(&self, table: &str) -> Result<Option<Option<String>>, FaucetError> {
+        let row = sqlx::query(
+            "SELECT CAST(ENGINE AS CHAR) AS ENGINE FROM INFORMATION_SCHEMA.TABLES \
+             WHERE TABLE_NAME = ? AND TABLE_SCHEMA = DATABASE()",
+        )
+        .bind(table)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| FaucetError::Sink(format!("failed to read the engine of '{table}': {e}")))?;
+        Ok(row.map(|r| r.get::<Option<String>, _>("ENGINE")))
     }
 
     /// The engine's executor over `conn`, binding binary columns per the
@@ -1552,6 +1619,14 @@ impl MysqlDriver {
             .execute(&self.pool)
             .await
             .map_err(|e| FaucetError::Sink(format!("MySQL commit-table create failed: {e}")))?;
+        // A token table left on a non-transactional engine would commit the
+        // watermark apart from the page it guards (R62).
+        let name = faucet_core::idempotency::COMMIT_TOKEN_TABLE;
+        if let Some(engine) = self.table_engine(name).await?
+            && let Some(refusal) = engine_refusal(name, engine.as_deref())
+        {
+            return Err(FaucetError::Sink(refusal));
+        }
         Ok(())
     }
 
@@ -2460,6 +2535,32 @@ mod tests {
     }
 
     #[test]
+    fn a_transactional_engine_is_required_for_keyed_writes() {
+        assert!(engine_refusal("t", Some("InnoDB")).is_none());
+        assert!(engine_refusal("t", Some("innodb")).is_none());
+        let myisam = engine_refusal("t", Some("MyISAM")).unwrap();
+        assert!(
+            myisam.contains("MyISAM") && myisam.contains("ENGINE=InnoDB"),
+            "{myisam}"
+        );
+        assert!(engine_refusal("v", None).unwrap().contains("view"));
+    }
+
+    #[test]
+    fn a_prefix_index_never_matches_a_whole_column_key() {
+        let prefix: std::collections::BTreeSet<String> =
+            ["code(3) [prefix index]".to_string()].into();
+        assert!(!key_matches_unique_index(
+            &[prefix.clone()],
+            &keyvec(&["code"])
+        ));
+        assert_eq!(
+            other_unique_indexes(&[prefix], &keyvec(&["code"])),
+            vec!["(code(3) [prefix index])".to_string()]
+        );
+    }
+
+    #[test]
     fn other_unique_indexes_lists_every_index_but_the_key() {
         let idx = |cols: &[&str]| -> std::collections::BTreeSet<String> {
             cols.iter().map(|c| c.to_string()).collect()
@@ -2530,7 +2631,10 @@ mod tests {
         let sql = build_create_table_sql("t", &cols, None, &key);
         assert!(sql.contains("`sku` VARCHAR(191)"), "{sql}");
         assert!(sql.contains("`note` LONGTEXT"), "{sql}");
-        assert!(sql.ends_with(", PRIMARY KEY (`sku`))"), "{sql}");
+        assert!(
+            sql.ends_with(", PRIMARY KEY (`sku`)) ENGINE=InnoDB"),
+            "{sql}"
+        );
         assert_eq!(mysql_key_keyword(SqlBaseType::Integer), "BIGINT");
     }
 

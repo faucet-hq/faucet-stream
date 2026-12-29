@@ -275,6 +275,13 @@ pub trait SqlDialect: Send + Sync {
         ))
     }
 
+    /// Options appended to every `CREATE TABLE` the dialect emits (MySQL pins
+    /// `ENGINE=InnoDB`, R62, so a server default of MyISAM cannot create a
+    /// non-transactional table under a transactional guarantee). Default: none.
+    fn table_options(&self) -> &'static str {
+        ""
+    }
+
     /// `CREATE TABLE IF NOT EXISTS` for a table inferred from a page, with a
     /// primary key over `key` when it is non-empty.
     fn create_table_sql(
@@ -292,9 +299,10 @@ pub trait SqlDialect: Send + Sync {
             defs.push(format!("PRIMARY KEY ({})", self.column_list(key)?));
         }
         Ok(format!(
-            "CREATE TABLE IF NOT EXISTS {} ({})",
+            "CREATE TABLE IF NOT EXISTS {} ({}){}",
             target.reference,
-            defs.join(", ")
+            defs.join(", "),
+            self.table_options()
         ))
     }
 
@@ -314,9 +322,10 @@ pub trait SqlDialect: Send + Sync {
         column: &str,
     ) -> Result<String, FaucetError> {
         Ok(format!(
-            "CREATE TABLE IF NOT EXISTS {} ({})",
+            "CREATE TABLE IF NOT EXISTS {} ({}){}",
             target.reference,
-            self.json_table_columns(column)?
+            self.json_table_columns(column)?,
+            self.table_options()
         ))
     }
 

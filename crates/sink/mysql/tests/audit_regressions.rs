@@ -674,3 +674,41 @@ async fn a_non_strict_server_still_refuses_truncation() {
     let rows = texts(&pool, "SELECT CAST(COUNT(*) AS CHAR) FROM lax").await;
     assert_eq!(rows, ["0"]);
 }
+
+// R61/R62: destination admission for keyed writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyed_writes_refuse_prefix_indexes_heap_tables_and_non_transactional_engines() {
+    let (_c, url) = start_mysql().await;
+    let pool = sqlx::MySqlPool::connect(&url).await.expect("pool");
+    exec(
+        &pool,
+        "CREATE TABLE prefixed (code VARCHAR(20), v INT, UNIQUE KEY (code(3)))",
+    )
+    .await;
+    exec(&pool, "CREATE TABLE heap (id INT, v INT)").await;
+    exec(
+        &pool,
+        "CREATE TABLE legacy (id INT PRIMARY KEY, v INT) ENGINE=MyISAM",
+    )
+    .await;
+
+    let cases = [
+        ("prefixed", "code", "prefix index"),
+        ("heap", "id", "has none"),
+        ("legacy", "id", "MyISAM"),
+    ];
+    for (table, key, needle) in cases {
+        let err = MysqlSink::new(config(&url, table, WriteMode::Upsert, &[key]))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{table} should be refused"))
+            .to_string();
+        assert!(err.contains(needle), "{table}: {err}");
+    }
+    // a normal InnoDB table still works, and a created table is InnoDB
+    exec(&pool, "CREATE TABLE ok (id INT PRIMARY KEY, v INT)").await;
+    let sink = MysqlSink::new(config(&url, "ok", WriteMode::Upsert, &["id"]))
+        .await
+        .expect("ok table");
+    sink.write_batch(&[json!({"id": 1, "v": 2})]).await.unwrap();
+}
