@@ -10,6 +10,7 @@ use std::sync::Arc;
 use faucet_core::Source;
 use faucet_core::check::{CheckContext, ProbeStatus};
 use faucet_source_iceberg::{IcebergSource, IcebergSourceConfig};
+#[cfg(feature = "arrow")]
 use futures::StreamExt;
 use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
