@@ -1155,6 +1155,18 @@ impl MongoDriver {
     /// distinct keys and there is no intra-batch ordering hazard.
     ///
     /// Returns the number of upserts + deletes applied.
+    /// Apply a keyed page as ordered runs: keys that a case-insensitive
+    /// collection collation may treat as equal never share a run, so a delete
+    /// and a later upsert of one document apply in page order (R59/R60).
+    async fn apply_runs(&self, records: &[Value]) -> Result<usize, FaucetError> {
+        let mut applied = 0;
+        for plan in faucet_core::write_mode::plan_writes_typed_ordered(records, &self.config.write)
+        {
+            applied += self.apply_plan(&plan).await?;
+        }
+        Ok(applied)
+    }
+
     async fn apply_plan(&self, plan: &faucet_core::WritePlan) -> Result<usize, FaucetError> {
         let ops = self.build_plan_ops(plan)?;
         let applied = ops.len();
@@ -1765,14 +1777,15 @@ impl MongoDriver {
                     self.config.write.write_mode,
                     faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
                 ) {
-                    let plan = faucet_core::plan_writes_exact(records, &self.config.write);
-                    if let Some((idx, msg)) = plan.failed.first() {
+                    if let Some((idx, msg)) =
+                        faucet_core::key_failures(records, &self.config.write).first()
+                    {
                         return Err(FaucetError::Sink(format!(
                             "mongodb {}: row {idx}: {msg}",
                             self.config.write.write_mode.as_str()
                         )));
                     }
-                    return self.apply_plan(&plan).await;
+                    return self.apply_runs(records).await;
                 }
 
                 // Append and overwrite are insert-shaped; overwrite inserts land in the
@@ -1847,13 +1860,13 @@ impl MongoDriver {
             return self.insert_partial(calls, records).await;
         }
 
-        let plan = faucet_core::plan_writes_exact(records, &self.config.write);
+        let failed = faucet_core::key_failures(records, &self.config.write);
         calls
-            .call_once("write_batch_partial", self.apply_plan(&plan))
+            .call_once("write_batch_partial", self.apply_runs(records))
             .await?;
 
         let mut outcomes: Vec<faucet_core::RowOutcome> = records.iter().map(|_| Ok(())).collect();
-        for (idx, msg) in &plan.failed {
+        for (idx, msg) in &failed {
             outcomes[*idx] = Err(FaucetError::Sink(format!(
                 "mongodb {}: {msg}",
                 self.config.write.write_mode.as_str()
@@ -1904,14 +1917,24 @@ impl MongoDriver {
                                 .collect::<Result<Vec<_>, _>>()?,
                         )
                     } else {
-                        let plan = faucet_core::plan_writes_exact(records, &self.config.write);
-                        if let Some((idx, msg)) = plan.failed.first() {
+                        if let Some((idx, msg)) =
+                            faucet_core::key_failures(records, &self.config.write).first()
+                        {
                             return Err(FaucetError::Sink(format!(
                                 "mongodb {}: row {idx}: {msg}",
                                 self.config.write.write_mode.as_str()
                             )));
                         }
-                        PreparedWrite::Planned(self.build_plan_ops(&plan)?)
+                        // Ordered runs: keys a collection collation may equate
+                        // apply in page order (R59/R60).
+                        let mut ops = Vec::new();
+                        for plan in faucet_core::write_mode::plan_writes_typed_ordered(
+                            records,
+                            &self.config.write,
+                        ) {
+                            ops.extend(self.build_plan_ops(&plan)?);
+                        }
+                        PreparedWrite::Planned(ops)
                     };
 
                 let use_bulk =
