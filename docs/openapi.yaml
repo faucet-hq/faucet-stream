@@ -34,7 +34,12 @@ paths:
         references the server's own credentials; 422 for a subprocess
         connector (`singer`) unless the server runs with
         `--allow-subprocess-connectors`. Idempotency keys are scoped to the
-        tenant a run is for.
+        tenant a run is for. An idempotency key whose earlier submission
+        claimed it but has not recorded its run answers 503 with
+        `Retry-After` (code `idempotency_in_doubt`): retry with the same key;
+        once the claim is old enough that its submitter cannot be alive it is
+        taken over and the retry creates the run. A key whose run retention
+        removed answers 404 and is never reused (#1168).
       operationId: submitRun
       requestBody:
         required: true
@@ -3998,7 +4003,8 @@ paths:
         `memory`, and whether it is `persistent`), `queue_ok`, `degraded`
         (while the backend is unreachable, so no new work is admitted: `since`
         — null otherwise), `pending_finalize` (finished runs whose terminal
-        record waits for the history), `policy_seed` (`pending` while the
+        record waits for the history), `sweep_blocked` (`count` and
+        `oldest_secs` of sharded runs this binary cannot read), `policy_seed` (`pending` while the
         `--policy` file is not in the policy store yet — new work waits for
         it — null otherwise), `draining`, and
         a `cluster` object (`enabled` bool, `instances` live-member count,
@@ -4031,6 +4037,12 @@ paths:
                     properties:
                       since: { type: string, format: date-time, nullable: true }
                   pending_finalize: { type: integer, description: "Finished runs whose terminal record waits for the history; retried from every lease tick (#1050)." }
+                  sweep_blocked:
+                    type: object
+                    description: "Sharded runs whose shards all finished but whose record this binary cannot read (a newer release wrote it); they stay `sharded` until a binary that can read them sweeps them (#1168). Informational: never makes the probe fail."
+                    properties:
+                      count: { type: integer }
+                      oldest_secs: { type: integer, nullable: true, description: "Age of the longest-blocked parent." }
                   policy_seed: { type: string, nullable: true, enum: [pending], description: "`pending` while the --policy file is not in the policy store yet; new work answers 503 until it has (#1050)." }
                   draining: { type: boolean, description: "true once shutdown began; new work is refused." }
                   cluster:

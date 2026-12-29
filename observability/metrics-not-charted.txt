@@ -19,3 +19,12 @@ faucet_serve_history_unparseable_timestamps_total: a stored run-history timestam
 faucet_serve_history_unparseable_values_total: a stored run-history number that did not parse was read; a damaged row named once in the server log, repaired by hand or by the server, nothing to trend
 faucet_serve_claim_unreadable_total: unreadable candidates skipped by the run and shard claim scans
 faucet_serve_callback_attempts_total: callback attempts by settled delivery outcome
+faucet_serve_stale_attempts_total: a rare event (an earlier attempt of a re-claimed run or shard was fenced out by its claim token, #1168); counted for investigation, nothing to trend
+faucet_serve_claims_recovered_total: a committed claim whose response was lost, released by the held-claim reconciler (#1168); alerted on by FaucetServeClaimsRecovered
+faucet_serve_run_start_refused_total: a claimed run or shard that did not start because its start could not be recorded or its claim was lost (#1168); a rare failover event, nothing to trend
+faucet_serve_claim_reload_timeouts_total: a claim whose config reload outlived the claim reload bound and was handed back (#1168); read with faucet_serve_run_reload_retries_total
+faucet_serve_finalize_drain_total: the shutdown drain of held terminal writes (drained or abandoned, #1168); read with faucet_serve_pending_finalize
+faucet_serve_pending_finalize_abandoned_total: terminal writes a shutdown left to failover because the history never took them (#1168); a rare event, ERROR-logged with the run ids
+faucet_serve_sweep_blocked: sharded runs whose record only a newer binary can read (#1168); alerted on by FaucetServeSweepBlocked and shown on /readyz
+faucet_serve_sweep_skipped_total: sharded parents the sweep skipped (undecodable, progress or write error, #1168); read with faucet_serve_sweep_blocked
+faucet_serve_idempotency_in_doubt_total: idempotency claims whose run was never recorded (retry_later, taken_over, claim_lost, #1168); a rare crash-recovery event, nothing to trend

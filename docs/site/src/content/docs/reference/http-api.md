@@ -847,6 +847,13 @@ Request body:
   The request is identified by the config as submitted (before references
   resolve, merged with `--default-config`); a key claimed by the previous
   release, which identified it by the resolved config, still replays.
+  The key is confirmed in the same transaction that records the run. A retry
+  that finds the key claimed but its run never recorded (the first submitter
+  died between the two) answers `503` with `Retry-After` (code
+  `idempotency_in_doubt`) and the same key should be retried; once the claim is
+  older than `max(60 s, 2 x lease TTL)`, and every cluster member confirms its
+  claims, the retry takes it over and creates the run. A key whose run
+  retention removed answers `404` and is never reused.
 - **`clock`** — overrides the `${now.*}` clock for backfills (default: submit time).
 - **`concurrency`** — overrides this run's **connector** concurrency: how many
   concurrent connections/fetches the source and sink may use, whatever the

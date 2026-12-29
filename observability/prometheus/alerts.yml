@@ -301,6 +301,32 @@ groups:
             kept with its lease and retried
             (faucet_serve_pending_finalize_refused_total).
 
+      - alert: FaucetServeSweepBlocked
+        expr: max(faucet_serve_sweep_blocked) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "sharded runs finished but cannot be finalized by this binary"
+          description: >
+            {{ $value }} sharded runs have every shard finished but a record
+            only a newer release can read, so they stay `sharded` until a
+            member that can read them runs the sweep (see /readyz
+            `sweep_blocked`). A rolling upgrade that stalls leaves them here;
+            finish it, or roll back to the release that wrote them.
+
+      - alert: FaucetServeClaimsRecovered
+        expr: increase(faucet_serve_claims_recovered_total{outcome="released"}[15m]) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "claims were committed but their answers never reached this replica"
+          description: >
+            The held-claim reconciler released claims this replica held but
+            ran nothing for (a lost claim response). Sustained, it points at
+            a flapping connection to the run history.
+
       - alert: FaucetServePolicyMergeBroken
         expr: increase(faucet_serve_policy_merge_failures_total[15m]) > 0
         labels:
