@@ -701,7 +701,11 @@ impl SqlExecutor for PgExec<'_> {
                     pg_bind_text_with(value, udt, binary)
                         .map_err(|e| FaucetError::Sink(format!("key column {}: {e}", p.column)))?
                 }
-                StatementKind::CleanupDelete => pg_bind_text(value, udt),
+                StatementKind::CleanupDelete => {
+                    pg_bind_text_with(value, udt, binary).map_err(|e| {
+                        FaucetError::Sink(format!("cleanup: scope column {}: {e}", p.column))
+                    })?
+                }
                 _ => p.value.as_str().map(str::to_string),
             });
         }
@@ -726,10 +730,14 @@ impl SqlExecutor for PgExec<'_> {
     async fn fetch_text(&mut self, stmt: &Statement<'_>) -> Result<Vec<String>, FaucetError> {
         let mut q = sqlx::query_scalar::<_, String>(&stmt.sql);
         for p in &stmt.params {
-            q = q.bind(pg_bind_text(
-                Some(p.value.as_ref()),
-                p.sql_type.unwrap_or("text"),
-            ));
+            q = q.bind(
+                pg_bind_text_with(
+                    Some(p.value.as_ref()),
+                    p.sql_type.unwrap_or("text"),
+                    self.sink.config.binary_encoding,
+                )
+                .map_err(|e| FaucetError::Sink(format!("cleanup: key column {}: {e}", p.column)))?,
+            );
         }
         q.fetch_all(&mut *self.conn)
             .await
@@ -1051,10 +1059,19 @@ impl PostgresDriver {
                 )));
             }
         }
-        copy_in
+        let copied = copy_in
             .finish()
             .await
             .map_err(|e| FaucetError::Sink(format!("PostgreSQL COPY failed: {e}")))?;
+        // A BEFORE INSERT trigger returning NULL drops a row with a successful
+        // COPY; the page must not commit then (R63).
+        if copied < payload.rows as u64 {
+            return Err(FaucetError::Sink(faucet_common_sql::suppressed_message(
+                "postgres",
+                copied,
+                payload.rows as u64,
+            )));
+        }
         Ok(payload.rows)
     }
 
@@ -1074,11 +1091,18 @@ impl PostgresDriver {
             "INSERT INTO {table_ref} ({}) SELECT * FROM unnest($1::jsonb[])",
             quote_ident(column)
         );
-        sqlx::query(&query)
+        let done = sqlx::query(&query)
             .bind(records)
             .execute(&mut *conn)
             .await
             .map_err(|e| FaucetError::Sink(format!("PostgreSQL insert failed: {e}")))?;
+        if done.rows_affected() < records.len() as u64 {
+            return Err(FaucetError::Sink(faucet_common_sql::suppressed_message(
+                "postgres",
+                done.rows_affected(),
+                records.len() as u64,
+            )));
+        }
         Ok(records.len())
     }
 

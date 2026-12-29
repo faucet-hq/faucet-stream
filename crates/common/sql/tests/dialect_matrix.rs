@@ -28,6 +28,8 @@ struct Recorder {
     journaled_keys: Vec<Vec<Value>>,
     /// Catalog reads: `columns` and `key_types` calls.
     catalog_reads: usize,
+    /// Report one row fewer than a statement expects (a suppressing trigger).
+    short_by_one: bool,
 }
 
 impl Recorder {
@@ -42,6 +44,7 @@ impl Recorder {
             absent: Vec::new(),
             journaled_keys: Vec::new(),
             catalog_reads: 0,
+            short_by_one: false,
         }
     }
 
@@ -83,7 +86,12 @@ impl SqlExecutor for Recorder {
                 .map(|p| p.value.as_ref().clone())
                 .collect(),
         ));
-        Ok(1)
+        let expected = stmt.expected_rows.unwrap_or(1);
+        Ok(if self.short_by_one {
+            expected.saturating_sub(1)
+        } else {
+            expected
+        })
     }
 
     async fn fetch_text(&mut self, stmt: &Statement<'_>) -> Result<Vec<String>, FaucetError> {
@@ -295,6 +303,42 @@ fn weakly_equal_keys_run_in_page_order<D: SqlDialect>(d: D) {
 
 fn d_is_upper_fold<D: SqlDialect>(e: &SqlSinkEngine<D>) -> bool {
     e.dialect().column_matching() == ColumnMatching::UpperFold
+}
+
+/// R63: an append the database acknowledged with fewer rows than it carried
+/// fails (so the page and its token roll back); upserts and deletes are exempt.
+fn suppressed_rows_fail_the_page<D: SqlDialect>(d: D) {
+    let name = d.name();
+    let engine = SqlSinkEngine::new(d, spec(WriteMode::Append, &[]));
+    let t = target(engine.dialect(), "t");
+    let page = vec![json!({"id": 1}), json!({"id": 2})];
+    let mut rec = Recorder::new(&[("id", "int")]);
+    rec.short_by_one = true;
+    let err = futures_lite_block_on(engine.insert(&mut rec, &t, &page, false))
+        .expect_err(name)
+        .to_string();
+    assert!(
+        err.contains(" of ") && err.contains("suppressed"),
+        "{name}: {err}"
+    );
+    let json = futures_lite_block_on(engine.insert_json(&mut rec, &t, "doc", &page))
+        .expect_err(name)
+        .to_string();
+    assert!(
+        json.contains(" of ") && json.contains("suppressed"),
+        "{name}: {json}"
+    );
+    let mut ok = Recorder::new(&[("id", "int")]);
+    assert_eq!(
+        futures_lite_block_on(engine.insert(&mut ok, &t, &page, false)).unwrap(),
+        2,
+        "{name}"
+    );
+}
+
+#[test]
+fn matrix_suppressed_insert_rows() {
+    every_dialect!(suppressed_rows_fail_the_page);
 }
 
 /// R245: two fields of one record mapping onto one column fail the row for

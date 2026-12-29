@@ -80,12 +80,23 @@ pub trait SqlExecutor: Send {
 pub struct EngineOptions {
     /// Log, once per engine, record fields that match no column.
     pub warn_unmatched_fields: bool,
+    /// Accept an `INSERT` that affected fewer rows than it carried (a
+    /// row-suppressing trigger, rule or `INSTEAD OF` view). Off by default:
+    /// the page then fails and rolls back (R63); on, the shortfall is a
+    /// WARN and is counted as skipped.
+    pub allow_suppressed_inserts: bool,
 }
 
 impl EngineOptions {
     /// Defaults: no unmatched-field warning.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Accept inserts the database suppressed rows from (see the field).
+    pub fn allow_suppressed_inserts(mut self, on: bool) -> Self {
+        self.allow_suppressed_inserts = on;
+        self
     }
 
     /// Log record fields that match no column, once per engine.
@@ -565,7 +576,12 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
             } else {
                 StatementKind::Insert
             };
-            out.push(Statement::new(kind, sql, params));
+            let stmt = Statement::new(kind, sql, params);
+            out.push(if upsert {
+                stmt
+            } else {
+                stmt.expecting_rows(sub.len())
+            });
         }
         Ok(())
     }
@@ -595,7 +611,8 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
                             })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Statement::new(StatementKind::InsertJson, sql, params))
+                Ok(Statement::new(StatementKind::InsertJson, sql, params)
+                    .expecting_rows(chunk.len()))
             })
             .collect()
     }
@@ -740,10 +757,11 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
         }
         let columns = self.live_columns(exec, target).await?;
         let (written, statements) = self.insert_statements(target, &columns, records, upsert)?;
+        let mut suppressed = 0usize;
         for stmt in &statements {
-            exec.execute(stmt).await?;
+            suppressed += self.run_insert(exec, stmt).await?;
         }
-        Ok(written)
+        Ok(written.saturating_sub(suppressed))
     }
 
     /// Write each record whole into `column`.
@@ -757,10 +775,44 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
         if records.is_empty() {
             return Ok(0);
         }
+        let mut suppressed = 0usize;
         for stmt in &self.json_insert_statements(target, column, records)? {
-            exec.execute(stmt).await?;
+            suppressed += self.run_insert(exec, stmt).await?;
         }
-        Ok(records.len())
+        Ok(records.len().saturating_sub(suppressed))
+    }
+
+    /// Execute an `INSERT`, refusing a statement that reports fewer rows
+    /// than it carried (R63). Returns the rows suppressed when that is
+    /// allowed.
+    async fn run_insert<E: SqlExecutor + ?Sized>(
+        &self,
+        exec: &mut E,
+        stmt: &Statement<'_>,
+    ) -> Result<usize, FaucetError> {
+        let got = exec.execute(stmt).await?;
+        let Some(expected) = stmt.expected_rows else {
+            return Ok(0);
+        };
+        if got >= expected {
+            return Ok(0);
+        }
+        let short = (expected - got) as usize;
+        if self.options.allow_suppressed_inserts {
+            tracing::warn!(
+                connector = self.dialect.name(),
+                expected,
+                got,
+                "the database accepted fewer rows than this INSERT carried; \
+                 a trigger or rule suppressed the rest"
+            );
+            return Ok(short);
+        }
+        Err(FaucetError::Sink(suppressed_message(
+            self.dialect.name(),
+            got,
+            expected,
+        )))
     }
 
     /// Delete the rows keyed by `deletes`. Returns the rows affected.
@@ -1092,6 +1144,15 @@ pub fn split_page<D: SqlDialect + ?Sized>(
         writable,
         positions,
     }
+}
+
+/// The failure for an `INSERT` the database acknowledged with fewer rows than
+/// it carried (R63).
+pub fn suppressed_message(dialect: &str, got: u64, expected: u64) -> String {
+    format!(
+        "{dialect} insert: the database accepted {got} of {expected} row(s) of this statement; \
+         a trigger, rule or constraint suppressed the rest. The page was not committed"
+    )
 }
 
 /// The refusal for a record with two fields on one column (R245): writing

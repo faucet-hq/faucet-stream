@@ -487,3 +487,37 @@ async fn a_float_key_in_a_text_key_column_matches_on_upsert_and_delete() {
         .unwrap();
     assert_eq!(left, 0, "the delete must match the key the upsert wrote");
 }
+
+#[tokio::test]
+async fn an_insert_a_trigger_suppressed_fails_the_page_and_its_token() {
+    // R63: RAISE(IGNORE) drops a row with a successful statement; the page
+    // must not commit, and an exactly-once token must not advance.
+    let (_dir, url) = fresh_db(&[
+        "CREATE TABLE ev (id INTEGER, v TEXT)",
+        "CREATE TRIGGER skip BEFORE INSERT ON ev WHEN NEW.id = 2 BEGIN SELECT RAISE(IGNORE); END",
+    ])
+    .await;
+    let sink = SqliteSink::new(config(&url, "ev", WriteMode::Append, &[]))
+        .await
+        .unwrap();
+    let err = sink
+        .write_batch(&[json!({"id": 1, "v": "a"}), json!({"id": 2, "v": "b"})])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("suppressed"), "{err}");
+    let rows = query(&url, "SELECT count(*) FROM ev").await;
+    assert_eq!(rows[0].get::<i64, _>(0), 0, "the page rolled back");
+    let err = sink
+        .write_batch_idempotent(&[json!({"id": 2, "v": "b"})], "scope", "token-1")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("suppressed"), "{err}");
+    assert_eq!(sink.last_committed_token("scope").await.unwrap(), None);
+    // an unaffected page still writes
+    assert_eq!(
+        sink.write_batch(&[json!({"id": 3, "v": "c"})])
+            .await
+            .unwrap(),
+        1
+    );
+}
