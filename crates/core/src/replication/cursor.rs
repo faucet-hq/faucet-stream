@@ -174,6 +174,7 @@ pub struct CursorTracker {
     /// Compare cursor values and find the cursor column the way a
     /// case-insensitive collation does (MySQL, SQL Server).
     collation: bool,
+    resolved: bool,
 }
 
 impl CursorTracker {
@@ -191,6 +192,7 @@ impl CursorTracker {
             missing: 0,
             overflow_warned: false,
             collation: false,
+            resolved: false,
         }
     }
 
@@ -205,6 +207,63 @@ impl CursorTracker {
     pub fn with_collation_equality(mut self) -> Self {
         self.collation = true;
         self
+    }
+
+    /// Check, on the first row of a read, that the cursor column is in the
+    /// result: a column the result lacks would otherwise be counted as
+    /// "missing" row after row while the bookmark never moves (R155). A source
+    /// that built the tracker [`with_collation_equality`](Self::with_collation_equality)
+    /// finds the column under any ASCII case (adopting that spelling; two
+    /// variants are ambiguous and refused); others need the exact name.
+    pub fn resolve_column(&mut self, row: &Value) -> Result<(), FaucetError> {
+        if self.resolved {
+            return Ok(());
+        }
+        let Some(obj) = row.as_object() else {
+            return Ok(());
+        };
+        if !obj.contains_key(&self.column) {
+            let found: Vec<&String> = if self.collation {
+                obj.keys()
+                    .filter(|k| k.eq_ignore_ascii_case(&self.column))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            match found.as_slice() {
+                [one] => self.column = (*one).clone(),
+                [] => {
+                    let mut cols: Vec<&str> = obj.keys().map(String::as_str).collect();
+                    cols.sort_unstable();
+                    return Err(FaucetError::Config(format!(
+                        "incremental replication: the cursor column '{}' is not in the \
+                         query's output {cols:?}",
+                        self.column
+                    )));
+                }
+                _ => {
+                    return Err(FaucetError::Config(format!(
+                        "incremental replication: the cursor column '{}' matches more than \
+                         one output column ignoring case; alias it",
+                        self.column
+                    )));
+                }
+            }
+        }
+        self.resolved = true;
+        Ok(())
+    }
+
+    /// Two string cursor values that an accent-insensitive collation might
+    /// equate although they differ here (`José` / `Jose`): the fold above is
+    /// exact only for ASCII text, so for anything else the tracker cannot tell.
+    /// It then takes the direction that can only duplicate: the values share
+    /// one boundary set and the bookmark keeps the first spelling, so a resumed
+    /// `>=` read starts at or before every one of them and drops only rows it
+    /// holds an identical fingerprint for (R156).
+    fn possibly_equal(&self, a: &Value, b: &Value) -> bool {
+        self.collation
+            && matches!((a, b), (Value::String(x), Value::String(y)) if !x.is_ascii() || !y.is_ascii())
     }
 
     fn same_value(&self, a: &Value, b: &Value) -> bool {
@@ -241,7 +300,7 @@ impl CursorTracker {
             return true;
         };
         let fingerprint = fingerprint(row);
-        if self.same_value(v, &self.start)
+        if (self.same_value(v, &self.start) || self.possibly_equal(v, &self.start))
             && let Some(left) = self
                 .start_boundary
                 .as_mut()
@@ -251,9 +310,12 @@ impl CursorTracker {
             *left -= 1;
             return false;
         }
-        if self.same_value(v, &self.value) {
-            // the bookmark keeps the spelling of the last row emitted
-            self.value = v.clone();
+        let fuzzy = !self.same_value(v, &self.value) && self.possibly_equal(v, &self.value);
+        if fuzzy || self.same_value(v, &self.value) {
+            if !fuzzy {
+                // the bookmark keeps the spelling of the last row emitted
+                self.value = v.clone();
+            }
             if let Some(b) = self.boundary.as_mut() {
                 *b.rows.entry(fingerprint).or_insert(0) += 1;
                 self.boundary_rows += 1;
@@ -548,6 +610,50 @@ mod tests {
         assert!(plain.admit(&row("Abc", 1)));
         assert!(plain.admit(&row("abc", 2)));
         assert_eq!(plain.bookmark().boundary.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn values_that_may_be_accent_equal_share_a_boundary_and_the_first_spelling() {
+        // R156: José/Jose may be one value to an accent-insensitive collation.
+        let row = |v: &str, id: i64| json!({"ts": v, "id": id});
+        let mut t =
+            CursorTracker::new("ts", CursorBookmark::initial(json!("A"))).with_collation_equality();
+        assert!(t.admit(&row("Jose", 1)));
+        assert!(t.admit(&row("José", 2)));
+        let b = t.bookmark();
+        assert_eq!(
+            b.value,
+            json!("Jose"),
+            "the bookmark stays at the first spelling"
+        );
+        assert_eq!(b.boundary.as_ref().unwrap().len(), 2);
+        let mut t = CursorTracker::new("ts", b).with_collation_equality();
+        assert!(!t.admit(&row("Jose", 1)));
+        assert!(!t.admit(&row("José", 2)));
+        // different ASCII values stay different
+        let mut t =
+            CursorTracker::new("ts", CursorBookmark::initial(json!("A"))).with_collation_equality();
+        assert!(t.admit(&row("a", 1)));
+        assert!(t.admit(&row("b", 2)));
+        assert_eq!(t.bookmark().value, json!("b"));
+    }
+
+    #[test]
+    fn a_cursor_column_missing_from_the_result_is_a_config_error() {
+        let mut t = CursorTracker::new("ts", CursorBookmark::initial(json!(0)));
+        let err = t.resolve_column(&json!({"id": 1})).unwrap_err().to_string();
+        assert!(err.contains("'ts'") && err.contains("id"), "{err}");
+        let mut ci =
+            CursorTracker::new("ts", CursorBookmark::initial(json!(0))).with_collation_equality();
+        assert!(ci.resolve_column(&json!({"TS": 1})).is_ok());
+        assert!(ci.admit(&json!({"TS": 5})));
+        assert_eq!(ci.bookmark().value, json!(5));
+        let mut two =
+            CursorTracker::new("ts", CursorBookmark::initial(json!(0))).with_collation_equality();
+        assert!(two.resolve_column(&json!({"Ts": 1, "tS": 2})).is_err());
+        // a NULL cursor value keeps the column present
+        let mut nul = CursorTracker::new("ts", CursorBookmark::initial(json!(0)));
+        assert!(nul.resolve_column(&json!({"ts": null})).is_ok());
     }
 
     #[test]

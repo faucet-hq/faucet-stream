@@ -690,6 +690,9 @@ impl Source for MssqlSource {
                         Err(more_than_one_result_set())?;
                     }
                     let record = row_to_json(&row)?;
+                    if let Some(t) = tracker.as_mut() {
+                        t.resolve_column(&record)?;
+                    }
                     if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
                         buffer.push(record);
                     }

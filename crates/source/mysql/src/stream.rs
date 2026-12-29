@@ -1042,6 +1042,9 @@ impl faucet_core::Source for MysqlSource {
                     checked = true;
                 }
                 let record = decode_row(&mut plan, &row, &text_columns, &json)?;
+                if let Some(t) = tracker.as_mut() {
+                    t.resolve_column(&record)?;
+                }
                 if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
                     buffer.push(record);
                 }

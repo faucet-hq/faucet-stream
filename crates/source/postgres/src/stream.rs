@@ -252,6 +252,9 @@ impl PostgresSource {
                         )))?;
                     }
                 }
+                if let Some(t) = tracker.as_mut() {
+                    t.resolve_column(&record)?;
+                }
                 if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
                     buffer.push(record);
                 }
