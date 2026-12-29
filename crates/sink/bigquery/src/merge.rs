@@ -22,6 +22,48 @@ fn presence_alias(i: usize) -> String {
     format!("`__faucet_has_{i}`")
 }
 
+/// The reserved record field carrying, per upsert row, the indices (in the
+/// target's column order) of the non-key columns the record holds a key for,
+/// explicit nulls included. Computed in Rust from the canonical record, so
+/// "absent" versus "set to null" does not depend on how BigQuery renders an
+/// explicit JSON null from `JSON_QUERY`.
+pub(crate) const PRESENCE_FIELD: &str = "__faucet_p";
+
+/// `records` with [`PRESENCE_FIELD`] added to every object. A target column
+/// with that name is refused.
+pub(crate) fn with_presence(
+    columns: &[FieldSpec],
+    key: &[String],
+    records: &[serde_json::Value],
+) -> Result<Vec<serde_json::Value>, faucet_core::FaucetError> {
+    if columns.iter().any(|f| f.name == PRESENCE_FIELD) {
+        return Err(faucet_core::FaucetError::Sink(format!(
+            "BigQuery upsert: the target has a column named `{PRESENCE_FIELD}`, which the sink \
+             reserves for its own payload"
+        )));
+    }
+    Ok(records
+        .iter()
+        .map(|r| match r.as_object() {
+            Some(obj) => {
+                let present: Vec<serde_json::Value> = columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| !key.iter().any(|k| k == &f.name) && obj.contains_key(&f.name))
+                    .map(|(i, _)| serde_json::Value::from(i))
+                    .collect();
+                let mut o = obj.clone();
+                o.insert(
+                    PRESENCE_FIELD.to_string(),
+                    serde_json::Value::Array(present),
+                );
+                serde_json::Value::Object(o)
+            }
+            None => r.clone(),
+        })
+        .collect())
+}
+
 /// The MERGE source: the typed columns plus, for every non-key column, whether
 /// the record carries that key at all. `JSON_QUERY` returns SQL `NULL` only for
 /// a missing key (an explicit JSON `null` comes back as the text `null`), so
@@ -43,9 +85,10 @@ fn build_merge_source(columns: &[FieldSpec], key: &[String], payload_param: &str
             continue;
         }
         let path = format!("${}", json_path_segment(&f.name));
+        let _ = path;
         exprs.push(format!(
-            "JSON_QUERY(r, {}) IS NOT NULL AS {}",
-            sql_str(&path),
+            "CAST({i} AS STRING) IN UNNEST(JSON_VALUE_ARRAY(r, {})) AS {}",
+            sql_str(&format!("${}", json_path_segment(PRESENCE_FIELD))),
             presence_alias(i)
         ));
     }
@@ -468,7 +511,7 @@ mod tests {
         let sql = build_merge_source(&id_name_cols(), &["id".into()], "@payload");
         assert_eq!(
             sql,
-            "SELECT CAST(JSON_VALUE(r, '$.id') AS INT64) AS `id`, JSON_VALUE(r, '$.name') AS `name`, JSON_QUERY(r, '$.name') IS NOT NULL AS `__faucet_has_1` FROM UNNEST(JSON_QUERY_ARRAY(@payload)) AS r"
+            "SELECT CAST(JSON_VALUE(r, '$.id') AS INT64) AS `id`, JSON_VALUE(r, '$.name') AS `name`, CAST(1 AS STRING) IN UNNEST(JSON_VALUE_ARRAY(r, '$.__faucet_p')) AS `__faucet_has_1` FROM UNNEST(JSON_QUERY_ARRAY(@payload)) AS r"
         );
     }
 
@@ -480,7 +523,7 @@ mod tests {
         ];
         let sql = build_merge_source(&cols, &["id".into()], "@payload");
         assert!(
-            sql.contains(r"JSON_QUERY(r, '$[\'order-id\']') IS NOT NULL AS `__faucet_has_1`"),
+            sql.contains(r"CAST(1 AS STRING) IN UNNEST(JSON_VALUE_ARRAY(r, '$.__faucet_p')) AS `__faucet_has_1`"),
             "{sql}"
         );
         assert!(!sql.contains("'$['order-id']'"), "{sql}");
@@ -491,7 +534,7 @@ mod tests {
         let sql = build_merge_upsert(&id_name_cols(), &["id".into()], "p", "d", "t");
         assert_eq!(
             sql,
-            "MERGE INTO `p.d.t` T USING (SELECT CAST(JSON_VALUE(r, '$.id') AS INT64) AS `id`, JSON_VALUE(r, '$.name') AS `name`, JSON_QUERY(r, '$.name') IS NOT NULL AS `__faucet_has_1` FROM UNNEST(JSON_QUERY_ARRAY(@payload)) AS r) S ON T.`id` = S.`id` WHEN MATCHED THEN UPDATE SET `name` = IF(S.`__faucet_has_1`, S.`name`, T.`name`) WHEN NOT MATCHED THEN INSERT (`id`, `name`) VALUES (S.`id`, S.`name`)"
+            "MERGE INTO `p.d.t` T USING (SELECT CAST(JSON_VALUE(r, '$.id') AS INT64) AS `id`, JSON_VALUE(r, '$.name') AS `name`, CAST(1 AS STRING) IN UNNEST(JSON_VALUE_ARRAY(r, '$.__faucet_p')) AS `__faucet_has_1` FROM UNNEST(JSON_QUERY_ARRAY(@payload)) AS r) S ON T.`id` = S.`id` WHEN MATCHED THEN UPDATE SET `name` = IF(S.`__faucet_has_1`, S.`name`, T.`name`) WHEN NOT MATCHED THEN INSERT (`id`, `name`) VALUES (S.`id`, S.`name`)"
         );
     }
 
@@ -797,5 +840,35 @@ mod tests {
         assert!(msg.contains("500000 key(s)"), "{msg}");
         assert!(msg.contains("Nothing was deleted"), "{msg}");
         assert!(msg.contains("complete_for"), "{msg}");
+    }
+
+    /// R491: presence is computed in Rust from the canonical record, explicit
+    /// nulls included, and a column named like the reserved field is refused.
+    #[test]
+    fn presence_lists_the_non_key_columns_a_record_holds() {
+        let col = |n: &str| FieldSpec {
+            name: n.into(),
+            ty: BqType::String,
+            repeated: false,
+            fields: vec![],
+        };
+        let columns = vec![col("id"), col("name"), col("note")];
+        let out = with_presence(
+            &columns,
+            &["id".to_string()],
+            &[
+                serde_json::json!({"id": 1, "name": null}),
+                serde_json::json!({"id": 2, "note": "x"}),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out[0]["__faucet_p"],
+            serde_json::json!([1]),
+            "explicit null counts as present"
+        );
+        assert_eq!(out[1]["__faucet_p"], serde_json::json!([2]));
+        let reserved = vec![col("id"), col("__faucet_p")];
+        assert!(with_presence(&reserved, &["id".to_string()], &[]).is_err());
     }
 }

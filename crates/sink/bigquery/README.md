@@ -19,6 +19,24 @@ Reach for it when you want to land events, CDC streams, or query results into a 
 - **Dead-letter queue** — surfaces per-row `insertErrors` so only the rows BigQuery actually rejected are routed to the DLQ; committed rows are never duplicated.
 - **Client built once** — the authenticated BigQuery client is constructed (and credentials validated) in `new()` and reused for every write.
 
+## Typed payload fidelity (nested fields, absent STRUCTs, explicit nulls)
+
+- Nested keys are renamed to their STRUCT field's spelling at every level
+  (repeated STRUCTs included; JSON columns are untouched), unknown nested names
+  fail the page with dotted paths (`addr.zip`, `items[].n`), and two keys that
+  differ only in case under one STRUCT fail instead of being merged.
+- An absent or `null` non-repeated STRUCT is SQL `NULL` (not a struct of NULL
+  children). A repeated field cannot hold a `null` element (BigQuery arrays hold
+  none): the page fails before the query, naming the element.
+- On a matched upsert row, presence is computed in Rust (a reserved
+  `__faucet_p` field in the payload lists the non-key columns the record
+  holds, explicit `null` included), so an explicit `null` clears the column and
+  an absent key keeps it. A target column named `__faucet_p` is refused.
+  GoogleSQL semantics of these statements (`IF(.., NULL, STRUCT(..))`,
+  `JSON_QUERY` on a STRING element, `IN UNNEST(JSON_VALUE_ARRAY(..))`) are
+  pinned by unit tests of the generated text only; they were not run against a
+  live BigQuery project.
+
 ## Request size
 
 An `insertAll` request is cut at 8 MiB of estimated payload (BigQuery rejects over

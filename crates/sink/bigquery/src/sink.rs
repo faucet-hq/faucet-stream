@@ -1835,7 +1835,7 @@ impl BigQueryDriver {
             return Ok(records.len());
         }
         let columns = self.target_schema(calls).await?;
-        let records = idempotent::canonical_records(&columns, records);
+        let records = idempotent::canonical_checked(&columns, records)?;
         self.reject_unknown_fields(&columns, &records)?;
         let payload = serde_json::to_string(&*records).map_err(|e| {
             FaucetError::Sink(format!("BigQuery overwrite: serialize page payload: {e}"))
@@ -2861,11 +2861,12 @@ impl BigQueryDriver {
         let mut params = Vec::new();
         let mut total = 0;
         for (i, plan) in plans.iter().enumerate() {
-            let upserts = idempotent::canonical_records(&columns, &plan.upserts);
+            let upserts = idempotent::canonical_checked(&columns, &plan.upserts)?;
             self.reject_unknown_fields(&columns, &upserts)?;
             let (payload_name, deletes_name) = merge::run_param_names(i);
             if !plan.upserts.is_empty() {
-                let payload = serde_json::to_string(&*upserts).map_err(|e| {
+                let with_p = merge::with_presence(&columns, &self.config.write.key, &upserts)?;
+                let payload = serde_json::to_string(&with_p).map_err(|e| {
                     FaucetError::Sink(format!("bigquery upsert: serialize payload: {e}"))
                 })?;
                 params.push(Self::string_param(&payload_name, &payload));
@@ -3236,7 +3237,7 @@ impl BigQueryDriver {
         }
 
         let columns = self.target_schema(calls).await?;
-        let records = idempotent::canonical_records(&columns, records);
+        let records = idempotent::canonical_checked(&columns, records)?;
         self.reject_unknown_fields(&columns, &records)?;
 
         let payload = serde_json::to_string(&*records).map_err(|e| {
