@@ -731,6 +731,11 @@ impl faucet_core::Sink for MongoSink {
 }
 
 impl MongoDriver {
+    /// The watermark `_id` for `scope` on this destination (R321).
+    fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
     async fn new(config: MongoSinkConfig) -> Result<Self, FaucetError> {
         faucet_core::validate_batch_size(config.batch_size)?;
         // Validate write-mode config up front (config-only, so before connecting
@@ -1621,7 +1626,10 @@ impl MongoDriver {
         // crash either both land or neither does — that is what makes the
         // replay skip-on-resume produce zero duplicates.
         self.commit_token_collection()
-            .replace_one(commit_token_filter(scope), commit_token_doc(scope, token))
+            .replace_one(
+                commit_token_filter(&self.token_key(scope)),
+                commit_token_doc(&self.token_key(scope), token),
+            )
             .upsert(true)
             .session(session)
             .await
@@ -1861,10 +1869,66 @@ impl CommitTokenDriver for MongoDriver {
             .call_once("last_committed_token", async {
                 let doc = self
                     .commit_token_collection()
+                    .find_one(commit_token_filter(&self.token_key(scope)))
+                    .await
+                    .map_err(sink_err("MongoDB commit-token read failed"))?;
+                doc.map(|d| token_from_commit_doc(&d)).transpose()
+            })
+            .await
+    }
+
+    /// The destination qualifies the watermark `_id` (R321).
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        calls
+            .call_once("last_committed_token", async {
+                let doc = self
+                    .commit_token_collection()
                     .find_one(commit_token_filter(scope))
                     .await
                     .map_err(sink_err("MongoDB commit-token read failed"))?;
                 doc.map(|d| token_from_commit_doc(&d)).transpose()
+            })
+            .await
+    }
+
+    /// Advance-only: insert the qualified document if absent (a duplicate-key
+    /// answer means it exists), then raise a lower token with a conditional
+    /// update. Tokens are fixed width, so `$lt` on text is sequence order.
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        let key = self.token_key(scope);
+        calls
+            .call_once("adopt_token", async {
+                let coll = self.commit_token_collection();
+                match coll.insert_one(commit_token_doc(&key, legacy_token)).await {
+                    Ok(_) => return Ok(()),
+                    Err(e) if e.to_string().contains("E11000") => {}
+                    Err(e) => return Err(sink_err("MongoDB commit-token adopt failed")(e)),
+                }
+                coll.update_one(
+                    bson::doc! {
+                        "_id": &key,
+                        faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL: { "$lt": legacy_token },
+                    },
+                    bson::doc! { "$set": {
+                        faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL: legacy_token,
+                    } },
+                )
+                .await
+                .map(|_| ())
+                .map_err(sink_err("MongoDB commit-token adopt failed"))
             })
             .await
     }
