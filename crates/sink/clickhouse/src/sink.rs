@@ -349,6 +349,7 @@ impl ClickHouseDriver {
     /// created or altered since the cache was filled is seen). A table that
     /// cannot be described fails the load before anything is uploaded: the
     /// staged statement needs the types to type the file.
+    #[cfg(feature = "staging")]
     pub(crate) async fn destination_column_types(
         &self,
         calls: &CallSlot,
@@ -870,6 +871,12 @@ mod staging_tests {
     }
 }
 
+/// Whether a failed ClickHouse request may have been applied: a 4xx refusal is
+/// definitive; a lost answer, timeout, 5xx or cancel is not. Pure.
+pub(crate) fn clickhouse_fate(e: &FaucetError) -> faucet_core::io::OutcomeFate {
+    faucet_core::io::fate_of_http(e)
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
@@ -1132,10 +1139,4 @@ mod tests {
         assert!(cfg.create_table);
         assert!(!cfg.with_create_table(false).create_table);
     }
-}
-
-/// Whether a failed ClickHouse request may have been applied: a 4xx refusal is
-/// definitive; a lost answer, timeout, 5xx or cancel is not. Pure.
-pub(crate) fn clickhouse_fate(e: &FaucetError) -> faucet_core::io::OutcomeFate {
-    faucet_core::io::fate_of_http(e)
 }
