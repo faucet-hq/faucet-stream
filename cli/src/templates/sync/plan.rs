@@ -294,6 +294,19 @@ pub fn plan(origin: &Origin, remote: &[RemoteTemplate], local: &[LocalTemplate])
                 continue;
             }
         };
+        // `stable`, `previous` and `newest` follow launches and registrations;
+        // a promote of one would fail on every pull.
+        if let Some(derived) = tags.iter().find(|t| t.is_derived()) {
+            actions.push(SyncAction::Skipped {
+                name: r.stem.clone(),
+                reason: format!(
+                    "sidecar tags: '{}' is derived from launches and cannot be assigned; \
+                     use `launch:` in the sidecar instead",
+                    derived.as_str()
+                ),
+            });
+            continue;
+        }
         let launch = should_launch(origin.launch, &sidecar);
 
         let local = local_by_id.get(id.as_str()).copied();
@@ -908,6 +921,30 @@ mod tests {
             plan(&o, &[r], &[other]).actions[0],
             SyncAction::Skipped { .. }
         ));
+    }
+
+    /// A sidecar naming a derived channel is skipped with a reason, for a
+    /// new template and for an unchanged one alike, instead of planning a
+    /// promote that would fail on every pull.
+    #[test]
+    fn a_sidecar_naming_a_derived_channel_is_skipped() {
+        let o = origin("", LaunchPolicy::Follow, PrunePolicy::Keep);
+        let side = Sidecar {
+            tags: vec!["stable".into()],
+            ..Default::default()
+        };
+        let l = [local("sync", TemplateStatus::Launched, 3, BODY_A, Some(3))];
+        for local_set in [&l[..], &[]] {
+            let p = plan(&o, &[remote("sync", BODY_A, Some(side.clone()))], local_set);
+            match &p.actions[..] {
+                [SyncAction::Skipped { name, reason }] => {
+                    assert_eq!(name, "sync");
+                    assert!(reason.contains("'stable' is derived"), "{reason}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(p.mutations(), 0);
+        }
     }
 
     #[test]

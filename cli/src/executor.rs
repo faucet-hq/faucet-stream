@@ -118,10 +118,12 @@ async fn record_state_key(
     spec: &crate::config::StateStoreSpec,
     key: &str,
 ) -> CliResult<()> {
+    // A dependency failure (the owner's ledger is unreachable), not
+    // contention: `StateBusy` would read as another run holding the lease.
     hook(spec, key).await.map_err(|e| {
-        CliError::StateBusy(format!(
+        CliError::Faucet(faucet_core::FaucetError::State(format!(
             "could not record state key '{key}' for its owner ({e}); not writing state there"
-        ))
+        )))
     })
 }
 
@@ -9393,10 +9395,12 @@ matrix:
             Arc::new(|_, _| Box::pin(async { Err("ledger down".to_string()) }));
         let spec: crate::config::StateStoreSpec =
             serde_json::from_value(json!({"type": "memory"})).unwrap();
-        let err = record_state_key(&hook, &spec, "t::p::r")
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = record_state_key(&hook, &spec, "t::p::r").await.unwrap_err();
+        assert!(
+            !matches!(err, CliError::StateBusy(_)),
+            "a ledger outage is not lease contention: {err:?}"
+        );
+        let err = err.to_string();
         assert!(
             err.contains("could not record state key 't::p::r'"),
             "{err}"
