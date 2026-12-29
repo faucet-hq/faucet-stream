@@ -489,13 +489,14 @@ pub(crate) async fn referencing_foreign_keys(
 /// so a non-deferrable or restricting key whose table holds references is
 /// refused too — the `DELETE` would fail at the swap, after the whole load
 /// (#862 M-041).
-pub(crate) fn clear_statements(
+/// Refuse a foreign key whose delete action rewrites the child table (CASCADE,
+/// SET NULL, SET DEFAULT): any delete from the target, windowed or not, would
+/// change that table. RESTRICT / NO ACTION keys are not refused here: a
+/// windowed delete of rows no child references is fine.
+pub(crate) fn refuse_rewriting_references(
     target: &str,
     referencing: &[ReferencingKey],
-) -> Result<Vec<String>, FaucetError> {
-    if referencing.is_empty() {
-        return Ok(vec![format!("TRUNCATE TABLE {target}")]);
-    }
+) -> Result<(), FaucetError> {
     if let Some(k) = referencing
         .iter()
         .find(|k| matches!(k.on_delete, 'c' | 'n' | 'd'))
@@ -507,6 +508,17 @@ pub(crate) fn clear_statements(
             k.name, k.child
         )));
     }
+    Ok(())
+}
+
+pub(crate) fn clear_statements(
+    target: &str,
+    referencing: &[ReferencingKey],
+) -> Result<Vec<String>, FaucetError> {
+    if referencing.is_empty() {
+        return Ok(vec![format!("TRUNCATE TABLE {target}")]);
+    }
+    refuse_rewriting_references(target, referencing)?;
     if let Some(k) = referencing
         .iter()
         .find(|k| k.has_references && (k.on_delete == 'r' || !k.deferrable))
@@ -1379,7 +1391,13 @@ impl SqlDriver for PostgresDriver {
         let target = qualified_table_ref(self.config.schema.as_deref(), &self.config.table_name);
         let mut conn = self.acquire().await?;
         let referencing = referencing_foreign_keys(&mut conn, &target).await?;
-        clear_statements(&target, &referencing)?;
+        if self.config.scope.is_some() {
+            // A window deletes only its own rows: RESTRICT / NO ACTION keys are
+            // fine; only keys that rewrite the child are refused.
+            refuse_rewriting_references(&target, &referencing)?;
+        } else {
+            clear_statements(&target, &referencing)?;
+        }
         sqlx::query(&format!(
             "CREATE TABLE {staging} (LIKE {target} INCLUDING DEFAULTS INCLUDING GENERATED)"
         ))
@@ -1476,7 +1494,10 @@ impl SqlDriver for PostgresDriver {
                 }
                 // The windowed delete cascades through a foreign key as the
                 // full clear would: refuse the same references (R57).
-                clear_statements(&target, &referencing_foreign_keys(&mut tx, &target).await?)?;
+                refuse_rewriting_references(
+                    &target,
+                    &referencing_foreign_keys(&mut tx, &target).await?,
+                )?;
                 vec![format!("DELETE FROM {target} WHERE {pred}")]
             }
             None => clear_statements(&target, &referencing_foreign_keys(&mut tx, &target).await?)?,
