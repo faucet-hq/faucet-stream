@@ -841,3 +841,32 @@ fn reload_detects_a_replacement_with_the_same_mtime() {
     );
     assert_eq!(read().unwrap(), vec![json!({"label": "replacement"})]);
 }
+
+/// A reloadable reference file that disappears fails the page, naming the
+/// relation, rather than running the query against a stale copy silently.
+#[test]
+fn a_vanished_reloadable_relation_fails_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.csv");
+    std::fs::write(&path, "id,label\n1,one\n").unwrap();
+    let s = stage(SqlTransformConfig {
+        query: "SELECT b.id, l.label FROM batch b LEFT JOIN labels l ON b.id = l.id".into(),
+        relations: vec![RelationSpec {
+            name: "labels".into(),
+            source: RelationSource::Csv {
+                path: path.display().to_string(),
+                has_header: true,
+            },
+            reload_on_change: true,
+        }],
+        memory_limit: None,
+        threads: Some(1),
+    });
+    let out = apply_stages_to_page(vec![json!({"id": 1})], std::slice::from_ref(&s)).unwrap();
+    assert_eq!(out, vec![json!({"id": 1, "label": "one"})]);
+    std::fs::remove_file(&path).unwrap();
+    let err = apply_stages_to_page(vec![json!({"id": 1})], std::slice::from_ref(&s))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("reload 'labels'"), "{err}");
+}

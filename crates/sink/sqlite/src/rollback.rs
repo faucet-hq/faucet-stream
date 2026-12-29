@@ -1210,10 +1210,10 @@ fn key_origins(text: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn key_origins_are_the_values_that_journal_as_the_text() {
-        use serde_json::json;
         assert_eq!(key_origins("true"), vec![json!("true"), json!(true)]);
         assert_eq!(key_origins("7"), vec![json!("7"), json!(7), json!(7.0)]);
         assert_eq!(key_origins("7.5"), vec![json!("7.5"), json!(7.5)]);
@@ -1245,6 +1245,179 @@ mod tests {
                 .projection
                 .contains("CASE WHEN typeof(t.`id`) = 'real' THEN t.`id` END")
         );
+    }
+
+    async fn memory() -> sqlx::SqliteConnection {
+        use sqlx::Connection;
+        sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite")
+    }
+
+    async fn run(conn: &mut sqlx::SqliteConnection, sql: &str) {
+        sqlx::query(sql).execute(&mut *conn).await.expect(sql);
+    }
+
+    fn tuple(pairs: &[(&str, Value)]) -> faucet_core::write_mode::KeyTuple {
+        faucet_core::write_mode::KeyTuple(
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), value.clone()))
+                .collect(),
+        )
+    }
+
+    fn err_text<T>(result: Result<T, FaucetError>) -> String {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_unique_index_of_another_width_falls_back_to_the_integer_primary_key() {
+        let mut conn = memory().await;
+        run(
+            &mut conn,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, UNIQUE (a, b))",
+        )
+        .await;
+        let keys = JournalKeys::load(&mut conn, "t", &["id".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(keys.0.len(), 1);
+        assert_eq!(keys.0[0].collation, "BINARY");
+        assert_eq!(keys.0[0].affinity, "INTEGER");
+    }
+
+    #[tokio::test]
+    async fn unique_indexes_with_different_collations_are_refused() {
+        let mut conn = memory().await;
+        run(&mut conn, "CREATE TABLE t (name TEXT)").await;
+        run(
+            &mut conn,
+            "CREATE UNIQUE INDEX a ON t (name COLLATE NOCASE)",
+        )
+        .await;
+        run(&mut conn, "CREATE UNIQUE INDEX b ON t (name)").await;
+        let err = err_text(JournalKeys::load(&mut conn, "t", &["name".to_string()]).await);
+        assert!(err.contains("different collations"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_key_without_a_unique_index_is_refused() {
+        let mut conn = memory().await;
+        run(&mut conn, "CREATE TABLE t (name TEXT, other TEXT)").await;
+        let err = err_text(JournalKeys::load(&mut conn, "t", &["name".to_string()]).await);
+        assert!(err.contains("unambiguous unique key"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_nocase_key_holding_nul_is_refused() {
+        let mut conn = memory().await;
+        run(&mut conn, "CREATE TABLE t (name TEXT)").await;
+        run(
+            &mut conn,
+            "CREATE UNIQUE INDEX a ON t (name COLLATE NOCASE)",
+        )
+        .await;
+        let keys = JournalKeys::load(&mut conn, "t", &["name".to_string()])
+            .await
+            .unwrap();
+        keys.stage(&mut conn).await.unwrap();
+        let err = err_text(
+            keys.normalize(&mut conn, &[tuple(&[("name", json!("a\u{0}b"))])])
+                .await,
+        );
+        assert!(err.contains("NOCASE key contains a NUL"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_comparison_matching_two_rows_is_refused() {
+        let mut conn = memory().await;
+        run(&mut conn, "CREATE TABLE t (name TEXT, v TEXT)").await;
+        run(&mut conn, "INSERT INTO t VALUES ('A', '1'), ('a', '2')").await;
+        let keys = JournalKeys(vec![KeyColumn {
+            name: "name".into(),
+            affinity: "TEXT",
+            collation: "NOCASE".into(),
+        }]);
+        let image = BeforeImage::new(vec!["name".into(), "v".into()]);
+        let err = err_text(
+            keys.before_images(
+                &mut conn,
+                "t",
+                &image,
+                &[tuple(&[("name", json!("a"))])],
+                false,
+            )
+            .await,
+        );
+        assert!(err.contains("matched multiple destination rows"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_blob_key_value_is_not_a_normalized_key() {
+        let mut conn = memory().await;
+        let row = sqlx::query("SELECT x'00ff'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        let err = err_text(read_key_value(&row, 0));
+        assert!(err.contains("unsupported normalized key type"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_typed_journal_version_is_refused() {
+        let key = serde_json::json!(["sqlite-v9", "sig", "{}"]).to_string();
+        let err = err_text(journal_entry(&key, None));
+        assert!(err.contains("unknown typed journal version"), "{err}");
+        let err = err_text(journal_entry("[1, 2", None));
+        assert!(err.contains("invalid typed journal format"), "{err}");
+    }
+
+    #[test]
+    fn a_journal_from_another_key_layout_is_refused() {
+        check_signature(None, "now").unwrap();
+        check_signature(Some("now"), "now").unwrap();
+        let err = err_text(check_signature(Some("then"), "now"));
+        assert!(err.contains("differ from the run journal"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn typed_and_legacy_keys_are_checked_before_they_are_used() {
+        let mut conn = memory().await;
+        let one = JournalKeys(vec![KeyColumn {
+            name: "id".into(),
+            affinity: "BLOB",
+            collation: "BINARY".into(),
+        }]);
+        let key = vec!["id".to_string()];
+
+        let typed = JournalEntry::decode(r#"{"id":true}"#, None).unwrap();
+        let err = err_text(resolved_keys(&mut conn, &one, &key, true, &typed, true).await);
+        assert!(err.contains("invalid typed key"), "{err}");
+
+        let json_text = JournalEntry::decode(r#"{"id":"[1]"}"#, None).unwrap();
+        let err = err_text(resolved_keys(&mut conn, &one, &key, false, &json_text, true).await);
+        assert!(err.contains("ambiguous legacy JSON key"), "{err}");
+
+        let wide: Vec<String> = (0..6).map(|i| format!("k{i}")).collect();
+        let layout = JournalKeys(
+            wide.iter()
+                .map(|name| KeyColumn {
+                    name: name.clone(),
+                    affinity: "BLOB",
+                    collation: "BINARY".into(),
+                })
+                .collect(),
+        );
+        let raw =
+            serde_json::Value::Object(wide.iter().map(|name| (name.clone(), json!("7"))).collect())
+                .to_string();
+        let many = JournalEntry::decode(&raw, None).unwrap();
+        let err = err_text(resolved_keys(&mut conn, &layout, &wide, false, &many, false).await);
+        assert!(err.contains("too many legacy key interpretations"), "{err}");
     }
 
     #[test]

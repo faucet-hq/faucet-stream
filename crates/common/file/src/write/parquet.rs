@@ -1035,6 +1035,27 @@ mod tests {
     }
 
     #[test]
+    fn every_integer_width_is_checked_against_the_float_precision() {
+        use arrow::array::{Float64Array, Int16Array, UInt16Array, UInt32Array};
+        assert_eq!(float_precision(&DataType::Float16), Some(11));
+        assert_eq!(float_precision(&DataType::Utf8), None);
+        // 2049 needs 12 significant bits: exact in f32, not in a half float.
+        assert!(inexact_integer_array(&Int16Array::from(vec![2049]), 11));
+        assert!(!inexact_integer_array(&Int16Array::from(vec![2048]), 11));
+        assert!(inexact_integer_array(&UInt16Array::from(vec![2049]), 11));
+        assert!(!inexact_integer_array(&UInt16Array::from(vec![2049]), 24));
+        assert!(inexact_integer_array(
+            &UInt32Array::from(vec![16_777_217]),
+            24
+        ));
+        assert!(!inexact_integer_array(
+            &UInt32Array::from(vec![16_777_216]),
+            24
+        ));
+        assert!(!inexact_integer_array(&Float64Array::from(vec![0.5]), 11));
+    }
+
+    #[test]
     fn batch_for_refuses_a_large_unsigned_integer_into_a_float_column() {
         let mut state = ParquetState::new();
         state.schema = Some(nullable(&Schema::new(vec![Field::new(

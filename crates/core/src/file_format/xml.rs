@@ -748,6 +748,16 @@ mod tests {
     }
 
     #[test]
+    fn references_and_cdata_outside_the_root_are_refused() {
+        for xml in ["<a/>&amp;", "&amp;<a/>", "<a/><![CDATA[x]]>"] {
+            let err = decode(xml.as_bytes(), "").unwrap_err().to_string();
+            assert!(err.contains("outside the document element"), "{xml}: {err}");
+        }
+        let err = decode(b"<a/><!DOCTYPE a>", "").unwrap_err().to_string();
+        assert!(err.contains("document type must occur once"), "{err}");
+    }
+
+    #[test]
     fn custom_selection_validates_input_after_a_match() {
         for xml in [
             "<rows><row id='1'/>",

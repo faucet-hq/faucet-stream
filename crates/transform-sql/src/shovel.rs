@@ -400,6 +400,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_structs_are_encoded_at_any_depth() {
+        let empty = || DataType::Struct(Vec::<Field>::new().into());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "nested",
+                DataType::Struct(vec![Field::new("inner", empty(), true)].into()),
+                true,
+            ),
+            Field::new(
+                "large",
+                DataType::LargeList(Arc::new(Field::new("item", empty(), true))),
+                true,
+            ),
+            Field::new(
+                "plain",
+                DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into()),
+                true,
+            ),
+        ]));
+        let encoded = encode_empty_structs(schema.clone());
+        let DataType::Struct(nested) = encoded.field(0).data_type() else {
+            panic!("nested stays a struct");
+        };
+        assert!(matches!(nested[0].data_type(), DataType::Map(..)));
+        let DataType::LargeList(item) = encoded.field(1).data_type() else {
+            panic!("large stays a large list");
+        };
+        assert!(matches!(item.data_type(), DataType::Map(..)));
+        assert_eq!(encoded.field(2), schema.field(2));
+
+        let untouched = Arc::new(Schema::new(vec![Field::new(
+            "plain",
+            DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into()),
+            true,
+        )]));
+        assert!(Arc::ptr_eq(
+            &encode_empty_structs(untouched.clone()),
+            &untouched
+        ));
+    }
+
+    #[test]
     fn strip_absent_fields_cleans_nested_rows() {
         let mut rows = vec![serde_json::json!({
             "__faucet_absent": "a",

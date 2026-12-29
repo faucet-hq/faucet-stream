@@ -4919,6 +4919,42 @@ mod graph_safety_tests {
         }
     }
 
+    /// One join waiting on another (its build side shares an upstream with the
+    /// other's probe side) is fine when the dependency runs one way only.
+    #[test]
+    fn validate_accepts_a_one_way_join_dependency() {
+        let join = || JoinNode {
+            config: JoinConfig {
+                mode: JoinMode::Inner,
+                build_key: "i".into(),
+                probe_key: "i".into(),
+                ..Default::default()
+            },
+            build_edge: "b".into(),
+            probe_edge: "p".into(),
+        };
+        let (left, _) = CollectSink::new();
+        let (right, _) = CollectSink::new();
+        let built = Topology::builder()
+            .source("sa", VecSource::boxed(recs(2)))
+            .source("sb", VecSource::boxed(recs(2)))
+            .source("sc", VecSource::boxed(recs(2)))
+            .tee("ta", 1, Some(2))
+            .join("ja", join())
+            .join("jb", join())
+            .sink("left", Box::new(left))
+            .sink("right", Box::new(right))
+            .edge("sa", "ta")
+            .labelled_edge("ta", "ja", "b")
+            .labelled_edge("sb", "ja", "p")
+            .labelled_edge("sc", "jb", "b")
+            .labelled_edge("ta", "jb", "p")
+            .edge("ja", "left")
+            .edge("jb", "right")
+            .build();
+        assert!(built.is_ok(), "{:?}", built.err());
+    }
+
     #[tokio::test]
     async fn dropping_the_run_future_aborts_its_node_tasks() {
         struct Wedged {

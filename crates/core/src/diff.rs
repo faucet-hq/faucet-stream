@@ -803,6 +803,21 @@ mod tests {
     }
 
     #[test]
+    fn numeric_strings_compare_as_numbers_under_a_float_tolerance() {
+        let norm = Normalizer {
+            numeric_strings: true,
+            float_tolerance: 0.01,
+            ..Default::default()
+        };
+        assert_eq!(norm.canonical(Some(&json!("7"))), "n7");
+        assert_eq!(
+            norm.canonical(Some(&json!(" 7 "))),
+            norm.canonical(Some(&json!(7)))
+        );
+        assert_eq!(norm.canonical(Some(&json!("seven"))), "sseven");
+    }
+
+    #[test]
     fn exact_decimal_text_preserves_value_and_key_precision() {
         let norm = Normalizer {
             numeric_strings: true,

@@ -833,6 +833,42 @@ mod tests {
         );
     }
 
+    /// A required contract field the destination has is kept by `ignore`, so
+    /// the contract does not block the pass.
+    #[cfg(feature = "contract")]
+    #[tokio::test]
+    async fn ignore_accepts_a_required_contract_field_the_destination_has() {
+        struct Destination;
+        #[async_trait::async_trait]
+        impl Sink for Destination {
+            async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+                Ok(records.len())
+            }
+
+            async fn current_schema(&self) -> Result<Option<Value>, FaucetError> {
+                Ok(Some(json!({"type": "object", "properties": {
+                    "id": {"type": "integer"}, "name": {"type": "string"}
+                }})))
+            }
+        }
+        assert_eq!(Destination.write_batch(&[json!({})]).await.unwrap(), 1);
+        let spec = serde_json::from_value(json!({
+            "version": "1", "fields": [{"name": "name", "type": "string", "required": true}]
+        }))
+        .unwrap();
+        let contract = Arc::new(crate::contract::CompiledContract::compile(&spec).unwrap());
+        let out = crate::governance::Governance::new()
+            .with_schema_drift(policy(crate::drift::OnDrift::Ignore))
+            .with_contract(contract)
+            .govern(
+                vec![json!({"id": 1, "name": "record", "junk": true})],
+                &Destination,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.page.records(), &[json!({"id": 1, "name": "record"})]);
+    }
+
     #[tokio::test]
     async fn ignore_keeps_a_case_variant_of_a_column() {
         let dest = json!({"type": "object", "properties": {

@@ -2860,4 +2860,75 @@ mod list_export_tests {
         assert_eq!(r.written, vec!["o::a"]);
         assert!(r.error.unwrap().contains("deleting stale 'o::stuck'"));
     }
+
+    /// A store that does not implement conditional deletion says so, rather
+    /// than deleting unconditionally.
+    #[tokio::test]
+    async fn the_default_conditional_delete_is_refused() {
+        struct Plain;
+        #[async_trait]
+        impl StateStore for Plain {
+            async fn get(&self, _: &str) -> Result<Option<Value>, FaucetError> {
+                Ok(Some(json!(1)))
+            }
+            async fn put(&self, _: &str, _: &Value) -> Result<(), FaucetError> {
+                Ok(())
+            }
+            async fn delete(&self, _: &str) -> Result<(), FaucetError> {
+                Ok(())
+            }
+        }
+        assert_eq!(Plain.get("k").await.unwrap(), Some(json!(1)));
+        Plain.put("k", &json!(1)).await.unwrap();
+        Plain.delete("k").await.unwrap();
+        assert!(!Plain.supports_compare_and_delete());
+        let err = Plain.compare_and_delete("k", &json!(1)).await.unwrap_err();
+        assert!(err.to_string().contains("conditional deletion"), "{err}");
+    }
+
+    /// A probe whose readback differs from what it wrote fails, after its
+    /// sentinel is cleaned up.
+    #[tokio::test]
+    async fn a_probe_readback_that_differs_fails() {
+        struct Lossy(std::sync::Mutex<Vec<String>>);
+        #[async_trait]
+        impl StateStore for Lossy {
+            async fn get(&self, _: &str) -> Result<Option<Value>, FaucetError> {
+                Ok(Some(json!({"faucet_doctor": false})))
+            }
+            async fn put(&self, _: &str, _: &Value) -> Result<(), FaucetError> {
+                Ok(())
+            }
+            async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+                self.0.lock().unwrap().push(key.to_string());
+                Ok(())
+            }
+        }
+        let store = Lossy(Default::default());
+        let err = probe_state_roundtrip(&store).await.unwrap_err();
+        assert!(err.to_string().contains("sentinel readback"), "{err}");
+        let deleted = store.0.lock().unwrap().clone();
+        assert_eq!(deleted.len(), 1);
+        assert!(deleted[0].starts_with(DOCTOR_SENTINEL_KEY));
+    }
+
+    /// A state file that cannot be removed (here: a directory in its place)
+    /// fails the delete instead of reporting it done.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_state_file_that_cannot_be_removed_fails_the_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStateStore::new(dir.path());
+        store.put("p::a", &json!(1)).await.unwrap();
+        let path = store.path_for("p::a");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inner"), b"x").unwrap();
+        let err = store.delete("p::a").await.unwrap_err();
+        assert!(
+            err.to_string().contains("failed to delete state file"),
+            "{err}"
+        );
+        assert!(path.is_dir());
+    }
 }

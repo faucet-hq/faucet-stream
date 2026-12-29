@@ -246,6 +246,24 @@ mod tests {
     }
 
     #[test]
+    fn a_page_cancelled_before_it_starts_runs_nothing() {
+        let token = faucet_core::CancellationToken::new();
+        check_cancel(None).unwrap();
+        check_cancel(Some(&token)).unwrap();
+        token.cancel();
+        assert!(matches!(
+            check_cancel(Some(&token)),
+            Err(FaucetError::Cancelled { operation }) if operation == "wasm transform page"
+        ));
+        let (transform, _file) = build(&identity_wat(), |_| {});
+        let engine = transform.engine.lock().unwrap();
+        assert!(matches!(
+            engine.new_page_instance(Some(&token)),
+            Err(FaucetError::Cancelled { .. })
+        ));
+    }
+
+    #[test]
     fn emitted_and_passthrough_records_share_the_page_output_bound() {
         let records = vec![json!({"id":1}), json!({"id":2})];
         let bytes = serde_json::to_vec(&records[0]).unwrap().len();

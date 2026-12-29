@@ -292,3 +292,46 @@ async fn compare_and_put_handles_values_containing_nul() {
     assert!(store.compare_and_delete("k", &reordered).await.unwrap());
     assert!(store.get("k").await.unwrap().is_none());
 }
+
+/// A NUL-holding expectation for a key that is gone compares false, a value
+/// the column cannot decode and a missing table are typed state errors.
+#[tokio::test(flavor = "multi_thread")]
+async fn guarded_deletes_and_broken_tables_surface_as_state_errors() {
+    let (_container, url) = start_postgres().await;
+    let pool = sqlx::PgPool::connect(&url).await.expect("pool connect");
+    let store = PostgresStateStore::from_pool(pool.clone(), "broken_state").expect("from_pool");
+    store.ensure_table().await.expect("ensure_table");
+    assert!(
+        !store
+            .compare_and_delete("gone", &json!({"cursor": "a\u{0}b"}))
+            .await
+            .unwrap()
+    );
+
+    store.put("k", &json!({"n": 1})).await.unwrap();
+    sqlx::query("ALTER TABLE broken_state ALTER COLUMN value TYPE text USING value::text")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let err = store.get("k").await.unwrap_err().to_string();
+    assert!(
+        err.contains("failed to decode JSONB column for key 'k'"),
+        "{err}"
+    );
+
+    sqlx::query("DROP TABLE broken_state")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let err = store.get("k").await.unwrap_err().to_string();
+    assert!(err.contains("Postgres SELECT for key 'k' failed"), "{err}");
+    let err = store
+        .compare_and_delete("k", &json!({"n": 1}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Postgres compare-and-delete for key 'k' failed"),
+        "{err}"
+    );
+}

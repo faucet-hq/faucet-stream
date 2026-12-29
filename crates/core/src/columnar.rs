@@ -1048,6 +1048,37 @@ mod tests {
     }
 
     #[test]
+    fn maps_without_integer_values_are_not_walked() {
+        use arrow::datatypes::Fields;
+        let text_entries = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", DataType::Utf8, true),
+            ])),
+            false,
+        ));
+        // A map whose entries are not a struct holds no integer values.
+        let odd_entries = Arc::new(Field::new("entries", DataType::Int64, false));
+        let schema = Schema::new(vec![Field::new(
+            "s",
+            DataType::Struct(Fields::from(vec![
+                Field::new("n", DataType::Int64, true),
+                Field::new("text", DataType::Map(text_entries, false), true),
+                Field::new("odd", DataType::Map(odd_entries, false), true),
+            ])),
+            true,
+        )]);
+        check_integral(
+            &[json!({"s": {"n": 1, "text": {"a": 1.5}, "odd": {"a": 2.5}}})],
+            &schema,
+        )
+        .unwrap();
+        let err = check_integral(&[json!({"s": {"n": 1.5}})], &schema).unwrap_err();
+        assert!(err.to_string().contains("'s.n'"), "{err}");
+    }
+
+    #[test]
     fn round_trip_scalars_nulls_nested() {
         let recs = vec![
             json!({"id": 1, "name": "a", "score": 1.5, "ok": true, "tags": ["x", "y"]}),
