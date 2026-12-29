@@ -1415,6 +1415,25 @@ impl SqlDriver for PostgresDriver {
             .begin()
             .await
             .map_err(|e| FaucetError::Sink(format!("postgres overwrite: begin swap: {e}")))?;
+        // `ADD FOREIGN KEY` needs this lock on the referenced table, so it
+        // queues behind the swap instead of landing between the reference
+        // check below and the DELETE (R57). Bounded so a long reader cannot
+        // hold the swap forever.
+        let wait_ms = self.config.write_timeout_secs.saturating_mul(1000);
+        if wait_ms > 0 {
+            sqlx::query(&format!("SET LOCAL lock_timeout = {wait_ms}"))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| FaucetError::Sink(format!("postgres overwrite: lock timeout: {e}")))?;
+        }
+        sqlx::query(&format!("LOCK TABLE {target} IN SHARE ROW EXCLUSIVE MODE"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                FaucetError::Sink(format!(
+                    "postgres overwrite: could not lock {target} for the swap: {e}"
+                ))
+            })?;
         // A scope replaces only the matching rows, and only in-scope staged
         // rows may land: a row outside the window would duplicate one the
         // delete never touched (#789 SQL-51).
@@ -1437,6 +1456,9 @@ impl SqlDriver for PostgresDriver {
                          scope ({pred}); nothing was replaced. Filter the source to the window"
                     )));
                 }
+                // The windowed delete cascades through a foreign key as the
+                // full clear would: refuse the same references (R57).
+                clear_statements(&target, &referencing_foreign_keys(&mut tx, &target).await?)?;
                 vec![format!("DELETE FROM {target} WHERE {pred}")]
             }
             None => clear_statements(&target, &referencing_foreign_keys(&mut tx, &target).await?)?,

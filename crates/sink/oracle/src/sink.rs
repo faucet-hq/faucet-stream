@@ -1178,7 +1178,12 @@ impl StagingDriver for OracleDriver {
                 }
                 Ok(())
             })?;
-            exec(&conn, &drop_table_sql(&i.staging_quoted), "drop staging")
+            // The swap committed: a failed scratch drop must not fail the run
+            // (a retry would redo a finished overwrite). The next begin drops it.
+            if let Err(e) = exec(&conn, &drop_table_sql(&i.staging_quoted), "drop staging") {
+                faucet_common_sql::note_scratch_left("oracle", &i.staging_quoted, &e);
+            }
+            Ok(())
         })
         .await
     }

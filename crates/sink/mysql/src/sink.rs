@@ -1878,10 +1878,13 @@ impl SqlDriver for MysqlDriver {
                 &self.staging_table_name(),
             )
             .await?;
-            sqlx::query(&format!("DROP TABLE IF EXISTS {staging}"))
+            // The rows are replaced: a failed scratch drop must not fail the run.
+            if let Err(e) = sqlx::query(&format!("DROP TABLE IF EXISTS {staging}"))
                 .execute(&mut *conn)
                 .await
-                .map_err(|e| FaucetError::Sink(format!("mysql overwrite: drop staging: {e}")))?;
+            {
+                faucet_common_sql::note_scratch_left("mysql", &staging, &e);
+            }
             return Ok(());
         }
         // `rollback.keep_previous`: the replaced table is kept as
@@ -1903,16 +1906,25 @@ impl SqlDriver for MysqlDriver {
             .map_err(|e| FaucetError::Sink(format!("mysql overwrite swap (RENAME) failed: {e}")))?;
             return Ok(());
         }
+        // A leftover from an earlier committed swap whose drop failed would
+        // make the RENAME fail ("table exists"); clear it first.
+        sqlx::query(&format!("DROP TABLE IF EXISTS {old}"))
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| FaucetError::Sink(format!("mysql overwrite: drop leftover old: {e}")))?;
         sqlx::query(&format!(
             "RENAME TABLE {target} TO {old}, {staging} TO {target}"
         ))
         .execute(&mut *conn)
         .await
         .map_err(|e| FaucetError::Sink(format!("mysql overwrite swap (RENAME) failed: {e}")))?;
-        sqlx::query(&format!("DROP TABLE IF EXISTS {old}"))
+        // The swap committed: a failed drop must not fail the run.
+        if let Err(e) = sqlx::query(&format!("DROP TABLE IF EXISTS {old}"))
             .execute(&mut *conn)
             .await
-            .map_err(|e| FaucetError::Sink(format!("mysql overwrite: drop old table: {e}")))?;
+        {
+            faucet_common_sql::note_scratch_left("mysql", &old, &e);
+        }
         Ok(())
     }
 

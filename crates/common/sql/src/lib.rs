@@ -63,7 +63,7 @@ pub use engine::{
 pub use mapping::{ColumnIndex, ColumnMatching, MapError, MatchedRow, TableColumn};
 pub use overwrite::{
     bounded_staging_base, bounded_staging_table, bounded_table_name,
-    missing_overwrite_staging_error, referenced_overwrite_error,
+    missing_overwrite_staging_error, note_scratch_left, referenced_overwrite_error,
 };
 pub use statement::{Param, Statement, StatementKind};
 pub use temporal::{NaiveTemporal, naive_temporal, naive_temporal_text};

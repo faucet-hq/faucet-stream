@@ -621,6 +621,20 @@ impl SqliteDriver {
     /// Tables (other than the target and its own staging/previous copies) whose
     /// foreign keys reference the target.
     async fn referencing_tables(&self) -> Result<Vec<String>, FaucetError> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(sink_err("sqlite overwrite: read foreign keys"))?;
+        self.referencing_tables_on(&mut conn).await
+    }
+
+    /// [`referencing_tables`](Self::referencing_tables) on `conn`, so the swap
+    /// can recheck inside its own write transaction (R57).
+    async fn referencing_tables_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<String>, FaucetError> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT m.name FROM sqlite_master m, pragma_foreign_key_list(m.name) f \
              WHERE m.type = 'table' AND f.\"table\" = ? COLLATE NOCASE AND m.name <> ? \
@@ -628,7 +642,7 @@ impl SqliteDriver {
         )
         .bind(&self.config.table_name)
         .bind(&self.config.table_name)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| FaucetError::Sink(format!("sqlite overwrite: read foreign keys: {e}")))?;
         let staging = self.staging_table();
@@ -899,6 +913,18 @@ impl SqlDriver for SqliteDriver {
             .begin_with(BEGIN_WRITE)
             .await
             .map_err(sink_err("sqlite overwrite: begin swap"))?;
+        // A table may have started referencing the target since staging was
+        // created; with the write lock held no DDL can race this check, so
+        // refuse before the DELETE can cascade into it (R57).
+        let referencing = self.referencing_tables_on(&mut tx).await?;
+        if !referencing.is_empty() {
+            return Err(faucet_common_sql::referenced_overwrite_error(
+                "sqlite",
+                &self.config.table_name,
+                &referencing,
+                false,
+            ));
+        }
         // `rollback.keep_previous`: snapshot the rows about to be replaced, in
         // the same transaction, so a rollback can swap them back (#706).
         if self.config.write.keeps_previous() {
