@@ -118,15 +118,54 @@ impl MysqlSource {
         start: &Value,
         sharded: bool,
     ) -> Result<(String, Vec<Value>), FaucetError> {
-        let (query, _) = bind_bookmark(&self.config.query, context, start);
+        let (query, probe_binds) = bind_bookmark(&self.config.query, context, start, false);
         let inner = self.shard_wrap_if(query, sharded);
         let bound = self.cursor_bound(&inner, column, start).await?;
-        let (query, mut binds) = bind_bookmark(&self.config.query, context, &bound);
+        // A binary cursor's bookmark is the base64 text the read emitted; it
+        // compares as the decoded bytes (R364), not as that text.
+        let binary = self
+            .is_binary_cursor(&inner, &probe_binds, column, &bound)
+            .await?;
+        let (query, mut binds) = bind_bookmark(&self.config.query, context, &bound, binary);
         binds.push(bound);
         Ok((
-            cursor_filter(&self.shard_wrap_if(query, sharded), column),
+            cursor_filter(&self.shard_wrap_if(query, sharded), column, binary),
             binds,
         ))
+    }
+
+    /// Whether `column` is a real binary column (not a `_bin`-collated text
+    /// one): only a string bookmark can be a base64-encoded byte cursor.
+    async fn is_binary_cursor(
+        &self,
+        inner: &str,
+        binds: &[Value],
+        column: &str,
+        bookmark: &Value,
+    ) -> Result<bool, FaucetError> {
+        use sqlx::{Column as _, Executor as _, TypeInfo as _};
+        if !bookmark.is_string() {
+            return Ok(false);
+        }
+        let described =
+            self.calls
+                .call_once(
+                    "describe",
+                    self.timed(self.config.read_timeout_secs, async {
+                        (&self.pool).describe(inner).await.map_err(|e| {
+                            FaucetError::Source(format!("mysql: describe failed: {e}"))
+                        })
+                    }),
+                )
+                .await?;
+        let flagged = described.columns().iter().any(|c| {
+            c.name().eq_ignore_ascii_case(column) && BINARY_FLAGGED.contains(&c.type_info().name())
+        });
+        if !flagged {
+            return Ok(false);
+        }
+        let text = self.text_columns(inner, binds).await?;
+        Ok(!text.iter().any(|t| t.eq_ignore_ascii_case(column)))
     }
 
     /// The value `column` is compared with: `start`, or for a FLOAT column
@@ -690,10 +729,17 @@ fn bind_bookmark(
     query: &str,
     context: &std::collections::HashMap<String, Value>,
     start: &Value,
+    binary: bool,
 ) -> (String, Vec<Value>) {
     let mut context = context.clone();
     context.insert(BOOKMARK_KEY.into(), start.clone());
-    let query = replace_bookmark_token(query, &format!("{{{BOOKMARK_KEY}}}"));
+    let marker = format!("{{{BOOKMARK_KEY}}}");
+    let with = if binary {
+        format!("FROM_BASE64({marker})")
+    } else {
+        marker
+    };
+    let query = replace_bookmark_token(query, &with);
     faucet_core::util::substitute_context_bind_params(&query, &context, 1, |_| "?".to_string())
 }
 
@@ -737,9 +783,10 @@ fn replace_bookmark_token(query: &str, with: &str) -> String {
 }
 
 /// `inner` filtered to `column >= ?`.
-fn cursor_filter(inner: &str, column: &str) -> String {
+fn cursor_filter(inner: &str, column: &str, binary: bool) -> String {
+    let bound = if binary { "FROM_BASE64(?)" } else { "?" };
     format!(
-        "SELECT * FROM ({inner}) AS q WHERE q.{c} >= ?",
+        "SELECT * FROM ({inner}) AS q WHERE q.{c} >= {bound}",
         c = quote_ident_mysql(column)
     )
 }
@@ -1872,11 +1919,19 @@ mod tests {
             "SELECT * FROM t WHERE ts >= @bookmark AND a = {p}",
             &ctx,
             &serde_json::json!(5),
+            false,
         );
         assert_eq!(q, "SELECT * FROM t WHERE ts >= ? AND a = ?");
+        let (q, _) = bind_bookmark(
+            "SELECT * FROM t WHERE k >= @bookmark",
+            &ctx,
+            &serde_json::json!("AQI="),
+            true,
+        );
+        assert_eq!(q, "SELECT * FROM t WHERE k >= FROM_BASE64(?)");
         assert_eq!(binds, vec![serde_json::json!(5), serde_json::json!("x")]);
         assert_eq!(
-            cursor_order(&cursor_filter("SELECT 1", "ts"), "ts"),
+            cursor_order(&cursor_filter("SELECT 1", "ts", false), "ts"),
             "SELECT * FROM (SELECT 1) AS q WHERE q.`ts` >= ? ORDER BY q.`ts`"
         );
     }
