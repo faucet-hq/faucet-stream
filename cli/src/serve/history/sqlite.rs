@@ -483,22 +483,39 @@ mod shard_tests {
                     expected.push(key.clone());
                 }
             }
-            let mut batched = h.leases_lost(&keys).await.unwrap();
+            let lease_keys: Vec<_> = keys
+                .iter()
+                .map(|k| crate::serve::history::LeaseKey::unclaimed(k.clone()))
+                .collect();
+            let mut batched: Vec<String> = h
+                .leases_lost(&lease_keys)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|l| l.key)
+                .collect();
             batched.sort();
             expected.sort();
             assert_eq!(batched, expected, "instance {}", h.instance_id);
             assert!(!expected.is_empty());
         }
         assert!(a.leases_lost(&[]).await.unwrap().is_empty());
-        let only_shards = a.leases_lost(&["sharded::1".to_string()]).await.unwrap();
-        assert_eq!(only_shards, vec!["sharded::1".to_string()]);
-        let many: Vec<String> = (0..950)
+        let only_shards = a
+            .leases_lost(&[crate::serve::history::LeaseKey::unclaimed("sharded::1")])
+            .await
+            .unwrap();
+        assert_eq!(
+            only_shards,
+            vec![crate::serve::history::LeaseKey::unclaimed("sharded::1")]
+        );
+        let many: Vec<_> = (0..950)
             .map(|i| format!("r{i}"))
             .chain(["theirs".to_string()])
+            .map(crate::serve::history::LeaseKey::unclaimed)
             .collect();
         assert_eq!(
             a.leases_lost(&many).await.unwrap(),
-            vec!["theirs".to_string()]
+            vec![crate::serve::history::LeaseKey::unclaimed("theirs")]
         );
     }
 
@@ -676,16 +693,26 @@ mod shard_tests {
 
         // B does not own it → cannot finalize.
         assert!(
-            !b.finalize_shard("run1", "0", crate::serve::history::ShardOutcome::Completed)
-                .await
-                .unwrap(),
+            !b.finalize_shard(
+                "run1",
+                "0",
+                crate::serve::history::ShardOutcome::Completed,
+                crate::serve::history::Fence::Claimed(&claimed[0].claim),
+            )
+            .await
+            .unwrap(),
             "a non-owner must not finalize the shard"
         );
         // A owns it → finalize succeeds.
         assert!(
-            a.finalize_shard("run1", "0", crate::serve::history::ShardOutcome::Completed)
-                .await
-                .unwrap()
+            a.finalize_shard(
+                "run1",
+                "0",
+                crate::serve::history::ShardOutcome::Completed,
+                crate::serve::history::Fence::Claimed(&claimed[0].claim),
+            )
+            .await
+            .unwrap()
         );
 
         let p = a.shard_progress("run1").await.unwrap();
@@ -702,9 +729,18 @@ mod shard_tests {
         let h = backend(&url, "inst-a", Duration::ZERO).await;
         seed_run(&h, "run1").await;
         h.insert_shards("run1", &[shard("0", 1)]).await.unwrap();
-        h.claim_shards(10, &crate::serve::pools::default_only())
-            .await
-            .unwrap();
+        // The shard actually starts each time (`start_shard`): a claim that
+        // never started is requeued without an attempt (#1168), so only a
+        // shard that ran counts toward the poison cap.
+        let claim_and_start = async || {
+            let claimed = h
+                .claim_shards(10, &crate::serve::pools::default_only())
+                .await
+                .unwrap();
+            let fence = crate::serve::history::Fence::Claimed(&claimed[0].claim);
+            assert!(h.start_shard("run1", "0", fence).await.unwrap());
+        };
+        claim_and_start().await;
 
         // First reclaim: attempt 0 < 2 → requeued back to pending.
         let r1 = h.reclaim_shards(2).await.unwrap();
@@ -713,17 +749,33 @@ mod shard_tests {
         assert_eq!(h.shard_progress("run1").await.unwrap().pending, 1);
 
         // Re-claim and reclaim until the attempt cap poisons it.
-        h.claim_shards(10, &crate::serve::pools::default_only())
-            .await
-            .unwrap();
+        claim_and_start().await;
         let r2 = h.reclaim_shards(2).await.unwrap();
         assert_eq!(r2.requeued, 1, "attempt 1 < 2 → still requeued");
-        h.claim_shards(10, &crate::serve::pools::default_only())
-            .await
-            .unwrap();
+        claim_and_start().await;
         let r3 = h.reclaim_shards(2).await.unwrap();
         assert_eq!(r3.failed, 1, "attempt 2 >= 2 → poisoned (failed)");
         assert_eq!(h.shard_progress("run1").await.unwrap().failed, 1);
+    }
+
+    /// A claim whose shard never started anything is requeued without an
+    /// attempt, however often it lapses: it cannot be a poison shard (#1168).
+    #[tokio::test]
+    async fn a_shard_claim_that_never_started_is_never_poisoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = backend(&url_in(dir.path()), "inst-a", Duration::ZERO).await;
+        seed_run(&h, "run1").await;
+        h.insert_shards("run1", &[shard("0", 1)]).await.unwrap();
+        for _ in 0..5 {
+            let claimed = h
+                .claim_shards(10, &crate::serve::pools::default_only())
+                .await
+                .unwrap();
+            assert_eq!(claimed.len(), 1);
+            let r = h.reclaim_shards(2).await.unwrap();
+            assert_eq!((r.requeued, r.failed), (1, 0));
+        }
+        assert_eq!(h.shard_progress("run1").await.unwrap().pending, 1);
     }
 
     #[tokio::test]

@@ -418,8 +418,74 @@ impl RunHistory for FallbackHistory {
         strict!(self, p => p.lease_lost(run_id), f => f.lease_lost(run_id))
     }
 
-    async fn leases_lost(&self, keys: &[String]) -> Result<Vec<String>, HistoryError> {
+    async fn leases_lost(
+        &self,
+        keys: &[super::LeaseKey],
+    ) -> Result<Vec<super::LeaseKey>, HistoryError> {
         strict!(self, p => p.leases_lost(keys), f => f.leases_lost(keys))
+    }
+    async fn lease_lost_claimed(
+        &self,
+        run_id: &str,
+        claim: Option<&super::ClaimToken>,
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.lease_lost_claimed(run_id, claim), f => f.lease_lost_claimed(run_id, claim))
+    }
+    async fn shard_lease_lost_claimed(
+        &self,
+        run_id: &str,
+        shard_id: &str,
+        claim: Option<&super::ClaimToken>,
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.shard_lease_lost_claimed(run_id, shard_id, claim), f => f.shard_lease_lost_claimed(run_id, shard_id, claim))
+    }
+    async fn claims_held(&self) -> Result<Vec<super::HeldClaim>, HistoryError> {
+        strict!(self, p => p.claims_held(), f => f.claims_held())
+    }
+    async fn get_authoritative(&self, id: &str) -> Result<Option<RunRecord>, HistoryError> {
+        strict!(self, p => p.get(id), f => f.get(id))
+    }
+    async fn insert_new_confirming(
+        &self,
+        rec: &RunRecord,
+        idem_key: Option<&str>,
+    ) -> Result<super::AdmitOutcome, HistoryError> {
+        strict!(self, p => p.insert_new_confirming(rec, idem_key), f => f.insert_new_confirming(rec, idem_key))
+    }
+    async fn claim_idempotency_confirmed(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        run_id: &str,
+        window: Duration,
+        policy: super::InDoubtPolicy,
+    ) -> Result<Claim, HistoryError> {
+        // As `claim_idempotency`: never served from the empty memory store
+        // while the primary is unreachable.
+        if !self.is_degraded() && self.primary.get().is_some() {
+            match primary!(self, p => p.claim_idempotency_confirmed(key, fingerprint, run_id, window, policy))
+            {
+                Ok(v) => return Ok(v),
+                Err(e) if self.should_trip(&e) => self.trip(&e),
+                Err(e) => return Err(e),
+            }
+        }
+        if !self.memory_only() {
+            return Err(HistoryError::Degraded(
+                "idempotency unavailable: the run-history backend is degraded; retry once it \
+                 recovers, or resubmit without an idempotency key"
+                    .into(),
+            ));
+        }
+        self.fallback
+            .claim_idempotency_confirmed(key, fingerprint, run_id, window, policy)
+            .await
+    }
+    fn sweep_blocked(&self) -> Vec<super::BlockedParent> {
+        self.primary
+            .get()
+            .map(|p| p.sweep_blocked())
+            .unwrap_or_default()
     }
 
     async fn shard_lease_lost(&self, run_id: &str, shard_id: &str) -> Result<bool, HistoryError> {
@@ -484,11 +550,12 @@ impl RunHistory for FallbackHistory {
         status: RunStatus,
         finished_at: DateTime<Utc>,
         error: Option<String>,
+        fence: super::Fence<'_>,
     ) -> Result<Option<RunRecord>, HistoryError> {
         strict!(
             self,
-            p => p.finalize_status_owned(run_id, status, finished_at, error.clone()),
-            f => f.finalize_status_owned(run_id, status, finished_at, error.clone())
+            p => p.finalize_status_owned(run_id, status, finished_at, error.clone(), fence),
+            f => f.finalize_status_owned(run_id, status, finished_at, error.clone(), fence)
         )
     }
 
@@ -626,12 +693,27 @@ impl RunHistory for FallbackHistory {
         run_id: &str,
         shard_id: &str,
         outcome: super::ShardOutcome,
+        fence: super::Fence<'_>,
     ) -> Result<bool, HistoryError> {
-        strict!(self, p => p.finalize_shard(run_id, shard_id, outcome), f => f.finalize_shard(run_id, shard_id, outcome))
+        strict!(self, p => p.finalize_shard(run_id, shard_id, outcome, fence), f => f.finalize_shard(run_id, shard_id, outcome, fence))
     }
 
-    async fn release_shard(&self, run_id: &str, shard_id: &str) -> Result<bool, HistoryError> {
-        strict!(self, p => p.release_shard(run_id, shard_id), f => f.release_shard(run_id, shard_id))
+    async fn start_shard(
+        &self,
+        run_id: &str,
+        shard_id: &str,
+        fence: super::Fence<'_>,
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.start_shard(run_id, shard_id, fence), f => f.start_shard(run_id, shard_id, fence))
+    }
+
+    async fn release_shard(
+        &self,
+        run_id: &str,
+        shard_id: &str,
+        fence: super::Fence<'_>,
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.release_shard(run_id, shard_id, fence), f => f.release_shard(run_id, shard_id, fence))
     }
     async fn shard_progress(
         &self,
@@ -2132,9 +2214,14 @@ mod tests {
             ReclaimReport::default()
         );
         assert!(
-            !fb.finalize_shard("r", "0", super::super::ShardOutcome::Completed)
-                .await
-                .unwrap()
+            !fb.finalize_shard(
+                "r",
+                "0",
+                super::super::ShardOutcome::Completed,
+                super::super::Fence::Unclaimed
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(
             fb.shard_progress("r").await.unwrap(),
@@ -2159,24 +2246,42 @@ mod tests {
         rec.started_at = Some(started);
         fb.upsert(&rec).await.unwrap();
         let written = fb
-            .finalize_status_owned("r", RunStatus::Failed, Utc::now(), Some("lost".into()))
+            .finalize_status_owned(
+                "r",
+                RunStatus::Failed,
+                Utc::now(),
+                Some("lost".into()),
+                super::super::Fence::Unclaimed,
+            )
             .await
             .unwrap()
             .expect("written");
         assert_eq!(written.status, RunStatus::Failed);
         assert!(written.elapsed_secs.unwrap() >= 3.0);
         assert!(
-            fb.finalize_status_owned("r", RunStatus::Completed, Utc::now(), None)
-                .await
-                .unwrap()
-                .is_none(),
+            fb.finalize_status_owned(
+                "r",
+                RunStatus::Completed,
+                Utc::now(),
+                None,
+                super::super::Fence::Unclaimed
+            )
+            .await
+            .unwrap()
+            .is_none(),
             "already terminal"
         );
         assert!(
-            fb.finalize_status_owned("nope", RunStatus::Failed, Utc::now(), None)
-                .await
-                .unwrap()
-                .is_none()
+            fb.finalize_status_owned(
+                "nope",
+                RunStatus::Failed,
+                Utc::now(),
+                None,
+                super::super::Fence::Unclaimed
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
     }
 }

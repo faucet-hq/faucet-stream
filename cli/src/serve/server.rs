@@ -922,9 +922,11 @@ async fn lease_upkeep(state: &ServerState) {
 }
 
 /// Cancel every local run and shard whose lease a peer now holds (the row is
-/// live but owned by another instance, or requeued). Returns how many.
+/// live but owned by another instance, or requeued, or claimed again under
+/// another token). Each local execution is judged on its own claim (#1168,
+/// R25). Returns how many.
 async fn cancel_lost_leases(state: &ServerState, bound: Duration) -> usize {
-    let keys = state.registry().live_keys();
+    let keys = state.registry().live_claims();
     if keys.is_empty() {
         return 0;
     }
@@ -940,38 +942,49 @@ async fn cancel_lost_leases(state: &ServerState, bound: Duration) -> usize {
             return 0;
         }
     };
-    for key in &lost {
+    for lease in &lost {
         tracing::error!(
-            key = %key,
+            key = %lease.key,
             "cluster: another instance holds this run's lease; cancelling the local execution"
         );
-        state.registry().cancel(key);
+        state
+            .registry()
+            .cancel_claim(&lease.key, lease.claim.as_ref());
     }
     lost.len()
 }
 
-/// The keys a peer holds, asked one at a time within `bound`.
+/// The executions a peer holds, asked one at a time within `bound`.
 async fn leases_lost_one_by_one(
     state: &ServerState,
-    keys: &[String],
+    keys: &[crate::serve::history::LeaseKey],
     bound: Duration,
-) -> Vec<String> {
+) -> Vec<crate::serve::history::LeaseKey> {
     let deadline = tokio::time::Instant::now() + bound;
     let mut lost = Vec::new();
-    for key in keys {
+    for lease in keys {
+        let key = lease;
         let check = async {
-            match key.split_once("::") {
+            match key.key.split_once("::") {
                 Some((run_id, shard_id)) => {
-                    state.history().shard_lease_lost(run_id, shard_id).await
+                    state
+                        .history()
+                        .shard_lease_lost_claimed(run_id, shard_id, key.claim.as_ref())
+                        .await
                 }
-                None => state.history().lease_lost(key).await,
+                None => {
+                    state
+                        .history()
+                        .lease_lost_claimed(&key.key, key.claim.as_ref())
+                        .await
+                }
             }
         };
         match tokio::time::timeout_at(deadline, check).await {
-            Ok(Ok(true)) => lost.push(key.clone()),
+            Ok(Ok(true)) => lost.push(lease.clone()),
             Ok(Ok(false)) => {}
             Ok(Err(e)) => {
-                tracing::debug!(key = %key, error = %e, "cluster: lease ownership check failed")
+                tracing::debug!(key = %key.key, error = %e, "cluster: lease ownership check failed")
             }
             Err(_) => break,
         }
@@ -1883,6 +1896,9 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     let drain_state = state.clone();
     let drain_shutdown = shutdown.clone();
     let drain_grace = config.shutdown_grace;
+    // The claim loop is aborted at the first signal; its handle stays here so
+    // the shutdown can wait for it to be gone (#1168, R24/R29).
+    let claim_abort = claim.as_ref().map(|handle| handle.abort_handle());
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1892,7 +1908,7 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         tracing::info!("shutdown signal received; draining in-flight runs");
         drain_state.set_draining();
         // Stop pulling NEW work the moment we begin draining.
-        if let Some(claim) = claim {
+        if let Some(claim) = claim_abort {
             claim.abort();
         }
         // Grace for in-flight runs to finish naturally, then cooperatively
@@ -1926,6 +1942,30 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         state.registry().wait_drained(),
     )
     .await;
+    // The claim loop was aborted at the first signal, possibly mid-claim: wait
+    // until it is really gone, then write the terminal results still queued
+    // (the leases keep renewing meanwhile, so no peer requeues a run whose
+    // result is about to land) and release any claim that was committed but
+    // never dispatched (#1168, R24, R29).
+    if let Some(claim) = claim {
+        let _ = claim.await;
+    }
+    let abandoned = crate::serve::runner::drain_pending_finalize(
+        &state,
+        crate::serve::runner::finalize_drain(config.shutdown_grace),
+    )
+    .await;
+    if state.cluster().enabled() {
+        let released = crate::serve::cluster::reconcile_held(&state, true).await;
+        if released > 0 || abandoned > 0 {
+            tracing::warn!(
+                released,
+                abandoned,
+                "shutdown: released claims that were never dispatched; terminal writes the \
+                 backend never took were left to failover"
+            );
+        }
+    }
     maintenance.abort();
     log_shipper.abort();
     if let Some(worker) = callback_worker {
@@ -2082,7 +2122,10 @@ mod tests {
             self.single_checks.fetch_add(1, Ordering::SeqCst);
             Ok(run_id.starts_with("taken"))
         }
-        async fn leases_lost(&self, keys: &[String]) -> Result<Vec<String>, HistoryError> {
+        async fn leases_lost(
+            &self,
+            keys: &[crate::serve::history::LeaseKey],
+        ) -> Result<Vec<crate::serve::history::LeaseKey>, HistoryError> {
             self.batched_checks.fetch_add(1, Ordering::SeqCst);
             if self.fail_batch_check.load(Ordering::SeqCst) {
                 return Err(HistoryError::BackendClassified {
@@ -2092,7 +2135,7 @@ mod tests {
             }
             Ok(keys
                 .iter()
-                .filter(|k| k.starts_with("taken"))
+                .filter(|k| k.key.starts_with("taken"))
                 .cloned()
                 .collect())
         }

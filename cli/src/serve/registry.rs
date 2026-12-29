@@ -3,6 +3,7 @@
 //! gauges, `/readyz`, and the shutdown drain. A "queued" run is one that has been
 //! spawned but has not yet acquired an execution permit.
 
+use crate::serve::history::{ClaimToken, LeaseKey};
 use dashmap::DashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::Notify;
@@ -16,8 +17,19 @@ fn shard_key(run_id: &str, shard_id: &str) -> String {
     format!("{run_id}::{shard_id}")
 }
 
+/// One local execution registered under a key: the claim it runs under
+/// (`None`: a single-server run, whose row is never claimed) and its token.
+struct Entry {
+    claim: Option<ClaimToken>,
+    token: CancellationToken,
+}
+
 pub struct Registry {
-    tokens: DashMap<String, CancellationToken>,
+    /// Every live execution by key. A key holds several entries only while a
+    /// superseded attempt of a re-claimed row is still winding down (#1168,
+    /// R25): the scans below still see it, so the lease fence, the lease-lost
+    /// poll and the output GC keep accounting for what is still writing.
+    tokens: DashMap<String, Vec<Entry>>,
     /// The tenant of each registered run, so a cancel can check who may see
     /// it without the run history (#1050).
     tenants: DashMap<String, Option<String>>,
@@ -62,13 +74,60 @@ impl Registry {
     }
 
     pub fn register(&self, run_id: String, token: CancellationToken) {
-        self.tokens.insert(run_id, token);
+        self.tokens
+            .insert(run_id, vec![Entry { claim: None, token }]);
+    }
+
+    /// Register `token` for `claim` under `key`. An execution of the same key
+    /// under another claim is a stale attempt of a re-claimed row: it is
+    /// cancelled now and kept until its own guard drops it.
+    fn supersede(&self, key: String, claim: Option<&ClaimToken>, token: CancellationToken) {
+        let mut entries = self.tokens.entry(key).or_default();
+        for old in entries.iter() {
+            if old.claim.as_ref() != claim {
+                old.token.cancel();
+                crate::serve::metrics::record_stale_attempt("superseded");
+            }
+        }
+        entries.retain(|e| e.claim.as_ref() != claim);
+        entries.push(Entry {
+            claim: claim.cloned(),
+            token,
+        });
+    }
+
+    /// Drop the entry of `claim` under `key`; the key goes with its last entry.
+    fn remove_entry(&self, key: &str, claim: Option<&ClaimToken>) -> bool {
+        let Some(mut entries) = self.tokens.get_mut(key) else {
+            return false;
+        };
+        entries.retain(|e| e.claim.as_ref() != claim);
+        let empty = entries.is_empty();
+        drop(entries);
+        if empty {
+            self.tokens.remove_if(key, |_, v| v.is_empty());
+        }
+        empty
     }
 
     /// [`register`](Self::register) a run with the tenant it belongs to.
     pub fn register_run(&self, run_id: String, token: CancellationToken, tenant: Option<String>) {
         self.tenants.insert(run_id.clone(), tenant);
-        self.tokens.insert(run_id, token);
+        self.register(run_id, token);
+    }
+
+    /// [`register_run`](Self::register_run) for a run claimed under `claim`
+    /// (the cluster claim path): registered synchronously by the claim loop
+    /// (#1168, R24/R25).
+    pub fn register_run_claimed(
+        &self,
+        run_id: String,
+        token: CancellationToken,
+        tenant: Option<String>,
+        claim: &ClaimToken,
+    ) {
+        self.tenants.insert(run_id.clone(), tenant);
+        self.supersede(run_id, Some(claim), token);
     }
 
     /// The tenant of a run this instance runs: `None` when it is not here.
@@ -91,9 +150,17 @@ impl Registry {
 
     /// Running → terminal: drop the token and wake any shutdown drain waiter.
     pub fn mark_finished(&self, run_id: &str) {
+        self.mark_finished_claimed(run_id, None);
+    }
+
+    /// [`mark_finished`](Self::mark_finished) for the attempt that ran under
+    /// `claim`: only its own entry goes, so a stale attempt's cleanup cannot
+    /// drop the live attempt's token (#1168, R25).
+    pub fn mark_finished_claimed(&self, run_id: &str, claim: Option<&ClaimToken>) {
         self.dec_in_flight();
-        self.tokens.remove(run_id);
-        self.tenants.remove(run_id);
+        if self.remove_entry(run_id, claim) {
+            self.tenants.remove(run_id);
+        }
         self.drained.notify_waiters();
     }
 
@@ -143,7 +210,7 @@ impl Registry {
             dashmap::mapref::entry::Entry::Vacant(slot) => {
                 let claim = self.next_claim.fetch_add(1, Ordering::Relaxed);
                 self.claims.insert(id, claim);
-                slot.insert(token);
+                slot.insert(vec![Entry { claim: None, token }]);
                 Some(claim)
             }
         }
@@ -166,26 +233,54 @@ impl Registry {
 
     /// Cancel a live run. Returns `true` if a live token existed.
     pub fn cancel(&self, run_id: &str) -> bool {
-        if let Some(t) = self.tokens.get(run_id) {
-            t.cancel();
-            true
+        if let Some(entries) = self.tokens.get(run_id) {
+            entries.iter().for_each(|e| e.token.cancel());
+            !entries.is_empty()
         } else {
             false
         }
+    }
+
+    /// Cancel only the execution of `key` that runs under `claim` (the lease
+    /// fence found it lost): another claim of the same row is untouched.
+    pub fn cancel_claim(&self, key: &str, claim: Option<&ClaimToken>) -> bool {
+        let mut fired = false;
+        if let Some(entries) = self.tokens.get(key) {
+            for e in entries.iter().filter(|e| e.claim.as_ref() == claim) {
+                e.token.cancel();
+                fired = true;
+            }
+        }
+        fired
     }
 
     /// Register a shard's cancel token under a per-shard key (`{run_id}::{shard_id}`).
     /// Separate from a run's token so a sharded run's shards each get their own
     /// cooperative-cancel signal (Mode B, #230 / F10).
     pub fn register_shard(&self, run_id: &str, shard_id: &str, token: CancellationToken) {
-        self.tokens.insert(shard_key(run_id, shard_id), token);
+        self.tokens.insert(
+            shard_key(run_id, shard_id),
+            vec![Entry { claim: None, token }],
+        );
+    }
+
+    /// [`register_shard`](Self::register_shard) for a shard claimed under
+    /// `claim`, as [`register_run_claimed`](Self::register_run_claimed).
+    pub fn register_shard_claimed(
+        &self,
+        run_id: &str,
+        shard_id: &str,
+        token: CancellationToken,
+        claim: &ClaimToken,
+    ) {
+        self.supersede(shard_key(run_id, shard_id), Some(claim), token);
     }
 
     /// Drop a token by key without touching the queue/in-flight counters. Used to
     /// remove a finished shard's token (shard accounting is separate from the
     /// parent run's `in_flight`, so [`Self::mark_finished`] is not appropriate).
     pub fn deregister_shard(&self, run_id: &str, shard_id: &str) {
-        self.tokens.remove(&shard_key(run_id, shard_id));
+        self.remove_entry(&shard_key(run_id, shard_id), None);
     }
 
     /// A claimed shard began executing: bump `in_flight` so the shutdown drain
@@ -202,8 +297,19 @@ impl Registry {
     /// and wake any drain waiter. The shard-specific analogue of
     /// [`Self::mark_finished`].
     pub fn mark_shard_finished(&self, run_id: &str, shard_id: &str) {
+        self.mark_shard_finished_claimed(run_id, shard_id, None);
+    }
+
+    /// [`mark_shard_finished`](Self::mark_shard_finished) for the attempt that
+    /// ran under `claim`.
+    pub fn mark_shard_finished_claimed(
+        &self,
+        run_id: &str,
+        shard_id: &str,
+        claim: Option<&ClaimToken>,
+    ) {
         self.dec_in_flight();
-        self.deregister_shard(run_id, shard_id);
+        self.remove_entry(&shard_key(run_id, shard_id), claim);
         self.drained.notify_waiters();
     }
 
@@ -216,8 +322,8 @@ impl Registry {
         let mut fired = 0usize;
         for entry in self.tokens.iter() {
             if entry.key().starts_with(&prefix) {
-                entry.value().cancel();
-                fired += 1;
+                entry.value().iter().for_each(|e| e.token.cancel());
+                fired += entry.value().len();
             }
         }
         fired
@@ -233,15 +339,29 @@ impl Registry {
     pub fn cancel_all(&self) -> usize {
         let mut fired = 0usize;
         for entry in self.tokens.iter() {
-            entry.value().cancel();
-            fired += 1;
+            entry.value().iter().for_each(|e| e.token.cancel());
+            fired += entry.value().len();
         }
         fired
     }
 
-    /// Every live token's key: a run id, or `{run_id}::{shard_id}` for a shard.
-    pub fn live_keys(&self) -> Vec<String> {
-        self.tokens.iter().map(|e| e.key().clone()).collect()
+    /// Every live execution: its key (a run id, or `{run_id}::{shard_id}`
+    /// for a shard) and the claim it runs under. A superseded attempt that is
+    /// still winding down is included.
+    pub fn live_claims(&self) -> Vec<LeaseKey> {
+        self.tokens
+            .iter()
+            .flat_map(|e| {
+                let key = e.key().clone();
+                e.value()
+                    .iter()
+                    .map(|entry| LeaseKey {
+                        key: key.clone(),
+                        claim: entry.claim.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// Run ids with a live cancellation token — i.e. runs this instance has
@@ -296,6 +416,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve::history::ClaimToken;
 
     #[test]
     fn a_claim_is_exclusive_and_releases_only_itself() {
@@ -491,6 +612,45 @@ mod tests {
         // queued=1, in_flight=0 — must NOT be considered drained.
         assert_eq!(r.queued(), 1);
         assert_eq!(r.in_flight(), 0);
+    }
+
+    /// R25: registering a later claim of a run cancels the earlier attempt but
+    /// keeps it visible until its own guard drops it; its cleanup cannot drop
+    /// the live attempt's token, and the drain counts both.
+    #[tokio::test]
+    async fn a_later_claim_supersedes_the_earlier_attempt_without_hiding_it() {
+        let r = Registry::new(4);
+        let (c1, c2) = (ClaimToken::mint(), ClaimToken::mint());
+        let (t1, t2) = (CancellationToken::new(), CancellationToken::new());
+        r.mark_running_unqueued();
+        r.register_run_claimed("run".into(), t1.clone(), None, &c1);
+        r.mark_running_unqueued();
+        r.register_run_claimed("run".into(), t2.clone(), None, &c2);
+        assert!(
+            t1.is_cancelled(),
+            "the stale attempt is cancelled at supersede"
+        );
+        assert!(!t2.is_cancelled());
+        let live = r.live_claims();
+        assert_eq!(
+            live.len(),
+            2,
+            "the stale attempt stays visible while it winds down"
+        );
+        assert!(r.live_run_ids().contains("run"));
+        // The drain still waits for both attempts.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), r.wait_drained())
+                .await
+                .is_err()
+        );
+        r.mark_finished_claimed("run", Some(&c1));
+        assert!(r.is_registered("run"), "A1's cleanup leaves A2's token");
+        assert!(!r.cancel_claim("run", Some(&c1)));
+        assert!(r.cancel_claim("run", Some(&c2)) && t2.is_cancelled());
+        r.mark_finished_claimed("run", Some(&c2));
+        assert!(!r.is_registered("run"));
+        r.wait_drained().await;
     }
 
     #[tokio::test]

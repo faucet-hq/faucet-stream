@@ -52,6 +52,14 @@ pub enum ServeError {
     /// 503 — a required dependency is temporarily unavailable (e.g. idempotency
     /// can't be honored while the run-history backend is degraded).
     Unavailable(String),
+    /// 503 + `Retry-After` — an earlier submission with this idempotency key
+    /// claimed it but has not recorded its run (#1168, R56): retry shortly.
+    IdempotencyInDoubt {
+        retry_after_secs: u64,
+    },
+    /// 404 with a specific message (the run an idempotency key names was
+    /// removed by retention).
+    NotFoundBecause(String),
     /// 503 — the server is shutting down and takes no new work; retry against
     /// another instance (or this one once it is back).
     Draining,
@@ -65,13 +73,15 @@ impl ServeError {
         match self {
             ServeError::Unauthorized => StatusCode::UNAUTHORIZED,
             ServeError::Forbidden(_) => StatusCode::FORBIDDEN,
-            ServeError::NotFound => StatusCode::NOT_FOUND,
+            ServeError::NotFound | ServeError::NotFoundBecause(_) => StatusCode::NOT_FOUND,
             ServeError::BadConfig(_) => StatusCode::BAD_REQUEST,
             ServeError::Unprocessable { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             ServeError::Conflict(_) => StatusCode::CONFLICT,
             ServeError::QueueFull { .. } => StatusCode::TOO_MANY_REQUESTS,
             ServeError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
-            ServeError::Unavailable(_) | ServeError::Draining => StatusCode::SERVICE_UNAVAILABLE,
+            ServeError::Unavailable(_)
+            | ServeError::IdempotencyInDoubt { .. }
+            | ServeError::Draining => StatusCode::SERVICE_UNAVAILABLE,
             ServeError::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ServeError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -81,13 +91,14 @@ impl ServeError {
         match self {
             ServeError::Unauthorized => "unauthorized",
             ServeError::Forbidden(_) => "forbidden",
-            ServeError::NotFound => "not_found",
+            ServeError::NotFound | ServeError::NotFoundBecause(_) => "not_found",
             ServeError::BadConfig(_) => "bad_config",
             ServeError::Unprocessable { .. } => "unprocessable",
             ServeError::Conflict(_) => "conflict",
             ServeError::QueueFull { .. } => "queue_full",
             ServeError::TooManyRequests(_) => "limit_exceeded",
             ServeError::Unavailable(_) => "unavailable",
+            ServeError::IdempotencyInDoubt { .. } => "idempotency_in_doubt",
             ServeError::Draining => "draining",
             ServeError::UnsupportedMediaType(_) => "unsupported_media_type",
             ServeError::Internal(_) => "internal",
@@ -99,6 +110,10 @@ impl ServeError {
             ServeError::Unauthorized => "missing or invalid bearer token".into(),
             ServeError::Forbidden(m) => m.clone(),
             ServeError::NotFound => "not found".into(),
+            ServeError::NotFoundBecause(m) => m.clone(),
+            ServeError::IdempotencyInDoubt { .. } => "a previous submission with this idempotency \
+                key is still being recorded; retry shortly with the same key"
+                .into(),
             ServeError::BadConfig(m) => m.clone(),
             ServeError::Unprocessable { message, .. } => message.clone(),
             ServeError::Conflict(m) => m.clone(),
@@ -199,7 +214,8 @@ impl IntoResponse for ServeError {
         let status = self.status();
         let mut resp = (status, Json(self.api_error())).into_response();
         let retry_after = match &self {
-            ServeError::QueueFull { retry_after_secs } => Some(*retry_after_secs),
+            ServeError::QueueFull { retry_after_secs }
+            | ServeError::IdempotencyInDoubt { retry_after_secs } => Some(*retry_after_secs),
             ServeError::Draining => Some(DRAINING_RETRY_AFTER_SECS),
             _ => None,
         };

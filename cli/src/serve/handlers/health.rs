@@ -44,6 +44,16 @@ pub async fn readyz(State(state): State<ServerState>) -> impl IntoResponse {
     let feeds = serde_json::to_value(state.feeds().readiness()).unwrap_or(serde_json::Value::Null);
     #[cfg(not(feature = "feeds"))]
     let feeds = serde_json::Value::Null;
+    // Sharded runs whose shards all finished but whose record only a newer
+    // binary can read (#1168, R30): informational, never flips the probe.
+    let blocked = state.history().sweep_blocked();
+    let sweep_blocked = json!({
+        "count": blocked.len(),
+        "oldest_secs": blocked
+            .iter()
+            .map(|b| (chrono::Utc::now() - b.first_seen).num_seconds().max(0))
+            .max(),
+    });
     let body = json!({
         "status": if code == StatusCode::OK { "ready" } else { "not_ready" },
         "history_ok": history_ok,
@@ -55,6 +65,7 @@ pub async fn readyz(State(state): State<ServerState>) -> impl IntoResponse {
         "tzdata": faucet_core::time::TZDATA_VERSION,
         "degraded": degraded,
         "pending_finalize": state.pending_finalize_len(),
+        "sweep_blocked": sweep_blocked,
         "policy_seed": policy_seed,
         "draining": draining,
         "cluster": {

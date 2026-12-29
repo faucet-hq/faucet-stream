@@ -275,6 +275,10 @@ pub async fn claim_loop(state: ServerState, shutdown: CancellationToken) {
             _ = handle.kicked() => {}
         }
 
+        // 0. Release claims this instance holds but has no execution for
+        //    (a committed claim whose response was lost), before claiming more.
+        reconcile_held(&state, false).await;
+
         // 1. Cross-instance cancel: fire local tokens for flagged runs.
         match state.history().pending_cancellations().await {
             Ok(ids) => {
@@ -303,22 +307,21 @@ pub async fn claim_loop(state: ServerState, shutdown: CancellationToken) {
             Err(e) => tracing::warn!(error = %e, "cluster: pending_shard_cancellations failed"),
         }
 
-        // 2. Claim up to our free capacity and dispatch.
+        // 2. Claim up to our free capacity and dispatch. Whole runs and
+        //    shards draw on the same slots, taken before anything is claimed:
+        //    a kick that arrives while just-claimed work is still loading
+        //    cannot claim past capacity (#789 SERVE-46, #1168 R28).
         let free = state.semaphore().available_permits();
         if free == 0 {
             continue;
         }
-        // Take the slots before claiming, so a kick that arrives while
-        // just-claimed runs are still loading cannot claim past capacity.
         let Ok(mut slots) = state.semaphore().try_acquire_many_owned(free as u32) else {
             continue;
         };
-        let mut claimed_count = 0usize;
         match state.history().claim_pending(free, handle.pools()).await {
             Ok(claimed) => {
                 if !claimed.is_empty() {
                     crate::serve::metrics::record_runs_claimed(claimed.len());
-                    claimed_count = claimed.len();
                     for rec in claimed {
                         match slots.split(1) {
                             Some(slot) => crate::serve::runner::resume_claimed_run_with_permit(
@@ -331,15 +334,15 @@ pub async fn claim_loop(state: ServerState, shutdown: CancellationToken) {
                     }
                 }
             }
+            // A claim the history committed but never answered is found by
+            // the next tick's reconcile and released.
             Err(e) => tracing::warn!(error = %e, "cluster: claim_pending failed"),
         }
-        drop(slots);
 
-        // 3. Mode B (#230): claim source shards with the remaining budget and
-        //    dispatch each to a per-shard executor. A claimed shard flips to
-        //    Running (leased) in the shared DB; if it over-subscribes local
-        //    permits it simply queues on the semaphore, like a claimed run.
-        let shard_budget = free.saturating_sub(claimed_count);
+        // 3. Mode B (#230): claim source shards with the slots left. A
+        //    claimed shard holds its slot from the claim until it ends, like
+        //    a claimed run, so reloading shards are bounded by capacity.
+        let shard_budget = slots.num_permits();
         if shard_budget > 0 {
             match state
                 .history()
@@ -350,14 +353,104 @@ pub async fn claim_loop(state: ServerState, shutdown: CancellationToken) {
                     if !shards.is_empty() {
                         crate::serve::metrics::record_shards_claimed(shards.len());
                         for shard in shards {
-                            crate::serve::runner::resume_claimed_shard(state.clone(), shard);
+                            crate::serve::runner::resume_claimed_shard(
+                                state.clone(),
+                                shard,
+                                slots.split(1),
+                            );
                         }
                     }
                 }
                 Err(e) => tracing::warn!(error = %e, "cluster: claim_shards failed"),
             }
         }
+        drop(slots);
     }
+}
+
+/// Release the claims this instance holds as `running` but runs nothing for
+/// (#1168, R24): a claim the history committed but whose answer never reached
+/// this process. It cannot have executed (execution starts only from a claim
+/// the loop registered), so it goes back to `pending` without an attempt bump.
+///
+/// A claim is live while its execution is registered or its terminal write is
+/// queued. The pass holds [`ServerState::finalize_pass`], so a write taken out
+/// of the queue by a retry pass is never mistaken for an orphan: `wait` takes
+/// the lock (the shutdown drain), otherwise a held lock skips this tick.
+/// Returns how many claims it released.
+pub(crate) async fn reconcile_held(state: &ServerState, wait: bool) -> usize {
+    use crate::serve::history::Fence;
+    let _pass = if wait {
+        state.finalize_pass().lock().await
+    } else {
+        match state.finalize_pass().try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return 0,
+        }
+    };
+    let history = state.history();
+    let held = match history.claims_held().await {
+        Ok(held) => held,
+        Err(e) => {
+            tracing::warn!(error = %e, "cluster: could not list the claims this instance holds");
+            return 0;
+        }
+    };
+    if held.is_empty() {
+        return 0;
+    }
+    let mut live: std::collections::HashSet<(String, String)> = state
+        .registry()
+        .live_claims()
+        .into_iter()
+        .chain(state.pending_finalize_claims())
+        .filter_map(|k| k.claim.map(|c| (k.key, c.as_str().to_string())))
+        .collect();
+    let mut released = 0usize;
+    for claim in held {
+        if !live.insert((claim.key.clone(), claim.claim.as_str().to_string())) {
+            continue;
+        }
+        let kind = if claim.key.contains("::") {
+            "shard"
+        } else {
+            "run"
+        };
+        let outcome = match claim.key.split_once("::") {
+            Some((run_id, shard_id)) => {
+                history
+                    .release_shard(run_id, shard_id, Fence::Claimed(&claim.claim))
+                    .await
+            }
+            None => match history.get_authoritative(&claim.key).await {
+                Ok(Some(mut rec)) => {
+                    rec.claim = Some(claim.claim.clone());
+                    history.release_owned(&rec).await
+                }
+                Ok(None) => Ok(false),
+                Err(e) => Err(e),
+            },
+        };
+        match outcome {
+            Ok(true) => {
+                released += 1;
+                crate::serve::metrics::record_claim_recovered(kind, "released");
+                tracing::warn!(
+                    key = %claim.key,
+                    "cluster: released a claim this instance held but ran nothing for \
+                     (its claim response was lost); it is pending again"
+                );
+            }
+            Ok(false) => crate::serve::metrics::record_claim_recovered(kind, "lost"),
+            Err(e) => {
+                tracing::warn!(key = %claim.key, error = %e, "cluster: could not release a held claim; retrying next tick")
+            }
+        }
+    }
+    if released > 0 {
+        state.cluster().kick();
+    }
+    released
 }
 
 #[cfg(test)]

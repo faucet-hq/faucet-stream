@@ -330,6 +330,93 @@ pub struct RunRecord {
     /// tick it started may sit at another UTC instant in a changed zone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tzdata: Option<String>,
+    /// The token of the claim this copy of the record was produced under
+    /// (#1168, R25). Held in memory only, never written to the stored body:
+    /// every fenced write of a claimed run presents it, so an earlier attempt
+    /// of the same run (even on this same instance) cannot start, finalize or
+    /// release a later claim of the row.
+    #[serde(skip)]
+    pub claim: Option<ClaimToken>,
+}
+
+/// The identity of one claim of a run or a shard (#1168, R25): a random token
+/// minted by the claimer for each claim, stored in the row's `claim` column and
+/// presented by every write that must still be the claimant's. Unlike the
+/// failover `attempt` counter (bumped by reclaim only, not by a release and a
+/// re-claim on the same instance) a token is unique per claim by construction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClaimToken(String);
+
+impl ClaimToken {
+    /// A fresh token for a new claim.
+    pub fn mint() -> Self {
+        Self(uuid::Uuid::new_v4().simple().to_string())
+    }
+
+    /// A token read back from a row.
+    pub fn from_stored(raw: String) -> Self {
+        Self(raw)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What a fenced write presents. The SQL compares NULL-safely against the
+/// row's `claim` column in one bind, so a write holding no token
+/// (`Unclaimed`, the single-server paths whose rows are never claimed) fails
+/// closed against a cluster-claimed row, and a token never matches a row it
+/// did not claim (#1168).
+#[derive(Debug, Clone, Copy)]
+pub enum Fence<'a> {
+    Claimed(&'a ClaimToken),
+    Unclaimed,
+}
+
+impl<'a> Fence<'a> {
+    /// The value bound against the row's `claim` column (`None` = NULL).
+    pub fn bind(&self) -> Option<&'a str> {
+        match self {
+            Fence::Claimed(t) => Some(t.as_str()),
+            Fence::Unclaimed => None,
+        }
+    }
+}
+
+/// A run or shard row this instance holds as `running` under a claim token
+/// (`key` is a run id, or `<run id>::<shard id>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldClaim {
+    pub key: String,
+    pub claim: ClaimToken,
+}
+
+/// One local execution the lease fence asks about (`key` as [`HeldClaim`]),
+/// with the claim it runs under (`None`: a single-server run).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseKey {
+    pub key: String,
+    pub claim: Option<ClaimToken>,
+}
+
+impl LeaseKey {
+    pub fn unclaimed(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            claim: None,
+        }
+    }
+}
+
+impl RunRecord {
+    /// The fence this copy of the record writes under.
+    pub fn fence(&self) -> Fence<'_> {
+        match &self.claim {
+            Some(t) => Fence::Claimed(t),
+            None => Fence::Unclaimed,
+        }
+    }
 }
 
 /// A run's config reduced to what a data-flow policy reasons about (#1051):
@@ -391,6 +478,7 @@ impl RunRecord {
             pipeline_name_suffix: None,
             policy_projection: None,
             tzdata: Some(faucet_core::time::TZDATA_VERSION.to_string()),
+            claim: None,
         }
     }
 
@@ -428,6 +516,35 @@ pub enum Claim {
     Replay(String),
     /// Key was claimed with a *different* payload — 409.
     Conflict,
+    /// The key's claim was committed but its run was never recorded and the
+    /// claim is not yet old enough to be taken over (#1168, R56): the
+    /// submitter may still be about to record it. Retry later.
+    InDoubt(String),
+    /// The key's claim is confirmed (or predates confirmation) but its run was
+    /// removed by retention: it is never taken over.
+    RunRemoved(String),
+}
+
+/// How [`RunHistory::claim_idempotency_confirmed`] treats a claim whose run
+/// was never recorded (#1168, R56).
+#[derive(Debug, Clone, Copy)]
+pub struct InDoubtPolicy {
+    /// A claim younger than this is in doubt (its submitter may be alive).
+    pub after: Duration,
+    /// Whether an abandoned claim may be taken over: only once every live
+    /// member confirms its claims ([`CAP_IDEM_CONFIRM`]).
+    pub takeover: bool,
+}
+
+/// The result of recording a run together with its idempotency claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmitOutcome {
+    Inserted,
+    /// A record with that id exists already; nothing was written.
+    Exists,
+    /// The idempotency claim no longer belongs to this run (it was taken
+    /// over); nothing was written.
+    ClaimLost,
 }
 
 /// Result of a delete attempt.
@@ -491,6 +608,11 @@ pub const CAP_RUN_BUDGET: &str = "run_budget";
 /// A member writes its run and shard leases on the history database's clock,
 /// so a reclaimer compares them without its own clock's skew.
 pub const CAP_DB_CLOCK: &str = "db_clock_leases";
+
+/// The member confirms its idempotency claims when it records the run
+/// (#1168, R56): an abandoned claim may be taken over only while every live
+/// member does.
+pub const CAP_IDEM_CONFIRM: &str = "idem_confirm";
 /// The prefix of the capability naming a member's tzdata release
 /// (`tzdata:2026f`, #1116). Not in [`INSTANCE_CAPABILITIES`]: its value is
 /// the build's, added by [`instance_capabilities`].
@@ -513,6 +635,7 @@ pub const INSTANCE_CAPABILITIES: &[&str] = &[
     CAP_POLICY_PIN,
     CAP_RUN_BUDGET,
     CAP_DB_CLOCK,
+    CAP_IDEM_CONFIRM,
     CAP_CONNECTION_GENERATION,
     CAP_HOST_CREDENTIALS,
     CAP_REFERENCE_KINDS_V2,
@@ -836,6 +959,18 @@ pub struct ClaimedShard {
     pub descriptor: serde_json::Value,
     /// The parent run record (config body, name, etc.).
     pub run: RunRecord,
+    /// The token of this claim (#1168): every fenced write of the shard
+    /// presents it.
+    pub claim: ClaimToken,
+}
+
+/// A `sharded` parent whose shards are all terminal but whose record this
+/// binary cannot decode: surfaced (gauge, `/readyz`, alert), never mutated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedParent {
+    pub run_id: String,
+    pub first_seen: DateTime<Utc>,
+    pub skips: u64,
 }
 
 /// Aggregate shard status for a run, used by the coordinator to decide when the
@@ -1066,6 +1201,42 @@ pub trait RunHistory: Send + Sync {
         window: Duration,
     ) -> Result<Claim, HistoryError>;
 
+    /// [`claim_idempotency`](Self::claim_idempotency) with the in-doubt
+    /// protocol (#1168, R56): a claim whose run was never recorded is
+    /// reported [`Claim::InDoubt`] until it is `policy.after` old, then taken
+    /// over when `policy.takeover`; a confirmed claim whose run retention
+    /// removed is [`Claim::RunRemoved`]. Default: the plain claim (a store
+    /// whose claim and record cannot be torn apart).
+    async fn claim_idempotency_confirmed(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        run_id: &str,
+        window: Duration,
+        policy: InDoubtPolicy,
+    ) -> Result<Claim, HistoryError> {
+        let _ = policy;
+        self.claim_idempotency(key, fingerprint, run_id, window)
+            .await
+    }
+
+    /// Record a new run together with the confirmation of its idempotency
+    /// claim, in one transaction (#1168, R56): the claim must still name this
+    /// run (`ClaimLost` otherwise, nothing written). `None` key: a plain
+    /// [`insert_new`](Self::insert_new). Default: no claim to lose.
+    async fn insert_new_confirming(
+        &self,
+        rec: &RunRecord,
+        idem_key: Option<&str>,
+    ) -> Result<AdmitOutcome, HistoryError> {
+        let _ = idem_key;
+        Ok(if self.insert_new(rec).await? {
+            AdmitOutcome::Inserted
+        } else {
+            AdmitOutcome::Exists
+        })
+    }
+
     /// Insert or replace a run record.
     async fn upsert(&self, rec: &RunRecord) -> Result<(), HistoryError>;
 
@@ -1078,28 +1249,59 @@ pub trait RunHistory: Send + Sync {
         Ok(false)
     }
 
+    /// [`lease_lost`](Self::lease_lost) for the execution that runs under
+    /// `claim` (#1168, R25): a re-claim of the same row by this instance is a
+    /// lost lease for the earlier attempt. Default: [`lease_lost`](Self::lease_lost).
+    async fn lease_lost_claimed(
+        &self,
+        run_id: &str,
+        claim: Option<&ClaimToken>,
+    ) -> Result<bool, HistoryError> {
+        let _ = claim;
+        self.lease_lost(run_id).await
+    }
+
+    /// [`lease_lost_claimed`](Self::lease_lost_claimed) for one shard.
+    async fn shard_lease_lost_claimed(
+        &self,
+        run_id: &str,
+        shard_id: &str,
+        claim: Option<&ClaimToken>,
+    ) -> Result<bool, HistoryError> {
+        let _ = claim;
+        self.shard_lease_lost(run_id, shard_id).await
+    }
+
     /// [`lease_lost`](Self::lease_lost) for one shard of a sharded run.
     async fn shard_lease_lost(&self, run_id: &str, shard_id: &str) -> Result<bool, HistoryError> {
         let _ = (run_id, shard_id);
         Ok(false)
     }
 
-    /// Which of `keys` (a run id, or `<run id>::<shard id>`) a peer now
-    /// holds, as [`lease_lost`](Self::lease_lost) /
+    /// Which of `keys` (a run id, or `<run id>::<shard id>`, each with the
+    /// claim it runs under) a peer now holds, as [`lease_lost`](Self::lease_lost) /
     /// [`shard_lease_lost`](Self::shard_lease_lost) would answer one by one.
     /// A SQL store answers in one statement.
-    async fn leases_lost(&self, keys: &[String]) -> Result<Vec<String>, HistoryError> {
+    async fn leases_lost(&self, keys: &[LeaseKey]) -> Result<Vec<LeaseKey>, HistoryError> {
         let mut lost = Vec::new();
-        for key in keys {
+        for lease in keys {
+            let key = &lease.key;
             let held = match key.split_once("::") {
                 Some((run_id, shard_id)) => self.shard_lease_lost(run_id, shard_id).await?,
                 None => self.lease_lost(key).await?,
             };
             if held {
-                lost.push(key.clone());
+                lost.push(lease.clone());
             }
         }
         Ok(lost)
+    }
+
+    /// The run and shard rows this instance owns as `running` under a claim
+    /// token (#1168, R24): the cluster claim loop releases the ones it holds
+    /// no execution for (a claim whose response never arrived). Default: none.
+    async fn claims_held(&self) -> Result<Vec<HeldClaim>, HistoryError> {
+        Ok(Vec::new())
     }
 
     /// [`upsert`](Self::upsert) for a record other instances must see (a
@@ -1121,6 +1323,13 @@ pub trait RunHistory: Send + Sync {
     }
 
     async fn get(&self, id: &str) -> Result<Option<RunRecord>, HistoryError>;
+
+    /// [`get`](Self::get) for a path that acts on what it reads about a
+    /// claimed run (#1168, R27): a degraded wrapper answers an error, never
+    /// the empty in-memory store's "no such run". Default: `get`.
+    async fn get_authoritative(&self, id: &str) -> Result<Option<RunRecord>, HistoryError> {
+        self.get(id).await
+    }
 
     async fn list(&self, filter: &ListFilter) -> Result<ListPage, HistoryError>;
 
@@ -1203,6 +1412,7 @@ pub trait RunHistory: Send + Sync {
         status: RunStatus,
         finished_at: DateTime<Utc>,
         error: Option<String>,
+        fence: Fence<'_>,
     ) -> Result<Option<RunRecord>, HistoryError> {
         let Some(mut rec) = self.get(run_id).await? else {
             return Ok(None);
@@ -1210,6 +1420,10 @@ pub trait RunHistory: Send + Sync {
         if rec.status.is_terminal() {
             return Ok(None);
         }
+        rec.claim = match fence {
+            Fence::Claimed(t) => Some(t.clone()),
+            Fence::Unclaimed => None,
+        };
         rec.status = status;
         rec.finished_at = Some(finished_at);
         rec.error = error;
@@ -1467,18 +1681,44 @@ pub trait RunHistory: Send + Sync {
         run_id: &str,
         shard_id: &str,
         outcome: ShardOutcome,
+        fence: Fence<'_>,
     ) -> Result<bool, HistoryError> {
-        let _ = (run_id, shard_id, outcome);
+        let _ = (run_id, shard_id, outcome, fence);
         Ok(false)
+    }
+
+    /// A claimed shard begins executing: owner, claim and status fenced, and
+    /// it renews the lease (#1168, R26). `false`: a peer or a later claim of
+    /// this instance holds the shard now, and nothing may run. Default (no
+    /// shards): `true`.
+    async fn start_shard(
+        &self,
+        run_id: &str,
+        shard_id: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, HistoryError> {
+        let _ = (run_id, shard_id, fence);
+        Ok(true)
     }
 
     /// Hand a running shard this instance owns back to `pending`, owner and
     /// lease cleared and its attempt count unchanged, so a peer resumes it
     /// from its bookmark (a clustered shutdown). `false` = not released (not
     /// owned here, not running, or a backend without shards — the default).
-    async fn release_shard(&self, run_id: &str, shard_id: &str) -> Result<bool, HistoryError> {
-        let _ = (run_id, shard_id);
+    async fn release_shard(
+        &self,
+        run_id: &str,
+        shard_id: &str,
+        fence: Fence<'_>,
+    ) -> Result<bool, HistoryError> {
+        let _ = (run_id, shard_id, fence);
         Ok(false)
+    }
+
+    /// Sharded parents the cluster sweep cannot finalize because this binary
+    /// cannot read their record (#1168, R30): a newer binary's. Default: none.
+    fn sweep_blocked(&self) -> Vec<BlockedParent> {
+        Vec::new()
     }
 
     /// Aggregate shard status counts for a run (drives parent-run finalization).
@@ -4063,7 +4303,7 @@ mod tests {
         );
         assert_eq!(h.renew_shard_leases().await.unwrap(), 0);
         assert!(
-            !h.finalize_shard("r", "0", ShardOutcome::Completed)
+            !h.finalize_shard("r", "0", ShardOutcome::Completed, Fence::Unclaimed)
                 .await
                 .unwrap()
         );

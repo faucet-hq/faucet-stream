@@ -114,6 +114,10 @@ struct Inner {
     /// history backend was unreachable), retried by the lease loop so a run
     /// this instance finished never stays `running` in the shared store.
     pending_finalize: std::sync::Mutex<Vec<crate::serve::runner::PendingFinalize>>,
+    /// Held for a whole pass over the pending terminal writes: while it is
+    /// held a taken write is in neither the registry nor the queue, so the
+    /// held-claim reconciler skips its tick (#1168, R24/R29).
+    finalize_pass: tokio::sync::Mutex<()>,
     /// Runs whose terminal record was dropped (#1050): their lease is no
     /// longer renewed, so orphan recovery clears them.
     forgotten_runs: std::sync::Mutex<std::collections::BTreeSet<String>>,
@@ -193,6 +197,7 @@ impl ServerState {
                 draining: std::sync::atomic::AtomicBool::new(false),
                 failed_auth: Default::default(),
                 pending_finalize: std::sync::Mutex::new(Vec::new()),
+                finalize_pass: tokio::sync::Mutex::new(()),
                 forgotten_runs: Default::default(),
                 lease_ttl: config.lease_ttl,
             }),
@@ -562,6 +567,34 @@ impl ServerState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         queue.push(pending);
         crate::serve::metrics::set_pending_finalize(queue.len());
+    }
+
+    /// The lock a pass over the pending terminal writes holds (#1168).
+    pub(crate) fn finalize_pass(&self) -> &tokio::sync::Mutex<()> {
+        &self.inner.finalize_pass
+    }
+
+    /// The claims the queued terminal writes still hold: a run or shard whose
+    /// result waits for the backend is live, not orphaned.
+    pub(crate) fn pending_finalize_claims(&self) -> Vec<crate::serve::history::LeaseKey> {
+        self.inner
+            .pending_finalize
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|p| p.lease_key())
+            .collect()
+    }
+
+    /// The run ids of the queued terminal writes.
+    pub(crate) fn pending_finalize_ids(&self) -> Vec<String> {
+        self.inner
+            .pending_finalize
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|p| p.run_id().to_string())
+            .collect()
     }
 
     /// How many terminal writes wait for the backend.

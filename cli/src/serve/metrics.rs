@@ -178,6 +178,56 @@ pub fn record_run_lost_ownership() {
     metrics::counter!("faucet_serve_runs_lost_ownership_total").increment(1);
 }
 
+/// An earlier attempt of a re-claimed run or shard was stopped by its claim
+/// token (#1168, R25): `stage` is `superseded` (cancelled when the new claim
+/// registered), `start`, `finalize` or `release` (its fenced write matched no
+/// row).
+pub fn record_stale_attempt(stage: &'static str) {
+    metrics::counter!("faucet_serve_stale_attempts_total", "stage" => stage).increment(1);
+}
+
+/// A claim this instance held no execution for was released (#1168, R24):
+/// `kind` is `run` or `shard`, `outcome` `released` or `lost` (a peer or a
+/// finish got there first).
+pub fn record_claim_recovered(kind: &'static str, outcome: &'static str) {
+    metrics::counter!("faucet_serve_claims_recovered_total", "kind" => kind, "outcome" => outcome)
+        .increment(1);
+}
+
+/// A claimed run or shard was not executed because its start could not be
+/// recorded (#1168, R26): `reason` is `history` (the write failed) or `lost`.
+pub fn record_run_start_refused(kind: &'static str, reason: &'static str) {
+    metrics::counter!("faucet_serve_run_start_refused_total", "kind" => kind, "reason" => reason)
+        .increment(1);
+}
+
+/// A claim's reload outlived `CLAIM_RELOAD_BOUND` and was handed back (#1168, R28).
+pub fn record_claim_reload_timeout(kind: &'static str) {
+    metrics::counter!("faucet_serve_claim_reload_timeouts_total", "kind" => kind).increment(1);
+}
+
+/// The shutdown drain of held terminal writes (#1168, R29): `outcome` is
+/// `drained` or `abandoned`.
+pub fn record_finalize_drain(outcome: &'static str, n: u64) {
+    metrics::counter!("faucet_serve_finalize_drain_total", "outcome" => outcome).increment(n);
+}
+
+/// Terminal writes abandoned at shutdown (#1168, R29).
+pub fn record_pending_finalize_abandoned(n: u64) {
+    metrics::counter!("faucet_serve_pending_finalize_abandoned_total").increment(n);
+}
+
+/// Sharded parents the sweep cannot decode (#1168, R30).
+pub fn set_sweep_blocked(n: usize) {
+    metrics::gauge!("faucet_serve_sweep_blocked").set(n as f64);
+}
+
+/// An idempotency claim whose run was never recorded (#1168, R56): `outcome`
+/// is `retry_later`, `taken_over` or `claim_lost`.
+pub fn record_idempotency_in_doubt(outcome: &'static str) {
+    metrics::counter!("faucet_serve_idempotency_in_doubt_total", "outcome" => outcome).increment(1);
+}
+
 /// One split of a sharded run, by outcome (`sharded`, `not_owner`, `cancelled`).
 pub fn record_shard_coordination(outcome: &'static str) {
     metrics::counter!("faucet_serve_shard_coordinations_total", "outcome" => outcome).increment(1);
