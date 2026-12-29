@@ -809,6 +809,12 @@ impl RunHistory for FallbackHistory {
     ) -> Result<(), HistoryError> {
         strict!(self, p => p.tenant_upsert(tenant), f => f.tenant_upsert(tenant))
     }
+    async fn tenant_insert(
+        &self,
+        tenant: &super::tenants::TenantRecord,
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.tenant_insert(tenant), f => f.tenant_insert(tenant))
+    }
     async fn tenant_replace(
         &self,
         expected: &super::tenants::TenantRecord,
@@ -1116,6 +1122,9 @@ impl RunHistory for FallbackHistory {
     }
     async fn template_delete(&self, id: &str, version: Option<u32>) -> Result<usize, HistoryError> {
         strict!(self, p => p.template_delete(id, version), f => f.template_delete(id, version))
+    }
+    async fn template_prune_version(&self, id: &str, version: u32) -> Result<bool, HistoryError> {
+        strict!(self, p => p.template_prune_version(id, version), f => f.template_prune_version(id, version))
     }
     async fn template_set_tag(
         &self,

@@ -303,6 +303,22 @@ pub struct TenantStateRef {
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<String>,
+    /// Which state store holds the key: a digest of its spec without
+    /// credentials. One key used in two stores (a migrated store) is
+    /// recorded once per store (#1168 R267). `None` on entries written by an
+    /// earlier release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+}
+
+impl TenantStateRef {
+    /// The ledger's identity for this entry: the key, per store.
+    pub fn ledger_key(&self) -> String {
+        match &self.store {
+            Some(store) => format!("{}\u{1f}{store}", self.key),
+            None => self.key.clone(),
+        }
+    }
 }
 
 /// Which tenants a fan-out or a scheduled trigger targets.

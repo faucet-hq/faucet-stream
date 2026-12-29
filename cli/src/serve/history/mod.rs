@@ -2164,6 +2164,18 @@ pub trait RunHistory: Send + Sync {
         ))
     }
 
+    /// Insert a tenant only when no tenant with its id exists; returns
+    /// whether it was inserted. A create must never overwrite a tenant a
+    /// concurrent create made (#1168 R263). The default reads then writes
+    /// (not atomic); the built-in backends insert in one step.
+    async fn tenant_insert(&self, tenant: &tenants::TenantRecord) -> Result<bool, HistoryError> {
+        if self.tenant_get(&tenant.id).await?.is_some() {
+            return Ok(false);
+        }
+        self.tenant_upsert(tenant).await?;
+        Ok(true)
+    }
+
     /// Replace tenant `expected.id` with `new` only while the stored record
     /// is still exactly `expected`; returns whether it was replaced. The
     /// default reads then writes (not atomic); the built-in backends compare
@@ -2451,6 +2463,16 @@ pub trait RunHistory: Send + Sync {
     async fn template_delete(&self, id: &str, version: Option<u32>) -> Result<usize, HistoryError> {
         let _ = (id, version);
         Ok(0)
+    }
+
+    /// Delete one version for retention pruning, unless a channel, the
+    /// launched version or the rollback target names it. The check runs
+    /// atomically with the delete, so a promotion or launch that commits after
+    /// pruning read its protected set keeps the version instead of being
+    /// cascaded away (#1168 R234). Returns whether the version was deleted.
+    /// Default: an unconditional [`template_delete`](Self::template_delete).
+    async fn template_prune_version(&self, id: &str, version: u32) -> Result<bool, HistoryError> {
+        Ok(self.template_delete(id, Some(version)).await? > 0)
     }
 
     /// Point a named channel (`dev`, `prod`, …) at an existing version, moving it
@@ -2897,7 +2919,12 @@ pub trait RunHistory: Send + Sync {
             );
         }
         for stale in stale {
-            self.template_delete(id, Some(stale)).await?;
+            if !self.template_prune_version(id, stale).await? {
+                tracing::debug!(
+                    template = %id, version = stale,
+                    "a version labelled or launched since the prune began is kept"
+                );
+            }
         }
         Ok(())
     }
@@ -3753,6 +3780,7 @@ mod tests {
             tenant: "acme".into(),
             key: "k".into(),
             spec: None,
+            store: None,
         };
         h.tenant_state_ref_add(&r).await.unwrap();
         assert!(h.tenant_state_refs("acme").await.unwrap().is_empty());

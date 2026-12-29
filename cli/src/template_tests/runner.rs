@@ -34,7 +34,8 @@ pub struct CaseOutcome {
     /// Why it failed, or `None` when it passed.
     pub failure: Option<String>,
     /// How many times the case ran: `1`, or more when it asked for retries
-    /// and an earlier attempt failed.
+    /// and an earlier attempt failed; `0` when the time budget ran out
+    /// before it started.
     pub attempts: u32,
     /// Wall time across every attempt.
     pub duration_ms: u64,
@@ -261,7 +262,9 @@ where
     let mut last = None;
     while attempts <= retries {
         if tokio::time::Instant::now() >= deadline {
-            return (Some(ran_out()), attempts.max(1));
+            // A case the budget ran out on before its first attempt never
+            // ran: report 0 attempts, not 1 (#1168 R422).
+            return (Some(ran_out()), attempts);
         }
         attempts += 1;
         last = match tokio::time::timeout_at(deadline, once()).await {
@@ -574,6 +577,13 @@ async fn behavioral_inner(
     )?;
     let expect: crate::pipeline_test::spec::Expectation = serde_json::from_value(b.expect.clone())
         .map_err(|e| CliError::Config(format!("behavioral case '{}': `expect`: {e}", b.name)))?;
+    if !expect.has_any() {
+        return Err(CliError::Config(format!(
+            "behavioral case '{}': `expect` must set at least one of records / dlq / \
+             records_written / dlq_count / error",
+            b.name
+        )));
+    }
     let resolved = resolved_from_node(
         b.name.clone(),
         &node,
@@ -644,11 +654,27 @@ fn resolved_from_node(
         #[cfg(feature = "contract")]
         contract: node.contract.clone(),
         #[cfg(feature = "masking")]
-        masking: node.masking.clone(),
+        masking: masking_for_destination(node),
         input,
         page_size,
         clock,
     }
+}
+
+/// The row's masking spec narrowed to the rules its destination applies, as
+/// a real run compiles it (`compile_for_sink` over the sink template name and
+/// kind). A fixture for a named row is evidence of that row's behaviour, so it
+/// must not mask with rules scoped to another sink (#1168 R420). `None` when
+/// no rule applies, as the run then skips the pass.
+#[cfg(feature = "masking")]
+fn masking_for_destination(node: &crate::expand::ExpandedNode) -> Option<faucet_core::MaskingSpec> {
+    let spec = node.masking.as_ref()?;
+    let ids = [node.sink_ref.as_str(), node.sink.kind.as_str()];
+    let mut scoped = spec.clone();
+    scoped.rules.retain(|r| {
+        r.applies_to.is_empty() || r.applies_to.iter().any(|t| ids.contains(&t.as_str()))
+    });
+    (!scoped.rules.is_empty()).then_some(scoped)
 }
 
 async fn evaluate(
@@ -829,6 +855,63 @@ mod tests {
         assert!(name_matches("a-x-y-b", Some("a*x*b")));
         assert!(!name_matches("a-y-b", Some("a*x*b")));
         assert!(!name_matches("sink=bigquery", Some("sink=jsonl*")));
+    }
+
+    /// A row's fixture masks with the rules its own destination applies,
+    /// not every rule of the spec (#1168 R420).
+    #[cfg(feature = "masking")]
+    #[test]
+    fn a_row_fixture_masks_with_its_destination_rules() {
+        let cfg = crate::config::PipelineConfig::from_text(
+            r#"version: 1
+name: m
+pipeline:
+  sources:
+    rows: { type: csv, config: { path: in.csv } }
+  sinks:
+    files: { type: jsonl, config: { path: out.jsonl } }
+    other: { type: jsonl, config: { path: other.jsonl } }
+  masking:
+    rules:
+      - { name: everywhere, match: { fields: [ssn] }, action: { type: redact } }
+      - { name: only-files, match: { fields: [email] }, action: { type: redact }, applies_to: [files] }
+      - { name: only-other, match: { fields: [phone] }, action: { type: redact }, applies_to: [other] }
+matrix:
+  - id: a
+    source: { ref: rows }
+    sink: { ref: files }
+"#,
+            std::path::Path::new("m.yaml"),
+        )
+        .unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        let scoped = masking_for_destination(&nodes[0]).expect("rules apply");
+        let names: Vec<Option<&str>> = scoped.rules.iter().map(|r| r.name.as_deref()).collect();
+        assert_eq!(names, [Some("everywhere"), Some("only-files")]);
+
+        let mut node = nodes[0].clone();
+        node.masking
+            .as_mut()
+            .unwrap()
+            .rules
+            .retain(|r| r.name.as_deref() == Some("only-other"));
+        assert!(masking_for_destination(&node).is_none());
+    }
+
+    /// A case the run's budget ran out on before its first attempt reports
+    /// zero attempts (#1168 R422).
+    #[tokio::test]
+    async fn a_case_the_budget_never_started_reports_zero_attempts() {
+        let limits = crate::template_tests::trust::TestLimits {
+            run_budget: std::time::Duration::ZERO,
+            ..crate::template_tests::trust::limits()
+        };
+        let (failure, attempts) =
+            with_run_limits(limits, async { attempt(2, || async { Ok(None) }).await }).await;
+        assert_eq!(attempts, 0);
+        assert!(failure.unwrap().contains("time budget ran out"));
+        let (failure, attempts) = attempt(0, || async { Ok(None) }).await;
+        assert_eq!((failure, attempts), (None, 1));
     }
 
     #[test]

@@ -123,6 +123,10 @@ pub fn pair_files(files: Vec<RemoteFile>) -> Paired {
     type Entry = (String, ConfigFormat, String, Option<String>);
     let mut templates: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
     let mut sidecars: BTreeMap<String, (String, String, Option<String>)> = BTreeMap::new();
+    // Stems with more than one sidecar, and every sidecar name seen for them.
+    // Which one a pull would keep depends on fetch completion order, so the
+    // template is skipped rather than given whichever arrived last (#1168 R241).
+    let mut ambiguous: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut warnings = Vec::new();
 
     for f in files {
@@ -130,10 +134,10 @@ pub fn pair_files(files: Vec<RemoteFile>) -> Paired {
             if let Some((prev, _, _)) =
                 sidecars.insert(stem.to_string(), (f.name.clone(), f.body, f.error))
             {
-                warnings.push(format!(
-                    "'{stem}': two sidecars ('{prev}' and '{}'); using '{}'",
-                    f.name, f.name
-                ));
+                let names = ambiguous
+                    .entry(stem.to_string())
+                    .or_insert_with(|| vec![prev]);
+                names.push(f.name.clone());
             }
         } else if let Some(fmt) = template_format(&f.name) {
             templates
@@ -149,6 +153,17 @@ pub fn pair_files(files: Vec<RemoteFile>) -> Paired {
             let names: Vec<&str> = entries.iter().map(|(n, _, _, _)| n.as_str()).collect();
             let why = format!(
                 "'{stem}': ambiguous — {} all name the same template; skipped",
+                names.join(", ")
+            );
+            warnings.push(why.clone());
+            sidecars.remove(&stem);
+            out.push(RemoteTemplate::unusable(stem, why));
+            continue;
+        }
+        if let Some(mut names) = ambiguous.remove(&stem) {
+            names.sort();
+            let why = format!(
+                "'{stem}': ambiguous sidecars — {} all describe the same template; skipped",
                 names.join(", ")
             );
             warnings.push(why.clone());
@@ -1026,6 +1041,34 @@ mod tests {
         assert!(p.warnings.iter().any(|w| w.contains("'dup': ambiguous")));
         assert!(p.warnings.iter().any(|w| w.contains("'bad': sidecar")));
         assert!(p.warnings.iter().any(|w| w.contains("lonely.faucet.yaml")));
+    }
+
+    /// Two sidecars for one stem make the template unusable in either fetch
+    /// order, instead of taking whichever completed last (#1168 R241).
+    #[test]
+    fn duplicate_sidecars_make_the_template_unusable_in_any_order() {
+        for files in [
+            vec![
+                f("a.yaml", "version: 1"),
+                f("a.faucet.yaml", "launch: true"),
+                f("a.faucet.yml", "launch: false"),
+            ],
+            vec![
+                f("a.faucet.yml", "launch: false"),
+                f("a.faucet.yaml", "launch: true"),
+                f("a.yaml", "version: 1"),
+            ],
+        ] {
+            let p = pair_files(files);
+            assert_eq!(p.templates.len(), 1);
+            let why = p.templates[0].unusable.as_deref().expect("unusable");
+            assert_eq!(
+                why,
+                "'a': ambiguous sidecars — a.faucet.yaml, a.faucet.yml all describe the same template; skipped"
+            );
+            assert!(p.templates[0].sidecar.is_none());
+            assert_eq!(p.warnings, vec![why.to_string()]);
+        }
     }
 
     #[test]

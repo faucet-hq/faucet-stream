@@ -83,12 +83,17 @@ pub fn generate(suite: &Suite, params: &ParamsSpec) -> CliResult<Vec<GeneratedCa
     }
 
     // A duplicate name makes `--filter` ambiguous and the report unreadable.
+    // Behavioral cases run after these under their own names, so they share
+    // the check (#1168 R423).
     let mut seen = BTreeSet::new();
-    for c in &out {
-        if !seen.insert(c.name.clone()) {
+    for name in out
+        .iter()
+        .map(|c| &c.name)
+        .chain(suite.behavioral.iter().map(|b| &b.name))
+    {
+        if !seen.insert(name.clone()) {
             return Err(CliError::Config(format!(
-                "template test suite: duplicate case name '{}'",
-                c.name
+                "template test suite: duplicate case name '{name}'"
             )));
         }
     }
@@ -768,6 +773,49 @@ mod tests {
         };
         let err = generate(&suite, &ParamsSpec::new()).expect_err("dupe");
         assert!(err.to_string().contains("duplicate case name"), "{err}");
+    }
+
+    /// A behavioral case sharing a name with a generated case, or with
+    /// another behavioral case, is refused (#1168 R423).
+    #[test]
+    fn behavioral_names_share_the_duplicate_check() {
+        let behavioral = |name: &str| super::super::spec::Behavioral {
+            name: name.into(),
+            params: BTreeMap::new(),
+            page_size: None,
+            row: None,
+            input: serde_json::json!([]),
+            expect: serde_json::json!({"records_written": 0}),
+            retries: 0,
+        };
+        let suite = Suite {
+            cases: vec![Case {
+                name: "a".into(),
+                params: BTreeMap::new(),
+                expect: Expect::default(),
+                retries: 0,
+            }],
+            combine: None,
+            auto: None,
+            behavioral: vec![behavioral("a")],
+        };
+        let err = generate(&suite, &ParamsSpec::new()).expect_err("dupe");
+        assert!(err.to_string().contains("duplicate case name 'a'"), "{err}");
+        let suite = Suite {
+            cases: Vec::new(),
+            combine: None,
+            auto: None,
+            behavioral: vec![behavioral("b"), behavioral("b")],
+        };
+        let err = generate(&suite, &ParamsSpec::new()).expect_err("dupe");
+        assert!(err.to_string().contains("duplicate case name 'b'"), "{err}");
+        let suite = Suite {
+            cases: Vec::new(),
+            combine: None,
+            auto: None,
+            behavioral: vec![behavioral("b"), behavioral("c")],
+        };
+        assert!(generate(&suite, &ParamsSpec::new()).unwrap().is_empty());
     }
 
     #[test]

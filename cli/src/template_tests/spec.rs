@@ -315,6 +315,19 @@ impl Suite {
                     "{what}: every behavioral case needs a non-empty `name`"
                 )));
             }
+            // A case with nothing to assert passes on any successful run, so
+            // it would count as launch evidence without checking anything
+            // (#1168 R418). A malformed `expect` fails the case when it runs.
+            if let Ok(expect) =
+                serde_json::from_value::<crate::pipeline_test::spec::Expectation>(b.expect.clone())
+                && !expect.has_any()
+            {
+                return Err(CliError::Config(format!(
+                    "{what}: behavioral case '{}': `expect` must set at least one of records / \
+                     dlq / records_written / dlq_count / error",
+                    b.name
+                )));
+            }
             check_retries(what, &b.name, b.retries)?;
         }
         Ok(())
@@ -333,6 +346,41 @@ pub(crate) fn check_retries(what: &str, case: &str, retries: u32) -> CliResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A behavioral case that asserts nothing is refused at load
+    /// (#1168 R418).
+    #[test]
+    fn a_behavioral_case_without_an_assertion_is_refused() {
+        let err = SuiteFile::parse(
+            r#"
+version: 1
+template: orders
+suite:
+  behavioral:
+    - name: empty
+      input: [{ "id": 1 }]
+      expect: {}
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("behavioral case 'empty': `expect` must set at least one of"),
+            "{err}"
+        );
+        SuiteFile::parse(
+            r#"
+version: 1
+template: orders
+suite:
+  behavioral:
+    - name: counted
+      input: [{ "id": 1 }]
+      expect: { records_written: 1 }
+"#,
+        )
+        .unwrap();
+    }
 
     #[test]
     fn parses_a_full_suite() {

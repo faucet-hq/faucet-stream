@@ -92,6 +92,7 @@ pub fn tool_defs(ctx: &McpContext) -> Vec<ToolDef> {
                 "properties": {
                     "config": { "type": "string" },
                     "dry_run": { "type": "boolean", "description": "If true, validate + preview only; do not write to any sink." },
+                    "idempotency_key": { "type": "string", "description": "faucet serve only: a retry with the same key and the same request returns the run the first call queued instead of queueing another (a different request under a key in use is refused)." },
                     "selection": { "type": "object", "description": "Run only some matrix rows / streams: { select: [ids], only: [globs], skip: [ids|globs], tags: [..], status: [available|draft|archived], include_parents: off|eligible|all }. Omit to run every row." },
                     "depends_on": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } }, "description": "Completion dependencies between the run's rows / streams, added to the config's own `depends_on:`: { \"orders\": [\"customers\"] } starts orders only after customers completes. Every name must be a row / stream of the run; a cycle is refused." },
                     "pool": { "type": "string", "description": "Execution pool to run in (faucet serve): wins over the config's `pool:`; default `default`. A pool no live replica serves is refused." }
@@ -241,6 +242,7 @@ pub fn tool_defs(ctx: &McpContext) -> Vec<ToolDef> {
                         "overlay_version": { "description": "Version of a registered overlay: a number or a channel. Default \"stable\".", "oneOf": [{ "type": "integer" }, { "type": "string" }] },
                         "env": { "type": "object", "description": "Per-run overrides for ${env:VAR} resolution." },
                         "dry_run": { "type": "boolean", "description": "If true, materialize + validate only; do not write to any sink." },
+                        "idempotency_key": { "type": "string", "description": "faucet serve only: a retry with the same key and the same request returns the run the first call queued instead of queueing another (a different request under a key in use is refused)." },
                         "selection": { "type": "object", "description": "Run only some matrix rows / streams: { select: [ids], only: [globs], skip: [ids|globs], tags: [..], status: [available|draft|archived], include_parents: off|eligible|all }. Omit to run every row." },
                         "depends_on": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } }, "description": "Completion dependencies between the run's rows / streams, added to the config's own `depends_on:`: { \"orders\": [\"customers\"] } starts orders only after customers completes. Every name must be a row / stream of the run; a cycle is refused." },
                         "allow_untested": { "type": "boolean", "description": "Run a version whose tests are not `passing`. Once the template has been launched such a run is refused without it; with it the run is labelled `allow_untested=true` and audited. Default false." },
@@ -736,6 +738,9 @@ async fn validate_config(ctx: &McpContext, args: &Value) -> Result<String, Strin
 
     let nodes = crate::expand::expand(&cfg).map_err(|e| e.to_string())?;
     screen_paths(ctx, &cfg, &nodes)?;
+    // Compile every row's transform chain, as `faucet validate` does: a
+    // known transform with bad arguments must not pass (#1168 R271).
+    crate::commands::validate::check_transforms(&nodes).map_err(|e| e.to_string())?;
     let rows: Vec<Value> = nodes
         .iter()
         .map(|n| {
@@ -782,9 +787,28 @@ async fn preview_unscoped(ctx: &McpContext, args: &Value) -> Result<String, Stri
 
     screen_config(ctx, text)?;
     let cfg = parse_config(ctx, text)?;
+    // The config's own `auth:` catalog, so a connector naming a provider by
+    // `auth: { ref }` previews as it runs; a caller's providers meet the
+    // caller reference policy first (#1168 R269).
+    let own_auth;
+    let auth = match &cfg.auth {
+        Some(_) => {
+            if let Some(origin) = ctx.submitted {
+                crate::serve::load::screen_auth_catalog(
+                    &cfg,
+                    &crate::serve::references::installed().for_origin(origin, None),
+                )
+                .map_err(|e| e.api_error().error.message)?;
+            }
+            own_auth = crate::auth_catalog::build_auth_catalog(cfg.auth.as_ref())
+                .map_err(|e| e.to_string())?;
+            &own_auth
+        }
+        None => &ctx.auth,
+    };
     if crate::topology::is_topology(&cfg) {
         screen_paths(ctx, &cfg, &[])?;
-        return crate::topology::preview_to_string(&cfg, &ctx.auth, limit)
+        return crate::topology::preview_to_string(&cfg, auth, limit)
             .await
             .map_err(|e| e.to_string());
     }
@@ -797,6 +821,13 @@ async fn preview_unscoped(ctx: &McpContext, args: &Value) -> Result<String, Stri
     {
         crate::serve::load::confine_sql_nodes(&mut nodes);
     }
+    // The rows a `selection` picks (a dry run's), not the matrix's first.
+    if let Some(sel) = selection_arg(args)? {
+        nodes = sel
+            .apply_resolved(&cfg, nodes, auth)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     let first_root = nodes
         .iter()
         .find(|n| matches!(n.role, crate::expand::NodeRole::Root))
@@ -804,10 +835,9 @@ async fn preview_unscoped(ctx: &McpContext, args: &Value) -> Result<String, Stri
 
     let mut source_cfg = first_root.source.config.clone();
     crate::preview_sample::bound_batch_size(&first_root.source.kind, &mut source_cfg, limit);
-    let source =
-        crate::registry::build_source(&first_root.source.kind, source_cfg, &ctx.auth, None)
-            .await
-            .map_err(|e| e.to_string())?;
+    let source = crate::registry::build_source(&first_root.source.kind, source_cfg, auth, None)
+        .await
+        .map_err(|e| e.to_string())?;
     let stages =
         crate::transforms::compile_transforms(&first_root.transforms).map_err(|e| e.to_string())?;
     let compiled = stages
@@ -892,6 +922,7 @@ async fn run_pipeline(ctx: &McpContext, args: &Value) -> Result<String, String> 
             "selection",
             "depends_on",
             "pool",
+            "idempotency_key",
         ] {
             if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
                 req[key] = v.clone();
@@ -1343,8 +1374,21 @@ async fn run_template(ctx: &McpContext, args: &Value) -> Result<String, String> 
     if let Some(server) = &ctx.server {
         if !dry_run {
             let pool = args.get("pool").and_then(Value::as_str).map(str::to_string);
+            let idempotency_key = args
+                .get("idempotency_key")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             return run_template_on_server(
-                server, id, version, supplied, env, sink, selection, depends_on, pool,
+                server,
+                id,
+                version,
+                supplied,
+                env,
+                sink,
+                selection,
+                depends_on,
+                pool,
+                idempotency_key,
             )
             .await;
         }
@@ -1389,44 +1433,41 @@ async fn run_template(ctx: &McpContext, args: &Value) -> Result<String, String> 
         // Validate the materialized config without touching a sink, and never
         // echo the body — a secret param value would be in it.
         let cfg = parse_config_with(&materialized.body, crate::params::BindMode::Strict, None)?;
-        // On a server, the caller's param values meet the caller reference
-        // policy before a dry run resolves a selection against the source.
-        if let Some(server) = &ctx.server {
-            let doc: Value = serde_json::from_str(&materialized.body).map_err(|e| e.to_string())?;
-            let tenant = server.actor.tenant.as_deref();
-            let policy = server
-                .state
-                .references()
-                .for_origin(server.state.caller_origin(), tenant);
-            if let Err(e) = crate::serve::load::refuse_caller_params(
-                &doc,
-                &cfg,
-                &materialized.caller_fields,
-                &policy,
-                tenant.is_some(),
-            ) {
-                let message = e.api_error().error.message;
-                crate::serve::audit::write_target_detail(
-                    &server.state,
-                    &server.actor,
-                    "policy.denied",
-                    "template params".into(),
-                    crate::secrets::registry::redact_message(&message),
-                    "denied",
+        // On a server, a dry run loads the body exactly as the run would: the
+        // caller's param values meet the caller reference policy, and a
+        // tenant's connections and `${tenant.*}` values are bound, so a
+        // selection that discovers through a tenant connection resolves as the
+        // real submission does (#1168 R270).
+        let nodes = if let Some(server) = &ctx.server {
+            let principal = crate::runtime::Principal::new(
+                server.actor.clone(),
+                crate::runtime::Origin::Trusted,
+            );
+            let sub = crate::runtime::server::Submission {
+                caller_fields: Some(&materialized.caller_fields),
+                ..crate::runtime::server::Submission::new(
+                    &materialized.body,
+                    crate::serve::load::ConfigFormat::Json,
                 )
-                .await;
-                return Err(message);
-            }
-        }
-        let mut nodes = crate::expand::expand(&cfg).map_err(|e| e.to_string())?;
-        if let Some(sel) = &materialized.selection {
-            let auth = crate::auth_catalog::build_auth_catalog(cfg.auth.as_ref())
-                .map_err(|e| e.to_string())?;
-            nodes = sel
-                .apply_resolved(&cfg, nodes, &auth)
+                .selected(materialized.selection.as_ref())
+                .for_run()
+            };
+            crate::runtime::server::load(&server.state, &principal, sub)
                 .await
-                .map_err(|e| e.to_string())?;
-        }
+                .map_err(|e| e.api_error().error.message)?
+                .nodes
+        } else {
+            let mut nodes = crate::expand::expand(&cfg).map_err(|e| e.to_string())?;
+            if let Some(sel) = &materialized.selection {
+                let auth = crate::auth_catalog::build_auth_catalog(cfg.auth.as_ref())
+                    .map_err(|e| e.to_string())?;
+                nodes = sel
+                    .apply_resolved(&cfg, nodes, &auth)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            nodes
+        };
         let run_set: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
         let rows = nodes.len();
         return Ok(pretty(&json!({
@@ -1498,6 +1539,7 @@ async fn run_template_on_server(
     selection: Option<crate::select::SelectionRequest>,
     depends_on: Option<crate::run_deps::RunDependencies>,
     pool: Option<String>,
+    idempotency_key: Option<String>,
 ) -> Result<String, String> {
     use crate::runtime::server::{TriggerOutcome, trigger_template};
     use crate::serve::handlers::templates::{OverlayRef, TriggerBody};
@@ -1521,6 +1563,9 @@ async fn run_template_on_server(
         depends_on,
         allow_untested: sink.allow_untested,
         pool,
+        // A retry after a lost response must not queue a second run
+        // (#1168 R272).
+        idempotency_key,
         ..Default::default()
     };
     let outcome = trigger_template(
@@ -1930,6 +1975,78 @@ mod tests {
         let text = out["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("\"mode\": \"matrix\""));
         assert!(text.contains("\"valid\": true"));
+    }
+
+    /// A recognised transform with bad arguments fails validation, as
+    /// `faucet validate` reports it (#1168 R271).
+    #[tokio::test]
+    async fn validate_config_compiles_each_row_transform_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = csv_config(dir.path()).replace(
+            "  sink:\n",
+            "  transforms:\n    - type: cast\n      config: { fields: { id: not-a-type } }\n  sink:\n",
+        );
+        assert_ne!(bad, csv_config(dir.path()));
+        let out = call_tool(&ctx(false), "validate_config", &json!({ "config": bad })).await;
+        assert_eq!(out["isError"], true, "{out}");
+    }
+
+    /// A dry run previews the row its selection picks, and a connector
+    /// naming a provider from the config's own `auth:` catalog previews as it
+    /// would run (#1168 R269).
+    #[tokio::test]
+    async fn a_dry_run_previews_the_selected_row_with_the_config_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [("a.csv", "id\n1\n"), ("b.csv", "id\n2\n")] {
+            std::fs::write(dir.path().join(name), body).unwrap();
+        }
+        let config = format!(
+            "version: 1\nname: t\nauth:\n  shared: {{ type: static, config: {{ token: x }} }}\npipeline:\n  sources:\n    a: {{ type: csv, config: {{ path: {a} }} }}\n    b: {{ type: csv, config: {{ path: {b} }} }}\n  sink: {{ type: jsonl, config: {{ path: {out} }} }}\nmatrix:\n  - id: first\n    source: {{ ref: a }}\n  - id: second\n    source: {{ ref: b }}\n",
+            a = dir.path().join("a.csv").display(),
+            b = dir.path().join("b.csv").display(),
+            out = dir.path().join("out.jsonl").display(),
+        );
+        let out = call_tool(
+            &ctx(true),
+            "run_pipeline",
+            &json!({"config": config, "dry_run": true, "selection": {"select": ["second"]}}),
+        )
+        .await;
+        assert_eq!(out["isError"], false, "{out}");
+        let text = out["content"][0]["text"].as_str().unwrap();
+        let preview: Value =
+            serde_json::from_str(text.split("-- preview --\n").nth(1).unwrap()).unwrap();
+        assert_eq!(preview["row"], "second", "{text}");
+        assert_eq!(preview["records"][0]["id"], json!(2), "{text}");
+    }
+
+    /// A retried server-backed run with the same idempotency key returns the
+    /// run the first call queued (#1168 R272).
+    #[tokio::test]
+    async fn a_retried_server_run_with_its_key_is_not_queued_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(true).with_server(crate::mcp::ChangeProposer {
+            state: crate::serve::test_support::test_state(),
+            actor: crate::serve::rbac::AuthContext::system("agent"),
+        });
+        let args = json!({"config": csv_config(dir.path()), "idempotency_key": "retry-1"});
+        let run_id = |out: &Value| -> String {
+            let text = out["content"][0]["text"].as_str().unwrap();
+            let v: Value = serde_json::from_str(text).unwrap();
+            v["run_id"].as_str().unwrap().to_string()
+        };
+        let first = call_tool(&c, "run_pipeline", &args).await;
+        assert_eq!(first["isError"], false, "{first}");
+        let again = call_tool(&c, "run_pipeline", &args).await;
+        assert_eq!(again["isError"], false, "{again}");
+        assert_eq!(run_id(&first), run_id(&again));
+        let other = call_tool(
+            &c,
+            "run_pipeline",
+            &json!({"config": csv_config(dir.path())}),
+        )
+        .await;
+        assert_ne!(run_id(&first), run_id(&other));
     }
 
     #[tokio::test]

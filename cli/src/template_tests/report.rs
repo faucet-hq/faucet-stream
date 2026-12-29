@@ -31,6 +31,11 @@ pub struct ReportedCase {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
     pub params: serde_json::Value,
+    /// Runs it took: more than `1` only after retries, `0` when the time
+    /// budget ran out before it started.
+    pub attempts: u32,
+    /// Wall time across every attempt.
+    pub duration_ms: u64,
 }
 
 impl SuiteReport {
@@ -44,6 +49,8 @@ impl SuiteReport {
                 status: if c.passed { "pass" } else { "fail" },
                 failure: c.failure.clone(),
                 params: serde_json::to_value(&c.params).unwrap_or(serde_json::Value::Null),
+                attempts: c.attempts,
+                duration_ms: c.duration_ms,
             })
             .collect();
         Self {
@@ -63,7 +70,15 @@ impl SuiteReport {
         out.push_str(&format!("template {}{version}\n", self.template));
         for c in &self.cases {
             let mark = if c.status == "pass" { "ok  " } else { "FAIL" };
-            out.push_str(&format!("  {mark} [{}] {}\n", c.origin, c.name));
+            let tries = match c.attempts {
+                0 => " (never started)".to_string(),
+                1 => String::new(),
+                n => format!(" (after {n} attempts)"),
+            };
+            out.push_str(&format!(
+                "  {mark} [{}] {}{tries} ({} ms)\n",
+                c.origin, c.name, c.duration_ms
+            ));
             if let Some(f) = &c.failure {
                 out.push_str(&format!("       {f}\n"));
             }
@@ -119,6 +134,27 @@ mod tests {
         );
         assert!(text.contains("expected this combination to fail"), "{text}");
         assert!(text.contains("2 case(s): 1 passed, 1 failed"), "{text}");
+    }
+
+    /// Retries and durations reach both renderings, and a case the budget
+    /// never let start says so (#1168 R422).
+    #[test]
+    fn reports_carry_attempts_and_durations() {
+        let mut o = outcome();
+        o.cases[0].attempts = 3;
+        o.cases[0].duration_ms = 42;
+        o.cases[1].attempts = 0;
+        let r = SuiteReport::new("t", None, &o);
+        let text = r.render_human();
+        assert!(text.contains("jsonl (after 3 attempts) (42 ms)"), "{text}");
+        assert!(
+            text.contains("auto:missing-tenant (never started)"),
+            "{text}"
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["cases"][0]["attempts"], 3);
+        assert_eq!(json["cases"][0]["duration_ms"], 42);
+        assert_eq!(json["cases"][1]["attempts"], 0);
     }
 
     #[test]
