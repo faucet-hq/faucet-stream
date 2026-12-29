@@ -119,22 +119,23 @@ impl SqlDialect for Sqlite {
     /// one leaves the column typeless (legal in SQLite).
     fn cleanup_create_sql(
         &self,
-        _target: &TableTarget,
+        target: &TableTarget,
         key: &[String],
-        key_types: &[Option<&str>],
+        _key_types: &[Option<&str>],
     ) -> Result<String, FaucetError> {
+        // Derived from the target's own columns, so each key column gets the
+        // affinity the join compares under: a STRICT `ANY` column stays
+        // typeless (a copied `ANY` would become NUMERIC and turn '01' into 1,
+        // R65) and a declared type is never re-parsed.
         let cols = key
             .iter()
-            .zip(key_types)
-            .map(|(col, declared)| match declared.and_then(safe_type_spec) {
-                Some(t) => format!("{} {t}", quote_ident(col)),
-                None => quote_ident(col),
-            })
+            .map(|c| quote_ident(c))
             .collect::<Vec<_>>()
             .join(", ");
         Ok(format!(
-            "CREATE TEMP TABLE {} ({cols})",
-            self.cleanup_keys_table()
+            "CREATE TEMP TABLE {} AS SELECT {cols} FROM {} WHERE 0",
+            self.cleanup_keys_table(),
+            target.reference
         ))
     }
 

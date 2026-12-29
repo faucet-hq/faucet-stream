@@ -1401,26 +1401,17 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_temp_table_mirrors_declared_types() {
+    fn cleanup_temp_table_takes_the_targets_own_column_affinity() {
+        // R65: derived from the target (so a STRICT `ANY` key stays typeless
+        // and '01' is not turned into 1), not from a copied declared type.
         let sql = build_cleanup_temp_table_sql(&[
             ("id".to_string(), "INTEGER".to_string()),
             ("slug".to_string(), "VARCHAR(255)".to_string()),
         ]);
         assert_eq!(
             sql,
-            "CREATE TEMP TABLE temp.`faucet_cleanup_keys` (`id` INTEGER, `slug` VARCHAR(255))"
+            "CREATE TEMP TABLE temp.`faucet_cleanup_keys` AS SELECT `id`, `slug` FROM `` WHERE 0"
         );
-    }
-
-    #[test]
-    fn cleanup_temp_table_omits_an_unusable_type() {
-        // A typeless column is legal in SQLite; it only loses type affinity.
-        let sql = build_cleanup_temp_table_sql(&[("id".to_string(), String::new())]);
-        assert_eq!(sql, "CREATE TEMP TABLE temp.`faucet_cleanup_keys` (`id`)");
-        // A declared type that isn't type-spec-shaped is dropped rather than
-        // pasted into DDL.
-        let sql = build_cleanup_temp_table_sql(&[("id".to_string(), "INT); DROP".to_string())]);
-        assert_eq!(sql, "CREATE TEMP TABLE temp.`faucet_cleanup_keys` (`id`)");
     }
 
     #[test]

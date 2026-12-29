@@ -1187,6 +1187,15 @@ fn mssql_keyword(t: faucet_core::SqlBaseType) -> &'static str {
     Mssql.type_name(t)
 }
 
+/// The columns whose nullability is relaxed without also being widened (a
+/// widened column is relaxed by its own `ALTER COLUMN`).
+fn relax_only(evolution: &faucet_core::SchemaEvolution) -> impl Iterator<Item = &String> {
+    evolution
+        .relax_nullability
+        .iter()
+        .filter(|c| !evolution.widenings.iter().any(|w| &w.name == *c))
+}
+
 /// The nullability a widened column keeps: a widening that gains `null`
 /// relaxes it, any other re-states the column's current nullability.
 fn widened_nullability(
@@ -1816,14 +1825,21 @@ impl MssqlDriver {
             let t =
                 faucet_core::json_schema_base_type(&c.to).unwrap_or(faucet_core::SqlBaseType::Text);
             let from = c.from.as_ref().and_then(faucet_core::json_schema_base_type);
-            let nullable = widened_nullability(
-                c.from.as_ref(),
-                &c.to,
-                current
-                    .iter()
-                    .find(|i| i.name == c.name)
-                    .map(|i| i.is_nullable),
-            );
+            // A column both widened and relaxed gets both in this one ALTER:
+            // the relax loop below would otherwise re-state the pre-widening
+            // type and undo the widening (R64).
+            let nullable = if evolution.relax_nullability.contains(&c.name) {
+                Some(true)
+            } else {
+                widened_nullability(
+                    c.from.as_ref(),
+                    &c.to,
+                    current
+                        .iter()
+                        .find(|i| i.name == c.name)
+                        .map(|i| i.is_nullable),
+                )
+            };
             let sql = build_alter_type_sql(
                 &self.table_quoted,
                 &c.name,
@@ -1838,7 +1854,7 @@ impl MssqlDriver {
             // `ALTER COLUMN … NULL` must re-state the column's exact declared type
             // (length, precision, scale, collation); anything coarser rewrites the
             // column (SQL-34).
-            for col in &evolution.relax_nullability {
+            for col in relax_only(evolution) {
                 let Some(info) = current.iter().find(|c| &c.name == col) else {
                     // Column not found in the live schema — nothing to relax.
                     continue;
@@ -2342,6 +2358,22 @@ mod tests {
         // A non-ASCII key may equal any text key under an accent-insensitive
         // collation, so it never shares a MERGE with another key.
         assert_eq!(page_plans(&distinct, &spec).len(), 2);
+    }
+
+    #[test]
+    fn a_widened_and_relaxed_column_is_altered_once() {
+        use serde_json::json;
+        let evolution = faucet_core::SchemaEvolution {
+            widenings: vec![faucet_core::ColumnChange {
+                name: "a".into(),
+                from: Some(json!({"type": "integer"})),
+                to: json!({"type": ["number", "null"]}),
+            }],
+            relax_nullability: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        let relaxed: Vec<&String> = relax_only(&evolution).collect();
+        assert_eq!(relaxed, [&"b".to_string()]);
     }
 
     // dataset_uri test is skipped: MssqlSink::new() requires a live pool
