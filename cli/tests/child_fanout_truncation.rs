@@ -165,3 +165,96 @@ async fn the_composer_refuses_a_child_stream_on_a_truncating_sink() {
         assert!(err.contains(expected), "{sink}: {err}");
     }
 }
+
+#[cfg(all(feature = "source-file", feature = "sink-file", feature = "transforms"))]
+#[test]
+fn pending_parent_handoffs_survive_a_failed_grandchild() {
+    use faucet_core::{KeySuffix, StateKey, StateStore};
+
+    on_big_stack(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().display();
+        let root_input = dir.path().join("root.jsonl");
+        let child_input = dir.path().join("child.jsonl");
+        let leaf_input = dir.path().join("leaf.jsonl");
+        std::fs::write(&root_input, "{\"id\":\"root-id\"}\n").unwrap();
+        std::fs::write(&child_input, "{\"id\":\"child-id\"}\n").unwrap();
+        std::fs::write(&leaf_input, "invalid JSON\n").unwrap();
+        let yaml = format!(
+            r#"
+version: 1
+name: handoff
+pipeline:
+  source:
+    type: file
+    config: {{ path: "{base}/root.jsonl", incremental: {{ by: name }} }}
+  sink:
+    type: file
+    config: {{ path: "{base}/root-out.jsonl", mode: append }}
+  state: {{ type: file, config: {{ path: "{base}/state" }} }}
+matrix:
+  - id: root
+  - id: child
+    parent: root
+    parent_key: id
+    source: {{ config: {{ path: "{base}/child.jsonl" }} }}
+    sink: {{ config: {{ path: "{base}/child-out-${{root.id}}.jsonl" }} }}
+  - id: leaf
+    parent: child
+    parent_key: id
+    source: {{ config: {{ path: "{base}/leaf.jsonl" }} }}
+    sink: {{ config: {{ path: "{base}/leaf-out-${{child.id}}.jsonl" }} }}
+    transforms:
+      - type: set
+        config: {{ values: {{ parent: "${{child.id}}" }} }}
+"#
+        );
+        let first = faucet_cli::run_from_yaml_str(&yaml).await.unwrap();
+        assert_eq!(first.failure_count(), 1, "{first:?}");
+        assert_eq!(first.invocations.last().unwrap().row_id, "leaf");
+        let state = faucet_core::FileStateStore::new(dir.path().join("state"));
+        let root = StateKey::invocation("handoff", "root");
+        let child = StateKey::invocation("handoff", "child")
+            .with_parent_value(&serde_json::json!("root-id"));
+        for key in [&root, &child] {
+            assert!(state.get(&key.render()).await.unwrap().is_none());
+            assert!(
+                state
+                    .get(&key.clone().with_suffix(KeySuffix::FanOut).render())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        std::fs::remove_file(root_input).unwrap();
+        std::fs::remove_file(child_input).unwrap();
+        std::fs::write(leaf_input, "{\"value\":7}\n").unwrap();
+        let retry = faucet_cli::run_from_yaml_str(&yaml).await.unwrap();
+        assert_eq!(retry.failure_count(), 0, "{retry:?}");
+        for key in [&root, &child] {
+            assert!(state.get(&key.render()).await.unwrap().is_some());
+            assert!(
+                state
+                    .get(&key.clone().with_suffix(KeySuffix::FanOut).render())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        for output in ["root-out.jsonl", "child-out-root-id.jsonl"] {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(output))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+        let leaf: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("leaf-out-child-id.jsonl")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(leaf, serde_json::json!({"parent":"child-id","value":7}));
+    });
+}

@@ -55,6 +55,8 @@ pub enum KeySuffix {
     Status,
     /// `::__lease__` — held while a run of the invocation is in flight.
     Lease,
+    /// `::__fan_out__` — pending matrix parent handoff.
+    FanOut,
     /// `{pipeline}::__replication__` — the snapshot→CDC phase marker.
     Replication,
     /// `{pipeline}::__backfill__::{range hash}` — a backfill's progress marker.
@@ -80,6 +82,7 @@ impl KeySuffix {
             Self::RollbackRun(run) => ("__rollback__", Some(run.as_str())),
             Self::Status => ("__status__", None),
             Self::Lease => ("__lease__", None),
+            Self::FanOut => ("__fan_out__", None),
             Self::Replication => ("__replication__", None),
             Self::Backfill(h) => ("__backfill__", Some(h.as_str())),
             Self::ServeBackfill(h) => ("__serve_backfill__", Some(h.as_str())),
@@ -419,6 +422,7 @@ impl StateKey {
                 "__profiling__" if i + 1 == segs.len() => KeySuffix::Profiling,
                 "__status__" if i + 1 == segs.len() => KeySuffix::Status,
                 "__lease__" if i + 1 == segs.len() => KeySuffix::Lease,
+                "__fan_out__" if i + 1 == segs.len() => KeySuffix::FanOut,
                 "__rollback__" if i + 1 < segs.len() => {
                     KeySuffix::RollbackRun(join(&segs[i + 1..]))
                 }
@@ -674,6 +678,7 @@ mod tests {
             (KeySuffix::RollbackRun("x".into()), "p::r::__rollback__::x"),
             (KeySuffix::Status, "p::r::__status__"),
             (KeySuffix::Lease, "p::r::__lease__"),
+            (KeySuffix::FanOut, "p::r::__fan_out__"),
         ];
         for (suffix, want) in cases {
             assert!(!suffix.is_pipeline_level());

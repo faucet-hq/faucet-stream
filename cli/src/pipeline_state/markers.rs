@@ -50,6 +50,10 @@ impl RunMarkers {
         self.lease.as_ref().map(LeaseGuard::lost)
     }
 
+    pub(crate) fn take_lease(&mut self) -> Option<LeaseGuard> {
+        self.lease.take()
+    }
+
     /// Stop `run` at its next page boundary once the lease is lost. The
     /// returned guard ends the watch when dropped.
     pub fn stop_on_lease_loss(

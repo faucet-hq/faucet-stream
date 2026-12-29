@@ -323,6 +323,7 @@ fn marker_summary(e: &KeyEntry) -> String {
                 fmt(&o.last_failure)
             )
         }
+        KeyKind::FanOut => "pending parent records".into(),
         KeyKind::Lease => match RunLease::from_value(v.clone()) {
             Some(l) if lease::is_active_key(&e.key.key, &l, Utc::now()) => {
                 format!("run {} in flight", l.run_id)

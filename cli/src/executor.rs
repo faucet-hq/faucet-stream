@@ -43,7 +43,22 @@ use tokio::sync::{Mutex, Semaphore};
 /// Captured fan-out records, keyed by node id. Records are held as `Arc<Value>`
 /// so the per-level snapshot and per-child-unit hand-off are pointer bumps, not
 /// deep clones of the JSON tree (#160).
-type CapturedRecords = Arc<Mutex<HashMap<String, Vec<Arc<Value>>>>>;
+type CapturedRecords = Arc<Captures>;
+
+mod handoff;
+
+#[derive(Clone)]
+struct CapturedParent {
+    record: Arc<Value>,
+    clock: Option<DateTime<FixedOffset>>,
+}
+
+#[derive(Default)]
+struct Captures {
+    rows: Mutex<HashMap<String, Vec<CapturedParent>>>,
+    pending: Mutex<Vec<handoff::Settlement>>,
+    cancel: CancellationToken,
+}
 
 /// Enumerated discovery dimensions (#501), keyed by discovery row id. Populated
 /// by discovery invocations, read when building the `for_each` cross-product.
@@ -198,6 +213,7 @@ fn check_feed_rows(nodes: &[ExpandedNode], opts: &ExecuteOptions) -> CliResult<(
 }
 
 /// Knobs passed to [`run_expanded`].
+#[derive(Clone)]
 pub struct ExecuteOptions {
     /// Store bookmarks bare instead of in the versioned envelope (#736): a
     /// `faucet serve --cluster` member that predates it is still live.
@@ -821,7 +837,6 @@ async fn run_expanded_unredacted(
     // children (= are referenced by another node's `parent:`). Records are held
     // as `Arc<Value>` so the per-level snapshot clone and the per-child-unit
     // hand-off are pointer bumps, not deep clones of the JSON tree (#160).
-    let captured: CapturedRecords = Arc::new(Mutex::new(HashMap::new()));
     // Discovery dimensions (#501): value-sets enumerated by `discover:` rows,
     // read when a `for_each` row builds its cross-product.
     let discovered: DiscoveredDims = Default::default();
@@ -842,7 +857,11 @@ async fn run_expanded_unredacted(
     // timeout / shutdown) or a fresh one. Each level derives a child token so
     // an `on_error: stop` cancels only that level's invocations, while an
     // external cancel of the root propagates to every level (#146 H16).
-    let cancel = opts.cancel.clone().unwrap_or_default();
+    let cancel = opts.cancel.clone().unwrap_or_default().child_token();
+    let captured = Arc::new(Captures {
+        cancel: cancel.clone(),
+        ..Default::default()
+    });
     let opts = Arc::new(opts);
     let dlq_sinks: DlqSinkCache = Arc::default();
     let state_stores: StateStoreCache = Arc::default();
@@ -866,6 +885,27 @@ async fn run_expanded_unredacted(
     // Per-parent projection: what to keep from each captured record so the
     // fan-out buffer holds only the fields children reference (#160).
     let projections = build_projections(&nodes_by_id, &children_of);
+    let capture_specs: HashMap<_, _> = children_of
+        .iter()
+        .map(|(parent, children)| {
+            let mut children: Vec<_> = children
+                .iter()
+                .filter_map(|child| match &nodes_by_id[child].role {
+                    NodeRole::Child { parent_key, .. } => Some((child.clone(), parent_key.clone())),
+                    _ => None,
+                })
+                .collect();
+            children.sort();
+            (
+                parent.clone(),
+                Arc::new(handoff::CaptureSpec {
+                    children,
+                    projection: (*projections[parent]).clone(),
+                }),
+            )
+        })
+        .collect();
+    check_handoff_modes(&nodes_by_id, &children_of, &opts)?;
 
     // Sort node ids in their original BFS row order so the executor is
     // deterministic — important for `on_error: stop`, where the first failure
@@ -948,8 +988,8 @@ async fn run_expanded_unredacted(
         // (#789 CLI-06) — so a parent's buffer is released only once its last
         // child has been scheduled. Units hold their own `Arc<Value>` clones,
         // so releasing the map entry only drops the map's hold (#160).
-        let level_records: HashMap<String, Vec<Arc<Value>>> = {
-            let mut cap = captured.lock().await;
+        let level_records: HashMap<String, Vec<CapturedParent>> = {
+            let mut cap = captured.rows.lock().await;
             let mut snapshot = HashMap::new();
             for id in &ready {
                 let NodeRole::Child { parent_id, .. } = &nodes_by_id[id].role else {
@@ -1209,7 +1249,7 @@ async fn run_expanded_unredacted(
                     let uses_state = node.state.is_some() || opts.state_path_override.is_some();
                     let mut seen_keys: HashSet<String> = HashSet::new();
                     for record in &parent_records {
-                        let pk_value = resolve_parent_key(record, parent_key);
+                        let pk_value = resolve_parent_key(&record.record, parent_key);
                         let pk_string = pk_value
                             .as_ref()
                             .map(value_to_string_brief)
@@ -1458,7 +1498,7 @@ async fn run_expanded_unredacted(
                     let captured = Arc::clone(&captured);
                     let discovered = Arc::clone(&discovered);
                     let collected = Arc::clone(&collected);
-                    let capture = projections.get(&unit.node.id).cloned();
+                    let capture = capture_specs.get(&unit.node.id).cloned();
                     let meta = group_key;
                     // #552: a unit whose destination is part of an executor-managed
                     // overwrite group runs with its per-invocation begin/commit/abort
@@ -1780,9 +1820,90 @@ async fn run_expanded_unredacted(
         }
     }
 
+    finish_handoffs(&captured, &mut outcomes, remaining.is_empty()).await;
     Ok(RunSummary {
         invocations: outcomes,
     })
+}
+
+fn durable_handoff_store(node: &ExpandedNode, opts: &ExecuteOptions) -> bool {
+    match &node.state {
+        Some(state) => state.kind != "memory",
+        None => opts.state_path_override.is_some(),
+    }
+}
+
+fn check_handoff_modes(
+    nodes: &HashMap<String, ExpandedNode>,
+    children_of: &HashMap<String, Vec<String>>,
+    opts: &ExecuteOptions,
+) -> CliResult<()> {
+    if opts.dry_run || opts.limit.is_some() {
+        return Ok(());
+    }
+    let mut parents: Vec<_> = children_of.keys().collect();
+    parents.sort();
+    for id in parents {
+        let node = &nodes[id];
+        if !durable_handoff_store(node, opts) {
+            continue;
+        }
+        let reason = if opts.shard.is_some() {
+            Some("source sharding")
+        } else if opts.force_lease {
+            Some("forced lease takeover")
+        } else if opts.rollback.as_ref().is_some_and(|spec| spec.enabled) {
+            Some("run rollback")
+        } else if crate::registry::source_kind_consumes_destructively(
+            &node.source.kind,
+            &node.source.config,
+        ) {
+            Some("a source that acknowledges records as it reads")
+        } else if node.delivery_guarantee
+            == faucet_core::DeliveryGuarantee::EffectivelyOnce(
+                faucet_core::EffectivelyOnceMechanism::AtomicWatermark,
+            )
+        {
+            Some("an atomic sink watermark")
+        } else if crate::destination::is_overwrite(node) {
+            Some("an overwrite destination")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(CliError::Config(format!(
+                "matrix row '{id}': durable parent fan-out cannot run with {reason}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn finish_handoffs(captured: &Captures, outcomes: &mut [InvocationOutcome], complete: bool) {
+    let mut pending = std::mem::take(&mut *captured.pending.lock().await);
+    let mut settled = complete && outcomes.iter().all(|outcome| outcome.error.is_none());
+    while let Some(handoff) = pending.pop() {
+        let result = if handoff.lost().is_cancelled() {
+            Err(crate::pipeline_state::markers::RunMarkers::lease_lost_error(&handoff.row))
+        } else if settled && !captured.cancel.is_cancelled() {
+            handoff
+                .settle(&captured.cancel)
+                .await
+                .map_err(CliError::from)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
+            settled = false;
+            if let Some(outcome) = outcomes.iter_mut().find(|outcome| {
+                outcome.row_id == handoff.row && outcome.parent_record_key == handoff.parent_key
+            }) {
+                outcome.error_kind = Some(classify_error(&error));
+                outcome.error = Some(error.to_string());
+            }
+        }
+        handoff.release().await;
+    }
 }
 
 const STOPPED_BEFORE_START: &str =
@@ -1793,7 +1914,7 @@ const CANCELLED_BEFORE_START: &str = "skipped: the run was cancelled before this
 /// record. Built by the level loop, consumed by [`run_unit`].
 struct Unit {
     node: Arc<ExpandedNode>,
-    parent_record: Option<Arc<Value>>,
+    parent_record: Option<CapturedParent>,
     state_key: String,
     parent_record_key: Option<String>,
     /// Per-tuple interpolation context for a discovery-driven `for_each` row
@@ -2108,19 +2229,27 @@ fn describe_sink_dest(kind: &str, cfg: &Value) -> String {
 /// grouped by their *actual* destination (a `${parent.*}`-templated table yields
 /// a distinct destination per parent, and stays a single-member group).
 fn resolved_sink_destination(unit: &Unit, opts: &ExecuteOptions) -> CliResult<Value> {
+    let clock = unit
+        .parent_record
+        .as_ref()
+        .and_then(|parent| parent.clock)
+        .unwrap_or(opts.clock);
     let mut sink_cfg = unit.node.sink.config.clone();
     inject_singer_defaults(
         &unit.node,
         &opts.pipeline_name,
         opts.run_id.as_deref(),
-        opts.clock,
+        clock,
         &mut sink_cfg,
     );
-    resolve_now_inplace(&mut sink_cfg, opts.clock)?;
+    resolve_now_inplace(&mut sink_cfg, clock)?;
     let mut ctx: HashMap<String, Value> = HashMap::new();
-    if let (Some(record), NodeRole::Child { parent_id, .. }) =
-        (unit.parent_record.as_deref(), &unit.node.role)
-    {
+    if let (Some(record), NodeRole::Child { parent_id, .. }) = (
+        unit.parent_record
+            .as_ref()
+            .map(|parent| parent.record.as_ref()),
+        &unit.node.role,
+    ) {
         ctx.insert(parent_id.clone(), record.clone());
     }
     if let Some(pc) = unit.product_ctx.as_ref() {
@@ -2260,7 +2389,7 @@ async fn plan_overwrite_units(
 #[allow(clippy::too_many_arguments)]
 async fn run_unit(
     unit: &Unit,
-    capture: Option<Arc<Projection>>,
+    capture: Option<Arc<handoff::CaptureSpec>>,
     captured: &CapturedRecords,
     discovered: &DiscoveredDims,
     collected: &CollectedDims,
@@ -2322,6 +2451,13 @@ async fn run_unit(
         Ok(store) => {
             async {
                 if opts.force_lease
+                    && let Some(store) = store.as_ref()
+                {
+                    handoff::Journal::new(Arc::clone(store), &unit.state_key)
+                        .load(None)
+                        .await?;
+                }
+                if opts.force_lease
                     && fence_rollback
                     && let Some(store) = store.as_ref()
                 {
@@ -2341,7 +2477,7 @@ async fn run_unit(
         }
         Err(error) => Err(error),
     };
-    let (markers, refused) = match markers {
+    let (mut markers, refused) = match markers {
         Ok(markers) => {
             let refusal = async {
                 if let Some(store) = markers.store.as_ref() {
@@ -2390,41 +2526,137 @@ async fn run_unit(
         Err(error) => (Default::default(), Some(error)),
     };
     let lease_lost = markers.lease_lost();
-    let result = match refused {
-        Some(e) => Err(e),
-        None => {
-            let run_cancel = cancel.child_token();
-            let _watch = markers.stop_on_lease_loss(&run_cancel);
-            let state = match (&markers.store, &lease_lost) {
-                (Some(store), Some(lost)) => Some(Arc::new(LeaseCheckedStateStore {
-                    inner: Arc::clone(store),
-                    lost: lost.clone(),
-                }) as Arc<dyn StateStore>),
-                _ => markers.store.clone(),
+    let input_clock = unit.parent_record.as_ref().and_then(|parent| parent.clock);
+    let mut capture_clock = input_clock;
+    let mut adjusted_opts;
+    let opts = if let Some(clock) = input_clock {
+        adjusted_opts = opts.clone();
+        adjusted_opts.clock = clock;
+        &adjusted_opts
+    } else {
+        opts
+    };
+    let result = async {
+        if let Some(error) = refused {
+            return Err(error);
+        }
+        let run_cancel = cancel.child_token();
+        let _watch = markers.stop_on_lease_loss(&run_cancel);
+        let state = match (&markers.store, &lease_lost) {
+            (Some(store), Some(lost)) => Some(Arc::new(LeaseCheckedStateStore {
+                inner: Arc::clone(store),
+                lost: lost.clone(),
+            }) as Arc<dyn StateStore>),
+            _ => markers.store.clone(),
+        };
+        let journal = state
+            .as_ref()
+            .filter(|_| !opts.dry_run && opts.limit.is_none() && durable_handoff_store(node, opts))
+            .map(|store| handoff::Journal::new(Arc::clone(store), &unit.state_key));
+        let held = match (&journal, &capture) {
+            (Some(journal), Some(_)) => {
+                journal.check_backend()?;
+                if lease_lost.is_none() {
+                    return Err(CliError::StateBusy(format!(
+                        "fan-out handoff requires the lease for '{}'",
+                        unit.state_key
+                    )));
+                }
+                if let (Some(hook), Some(spec)) = (&opts.state_scope.on_key, &node.state) {
+                    hook(spec, &handoff::key(&unit.state_key));
+                }
+                Some(Arc::new(handoff::HeldBookmark::default()))
+            }
+            _ => None,
+        };
+        let recovered = if let Some(journal) = &journal {
+            journal.load(capture.as_deref()).await?
+        } else {
+            None
+        };
+        let (mut result, published) = if let Some((pending, raw)) = recovered {
+            capture_clock = Some(pending.clock);
+            let stats = PipelineStats {
+                run_id: run_id.clone(),
+                records_written: 0,
+                records_read: None,
+                dlq_count: 0,
+                bookmark: None,
+                sink_dataset_uri: String::new(),
             };
+            (Ok((Vec::new(), stats)), Some((pending, raw)))
+        } else {
             let result = boxed_run_one_invocation(
                 node,
-                unit.parent_record.as_deref(),
+                unit.parent_record
+                    .as_ref()
+                    .map(|parent| parent.record.as_ref()),
                 unit.product_ctx.as_ref(),
                 &unit.state_key,
-                capture,
+                capture
+                    .as_ref()
+                    .map(|spec| Arc::new(spec.projection.clone())),
                 opts,
-                run_cancel,
+                run_cancel.clone(),
                 suppress_overwrite,
                 overwrite_grouped,
                 run_id.clone(),
                 observers.clone(),
-                state,
+                state.clone(),
+                held.clone(),
             )
             .await;
-            match lease_lost.as_ref().filter(|l| l.is_cancelled()) {
-                Some(_) if result.is_ok() => Err(
-                    crate::pipeline_state::markers::RunMarkers::lease_lost_error(&unit.state_key),
-                ),
-                _ => result,
-            }
+            let (mut records, stats) = result?;
+            let published = match (&journal, &capture, &held) {
+                (Some(journal), Some(spec), Some(held)) if !run_cancel.is_cancelled() => {
+                    capture_clock = Some(opts.clock);
+                    Some(
+                        journal
+                            .publish(
+                                (**spec).clone(),
+                                &run_id,
+                                opts.clock,
+                                held,
+                                std::mem::take(&mut records),
+                            )
+                            .await?,
+                    )
+                }
+                _ => None,
+            };
+            (Ok((records, stats)), published)
+        };
+        if lease_lost
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(
+                crate::pipeline_state::markers::RunMarkers::lease_lost_error(&unit.state_key),
+            );
         }
-    };
+        if let (Some(journal), Some((mut pending, raw))) = (journal, published) {
+            let watcher = markers.stop_on_lease_loss(&captured.cancel);
+            let lease = markers.take_lease().ok_or_else(|| {
+                CliError::StateBusy(format!(
+                    "fan-out handoff lost the lease for '{}'",
+                    unit.state_key
+                ))
+            })?;
+            if let Ok((records, _)) = &mut result {
+                *records = std::mem::take(&mut pending.records);
+            }
+            captured.pending.lock().await.push(handoff::Settlement::new(
+                (node.id.clone(), unit.parent_record_key.clone()),
+                journal,
+                pending,
+                raw,
+                lease,
+                watcher,
+            ));
+        }
+        result
+    }
+    .await;
     let duration_ms = started.elapsed().as_millis() as u64;
     markers
         .finish(
@@ -2481,13 +2713,17 @@ async fn run_unit(
         Ok((records, stats)) => {
             if needs_capture {
                 captured
+                    .rows
                     .lock()
                     .await
                     .entry(row_id.clone())
                     .or_default()
                     // Move each record into an `Arc` once here; downstream
                     // per-level / per-unit hand-offs then clone only the pointer.
-                    .extend(records.into_iter().map(Arc::new));
+                    .extend(records.into_iter().map(|record| CapturedParent {
+                        record: Arc::new(record),
+                        clock: capture_clock,
+                    }));
             }
             InvocationOutcome {
                 row_id,
@@ -2617,6 +2853,7 @@ fn boxed_run_one_invocation<'a>(
     run_id: String,
     observers: RunObservers,
     prebuilt_state: Option<Arc<dyn StateStore>>,
+    held_bookmark: Option<Arc<handoff::HeldBookmark>>,
 ) -> futures::future::BoxFuture<'a, CliResult<(Vec<Value>, PipelineStats)>> {
     Box::pin(run_one_invocation(
         node,
@@ -2631,6 +2868,7 @@ fn boxed_run_one_invocation<'a>(
         run_id,
         observers,
         prebuilt_state,
+        held_bookmark,
     ))
 }
 
@@ -2986,7 +3224,7 @@ fn resolve_parent_key(record: &Value, parent_key: &str) -> Option<Value> {
 /// What to keep from each of a parent's records when capturing for fan-out.
 /// Projecting to only the fields children reference bounds orchestrator memory
 /// at O(referenced-fields × N) instead of O(full-record × N) (#160).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Projection {
     /// Keep the whole record — a child referenced `${parent}` (the entire record)
     /// or used an empty `parent_key`, so nothing can be safely dropped.
@@ -3258,6 +3496,7 @@ async fn run_one_invocation(
     run_id: String,
     observers: RunObservers,
     prebuilt_state: Option<Arc<dyn StateStore>>,
+    held_bookmark: Option<Arc<handoff::HeldBookmark>>,
 ) -> CliResult<(Vec<Value>, PipelineStats)> {
     // Observability identity for this invocation — created by the caller
     // (`run_unit`), reused by both the Pipeline builder and the transform
@@ -3443,6 +3682,12 @@ async fn run_one_invocation(
         ));
     }
 
+    if held_bookmark.is_some() && source.consumes_destructively() {
+        return Err(CliError::Config(format!(
+            "matrix row '{row_id}': durable parent fan-out cannot run with a source that acknowledges records as it reads"
+        )));
+    }
+
     // Catalog identity (#279): read the dataset URIs off the *raw* connectors,
     // before any wrapper is layered on.
     #[cfg(feature = "catalog")]
@@ -3483,6 +3728,15 @@ async fn run_one_invocation(
     let sink_dataset_uri = faucet_core::redact_uri_credentials(&raw_sink.dataset_uri());
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sink: Box<dyn Sink> = raw_sink;
+    if held_bookmark.is_some()
+        && (sink.is_overwrite()
+            || (node.delivery == faucet_core::DeliveryMode::ExactlyOnce
+                && sink.supports_idempotent_writes()))
+    {
+        return Err(CliError::Config(format!(
+            "matrix row '{row_id}': durable parent fan-out requires a sink without an overwrite or independent commit watermark"
+        )));
+    }
 
     // ── Lineage: sampling wrappers (only for requested facets) ───────────────
     // `in_sample` taps the source's pre-transform records (input schema /
@@ -3651,6 +3905,20 @@ async fn run_one_invocation(
             );
         }
     }
+    let state = if let (Some(held), Some(store)) = (held_bookmark, state.as_ref()) {
+        if source.state_key().is_some() {
+            faucet_core::migrate_state_key(
+                store.as_ref(),
+                &effective_state_key,
+                &source.legacy_state_keys(),
+            )
+            .await?;
+        }
+        held.hold(store.get(&effective_state_key).await?).await;
+        Some(held as Arc<dyn StateStore>)
+    } else {
+        state
+    };
     let source: Box<dyn Source> = if state.is_some() && source.state_key().is_some() {
         Box::new(StateKeyOverride {
             inner: source,
@@ -6431,7 +6699,10 @@ mod tests {
         let opts = exec_opts("t");
         let mk = |node: &ExpandedNode, pid: &str, id: i64| Unit {
             node: std::sync::Arc::new(node.clone()),
-            parent_record: Some(std::sync::Arc::new(json!({ "id": id }))),
+            parent_record: Some(CapturedParent {
+                record: Arc::new(json!({ "id": id })),
+                clock: None,
+            }),
             state_key: format!("t::c::{pid}"),
             parent_record_key: Some(pid.to_string()),
             product_ctx: None,
@@ -6679,6 +6950,7 @@ mod tests {
             false,
             "size".to_string(),
             RunObservers::default(),
+            None,
             None,
         );
         let size = std::mem::size_of_val(&fut);
@@ -9103,7 +9375,10 @@ matrix:
         let opts = exec_opts("t");
         let mk = |node: &ExpandedNode, pid: &str, id: i64| Unit {
             node: std::sync::Arc::new(node.clone()),
-            parent_record: Some(std::sync::Arc::new(json!({ "id": id }))),
+            parent_record: Some(CapturedParent {
+                record: Arc::new(json!({ "id": id })),
+                clock: None,
+            }),
             state_key: format!("t::c::{pid}"),
             parent_record_key: Some(pid.to_string()),
             product_ctx: None,
@@ -9145,7 +9420,10 @@ matrix:
         let opts = exec_opts("t");
         let mk = |node: &ExpandedNode, pid: &str, id: i64| Unit {
             node: std::sync::Arc::new(node.clone()),
-            parent_record: Some(std::sync::Arc::new(json!({ "id": id }))),
+            parent_record: Some(CapturedParent {
+                record: Arc::new(json!({ "id": id })),
+                clock: None,
+            }),
             state_key: format!("t::c::{pid}"),
             parent_record_key: Some(pid.to_string()),
             product_ctx: None,
@@ -9180,7 +9458,10 @@ matrix:
         b.sink.config["batch_size"] = json!(17);
         let mk = |node: &ExpandedNode| Unit {
             node: std::sync::Arc::new(node.clone()),
-            parent_record: Some(std::sync::Arc::new(json!({ "id": 1 }))),
+            parent_record: Some(CapturedParent {
+                record: Arc::new(json!({ "id": 1 })),
+                clock: None,
+            }),
             state_key: format!("t::{}::1", node.id),
             parent_record_key: Some("1".into()),
             product_ctx: None,

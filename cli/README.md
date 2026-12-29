@@ -923,6 +923,20 @@ feed its children. A mixed aggregate count with no row identities fails the
 parent invocation. A Kafka parent with a `key_path` must use
 `on_key_error: fail` for fan-out.
 
+With a durable state store, replayable parent invocations save a pending handoff
+after their destination confirms the output. The handoff holds projected
+records and the proposed bookmark. The bookmark advances after the matrix run
+succeeds. After a failure or restart, retry the same child selection and
+projection to resume from the saved records and run clock. Children may repeat
+under at-least-once delivery. The pending value is capped at 16 MiB per parent
+invocation. Keep the state store access-controlled because pending values can
+contain data used by the child rows.
+
+Durable parent fan-out refuses destructive sources, independent sink watermarks,
+overwrite, source sharding, forced lease takeover, and run rollback. Upgrade all
+workers sharing the state store before using durable parent handoff. Dry runs
+and limited samples leave pending handoffs alone.
+
 ```yaml
 version: 1
 name: api_to_warehouse

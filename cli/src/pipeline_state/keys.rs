@@ -27,6 +27,7 @@ pub enum KeyKind {
     Status,
     /// `::__lease__` — an in-flight run.
     Lease,
+    FanOut,
     /// `{name}::__replication__` — the snapshot→CDC phase marker.
     Replication,
     /// `{name}::__backfill__::{hash}` — a backfill's progress marker.
@@ -53,6 +54,7 @@ impl KeyKind {
             Self::RollbackRun(_) => "rollback-run",
             Self::Status => "status",
             Self::Lease => "lease",
+            Self::FanOut => "fan-out",
             Self::Replication => "replication",
             Self::BackfillMarker(_) => "backfill-marker",
             Self::BackfillUnit(_) => "backfill-unit",
@@ -113,6 +115,7 @@ pub fn classify(pipeline: &str, key: &str) -> Option<ClassifiedKey> {
         Some(KeySuffix::RollbackRun(r)) => KeyKind::RollbackRun(r.clone()),
         Some(KeySuffix::Status) => KeyKind::Status,
         Some(KeySuffix::Lease) => KeyKind::Lease,
+        Some(KeySuffix::FanOut) => KeyKind::FanOut,
         None | Some(_) => KeyKind::Bookmark,
     };
     let row = parsed.row()?.to_string();
