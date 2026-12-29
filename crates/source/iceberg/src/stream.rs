@@ -25,7 +25,9 @@ use crate::convert::{
 };
 use crate::filter::{self, Expr};
 use crate::refresh::{self, Credentials, REFRESH_TIMEOUT, TaskQueue};
-use crate::snapshots::{PlanOptions, SnapshotInfo, Step, bookmark_value, parse_bookmark, plan};
+use crate::snapshots::{
+    LogEntry, PlanOptions, SnapshotInfo, Step, bookmark_value, parse_bookmark, plan_with_log,
+};
 
 /// Unit the scan emits before it is shaped into row or columnar pages.
 enum Event {
@@ -287,8 +289,22 @@ impl IcebergSource {
             .snapshots()
             .map(|s| SnapshotInfo::from(s.as_ref()))
             .collect();
+        let log: Vec<LogEntry> = metadata
+            .history()
+            .iter()
+            .map(|l| LogEntry {
+                snapshot_id: l.snapshot_id,
+                timestamp_ms: l.timestamp_ms,
+            })
+            .collect();
         let bookmark = *self.bookmark.lock().expect("bookmark lock");
-        let steps = plan(&opts, &snapshots, metadata.current_snapshot_id(), bookmark)?;
+        let steps = plan_with_log(
+            &opts,
+            &snapshots,
+            &log,
+            metadata.current_snapshot_id(),
+            bookmark,
+        )?;
         for step in &steps {
             if let Step::Full { snapshot_id, .. } | Step::Append(snapshot_id) = step {
                 self.build_scan(table, *snapshot_id)?;

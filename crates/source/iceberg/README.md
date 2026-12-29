@@ -99,7 +99,7 @@ source:
     as_of_timestamp: "2026-06-30T23:59:59Z"   # or: snapshot_id: 5872839458372
 ```
 
-`as_of_timestamp` resolves the newest ancestor of the current snapshot committed at or before the instant. A snapshot that has been expired is an error naming it.
+`as_of_timestamp` resolves the snapshot that was current at the instant, from the table's snapshot log (the newest log entry at or before it, as Spark and Trino do), so a rollback or branch reset is honoured: a snapshot that was current but is no longer an ancestor of the current one is still what that instant reads. A table with an empty snapshot log falls back to the ancestry of the current snapshot. A snapshot that has been expired is an error naming it.
 
 ## Row-level deletes
 
