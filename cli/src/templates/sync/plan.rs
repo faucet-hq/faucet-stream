@@ -36,6 +36,12 @@ pub struct LocalTemplate {
     /// Whether that newest version is individually deprecated (#697).
     #[serde(default)]
     pub newest_deprecated: bool,
+    /// Who retired that newest version, when it is retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_deprecated_by: Option<String>,
+    /// The assignable channels set on the template, and their versions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, u32>,
     /// The launched version, if any.
     pub stable: Option<u32>,
     /// Every version the launch log has ever made `stable`.
@@ -91,6 +97,17 @@ pub enum SyncAction {
     Launch { id: String, version: u32 },
     /// Lift a deprecation this origin placed: the template is back upstream.
     Revive { id: String },
+    /// Point sidecar channels that are not set at all at the registered
+    /// version: an assignment a failed pull never made, or a channel the
+    /// sidecar gained since (#1168 R236). A channel that is set is never moved.
+    Promote {
+        id: String,
+        version: u32,
+        tags: Vec<VersionChannel>,
+    },
+    /// Lift a version retirement this origin applied from its catalog: the
+    /// catalog no longer retires that body (#1168 R237).
+    ReviveVersion { id: String, version: u32 },
     /// Body identical to the newest registered version — nothing to do.
     Unchanged { id: String, version: u32 },
     /// Registered under this origin's prefix but gone upstream; `prune: keep`.
@@ -118,6 +135,8 @@ impl SyncAction {
             Self::Register { .. }
                 | Self::Launch { .. }
                 | Self::Revive { .. }
+                | Self::Promote { .. }
+                | Self::ReviveVersion { .. }
                 | Self::Deprecate { .. }
                 | Self::DeprecateVersion { .. }
         )
@@ -292,12 +311,39 @@ pub fn plan(origin: &Origin, remote: &[RemoteTemplate], local: &[LocalTemplate])
                     actions.push(SyncAction::Revive { id: id.clone() });
                     acted = true;
                 }
+                // The catalog no longer retires this body: lift a retirement
+                // this origin applied (never one a person placed).
+                let mut newest_deprecated = l.newest_deprecated;
+                if newest_deprecated
+                    && l.newest_deprecated_by.as_deref()
+                        == Some(super::sync_actor(&origin.name).as_str())
+                {
+                    actions.push(SyncAction::ReviveVersion {
+                        id: id.clone(),
+                        version: newest,
+                    });
+                    newest_deprecated = false;
+                    acted = true;
+                }
+                let unset: Vec<VersionChannel> = tags
+                    .iter()
+                    .copied()
+                    .filter(|t| !l.tags.contains_key(t.as_str()))
+                    .collect();
+                if !unset.is_empty() && !retired && !newest_deprecated {
+                    actions.push(SyncAction::Promote {
+                        id: id.clone(),
+                        version: newest,
+                        tags: unset,
+                    });
+                    acted = true;
+                }
                 // Launch only a version that was never live: one the launch log
                 // already holds was moved off by an operator (a rollback), and a
                 // pull must not undo that.
                 if launch
                     && !retired
-                    && !l.newest_deprecated
+                    && !newest_deprecated
                     && l.stable != Some(newest)
                     && !l.launched.contains(&newest)
                 {
@@ -400,6 +446,8 @@ mod tests {
             newest: Some(newest),
             newest_hash: Some(body_hash(body).unwrap()),
             newest_deprecated: false,
+            newest_deprecated_by: None,
+            tags: BTreeMap::new(),
             stable,
             launched: stable.into_iter().collect(),
             deprecated_by: (status == TemplateStatus::Deprecated).then(|| "sync:o".to_string()),
@@ -414,6 +462,8 @@ mod tests {
                 SyncAction::Register { id, .. }
                 | SyncAction::Launch { id, .. }
                 | SyncAction::Revive { id }
+                | SyncAction::Promote { id, .. }
+                | SyncAction::ReviveVersion { id, .. }
                 | SyncAction::Unchanged { id, .. }
                 | SyncAction::Orphaned { id }
                 | SyncAction::Deprecate { id }
@@ -421,6 +471,75 @@ mod tests {
                 SyncAction::Skipped { name, .. } => format!("skipped:{name}"),
             })
             .collect()
+    }
+
+    /// An unchanged body whose sidecar names a channel that is not set (a
+    /// failed earlier assignment, or a channel the sidecar gained) plans the
+    /// assignment; a channel set anywhere — even on another version, as an
+    /// operator may have moved it — is left alone (#1168 R236).
+    #[test]
+    fn unchanged_body_assigns_only_unset_sidecar_channels() {
+        let o = origin("", LaunchPolicy::Ignore, PrunePolicy::Keep);
+        let sidecar = Sidecar {
+            tags: vec!["dev".into(), "staging".into()],
+            ..Sidecar::default()
+        };
+        let r = remote("a", BODY_A, Some(sidecar));
+        let mut l = local("a", TemplateStatus::Draft, 3, BODY_A, None);
+        l.tags.insert("staging".into(), 1);
+        let p = plan(&o, std::slice::from_ref(&r), std::slice::from_ref(&l));
+        assert_eq!(
+            p.actions,
+            vec![SyncAction::Promote {
+                id: "a".into(),
+                version: 3,
+                tags: vec![VersionChannel::Dev],
+            }]
+        );
+        l.tags.insert("dev".into(), 2);
+        assert!(matches!(
+            plan(&o, std::slice::from_ref(&r), std::slice::from_ref(&l)).actions[..],
+            [SyncAction::Unchanged { version: 3, .. }]
+        ));
+        // A retired newest version gets no channel.
+        l.tags.remove("dev");
+        l.newest_deprecated = true;
+        l.newest_deprecated_by = Some("alice".into());
+        assert!(matches!(
+            plan(&o, &[r], &[l]).actions[..],
+            [SyncAction::Unchanged { .. }]
+        ));
+    }
+
+    /// A body the catalog stopped retiring is revived when this origin
+    /// applied the retirement, then launched as policy says; a retirement a
+    /// person placed stays (#1168 R237).
+    #[test]
+    fn a_lifted_catalog_retirement_revives_the_version() {
+        let o = origin("", LaunchPolicy::Always, PrunePolicy::Keep);
+        let r = remote("a", BODY_A, None);
+        let mut l = local("a", TemplateStatus::Launched, 3, BODY_A, Some(2));
+        l.launched = vec![2];
+        l.newest_deprecated = true;
+        l.newest_deprecated_by = Some("sync:o".into());
+        assert_eq!(
+            plan(&o, std::slice::from_ref(&r), std::slice::from_ref(&l)).actions,
+            vec![
+                SyncAction::ReviveVersion {
+                    id: "a".into(),
+                    version: 3
+                },
+                SyncAction::Launch {
+                    id: "a".into(),
+                    version: 3
+                },
+            ]
+        );
+        l.newest_deprecated_by = Some("alice".into());
+        assert!(matches!(
+            plan(&o, &[r], &[l]).actions[..],
+            [SyncAction::Unchanged { .. }]
+        ));
     }
 
     /// Comments and key order do not change the hash; content does.

@@ -48,6 +48,12 @@ pub struct ApplyOutcome {
     pub deprecated: Vec<String>,
     /// Versions retired because the catalog deprecated them (#697).
     pub deprecated_versions: Vec<Registered>,
+    /// Versions given sidecar channels that were not set (#1168 R236).
+    #[serde(default)]
+    pub promoted: Vec<Registered>,
+    /// Versions whose catalog retirement was lifted upstream (#1168 R237).
+    #[serde(default)]
+    pub revived_versions: Vec<Registered>,
     pub unchanged: usize,
     pub orphaned: Vec<String>,
     pub skipped: Vec<(String, String)>,
@@ -64,6 +70,8 @@ impl ApplyOutcome {
             + self.revived.len()
             + self.deprecated.len()
             + self.deprecated_versions.len()
+            + self.promoted.len()
+            + self.revived_versions.len()
     }
 }
 
@@ -171,6 +179,32 @@ async fn run_action(
             crate::templates::set_deprecated(store, &id, None, Some(actor), false).await?;
             out.revived.push(id);
         }
+        SyncAction::Promote { id, version, tags } => {
+            for tag in tags {
+                crate::templates::store::promote_by(
+                    store,
+                    &id,
+                    tag,
+                    VersionSelector::Pinned(version),
+                    Some(actor),
+                )
+                .await?;
+            }
+            out.promoted.push(Registered {
+                id,
+                version,
+                launched: false,
+            });
+        }
+        SyncAction::ReviveVersion { id, version } => {
+            crate::templates::set_version_deprecated(store, &id, version, None, Some(actor), false)
+                .await?;
+            out.revived_versions.push(Registered {
+                id,
+                version,
+                launched: false,
+            });
+        }
         SyncAction::Deprecate { id } => {
             crate::templates::set_deprecated(
                 store,
@@ -187,12 +221,16 @@ async fn run_action(
             version,
             reason,
         } => {
+            // The catalog retired the version; recorded as the origin's
+            // (`sync:<origin>`) whoever triggered the pull, so a later pull can
+            // tell it from a person's retirement and lift it when the catalog
+            // does (#1168 R237). The audit log keeps who triggered the pull.
             crate::templates::set_version_deprecated(
                 store,
                 &id,
                 version,
                 Some(reason),
-                Some(actor),
+                Some(&super::sync_actor(origin)),
                 true,
             )
             .await?;
@@ -214,6 +252,8 @@ fn action_id(a: &SyncAction) -> String {
         SyncAction::Register { id, .. }
         | SyncAction::Launch { id, .. }
         | SyncAction::Revive { id }
+        | SyncAction::Promote { id, .. }
+        | SyncAction::ReviveVersion { id, .. }
         | SyncAction::Unchanged { id, .. }
         | SyncAction::Orphaned { id }
         | SyncAction::Deprecate { id }
@@ -228,9 +268,37 @@ fn action_id(a: &SyncAction) -> String {
 /// Every registered version that carries a `tests:` block has its bundle run
 /// and recorded; channels and launches need a `passing` version (#856).
 pub async fn apply(store: &TemplateStore, plan: SyncPlan, actor: &str) -> ApplyOutcome {
+    apply_while_held(
+        store,
+        plan,
+        actor,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+}
+
+/// [`apply`], stopping before the next action once `lost` is cancelled: the
+/// pull's cluster lease was taken over, so a peer may be applying the same
+/// origin (#1168 R238). The actions not applied are reported as failures.
+pub async fn apply_while_held(
+    store: &TemplateStore,
+    plan: SyncPlan,
+    actor: &str,
+    lost: &tokio_util::sync::CancellationToken,
+) -> ApplyOutcome {
     let mut out = ApplyOutcome::default();
     for action in plan.actions {
         let id = action_id(&action);
+        if lost.is_cancelled() && action.is_mutation() {
+            out.failed.push(Failure {
+                id,
+                error: format!(
+                    "the template-sync lease for origin '{}' was lost; not applied",
+                    plan.origin
+                ),
+            });
+            continue;
+        }
         if let Err(e) = run_action(store, &plan.origin, actor, action, &mut out).await {
             tracing::warn!(origin = %plan.origin, template = %id, error = %e, "template sync action failed");
             out.failed.push(Failure {
@@ -388,6 +456,73 @@ mod tests {
             d.record.reason.as_deref(),
             Some("catalog v2 is deprecated: broken")
         );
+    }
+
+    /// A catalog retirement is recorded as the origin's even when a person
+    /// triggers the pull, and a lifted one is revived; an unset sidecar
+    /// channel is assigned (#1168 R236, R237).
+    #[tokio::test]
+    async fn catalog_retirement_and_unset_channels_follow_the_origin() {
+        let s = store();
+        let out = apply(
+            &s,
+            SyncPlan {
+                origin: "o".into(),
+                actions: vec![register("a", false, vec![])],
+            },
+            "sync:o",
+        )
+        .await;
+        assert!(out.failed.is_empty(), "{:?}", out.failed);
+        let out = apply(
+            &s,
+            SyncPlan {
+                origin: "o".into(),
+                actions: vec![SyncAction::DeprecateVersion {
+                    id: "a".into(),
+                    version: 1,
+                    reason: "retired upstream".into(),
+                }],
+            },
+            "alice",
+        )
+        .await;
+        assert!(out.failed.is_empty(), "{:?}", out.failed);
+        let a = crate::templates::template_state(&s, "a").await.unwrap();
+        assert_eq!(
+            a.version_deprecation(1)
+                .unwrap()
+                .record
+                .deprecated_by
+                .as_deref(),
+            Some("sync:o")
+        );
+        let out = apply(
+            &s,
+            SyncPlan {
+                origin: "o".into(),
+                actions: vec![
+                    SyncAction::ReviveVersion {
+                        id: "a".into(),
+                        version: 1,
+                    },
+                    SyncAction::Promote {
+                        id: "a".into(),
+                        version: 1,
+                        tags: vec![VersionChannel::parse("dev").unwrap()],
+                    },
+                ],
+            },
+            "sync:o",
+        )
+        .await;
+        assert!(out.failed.is_empty(), "{:?}", out.failed);
+        assert_eq!(out.revived_versions[0].version, 1);
+        assert_eq!(out.promoted[0].version, 1);
+        assert_eq!(out.mutations(), 2);
+        let a = crate::templates::template_state(&s, "a").await.unwrap();
+        assert!(a.version_deprecation(1).is_none());
+        assert_eq!(a.tags.get("dev"), Some(&1));
     }
 
     /// One broken template must not stop the others: the failure is recorded

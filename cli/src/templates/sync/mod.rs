@@ -114,6 +114,16 @@ impl SyncReport {
                 ),
                 SyncAction::Launch { id, version } => format!("  launch     {id} v{version}"),
                 SyncAction::Revive { id } => format!("  revive     {id}"),
+                SyncAction::Promote { id, version, tags } => format!(
+                    "  promote    {id} v{version} ({})",
+                    tags.iter()
+                        .map(|t| t.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                SyncAction::ReviveVersion { id, version } => {
+                    format!("  revive     {id} v{version} (no longer retired upstream)")
+                }
                 SyncAction::Unchanged { id, version } => format!("  unchanged  {id} (v{version})"),
                 SyncAction::Orphaned { id } => format!("  orphaned   {id} (gone upstream; kept)"),
                 SyncAction::Deprecate { id } => format!("  deprecate  {id} (gone upstream)"),
@@ -281,8 +291,11 @@ pub async fn local_snapshot(store: &TemplateStore, prefix: &str) -> CliResult<Ve
             .into_iter()
             .map(|l| l.version)
             .collect();
+        let newest_retirement = newest.and_then(|v| state.version_deprecation(v));
         out.push(LocalTemplate {
-            newest_deprecated: newest.is_some_and(|v| state.version_deprecation(v).is_some()),
+            newest_deprecated: newest_retirement.is_some(),
+            newest_deprecated_by: newest_retirement.and_then(|d| d.record.deprecated_by.clone()),
+            tags: state.tags.clone(),
             deprecated_by: state
                 .deprecation
                 .as_ref()
@@ -388,6 +401,139 @@ impl SyncLease {
     }
 }
 
+/// A held sync lease, renewed while the pull runs (#1168 R238).
+///
+/// A pull that outlives its lease could otherwise keep applying while a peer
+/// that took the expired lease applies too. The renewer extends the lease
+/// every third of its TTL; when a renewal is refused (a peer took it) or the
+/// last confirmed expiry, less a margin, passes without one, `lost` is
+/// cancelled and the apply stops before its next action. Dropping the guard
+/// (a timed-out startup pull) releases the lease in the background instead
+/// of leaving peers to wait for its expiry.
+struct HeldSyncLease {
+    store: TemplateStore,
+    origin: String,
+    current: Arc<tokio::sync::Mutex<String>>,
+    lost: tokio_util::sync::CancellationToken,
+    stop: tokio_util::sync::CancellationToken,
+    renewer: Option<tokio::task::JoinHandle<()>>,
+    released: bool,
+}
+
+/// How often a held sync lease is renewed.
+const SYNC_LEASE_RENEW: std::time::Duration = std::time::Duration::from_secs(200);
+/// How long before its confirmed expiry a holder treats a sync lease as lost.
+const SYNC_LEASE_MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl HeldSyncLease {
+    fn start(store: &TemplateStore, origin: &str, mine: String) -> Self {
+        Self::start_with(store, origin, mine, SYNC_LEASE_RENEW)
+    }
+
+    #[allow(clippy::disallowed_methods)] // a lease renewal timer, not a backend call
+    fn start_with(
+        store: &TemplateStore,
+        origin: &str,
+        mine: String,
+        every: std::time::Duration,
+    ) -> Self {
+        let current = Arc::new(tokio::sync::Mutex::new(mine));
+        let lost = tokio_util::sync::CancellationToken::new();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let renewer = {
+            let (store, key) = (Arc::clone(store), SyncLease::key(origin));
+            let (current, lost, stop) = (Arc::clone(&current), lost.clone(), stop.clone());
+            let ttl = SYNC_LEASE_TTL
+                .to_std()
+                .unwrap_or(std::time::Duration::from_secs(600));
+            let window = ttl.saturating_sub(SYNC_LEASE_MARGIN);
+            tokio::spawn(async move {
+                let mut deadline = tokio::time::Instant::now() + window;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = tokio::time::sleep(every) => {}
+                    }
+                    let renew = async {
+                        let now = store.db_now().await?;
+                        let next = serde_json::json!(SyncLease {
+                            holder: SyncLease::me().to_string(),
+                            expires: now + SYNC_LEASE_TTL,
+                        })
+                        .to_string();
+                        let mut held = current.lock().await;
+                        let swapped = store
+                            .meta_compare_and_set(&key, Some(held.as_str()), &next)
+                            .await?;
+                        if swapped {
+                            *held = next;
+                        }
+                        Ok::<bool, crate::serve::history::HistoryError>(swapped)
+                    };
+                    match tokio::time::timeout_at(deadline, renew).await {
+                        Ok(Ok(true)) => deadline = tokio::time::Instant::now() + window,
+                        Ok(Ok(false)) => break,
+                        Ok(Err(e)) => {
+                            tracing::warn!(key, error = %e, "template-sync lease renewal failed")
+                        }
+                        Err(_) => break,
+                    }
+                }
+                tracing::warn!(key, "template-sync lease lost; the pull stops applying");
+                lost.cancel();
+            })
+        };
+        Self {
+            store: Arc::clone(store),
+            origin: origin.to_string(),
+            current,
+            lost,
+            stop,
+            renewer: Some(renewer),
+            released: false,
+        }
+    }
+
+    /// Stop renewing and expire the lease now.
+    async fn release(mut self) {
+        self.stop.cancel();
+        if let Some(renewer) = self.renewer.take() {
+            let _ = renewer.await;
+        }
+        let mine = self.current.lock().await.clone();
+        SyncLease::release_value(&self.store, &self.origin, &mine).await;
+        self.released = true;
+    }
+}
+
+impl Drop for HeldSyncLease {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if self.released {
+            return;
+        }
+        let renewer = self.renewer.take();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let (store, origin, current) = (
+                Arc::clone(&self.store),
+                std::mem::take(&mut self.origin),
+                Arc::clone(&self.current),
+            );
+            rt.spawn(async move {
+                if let Some(renewer) = renewer {
+                    let _ = renewer.await;
+                }
+                let mine = current.lock().await.clone();
+                SyncLease::release_value(&store, &origin, &mine).await;
+            });
+        } else if let Some(renewer) = renewer {
+            renewer.abort();
+        }
+    }
+}
+
 impl SyncLease {
     /// Release a lease taken by [`SyncLease::acquire`] (expire it now).
     async fn release_value(store: &TemplateStore, origin: &str, mine: &str) {
@@ -438,11 +584,16 @@ pub async fn sync_origin(
     let lease = if dry_run {
         None
     } else {
-        Some(SyncLease::acquire(store, &origin.name).await?)
+        SyncLease::acquire(store, &origin.name)
+            .await?
+            .map(|mine| HeldSyncLease::start(store, &origin.name, mine))
     };
-    let result = sync_origin_inner(store, origin, dry_run, actor).await;
-    if let Some(Some(mine)) = lease {
-        SyncLease::release_value(store, &origin.name, &mine).await;
+    let lost = lease
+        .as_ref()
+        .map_or_else(tokio_util::sync::CancellationToken::new, |l| l.lost.clone());
+    let result = sync_origin_inner(store, origin, dry_run, actor, &lost).await;
+    if let Some(lease) = lease {
+        lease.release().await;
     }
     let outcome = match &result {
         Ok(r) if r.failed() > 0 => "partial",
@@ -511,6 +662,7 @@ async fn sync_origin_inner(
     origin: &Origin,
     dry_run: bool,
     actor: Option<&str>,
+    lost: &tokio_util::sync::CancellationToken,
 ) -> CliResult<SyncReport> {
     let fetcher = fetch::fetcher_for(&origin.source)?;
     let files = fetcher.list().await?;
@@ -542,7 +694,7 @@ async fn sync_origin_inner(
         let actor = actor
             .map(str::to_string)
             .unwrap_or_else(|| sync_actor(&origin.name));
-        Some(apply::apply(store, plan, &actor).await)
+        Some(apply::apply_while_held(store, plan, &actor, lost).await)
     };
     Ok(SyncReport {
         origin: origin.name.clone(),
@@ -724,6 +876,110 @@ mod tests {
             .expect("taken");
         SyncLease::release_value(&store, "o", &mine).await;
         assert!(SyncLease::acquire(&store, "o").await.unwrap().is_some());
+    }
+
+    /// A held sync lease is renewed while the pull runs; a peer taking it
+    /// over cancels `lost`; a dropped guard releases it so a peer need not
+    /// wait for expiry (#1168 R238).
+    #[tokio::test]
+    async fn a_held_sync_lease_renews_detects_takeover_and_releases_on_drop() {
+        let store: TemplateStore = std::sync::Arc::new(
+            crate::serve::history::memory::MemoryHistory::new(std::time::Duration::from_secs(60)),
+        );
+        let key = SyncLease::key("o");
+        let mine = SyncLease::acquire(&store, "o").await.unwrap().unwrap();
+        let held = HeldSyncLease::start_with(
+            &store,
+            "o",
+            mine.clone(),
+            std::time::Duration::from_millis(10),
+        );
+        let renewed = async {
+            loop {
+                let now = store.meta_get(&key).await.unwrap().unwrap();
+                if now != mine {
+                    break now;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let renewed = tokio::time::timeout(std::time::Duration::from_secs(5), renewed)
+            .await
+            .expect("the lease is renewed");
+        let lease: SyncLease = serde_json::from_str(&renewed).unwrap();
+        assert_eq!(lease.holder, SyncLease::me());
+        assert!(!held.lost.is_cancelled());
+
+        // A peer takes the lease over: the next renewal is refused.
+        let peer = serde_json::json!(SyncLease {
+            holder: "peer".into(),
+            expires: chrono::Utc::now() + chrono::Duration::hours(1),
+        })
+        .to_string();
+        store.meta_put(&key, &peer).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), held.lost.cancelled())
+            .await
+            .expect("lease loss is noticed");
+        drop(held);
+        // The peer's lease is not this holder's to release.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            store.meta_get(&key).await.unwrap().as_deref(),
+            Some(peer.as_str())
+        );
+
+        // A guard dropped without release (a timed-out pull) expires its lease.
+        store.meta_put(&key, "").await.unwrap();
+        let mine = SyncLease::acquire(&store, "o").await.unwrap().unwrap();
+        drop(HeldSyncLease::start(&store, "o", mine));
+        let released = async {
+            loop {
+                let raw = store.meta_get(&key).await.unwrap().unwrap();
+                let l: SyncLease = serde_json::from_str(&raw).unwrap();
+                if l.expires <= chrono::Utc::now() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), released)
+            .await
+            .expect("released in the background");
+    }
+
+    /// Once the lease is lost, no further action mutates the registry.
+    #[tokio::test]
+    async fn apply_stops_mutating_after_the_lease_is_lost() {
+        let store: TemplateStore = std::sync::Arc::new(
+            crate::serve::history::memory::MemoryHistory::new(std::time::Duration::from_secs(60)),
+        );
+        let lost = tokio_util::sync::CancellationToken::new();
+        lost.cancel();
+        let out = apply::apply_while_held(
+            &store,
+            plan::SyncPlan {
+                origin: "o".into(),
+                actions: vec![
+                    plan::SyncAction::Deprecate { id: "a".into() },
+                    plan::SyncAction::Unchanged {
+                        id: "b".into(),
+                        version: 1,
+                    },
+                ],
+            },
+            "sync:o",
+            &lost,
+        )
+        .await;
+        assert_eq!(out.unchanged, 1);
+        assert_eq!(out.failed.len(), 1);
+        assert_eq!(out.failed[0].id, "a");
+        assert!(
+            out.failed[0]
+                .error
+                .contains("lease for origin 'o' was lost")
+        );
+        assert!(out.deprecated.is_empty());
     }
 
     use super::*;
