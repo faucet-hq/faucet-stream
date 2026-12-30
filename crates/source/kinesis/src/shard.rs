@@ -192,16 +192,26 @@ pub(crate) async fn run_shard(
     let poll_interval = config.poll_interval();
     let mut last_sequence = bookmarked_sequence.clone();
     let mut attempts = Attempts::default();
+    // Where this worker started: a `latest` iterator that has to be taken
+    // again before any record was read must not reopen at a newer tip, or the
+    // records written since the first iterator would be skipped (R37).
+    let anchor = resume_time(std::time::SystemTime::now());
 
     // The first iterator is retried like a later one (#789 MSG-95): a
     // throttled GetShardIterator at start used to fail the run.
     let mut iterator = {
         let mut attempt = 0u32;
         loop {
+            let start = if attempt == 0 {
+                config.start_position.clone()
+            } else {
+                reacquire_start(&config.start_position, last_sequence.as_deref(), anchor)
+            };
             match acquire_iterator(
                 &client,
                 &calls,
                 &config,
+                &start,
                 &shard_id,
                 last_sequence.as_deref(),
             )
@@ -226,6 +236,9 @@ pub(crate) async fn run_shard(
     };
 
     loop {
+        if tx.is_closed() {
+            return false; // the stream was dropped or finished
+        }
         let Some(current) = iterator.clone() else {
             // NextShardIterator == None → the shard is closed and drained.
             let _ = tx.send(ShardEvent::Done { shard_id }).await;
@@ -325,6 +338,9 @@ pub(crate) async fn run_shard(
                 if let Ok(mut m) = behind.lock() {
                     m.insert(shard_id.clone(), behind_ms);
                 }
+                if tx.is_closed() {
+                    return false;
+                }
                 if (records.is_empty() || behind_ms == 0)
                     && let Err(error) = calls.wait(poll_interval).await
                 {
@@ -340,6 +356,9 @@ pub(crate) async fn run_shard(
                     let delay = backoff_delay(poll_interval, attempts.throttled().min(4));
                     tracing::debug!(shard = %shard_id, delay_ms = delay.as_millis() as u64,
                         "kinesis: throughput exceeded; backing off");
+                    if tx.is_closed() {
+                        return false;
+                    }
                     if let Err(error) = calls.wait(delay).await {
                         let _ = tx.send(ShardEvent::Failed { shard_id, error }).await;
                         return false;
@@ -352,6 +371,7 @@ pub(crate) async fn run_shard(
                         &client,
                         &calls,
                         &config,
+                        &reacquire_start(&config.start_position, last_sequence.as_deref(), anchor),
                         &shard_id,
                         last_sequence.as_deref(),
                     )
@@ -398,6 +418,24 @@ pub(crate) async fn run_shard(
 /// Resuming a little early is free — the shard delivered nothing this run, so
 /// nothing in the margin is read twice.
 pub(crate) const RESUME_CLOCK_MARGIN_SECS: i64 = 5;
+
+/// The start position a re-acquired iterator uses: a `latest` start that read
+/// nothing yet becomes `AT_TIMESTAMP` at the worker's start `anchor`, so the
+/// new iterator covers what arrived since instead of opening at a newer tip.
+/// The anchor sits [`RESUME_CLOCK_MARGIN_SECS`] early, so this can repeat a
+/// record, never skip one. Every other start re-acquires deterministically.
+pub(crate) fn reacquire_start(
+    start: &StartPosition,
+    last_sequence: Option<&str>,
+    anchor: i64,
+) -> StartPosition {
+    match (start, last_sequence) {
+        (StartPosition::Latest, None) => StartPosition::AtTimestamp {
+            timestamp_secs: anchor,
+        },
+        _ => start.clone(),
+    }
+}
 
 /// The `AT_TIMESTAMP` (Unix seconds, rounded down) a read made at `now` lets a
 /// sequence-less shard resume from. Pure.
@@ -453,8 +491,15 @@ pub(crate) async fn probe_behind(
     shard_id: &str,
     bookmarked_sequence: Option<&str>,
 ) -> Result<Option<i64>, FaucetError> {
-    let Some(iterator) =
-        acquire_iterator(client, calls, config, shard_id, bookmarked_sequence).await?
+    let Some(iterator) = acquire_iterator(
+        client,
+        calls,
+        config,
+        &config.start_position,
+        shard_id,
+        bookmarked_sequence,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -482,11 +527,11 @@ async fn acquire_iterator(
     client: &Client,
     calls: &CallContext,
     config: &KinesisSourceConfig,
+    start: &StartPosition,
     shard_id: &str,
     bookmarked_sequence: Option<&str>,
 ) -> Result<Option<String>, FaucetError> {
-    let (iterator_type, sequence, timestamp_secs) =
-        iterator_request(&config.start_position, bookmarked_sequence);
+    let (iterator_type, sequence, timestamp_secs) = iterator_request(start, bookmarked_sequence);
     let out = calls
         .call("get_shard_iterator", || async {
             let mut req = client
@@ -515,6 +560,25 @@ async fn acquire_iterator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_latest_start_that_read_nothing_reacquires_at_the_workers_start() {
+        let at = StartPosition::AtTimestamp { timestamp_secs: 77 };
+        assert_eq!(reacquire_start(&StartPosition::Latest, None, 77), at);
+        // Once a sequence was read, the iterator resumes after it instead.
+        assert_eq!(
+            reacquire_start(&StartPosition::Latest, Some("9"), 77),
+            StartPosition::Latest
+        );
+        assert_eq!(
+            reacquire_start(&StartPosition::TrimHorizon, None, 77),
+            StartPosition::TrimHorizon
+        );
+        assert_eq!(
+            reacquire_start(&at, None, 80),
+            StartPosition::AtTimestamp { timestamp_secs: 77 }
+        );
+    }
 
     #[test]
     fn a_caught_up_read_resumes_a_little_earlier_in_whole_seconds() {
