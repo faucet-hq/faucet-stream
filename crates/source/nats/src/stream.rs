@@ -169,7 +169,7 @@ impl Source for NatsSource {
         if let Some(deferred) = deferred {
             let messages = std::mem::take(&mut *deferred.lock().unwrap_or_else(|p| p.into_inner()));
             let client = self.client().await?;
-            settle_all(&client, messages).await?;
+            finish_settlement(settle_all(&client, messages).await)?;
         }
         Ok(out)
     }
@@ -448,9 +448,16 @@ impl NatsSource {
                     // consumer's `max_ack_pending` the server stops delivering,
                     // which is indistinguishable from "queue complete" unless
                     // the consumer reports nothing left to deliver.
+                    // `max_ack_pending` is per consumer, so another worker holding
+                    // part of it stalls delivery below this reader's own cap: the
+                    // end of a buffered read by idle expiry asks the consumer
+                    // too, and a read that ends with messages still pending
+                    // fails rather than end short.
                     if got == 0
                         && defer.is_some()
-                        && cap_reached(page_msgs.len() + kept.len(), max_ack_pending)
+                        && total < max_messages
+                        && (cap_reached(page_msgs.len() + kept.len(), max_ack_pending)
+                            || idle_expired(deadline))
                     {
                         let info = calls
                             .call_once("query", async {
@@ -459,15 +466,8 @@ impl NatsSource {
                                 })
                             })
                             .await?;
-                        if info == 0 {
-                            stop = true;
-                        } else {
-                            Err(FaucetError::Source(format!(
-                                "nats: a buffered read stalled at {max_ack_pending} unacknowledged messages \
-                                 (the consumer's max_ack_pending) with {info} still pending; raise it or use \
-                                 stream_pages"
-                            )))?;
-                        }
+                        buffered_end(info, max_ack_pending)?;
+                        stop = true;
                     }
 
                     if !buffer.is_empty()
@@ -670,22 +670,68 @@ fn check_ack_policy(config: &async_nats::jetstream::consumer::Config) -> Result<
     )))
 }
 
-/// Ack every message of a finished buffered read. Unlike [`ack_all`] a failure
-/// is an error: the caller then returns it instead of the records.
+/// How far the final settlement of a buffered read got.
+pub(crate) struct Settlement {
+    /// Messages acked.
+    pub(crate) settled: usize,
+    /// Messages not acked (redelivered by the server).
+    pub(crate) unsettled: usize,
+    /// The failure that stopped the pass.
+    pub(crate) first: Option<FaucetError>,
+}
+
+/// What a settlement that stopped part-way means for the caller. Nothing acked:
+/// the error is returned and every message is redelivered, so no record is
+/// lost. Some acked: those messages are gone from the server, so their records
+/// must reach the caller; the rest are redelivered (a duplicate, never a loss)
+/// and the failure is warned and counted.
+pub(crate) fn finish_settlement(s: Settlement) -> Result<(), FaucetError> {
+    let Some(first) = s.first else {
+        return Ok(());
+    };
+    if s.settled == 0 {
+        return Err(first);
+    }
+    metrics::counter!("faucet_source_unsettled_total", "connector" => "nats")
+        .increment(s.unsettled as u64);
+    tracing::warn!(
+        settled = s.settled,
+        unsettled = s.unsettled,
+        error = %first,
+        "nats source: settling the buffered read stopped part-way; the unacked messages will be redelivered"
+    );
+    Ok(())
+}
+
+/// Ack every message of a finished buffered read, stopping at the first failure.
 async fn settle_all(
     client: &async_nats::Client,
     messages: Vec<async_nats::jetstream::Message>,
-) -> Result<(), FaucetError> {
+) -> Settlement {
+    let total = messages.len();
+    let mut settled = 0usize;
     for msg in messages {
-        msg.ack().await.map_err(|e| {
-            FaucetError::Source(format!("nats: acking the buffered read failed: {e}"))
-        })?;
+        if let Err(e) = msg.ack().await {
+            return Settlement {
+                settled,
+                unsettled: total - settled,
+                first: Some(FaucetError::Source(format!(
+                    "nats: acking the buffered read failed: {e}"
+                ))),
+            };
+        }
+        settled += 1;
     }
-    client.flush().await.map_err(|e| {
+    let first = client.flush().await.err().map(|e| {
         FaucetError::Source(format!(
             "nats: flushing the buffered read's acks failed: {e}"
         ))
-    })
+    });
+    Settlement {
+        settled,
+        unsettled: 0,
+        first,
+    }
 }
 
 /// The informational bookmark every JetStream page carries: the consumer, not
@@ -753,6 +799,21 @@ fn page_capacity(page_chunk: usize, max_ack_pending: i64) -> usize {
     } else {
         page_chunk
     }
+}
+
+/// The end of a buffered read that found nothing more to pull: fine when the
+/// consumer reports nothing left to deliver, a typed stall when messages are
+/// still pending (the server stopped delivering at `max_ack_pending`, which
+/// other workers of the consumer share).
+fn buffered_end(num_pending: u64, max_ack_pending: i64) -> Result<(), FaucetError> {
+    if num_pending == 0 {
+        return Ok(());
+    }
+    Err(FaucetError::Source(format!(
+        "nats: a buffered read stalled with {num_pending} message(s) still pending and the \
+         consumer delivering no more (its max_ack_pending is {max_ack_pending}, shared with \
+         other workers of the consumer); raise it or use stream_pages"
+    )))
 }
 
 /// How many messages one pull requests: what the page and the run still need,
@@ -1029,5 +1090,39 @@ mod tests {
         let mut pages = source.stream_pages(&ctx, 10);
         let first = pages.next().await;
         assert!(matches!(first, Some(Err(FaucetError::Custom(_)))));
+    }
+
+    #[test]
+    fn a_buffered_end_with_messages_pending_is_a_stall() {
+        assert!(buffered_end(0, 1000).is_ok());
+        let err = buffered_end(5000, 1000).unwrap_err().to_string();
+        assert!(
+            err.contains("5000") && err.contains("max_ack_pending"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_partly_settled_read_keeps_its_records_and_an_unsettled_one_errors() {
+        let boom = || Some(FaucetError::Source("connection reset".into()));
+        finish_settlement(Settlement {
+            settled: 10,
+            unsettled: 0,
+            first: None,
+        })
+        .unwrap();
+        finish_settlement(Settlement {
+            settled: 2,
+            unsettled: 8,
+            first: boom(),
+        })
+        .expect("records of acked messages must reach the caller");
+        let err = finish_settlement(Settlement {
+            settled: 0,
+            unsettled: 10,
+            first: boom(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("connection reset"), "{err}");
     }
 }

@@ -244,6 +244,15 @@ impl SendEnd {
     }
 }
 
+/// A send call that ended by timeout or cancel while its request may have been
+/// in flight: whether SQS applied it is unknown.
+fn call_cut_is_unknown(error: &FaucetError) -> bool {
+    matches!(
+        error,
+        FaucetError::Timeout { .. } | FaucetError::Cancelled { .. }
+    )
+}
+
 impl SqsDriver {
     fn is_fifo(&self) -> bool {
         faucet_common_sqs::is_fifo(&self.config.queue_url)
@@ -341,11 +350,22 @@ impl SqsDriver {
                         .await)
                 })
                 .await
-                .map_err(|error| SendEnd {
-                    // A request dropped at the call timeout may have landed.
-                    unknown: matches!(error, FaucetError::Timeout { .. }),
-                    definitive: false,
-                    error,
+                .map_err(|error| {
+                    // A request dropped at the call timeout, or cut by a cancel
+                    // or the deadline while in flight, may have landed.
+                    let unknown = call_cut_is_unknown(&error);
+                    if unknown {
+                        metrics::counter!(
+                            "faucet_sink_unknown_outcome_rows_total",
+                            "connector" => "sqs"
+                        )
+                        .increment(pending.len() as u64);
+                    }
+                    SendEnd {
+                        unknown,
+                        definitive: false,
+                        error,
+                    }
                 })?;
 
             match response {
@@ -961,6 +981,18 @@ mod tests {
             !held.contains_key(&Some("c".to_string())),
             "a confirmed row"
         );
+    }
+
+    #[test]
+    fn a_cancel_or_timeout_of_the_send_call_is_an_unknown_outcome() {
+        assert!(call_cut_is_unknown(&FaucetError::Cancelled {
+            operation: "put call".into()
+        }));
+        assert!(call_cut_is_unknown(&FaucetError::Timeout {
+            operation: "put call".into(),
+            after: Duration::from_secs(1),
+        }));
+        assert!(!call_cut_is_unknown(&FaucetError::Sink("refused".into())));
     }
 
     #[test]

@@ -60,6 +60,11 @@ pub(crate) struct HeldKeys {
 }
 
 impl HeldKeys {
+    /// How many keys are held.
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
     /// The keys held now.
     pub(crate) fn snapshot(&self) -> HashSet<String> {
         self.keys.clone()
@@ -87,6 +92,64 @@ impl HeldKeys {
             added.push(key);
         }
         Ok(added)
+    }
+}
+
+/// Fail a page before anything is published when the held set is full and the
+/// page has a message of a key not held yet: such a message could fail and have
+/// no room to be held, and an error after publishing would discard outcomes of
+/// messages the broker confirmed.
+pub(crate) fn refuse_when_full(
+    held_now: usize,
+    cap: usize,
+    rows: &[(Option<String>, bool)],
+    held: &HashSet<String>,
+) -> Result<(), FaucetError> {
+    if held_now >= cap
+        && rows
+            .iter()
+            .any(|(key, _)| key.as_ref().is_some_and(|k| !held.contains(k)))
+    {
+        return Err(FaucetError::Sink(format!(
+            "pubsub: {cap} ordering keys have failed and are held; refusing a page with more \
+             keys before publishing it. Fix the failing keys or set \
+             hold_failed_ordering_keys: false"
+        )));
+    }
+    Ok(())
+}
+
+/// Hold the keys that failed on a published page. Never an error: the page
+/// is already published, so an overflow only stops holding (warned and
+/// counted), and every per-row outcome is kept.
+pub(crate) fn hold_failed(
+    held: &Mutex<HeldKeys>,
+    topic: &str,
+    reasons: &BTreeMap<String, &'static str>,
+    cap: usize,
+) {
+    let result = held
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .note_failures(reasons.keys().cloned(), cap);
+    match result {
+        Ok(added) => {
+            for key in added {
+                tracing::warn!(
+                    topic = %topic,
+                    ordering_key = %key,
+                    reason = reasons.get(&key).copied().unwrap_or("publish"),
+                    "pubsub: a message with this ordering key failed, so the key is held: no \
+                     later message with it is published for the rest of this run (set \
+                     hold_failed_ordering_keys: false to hold per write call only)"
+                );
+            }
+        }
+        Err(e) => {
+            metrics::counter!("faucet_sink_held_overflow_total", "connector" => "pubsub")
+                .increment(1);
+            tracing::warn!(topic = %topic, error = %e, "pubsub: failed ordering keys could not all be held; the page's outcomes are kept");
+        }
     }
 }
 
@@ -556,6 +619,10 @@ impl MessageDriver for PubsubDriver {
                 )
             })
             .collect();
+        if keep {
+            let held_now = self.held.lock().unwrap_or_else(|p| p.into_inner()).len();
+            refuse_when_full(held_now, MAX_HELD_KEYS, &row_keys, &held)?;
+        }
         let (prepared, failures) = split_encode_failures(group, &held);
         let shipped = self.publish_all(calls, prepared, &held).await;
         let outcomes = assemble_row_outcomes(n, failures, shipped);
@@ -582,21 +649,7 @@ impl MessageDriver for PubsubDriver {
         }
         if keep {
             let reasons: BTreeMap<String, &'static str> = failed_keys.iter().cloned().collect();
-            let added = self
-                .held
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .note_failures(reasons.keys().cloned(), MAX_HELD_KEYS)?;
-            for key in added {
-                tracing::warn!(
-                    topic = %self.config.topic,
-                    ordering_key = %key,
-                    reason = reasons.get(&key).copied().unwrap_or("publish"),
-                    "pubsub: a message with this ordering key failed, so the key is held: no \
-                     later message with it is published for the rest of this run (set \
-                     hold_failed_ordering_keys: false to hold per write call only)"
-                );
-            }
+            hold_failed(&self.held, &self.config.topic, &reasons, MAX_HELD_KEYS);
         }
         if held_rows > 0 {
             tracing::warn!(
@@ -897,6 +950,33 @@ mod tests {
         let mut held = HeldKeys::default();
         assert!(held.note_failures([String::new()], 10).unwrap().is_empty());
         assert!(held.snapshot().is_empty());
+    }
+
+    #[test]
+    fn a_full_held_set_refuses_a_page_with_new_keys_before_it_is_published() {
+        let held: HashSet<String> = ["a".to_string(), "b".to_string()].into();
+        let rows = |k: &str| vec![(Some(k.to_string()), false), (None, false)];
+        let err = refuse_when_full(2, 2, &rows("c"), &held).unwrap_err();
+        assert!(err.to_string().contains("before publishing"), "{err}");
+        // A page of held keys (or unkeyed rows) is fine, and so is room.
+        refuse_when_full(2, 2, &rows("a"), &held).unwrap();
+        refuse_when_full(1, 2, &rows("c"), &held).unwrap();
+    }
+
+    /// The page was published: an overflow never turns into an error.
+    #[test]
+    fn an_overflow_while_holding_keeps_every_outcome() {
+        let held = Mutex::new(HeldKeys::default());
+        held.lock()
+            .unwrap()
+            .note_failures(["a".to_string()], 2)
+            .unwrap();
+        let reasons: BTreeMap<String, &'static str> =
+            [("b".to_string(), "publish"), ("c".to_string(), "publish")].into();
+        hold_failed(&held, "t", &reasons, 2);
+        let now = held.lock().unwrap();
+        assert_eq!(now.len(), 2, "held up to the cap and no further");
+        assert!(now.snapshot().contains("a") && now.snapshot().contains("b"));
     }
 
     #[test]

@@ -265,6 +265,40 @@ impl SqsSource {
         .map(|_| ())
     }
 
+    /// [`delete_handles`](Self::delete_handles) for the final settlement of a
+    /// buffered read: every chunk is attempted and the outcome says how many
+    /// handles were deleted, so the caller can still return the records of the
+    /// messages that are gone from the queue.
+    async fn settle_handles(&self, handles: &[String]) -> Settlement {
+        let results = faucet_core::batching::map_concurrent(
+            handles
+                .chunks(MAX_RECEIVE_BATCH as usize)
+                .map(<[String]>::to_vec),
+            DELETE_CONCURRENCY,
+            |chunk| async move {
+                let n = chunk.len();
+                Ok::<_, FaucetError>((n, self.delete_chunk(&chunk).await))
+            },
+        )
+        .await
+        .unwrap_or_default();
+        let mut out = Settlement {
+            settled: 0,
+            unsettled: 0,
+            first: None,
+        };
+        for (n, r) in results {
+            match r {
+                Ok(()) => out.settled += n,
+                Err(e) => {
+                    out.unsettled += n;
+                    out.first.get_or_insert(e);
+                }
+            }
+        }
+        out
+    }
+
     async fn delete_chunk(&self, chunk: &[String]) -> Result<(), FaucetError> {
         let entries: Vec<DeleteMessageBatchRequestEntry> = chunk
             .iter()
@@ -522,6 +556,39 @@ impl SqsSource {
     }
 }
 
+/// How far the final settlement of a buffered read got.
+pub(crate) struct Settlement {
+    /// Receipt handles deleted.
+    pub(crate) settled: usize,
+    /// Receipt handles not deleted (SQS redelivers them).
+    pub(crate) unsettled: usize,
+    /// The first failure.
+    pub(crate) first: Option<FaucetError>,
+}
+
+/// What a settlement that failed part-way means for the caller. Nothing deleted:
+/// the error is returned, every message is redelivered and no record is lost.
+/// Some deleted: those messages are gone from the queue, so their records must
+/// reach the caller; the rest are redelivered (a duplicate, never a loss), and
+/// the failure is warned and counted.
+pub(crate) fn finish_settlement(s: Settlement) -> Result<(), FaucetError> {
+    let Some(first) = s.first else {
+        return Ok(());
+    };
+    if s.settled == 0 {
+        return Err(first);
+    }
+    metrics::counter!("faucet_source_unsettled_total", "connector" => "sqs")
+        .increment(s.unsettled as u64);
+    tracing::warn!(
+        settled = s.settled,
+        unsettled = s.unsettled,
+        error = %first,
+        "sqs source: settling the buffered read stopped part-way; the undeleted messages will be redelivered"
+    );
+    Ok(())
+}
+
 #[faucet_core::async_trait]
 impl faucet_core::Source for SqsSource {
     /// Drain the queue to termination (`idle_timeout_secs` / `max_messages` —
@@ -556,7 +623,7 @@ impl faucet_core::Source for SqsSource {
         drop(pages);
         let handles = std::mem::take(&mut *deferred.lock().unwrap_or_else(|p| p.into_inner()));
         if !handles.is_empty() {
-            self.delete_handles(&handles).await?;
+            finish_settlement(self.settle_handles(&handles).await)?;
         }
         Ok(all)
     }
@@ -889,5 +956,29 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_partly_deleted_read_keeps_its_records_and_an_undeleted_one_errors() {
+        let boom = || Some(FaucetError::Source("throttled".into()));
+        finish_settlement(Settlement {
+            settled: 10,
+            unsettled: 0,
+            first: None,
+        })
+        .unwrap();
+        finish_settlement(Settlement {
+            settled: 10,
+            unsettled: 10,
+            first: boom(),
+        })
+        .expect("records of deleted messages must reach the caller");
+        let err = finish_settlement(Settlement {
+            settled: 0,
+            unsettled: 20,
+            first: boom(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("throttled"), "{err}");
     }
 }

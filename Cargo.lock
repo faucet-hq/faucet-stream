@@ -6942,6 +6942,7 @@ dependencies = [
  "faucet-conformance",
  "faucet-core",
  "futures",
+ "metrics",
  "nkeys",
  "schemars 1.2.1",
  "serde",

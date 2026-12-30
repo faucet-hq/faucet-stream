@@ -319,12 +319,7 @@ impl<D: MessageDriver> MessageSinkDriver<D> {
 /// The error a row gets when its group's call was cut short by `cause` (a
 /// cancel, or the call itself failing).
 fn cut(connector: &str, cause: &FaucetError) -> FaucetError {
-    match cause {
-        FaucetError::Cancelled { operation } => FaucetError::Cancelled {
-            operation: operation.clone(),
-        },
-        other => FaucetError::Sink(format!("{connector} publish: {other}")),
-    }
+    copy_cause(connector, cause)
 }
 
 /// Fail every row of `outcomes` not already decided.
@@ -454,6 +449,13 @@ pub fn row_failure(
             operation: operation.clone(),
             after: *after,
         },
+        // An unknown outcome and a closed consumer keep their type: flattened
+        // to a plain sink error they would be dead-lettered or resent.
+        FaucetError::OutcomeUnknown { operation, message } => FaucetError::OutcomeUnknown {
+            operation: operation.clone(),
+            message: message.clone(),
+        },
+        FaucetError::ConsumerClosed { sink } => FaucetError::ConsumerClosed { sink: sink.clone() },
         e => other(e),
     }
 }

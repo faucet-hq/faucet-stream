@@ -1624,6 +1624,53 @@ async fn a_miscounted_later_group_fails_only_its_open_rows() {
     assert!(msg.contains("2 outcomes for a group of 1"), "{msg}");
 }
 
+/// Group 0 delivers, group 1 reports an unknown outcome.
+struct UnknownInSecond(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl MessageDriver for UnknownInSecond {
+    fn connector_name(&self) -> &'static str {
+        "unknown"
+    }
+    fn group_size(&self) -> usize {
+        1
+    }
+    fn encode(&self, record: &Value) -> Result<OutboundMessage, FaucetError> {
+        Ok(OutboundMessage::new("d", record.to_string()))
+    }
+    async fn publish(
+        &self,
+        _: &CallSlot,
+        group: Vec<OutboundMessage>,
+    ) -> Result<Vec<crate::RowOutcome>, FaucetError> {
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return Ok(group.iter().map(|_| Ok(())).collect());
+        }
+        Err(FaucetError::OutcomeUnknown {
+            operation: "send".into(),
+            message: "lost".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_typed_error_of_a_later_group_keeps_its_type() {
+    let sink = DriverSink::new(MessageSinkDriver::new(UnknownInSecond(
+        std::sync::atomic::AtomicUsize::new(0),
+    )));
+    let outcomes = sink
+        .write_batch_partial(&[json!(1), json!(2), json!(3)])
+        .await
+        .unwrap();
+    assert!(outcomes[0].is_ok());
+    for o in &outcomes[1..] {
+        assert!(
+            matches!(o, Err(FaucetError::OutcomeUnknown { .. })),
+            "{o:?}"
+        );
+    }
+}
+
 /// A consumer that is empty on its first receive, then has one message,
 /// then is empty again; with the default limits it reads that one.
 struct Trickle(Mutex<Vec<Vec<InboundMessage>>>);
