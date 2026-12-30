@@ -194,7 +194,8 @@ pub fn run_main(registry: PluginRegistry) -> std::process::ExitCode {
     }
     #[cfg(feature = "cli-tui")]
     if is_tui {
-        tui::install_tui_tracing(&cli.log_level);
+        crate::cli::set_log_format(cli.log_format);
+        tui::install_tui_tracing_with(&cli.log_level, cli.log_format);
     }
     #[cfg(feature = "mcp")]
     if is_mcp {
@@ -244,7 +245,11 @@ pub fn run_main(registry: PluginRegistry) -> std::process::ExitCode {
             // `status` printed its screen; 1 = degraded / unknown, 2 = failed.
             Err(CliError::StatusUnhealthy { code, .. }) => ExitCode::from(code),
             Err(CliError::Cancelled) => {
-                eprintln!("faucet: cancelled — rows stopped at a page boundary and flushed");
+                commands::emit_diagnostic(
+                    "info",
+                    "cancelled — rows stopped at a page boundary and flushed",
+                    &[],
+                );
                 ExitCode::from(130)
             }
             Err(err) => {
