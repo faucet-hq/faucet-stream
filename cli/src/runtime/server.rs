@@ -531,25 +531,56 @@ pub async fn reload(
     Ok(loaded)
 }
 
+/// How long a claimed run waits for this server's `--default-config` to match
+/// the one it was admitted under before it fails. A reload reaches one server
+/// at a time, so during a default-config rollout a mismatch is usually this
+/// server not having reloaded yet; the claim retries in place meanwhile.
+const DEFAULT_BASE_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// A stored run executes on whichever replica claims it, but its config was
 /// merged with the `--default-config` of the replica that admitted it. A
 /// replica whose default config is another document would run the same body
-/// against other defaults (another sink, state store, transforms), so the run
-/// fails instead; the caller submits it again (#1168, R300). A record without
-/// a digest (a run admitted by an older release, or without a default config)
-/// is run as before.
+/// against other defaults (another sink, state store, transforms). Within
+/// [`DEFAULT_BASE_GRACE`] of the first mismatch the load is retried (an
+/// unavailable answer: the claim loop retries it, and this server may reload
+/// meanwhile); past it the run fails and must be submitted again (#1168,
+/// R300). A record without a digest (a run admitted by an older release, or
+/// without a default config) is run as before.
 fn check_default_base(
     state: &ServerState,
     rec: &crate::serve::history::RunRecord,
 ) -> Result<(), ServeError> {
+    check_default_base_within(state, rec, DEFAULT_BASE_GRACE)
+}
+
+fn check_default_base_within(
+    state: &ServerState,
+    rec: &crate::serve::history::RunRecord,
+    grace: std::time::Duration,
+) -> Result<(), ServeError> {
+    static FIRST_MISMATCH: std::sync::LazyLock<
+        dashmap::DashMap<String, std::time::Instant>,
+    > = std::sync::LazyLock::new(dashmap::DashMap::new);
     let Some(admitted) = rec.default_base_digest.as_deref() else {
         return Ok(());
     };
     let current = state.default_base_digest();
     if current.as_deref() == Some(admitted) {
+        FIRST_MISMATCH.remove(&rec.run_id);
         return Ok(());
     }
     let short = |d: Option<&str>| d.map_or("none".to_string(), |d| d.chars().take(12).collect());
+    let since = *FIRST_MISMATCH
+        .entry(rec.run_id.clone())
+        .or_insert_with(std::time::Instant::now);
+    if since.elapsed() < grace {
+        return Err(ServeError::Unavailable(
+            "default_config_changed: this server's --default-config is not the one the run was \
+             admitted under yet; retrying"
+                .into(),
+        ));
+    }
+    FIRST_MISMATCH.remove(&rec.run_id);
     tracing::warn!(
         run_id = %rec.run_id,
         admitted = %short(Some(admitted)),
@@ -2433,7 +2464,7 @@ mod tests {
     /// #1168 R300: a stored run executes only where the `--default-config` it
     /// was admitted under is the one this server has.
     #[test]
-    fn a_run_admitted_under_other_defaults_fails_its_claim() {
+    fn a_run_admitted_under_other_defaults_waits_then_fails_its_claim() {
         let state = crate::serve::test_support::test_state();
         let mut rec = crate::serve::history::RunRecord::queued(
             "r1".into(),
@@ -2442,20 +2473,28 @@ mod tests {
             None,
             chrono::Utc::now(),
         );
+        let long = std::time::Duration::from_secs(3600);
         // No digest recorded (an older run, or no default config): runs as before.
-        assert!(check_default_base(&state, &rec).is_ok());
-        // Admitted under defaults this server does not have.
+        assert!(check_default_base_within(&state, &rec, long).is_ok());
         rec.default_base_digest = Some("aaaaaaaaaaaaaaaaaaaa".into());
-        let err = check_default_base(&state, &rec).unwrap_err();
+        // A mismatch within the grace window is retried, not failed: this
+        // server may simply not have reloaded yet.
+        let waiting = check_default_base_within(&state, &rec, long).unwrap_err();
+        assert!(matches!(waiting, ServeError::Unavailable(_)), "{waiting:?}");
+        // After the reload the claim goes through.
+        state.set_default_base_digest(Some("aaaaaaaaaaaaaaaaaaaa".into()));
+        assert!(check_default_base_within(&state, &rec, long).is_ok());
+        // A server that never matches fails the run once the window is over.
+        state.set_default_base_digest(Some("bbbbbbbbbbbbbbbbbbbb".into()));
+        assert!(matches!(
+            check_default_base_within(&state, &rec, long),
+            Err(ServeError::Unavailable(_))
+        ));
+        let err = check_default_base_within(&state, &rec, std::time::Duration::ZERO).unwrap_err();
         assert!(
             matches!(&err, ServeError::Unprocessable { message, .. } if message.starts_with("default_config_changed")),
             "{err:?}"
         );
-        // The same document: fine; a different one: refused.
-        state.set_default_base_digest(Some("aaaaaaaaaaaaaaaaaaaa".into()));
-        assert!(check_default_base(&state, &rec).is_ok());
-        state.set_default_base_digest(Some("bbbbbbbbbbbbbbbbbbbb".into()));
-        assert!(check_default_base(&state, &rec).is_err());
     }
 
     /// The digest covers the composed document, not resolved values: a changed
