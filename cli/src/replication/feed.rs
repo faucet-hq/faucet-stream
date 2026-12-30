@@ -416,6 +416,9 @@ pub async fn run_demux(
         return Ok(outcome);
     }
 
+    // Tables already sent back to snapshot do not end the cycle: only a table
+    // that goes away while the stream runs does.
+    let dead_at_start = outcome.dead.len();
     let positions: Vec<Value> = states
         .iter()
         .filter_map(|s| s.position.clone())
@@ -526,7 +529,9 @@ pub async fn run_demux(
         // A table that went away or stalled ends the cycle once the page is
         // distributed: the driver records its failure now and every table
         // reconnects from its committed position (R173).
-        if !outcome.new_tables.is_empty() || !outcome.dead.is_empty() || !outcome.stalled.is_empty()
+        if !outcome.new_tables.is_empty()
+            || outcome.dead.len() > dead_at_start
+            || !outcome.stalled.is_empty()
         {
             break;
         }
@@ -1219,7 +1224,9 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_millis(1), pages.next()).await;
             drop(pages);
         });
-        // Let b's pipeline close before the first page is offered.
+        // Let b's pipeline close before the first page is offered: its ready
+        // signal is already sent, its queue's receiver is gone.
+        b.await.unwrap();
         let options = DemuxOptions::default();
         let out = {
             let demux = run_demux(
@@ -1232,8 +1239,7 @@ mod tests {
                 Default::default(),
                 &options,
             );
-            let (out, _) = tokio::join!(demux, b);
-            out.unwrap()
+            demux.await.unwrap()
         };
         assert_eq!(out.dead, BTreeSet::from(["b".to_string()]));
         let recs = |ps: &[StreamPage]| {

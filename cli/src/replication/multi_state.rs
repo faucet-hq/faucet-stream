@@ -231,7 +231,8 @@ impl TableState {
         self.last_error = Some(
             "destination changed; the table is snapshotted again into its new destination".into(),
         );
-        self.snapshot_destination = None;
+        // `snapshot_destination` stays: a snapshot still running against the
+        // old destination must not activate the table when it finishes.
         self.snapshot.finished_at = None;
         self.last_applied_at = None;
         self.consecutive_failures = 0;
@@ -343,6 +344,9 @@ pub fn reconcile_discovery(
             (None, Resolution::Mirror(plan)) => {
                 let mut t = TableState::new(TablePhase::Pending, now);
                 t.apply_plan(plan);
+                // Record where the table's rows go from the start, so a later
+                // change of the destination is seen as a change (R170).
+                t.reconcile_destination(plan, now);
                 state.tables.insert(name.clone(), t);
                 diff.added.push(name.clone());
             }
