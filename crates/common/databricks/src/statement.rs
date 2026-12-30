@@ -330,7 +330,6 @@ impl Default for StatementOptions {
     }
 }
 
-/// How long the best-effort cancel of an abandoned statement may take.
 /// Stop a pending cancel-on-drop guard.
 fn disarm(guard: &mut Option<faucet_core::io::AbandonGuard>) {
     if let Some(g) = guard.as_mut() {
@@ -338,6 +337,7 @@ fn disarm(guard: &mut Option<faucet_core::io::AbandonGuard>) {
     }
 }
 
+/// How long the best-effort cancel of an abandoned statement may take.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upper bound on a single backoff sleep.
