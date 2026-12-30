@@ -325,6 +325,17 @@ fn a_scalar_bookmark_in_the_envelope_survives_unchanged() {
 }
 
 #[test]
+fn a_single_entry_rest_bookmark_with_the_lone_marker_still_resolves() {
+    let stored = fixture("rest-requests-single-entry-v1.json");
+    let parsed = StoredState::parse(&stored);
+    assert_eq!((parsed.owner.as_deref(), parsed.schema), (Some("rest"), 1));
+    let resolved = resolve_with("p::r", &stored, "rest", 1, |_, d| Ok(d)).unwrap();
+    assert_eq!(resolved.migrated_from, None);
+    assert_eq!(resolved.data["requests"]["~"], 50);
+    assert_eq!(resolved.data["requests"]["96366955c414205b"], 50);
+}
+
+#[test]
 fn the_envelope_this_release_writes_still_matches_the_frozen_shape() {
     let written = wrap_versioned(
         "rest",

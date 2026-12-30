@@ -73,6 +73,9 @@ pub(crate) struct RestDriver {
     /// and after its partitions: a truncated partition has unread pages, so no
     /// consolidated bookmark may be persisted over it.
     truncated_passes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Set once the "plain bookmark seeds several `requests:` entries" warning
+    /// was logged (R285), so a run logs it once, not per entry.
+    warned_shared_bookmark: Arc<std::sync::atomic::AtomicBool>,
     /// The run clock (#769): the "now" upper bound of datetime window slicing
     /// (#527) and the async-job lookback. Set by the pipeline from `--clock` /
     /// the schedule tick via [`faucet_core::Source::set_run_clock`]; `None` uses `Utc::now()`.
@@ -334,6 +337,52 @@ where
     )
 }
 
+/// The native path's CSV → NDJSON chunk stream over a response body, with the
+/// same line cap as the row path (R71): a body with no newline, or a line past
+/// the limit, fails instead of being buffered whole.
+fn native_csv_chunks<S, E>(
+    body: S,
+    limit: Option<u64>,
+    delimiter: u8,
+    quote: u8,
+    has_headers: bool,
+    null_values: Vec<String>,
+) -> impl futures::Stream<Item = Result<Vec<u8>, FaucetError>> + Send
+where
+    S: futures::Stream<Item = Result<tokio_util::bytes::Bytes, E>> + Unpin + Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    crate::format::csv_reader_to_ndjson_stream_with_options(
+        line_capped_body(body, limit),
+        delimiter,
+        quote,
+        has_headers,
+        null_values,
+    )
+}
+
+/// The Arrow path's CSV → `RecordBatch` stream over a response body, with the
+/// same line cap as the row path (R71).
+#[cfg(feature = "arrow")]
+fn arrow_csv_batches<S, E>(
+    body: S,
+    limit: Option<u64>,
+    dialect: crate::format::CsvDialect,
+    batch_size: usize,
+    null_values: Vec<String>,
+) -> impl futures::Stream<Item = Result<arrow::record_batch::RecordBatch, FaucetError>> + Send
+where
+    S: futures::Stream<Item = Result<tokio_util::bytes::Bytes, E>> + Unpin + Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    crate::format::csv_reader_to_record_batches_with_nulls(
+        line_capped_body(body, limit),
+        dialect,
+        batch_size,
+        null_values,
+    )
+}
+
 fn fetch_url_error(e: FaucetError, job: &crate::async_job::AsyncJobConfig) -> FaucetError {
     match e {
         FaucetError::HttpStatus { status, .. }
@@ -574,6 +623,84 @@ fn offset_datetime_as_rfc3339(s: &str) -> Option<String> {
 fn is_sql_datetime(s: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(s).is_ok()
         || chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+}
+
+/// The most distinct locators one async-job read remembers. Beyond it the read
+/// fails: evicting one would hide a cycle.
+const MAX_SEEN_LOCATORS: usize = 1_000_000;
+
+/// How the locator walk of an async-job fetch goes on (R69).
+#[derive(Debug, PartialEq)]
+enum LocatorStep {
+    /// Fetch the next page with this locator.
+    Next(String),
+    /// The result is complete (no locator, a terminal value, or an echo the
+    /// config declares to be the end).
+    Done,
+    /// The server returned the locator it was just sent; undeclared, that is a
+    /// stalled server as much as an end, so the pass is not complete.
+    Echoed,
+    /// `max_pages` stopped the walk with more pages announced.
+    Capped,
+}
+
+/// Loop guard for the locator walk of an async-job fetch, shared by the row,
+/// native and Arrow loops.
+struct LocatorWalk {
+    seen: std::collections::HashSet<String>,
+    pages: usize,
+    max_pages: Option<usize>,
+    echo_is_end: bool,
+}
+
+impl LocatorWalk {
+    fn new(job: &crate::async_job::AsyncJobConfig, max_pages: Option<usize>) -> Self {
+        Self {
+            seen: std::collections::HashSet::new(),
+            pages: 0,
+            max_pages,
+            echo_is_end: job.fetch.locator_echo_is_end,
+        }
+    }
+
+    /// One page was fetched while `current` was the locator sent (`None` on the
+    /// first) and the response carried `candidate`.
+    fn step(
+        &mut self,
+        current: Option<&str>,
+        candidate: Option<String>,
+    ) -> Result<LocatorStep, FaucetError> {
+        self.pages += 1;
+        let Some(next) = candidate else {
+            return Ok(LocatorStep::Done);
+        };
+        if current == Some(next.as_str()) {
+            return Ok(if self.echo_is_end {
+                LocatorStep::Done
+            } else {
+                LocatorStep::Echoed
+            });
+        }
+        if self.seen.contains(&next) {
+            return Err(FaucetError::Source(format!(
+                "rest: async_job locator repeated an earlier locator ({}), so the result went \
+                 round a loop and the pages behind it were never read; stopping rather than \
+                 ending the run with rows missing",
+                crate::pagination::token_digest(&next)
+            )));
+        }
+        if self.max_pages.is_some_and(|max| self.pages >= max) {
+            return Ok(LocatorStep::Capped);
+        }
+        if self.seen.len() >= MAX_SEEN_LOCATORS {
+            return Err(FaucetError::Source(format!(
+                "rest: async_job read more than {MAX_SEEN_LOCATORS} distinct locators; failing \
+                 rather than forgetting one, which would hide a locator cycle"
+            )));
+        }
+        self.seen.insert(next.clone());
+        Ok(LocatorStep::Next(next))
+    }
 }
 
 /// Read the next result-set locator (#557) from the fetch response header or
@@ -829,11 +956,34 @@ impl RestDriver {
     /// The bookmark a read starts from: the stored one (for a `requests:`
     /// entry, that entry's), else `start_replication_value`.
     async fn entry_start(&self, entry: Option<&str>) -> Option<Value> {
-        let stored = self.runtime_start.lock().await.clone();
-        let start = match stored.as_ref().map(crate::requests_bookmark::Stored::parse) {
-            None => None,
-            Some(crate::requests_bookmark::Stored::Shared(v)) => Some(v),
-            Some(crate::requests_bookmark::Stored::PerEntry(map)) => {
+        self.entry_stored(entry, true)
+            .await
+            .or_else(|| self.config.start_replication_value.clone())
+    }
+
+    /// The stored bookmark that belongs to `entry`, without the configured
+    /// start: its own per-entry value; the one-entry marker while the source
+    /// has a single entry; the plain bookmark of an earlier release. `warn`
+    /// logs the cases worth an operator's attention.
+    async fn entry_stored(&self, entry: Option<&str>, warn: bool) -> Option<Value> {
+        let stored = self.runtime_start.lock().await.clone()?;
+        match crate::requests_bookmark::Stored::parse(&stored) {
+            crate::requests_bookmark::Stored::Shared(v) => {
+                if warn
+                    && self.config.partitions.len() > 1
+                    && !self
+                        .warned_shared_bookmark
+                        .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::warn!(
+                        "rest: the stored bookmark is a plain value (written by a one-entry \
+                         source or an earlier release), so every `requests:` entry starts \
+                         from it; the first run rewrites it per entry"
+                    );
+                }
+                Some(v)
+            }
+            crate::requests_bookmark::Stored::PerEntry(map) => {
                 let id =
                     entry
                         .map(str::to_owned)
@@ -841,26 +991,49 @@ impl RestDriver {
                             [only] => Some(crate::requests_bookmark::entry_id(only)),
                             _ => None,
                         });
-                let found = id.as_ref().and_then(|id| map.get(id).cloned());
-                if found.is_none() {
+                if let Some(v) = id.as_ref().and_then(|id| map.get(id)) {
+                    return Some(v.clone());
+                }
+                // A lone entry keeps its position under the marker, so editing
+                // it, or a value that renders differently each run (a date),
+                // does not lose it. A second entry never reads it.
+                if self.config.partitions.len() == 1
+                    && let Some(v) = map.get(crate::requests_bookmark::LONE_ENTRY_KEY)
+                {
+                    if warn {
+                        tracing::warn!(
+                            "rest: the single `requests:` entry changed or renders differently \
+                             each run; resuming from the position it stored"
+                        );
+                    }
+                    return Some(v.clone());
+                }
+                if warn {
                     tracing::warn!(
                         "rest: the stored bookmark holds per-entry positions, but none matches \
                          this `requests:` entry (a new entry, or one whose values render \
                          differently each run); it starts from start_replication_value"
                     );
                 }
-                found
+                None
             }
-        };
-        start.or_else(|| self.config.start_replication_value.clone())
+        }
     }
 
-    /// The bookmark to store once every `requests:` entry finished: one entry
-    /// keeps the plain bookmark; several keep one per entry, carrying forward
-    /// the stored position of an entry that produced none this run.
+    /// The bookmark to store once every `requests:` entry finished. One entry
+    /// stores its per-entry form plus the one-entry marker, so a second entry
+    /// added later cannot inherit it; several store one per entry. Either way
+    /// an entry that produced none this run carries its stored position
+    /// forward (never a position invented from `start_replication_value`), so
+    /// a plain bookmark of an earlier release converts on the first run even
+    /// when it read no new rows.
     async fn consolidate_entries(&self, ids: &[String], last: Vec<Option<Value>>) -> Option<Value> {
-        if let [_] = ids {
-            return last.into_iter().next().flatten();
+        if let [id] = ids {
+            let bm = match last.into_iter().next().flatten() {
+                Some(bm) => Some(bm),
+                None => self.entry_stored(Some(id), false).await,
+            };
+            return bm.map(|bm| crate::requests_bookmark::render_lone(id, bm));
         }
         let mut entries: std::collections::BTreeMap<String, Value> = Default::default();
         for (id, bm) in ids.iter().zip(last) {
@@ -877,22 +1050,109 @@ impl RestDriver {
     }
 
     /// Read every `requests:` entry (with `context` merged in) through the
-    /// buffered path, each from its own start.
+    /// buffered path, each from its own start, `partition_concurrency` at a
+    /// time and in entry order.
     async fn fetch_entries(
         &self,
         context: &HashMap<String, Value>,
     ) -> Result<Vec<(String, Vec<Value>, Option<Value>)>, FaucetError> {
-        let mut out = Vec::with_capacity(self.config.partitions.len());
-        for partition in &self.config.partitions {
-            let mut merged = context.clone();
-            merged.extend(partition.iter().map(|(k, v)| (k.clone(), v.clone())));
-            let id = crate::requests_bookmark::entry_id(partition);
-            let (records, bookmark) = self
-                .fetch_partition_bookmarked(Some(&merged), None, Some(id.clone()))
-                .await?;
-            out.push((id, records, bookmark));
+        use futures::{StreamExt as _, TryStreamExt as _};
+        let jobs: Vec<(String, HashMap<String, Value>)> = self
+            .config
+            .partitions
+            .iter()
+            .map(|partition| {
+                let mut merged = context.clone();
+                merged.extend(partition.iter().map(|(k, v)| (k.clone(), v.clone())));
+                (crate::requests_bookmark::entry_id(partition), merged)
+            })
+            .collect();
+        let concurrency = self.config.partition_concurrency.unwrap_or(1).max(1);
+        futures::stream::iter(jobs)
+            .map(|(id, merged)| async move {
+                let (records, bookmark) = self
+                    .fetch_partition_bookmarked(Some(&merged), None, Some(id.clone()))
+                    .await?;
+                Ok::<_, FaucetError>((id, records, bookmark))
+            })
+            .buffered(concurrency)
+            .try_collect()
+            .await
+    }
+
+    /// The buffered read with the bookmark the page stream would store: the
+    /// window end, a persisted cursor, an `advance_from` position, a refused
+    /// truncated pass, and for `requests:` the consolidated per-entry form
+    /// (R286), instead of a maximum recomputed from the records.
+    async fn fetch_bookmarked(
+        &self,
+        context: &HashMap<String, Value>,
+    ) -> Result<(Vec<Value>, Option<Value>), FaucetError> {
+        if self.config.partitions.is_empty() {
+            let ctx = (!context.is_empty()).then_some(context);
+            return self.fetch_partition_bookmarked(ctx, None, None).await;
         }
-        Ok(out)
+        let mut ids = Vec::with_capacity(self.config.partitions.len());
+        let mut last = Vec::with_capacity(self.config.partitions.len());
+        let mut records = Vec::new();
+        for (id, rows, bookmark) in self.fetch_entries(context).await? {
+            last.push(bookmark);
+            ids.push(id);
+            records.extend(rows);
+        }
+        Ok((records, self.consolidate_entries(&ids, last).await))
+    }
+
+    /// What a finished locator walk may keep: the run-start bookmark after a
+    /// complete read; after an echo or a `max_pages` stop only what
+    /// [`bookmark_after_pass`] allows (an incremental pass keeps nothing, so the
+    /// next run re-reads; a full-table pass has no bookmark and succeeds with a
+    /// warning).
+    fn locator_end(
+        &self,
+        step: &LocatorStep,
+        pages: usize,
+        new_bookmark: Option<Value>,
+    ) -> Result<Option<Value>, FaucetError> {
+        let incremental = new_bookmark.is_some();
+        let truncation = match step {
+            LocatorStep::Echoed => {
+                if incremental {
+                    return Err(FaucetError::Source(
+                        "async_job: the server returned the locator it was just sent, so the end \
+                         of the result cannot be told from a stalled server; if this server \
+                         echoes the locator on completion set `fetch.locator_echo_is_end: true`; \
+                         for a fixed end marker use `locator_terminal_values`"
+                            .into(),
+                    ));
+                }
+                tracing::warn!(
+                    pages,
+                    "async_job: the server returned the locator it was just sent; ending the \
+                     read here (set `fetch.locator_echo_is_end: true` if that is how it signals \
+                     completion)"
+                );
+                Truncation::RepeatedCursor
+            }
+            LocatorStep::Capped => {
+                let max = self.config.max_pages.unwrap_or_default();
+                tracing::warn!(
+                    pages,
+                    max_pages = max,
+                    "async_job: max_pages stopped the result with locator pages still announced"
+                );
+                Truncation::MaxPages { max }
+            }
+            _ => return Ok(new_bookmark),
+        };
+        self.truncated_passes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        bookmark_after_pass(
+            PassEnd::Truncated(truncation),
+            ResumeRules::new().incremental(incremental),
+            new_bookmark,
+        )
+        .map_err(|t| self.pass_refusal(t))
     }
 
     /// The error for a pass that ended early and cannot keep its bookmark.
@@ -904,6 +1164,15 @@ impl RestDriver {
                  read; stopping rather than ending the run with rows missing. When the feed \
                  is sorted by the replication key, assume_ordered together with a \
                  replication_bind keeps the bookmark of the pages read",
+                self.config.pagination.style_name()
+            )),
+            Truncation::RepeatedCursor => FaucetError::Source(format!(
+                "rest: {} pagination returned a page identical to the previous page and \
+                 stopped, so the pages behind it may never have been read; a server that \
+                 ignores the page parameter looks the same as one that clamps to its last \
+                 page. Its bookmark cannot advance over rows that may be unread: set \
+                 persist_cursor, or assume_ordered together with a replication_bind when the \
+                 feed is sorted by the replication key",
                 self.config.pagination.style_name()
             )),
             _ => FaucetError::Source(format!(
@@ -1019,6 +1288,7 @@ impl RestDriver {
             auth_provider: None,
             runtime_start: Arc::new(AsyncMutex::new(None)),
             truncated_passes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            warned_shared_bookmark: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             run_clock: std::sync::Mutex::new(None),
             retry_policy,
             static_headers,
@@ -1031,8 +1301,14 @@ impl RestDriver {
     }
 
     /// Map a non-2xx response to a rate limit when a `retry_on_response` rule
-    /// matches (#756). `None` surfaces the original error: no rule matched, or
-    /// `max_retries` consecutive matches were already retried.
+    /// matches (#756). `None` means no rule matched. A rule that matched past
+    /// its retry budget is a terminal error (R289), never the original
+    /// retriable status: handing that back would start the generic retry layer
+    /// (and its own rate-limit budget) over for a response the rule already
+    /// retried. A rule with a wait source (`backoff_from`, `backoff_secs` or a
+    /// `Retry-After` header) keeps the [`MAX_CONSECUTIVE_RATE_LIMITS`] budget a
+    /// plain 429 gets, so heavy throttling is still waited out; one that only
+    /// has the exponential fallback stops after `max_retries` matches.
     fn classify_retry_response(
         &self,
         status: u16,
@@ -1046,14 +1322,23 @@ impl RestDriver {
             body,
         )?;
         let hits = self.bump_matcher_hits();
-        if hits >= self.retry_policy.max_attempts.saturating_sub(1) {
+        let has_wait_source = m.backoff_from.is_some()
+            || m.backoff_secs.is_some()
+            || headers.contains_key(reqwest::header::RETRY_AFTER);
+        let budget = if has_wait_source {
+            crate::retry::backoff::MAX_CONSECUTIVE_RATE_LIMITS
+        } else {
+            self.retry_policy.max_attempts.saturating_sub(1)
+        };
+        if hits >= budget {
             self.reset_matcher_hits();
             tracing::warn!(
                 status,
-                "retry_on_response matched {hits} consecutive time(s); retries exhausted, \
-                 surfacing the error"
+                "retry_on_response matched {hits} consecutive time(s); retries exhausted"
             );
-            return None;
+            return Some(FaucetError::Source(format!(
+                "rest: HTTP {status} still matched retry_on_response after {hits} retries"
+            )));
         }
         let retry_after = headers
             .contains_key(reqwest::header::RETRY_AFTER)
@@ -1281,9 +1566,7 @@ impl RestDriver {
     }
 
     pub async fn fetch_all_incremental(&self) -> Result<(Vec<Value>, Option<Value>), FaucetError> {
-        let records = self.fetch_all().await?;
-        let bookmark = self.page_replication_max(&records, false);
-        Ok((records, bookmark))
+        self.fetch_bookmarked(&HashMap::new()).await
     }
 
     pub fn stream_pages(
@@ -1583,6 +1866,8 @@ impl RestDriver {
                     return;
                 };
                 let mut locator: Option<String> = None;
+                let mut walk = LocatorWalk::new(job, self.config.max_pages);
+                let walk_end;
                 loop {
                     // Send the locator (when we have one) as the configured query param.
                     let mut query = job.fetch.query.clone();
@@ -1711,14 +1996,25 @@ impl RestDriver {
                     // Advance to the next locator; stop when it is absent, empty,
                     // `"null"`, or repeats (loop guard) — matching the previous
                     // buffering behavior.
+                    if job.fetch.locator_body.is_some() && body_value.is_none() {
+                        // `validate` refuses this; a library caller that skipped it
+                        // must not read one page and call it the whole result.
+                        Err(FaucetError::Source(
+                            "async_job: `fetch.locator_body` needs a parsed JSON response body, \
+                             but this page produced none"
+                                .into(),
+                        ))?;
+                    }
                     let next = next_locator(&resp_headers, body_value.as_ref(), job);
-                    match next {
-                        Some(loc) if locator.as_deref() != Some(loc.as_str()) => {
-                            locator = Some(loc);
+                    match walk.step(locator.as_deref(), next)? {
+                        LocatorStep::Next(loc) => locator = Some(loc),
+                        other => {
+                            walk_end = other;
+                            break;
                         }
-                        _ => break,
                     }
                 }
+                let new_bookmark = self.locator_end(&walk_end, walk.pages, new_bookmark)?;
                 // Incremental (#630): emit the run-start bookmark on a final empty
                 // page so the pipeline persists it after the sink confirms — the
                 // next run injects `WHERE <key> > <this>` and pulls only the delta.
@@ -1805,7 +2101,7 @@ impl RestDriver {
                 if self.config.persist_cursor
                     && let Some(seed) = effective_start.as_ref()
                 {
-                    state.seed_cursor(crate::pagination::value_to_param_string(seed));
+                    state.seed_cursor_value(seed);
                 }
                 let mut pages_fetched = 0usize;
                 let mut running_max: Option<Value> = effective_start.clone();
@@ -1880,11 +2176,19 @@ impl RestDriver {
                     let mut body = body;
                     let raw_records = self.take_page(&mut body)?;
                     let raw_count = raw_records.len();
-                    state.current_records_fingerprint = self
-                        .config
-                        .pagination
-                        .reads_page_fingerprint()
-                        .then(|| crate::pagination::records_fingerprint(&raw_records));
+                    state.current_records_fingerprint =
+                        if self.config.pagination.reads_page_fingerprint() {
+                            // With a `rows_path`, the upstream rows are the page:
+                            // a parent with no children projects to nothing, so
+                            // projected records alone would call two different
+                            // pages identical.
+                            Some(match self.config.pagination.rows_path() {
+                                Some(rp) => crate::pagination::rows_fingerprint(&body, rp)?,
+                                None => crate::pagination::records_fingerprint(&raw_records),
+                            })
+                        } else {
+                            None
+                        };
 
                     // #554: derive this page's keyset cursor (max/min of the
                     // configured field) from every record the page returned, before
@@ -1975,10 +2279,16 @@ impl RestDriver {
                         // pipeline does not persist a partial checkpoint.
                         yield faucet_core::StreamPage { records, bookmark: None };
                     } else if state.current_page_is_duplicate {
-                        // The content-stagnation guard flagged this page as a
-                        // duplicate of the previous one — DROP it (do not emit the
-                        // repeated records to the sink) and stop. The trailing
-                        // bookmark checkpoint below still fires (#321 L1).
+                        // A page-number echo: the server re-returned its last
+                        // page. DROP it (do not emit the repeated records to the
+                        // sink) and stop (#321 L1), but classify the pass as
+                        // truncated: a server that ignores the page parameter
+                        // looks the same as a clamp, so an incremental pass must
+                        // not keep a record-derived bookmark over rows it may
+                        // never have read. The trailing checkpoint decides.
+                        end = PassEnd::Truncated(Truncation::RepeatedCursor);
+                        self.truncated_passes
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         break;
                     } else {
                         // Final page of this pass — attach the pass bookmark.
@@ -3554,25 +3864,7 @@ impl SourceDriver for RestDriver {
         _calls: &CallSlot,
         context: &HashMap<String, Value>,
     ) -> Option<Result<(Vec<Value>, Option<Value>), FaucetError>> {
-        if self.config.partitions.len() > 1 {
-            let entries = match self.fetch_entries(context).await {
-                Ok(entries) => entries,
-                Err(e) => return Some(Err(e)),
-            };
-            let mut ids = Vec::with_capacity(entries.len());
-            let mut last = Vec::with_capacity(entries.len());
-            let mut records = Vec::new();
-            for (id, rows, bookmark) in entries {
-                last.push(bookmark);
-                ids.push(id);
-                records.extend(rows);
-            }
-            return Some(Ok((records, self.consolidate_entries(&ids, last).await)));
-        }
-        Some(self.fetch_with_context(context).await.map(|records| {
-            let bookmark = self.page_replication_max(&records, false);
-            (records, bookmark)
-        }))
+        Some(self.fetch_bookmarked(context).await)
     }
 
     fn connector_name(&self) -> &'static str {
@@ -3787,7 +4079,6 @@ impl SourceDriver for RestDriver {
             // converter and emit a `NativePayload::Stream` — the full page is never
             // buffered on either side (source or sink), so peak memory is O(one
             // ~256 KiB chunk), independent of page/row count (#633).
-            use futures::TryStreamExt as _;
             // Incremental bookmark (#630) captured before submit — same semantics
             // as the Value path; emitted on a final empty batch below.
             let new_bookmark = self.async_job_new_bookmark();
@@ -3799,6 +4090,8 @@ impl SourceDriver for RestDriver {
                 return;
             };
             let mut locator: Option<String> = None;
+            let mut walk = LocatorWalk::new(job, self.config.max_pages);
+            let walk_end;
             loop {
                 let mut query = job.fetch.query.clone();
                 if let (Some(loc), Some(param)) = (&locator, &job.fetch.locator_param) {
@@ -3818,14 +4111,11 @@ impl SourceDriver for RestDriver {
                 let resp_headers = resp.headers().clone();
                 let delimiter = self.config.csv_delimiter;
                 let has_headers = self.config.csv_has_headers;
-                // reqwest (tokio) byte stream → AsyncRead → futures AsyncRead (compat)
-                // → the CSV→NDJSON chunk stream. Owns `resp`, so it is `'static`.
-                let body = resp
-                    .bytes_stream()
-                    .map_err(std::io::Error::other);
-                let reader = tokio_util::io::StreamReader::new(body);
-                let ndjson_chunks = crate::format::csv_reader_to_ndjson_stream_with_options(
-                    reader,
+                // reqwest (tokio) byte stream → line-capped AsyncRead → the
+                // CSV→NDJSON chunk stream. Owns `resp`, so it is `'static`.
+                let ndjson_chunks = native_csv_chunks(
+                    resp.bytes_stream(),
+                    self.stream_client.max_response_bytes(),
                     delimiter,
                     self.config.csv_quote,
                     has_headers,
@@ -3843,13 +4133,15 @@ impl SourceDriver for RestDriver {
                 // is emitted once at the end. Advance the locator (same guard as
                 // the Value path).
                 let next = next_locator(&resp_headers, None, job);
-                match next {
-                    Some(loc) if locator.as_deref() != Some(loc.as_str()) => {
-                        locator = Some(loc);
+                match walk.step(locator.as_deref(), next)? {
+                    LocatorStep::Next(loc) => locator = Some(loc),
+                    other => {
+                        walk_end = other;
+                        break;
                     }
-                    _ => break,
                 }
             }
+            let new_bookmark = self.locator_end(&walk_end, walk.pages, new_bookmark)?;
             // Incremental (#630): final empty batch carrying the run-start bookmark
             // (load_native no-ops on empty bytes, then the pipeline flushes the
             // session + persists this bookmark). Native/streaming-compatible.
@@ -3900,7 +4192,6 @@ impl SourceDriver for RestDriver {
             })?;
             // Mirrors the locator loop in `stream_native` / `stream_pages_inner`;
             // only the per-page decoder differs.
-            use futures::TryStreamExt as _;
             let new_bookmark = self.async_job_new_bookmark();
             let Some(fetch_url) = self.prepare_async_job().await? else {
                 if let Some(bm) = new_bookmark {
@@ -3911,6 +4202,8 @@ impl SourceDriver for RestDriver {
                 return;
             };
             let mut locator: Option<String> = None;
+            let mut walk = LocatorWalk::new(job, self.config.max_pages);
+            let walk_end;
             // `batch_size = 0` is the documented "no batching" sentinel: one
             // batch per locator page.
             let rows_per_batch = batch_size;
@@ -3934,10 +4227,9 @@ impl SourceDriver for RestDriver {
                 let delimiter = self.config.csv_delimiter;
                 let has_headers = self.config.csv_has_headers;
                 let quote = self.config.csv_quote;
-                let body = resp.bytes_stream().map_err(std::io::Error::other);
-                let reader = tokio_util::io::StreamReader::new(body);
-                let batches = crate::format::csv_reader_to_record_batches_with_nulls(
-                    reader,
+                let batches = arrow_csv_batches(
+                    resp.bytes_stream(),
+                    self.stream_client.max_response_bytes(),
                     crate::format::CsvDialect { delimiter, has_headers, quote },
                     rows_per_batch,
                     self.config.csv_null_values.clone(),
@@ -3955,13 +4247,15 @@ impl SourceDriver for RestDriver {
                 // data never had. The locator loop below still advances.
 
                 let next = next_locator(&resp_headers, None, job);
-                match next {
-                    Some(loc) if locator.as_deref() != Some(loc.as_str()) => {
-                        locator = Some(loc);
+                match walk.step(locator.as_deref(), next)? {
+                    LocatorStep::Next(loc) => locator = Some(loc),
+                    other => {
+                        walk_end = other;
+                        break;
                     }
-                    _ => break,
                 }
             }
+            let new_bookmark = self.locator_end(&walk_end, walk.pages, new_bookmark)?;
             // Incremental (#630): a final zero-row batch carrying the run-start
             // bookmark, so the pipeline checkpoints exactly as on the other paths.
             if let Some(bm) = new_bookmark {
@@ -4077,43 +4371,35 @@ impl SourceDriver for RestDriver {
 }
 
 impl RestDriver {
-    async fn fetch_with_context(
-        &self,
-        context: &std::collections::HashMap<String, serde_json::Value>,
-    ) -> Result<Vec<Value>, FaucetError> {
-        if context.is_empty() {
-            // No parent context — use normal fetch_all with partitions
-            RestDriver::fetch_all(self).await
-        } else if self.config.partitions.is_empty() {
-            // Parent context, no partitions — use context directly as partition context
-            self.fetch_partition(Some(context), None, None).await
-        } else {
-            // Both parent context and partitions — merge context into each partition
-            let mut all_records = Vec::new();
-            for (_, records, _) in self.fetch_entries(context).await? {
-                all_records.extend(records);
-            }
-            Ok(all_records)
-        }
-    }
-}
-
-impl RestDriver {
     /// Authed GET for a discovery probe, returning the response body as text.
     /// Shared by the OData `$metadata` and describe-recipe paths.
     async fn discover_get_text(&self, url: &str, what: &str) -> Result<String, FaucetError> {
-        if self.config.retry_on_response.is_empty() {
-            return self.discover_get_text_once(url, what).await;
-        }
-        // Only a `retry_on_response` match (a rate limit) is retried here.
+        self.discover_get_text_at(url, what).await.map(|(t, _)| t)
+    }
+
+    /// [`discover_get_text`](Self::discover_get_text) plus the FINAL url the
+    /// response came from (after any redirect), so a listing's relative `next`
+    /// link resolves against the page that carried it (R287). Runs through the
+    /// call scope like a data page (R288): a `429`, a `503` with `Retry-After`
+    /// and a 5xx are retried under the source's policy, a `retry_on_response`
+    /// match is retried by its rule, and any other 4xx is terminal.
+    async fn discover_get_text_at(
+        &self,
+        url: &str,
+        what: &str,
+    ) -> Result<(String, String), FaucetError> {
         with_matcher_scope(
-            self.call_ctx(0)
+            self.call_ctx(self.retry_policy.max_attempts.saturating_sub(1))
                 .call("discover", || self.discover_get_text_once(url, what)),
         )
         .await
     }
 
-    async fn discover_get_text_once(&self, url: &str, what: &str) -> Result<String, FaucetError> {
+    async fn discover_get_text_once(
+        &self,
+        url: &str,
+        what: &str,
+    ) -> Result<(String, String), FaucetError> {
         // Static config headers (#539) form the base; auth is applied on top —
         // only within the credential boundary, since a listing's `next` link is
         // server-given (#862 M-069).
@@ -4130,24 +4416,38 @@ impl RestDriver {
             crate::url_util::retain_cross_origin_safe(&mut headers);
         }
         self.roundtrip("discover");
+        // A transport failure stays typed (a connect error or timeout is
+        // retriable), with the URL's credentials already stripped.
         let resp = self
             .client
             .send(self.client.get(url).headers(headers))
-            .await
-            .map_err(|e| FaucetError::Source(format!("rest: {what} request failed: {e}")))?;
+            .await?;
         let status = resp.status();
+        let final_url = resp.url().to_string();
         if !status.is_success() {
+            let code = status.as_u16();
+            let resp_headers = resp.headers().clone();
             if !self.config.retry_on_response.is_empty() {
-                let headers = resp.headers().clone();
                 let text = resp.text().await.unwrap_or_default();
-                if let Some(e) = self.classify_retry_response(status.as_u16(), &headers, &text) {
+                if let Some(e) = self.classify_retry_response(code, &resp_headers, &text) {
                     return Err(e);
                 }
             }
-            return Err(FaucetError::Source(format!(
-                "rest: {what} returned HTTP {}",
-                status.as_u16()
-            )));
+            if code == 429
+                || (code == 503 && resp_headers.contains_key(reqwest::header::RETRY_AFTER))
+            {
+                return Err(plain_rate_limit(&resp_headers));
+            }
+            let message = format!("rest: {what} returned HTTP {code}");
+            return Err(if code >= 500 {
+                FaucetError::HttpStatus {
+                    status: code,
+                    url: faucet_core::redact_uri_credentials(url),
+                    body: message,
+                }
+            } else {
+                FaucetError::Source(message)
+            });
         }
         let resp_headers = resp.headers().clone();
         let text = resp
@@ -4160,7 +4460,7 @@ impl RestDriver {
             return Err(e);
         }
         self.reset_matcher_hits();
-        Ok(text)
+        Ok((text, final_url))
     }
 
     /// Authed GET returning a parsed JSON body (discovery probes).
@@ -4169,9 +4469,19 @@ impl RestDriver {
         url: &str,
         what: &str,
     ) -> Result<serde_json::Value, FaucetError> {
-        let txt = self.discover_get_text(url, what).await?;
-        serde_json::from_str(&txt)
-            .map_err(|e| FaucetError::Source(format!("rest: {what} returned invalid JSON: {e}")))
+        self.discover_get_json_at(url, what).await.map(|(v, _)| v)
+    }
+
+    /// [`discover_get_json`](Self::discover_get_json) plus the final url.
+    async fn discover_get_json_at(
+        &self,
+        url: &str,
+        what: &str,
+    ) -> Result<(serde_json::Value, String), FaucetError> {
+        let (txt, final_url) = self.discover_get_text_at(url, what).await?;
+        let value = serde_json::from_str(&txt)
+            .map_err(|e| FaucetError::Source(format!("rest: {what} returned invalid JSON: {e}")))?;
+        Ok((value, final_url))
     }
 
     /// The service `$metadata` CSDL, fetched at most once **per source instance**
@@ -4225,11 +4535,16 @@ impl RestDriver {
                 FaucetError::HttpStatus { body, .. } => FaucetError::Source(body),
                 other => other,
             })?;
-            let Some(row) = body
-                .get("value")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-            else {
+            // Only a present, empty `value` array is an empty entity; a body
+            // without one is usually an error document served with HTTP 200.
+            let Some(rows) = body.get("value").and_then(|v| v.as_array()) else {
+                return Err(FaucetError::Source(format!(
+                    "rest: OData key-bounds response for '{entity}' has no `value` array (an \
+                     error document served with HTTP 200?); refusing to treat it as an empty \
+                     entity"
+                )));
+            };
+            let Some(row) = rows.first() else {
                 return Ok(None); // empty entity
             };
             bounds[i] = row.get(key).and_then(coerce_i64).ok_or_else(|| {
@@ -4386,9 +4701,9 @@ impl RestDriver {
                     )));
                 }
                 seen.insert(url.clone());
-                let resp = self.discover_get_json(&url, "discovery list").await?;
+                let (resp, final_url) = self.discover_get_json_at(&url, "discovery list").await?;
                 names.extend(crate::discovery::dataset_names_unsorted(&resp, list));
-                match crate::discovery::next_list_url_from(&resp, list, base, Some(&url)) {
+                match crate::discovery::next_list_url_from(&resp, list, base, Some(&final_url)) {
                     Some(next) if next == url => break,
                     Some(next) if seen.contains(&next) => {
                         return Err(FaucetError::Source(format!(
@@ -4430,6 +4745,94 @@ impl RestDriver {
 
 #[cfg(test)]
 mod tests {
+    fn csv_chunks(
+        n: usize,
+        chunk: &'static [u8],
+    ) -> impl futures::Stream<Item = Result<tokio_util::bytes::Bytes, std::io::Error>>
+    + Unpin
+    + Send
+    + 'static {
+        futures::stream::iter(
+            (0..n).map(move |_| {
+                Ok::<_, std::io::Error>(tokio_util::bytes::Bytes::from_static(chunk))
+            }),
+        )
+    }
+
+    /// R71: the native CSV path caps a line at the response limit, as the row
+    /// path does, and a body within it still converts.
+    #[tokio::test]
+    async fn native_csv_line_over_limit_errors() {
+        use futures::StreamExt as _;
+        let mut chunks = Box::pin(native_csv_chunks(
+            csv_chunks(10, b"xxxxxxxx"),
+            Some(32),
+            b',',
+            b'"',
+            true,
+            Vec::new(),
+        ));
+        let err = chunks.next().await.unwrap().unwrap_err().to_string();
+        assert!(err.contains("a CSV line is longer than 32 bytes"), "{err}");
+        // Within the limit: a quoted multi-line field still parses.
+        let ok = native_csv_chunks(
+            csv_chunks(1, b"id,note\n1,\"a\nb\"\n"),
+            Some(32),
+            b',',
+            b'"',
+            true,
+            Vec::new(),
+        );
+        let out: Vec<_> = ok.collect().await;
+        assert!(out.iter().all(Result::is_ok), "{out:?}");
+    }
+
+    #[cfg(feature = "arrow")]
+    #[tokio::test]
+    async fn arrow_csv_line_over_limit_errors() {
+        use futures::StreamExt as _;
+        let mut batches = Box::pin(arrow_csv_batches(
+            csv_chunks(10, b"xxxxxxxx"),
+            Some(32),
+            crate::format::CsvDialect::default(),
+            10,
+            Vec::new(),
+        ));
+        let err = batches.next().await.unwrap().unwrap_err().to_string();
+        assert!(err.contains("a CSV line is longer than 32 bytes"), "{err}");
+    }
+
+    #[test]
+    fn locator_walk_classifies_every_step() {
+        let job: crate::async_job::AsyncJobConfig = serde_json::from_value(serde_json::json!({
+            "submit": { "url": "/s" },
+            "job_id": "$.id",
+            "poll": { "url": "/p" },
+            "status": { "path": "$.s", "success": ["ok"] },
+            "fetch": { "url": "/f", "locator_header": "X", "locator_param": "l" }
+        }))
+        .unwrap();
+        let mut walk = LocatorWalk::new(&job, Some(3));
+        assert_eq!(
+            walk.step(None, Some("a".into())).unwrap(),
+            LocatorStep::Next("a".into())
+        );
+        assert_eq!(
+            walk.step(Some("a"), Some("a".into())).unwrap(),
+            LocatorStep::Echoed
+        );
+        assert!(
+            walk.step(Some("b"), Some("a".into())).is_err(),
+            "an earlier locator"
+        );
+        // Third page, another locator announced: capped.
+        assert_eq!(
+            walk.step(Some("a"), Some("c".into())).unwrap(),
+            LocatorStep::Capped
+        );
+        assert_eq!(walk.step(Some("a"), None).unwrap(), LocatorStep::Done);
+    }
+
     #[tokio::test]
     async fn a_streamed_body_without_newlines_fails_at_the_response_limit() {
         use futures::StreamExt as _;

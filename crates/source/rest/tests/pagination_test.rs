@@ -213,7 +213,8 @@ fn offset_stops_on_repeated_identical_page_without_total_path() {
     // returns the identical full page forever. With `total_path` omitted, the
     // record-count heuristic keeps `has_next` true on every full page, so the
     // run would loop until `max_pages` and duplicate records. The
-    // content-stagnation guard must stop on the repeated page.
+    // content-stagnation guard must fail on the repeated page (#1168 R284: it
+    // used to end the run green with rows possibly unread).
     let style = PaginationStyle::Offset {
         offset_param: "offset".into(),
         limit_param: "limit".into(),
@@ -228,8 +229,13 @@ fn offset_stops_on_repeated_identical_page_without_total_path() {
     // First full page is new content → continue.
     assert!(style.advance(&body, &no_headers(), &mut state, 2).unwrap());
     assert_eq!(state.offset, 2);
-    // Identical page returned again (server ignored offset) → stop.
-    assert!(!style.advance(&body, &no_headers(), &mut state, 2).unwrap());
+    // Identical page returned again (server ignored offset) → an error, not a
+    // quiet stop: rows may be unread (#1168 R284).
+    let err = style
+        .advance(&body, &no_headers(), &mut state, 2)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("identical to the previous page"), "{err}");
 }
 
 #[test]

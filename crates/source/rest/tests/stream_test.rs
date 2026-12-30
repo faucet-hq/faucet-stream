@@ -223,19 +223,15 @@ async fn test_offset_pagination_terminates_when_server_ignores_offset() {
     .unwrap();
 
     // Bounded by the future timeout: proves termination (no infinite loop).
-    let records = tokio::time::timeout(std::time::Duration::from_secs(30), stream.fetch_all())
+    let err = tokio::time::timeout(std::time::Duration::from_secs(30), stream.fetch_all())
         .await
         .expect("offset pagination must terminate, not loop forever")
-        .unwrap();
+        .unwrap_err()
+        .to_string();
 
-    // #321 L1: only the legitimate first page is emitted. The second, identical
-    // page is detected by the content-stagnation guard and DROPPED rather than
-    // emitted a second time (previously it leaked 4 records = 2 duplicate pages).
-    assert_eq!(
-        records.len(),
-        2,
-        "the duplicate page must be dropped, not emitted again"
-    );
+    // #1168 R284: the identical page is an error, not a quiet green stop that
+    // could leave rows unread; the duplicate is still never emitted.
+    assert!(err.contains("identical to the previous page"), "{err}");
 }
 
 #[tokio::test]

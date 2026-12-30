@@ -73,7 +73,10 @@ pub struct JobRequest {
     pub locator_header: Option<String>,
     /// `fetch` only (#557): JSONPath into the fetch response **body** for the
     /// continuation locator, when it rides the body rather than a header.
-    /// Alternative to [`locator_header`](Self::locator_header).
+    /// Alternative to [`locator_header`](Self::locator_header). The locator is
+    /// read from the parsed JSON response, so this needs `response_format: json`
+    /// and no `decode:` chain (a decoded or CSV / Excel / JSONL page has no
+    /// parsed body to read it from); use `locator_header` there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locator_body: Option<String>,
     /// `fetch` only (#557): query-param name the locator is sent as on each
@@ -93,6 +96,16 @@ pub struct JobRequest {
     /// this list; set it to `[]` to make *only* emptiness terminal.
     #[serde(default = "default_locator_terminal_values")]
     pub locator_terminal_values: Vec<String>,
+    /// `fetch` only (#1168): treat a locator that comes back **unchanged** (the
+    /// server returns the locator it was just sent) as the end of the result.
+    /// Off by default: an echoed locator cannot be told from a stalled server,
+    /// so an incremental job fails on it rather than store a bookmark for rows
+    /// never read (a full-table job ends with a warning and no bookmark). Set
+    /// it for a server that echoes the locator on completion with a value no
+    /// fixed `locator_terminal_values` entry can name (a job-specific cursor or
+    /// self-link). An **earlier** locator coming back is always an error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locator_echo_is_end: bool,
 }
 
 fn default_locator_terminal_values() -> Vec<String> {
@@ -513,6 +526,7 @@ impl AsyncJobConfig {
             || self.submit.locator_body.is_some()
             || self.submit.locator_param.is_some()
             || self.submit.records_path.is_some()
+            || self.submit.locator_echo_is_end
         {
             return Err(faucet_core::FaucetError::Config(
                 "async_job: locator/`records_path` fields are `fetch`-only, not valid on `submit`"
@@ -540,6 +554,13 @@ impl AsyncJobConfig {
             return Err(faucet_core::FaucetError::Config(
                 "async_job: `fetch.locator_param` needs a `locator_header` or `locator_body` to \
                  read the locator from"
+                    .into(),
+            ));
+        }
+        if self.fetch.locator_echo_is_end && !has_locator_source {
+            return Err(faucet_core::FaucetError::Config(
+                "async_job: `fetch.locator_echo_is_end` needs a `locator_header` or \
+                 `locator_body` to read the locator from"
                     .into(),
             ));
         }

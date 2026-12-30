@@ -223,6 +223,11 @@ pub enum PaginationStyle {
 pub struct PaginationState {
     pub page: usize,
     pub next_token: Option<String>,
+    /// The cursor as the JSON value the server sent (or a stored bookmark
+    /// held), so a `CursorInBody` request carries it with its original type
+    /// (R290). [`Self::next_token`] is its text form.
+    #[doc(hidden)]
+    pub next_token_value: Option<Value>,
     pub offset: usize,
     pub next_link: Option<String>,
     /// The previous page's token/link, used for loop detection.
@@ -322,6 +327,16 @@ impl PaginationState {
         self.seen_tokens.insert(cursor.clone());
         self.previous_token = Some(cursor.clone());
         self.next_token = Some(cursor);
+        self.next_token_value = None;
+    }
+
+    /// [`seed_cursor`](Self::seed_cursor) from a stored bookmark value, which
+    /// keeps its JSON type: a numeric bookmark resumes as a number in a body.
+    pub(crate) fn seed_cursor_value(&mut self, cursor: &Value) {
+        self.seed_cursor(value_to_param_string(cursor));
+        if matches!(cursor, Value::String(_) | Value::Number(_) | Value::Bool(_)) {
+            self.next_token_value = Some(cursor.clone());
+        }
     }
 
     /// Record the URL just fetched (when the transport tagged it), so a next
@@ -335,15 +350,46 @@ impl PaginationState {
         Some(url)
     }
 
-    /// Record `fp` as seen. `Ok(true)` when the previous page had it (a
-    /// server re-returning its last page: the caller drops the repeat and
-    /// stops). A repeat of an earlier, non-adjacent page is an error: either
-    /// the server is cycling, or two pages legitimately hold identical
-    /// records, and in both cases stopping green could leave rows unread.
-    /// With `allow_repeated_pages` it is paged past (`Ok(false)`).
-    fn page_repeats(&mut self, fp: u64, style: &str) -> Result<bool, FaucetError> {
+    /// Record `fp` as seen.
+    ///
+    /// A repeat of the page just before it means different things by style.
+    /// For `Offset` and `OffsetInBody` (`adjacent_is_error`) it is an error:
+    /// the server may ignore the offset, or clamp it to its last page (every
+    /// row may already have been read), or two pages carry identical projected
+    /// records, and ending green would leave rows possibly unread; with
+    /// `allow_repeated_pages` it is paged past (`Ok(false)`, duplicates
+    /// accepted). For `PageNumber` it is a clamp-to-last-page echo, a
+    /// legitimate end: `Ok(true)` (the caller drops the repeat and stops, and
+    /// classifies the pass as truncated), and `allow_repeated_pages` does not
+    /// apply to it.
+    ///
+    /// A repeat of an earlier, non-adjacent page is an error: either the server
+    /// is cycling, or two pages legitimately hold identical records, and in
+    /// both cases stopping green could leave rows unread. With
+    /// `allow_repeated_pages` it is paged past (`Ok(false)`).
+    fn page_repeats(
+        &mut self,
+        fp: u64,
+        style: &str,
+        adjacent_is_error: bool,
+    ) -> Result<bool, FaucetError> {
         if self.previous_page_fingerprint == Some(fp) {
-            return Ok(true);
+            if !adjacent_is_error {
+                return Ok(true);
+            }
+            if self.allow_repeated_pages {
+                return Ok(false);
+            }
+            return Err(FaucetError::Source(format!(
+                "rest: {style} pagination returned a page identical to the previous page; the \
+                 server may ignore the offset parameter, or clamp it to its last page (all rows \
+                 may already have been read; a `total_path` ends paging without duplicates), or \
+                 two pages carry identical projected records (for example parents whose child \
+                 array is empty). Rows may be unread. Try a `total_path`, a `rows_path`, or \
+                 projecting a unique field first. `allow_repeated_pages: true` (with \
+                 `max_pages`) pages past repeats: it accepts duplicate rows, and a clamping \
+                 server is read up to `max_pages` times, duplicating its last page"
+            )));
         }
         if self.seen_page_fingerprints.insert(fp) || self.allow_repeated_pages {
             return Ok(false);
@@ -500,7 +546,12 @@ impl PaginationStyle {
             PaginationStyle::Cursor {
                 next_token_path, ..
             } => {
-                let has_next = cursor::advance(body, next_token_path, &mut state.next_token)?;
+                let has_next = cursor::advance_typed(
+                    body,
+                    next_token_path,
+                    &mut state.next_token,
+                    &mut state.next_token_value,
+                )?;
                 if has_next {
                     let next = state.next_token.clone();
                     let seen = state.classify_token(next.as_ref(), None);
@@ -517,7 +568,12 @@ impl PaginationStyle {
             } => {
                 // Reuse the cursor extraction + loop guard; the only difference
                 // from `Cursor` is where the cursor is applied (body, not param).
-                let has_next = cursor::advance(body, next_token_path, &mut state.next_token)?;
+                let has_next = cursor::advance_typed(
+                    body,
+                    next_token_path,
+                    &mut state.next_token,
+                    &mut state.next_token_value,
+                )?;
                 if has_next {
                     let next = state.next_token.clone();
                     let seen = state.classify_token(next.as_ref(), None);
@@ -580,7 +636,7 @@ impl PaginationStyle {
                 // would loop until `max_pages` and duplicate records. Stop if
                 // this page's body is identical to the previous one (#78/#15).
                 let fp = page_fingerprint(state, body);
-                if state.page_repeats(fp, "PageNumber")? {
+                if state.page_repeats(fp, "PageNumber", false)? {
                     tracing::warn!(
                         "pagination loop detected: PageNumber returned an identical page — stopping"
                     );
@@ -633,7 +689,7 @@ impl PaginationStyle {
                 // be mistaken for stagnation.
                 if has_next && total_path.is_none() {
                     let fp = page_fingerprint(state, body);
-                    if state.page_repeats(fp, "Offset")? {
+                    if state.page_repeats(fp, "Offset", true)? {
                         tracing::warn!(
                             "pagination loop detected: Offset returned an identical page \
                              (server likely ignoring the offset parameter) — stopping"
@@ -678,7 +734,7 @@ impl PaginationStyle {
                 // Content-stagnation guard: a server ignoring the body offset
                 // would re-return the identical page forever.
                 let fp = page_fingerprint(state, body);
-                if state.page_repeats(fp, "OffsetInBody")? {
+                if state.page_repeats(fp, "OffsetInBody", true)? {
                     tracing::warn!(
                         "pagination loop detected: OffsetInBody returned an identical page \
                          (server likely ignoring the body offset) — stopping"
@@ -816,6 +872,15 @@ impl PaginationStyle {
 
     /// Whether [`advance`](Self::advance) can compare this page's content
     /// fingerprint (the content-stagnation guards).
+    /// The configured `rows_path`, for the styles that have one.
+    pub(crate) fn rows_path(&self) -> Option<&str> {
+        match self {
+            PaginationStyle::Offset { rows_path, .. }
+            | PaginationStyle::OffsetInBody { rows_path, .. } => rows_path.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn reads_page_fingerprint(&self) -> bool {
         match self {
             PaginationStyle::PageNumber { .. } | PaginationStyle::OffsetInBody { .. } => true,
@@ -883,7 +948,15 @@ impl PaginationStyle {
             } => state
                 .next_token
                 .as_deref()
-                .map(|tok| vec![(body_cursor_field.clone(), Value::String(tok.to_owned()))])
+                .map(|tok| {
+                    // The original JSON type, when the typed value still names
+                    // the text (R290); otherwise the text.
+                    let value = match &state.next_token_value {
+                        Some(v) if value_to_param_string(v) == tok => v.clone(),
+                        _ => Value::String(tok.to_owned()),
+                    };
+                    vec![(body_cursor_field.clone(), value)]
+                })
                 .unwrap_or_default(),
             PaginationStyle::OffsetInBody {
                 offset_field,
@@ -938,6 +1011,21 @@ fn count_rows(body: &Value, path: &str) -> Result<usize, FaucetError> {
         [Value::Null] => 0,
         many => many.iter().filter(|v| !v.is_null()).count(),
     })
+}
+
+/// Fingerprint of the rows `rows_path` counts, so a repeated-page check of a
+/// style with a `rows_path` compares the upstream page rather than the
+/// projected records (parents without children project to nothing).
+pub(crate) fn rows_fingerprint(body: &Value, path: &str) -> Result<u64, FaucetError> {
+    use jsonpath_rust::JsonPath;
+    let hits = body
+        .query(path)
+        .map_err(|e| FaucetError::JsonPath(format!("rows_path '{path}': {e}")))?;
+    let rows: Vec<Value> = match hits.as_slice() {
+        [Value::Array(a)] => a.clone(),
+        many => many.iter().map(|v| (*v).clone()).collect(),
+    };
+    Ok(records_fingerprint(&rows))
 }
 
 /// The numeric total at `path`, or `None` (with a warning when non-numeric).
@@ -1127,13 +1215,29 @@ mod new_style_tests {
                 .advance(&body, &HeaderMap::new(), &mut state, 2)
                 .unwrap()
         );
-        // Identical page again (server ignored offset) → stop + mark duplicate.
+        // Identical page again (server ignored offset) → an error: stopping
+        // green would leave rows possibly unread (#1168 R284).
+        let err = style
+            .advance(&body, &HeaderMap::new(), &mut state, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("identical to the previous page"), "{err}");
+        assert!(!state.current_page_is_duplicate);
+        // `allow_repeated_pages` pages past it instead.
+        let mut allowed = PaginationState {
+            allow_repeated_pages: true,
+            ..Default::default()
+        };
         assert!(
-            !style
-                .advance(&body, &HeaderMap::new(), &mut state, 2)
+            style
+                .advance(&body, &HeaderMap::new(), &mut allowed, 2)
                 .unwrap()
         );
-        assert!(state.current_page_is_duplicate);
+        assert!(
+            style
+                .advance(&body, &HeaderMap::new(), &mut allowed, 2)
+                .unwrap()
+        );
     }
 
     #[test]

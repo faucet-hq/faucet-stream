@@ -5,6 +5,13 @@
 //! stored as `{"requests": {"<entry id>": <bookmark>, …}}` inside the
 //! versioned state envelope (schema [`STATE_SCHEMA`]). Any other stored value
 //! is a bookmark shared by every entry, as earlier releases wrote it.
+//!
+//! A source with exactly **one** entry stores the same per-entry form plus a
+//! [`LONE_ENTRY_KEY`] marker holding the same value, so adding a second entry
+//! later can never inherit it: the second entry's id does not match, and the
+//! marker is read only while the source has a single entry (it covers the one
+//! entry being edited, or rendering differently each run, which changes its
+//! id). A multi-entry write never carries the marker.
 
 use faucet_core::FaucetError;
 use serde_json::{Map, Value};
@@ -15,6 +22,10 @@ use std::collections::{BTreeMap, HashMap};
 pub const STATE_SCHEMA: u32 = 1;
 
 const REQUESTS_KEY: &str = "requests";
+
+/// The per-entry key a one-entry source stores its bookmark under besides the
+/// entry's id. A real entry id is 16 hex digits, so `~` never collides.
+pub(crate) const LONE_ENTRY_KEY: &str = "~";
 
 /// Bring a REST bookmark stored at shape version `from` up to
 /// [`STATE_SCHEMA`]. A schema-0 bookmark keeps its meaning: the start every
@@ -61,6 +72,15 @@ pub(crate) fn render(entries: BTreeMap<String, Value>) -> Value {
     let mut outer = Map::new();
     outer.insert(REQUESTS_KEY.into(), Value::Object(inner));
     Value::Object(outer)
+}
+
+/// The stored form of a one-entry source's bookmark: its entry id and the
+/// [`LONE_ENTRY_KEY`] marker both hold `bookmark`.
+pub(crate) fn render_lone(id: &str, bookmark: Value) -> Value {
+    render(BTreeMap::from([
+        (id.to_string(), bookmark.clone()),
+        (LONE_ENTRY_KEY.to_string(), bookmark),
+    ]))
 }
 
 /// A stable id for a `requests:` entry: an FNV hash of its canonical JSON
@@ -147,6 +167,10 @@ mod tests {
         let other = json!({"requests": {"a": 1}, "x": 2});
         assert_eq!(Stored::parse(&other), Stored::Shared(other.clone()));
         assert_eq!(migrate_state(0, json!(5)).unwrap(), json!(5));
+        assert_eq!(
+            render_lone("abc", json!(9)),
+            json!({"requests": {"abc": 9, "~": 9}})
+        );
         assert_eq!(migrate_state(1, stored.clone()).unwrap(), stored);
         assert!(migrate_state(2, json!(5)).is_err());
     }

@@ -92,9 +92,11 @@ pub fn next_list_url(response: &Value, list: &DiscoveryList, base: &str) -> Opti
     next_list_url_from(response, list, base, None)
 }
 
-/// [`next_list_url`] with the URL of the page that returned `response`, so a
-/// query-only link (`?page=2`) addresses the same listing. A root-relative
-/// link that already carries `base`'s path is not prefixed twice.
+/// [`next_list_url`] with the URL of the page that returned `response` (the
+/// FINAL url after any redirect), so a query-only link (`?page=2`) addresses
+/// the same listing and a bare relative link (`objects?page=3`) resolves
+/// against it. A root-relative link that already carries `base`'s path is not
+/// prefixed twice.
 pub fn next_list_url_from(
     response: &Value,
     list: &DiscoveryList,
@@ -112,6 +114,18 @@ pub fn next_list_url_from(
     if let (Some(query), Some(current)) = (next.strip_prefix('?'), current) {
         let path = current.split(['?', '#']).next().unwrap_or(current);
         return Some(format!("{path}?{query}"));
+    }
+    // A bare relative link (`objects?page=3`) resolves like any relative
+    // reference (RFC 3986) against the listing that carried it, so a nested or
+    // redirected listing pages correctly; without that URL it is appended
+    // under `base`. A root-relative link keeps the base-relative rule.
+    if let Some(current) = current
+        && !next.starts_with('/')
+        && !next.starts_with("http://")
+        && !next.starts_with("https://")
+        && let Ok(joined) = reqwest::Url::parse(current).and_then(|cur| cur.join(next))
+    {
+        return Some(joined.to_string());
     }
     Some(crate::url_util::resolve_job_url(base, next))
 }
@@ -491,6 +505,28 @@ mod tests {
             )
             .as_deref(),
             Some("https://api.example.com/v2/objects?page=2")
+        );
+        // A bare relative link resolves against the listing that carried it.
+        assert_eq!(
+            next_list_url_from(
+                &json!({"next": "objects?page=3"}),
+                &list,
+                versioned,
+                Some("https://api.example.com/v2/catalog/objects?page=2")
+            )
+            .as_deref(),
+            Some("https://api.example.com/v2/catalog/objects?page=3")
+        );
+        // A root-relative link keeps the base-relative rule.
+        assert_eq!(
+            next_list_url_from(
+                &json!({"next": "/v2/objects?page=3"}),
+                &list,
+                versioned,
+                Some("https://api.example.com/v2/catalog/objects?page=2")
+            )
+            .as_deref(),
+            Some("https://api.example.com/v2/objects?page=3")
         );
         for end in [
             json!({"next": null}),

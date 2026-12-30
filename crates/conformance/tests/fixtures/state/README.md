@@ -35,6 +35,10 @@ catch it, because both sides change together.
   wrapper (the wrapper lives inside `data`).
 - `scalar-state-envelope-v1.json` — the versioned envelope around a scalar
   bookmark.
+- `rest-requests-single-entry-v1.json` — the REST source's bookmark for a
+  source with exactly one `requests:` entry (#1168 R285): the per-entry form plus
+  the `~` marker a lone entry keeps its position under, so adding a second entry
+  cannot inherit it.
 - `schedule-cursor-v1.json` — the standalone scheduler's cursor (`schedule.catch_up`,
   #1168), stored under `{pipeline}::__schedule__`: last dispatched tick, successful
   runs across restarts, missed ranges and the tick claim. Read by

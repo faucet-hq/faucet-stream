@@ -118,7 +118,7 @@ async fn a_non_matching_400_fails_immediately() {
 }
 
 #[tokio::test]
-async fn persistent_matches_stop_after_max_retries_with_the_original_error() {
+async fn persistent_matches_stop_after_max_retries_with_a_terminal_error() {
     let server = MockServer::start().await;
     let calls = mount(
         &server,
@@ -130,14 +130,12 @@ async fn persistent_matches_stop_after_max_retries_with_the_original_error() {
     c.max_retries = 2;
     let err = RestStream::new(c).unwrap().fetch_all().await.unwrap_err();
     assert_eq!(calls.load(Ordering::SeqCst), 3, "first try + 2 retries");
+    // #1168 R289: a terminal error, not the retriable original status.
+    assert!(matches!(err, faucet_core::FaucetError::Source(_)), "{err}");
     assert!(
-        matches!(
-            err,
-            faucet_core::FaucetError::HttpStatus { status: 400, .. }
-        ),
+        err.to_string().contains("still matched retry_on_response"),
         "{err}"
     );
-    assert!(err.to_string().contains("limit"), "{err}");
 }
 
 #[tokio::test]

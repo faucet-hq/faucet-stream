@@ -27,9 +27,9 @@ apply to windowed passes or across `requests:` entries.
 | `None` | after the first page |
 | `Cursor` | the next-token JSONPath is null/absent (or the cursor just used comes back) |
 | `CursorInBody` | the next-token JSONPath is null/absent (or the cursor just used comes back) — for POST-search APIs that take the cursor in the request body |
-| `PageNumber` | a page returns zero records (or repeats the previous page; repeating an earlier, non-adjacent page fails the run, since rows may be unread — set `allow_repeated_pages: true` with `max_pages` for a feed whose pages can legitimately repeat) |
-| `Offset` | the offset reaches `total` (via `total_path`), or an empty page arrives (a short page alone does not stop it: servers clamp `limit`; `stop_when_short: true` opts in for servers that reject an offset past the end) |
-| `OffsetInBody` | like `Offset` (`total`, an empty page, or `stop_when_short: true`) — offset/limit are written into the JSON **request body** (POST-query APIs) |
+| `PageNumber` | a page returns zero records, or repeats the previous page (a clamp-to-last-page echo: paging stops, and an incremental pass keeps no bookmark over it); repeating an earlier, non-adjacent page fails the run, since rows may be unread — set `allow_repeated_pages: true` with `max_pages` for a feed whose pages can legitimately repeat |
+| `Offset` | the offset reaches `total` (via `total_path`), or an empty page arrives (a short page alone does not stop it: servers clamp `limit`; `stop_when_short: true` opts in for servers that reject an offset past the end). A page identical to the previous one **fails the run** (the server may ignore or clamp the offset, so rows may be unread) unless `allow_repeated_pages: true` with `max_pages`, which accepts duplicate rows |
+| `OffsetInBody` | like `Offset` (`total`, an empty page, `stop_when_short: true`, and the identical-page error) — offset/limit are written into the JSON **request body** (POST-query APIs) |
 | `RecordFieldCursor` | a short page arrives — keyset paging by the running max/min of a **record field** |
 | `LinkHeader` | there's no `rel="next"` in the `Link` response header |
 | `NextLinkInBody` | the next-page URL in the body is absent, null, or empty |
@@ -122,6 +122,18 @@ pagination:
   offset_param: offset
   total_path: $.meta.total             # optional; enables an exact stop
 ```
+
+## GraphQL offset pagination
+
+The GraphQL source's `type: Offset` block follows the same rules: the offset
+advances by the rows the server returned, a page identical to the previous one
+fails the run unless `allow_repeated_pages: true` with `max_pages` (which accepts
+duplicate rows), and `rows_path` counts the **upstream** row array when
+`records_path` can return fewer rows than the server sent. A `records_path` that
+is a filter, a slice or a union is refused without `rows_path`. A string-literal
+offset (`substitute_in_query: true`) is written as `${offset_variable}` in the
+query and validates as a declared placeholder. Cursors are sent back with the JSON
+type the server gave them.
 
 ## Offset / limit in the body (POST-query APIs)
 
