@@ -1918,4 +1918,69 @@ mod tests {
                 .is_ok()
         );
     }
+
+    fn catch_cfg(dir: &std::path::Path, sched: &str, with_state: bool) -> PipelineConfig {
+        let state = if with_state {
+            format!(
+                "  state:\n    kind: file\n    config:\n      path: {}\n",
+                dir.join("st").display()
+            )
+        } else {
+            String::new()
+        };
+        let text = format!(
+            "version: 1\nname: cu\npipeline:\n  source:\n    type: csv\n    config:\n      path: in.csv\n  sink:\n    type: jsonl\n    config:\n      path: out.jsonl\n{state}schedule:\n{sched}"
+        );
+        PipelineConfig::from_text(&text, &dir.join("c.yaml")).unwrap()
+    }
+
+    const W: (Duration, Duration, Duration) = (
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        Duration::from_millis(50),
+    );
+
+    #[tokio::test]
+    async fn catch_up_start_requires_state_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = catch_cfg(
+            dir.path(),
+            "  cron: \"* * * * *\"\n  timezone: UTC\n  catch_up: true\n",
+            false,
+        );
+        let c = compiled("cron: \"* * * * *\"\ntimezone: UTC\ncatch_up: true\n");
+        assert!(CatchUp::start(&cfg, &c, "cu", W).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn catch_up_start_fresh_then_max_runs_idles() {
+        let dir = tempfile::tempdir().unwrap();
+        let sched = "  cron: \"* * * * *\"\n  timezone: UTC\n  catch_up: true\n  max_runs: 1\n";
+        let cfg = catch_cfg(dir.path(), sched, true);
+        let c = compiled("cron: \"* * * * *\"\ntimezone: UTC\ncatch_up: true\nmax_runs: 1\n");
+        let first = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        assert_eq!(first.successes, 0);
+        // Record a success, then a restart sees max_runs reached and idles.
+        crate::schedule::cursor::record_success(&*first.store, &first.key, &c, Utc::now())
+            .await
+            .unwrap();
+        let again = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        assert!(again.first_tick.is_none());
+    }
+
+    #[tokio::test]
+    async fn catch_up_start_immediately_claims_latest_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let sched =
+            "  cron: \"* * * * *\"\n  timezone: UTC\n  catch_up: true\n  start_immediately: true\n";
+        let cfg = catch_cfg(dir.path(), sched, true);
+        let c = compiled(
+            "cron: \"* * * * *\"\ntimezone: UTC\ncatch_up: true\nstart_immediately: true\n",
+        );
+        let a = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        assert!(a.first_tick.is_some());
+        // A second process finds the occurrence already taken.
+        let b = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        assert!(b.first_tick.is_none());
+    }
 }

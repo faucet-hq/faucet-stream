@@ -241,4 +241,35 @@ mod tests {
             "consecutive_failures must exist at 0 from startup"
         );
     }
+
+    #[test]
+    fn catch_up_and_exhausted_metrics_are_emitted() {
+        let rec = DebuggingRecorder::new();
+        let snap = rec.snapshotter();
+        with_local_recorder(&rec, || {
+            missed_ticks("p", 3);
+            catchup_run("p", "ran");
+            state_error("p", "claim");
+            exhausted("p", true);
+        });
+        let names: Vec<String> = snap
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .map(|(k, _, _, v)| {
+                if let DebugValue::Counter(c) = v {
+                    assert!(c >= 1);
+                }
+                k.key().name().to_string()
+            })
+            .collect();
+        for n in [
+            "faucet_standalone_schedule_missed_ticks_total",
+            "faucet_standalone_schedule_catchup_runs_total",
+            "faucet_standalone_schedule_state_errors_total",
+            "faucet_standalone_schedule_exhausted",
+        ] {
+            assert!(names.iter().any(|x| x == n), "{n}");
+        }
+    }
 }

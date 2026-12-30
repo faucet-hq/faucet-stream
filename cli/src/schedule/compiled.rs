@@ -702,4 +702,14 @@ mod tests {
             Ok(Some(now + chrono::Duration::seconds(1)))
         );
     }
+
+    #[test]
+    fn count_ticks_caps_and_counts() {
+        let c = CompiledSchedule::compile(&spec("* * * * *", "UTC")).unwrap();
+        let a = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let b = a + chrono::Duration::minutes(10);
+        assert_eq!(c.count_ticks(a, b, 100).unwrap(), (10, false));
+        assert_eq!(c.count_ticks(a, b, 3).unwrap(), (3, true));
+        assert_eq!(c.count_ticks(b, a, 3).unwrap(), (0, false));
+    }
 }

@@ -6509,6 +6509,21 @@ mod destination_static_tests {
     }
 
     #[test]
+    fn a_param_in_a_matrix_row_moves_the_destination() {
+        let doc = json!({
+            "vars": {"t": "${param.table}"},
+            "pipeline": {"sink": {"type": "postgres", "config": {}}},
+            "matrix": [{"id": "a", "sink": {"config": {"table": "${vars.t}"}}}]
+        });
+        assert!(document_params_reach_sink(&doc));
+        let doc = json!({
+            "pipeline": {"sink": {"type": "postgres", "config": {}}},
+            "matrix": [{"id": "a", "sink": {"config": {"table": "t"}}}]
+        });
+        assert!(!document_params_reach_sink(&doc));
+    }
+
+    #[test]
     fn a_materialized_template_keeps_the_trace_of_a_param_destination() {
         let yaml = |vars: &str| {
             format!(

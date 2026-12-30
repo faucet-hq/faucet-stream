@@ -381,4 +381,13 @@ mod tests {
             AfterRun::ExitFailure { consecutive: 3 }
         );
     }
+
+    #[test]
+    fn successful_runs_can_be_seeded() {
+        let mut s = state("cron: \"* * * * *\"\ntimezone: UTC\n");
+        assert_eq!(s.successful_runs(), 0);
+        s.set_successful_runs(7);
+        assert_eq!(s.successful_runs(), 7);
+        assert_eq!(s.consecutive_failures(), 0);
+    }
 }

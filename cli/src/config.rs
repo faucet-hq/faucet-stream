@@ -1959,6 +1959,21 @@ mod tests {
     }
 
     #[test]
+    fn a_json_config_with_an_escape_loads_with_the_escape_kept() {
+        let cfg = PipelineConfig::from_text_with(
+            r#"{"version":1,"name":"j","pipeline":{"source":{"type":"rest","config":{"base_url":"https://x/$${y}"}},"sink":{"type":"stdout","config":{}}}}"#,
+            Path::new("fixture.json"),
+            &RunInputs::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.name.as_deref(), Some("j"));
+        assert_eq!(
+            cfg.pipeline.source.unwrap().config["base_url"],
+            "https://x/$${y}"
+        );
+    }
+
+    #[test]
     fn resolved_yaml_preserves_scalar_string_and_escape_semantics() {
         let path = Path::new("fixture.yaml");
         let inputs = RunInputs::default();

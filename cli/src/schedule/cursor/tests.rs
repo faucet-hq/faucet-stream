@@ -552,3 +552,34 @@ async fn start_immediately_runs_once_on_a_first_start_and_after_a_reset() {
         .unwrap();
     assert_eq!(lost, Claim::Peer);
 }
+
+#[tokio::test]
+async fn a_failing_store_surfaces_a_typed_error() {
+    struct Down;
+    #[faucet_core::async_trait]
+    impl StateStore for Down {
+        async fn get(&self, _: &str) -> Result<Option<Value>, FaucetError> {
+            Err(FaucetError::State("down".into()))
+        }
+        async fn put(&self, _: &str, _: &Value) -> Result<(), FaucetError> {
+            Err(FaucetError::State("down".into()))
+        }
+        async fn delete(&self, _: &str) -> Result<(), FaucetError> {
+            Err(FaucetError::State("down".into()))
+        }
+        fn supports_compare_and_put(&self) -> bool {
+            true
+        }
+    }
+    let c = compiled("cron: \"0 * * * *\"");
+    let err = stored_successes(&Down, "k").await.unwrap_err().to_string();
+    assert!(
+        err.contains("schedule cursor") && err.contains("down"),
+        "{err}"
+    );
+    assert!(
+        settle_store(&Down, "k", &c, at(2026, 12, 1, 10, 0, 0), "me")
+            .await
+            .is_err()
+    );
+}
