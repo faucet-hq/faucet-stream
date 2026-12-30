@@ -640,8 +640,18 @@ pub const CAP_IDEM_CONFIRM: &str = "idem_confirm";
 /// the build's, added by [`instance_capabilities`].
 pub const CAP_TZDATA_PREFIX: &str = "tzdata:";
 
+/// The prefix of the capability naming the digest of a member's
+/// `--default-config` (`default_base:<digest>`, #1168 R300): a run admitted
+/// under one default config is claimed by a member that has the same one.
+pub const CAP_DEFAULT_BASE_PREFIX: &str = "default_base:";
+
 /// Every capability this build advertises, its tzdata release included.
 pub fn instance_capabilities() -> Vec<String> {
+    instance_capabilities_with(None)
+}
+
+/// [`instance_capabilities`] plus the digest of this server's default config.
+pub fn instance_capabilities_with(default_base: Option<&str>) -> Vec<String> {
     INSTANCE_CAPABILITIES
         .iter()
         .map(|c| (*c).to_string())
@@ -649,6 +659,7 @@ pub fn instance_capabilities() -> Vec<String> {
             "{CAP_TZDATA_PREFIX}{}",
             faucet_core::time::TZDATA_VERSION
         )))
+        .chain(default_base.map(|d| format!("{CAP_DEFAULT_BASE_PREFIX}{d}")))
         .collect()
 }
 
@@ -697,6 +708,15 @@ impl InstanceRecord {
         self.capabilities
             .as_ref()
             .is_some_and(|c| c.iter().any(|x| x == cap))
+    }
+
+    /// The digest of the default config the member advertises; `None` when it
+    /// has none or predates the capability.
+    pub fn default_base(&self) -> Option<&str> {
+        self.capabilities
+            .as_ref()?
+            .iter()
+            .find_map(|c| c.strip_prefix(CAP_DEFAULT_BASE_PREFIX))
     }
 
     /// The tzdata release the member advertises; `None` for a release that

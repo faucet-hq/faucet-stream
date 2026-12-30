@@ -699,7 +699,9 @@ pub(crate) async fn heartbeat_member(state: &ServerState) {
         in_flight: state.registry().in_flight() as u32,
         state_format: faucet_core::state_version::STATE_FORMAT,
         pools: cluster.pools().to_vec(),
-        capabilities: crate::serve::history::instance_capabilities(),
+        capabilities: crate::serve::history::instance_capabilities_with(
+            state.default_base_digest().as_deref(),
+        ),
         clock_offset_ms,
     };
     if let Err(e) = state.history().heartbeat_instance(&beat).await {

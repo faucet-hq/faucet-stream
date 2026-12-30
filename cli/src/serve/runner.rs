@@ -533,6 +533,9 @@ fn retry_deadline(rec: &RunRecord) -> Option<tokio::time::Instant> {
 /// reload bound, or a clustered shutdown) queues its release for a peer;
 /// anything else is finalized.
 async fn stop_claimed(state: &ServerState, rec: &RunRecord, term: Terminal) {
+    if !matches!(term, Terminal::HandBack { .. }) {
+        crate::runtime::server::forget_default_base_mismatch(&rec.run_id);
+    }
     let hand_back_term = matches!(term, Terminal::HandBack { .. })
         || (matches!(term, Terminal::ShutdownFailed { .. }) && state.cluster().enabled());
     if hand_back_term {
@@ -615,6 +618,16 @@ async fn reload_with_retry(
                 records: 0,
                 invs: Vec::new(),
             });
+        }
+        // A default-config mismatch is not waited out holding a concurrency
+        // slot: in a cluster the run goes back to pending so a replica whose
+        // default config matches (or this one, once reloaded) claims it.
+        if state.cluster().enabled()
+            && message.contains(crate::runtime::server::DEFAULT_CONFIG_CHANGED)
+        {
+            return Err(Terminal::hand_back(format!(
+                "this server's default config does not match the run's; handed back ({message})"
+            )));
         }
         attempt += 1;
         metrics::record_run_reload_retry();

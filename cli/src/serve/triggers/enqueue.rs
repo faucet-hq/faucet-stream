@@ -409,7 +409,6 @@ async fn fire_one(
         let primary = idem(context::idempotency_key(compiled.name(), event));
         let legacy = idem(legacy);
         let marker_run = format!("{MARKER_PREFIX}{primary}");
-        use crate::serve::history::Claim;
         match state
             .history()
             .claim_idempotency(
@@ -420,20 +419,18 @@ async fn fire_one(
             )
             .await
         {
-            Ok(Claim::Fresh | Claim::InDoubt(_) | Claim::RunRemoved(_)) => {
-                marker = Some(marker_run)
-            }
-            // Another version-2 event (or this one, retried) holds the marker.
-            Ok(Claim::Replay(id)) if id.starts_with(MARKER_PREFIX) => {}
-            // A real version-1 fire holds the key.
-            Ok(Claim::Replay(_) | Claim::Conflict) => {
-                tracing::info!(
-                    trigger = compiled.name(),
-                    "an event already fired under its original key"
-                );
-                metrics::coalesced(compiled.name());
-                return FireOutcome::Coalesced;
-            }
+            Ok(claim) => match marker_step(&claim) {
+                MarkerStep::Hold => marker = Some(marker_run),
+                MarkerStep::Proceed => {}
+                MarkerStep::AlreadyFired => {
+                    tracing::info!(
+                        trigger = compiled.name(),
+                        "an event already fired under its original key"
+                    );
+                    metrics::coalesced(compiled.name());
+                    return FireOutcome::Coalesced;
+                }
+            },
             Err(e) => {
                 count_error(state, compiled, kind);
                 return FireOutcome::Error(format!("recording the original key: {e}"));
@@ -448,6 +445,27 @@ async fn fire_one(
         tracing::warn!(trigger = compiled.name(), error = %e, "could not release the original-key marker of an uncommitted fire");
     }
     outcome
+}
+
+/// What a claim on the original (version-1) key means for a version-2 event.
+#[derive(Debug, PartialEq, Eq)]
+enum MarkerStep {
+    /// This event took the marker: it holds it until its fire commits.
+    Hold,
+    /// Another version-2 event holds the marker: this one fires anyway (its
+    /// own key tells it apart).
+    Proceed,
+    /// A real version-1 fire holds the key: the event already ran.
+    AlreadyFired,
+}
+
+fn marker_step(claim: &crate::serve::history::Claim) -> MarkerStep {
+    use crate::serve::history::Claim;
+    match claim {
+        Claim::Fresh | Claim::InDoubt(_) | Claim::RunRemoved(_) => MarkerStep::Hold,
+        Claim::Replay(id) if id.starts_with(MARKER_PREFIX) => MarkerStep::Proceed,
+        Claim::Replay(_) | Claim::Conflict => MarkerStep::AlreadyFired,
+    }
 }
 
 /// The run id a version-1 key marker is claimed under.
@@ -719,6 +737,23 @@ async fn submit_template(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_version_2_events_under_one_original_key_both_fire() {
+        use crate::serve::history::Claim;
+        // The first takes the marker; the second finds it and still fires.
+        assert_eq!(marker_step(&Claim::Fresh), MarkerStep::Hold);
+        assert_eq!(
+            marker_step(&Claim::Replay(format!("{MARKER_PREFIX}trig:a:etag1"))),
+            MarkerStep::Proceed
+        );
+        // Only a real version-1 fire (or a conflicting claim) suppresses.
+        assert_eq!(
+            marker_step(&Claim::Replay("run-123".into())),
+            MarkerStep::AlreadyFired
+        );
+        assert_eq!(marker_step(&Claim::Conflict), MarkerStep::AlreadyFired);
+    }
+
     use super::*;
 
     #[test]

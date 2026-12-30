@@ -553,13 +553,24 @@ fn check_default_base(
     check_default_base_within(state, rec, DEFAULT_BASE_GRACE)
 }
 
+/// When this process first saw each run's default config mismatch.
+static FIRST_MISMATCH: std::sync::LazyLock<dashmap::DashMap<String, std::time::Instant>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// Forget a run's mismatch clock (the run ended or was cancelled here).
+pub fn forget_default_base_mismatch(run_id: &str) {
+    FIRST_MISMATCH.remove(run_id);
+}
+
+/// The marker a mismatch answer starts with, so the claim loop can hand the
+/// run back to a replica that matches instead of waiting in place.
+pub const DEFAULT_CONFIG_CHANGED: &str = "default_config_changed:";
+
 fn check_default_base_within(
     state: &ServerState,
     rec: &crate::serve::history::RunRecord,
     grace: std::time::Duration,
 ) -> Result<(), ServeError> {
-    static FIRST_MISMATCH: std::sync::LazyLock<dashmap::DashMap<String, std::time::Instant>> =
-        std::sync::LazyLock::new(dashmap::DashMap::new);
     let Some(admitted) = rec.default_base_digest.as_deref() else {
         return Ok(());
     };
@@ -572,12 +583,24 @@ fn check_default_base_within(
     let since = *FIRST_MISMATCH
         .entry(rec.run_id.clone())
         .or_insert_with(std::time::Instant::now);
-    if since.elapsed() < grace {
-        return Err(ServeError::Unavailable(
-            "default_config_changed: this server's --default-config is not the one the run was \
-             admitted under yet; retrying"
-                .into(),
-        ));
+    // A live member that has the run's default config can run it: the claim
+    // hands the run back so that member takes it, and the run does not fail
+    // while one exists.
+    let peer_has_it = state
+        .cluster()
+        .live_members()
+        .iter()
+        .any(|m| m.default_base() == Some(admitted));
+    if peer_has_it || since.elapsed() < grace {
+        return Err(ServeError::Unavailable(format!(
+            "{DEFAULT_CONFIG_CHANGED} this server's --default-config is not the one the run was \
+             admitted under; {}",
+            if peer_has_it {
+                "another member has it"
+            } else {
+                "retrying"
+            }
+        )));
     }
     FIRST_MISMATCH.remove(&rec.run_id);
     tracing::warn!(
@@ -2459,6 +2482,48 @@ mod templates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1168 R300 (review): while a live member advertises the run's default
+    /// config the run is never failed; it is handed back for that member.
+    #[test]
+    fn a_run_is_handed_back_not_failed_while_a_peer_has_its_default_config() {
+        let state = crate::serve::test_support::test_state();
+        let mut rec = crate::serve::history::RunRecord::queued(
+            "r-peer".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        rec.default_base_digest = Some("cccccccccccccccccccc".into());
+        state.set_default_base_digest(Some("dddddddddddddddddddd".into()));
+        let now = chrono::Utc::now();
+        state
+            .cluster()
+            .set_live_members(vec![crate::serve::history::InstanceRecord {
+                instance_id: "peer".into(),
+                started_at: now,
+                last_heartbeat: now,
+                listen: None,
+                max_concurrent: 1,
+                in_flight: 0,
+                state_format: 1,
+                pools: None,
+                capabilities: Some(crate::serve::history::instance_capabilities_with(Some(
+                    "cccccccccccccccccccc",
+                ))),
+                clock_offset_ms: None,
+            }]);
+        let err = check_default_base_within(&state, &rec, std::time::Duration::ZERO).unwrap_err();
+        assert!(
+            matches!(&err, ServeError::Unavailable(m) if m.starts_with(DEFAULT_CONFIG_CHANGED) && m.contains("another member")),
+            "{err:?}"
+        );
+        forget_default_base_mismatch("r-peer");
+        state.cluster().set_live_members(Vec::new());
+        let err = check_default_base_within(&state, &rec, std::time::Duration::ZERO).unwrap_err();
+        assert!(matches!(err, ServeError::Unprocessable { .. }), "{err:?}");
+    }
 
     /// #1168 R300: a stored run executes only where the `--default-config` it
     /// was admitted under is the one this server has.
