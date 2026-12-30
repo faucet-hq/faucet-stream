@@ -14,11 +14,13 @@ on:
     branches: [main]
     paths:
       - "docs/site/**"
+      - "docs/spec/**"
       - ".github/workflows/docs.yml"
   pull_request:
     branches: [main]
     paths:
       - "docs/site/**"
+      - "docs/spec/**"
       - ".github/workflows/docs.yml"
 
 permissions:

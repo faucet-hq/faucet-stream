@@ -168,6 +168,17 @@ class EvaluateTests(unittest.TestCase):
         rows = ic.evaluate(changed, {}, {"crates/source/y/src/stream.rs": {3: 1, 4: 1}})
         self.assertEqual((rows[0]["changed"], rows[0]["integration"]), (2, 0))
 
+    def test_unit_only_executable_lines_stay_in_the_denominator(self):
+        # Line 10 is in the integration report, line 20 only in the unit report.
+        changed = {"crates/sink/x/src/sink.rs": {10, 20}}
+        integ = {"crates/sink/x/src/sink.rs": {10: 4}}
+        unit = {"crates/sink/x/src/sink.rs": {10: 1, 20: 1}}
+        rows = ic.evaluate(changed, integ, unit)
+        self.assertEqual((rows[0]["changed"], rows[0]["integration"]), (2, 1))
+        self.assertEqual(rows[0]["missed"], [20])
+        passed, pct, _ = ic.verdict(rows, 60.0)
+        self.assertEqual((passed, pct), (False, 50.0))
+
     def test_uninstrumented_changes_produce_no_row(self):
         self.assertEqual(ic.evaluate({"crates/sink/x/src/sink.rs": {1}}, {}, None), [])
 

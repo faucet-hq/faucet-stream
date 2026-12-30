@@ -6,6 +6,13 @@ on:
   # commits themselves get CI-verified (PR CI only tests the PR head).
   push:
     branches: [main]
+  # No `labeled` type on purpose (#1168 R210): a `labeled` event would start a
+  # second full run for every label ever added, and because required checks
+  # match by name, a cheap run for an unrelated label could post green
+  # `Coverage` / `Test` while the real run is still pending (and the
+  # concurrency group would cancel it). To run CI on a release PR, add the
+  # `release-ci` label and then close and reopen the PR (the `reopened` event
+  # starts a fresh run that sees the label) or push to it.
   pull_request:
     branches: [main]
 
@@ -103,7 +110,8 @@ jobs:
       # work skips (the whole-job-gated jobs skip; the required checks — clippy,
       # docs, cli-build, semver, coverage — run cheap and report green because
       # their expensive steps are also code-gated). Opt back in by adding the
-      # `release-ci` label to the release PR when you're ready to cut a release.
+      # `release-ci` label to the release PR when you're ready to cut a release,
+      # then close and reopen it (a label added later does not start a run).
       - id: gate
         env:
           RAW_CODE: ${{ steps.filter.outputs.code }}
@@ -112,7 +120,7 @@ jobs:
         run: |
           code="$RAW_CODE"
           if [ "$IS_RELEASE_PR" = "true" ] && [ "$HAS_RELEASE_CI" != "true" ]; then
-            echo "release-plz PR without the 'release-ci' label → skipping CI. Add the label to run it."
+            echo "release-plz PR without the 'release-ci' label → skipping CI. Add the label, then close and reopen the PR (or push to it) to run CI."
             code=false
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
@@ -167,6 +175,10 @@ jobs:
           python3 scripts/advisory-scope.py
       - name: Check no published crate packages a private key (#789 SUPPLY-20)
         run: python3 scripts/packaged-keys.py
+      - name: Check every compile-time include of a published crate is in its package (#1168)
+        run: |
+          python3 scripts/test_packaged_includes.py
+          python3 scripts/packaged-includes.py
       - name: Check `full` enables every feature and the image builds `full` (#845)
         run: |
           python3 scripts/test_full_feature_coverage.py
@@ -672,6 +684,8 @@ jobs:
           version: v4.2.4
       - name: helm lint
         run: helm lint deploy/helm/faucet-stream
+      - name: Chart source tests (constants the chart mirrors; renders that need helm)
+        run: python3 scripts/test_chart_source.py
       - name: helm template (default values)
         run: helm template faucet-stream deploy/helm/faucet-stream > /dev/null
       - name: helm template (serve + existing PVC + secret files)
@@ -687,7 +701,10 @@ jobs:
           out=$(helm template t "$chart" --set serve.enabled=true --set serve.replicaCount=2 \
             --set serve.cluster.enabled=true --set serve.history.backend=postgres \
             --set serve.history.url=postgres://u:secret@pg/db)
-          ! grep -q -- '--history' <<<"$out"
+          # `! cmd` is exempt from errexit, so test it explicitly.
+          if grep -q -- '--history' <<<"$out"; then
+            echo "::error::the history URL must not be on the command line"; exit 1
+          fi
           grep -q 'name: FAUCET_SERVE_HISTORY' <<<"$out"
           for bad in "serve.replicaCount=2" "serve.autoscaling.enabled=true" \
                      "serve.replicaCount=2,serve.history.backend=postgres,serve.history.url=x"; do
@@ -1455,24 +1472,42 @@ jobs:
               kind=unit ;;
             *) echo "::error::unknown coverage shard $SHARD"; exit 1 ;;
           esac
+          # A missing or empty report is an error, not a warning: the merge job
+          # would otherwise see fewer instrumented lines and pass (#1168 R179).
+          report_ok=true
           cargo llvm-cov report --lcov --output-path "coverage-shard/$kind-$SHARD.lcov" --ignore-filename-regex "$IGNORE_RE" \
-            || echo "::warning::no coverage report for shard $SHARD"
+            || { echo "::error::no coverage report for shard $SHARD"; report_ok=false; }
+          if [ "$report_ok" = true ] && ! grep -q '^SF:' "coverage-shard/$kind-$SHARD.lcov"; then
+            echo "::error::the coverage report of shard $SHARD is empty"; report_ok=false
+          fi
           cp "$RETRY_LOG_KEEP" "coverage-shard/tests-$SHARD.log"
           if [ "$status" -ne 0 ]; then
             echo "::error::coverage shard $SHARD has failing tests (listed by the next step and in the Coverage job summary)"
             exit "$status"
           fi
+          [ "$report_ok" = true ] || exit 1
       - name: List every failing test
         if: ${{ failure() }}
         env:
           RETRY_LOG_KEEP: ${{ runner.temp }}/coverage-tests.log
         run: python3 scripts/failing_tests.py --summary "$GITHUB_STEP_SUMMARY" "$RETRY_LOG_KEEP"
       - name: Keep the shard report
+        # `error` when the report is absent: the merge job then cannot mistake a
+        # shard that produced nothing for one with nothing to say (#1168 R179).
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-shard-${{ matrix.shard }}
-          path: coverage-shard/
+          path: coverage-shard/*.lcov
+          if-no-files-found: error
+          retention-days: 3
+      - name: Keep the shard test log
+        # A missing log never fails the upload; the failing-test listing reads it.
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-shard-log-${{ matrix.shard }}
+          path: coverage-shard/*.log
           if-no-files-found: ignore
           retention-days: 3
 
@@ -1526,6 +1561,13 @@ jobs:
           for f in shards/unit-*.lcov; do cat "$f" 2>/dev/null; echo; done > unit.lcov
           for f in integration.lcov unit.lcov; do cat "$f"; echo; done > lcov.info
           cat shards/tests-*.log > coverage-tests.log 2>/dev/null || : > coverage-tests.log
+      - name: Every planned shard delivered a report
+        # After the merge (so the gates below still run and report together),
+        # and before them in the job summary: a missing, empty or hollow shard
+        # report fails the required check (#1168 R179). The planned shards are
+        # scripts/coverage_shards.py SHARD_NAMES, the `coverage-shard` matrix.
+        if: ${{ !cancelled() && steps.shards.outputs.collect == 'true' }}
+        run: python3 scripts/coverage-inventory.py --shards shards
       - name: List every failing test
         if: ${{ steps.shards.outputs.collect == 'true' && needs.coverage-shard.result != 'success' }}
         run: python3 scripts/failing_tests.py --summary "$GITHUB_STEP_SUMMARY" coverage-tests.log

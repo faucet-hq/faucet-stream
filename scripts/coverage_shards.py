@@ -22,6 +22,16 @@ import subprocess
 import sys
 
 CLI = "faucet-cli"
+# The shards the Coverage job runs: the `shard:` matrix of `coverage-shard` in
+# .github/workflows/ci.yml (scripts/test_coverage_inventory.py keeps them equal)
+# and the totals its `libs` / `cli` invocations pass (#1168 R179).
+LIB_SHARDS = 4
+CLI_SHARDS = 3
+SHARD_NAMES = (
+    [f"libs-{i}" for i in range(1, LIB_SHARDS + 1)]
+    + [f"cli-{i}" for i in range(1, CLI_SHARDS + 1)]
+    + ["unit"]
+)
 WEIGHTS = pathlib.Path(__file__).with_name("coverage-shard-weights.json")
 
 

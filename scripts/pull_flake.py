@@ -5,6 +5,15 @@ Exit 0 (retry) when every failing libtest test's captured output names an
 image-pull error, or, when no test failed and no test binary crashed, the log
 itself does (a pull outside any test). Exit 1 otherwise: a failure the pull did not cause is never retried.
 
+A failure the registry did not cause stays a failure (#1168 R207):
+* the two generic network messages (TLS handshake timeout, client timeout while
+  awaiting headers) count only on a line that also names a registry or pull
+  context, so an application test that times out on its own HTTP call is not
+  retried;
+* a crashed test binary, a build failure or a process that could not be started
+  vetoes a retry whatever the rest of the log says. The veto reads cargo's own
+  lines only: a failing test's captured output may mention a signal.
+
 Usage: scripts/pull_flake.py <log file>
 """
 
@@ -13,8 +22,17 @@ import sys
 
 PULL_FLAKE = re.compile(
     r"bytes remaining on stream|toomanyrequests|pull access denied|failed to pull|"
-    r"error pulling image|PullImage|manifest unknown|TLS handshake timeout|"
-    r"Client\.Timeout exceeded while awaiting headers"
+    r"error pulling image|PullImage|manifest unknown"
+)
+_NETWORK = r"(?:TLS handshake timeout|Client\.Timeout exceeded while awaiting headers)"
+_CONTEXT = r"(?:docker|registry|image|pull|manifest|ghcr|mirror)"
+GENERIC_NETWORK = re.compile(
+    rf"(?i){_CONTEXT}[^\n]{{0,200}}{_NETWORK}|{_NETWORK}[^\n]{{0,200}}{_CONTEXT}"
+)
+CRASH = re.compile(
+    r"process didn't exit successfully:[^\n]*\(signal: \d+|"
+    r"^error: could not compile|^error: could not execute",
+    re.M,
 )
 BLOCK = re.compile(r"^---- (\S+) stdout ----$", re.M)
 FAILED = re.compile(r"^test (\S+) \.\.\. FAILED$", re.M)
@@ -36,12 +54,18 @@ def blocks(log):
     return out
 
 
+def names_a_pull(text):
+    return PULL_FLAKE.search(text) is not None or GENERIC_NETWORK.search(text) is not None
+
+
 def retryable(log):
+    if CRASH.search(log):
+        return False
     failed = failing_tests(log)
     if not failed:
-        return PULL_FLAKE.search(log) is not None and "error: test failed" not in log
+        return names_a_pull(log) and "error: test failed" not in log
     captured = blocks(log)
-    return all(PULL_FLAKE.search(captured.get(name, "")) for name in failed)
+    return all(names_a_pull(captured.get(name, "")) for name in failed)
 
 
 def main(argv):

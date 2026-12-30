@@ -178,7 +178,11 @@ def evaluate(
         lines = set(lines) - test_lines(rel)
         itable = _lookup(integration, rel) or {}
         utable = _lookup(unit, rel) if unit is not None else None
-        known = itable if itable else (utable or {})
+        # A line is executable when either report instruments it; only the
+        # integration report decides whether it was hit. Taking the unit map
+        # only for a file with no integration record dropped unit-only changed
+        # lines from the denominator and raised the ratio (#1168 R183).
+        known = {**(utable or {}), **itable}
         instrumented = sorted(ln for ln in lines if ln in known)
         if not instrumented:
             continue
