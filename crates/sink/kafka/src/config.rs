@@ -379,9 +379,11 @@ fn default_queue_full_max_retries() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct KafkaExactlyOnceSpec {
     /// Namespace prefix for the producer's auto-derived `transactional.id`.
-    /// The id is `"{prefix}.{sanitized_scope}"`; defaults to `"faucet"`. Set it
-    /// to isolate transactional ids across clusters or environments that share
-    /// a pipeline scope namespace.
+    /// The id is `"{prefix}.{escaped_scope}"` (every byte of the scope outside
+    /// `[A-Za-z0-9_-]` is written `~HH`, so distinct scopes never share an id);
+    /// defaults to `"faucet"`. Set it to isolate transactional ids across
+    /// clusters or environments that share a pipeline scope namespace. Must not
+    /// contain control characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transactional_id_prefix: Option<String>,
     /// Compacted side-topic holding one commit-token record per pipeline
@@ -401,6 +403,38 @@ pub struct KafkaExactlyOnceSpec {
     /// existing pipeline; another environment's token would skip its pages.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub migrate_unprefixed_token: bool,
+    /// On the first start of this process after upgrading, fence a producer
+    /// still using the previous `transactional.id` spelling so it cannot commit
+    /// or hold the side-topic's stable offset (default `true`). The fence needs
+    /// `Write` on the previous id; when that is denied or the coordinator does
+    /// not answer, a warning is logged and the run continues. Set `false` when
+    /// the principal may use only the new id. Old-release instances sharing the
+    /// prefix should be stopped first.
+    #[serde(default = "default_true")]
+    pub fence_legacy_transactional_id: bool,
+    /// What to do about a watermark an earlier release wrote under an older
+    /// spelling of the record key. `auto` (default) reads those spellings and
+    /// adopts one that is exactly one page ahead of the state store; a token
+    /// further ahead is refused (it may belong to another writer). `ignore`
+    /// skips them and resumes from the state store: recovery from a refused
+    /// adoption, at the price of delivering the last page again.
+    #[serde(default)]
+    pub legacy_token_adoption: LegacyTokenAdoption,
+}
+
+/// See [`KafkaExactlyOnceSpec::legacy_token_adoption`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyTokenAdoption {
+    /// Read the earlier key spellings and adopt a token one page ahead.
+    #[default]
+    Auto,
+    /// Do not read the earlier spellings; resume from the state store.
+    Ignore,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for KafkaExactlyOnceSpec {
@@ -411,6 +445,8 @@ impl Default for KafkaExactlyOnceSpec {
             commit_token_topic_partitions: default_commit_token_topic_partitions(),
             commit_token_topic_replication: default_commit_token_topic_replication(),
             migrate_unprefixed_token: false,
+            fence_legacy_transactional_id: true,
+            legacy_token_adoption: LegacyTokenAdoption::Auto,
         }
     }
 }
@@ -441,6 +477,8 @@ impl KafkaSinkConfig {
                 commit_token_topic_partitions: self.commit_token_topic_partitions,
                 commit_token_topic_replication: self.commit_token_topic_replication,
                 migrate_unprefixed_token: false,
+                fence_legacy_transactional_id: true,
+                legacy_token_adoption: LegacyTokenAdoption::Auto,
             })
     }
 
@@ -496,6 +534,22 @@ impl KafkaSinkConfig {
             ));
         }
         let eo = self.exactly_once_spec();
+        if let Some(prefix) = &eo.transactional_id_prefix {
+            if prefix.chars().any(char::is_control) {
+                return Err(FaucetError::Config(
+                    "kafka sink: transactional_id_prefix must not contain control characters"
+                        .into(),
+                ));
+            }
+            // The id is `{prefix}.{escaped scope}`, and Kafka caps a transactional.id
+            // at 32 767 bytes. The escaped scope is at most three times its length;
+            // leave room for a scope of a few hundred bytes.
+            if prefix.len() > 1024 {
+                return Err(FaucetError::Config(
+                    "kafka sink: transactional_id_prefix must be at most 1024 bytes".into(),
+                ));
+            }
+        }
         if eo.commit_token_topic.trim().is_empty() {
             return Err(FaucetError::Config(
                 "kafka sink: commit_token_topic must not be empty".into(),

@@ -261,6 +261,57 @@ impl KafkaDriver {
         faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
     }
 
+    /// Fence the producer an earlier release may still run under `legacy_id`:
+    /// `init_transactions` on that id bumps its epoch, so the old producer's
+    /// commit fails with `ProducerFenced` and its open transaction is aborted.
+    /// Done once per process and legacy id (a long-running `serve` or `schedule`
+    /// does not repeat it for every run). Any failure, an ACL that denies the
+    /// old id or a coordinator that does not answer, only warns: the run goes
+    /// on under the new id (#1168 R125).
+    async fn fence_legacy_id(&self, legacy_id: &str, calls: &CallSlot) {
+        let key = format!("{}|{legacy_id}", self.config.brokers);
+        if crate::idempotent::fence_already_done(&key) {
+            return;
+        }
+        let outcome = async {
+            let mut cfg = crate::idempotent::producer_client_config(&self.config)?;
+            cfg.set("transactional.id", legacy_id);
+            cfg.set("enable.idempotence", "true");
+            cfg.set("acks", "all");
+            let txn_timeout_ms = self.config.message_timeout.as_millis().max(60_000);
+            cfg.set("transaction.timeout.ms", txn_timeout_ms.to_string());
+            let producer: FutureProducer = cfg
+                .create()
+                .map_err(|e| FaucetError::Sink(format!("kafka legacy fence producer init: {e}")))?;
+            let timeout = self.config.message_timeout;
+            let init = tokio::task::spawn_blocking(move || producer.init_transactions(timeout));
+            calls
+                .call_once("init", async {
+                    init.await
+                        .map_err(|e| FaucetError::Sink(format!("kafka fence task: {e}")))?
+                        .map_err(|e| FaucetError::Sink(format!("kafka init_transactions: {e}")))
+                })
+                .await
+        }
+        .await;
+        match outcome {
+            Ok(()) => tracing::info!(
+                transactional_id = legacy_id,
+                "kafka: fenced the previous transactional.id so an old-release producer cannot \
+                 commit under it"
+            ),
+            Err(e) => tracing::warn!(
+                transactional_id = legacy_id,
+                error = %e,
+                "kafka: could not fence legacy transactional.id {legacy_id}: {e}; if an old \
+                 release is still running for this row, stop it (or set \
+                 exactly_once.fence_legacy_transactional_id: false when this principal may use \
+                 only the new id)"
+            ),
+        }
+        crate::idempotent::mark_fence_done(key);
+    }
+
     async fn txn_producer(
         &self,
         calls: &CallSlot,
@@ -271,6 +322,16 @@ impl KafkaDriver {
                 let eo = self.config.exactly_once_spec();
                 let prefix = eo.transactional_id_prefix.as_deref().unwrap_or("faucet");
                 let txn_id = crate::idempotent::derive_transactional_id(prefix, scope);
+
+                // An earlier release derived a different (lossy) id. Fence a
+                // producer still running under it BEFORE this producer's
+                // `init_transactions` and before any token read: that old
+                // producer's open transaction would otherwise hold the
+                // side-topic's stable offset for the whole `stable_wait`.
+                let legacy_id = crate::idempotent::legacy_transactional_id(prefix, scope);
+                if eo.fence_legacy_transactional_id && legacy_id != txn_id {
+                    self.fence_legacy_id(&legacy_id, calls).await;
+                }
 
                 let mut cfg = crate::idempotent::producer_client_config(&self.config)?;
                 // Force the transactional invariants AFTER extra_client_config so
@@ -382,20 +443,24 @@ impl SinkDriver for KafkaDriver {
     /// accounting (#879) does not take them for a silent loss.
     ///
     /// Every policy writes the whole page or fails it: a record that cannot be
-    /// encoded or routed fails the page.
+    /// encoded or routed fails the page. On the per-row path (a DLQ is
+    /// configured) a record skipped by `on_key_error: skip` is a per-row
+    /// failure instead, so it reaches the DLQ rather than being counted as
+    /// written (#1168 R133).
     async fn write(
         &self,
         calls: &CallSlot,
         records: &[Value],
-        _policy: RowPolicy,
+        policy: RowPolicy,
     ) -> Result<PageWrite, FaucetError> {
         let calls = calls.get();
         let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
         let mut produced = 0usize;
         let mut skipped = 0usize;
+        let mut skipped_rows: Vec<(usize, FaucetError)> = Vec::new();
         let in_flight_cap = self.config.in_flight_window();
 
-        for record in records {
+        for (row, record) in records.iter().enumerate() {
             if in_flight.len() >= in_flight_cap
                 && let Some(res) = in_flight.next().await
             {
@@ -414,7 +479,18 @@ impl SinkDriver for KafkaDriver {
                 && key_bytes.is_none()
                 && matches!(self.config.on_key_error, OnKeyError::Skip)
             {
-                skipped += 1;
+                if policy == RowPolicy::PerRow {
+                    skipped_rows.push((
+                        row,
+                        FaucetError::Sink(format!(
+                            "kafka: record skipped: key_path '{}' did not resolve and \
+                             on_key_error=skip",
+                            self.config.key_path.as_deref().unwrap_or_default()
+                        )),
+                    ));
+                } else {
+                    skipped += 1;
+                }
                 continue;
             }
 
@@ -456,15 +532,16 @@ impl SinkDriver for KafkaDriver {
             }
         }
 
-        if skipped > 0 {
+        if skipped > 0 || !skipped_rows.is_empty() {
             tracing::warn!(
-                skipped,
+                skipped = skipped + skipped_rows.len(),
                 "kafka sink: dropped records due to OnKeyError::Skip"
             );
         }
-        Ok(PageWrite::reported(
-            faucet_core::WriteReport::accepted(produced).with_skipped(skipped),
-        ))
+        Ok(
+            PageWrite::reported(faucet_core::WriteReport::accepted(produced).with_skipped(skipped))
+                .with_failures(skipped_rows),
+        )
     }
 
     async fn flush(&self, calls: &CallSlot) -> Result<(), FaucetError> {
@@ -570,6 +647,10 @@ impl CommitTokenDriver for KafkaDriver {
         calls: &CallSlot,
         scope: &str,
     ) -> Result<Option<String>, FaucetError> {
+        let eo = self.config.exactly_once_spec();
+        if eo.legacy_token_adoption == crate::config::LegacyTokenAdoption::Ignore {
+            return Ok(None);
+        }
         let base = crate::idempotent::client_config_base(&self.config)?;
         calls
             .call_once(
@@ -578,12 +659,29 @@ impl CommitTokenDriver for KafkaDriver {
             )
             .await?;
         self.txn_producer(calls, scope).await?;
-        calls
+        let keys = crate::idempotent::legacy_token_keys(
+            eo.transactional_id_prefix.as_deref(),
+            eo.migrate_unprefixed_token,
+            scope,
+            &self.token_scope(scope),
+        );
+        let found = calls
             .call_once(
                 "read_token",
-                crate::idempotent::read_last_token(&self.config, &base, scope, true),
+                crate::idempotent::read_last_token(&self.config, &base, keys),
             )
-            .await
+            .await?;
+        if let Some(token) = &found {
+            tracing::info!(
+                legacy_page = faucet_core::idempotency::parse_token(token),
+                "kafka: found a commit token under an earlier key spelling; it is adopted when \
+                 exactly one page ahead of the state store. If the run is refused as more than \
+                 one page ahead, set exactly_once.legacy_token_adoption: ignore to resume from \
+                 the state store (the last page may be delivered again), or restore the state \
+                 store to its previous position"
+            );
+        }
+        Ok(found)
     }
 
     /// Produce the legacy token under the qualified key inside one Kafka
@@ -665,8 +763,15 @@ impl CommitTokenDriver for KafkaDriver {
                 crate::idempotent::read_last_token(
                     &self.config,
                     &base,
-                    &self.token_scope(scope),
-                    false,
+                    vec![crate::idempotent::TokenKey::plain(
+                        crate::idempotent::token_key(
+                            self.config
+                                .exactly_once_spec()
+                                .transactional_id_prefix
+                                .as_deref(),
+                            &self.token_scope(scope),
+                        ),
+                    )],
                 ),
             )
             .await
