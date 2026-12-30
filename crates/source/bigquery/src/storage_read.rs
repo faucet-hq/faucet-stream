@@ -151,7 +151,9 @@ async fn build_environment(auth: &BigQueryCredentials) -> Result<Environment, Fa
             .await
             .map_err(|e| FaucetError::Auth(format!("BigQuery Storage Read ADC auth: {e}")))?,
         BigQueryCredentials::ServiceAccountKeyPath { path } => {
-            let cf = CredentialsFile::new_from_file(path.clone())
+            // Read once, checked on the text the client is built from.
+            let key = faucet_common_bigquery::read_key_file(path)?;
+            let cf = CredentialsFile::new_from_str(&key)
                 .await
                 .map_err(|e| FaucetError::Auth(format!("BigQuery Storage Read key file: {e}")))?;
             DefaultTokenSourceProvider::new_with_credentials(cfg, Box::new(cf))

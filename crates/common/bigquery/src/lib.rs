@@ -89,13 +89,9 @@ fn check_credentials(creds: &BigQueryCredentials) -> Result<(), FaucetError> {
         BigQueryCredentials::ServiceAccountKey { json } => {
             faucet_core::resolve::check_google_credentials("bigquery", "auth", json)
         }
-        BigQueryCredentials::ServiceAccountKeyPath { path } => {
-            faucet_core::resolve::check_google_credentials_file(
-                "bigquery",
-                "auth",
-                std::path::Path::new(path),
-            )
-        }
+        // The key file is read, once and checked, where the client is built
+        // (`read_key_file`), never by the SDK from the path again.
+        BigQueryCredentials::ServiceAccountKeyPath { .. } => Ok(()),
         BigQueryCredentials::ApplicationDefault => Ok(()),
     }
 }
@@ -110,10 +106,15 @@ pub async fn build_client(creds: &BigQueryCredentials) -> Result<Client, FaucetE
     let mut builder = gcp_bigquery_client::client_builder::ClientBuilder::new();
     builder.with_client(http_client()?);
     match creds {
-        BigQueryCredentials::ServiceAccountKeyPath { path } => builder
-            .build_from_service_account_key_file(path)
-            .await
-            .map_err(|e| FaucetError::Auth(format!("BigQuery auth failed: {e}"))),
+        BigQueryCredentials::ServiceAccountKeyPath { path } => {
+            let json = read_key_file(path)?;
+            let sa_key = serde_json::from_str(&json)
+                .map_err(|e| FaucetError::Auth(format!("invalid service account JSON: {e}")))?;
+            builder
+                .build_from_service_account_key(sa_key, false)
+                .await
+                .map_err(|e| FaucetError::Auth(format!("BigQuery auth failed: {e}")))
+        }
         BigQueryCredentials::ServiceAccountKey { json } => {
             let sa_key = serde_json::from_str(json)
                 .map_err(|e| FaucetError::Auth(format!("invalid service account JSON: {e}")))?;
@@ -127,6 +128,16 @@ pub async fn build_client(creds: &BigQueryCredentials) -> Result<Client, FaucetE
             .await
             .map_err(|e| FaucetError::Auth(format!("BigQuery auth failed: {e}"))),
     }
+}
+
+/// A BigQuery key file, read once and checked (#1168, CORE-S04): a client is
+/// built from this text, so the key it uses is the key that was checked.
+pub fn read_key_file(path: &str) -> Result<String, FaucetError> {
+    faucet_core::resolve::read_google_credentials_file(
+        "bigquery",
+        "auth",
+        std::path::Path::new(path),
+    )
 }
 
 /// TCP connect timeout of the REST client [`build_client`] creates.
@@ -282,7 +293,11 @@ pub(crate) async fn token_provider_bq(
                 .map_err(BQError::InvalidServiceAccountAuthenticator)?
         }
         BigQueryCredentials::ServiceAccountKeyPath { path } => {
-            let key = yup_oauth2::read_service_account_key(path).await?;
+            let json = read_key_file(path).map_err(|e| {
+                BQError::InvalidServiceAccountKey(std::io::Error::other(e.to_string()))
+            })?;
+            let key = yup_oauth2::parse_service_account_key(&json)
+                .map_err(BQError::InvalidServiceAccountKey)?;
             ServiceAccountAuthenticator::builder(key)
                 .build()
                 .await
