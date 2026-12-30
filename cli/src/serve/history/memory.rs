@@ -2017,6 +2017,23 @@ impl RunHistory for MemoryHistory {
         Ok(self.schedule_map()?.remove(name).is_some())
     }
 
+    async fn schedule_delete_expecting(
+        &self,
+        name: &str,
+        id: &str,
+        revision: u64,
+    ) -> Result<bool, HistoryError> {
+        let mut map = self.schedule_map()?;
+        if map
+            .get(name)
+            .is_some_and(|r| r.id == id && r.revision == revision)
+        {
+            map.remove(name);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     async fn feed_insert(&self, feed: &super::feeds::FeedRecord) -> Result<bool, HistoryError> {
         let mut map = self.feed_map()?;
         let key = feed.key();

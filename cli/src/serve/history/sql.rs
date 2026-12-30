@@ -8925,6 +8925,45 @@ macro_rules! impl_sql_history {
                 Ok(n > 0)
             }
 
+            async fn schedule_delete_expecting(
+                &self,
+                name: &str,
+                id: &str,
+                revision: u64,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                // Read the stored text, compare the identity and revision in
+                // it, and delete only while that very text is still stored.
+                let Some(row) = sqlx::query(&self.stmts.schedule_select)
+                    .bind(name)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(backend)?
+                else {
+                    return Ok(false);
+                };
+                let body: String = row.try_get("body").map_err(backend)?;
+                let record: $crate::serve::history::schedules::ScheduleRecord =
+                    sql::decode_json(&body, "schedule")?;
+                if record.id != id || record.revision != revision {
+                    return Ok(false);
+                }
+                let n = sqlx::query(&format!(
+                    "DELETE FROM faucet_serve_schedules WHERE name={} AND body={}",
+                    sql::bind_mark(&self.pool, 1),
+                    sql::bind_mark(&self.pool, 2),
+                ))
+                .bind(name)
+                .bind(&body)
+                .execute(&self.pool)
+                .await
+                .map_err(backend)?
+                .rows_affected();
+                Ok(n > 0)
+            }
+
             async fn feed_insert(
                 &self,
                 feed: &$crate::serve::history::feeds::FeedRecord,

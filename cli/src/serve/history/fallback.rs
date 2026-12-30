@@ -1296,6 +1296,15 @@ impl RunHistory for FallbackHistory {
     async fn schedule_delete(&self, name: &str) -> Result<bool, HistoryError> {
         strict!(self, p => p.schedule_delete(name), f => f.schedule_delete(name))
     }
+
+    async fn schedule_delete_expecting(
+        &self,
+        name: &str,
+        id: &str,
+        revision: u64,
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.schedule_delete_expecting(name, id, revision), f => f.schedule_delete_expecting(name, id, revision))
+    }
     async fn feed_insert(&self, feed: &super::feeds::FeedRecord) -> Result<bool, HistoryError> {
         strict!(self, p => p.feed_insert(feed), f => f.feed_insert(feed))
     }

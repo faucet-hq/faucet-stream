@@ -2986,6 +2986,23 @@ pub trait RunHistory: Send + Sync {
         Ok(false)
     }
 
+    /// Delete schedule `name` only while its stored record is still the one
+    /// with this `id` and `revision`: a schedule edited, or deleted and made
+    /// again, since a reviewer approved the delete is not deleted. Returns
+    /// whether it was. The built-in backends read, compare and delete in one
+    /// step; the default reads and compares first (#1168, CORE-R17).
+    async fn schedule_delete_expecting(
+        &self,
+        name: &str,
+        id: &str,
+        revision: u64,
+    ) -> Result<bool, HistoryError> {
+        match self.schedule_get(name).await? {
+            Some(r) if r.id == id && r.revision == revision => self.schedule_delete(name).await,
+            _ => Ok(false),
+        }
+    }
+
     /// Store a new feed (#1034); `false` when one with its key (tenant and
     /// name) already exists. Default: unsupported.
     async fn feed_insert(&self, feed: &feeds::FeedRecord) -> Result<bool, HistoryError> {

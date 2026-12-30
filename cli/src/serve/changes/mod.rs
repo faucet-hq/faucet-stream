@@ -1891,7 +1891,14 @@ async fn execute(
                     Ok(p) => p,
                     Err(e) => return finish_failed(state, actor, change, e.to_string()).await,
                 };
-            crate::serve::schedules::service::apply(state, &requester, p, true)
+            // The revision the executing plan compared with the reviewed
+            // material: the write lands on that record or conflicts.
+            let reviewed = fresh
+                .rows
+                .first()
+                .and_then(|r| r.get("revision"))
+                .and_then(serde_json::Value::as_u64);
+            crate::serve::schedules::service::apply(state, &requester, p, true, reviewed)
                 .await
                 .map(|_| (None, None))
         }
