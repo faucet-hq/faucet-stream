@@ -20,10 +20,12 @@ brew install faucet-hq/faucet-stream/faucet-cli
 (The formula is named after the `faucet-cli` package; it installs the `faucet`
 binary.)
 
-**Shell installer (macOS / Linux):**
+**Shell installer (macOS / Linux):** download it, then run it. (Piping `curl`
+into `sh` runs whatever arrives, including nothing: a download that fails before
+any byte arrives would hand `sh` an empty script and report success.)
 
 ```bash
-curl -LsSf https://github.com/faucet-hq/faucet-stream/releases/latest/download/faucet-cli-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/faucet-hq/faucet-stream/releases/latest/download/faucet-cli-installer.sh -o faucet-cli-installer.sh && sh faucet-cli-installer.sh
 ```
 
 **Direct download:** grab the archive for your platform from the latest
@@ -228,7 +230,14 @@ You can also depend on individual connector crates directly
 - A recent stable Rust toolchain (see the repo's `rust-toolchain.toml` for the
   current MSRV).
 - Some connectors link native libraries — the Kafka connectors build
-  `librdkafka` and need `cmake` and a C toolchain available at compile time.
+  `librdkafka` and need `cmake`, a C toolchain and the SASL, OpenSSL and curl
+  headers at compile time. On Debian / Ubuntu:
+  `sudo apt-get install libsasl2-dev libssl-dev libcurl4-openssl-dev cmake build-essential pkg-config`;
+  on Fedora: `sudo dnf install cyrus-sasl-devel openssl-devel libcurl-devel cmake gcc-c++ make pkgconf-pkg-config`;
+  on macOS: `brew install cmake cyrus-sasl openssl pkg-config`.
+- `cargo install` resolves `chrono-tz` from crates.io, so named-zone handling in
+  Arrow and ORC reads uses its tzdata tables, which can be older than the tables
+  of the release binaries and container images (those build a patched fork).
 - Building from source on Windows needs the MSVC build tools, CMake, Strawberry
   Perl and [NASM](https://www.nasm.us/) on `PATH` (the vendored OpenSSL and
   `aws-lc` assemble with it).
