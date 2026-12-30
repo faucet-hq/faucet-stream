@@ -6933,4 +6933,605 @@ mod tests {
         gone.run_id = "gone".into();
         assert!(!release_for_peer(&state, &gone).await);
     }
+
+    // ---- Round 3: failure paths of the claim, admission and finalize code ----
+
+    type Hist = crate::serve::history::HistoryError;
+
+    /// A memory-backed history whose claim, admission, start and finalize
+    /// answers are scripted per test.
+    #[derive(Default)]
+    struct Scripted {
+        inner: Option<crate::serve::history::memory::MemoryHistory>,
+        claim: Option<fn() -> Claim>,
+        admit: Option<fn() -> Result<crate::serve::history::AdmitOutcome, Hist>>,
+        start_owned: Option<fn() -> Result<bool, Hist>>,
+        start_shard: Option<fn() -> Result<bool, Hist>>,
+        stale_finalize: bool,
+        released_runs: std::sync::atomic::AtomicUsize,
+        released_shards: std::sync::atomic::AtomicUsize,
+        shard_outcomes: std::sync::Mutex<Vec<ShardOutcome>>,
+    }
+
+    impl Scripted {
+        fn new() -> Self {
+            Scripted {
+                inner: Some(crate::serve::history::memory::MemoryHistory::new(
+                    Duration::from_secs(60),
+                )),
+                ..Default::default()
+            }
+        }
+        fn mem(&self) -> &crate::serve::history::memory::MemoryHistory {
+            self.inner.as_ref().unwrap()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::serve::history::RunHistory for Scripted {
+        async fn claim_idempotency(
+            &self,
+            key: &str,
+            fingerprint: &str,
+            run_id: &str,
+            window: Duration,
+        ) -> Result<Claim, Hist> {
+            self.mem()
+                .claim_idempotency(key, fingerprint, run_id, window)
+                .await
+        }
+        async fn claim_idempotency_confirmed(
+            &self,
+            key: &str,
+            fingerprint: &str,
+            run_id: &str,
+            window: Duration,
+            policy: crate::serve::history::InDoubtPolicy,
+        ) -> Result<Claim, Hist> {
+            match self.claim {
+                Some(f) => Ok(f()),
+                None => {
+                    self.mem()
+                        .claim_idempotency_confirmed(key, fingerprint, run_id, window, policy)
+                        .await
+                }
+            }
+        }
+        async fn insert_new_confirming(
+            &self,
+            rec: &RunRecord,
+            idem_key: Option<&str>,
+        ) -> Result<crate::serve::history::AdmitOutcome, Hist> {
+            match self.admit {
+                Some(f) => f(),
+                None => self.mem().insert_new_confirming(rec, idem_key).await,
+            }
+        }
+        async fn upsert(&self, rec: &RunRecord) -> Result<(), Hist> {
+            self.mem().upsert(rec).await
+        }
+        async fn get(&self, id: &str) -> Result<Option<RunRecord>, Hist> {
+            self.mem().get(id).await
+        }
+        async fn list(
+            &self,
+            f: &crate::serve::history::ListFilter,
+        ) -> Result<crate::serve::history::ListPage, Hist> {
+            self.mem().list(f).await
+        }
+        async fn delete(&self, id: &str) -> Result<crate::serve::history::DeleteOutcome, Hist> {
+            self.mem().delete(id).await
+        }
+        async fn purge_expired(&self, retain_for: Duration) -> Result<usize, Hist> {
+            self.mem().purge_expired(retain_for).await
+        }
+        async fn recover_orphans(&self) -> Result<usize, Hist> {
+            self.mem().recover_orphans().await
+        }
+        fn degraded(&self) -> bool {
+            false
+        }
+        async fn start_owned(&self, rec: &RunRecord) -> Result<bool, Hist> {
+            match self.start_owned {
+                Some(f) => f(),
+                None => self.mem().upsert(rec).await.map(|_| true),
+            }
+        }
+        async fn start_shard(
+            &self,
+            _run_id: &str,
+            _shard_id: &str,
+            _fence: Fence<'_>,
+        ) -> Result<bool, Hist> {
+            match self.start_shard {
+                Some(f) => f(),
+                None => Ok(true),
+            }
+        }
+        async fn finalize_owned(&self, rec: &RunRecord) -> Result<bool, Hist> {
+            if self.stale_finalize {
+                return Ok(false);
+            }
+            self.mem().upsert(rec).await.map(|_| true)
+        }
+        async fn finalize_shard(
+            &self,
+            _run_id: &str,
+            _shard_id: &str,
+            outcome: ShardOutcome,
+            _fence: Fence<'_>,
+        ) -> Result<bool, Hist> {
+            if self.stale_finalize {
+                return Ok(false);
+            }
+            self.shard_outcomes.lock().unwrap().push(outcome);
+            Ok(true)
+        }
+        async fn release_owned(&self, rec: &RunRecord) -> Result<bool, Hist> {
+            self.released_runs
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut rec = rec.clone();
+            rec.status = RunStatus::Pending;
+            self.mem().upsert(&rec).await.map(|_| true)
+        }
+        async fn release_shard(
+            &self,
+            _run_id: &str,
+            _shard_id: &str,
+            _fence: Fence<'_>,
+        ) -> Result<bool, Hist> {
+            self.released_shards
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    fn scripted_state(clustered: bool, h: Scripted) -> (ServerState, std::sync::Arc<Scripted>) {
+        let mut config = crate::serve::test_support::test_config();
+        config.cluster.enabled = clustered;
+        let history = std::sync::Arc::new(h);
+        let state = ServerState::new(
+            &config,
+            None,
+            CancellationToken::new(),
+            history.clone(),
+            crate::serve::logs::LogHub::new(),
+            None,
+            #[cfg(feature = "triggers")]
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        (state, history)
+    }
+
+    const CSV_YAML: &str = "version: 1\npipeline:\n  source: { type: csv, config: { path: x.csv } }\n  sink: { type: jsonl, config: { path: out.jsonl } }\n";
+
+    fn submit_request(key: Option<&str>) -> SubmitRequest {
+        serde_json::from_value(serde_json::json!({
+            "config": CSV_YAML,
+            "idempotency_key": key,
+        }))
+        .unwrap()
+    }
+
+    fn running_rec(id: &str) -> RunRecord {
+        let mut rec = RunRecord::queued(id.into(), None, BTreeMap::new(), None, Utc::now());
+        rec.status = RunStatus::Running;
+        rec.claim = Some(ClaimToken::mint());
+        rec
+    }
+
+    #[test]
+    fn every_pending_write_names_its_lease() {
+        let rec = running_rec("r1");
+        let claim = rec.claim.clone();
+        let run = PendingFinalize::Run {
+            rec: Box::new(rec.clone()),
+            reason: "x",
+            failures: 0,
+        };
+        let k = run.lease_key().unwrap();
+        assert_eq!((k.key.as_str(), k.claim.clone()), ("r1", claim.clone()));
+        let status = PendingFinalize::Status {
+            run_id: "r2".into(),
+            status: RunStatus::Failed,
+            finished_at: Utc::now(),
+            error: None,
+            reason: "x",
+            refusals: 0,
+            retry_at: None,
+            claim: claim.clone(),
+        };
+        let k = status.lease_key().unwrap();
+        assert_eq!((k.key.as_str(), k.claim.clone()), ("r2", claim.clone()));
+        let unclaimed = PendingFinalize::Status {
+            run_id: "r2".into(),
+            status: RunStatus::Failed,
+            finished_at: Utc::now(),
+            error: None,
+            reason: "x",
+            refusals: 0,
+            retry_at: None,
+            claim: None,
+        };
+        assert!(unclaimed.lease_key().is_none());
+        let mut bare = rec.clone();
+        bare.claim = None;
+        assert!(
+            PendingFinalize::ReleaseRun {
+                rec: Box::new(bare.clone())
+            }
+            .lease_key()
+            .is_none()
+        );
+        assert!(
+            PendingFinalize::Run {
+                rec: Box::new(bare),
+                reason: "x",
+                failures: 0
+            }
+            .lease_key()
+            .is_none()
+        );
+        let tok = ClaimToken::mint();
+        let shard_key = crate::serve::registry::shard_key("r3", "4");
+        for p in [
+            PendingFinalize::Shard {
+                run_id: "r3".into(),
+                shard_id: "4".into(),
+                outcome: ShardOutcome::Failed,
+                claim: tok.clone(),
+            },
+            PendingFinalize::ReleaseShard {
+                run_id: "r3".into(),
+                shard_id: "4".into(),
+                claim: tok.clone(),
+            },
+        ] {
+            let k = p.lease_key().unwrap();
+            assert_eq!(k.key, shard_key);
+            assert_eq!(k.claim, Some(tok.clone()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_is_logged_with_its_fence_state() {
+        let _log = log_everything();
+        let state = crate::serve::test_support::test_state();
+        let r = start_claimed(&state, &CancellationToken::new(), "run", || async {
+            Err(Hist::Backend("corrupt".into()))
+        })
+        .await;
+        assert!(matches!(r, StartOutcome::Refused));
+    }
+
+    #[tokio::test]
+    async fn a_claimed_row_without_a_claim_token_is_not_run() {
+        let _log = log_everything();
+        let (state, history) = scripted_state(true, Scripted::new());
+        let mut rec = running_rec("nc");
+        rec.claim = None;
+        state.history().upsert(&rec).await.unwrap();
+        resume_claimed(state.clone(), rec, None);
+        assert_eq!(state.registry().in_flight(), 0, "never marked running");
+        let now = state.history().get("nc").await.unwrap().unwrap();
+        assert_eq!(now.status, RunStatus::Running, "left untouched");
+        assert_eq!(
+            history
+                .released_runs
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_pause_ends_at_the_run_timeout_or_the_reload_bound() {
+        let (state, _h) = scripted_state(true, Scripted::new());
+        let mut rec = running_rec("p1");
+        rec.timeout_secs = Some(7);
+        let cancel = CancellationToken::new();
+        let now = tokio::time::Instant::now();
+        let r = retry_pause(
+            &state,
+            &rec,
+            &cancel,
+            Some(now),
+            now + Duration::from_secs(100),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(matches!(r, Err(Terminal::Timeout { secs: 7, .. })));
+        let r = retry_pause(
+            &state,
+            &rec,
+            &cancel,
+            None,
+            now + Duration::from_secs(1),
+            Duration::from_secs(10),
+        )
+        .await;
+        match r {
+            Err(Terminal::HandBack { reason }) => assert!(reason.contains("handed back")),
+            other => panic!("unexpected {:?}", other.err().map(|_| ())),
+        }
+    }
+
+    /// A clustered replica whose default config is not the run's hands the
+    /// run back instead of waiting in place.
+    #[tokio::test]
+    async fn a_default_config_mismatch_hands_a_claimed_run_back() {
+        let (state, _h) = scripted_state(true, Scripted::new());
+        let mut rec = running_rec("dc");
+        rec.default_base_digest = Some("feedfacefeedface".into());
+        let bound = tokio::time::Instant::now() + Duration::from_secs(600);
+        let r = reload_with_retry(
+            &state,
+            &rec,
+            CSV_YAML,
+            &CancellationToken::new(),
+            None,
+            bound,
+        )
+        .await;
+        match r {
+            Err(Terminal::HandBack { reason }) => {
+                assert!(reason.contains("default config does not match"), "{reason}");
+                assert!(reason.contains(crate::runtime::server::DEFAULT_CONFIG_CHANGED));
+            }
+            other => panic!("unexpected {:?}", other.err().map(|_| ())),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_claimed_run_is_handed_back_or_finalized() {
+        let (state, history) = scripted_state(true, Scripted::new());
+        let rec = running_rec("sc");
+        state.history().upsert(&rec).await.unwrap();
+        stop_claimed(&state, &rec, Terminal::hand_back("late".into())).await;
+        assert_eq!(
+            history
+                .released_runs
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let now = state.history().get("sc").await.unwrap().unwrap();
+        assert_eq!(now.status, RunStatus::Pending);
+        // Any other stop ends the run instead.
+        stop_claimed(&state, &rec, Terminal::cancelled()).await;
+        let now = state.history().get("sc").await.unwrap().unwrap();
+        assert_eq!(now.status, RunStatus::Cancelled);
+        assert_eq!(
+            history
+                .released_runs
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a cancel is not released"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finalize_a_peer_already_made_is_discarded() {
+        let mut s = Scripted::new();
+        s.stale_finalize = true;
+        let (state, history) = scripted_state(true, s);
+        let mut rec = running_rec("fs");
+        state.history().upsert(&rec).await.unwrap();
+        rec.status = RunStatus::Completed;
+        finalize_owned(&state, &rec, "done").await.unwrap();
+        let stored = state.history().get("fs").await.unwrap().unwrap();
+        assert_eq!(
+            stored.status,
+            RunStatus::Running,
+            "the stale write was dropped"
+        );
+        write_pending(
+            &state,
+            &PendingFinalize::Shard {
+                run_id: "fs".into(),
+                shard_id: "0".into(),
+                outcome: ShardOutcome::Failed,
+                claim: ClaimToken::mint(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(history.shard_outcomes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_admission_the_history_answers_oddly_is_refused() {
+        use crate::serve::history::AdmitOutcome;
+        for clustered in [false, true] {
+            let mut s = Scripted::new();
+            s.admit = Some(|| Ok(AdmitOutcome::Exists));
+            let (state, _h) = scripted_state(clustered, s);
+            let err = submit(state.clone(), submit_request(None), admin_actor())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, ServeError::Internal(m) if m.contains("already recorded")),
+                "{clustered}: {err:?}"
+            );
+
+            let mut s = Scripted::new();
+            s.admit = Some(|| Ok(AdmitOutcome::ClaimLost));
+            let (state, _h) = scripted_state(clustered, s);
+            let err = submit(state.clone(), submit_request(None), admin_actor())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ServeError::IdempotencyInDoubt { .. }),
+                "{clustered}: {err:?}"
+            );
+
+            let mut s = Scripted::new();
+            s.admit = Some(|| Err(Hist::Backend("write refused".into())));
+            let (state, _h) = scripted_state(clustered, s);
+            let err = submit(state.clone(), submit_request(None), admin_actor())
+                .await
+                .unwrap_err();
+            assert!(
+                !matches!(err, ServeError::Internal(ref m) if m.contains("already recorded")),
+                "{clustered}: {err:?}"
+            );
+            assert_eq!(state.registry().queued(), 0, "the reservation is released");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idempotency_claim_in_doubt_or_removed_is_answered_not_run() {
+        let mut s = Scripted::new();
+        s.claim = Some(|| Claim::InDoubt("other".into()));
+        let (state, _h) = scripted_state(false, s);
+        let err = submit(state.clone(), submit_request(Some("k")), admin_actor())
+            .await
+            .unwrap_err();
+        match err {
+            ServeError::IdempotencyInDoubt { retry_after_secs } => {
+                assert_eq!(retry_after_secs, IDEM_RETRY_AFTER_SECS)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut s = Scripted::new();
+        s.claim = Some(|| Claim::RunRemoved("other".into()));
+        let (state, _h) = scripted_state(false, s);
+        let err = submit(state.clone(), submit_request(Some("k")), admin_actor())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ServeError::NotFoundBecause(m) if m.contains("removed by retention")),
+            "{err:?}"
+        );
+        assert_eq!(state.registry().queued(), 0);
+    }
+
+    async fn eventually_async<F: std::future::Future<Output = bool>>(mut f: impl FnMut() -> F) {
+        for _ in 0..200 {
+            if f().await {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("condition never held");
+    }
+
+    fn claimed_shard(run: &RunRecord) -> ClaimedShard {
+        ClaimedShard {
+            run_id: run.run_id.clone(),
+            shard_id: "0".into(),
+            descriptor: serde_json::json!({}),
+            run: run.clone(),
+            claim: ClaimToken::mint(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shard_that_cannot_be_reloaded_here_is_handed_back() {
+        let (state, history) = scripted_state(true, Scripted::new());
+        let mut run = running_rec("sh");
+        run.config_body = Some(CSV_YAML.into());
+        run.default_base_digest = Some("feedfacefeedface".into());
+        resume_claimed_shard(state.clone(), claimed_shard(&run), None);
+        eventually_async(|| async {
+            history
+                .released_shards
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 1
+        })
+        .await;
+        assert!(history.shard_outcomes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_shard_cancelled_while_it_reloads_is_finalized_cancelled() {
+        let (state, history) = scripted_state(true, Scripted::new());
+        let mut run = running_rec("sx");
+        run.config_body = Some(CSV_YAML.into());
+        resume_claimed_shard(state.clone(), claimed_shard(&run), None);
+        // The task has not run yet: the cancel lands before its reload ends.
+        assert_eq!(state.registry().cancel_run_shards("sx"), 1);
+        eventually_async(|| async { history.shard_outcomes.lock().unwrap().len() == 1 }).await;
+        assert!(matches!(
+            history.shard_outcomes.lock().unwrap()[0],
+            ShardOutcome::Cancelled
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_shard_cancelled_while_it_waits_for_a_permit_is_finalized_cancelled() {
+        let (state, history) = scripted_state(true, Scripted::new());
+        let mut run = running_rec("sp");
+        run.config_body = Some(CSV_YAML.into());
+        let slots = crate::serve::test_support::test_config().max_concurrent_runs as u32;
+        let held = state
+            .semaphore()
+            .clone()
+            .acquire_many_owned(slots)
+            .await
+            .unwrap();
+        resume_claimed_shard(state.clone(), claimed_shard(&run), None);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state.registry().cancel_run_shards("sp"), 1);
+        drop(held);
+        eventually_async(|| async { history.shard_outcomes.lock().unwrap().len() == 1 }).await;
+        assert!(matches!(
+            history.shard_outcomes.lock().unwrap()[0],
+            ShardOutcome::Cancelled
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_shard_start_that_is_lost_or_refused_never_runs() {
+        // Lost: a peer holds the row, nothing is written here.
+        let mut s = Scripted::new();
+        s.start_shard = Some(|| Ok(false));
+        let (state, history) = scripted_state(true, s);
+        let mut run = running_rec("sl");
+        run.config_body = Some(CSV_YAML.into());
+        resume_claimed_shard(state.clone(), claimed_shard(&run), None);
+        eventually_async(|| async { state.registry().in_flight() == 0 }).await;
+        assert_eq!(
+            history
+                .released_shards
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(history.shard_outcomes.lock().unwrap().is_empty());
+        // Refused: the claim is handed back.
+        let mut s = Scripted::new();
+        s.start_shard = Some(|| Err(Hist::Backend("corrupt".into())));
+        let (state, history) = scripted_state(true, s);
+        resume_claimed_shard(state.clone(), claimed_shard(&run), None);
+        eventually_async(|| async {
+            history
+                .released_shards
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 1
+        })
+        .await;
+        assert!(history.shard_outcomes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_start_is_refused_is_handed_back_not_executed() {
+        let mut s = Scripted::new();
+        s.start_owned = Some(|| Err(Hist::Backend("corrupt".into())));
+        let (state, history) = scripted_state(true, s);
+        let mut rec = running_rec("ro");
+        rec.status = RunStatus::Pending;
+        rec.config_body = Some(CSV_YAML.into());
+        state.history().upsert(&rec).await.unwrap();
+        resume_claimed_run(state.clone(), rec);
+        eventually_async(|| async {
+            history
+                .released_runs
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 1
+        })
+        .await;
+        let now = state.history().get("ro").await.unwrap().unwrap();
+        assert_eq!(now.status, RunStatus::Pending);
+        eventually_async(|| async { state.registry().in_flight() == 0 }).await;
+    }
 }
