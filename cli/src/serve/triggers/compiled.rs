@@ -140,9 +140,16 @@ impl CompiledTriggers {
                 TriggerKind::ObjectArrival {
                     poll_interval_secs,
                     poll_timeout_secs,
+                    max_objects_per_poll,
                     store,
                     ..
                 } => {
+                    if *max_objects_per_poll == Some(0) {
+                        return Err(format!(
+                            "triggers: '{}' max_objects_per_poll must be >= 1",
+                            t.name
+                        ));
+                    }
                     if *poll_interval_secs == 0 {
                         return Err(format!(
                             "triggers: '{}' poll_interval_secs must be >= 1",

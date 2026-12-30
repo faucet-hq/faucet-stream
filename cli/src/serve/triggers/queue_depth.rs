@@ -166,7 +166,8 @@ impl QueueDepthWatcher {
                 Ok(()) => return Ok(()),
                 Err(e) if std::time::Instant::now() + pause < deadline => {
                     tracing::debug!(trigger = %self.name, edge, error = %e, "confirming a queue crossing failed; retrying");
-                    #[allow(clippy::disallowed_methods)] // a bounded retry pause between history writes
+                    #[allow(clippy::disallowed_methods)]
+                    // a bounded retry pause between history writes
                     tokio::time::sleep(pause).await;
                     pause = (pause * 2).min(Duration::from_secs(5));
                 }

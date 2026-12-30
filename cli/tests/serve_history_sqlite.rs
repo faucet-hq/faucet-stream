@@ -3649,7 +3649,11 @@ async fn a_confirmed_crossing_is_settled_and_cannot_be_retracted() {
     // Confirming an ordinal that is not the latest does nothing.
     s.trigger_edge_confirm("q", first + 5).await.unwrap();
     s.trigger_edge_rearm("q").await.unwrap();
-    let second = s.trigger_edge_rise("q").await.unwrap().expect("rises again");
+    let second = s
+        .trigger_edge_rise("q")
+        .await
+        .unwrap()
+        .expect("rises again");
     assert_eq!(second, first + 1);
     assert_eq!(s.trigger_edge_pending("q").await.unwrap(), Some(second));
     // An unconfirmed rise can still be retracted.

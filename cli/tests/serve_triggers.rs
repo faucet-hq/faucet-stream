@@ -450,6 +450,68 @@ async fn object_arrival_cursor_survives_a_restart() {
     );
 }
 
+/// #1168 CORE-R22 / CORE-R21: a backlog larger than `max_objects_per_poll`
+/// fires over successive polls, oldest first and never more than the cap at a
+/// time, and every object fires once (distinct keys by ETag).
+#[cfg(feature = "triggers-object-store")]
+#[tokio::test]
+async fn object_arrival_drains_a_backlog_in_bounded_polls() {
+    use faucet_cli::serve::triggers::object_arrival::ObjectArrivalWatcher;
+    use faucet_cli::serve::triggers::spec::{ArrivalMode, StartAt};
+    use faucet_cli::serve::triggers::watcher::Watcher;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as OPath;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("in.csv");
+    std::fs::write(&csv, "a\n1\n").unwrap();
+    let out = dir.path().join("out.jsonl");
+    let inline = inline_pipeline(csv.to_str().unwrap(), out.to_str().unwrap());
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(&format!(
+        "version: 1\ntriggers:\n  - name: drop\n    type: object_arrival\n    max_objects_per_poll: 2\n    store: {{ type: s3, bucket: b }}\n    config: {}\n",
+        serde_json::to_string(&inline).unwrap()
+    ))
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = build_state(&compiled);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for i in 0..5 {
+        store
+            .put(
+                &OPath::from(format!("incoming/{i}.json")),
+                format!("{{\"n\":{i}}}").into_bytes().into(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut w = ObjectArrivalWatcher::new(
+        Arc::new(compiled.triggers[0].clone()),
+        store.clone(),
+        "b".into(),
+        None,
+        ArrivalMode::PerObject,
+        Duration::from_secs(30),
+        StartAt::Beginning,
+        chrono::Utc::now(),
+    )
+    .with_max_objects(Some(2));
+    for expected in [2usize, 4, 5] {
+        assert!(w.poll(&state).await.unwrap(), "a poll fires the next objects");
+        wait_for_runs(&state, expected).await;
+    }
+    assert!(!w.poll(&state).await.unwrap(), "the backlog is drained");
+    let page = state
+        .history()
+        .list(&ListFilter {
+            limit: 1_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.runs.len(), 5, "each object fired exactly once");
+}
+
 /// An object store whose listing yields one entry per `delay`, or never
 /// yields at all (`stall`): a large prefix vs. a hung request.
 #[cfg(feature = "triggers-object-store")]

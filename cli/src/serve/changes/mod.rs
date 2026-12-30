@@ -3378,9 +3378,14 @@ mod tests {
         .await
         .unwrap();
         let c = get(&a, &created.id).await.unwrap();
-        finish_refused(&a, &actor("alice"), c, ServeError::Unavailable("down".into()))
-            .await
-            .unwrap();
+        finish_refused(
+            &a,
+            &actor("alice"),
+            c,
+            ServeError::Unavailable("down".into()),
+        )
+        .await
+        .unwrap();
         let mut c = get(&a, &created.id).await.unwrap();
         assert!(c.deferred);
         c.status = ChangeStatus::Approved;
