@@ -89,6 +89,16 @@ class TestModuleLinesTests(unittest.TestCase):
         ])
         self.assertEqual(ic.test_module_lines(src), {5, 6, 7, 8, 9, 11, 12, 13})
 
+    def test_attributes_after_cfg_test_do_not_hide_the_module(self):
+        src = "\n".join([
+            "#[cfg(test)]",                       # 1
+            "#[allow(clippy::disallowed_methods)] // reason",  # 2
+            "mod tests {",                        # 3
+            "    fn t() {}",                      # 4
+            "}",                                  # 5
+        ])
+        self.assertEqual(ic.test_module_lines(src), {1, 2, 3, 4, 5})
+
     def test_cfg_test_on_a_function_is_not_a_module(self):
         self.assertEqual(ic.test_module_lines("#[cfg(test)]\nfn helper() {}\n"), set())
 

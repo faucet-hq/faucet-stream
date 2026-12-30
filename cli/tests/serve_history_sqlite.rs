@@ -4288,3 +4288,165 @@ mod catalog_timeline {
         assert_eq!(versions, [1, 2]);
     }
 }
+
+fn catalog_obs(
+    uri: &str,
+    role: faucet_cli::serve::history::catalog::DatasetRole,
+    schema: Option<serde_json::Value>,
+) -> faucet_cli::serve::history::catalog::DatasetObservation {
+    faucet_cli::serve::history::catalog::DatasetObservation {
+        uri: uri.into(),
+        kind: "csv".into(),
+        role,
+        schema,
+        records: 1,
+    }
+}
+
+fn catalog_update(
+    pipeline: &str,
+    run: &str,
+    sink_schema: Option<serde_json::Value>,
+    facet: Option<serde_json::Value>,
+) -> faucet_cli::serve::history::catalog::CatalogUpdate {
+    use faucet_cli::serve::history::catalog::{CatalogUpdate, DatasetRole};
+    CatalogUpdate {
+        run_id: run.into(),
+        pipeline: pipeline.into(),
+        row: "default".into(),
+        recorded_at: Utc::now(),
+        sources: vec![catalog_obs("csv://src", DatasetRole::Source, None)],
+        sink: catalog_obs("csv://dst", DatasetRole::Sink, sink_schema),
+        column_lineage: facet,
+    }
+}
+
+fn big_facet(bytes: usize) -> serde_json::Value {
+    serde_json::json!({"fields": {"x": ["x"]}, "pad": "p".repeat(bytes)})
+}
+
+/// R231: two writers whose facets together pass the edge budget evict the
+/// older writer (named, counted); a facet over the budget on its own is stored
+/// opaque and flagged.
+#[tokio::test]
+async fn an_edge_over_its_writer_budget_evicts_or_stores_the_facet_opaque() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "edge-budget.db").await;
+    s.catalog_record(&catalog_update(
+        "pa",
+        "r1",
+        None,
+        Some(big_facet(150 * 1024)),
+    ))
+    .await
+    .unwrap();
+    s.catalog_record(&catalog_update(
+        "pb",
+        "r2",
+        None,
+        Some(big_facet(150 * 1024)),
+    ))
+    .await
+    .unwrap();
+    let full = s.catalog_lineage_full(None, 5).await.unwrap();
+    assert_eq!(full.edges.len(), 1);
+    let edge = &full.edges[0];
+    assert_eq!(edge.writers_evicted, 1, "{edge:?}");
+    assert_eq!(edge.writers.len(), 1);
+    assert_eq!(edge.writers[0].pipeline, "pb", "the writer just updated stays");
+    assert_eq!(edge.evicted_writers.len(), 1);
+    assert_eq!(edge.evicted_writers[0].pipeline, "pa");
+
+    s.catalog_record(&catalog_update(
+        "pc",
+        "r3",
+        None,
+        Some(big_facet(300 * 1024)),
+    ))
+    .await
+    .unwrap();
+    let full = s.catalog_lineage_full(None, 5).await.unwrap();
+    let w = full.edges[0]
+        .writers
+        .iter()
+        .find(|w| w.pipeline == "pc")
+        .expect("the writer just updated is kept");
+    assert!(w.facet_oversize, "{w:?}");
+    assert!(w.column_lineage.is_none());
+}
+
+/// R553: a re-recorded schema that hashes differently but diffs to nothing
+/// mints a version (the stored hash moves) without a visible diff.
+#[tokio::test]
+async fn a_schema_that_changes_only_its_hash_mints_a_version_with_no_diff() {
+    use faucet_cli::serve::history::catalog::dataset_id;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "no-diff.db").await;
+    let first = serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}});
+    let second = serde_json::json!({
+        "type": "object", "title": "same columns", "properties": {"a": {"type": "integer"}}
+    });
+    s.catalog_record(&catalog_update("p", "r1", Some(first), None))
+        .await
+        .unwrap();
+    s.catalog_record(&catalog_update("p", "r2", Some(second), None))
+        .await
+        .unwrap();
+    let ds = s
+        .catalog_get_dataset(&dataset_id("csv://dst"))
+        .await
+        .unwrap()
+        .expect("dataset recorded");
+    assert_eq!(ds.dataset.schema_versions, 2);
+    assert!(
+        ds.schema_timeline.iter().all(|v| v.diff.is_none()),
+        "no version carries a diff: {:?}",
+        ds.schema_timeline
+    );
+}
+
+/// A backend that implements none of the catalog reads answers the full
+/// lineage read through the trait defaults: an empty report.
+#[tokio::test]
+async fn the_default_full_lineage_read_is_the_default_report() {
+    use faucet_cli::serve::history::{
+        Claim, DeleteOutcome, HistoryError, ListFilter, ListPage, RunHistory,
+    };
+    struct Bare;
+    #[async_trait::async_trait]
+    impl RunHistory for Bare {
+        async fn claim_idempotency(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Duration,
+        ) -> Result<Claim, HistoryError> {
+            unreachable!()
+        }
+        async fn upsert(&self, _: &RunRecord) -> Result<(), HistoryError> {
+            unreachable!()
+        }
+        async fn get(&self, _: &str) -> Result<Option<RunRecord>, HistoryError> {
+            unreachable!()
+        }
+        async fn list(&self, _: &ListFilter) -> Result<ListPage, HistoryError> {
+            unreachable!()
+        }
+        async fn delete(&self, _: &str) -> Result<DeleteOutcome, HistoryError> {
+            unreachable!()
+        }
+        async fn purge_expired(&self, _: Duration) -> Result<usize, HistoryError> {
+            unreachable!()
+        }
+        async fn recover_orphans(&self) -> Result<usize, HistoryError> {
+            unreachable!()
+        }
+        fn degraded(&self) -> bool {
+            false
+        }
+    }
+    let report = Bare.catalog_lineage_full(None, 3).await.unwrap();
+    assert!(report.edges.is_empty());
+    assert_eq!(report.skipped, 0);
+}

@@ -77,7 +77,9 @@ def test_module_lines(source: str) -> set[int]:
     while i < len(lines):
         if TEST_ATTR.match(lines[i]):
             j = i + 1
-            while j < len(lines) and not lines[j].strip():
+            while j < len(lines) and (
+                not lines[j].strip() or re.match(r"^\s*#\[", lines[j])
+            ):
                 j += 1
             if j < len(lines) and re.match(r"^\s*(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{", lines[j]):
                 end = _block_end(lines, j)
