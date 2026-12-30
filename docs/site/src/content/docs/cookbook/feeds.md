@@ -336,13 +336,19 @@ accepting events. **Resume** clears a pause, a stall and the failure counts.
 the flush policy. A delivery with `paused: true` in its definition is resumed
 by changing the definition.
 
-Cancelling a delivery's run pauses the delivery, so the run is not submitted
-again at once.
+Cancelling a delivery's run does not pause the delivery: pausing is the explicit
+pause action. A cancelled run keeps what it already delivered (the status shows
+"delivered N of M"), and the next run starts at the delivery's position. A server
+shutdown cancels runs the same way, so a restart never pauses a delivery.
 
 ### Replay
 
-Delivered events stay in the feed for `retention.max_age` (default 7 days). A
-replay moves a delivery back so they are delivered again:
+Events stay in the feed for `retention.max_age` (default 7 days) **from the time
+the feed received them**, and an event is trimmed only below every delivery's
+position. A delivery that was far behind can therefore find the oldest part of
+its backlog already outside the replay window once it has caught up. A replay
+moves a delivery back so retained events are delivered again; replaying to the
+delivery's current position changes nothing:
 
 ```bash
 curl -sX POST localhost:8080/v1/feeds/orders/deliveries/archive/replay \
@@ -395,8 +401,8 @@ store; the events in the old one are not delivered. See the
 
 A feed keeps two promises, and neither drops data silently:
 
-- **Delivered events** stay replayable for `retention.max_age`, then are
-  trimmed. Trimming never reaches an event some delivery has not read. A feed
+- **Delivered events** stay replayable until `retention.max_age` after the feed
+  received them, then are trimmed. Trimming never reaches an event some delivery has not read. A feed
   with no delivery keeps events for `max_age` only.
 - **Undelivered events** are kept until they are delivered. If they reach
   `retention.undelivered.max_age` (default 30 days) or `max_bytes` (default

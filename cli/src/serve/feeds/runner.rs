@@ -575,17 +575,23 @@ async fn claim_step(
     let calls = store_calls();
     let cursor = w.dh.cursor;
     if bytes_only {
-        let fits = w
+        // The byte threshold alone started this claim: ask the store whether
+        // the pending events really hold that many bytes, reading at most as
+        // many size rows as the count threshold would flush on (#1168,
+        // CORE-R23). An unknown answer claims.
+        let max_rows = w.delivery.flush.max_events.min(100_000);
+        let reached = w
             .store
-            .bound(
+            .reaches_bytes(
                 &calls,
                 &w.feed.uid,
                 cursor,
-                BatchLimits::new(u64::MAX, w.delivery.flush.max_bytes.bytes()),
+                w.delivery.flush.max_bytes.bytes(),
+                max_rows,
             )
             .await
             .ok()?;
-        if fits >= w.head.end() {
+        if reached == Some(false) {
             return Some(fresh);
         }
     }

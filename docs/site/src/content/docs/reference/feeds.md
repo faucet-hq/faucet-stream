@@ -98,7 +98,7 @@ retried by its sender.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `max_age` | duration | `7d` | How long a delivered event stays replayable. |
+| `max_age` | duration | `7d` | How long an event stays replayable, counted from when the feed received it. Trimmed only below every delivery's position. |
 | `undelivered.max_age` | duration | `30d` | Oldest undelivered event. Past it the feed refuses new events. |
 | `undelivered.max_bytes` | size | `50GiB` | Most undelivered bytes. Past it the feed refuses new events. |
 | `warn_at` | list of fractions | `[0.5, 0.8]` | Ascending fractions (between 0 and 1) of the undelivered limits at which `feed_near_full` is sent. |
@@ -275,7 +275,7 @@ on the change request when the server gates the change.
 | `POST` | `/v1/feeds/{name}/deliveries/{delivery}/resume` | `FeedWrite` | `feed.resume` |
 | `POST` | `/v1/feeds/{name}/deliveries/{delivery}/deliver-now` | `FeedWrite` | `feed.deliver_now` |
 | `POST` | `/v1/feeds/{name}/deliveries/{delivery}/replay` (`{"seq"}` or `{"time"}`) | `FeedAdmin` | `feed.replay` |
-| `POST` | `/v1/feeds/{name}/deliveries/{delivery}/skip` (`{"reason", "to"?}`) | `FeedAdmin` | `feed.skip` |
+| `POST` | `/v1/feeds/{name}/deliveries/{delivery}/skip` (`{"reason", "from"?, "to"?}`; send `from`, the position you read, so a retry cannot skip a second event: it answers `409` when the delivery moved, or the original result when the same skip already ran; without `from` the skip is relative to the position, is deprecated and answers with a `Warning` header) | `FeedAdmin` | `feed.skip` |
 | `POST` | `/v1/feeds/{name}/deliveries/{delivery}/recover` | `FeedAdmin` | `feed.recover` |
 | `GET` | `/v1/feeds/{name}/tokens` | `FeedRead` | `feed.token_list` |
 | `POST` | `/v1/feeds/{name}/tokens` (`{"name", "expires_at"?}`) | `FeedWrite` | `feed.token_create` |

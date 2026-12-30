@@ -4732,3 +4732,362 @@ async fn maintenance_held_by_another_server_is_left_to_it() {
         runner::Maintained::NotOwner
     );
 }
+
+/// Make the state a crashed scheduler leaves behind for a range
+/// `from..to`: a store claim held by this server, a run record that ended
+/// as `status` and a status document naming both. Returns the claim id.
+#[allow(clippy::too_many_arguments)] // one per fact of the state it builds
+async fn left_by_a_run(
+    srv: &Srv,
+    feed: &str,
+    delivery: &str,
+    from: u64,
+    to: u64,
+    committed_to: u64,
+    status: faucet_cli::serve::history::RunStatus,
+    run_id: &str,
+) -> String {
+    use faucet_cli::serve::history::RunRecord;
+    let rt = srv.state.feeds();
+    let found = service::find(&srv.state, None, feed).await.unwrap();
+    let dref = found.feed.delivery(delivery).unwrap().clone();
+    let (store, _) = srv.store(feed).await;
+    let calls = store_calls();
+    let claim = store
+        .claim(
+            &calls,
+            &dref.uid,
+            Seq(from),
+            Seq(to),
+            rt.owner(),
+            runner::CLAIM_TTL,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    if committed_to > from {
+        let holder = store.attach(&calls, &claim.id).await.unwrap();
+        store
+            .commit(&calls, &holder, Seq(from), Seq(committed_to))
+            .await
+            .unwrap();
+    }
+    let mut rec = RunRecord::queued(
+        run_id.into(),
+        Some("feed delivery".into()),
+        Default::default(),
+        None,
+        chrono::Utc::now(),
+    );
+    rec.status = status;
+    rec.finished_at = Some(chrono::Utc::now());
+    rec.error = Some("the run ended".into());
+    srv.state.history().upsert(&rec).await.unwrap();
+    let claim_id = claim.id.as_str().to_string();
+    let live = status::LiveClaim {
+        id: claim_id.clone(),
+        from,
+        to,
+        run_id: Some(run_id.into()),
+        claimed_at: chrono::Utc::now(),
+        blocking: false,
+        no: 0,
+        epoch: claim.epoch.0,
+        progressed_to: None,
+    };
+    status::update(
+        &*srv.state.history(),
+        found.feed.uid.as_str(),
+        dref.uid.id(),
+        |s| {
+            s.adopt_claim(live.clone());
+            true
+        },
+    )
+    .await
+    .unwrap();
+    claim_id
+}
+
+/// #1168 R387: a run that fails or is cancelled after part of its range was
+/// committed is not reported as delivered, a cancel never pauses the
+/// delivery, and a run whose cursor reached the end of its range is
+/// delivered whatever the run record says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partial_progress_is_recorded_and_a_cancel_never_pauses() {
+    use faucet_cli::serve::history::RunStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut srv = Srv::start(root, &[]).await;
+    srv.state.feeds().stop_scheduling();
+    register(&srv.state, "orders_lake", &root.join("state")).await;
+    let out = root.join("lake.jsonl");
+    service::create(
+        &srv.state,
+        &admin(),
+        None,
+        feed_spec(
+            "orders",
+            json!([{
+                "name": "lake",
+                "template": {"id": "orders_lake", "params": {"out": out.display().to_string()}},
+                "flush": {"max_events": 100000, "max_age": "30d", "min_interval": "0s"}
+            }]),
+        ),
+    )
+    .await
+    .unwrap();
+    srv.append("orders", 1..=12).await;
+    let start = srv.pos("orders", "lake").await.cursor;
+
+    // Cancelled after 3 of 6 events were committed: a partial, no pause.
+    left_by_a_run(
+        &srv,
+        "orders",
+        "lake",
+        start,
+        start + 6,
+        start + 3,
+        RunStatus::Cancelled,
+        "run-partial",
+    )
+    .await;
+    srv.tick().await;
+    let pos = srv.pos("orders", "lake").await;
+    assert_eq!(pos.cursor, start + 3);
+    let last = pos.status.last_run.clone().expect("the run is recorded");
+    assert_eq!(last.outcome, "partial", "{last:?}");
+    assert_eq!(last.progressed, 3);
+    assert!(
+        pos.status.paused.is_none(),
+        "a cancel never pauses a delivery"
+    );
+    assert_eq!(pos.status.consecutive_failures, 0);
+    assert!(pos.status.last_delivered_at.is_some());
+    assert!(
+        pos.status.claim.is_none() && !pos.claimed,
+        "the claim is released"
+    );
+
+    // Failed after 2 of 6 events were committed: not delivered, counted at
+    // the 4 events that remain.
+    let from = pos.cursor;
+    left_by_a_run(
+        &srv,
+        "orders",
+        "lake",
+        from,
+        from + 6,
+        from + 2,
+        RunStatus::Failed,
+        "run-failed",
+    )
+    .await;
+    srv.tick().await;
+    let pos = srv.pos("orders", "lake").await;
+    assert_eq!(pos.cursor, from + 2);
+    let last = pos.status.last_run.clone().unwrap();
+    assert_eq!(last.outcome, "failed", "{last:?}");
+    assert_eq!(last.progressed, 2);
+    assert_eq!(pos.status.consecutive_failures, 1);
+    assert_eq!(
+        pos.status.batch_events,
+        Some(2),
+        "halved from the 4 that remain"
+    );
+
+    // The cursor reached the end of the range, then the run is marked failed:
+    // delivered, and the failure never counts against the delivery.
+    let from = pos.cursor;
+    left_by_a_run(
+        &srv,
+        "orders",
+        "lake",
+        from,
+        from + 2,
+        from + 2,
+        RunStatus::Failed,
+        "run-late",
+    )
+    .await;
+    srv.tick().await;
+    let pos = srv.pos("orders", "lake").await;
+    assert_eq!(pos.cursor, from + 2);
+    assert_eq!(pos.status.last_run.as_ref().unwrap().outcome, "delivered");
+    assert_eq!(pos.status.consecutive_failures, 0);
+    assert_eq!(pos.status.health, Health::Ok);
+}
+
+/// #1168 R390 / CORE-R16: a replay to the delivery's own position is a
+/// no-op, and a skip carrying the position it read is safe to retry: the
+/// same request answers with its result, a delivery that moved is a
+/// conflict, and the status reset follows the store's epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skip_retries_with_from_are_idempotent_and_replay_to_the_position_is_a_no_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut srv = Srv::start(root, &[]).await;
+    srv.state.feeds().stop_scheduling();
+    register(&srv.state, "orders_lake", &root.join("state")).await;
+    let out = root.join("lake.jsonl");
+    service::create(
+        &srv.state,
+        &admin(),
+        None,
+        feed_spec("orders", json!([delivery("lake", "orders_lake", &out)])),
+    )
+    .await
+    .unwrap();
+    srv.append("orders", 1..=6).await;
+    let c = srv.pos("orders", "lake").await.cursor;
+
+    let first = service::skip(
+        &srv.state,
+        &admin(),
+        None,
+        "orders",
+        "lake",
+        Some(c),
+        None,
+        "bad event",
+    )
+    .await
+    .expect("skips one event");
+    assert_eq!((first.from, first.to), (c, c + 1));
+    // The same request again (a retry after a lost response).
+    let again = service::skip(
+        &srv.state,
+        &admin(),
+        None,
+        "orders",
+        "lake",
+        Some(c),
+        None,
+        "bad event",
+    )
+    .await
+    .expect("the retry answers with the original result");
+    assert_eq!((again.from, again.to), (c, c + 1));
+    assert_eq!(
+        srv.pos("orders", "lake").await.cursor,
+        c + 1,
+        "one event skipped, not two"
+    );
+    // A different skip from a position the delivery has left.
+    let err = service::skip(
+        &srv.state,
+        &admin(),
+        None,
+        "orders",
+        "lake",
+        Some(c),
+        Some(c + 3),
+        "other",
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ServeError::Conflict(_)), "{err:?}");
+    // The bare form still works (relative to the position).
+    let bare = service::skip(
+        &srv.state,
+        &admin(),
+        None,
+        "orders",
+        "lake",
+        None,
+        None,
+        "bare",
+    )
+    .await
+    .unwrap();
+    assert_eq!((bare.from, bare.to), (c + 1, c + 2));
+
+    // Replay to where the delivery already is: 200, nothing moves.
+    let here = srv.pos("orders", "lake").await;
+    let noop = service::replay(
+        &srv.state,
+        &admin(),
+        None,
+        "orders",
+        "lake",
+        service::Position::Seq(here.cursor),
+    )
+    .await
+    .expect("a replay to the current position is not an error");
+    assert_eq!((noop.from, noop.to), (here.cursor, here.cursor));
+    assert_eq!(srv.pos("orders", "lake").await.cursor, here.cursor);
+
+    // The move noted its epoch in the status.
+    let found = service::find(&srv.state, None, "orders").await.unwrap();
+    let dref = found.feed.delivery("lake").unwrap().clone();
+    let doc = status::read(
+        &*srv.state.history(),
+        found.feed.uid.as_str(),
+        dref.uid.id(),
+    )
+    .await
+    .unwrap();
+    assert!(doc.seen_epoch.is_some());
+    // A failure left over from before the move is reset lazily by the scheduler
+    // when the status write after a move did not land.
+    status::update(
+        &*srv.state.history(),
+        found.feed.uid.as_str(),
+        dref.uid.id(),
+        |s| {
+            s.consecutive_failures = 5;
+            s.seen_epoch = Some(0);
+            true
+        },
+    )
+    .await
+    .unwrap();
+    srv.tick().await;
+    let healed = srv.pos("orders", "lake").await.status;
+    assert_eq!(
+        healed.consecutive_failures, 0,
+        "the next tick saw the moved epoch"
+    );
+}
+
+/// #1168 CORE-R23: the byte threshold alone starts a run at exactly the
+/// threshold and for one event larger than it, and does not while the pending
+/// bytes fall short.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_byte_threshold_alone_starts_a_run_at_the_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut srv = Srv::start(root, &[]).await;
+    srv.state.feeds().stop_scheduling();
+    register(&srv.state, "orders_lake", &root.join("state")).await;
+    let out = root.join("lake.jsonl");
+    // {"id":N} is 8 bytes: a threshold of 24 is three events.
+    service::create(
+        &srv.state,
+        &admin(),
+        None,
+        feed_spec(
+            "orders",
+            json!([{
+                "name": "lake",
+                "template": {"id": "orders_lake", "params": {"out": out.display().to_string()}},
+                "flush": {"max_events": 100000, "max_age": "30d", "max_bytes": 24, "min_interval": "0s"}
+            }]),
+        ),
+    )
+    .await
+    .unwrap();
+    srv.append("orders", 1..=2).await;
+    let report = srv.tick().await;
+    assert_eq!(report.claims, 0, "16 bytes pending, 24 needed");
+    srv.append("orders", 3..=3).await;
+    srv.until(
+        "orders",
+        "lake",
+        false,
+        "the run at exactly the threshold",
+        |p| p.cursor >= 4 && !p.claimed && p.status.claim.is_none(),
+    )
+    .await;
+    assert_eq!(ids(&out), vec![1, 2, 3]);
+}

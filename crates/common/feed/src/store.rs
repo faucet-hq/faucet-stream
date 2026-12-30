@@ -100,6 +100,22 @@ pub trait FeedStore: Send + Sync {
         Ok(None)
     }
 
+    /// Whether the retained events from `from` on hold at least `bytes`
+    /// payload bytes within their first `max_rows` events (more events than
+    /// that flush by count anyway). Reads only that many size rows. `None`:
+    /// the backend cannot say (the default); the caller then claims.
+    async fn reaches_bytes(
+        &self,
+        calls: &CallContext,
+        feed: &FeedUid,
+        from: Seq,
+        bytes: u64,
+        max_rows: u64,
+    ) -> Result<Option<bool>> {
+        let _ = (calls, feed, from, bytes, max_rows);
+        Ok(None)
+    }
+
     /// Payload bytes every feed of `tenant` in this store holds together:
     /// the figure the tenant's byte quota is checked against, delivered
     /// events kept for replay included. `None`: the backend cannot say.
