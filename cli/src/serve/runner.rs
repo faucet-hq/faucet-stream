@@ -6874,4 +6874,63 @@ mod tests {
             out.config
         );
     }
+
+    #[test]
+    fn a_handed_back_run_reports_a_claim_reload_timeout() {
+        let t = Terminal::hand_back("reload took too long".into());
+        let (status, reason, records, invs, err) = t.into_parts();
+        assert_eq!(status, RunStatus::Failed);
+        assert_eq!(reason, "claim_reload_timeout");
+        assert_eq!(records, 0);
+        assert!(invs.is_empty());
+        assert_eq!(err.as_deref(), Some("reload took too long"));
+        // A hand-back keeps nothing from a partial stop.
+        assert!(matches!(
+            Terminal::hand_back("x".into()).with_partial(5, Vec::new()),
+            Terminal::HandBack { .. }
+        ));
+    }
+
+    #[test]
+    fn a_lost_idempotency_claim_answers_in_doubt() {
+        match claim_lost() {
+            ServeError::IdempotencyInDoubt { retry_after_secs } => {
+                assert_eq!(retry_after_secs, IDEM_RETRY_AFTER_SECS)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// A release the history refuses for now is queued, and a queued release
+    /// keeps the claim's lease alive.
+    #[tokio::test]
+    async fn a_refused_release_is_queued_and_keeps_its_lease() {
+        let (state, history) = flaky_state(true);
+        let mut rec = RunRecord::queued("r1".into(), None, BTreeMap::new(), None, Utc::now());
+        rec.status = RunStatus::Running;
+        rec.claim = Some(ClaimToken::mint());
+        state.history().upsert(&rec).await.unwrap();
+        assert!(
+            release_for_peer(&state, &rec).await,
+            "queued counts as handled"
+        );
+        let pending = PendingFinalize::ReleaseRun {
+            rec: Box::new(rec.clone()),
+        };
+        let key = pending
+            .lease_key()
+            .expect("a claimed release holds its lease");
+        assert_eq!(key.key, "r1");
+        assert_eq!(key.claim, rec.claim);
+        history
+            .down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(retry_pending_finalize(&state).await, 1);
+        let now = state.history().get("r1").await.unwrap().unwrap();
+        assert_eq!(now.status, RunStatus::Pending);
+        // An unstored run is not this instance's to release.
+        let mut gone = rec.clone();
+        gone.run_id = "gone".into();
+        assert!(!release_for_peer(&state, &gone).await);
+    }
 }

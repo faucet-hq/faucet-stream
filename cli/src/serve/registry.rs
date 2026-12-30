@@ -747,4 +747,39 @@ mod tests {
         r.dec_queued();
         assert_eq!((r.queued(), r.in_flight()), (0, 2));
     }
+
+    #[tokio::test]
+    async fn drain_waiters_wake_when_the_inline_operation_ends() {
+        let r = std::sync::Arc::new(Registry::new(4));
+        let guard = r.begin_inline();
+        let waiting = r.clone();
+        let inline = tokio::spawn(async move { waiting.wait_inline_drained().await });
+        let waiting = r.clone();
+        let all = tokio::spawn(async move { waiting.wait_drained().await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!inline.is_finished());
+        assert!(!all.is_finished());
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(5), inline)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), all)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn cancel_claim_fires_only_the_matching_claim() {
+        let r = Registry::new(4);
+        let claim = ClaimToken::mint();
+        let token = CancellationToken::new();
+        r.register_run_claimed("run".into(), token.clone(), None, &claim);
+        assert!(!r.cancel_claim("run", Some(&ClaimToken::mint())));
+        assert!(!token.is_cancelled());
+        assert!(!r.cancel_claim("other", Some(&claim)));
+        assert!(r.cancel_claim("run", Some(&claim)));
+        assert!(token.is_cancelled());
+    }
 }

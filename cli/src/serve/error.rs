@@ -556,4 +556,62 @@ mod tests {
         let resp = rejection_response(StatusCode::PAYLOAD_TOO_LARGE, String::new());
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
+    #[test]
+    fn every_variant_has_a_status_code_and_message() {
+        let cases: Vec<(ServeError, StatusCode, &str)> = vec![
+            (
+                ServeError::Unauthorized,
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+            ),
+            (
+                ServeError::Forbidden("f".into()),
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (ServeError::NotFound, StatusCode::NOT_FOUND, "not_found"),
+            (
+                ServeError::NotFoundBecause("gone".into()),
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+            (
+                ServeError::BadConfig("b".into()),
+                StatusCode::BAD_REQUEST,
+                "bad_config",
+            ),
+            (
+                ServeError::TooManyRequests("t".into()),
+                StatusCode::TOO_MANY_REQUESTS,
+                "limit_exceeded",
+            ),
+            (
+                ServeError::Unavailable("u".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+            ),
+            (
+                ServeError::Draining,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "draining",
+            ),
+            (
+                ServeError::UnsupportedMediaType("m".into()),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+            ),
+            (
+                ServeError::Internal("i".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+            ),
+        ];
+        for (e, status, code) in cases {
+            assert_eq!(e.status(), status);
+            assert_eq!(e.code(), code);
+            assert!(!e.message().is_empty());
+            assert!(e.to_string().starts_with(code));
+        }
+        assert!(ServeError::Draining.message().contains("shutting down"));
+    }
 }
