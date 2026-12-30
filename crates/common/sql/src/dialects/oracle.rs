@@ -109,6 +109,21 @@ pub fn token_merge_sql(token_table: &str) -> String {
     )
 }
 
+/// Insert a scope's token or raise a lower one (`:1` scope, `:2` token): the
+/// matched branch only updates when the stored token is lower. `CLOB`s are
+/// compared with `DBMS_LOB.COMPARE`.
+pub fn token_adopt_sql(token_table: &str) -> String {
+    let (s, t) = (COMMIT_TOKEN_SCOPE_COL, COMMIT_TOKEN_TOKEN_COL);
+    format!(
+        "MERGE INTO {token_table} w USING (SELECT :1 AS \"{s}\", :2 AS \"{t}\" FROM DUAL) n \
+         ON (w.\"{s}\" = n.\"{s}\") \
+         WHEN MATCHED THEN UPDATE SET w.\"{t}\" = n.\"{t}\", w.\"updated_at\" = SYSTIMESTAMP \
+         WHERE DBMS_LOB.COMPARE(w.\"{t}\", n.\"{t}\") < 0 \
+         WHEN NOT MATCHED THEN INSERT (\"{s}\", \"{t}\", \"updated_at\") \
+         VALUES (n.\"{s}\", n.\"{t}\", SYSTIMESTAMP)"
+    )
+}
+
 /// Remove a scope's token row (`:1` scope).
 pub fn token_delete_sql(token_table: &str) -> String {
     format!("DELETE FROM {token_table} WHERE \"{COMMIT_TOKEN_SCOPE_COL}\" = :1")
@@ -379,6 +394,10 @@ impl SqlDialect for Oracle {
 
     fn commit_token_upsert_sql(&self) -> String {
         token_merge_sql(&token_table())
+    }
+
+    fn commit_token_adopt_sql(&self) -> String {
+        token_adopt_sql(&token_table())
     }
 
     fn commit_token_select_sql(&self) -> String {

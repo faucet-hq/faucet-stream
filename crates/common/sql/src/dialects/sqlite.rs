@@ -210,6 +210,13 @@ impl SqlDialect for Sqlite {
         )
     }
 
+    fn commit_token_adopt_sql(&self) -> String {
+        let (t, s, k) = self.commit_token_names();
+        format!(
+            "INSERT INTO {t} ({s}, {k}) VALUES (?, ?) ON CONFLICT({s}) DO UPDATE SET {k} = excluded.{k}, updated_at = datetime('now') WHERE {t}.{k} < excluded.{k}"
+        )
+    }
+
     fn journal_sql(&self) -> Option<JournalSql> {
         Some(JournalSql {
             quote: quote_ident,

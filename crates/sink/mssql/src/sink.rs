@@ -2295,14 +2295,10 @@ impl CommitTokenDriver for MssqlDriver {
         legacy_token: &str,
     ) -> Result<(), FaucetError> {
         let key = self.token_key(scope);
-        if let Some(current) = self.last_token_impl(&key).await?
-            && current.as_str() >= legacy_token
-        {
-            return Ok(());
-        }
         let mut conn = self.checkout().await?;
         self.ensure_commit_table(&mut conn).await?;
-        let merge = Mssql.commit_token_upsert_sql();
+        // One advance-only MERGE (HOLDLOCK): inserts or raises a lower token.
+        let merge = Mssql.commit_token_adopt_sql();
         let (scope_owned, token_owned) = (scope_key(&key), legacy_token.to_string());
         let refs: Vec<&dyn ToSql> = vec![&scope_owned, &token_owned];
         self.on_conn(&mut conn, "merge", true, async |c| {

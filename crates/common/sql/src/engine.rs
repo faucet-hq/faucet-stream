@@ -1076,6 +1076,29 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
         scope: &str,
         token: &str,
     ) -> Result<(), FaucetError> {
+        self.token_statement(exec, scope, token, self.dialect.commit_token_upsert_sql())
+            .await
+    }
+
+    /// Adopt a legacy token under `scope`: one advance-only statement that
+    /// inserts the row or raises a lower token, never lowers one.
+    pub async fn adopt_token<E: SqlExecutor + ?Sized>(
+        &self,
+        exec: &mut E,
+        scope: &str,
+        token: &str,
+    ) -> Result<(), FaucetError> {
+        self.token_statement(exec, scope, token, self.dialect.commit_token_adopt_sql())
+            .await
+    }
+
+    async fn token_statement<E: SqlExecutor + ?Sized>(
+        &self,
+        exec: &mut E,
+        scope: &str,
+        token: &str,
+        sql: String,
+    ) -> Result<(), FaucetError> {
         let params = vec![
             Param::owned(
                 faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
@@ -1088,12 +1111,8 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
                 Value::String(token.to_string()),
             ),
         ];
-        exec.execute(&Statement::new(
-            StatementKind::TokenUpsert,
-            self.dialect.commit_token_upsert_sql(),
-            params,
-        ))
-        .await?;
+        exec.execute(&Statement::new(StatementKind::TokenUpsert, sql, params))
+            .await?;
         Ok(())
     }
 }

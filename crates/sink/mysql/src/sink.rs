@@ -1807,6 +1807,19 @@ impl SqlDriver for MysqlDriver {
         Ok(None)
     }
 
+    /// Adopt a legacy token under the qualified scope's fitted key. The
+    /// pre-1.13 keys are not touched.
+    async fn adopt_token(
+        &self,
+        conn: &mut MysqlConn<'_>,
+        scope: &str,
+        token: &str,
+    ) -> Result<(), FaucetError> {
+        self.engine
+            .adopt_token(conn, &scope_key(scope), token)
+            .await
+    }
+
     /// The token under the scope's fitted key, retiring its pre-1.13 key in
     /// the same transaction.
     async fn write_token(

@@ -262,6 +262,13 @@ impl SqlDialect for Mysql {
         )
     }
 
+    fn commit_token_adopt_sql(&self) -> String {
+        let (t, s, k) = self.commit_token_names();
+        format!(
+            "INSERT INTO {t} ({s}, {k}) VALUES (?, ?) ON DUPLICATE KEY UPDATE {k} = IF({k} < VALUES({k}), VALUES({k}), {k})"
+        )
+    }
+
     /// InnoDB caps an index at 3072 bytes and utf8mb4 text is 4 bytes a
     /// character, so the journal keys on a stored SHA-256 of the key JSON.
     fn journal_sql(&self) -> Option<JournalSql> {

@@ -2144,3 +2144,30 @@ fn page_columns_share_the_page_cache<D: SqlDialect>(d: D) {
 fn matrix_page_columns() {
     every_dialect!(page_columns_share_the_page_cache);
 }
+
+/// M4: adopting a legacy watermark is one advance-only statement per dialect,
+/// so it can never lower a token a racing writer already committed.
+#[test]
+fn the_adopt_statement_only_raises_a_lower_token() {
+    use faucet_common_sql::SqlDialect;
+    use faucet_common_sql::dialects::{Mssql, Mysql, Oracle, Postgres, Sqlite};
+    let guarded = |name: &str, sql: String, needle: &str| {
+        assert!(sql.contains(needle), "{name}: {sql}");
+        assert_ne!(sql, "", "{name}");
+    };
+    guarded("postgres", Postgres.commit_token_adopt_sql(), "WHERE");
+    guarded("sqlite", Sqlite.commit_token_adopt_sql(), "WHERE");
+    guarded("mysql", Mysql.commit_token_adopt_sql(), "IF(");
+    guarded("mssql", Mssql.commit_token_adopt_sql(), "WHEN MATCHED AND");
+    guarded("mssql", Mssql.commit_token_adopt_sql(), "HOLDLOCK");
+    guarded(
+        "oracle",
+        Oracle.commit_token_adopt_sql(),
+        "DBMS_LOB.COMPARE",
+    );
+    // Each differs from the unconditional upsert.
+    assert_ne!(
+        Postgres.commit_token_adopt_sql(),
+        Postgres.commit_token_upsert_sql()
+    );
+}

@@ -730,6 +730,24 @@ impl Inner {
         Ok(None)
     }
 
+    /// Insert a legacy token or raise a lower one, in one advance-only `MERGE`.
+    fn adopt_token_row(
+        &self,
+        conn: &Connection,
+        scope: &str,
+        token: &str,
+    ) -> Result<(), FaucetError> {
+        let scope = faucet_core::idempotency::scope_key(scope, crate::plan::SCOPE_COL_WIDTH);
+        let token = token.to_string();
+        let clob = OracleType::CLOB;
+        conn.execute(
+            &faucet_common_sql::dialects::oracle::token_adopt_sql(&self.token_table),
+            &[&scope, &(&token, &clob)],
+        )
+        .map_err(|e| sink_err("watermark adopt", &e))?;
+        Ok(())
+    }
+
     fn write_token(&self, conn: &Connection, scope: &str, token: &str) -> Result<(), FaucetError> {
         let scope_in = scope;
         let scope = faucet_core::idempotency::scope_key(scope, crate::plan::SCOPE_COL_WIDTH);
@@ -1266,12 +1284,7 @@ impl CommitTokenDriver for OracleDriver {
         self.run(calls, "write_batch_idempotent", move |i| {
             let conn = i.conn()?;
             i.ensure_token_table(&conn)?;
-            if let Some(current) = i.read_token(&conn, &key)?
-                && current.as_str() >= legacy.as_str()
-            {
-                return Ok(());
-            }
-            i.write_token(&conn, &key, &legacy)?;
+            i.adopt_token_row(&conn, &key, &legacy)?;
             conn.commit()
                 .map_err(|e| sink_err("watermark adopt commit", &e))
         })

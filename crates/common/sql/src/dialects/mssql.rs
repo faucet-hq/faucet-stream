@@ -372,4 +372,17 @@ impl SqlDialect for Mssql {
             tbl = faucet_core::idempotency::COMMIT_TOKEN_TABLE,
         )
     }
+
+    /// Advance-only: `HOLDLOCK` makes the MERGE serializable, so two adopters
+    /// cannot both insert, and the matched branch only raises a lower token.
+    fn commit_token_adopt_sql(&self) -> String {
+        format!(
+            "MERGE [{tbl}] WITH (HOLDLOCK) AS t \
+             USING (SELECT @P1 AS [scope], @P2 AS [token]) AS s \
+             ON t.[scope] = s.[scope] \
+             WHEN MATCHED AND t.[token] < s.[token] THEN UPDATE SET t.[token] = s.[token], t.[updated_at] = SYSUTCDATETIME() \
+             WHEN NOT MATCHED THEN INSERT ([scope], [token]) VALUES (s.[scope], s.[token]);",
+            tbl = faucet_core::idempotency::COMMIT_TOKEN_TABLE,
+        )
+    }
 }

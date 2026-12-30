@@ -537,6 +537,15 @@ pub trait SqlDialect: Send + Sync {
         }
     }
 
+    /// Insert one scope's commit token, or raise a lower one: a single
+    /// advance-only statement (binds: scope, token), so adopting a legacy
+    /// token can never move a watermark backward, however it races another
+    /// writer. A dialect that adopts legacy tokens must override this; the
+    /// default is the plain upsert.
+    fn commit_token_adopt_sql(&self) -> String {
+        self.commit_token_upsert_sql()
+    }
+
     /// Read one scope's commit token (binds: scope).
     fn commit_token_select_sql(&self) -> String {
         let (t, s, k) = self.commit_token_names();

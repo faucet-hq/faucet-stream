@@ -309,6 +309,18 @@ pub trait SqlDriver: Send + Sync {
         self.engine().write_token(conn, scope, token).await
     }
 
+    /// Adopt a legacy token under `scope` on `conn`: advance-only (insert, or
+    /// raise a lower token), never retiring any older row. Default: the
+    /// engine's adopt statement.
+    async fn adopt_token(
+        &self,
+        conn: &mut Self::Conn<'_>,
+        scope: &str,
+        token: &str,
+    ) -> Result<(), FaucetError> {
+        self.engine().adopt_token(conn, scope, token).await
+    }
+
     /// Run before a keyed write opens its transaction (a backend whose
     /// journal DDL commits implicitly creates the journal here). Default:
     /// nothing.
@@ -996,8 +1008,7 @@ impl<D: SqlDriver> CommitTokenDriver for SqlSinkDriver<D> {
 
     /// Copy the legacy token into the qualified key unless that key already
     /// holds an equal or higher one (tokens are fixed width, so text order is
-    /// sequence order). A scope has one writer, so the read and the write need
-    /// no lock; the legacy row stays.
+    /// sequence order), in one conditional statement; the legacy row stays.
     async fn adopt_token(
         &self,
         calls: &CallSlot,
@@ -1007,14 +1018,12 @@ impl<D: SqlDriver> CommitTokenDriver for SqlSinkDriver<D> {
         let key = self.token_key(scope);
         self.op(calls, "write_batch_idempotent", async {
             self.ensure_token_table().await?;
-            if let Some(current) = self.driver.read_token(&key).await?
-                && current.as_str() >= legacy_token
-            {
-                return Ok(());
-            }
+            // One advance-only statement: it inserts the row or raises a lower
+            // token and cannot lower one, so a concurrent adopter or writer that
+            // committed a higher token first is never overwritten.
             let mut conn = self.driver.begin().await?;
             self.driver
-                .write_token(&mut conn, &key, legacy_token)
+                .adopt_token(&mut conn, &key, legacy_token)
                 .await?;
             self.driver.commit(conn).await
         })
