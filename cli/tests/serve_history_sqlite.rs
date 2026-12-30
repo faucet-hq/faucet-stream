@@ -2683,6 +2683,74 @@ async fn concurrent_catalog_records_keep_every_annotation() {
     );
 }
 
+/// Sixteen concurrent observations of one edge each count: the edge is read,
+/// merged and written under the sink dataset's lock (R232). Two pipelines
+/// writing it both keep a writer entry, the facet-less external view never
+/// leaks a writer's column lineage, and the full read keeps it (R231).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_catalog_records_do_not_lose_edge_counts_or_writers() {
+    use faucet_cli::serve::history::catalog::{CatalogUpdate, DatasetObservation, DatasetRole};
+    let dir = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(store(&dir, "edge-race.db").await);
+    fn obs(uri: &str, role: DatasetRole) -> DatasetObservation {
+        DatasetObservation {
+            uri: uri.into(),
+            kind: "csv".into(),
+            role,
+            schema: None,
+            records: 1,
+        }
+    }
+    fn update(pipeline: &str, run: String) -> CatalogUpdate {
+        CatalogUpdate {
+            run_id: run,
+            pipeline: pipeline.into(),
+            row: "default".into(),
+            recorded_at: Utc::now(),
+            sources: vec![obs("csv://src", DatasetRole::Source)],
+            sink: obs("csv://dst", DatasetRole::Sink),
+            column_lineage: Some(serde_json::json!({"fields": {"x": ["x"]}})),
+        }
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..16 {
+        let s = s.clone();
+        let pipeline = if i % 2 == 0 { "pa" } else { "pb" };
+        tasks.spawn(async move {
+            s.catalog_record(&update(pipeline, format!("r{i}")))
+                .await
+                .unwrap();
+        });
+    }
+    while let Some(r) = tasks.join_next().await {
+        r.unwrap();
+    }
+    let edges = s.catalog_lineage(None, 5).await.unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].runs, 16, "no concurrent increment is lost");
+    let runs_of = |p: &str| {
+        edges[0]
+            .writers
+            .iter()
+            .find(|w| w.pipeline == p)
+            .unwrap()
+            .runs
+    };
+    assert_eq!((runs_of("pa"), runs_of("pb")), (8, 8));
+    let public = serde_json::to_value(&edges[0]).unwrap();
+    assert!(
+        public["writers"][0].get("column_lineage").is_none(),
+        "{public}"
+    );
+    let full = s.catalog_lineage_full(None, 5).await.unwrap();
+    assert!(
+        full.edges[0]
+            .writers
+            .iter()
+            .all(|w| w.column_lineage.is_some())
+    );
+}
+
 #[cfg(feature = "templates")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn launches_and_channels_never_point_at_a_missing_version() {

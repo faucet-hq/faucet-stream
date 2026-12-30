@@ -1722,6 +1722,8 @@ pub struct Stmts {
     pub catalog_upsert_edge: String,
     /// Every edge body, newest activity first.
     pub catalog_select_edges: String,
+    /// One edge body by its key. Params: src_id, dst_id (R232).
+    pub catalog_select_edge: String,
     /// Append one volume point. Params: dataset_id, recorded_at, run_id, records.
     pub catalog_insert_stat: String,
     /// A dataset's most recent volume points. Params: dataset_id, limit.
@@ -2962,6 +2964,9 @@ impl Stmts {
             catalog_select_edges: "SELECT body FROM faucet_catalog_edges \
                 ORDER BY last_seen DESC, src_id, dst_id"
                 .into(),
+            catalog_select_edge: "SELECT body FROM faucet_catalog_edges \
+                WHERE src_id=$1 AND dst_id=$2"
+                .into(),
             catalog_insert_stat: "INSERT INTO faucet_catalog_stats \
                 (dataset_id, recorded_at, run_id, records) VALUES ($1,$2,$3,$4) \
                 ON CONFLICT (dataset_id, recorded_at) DO NOTHING"
@@ -3806,6 +3811,9 @@ impl Stmts {
                 .into(),
             catalog_select_edges: "SELECT body FROM faucet_catalog_edges \
                 ORDER BY last_seen DESC, src_id, dst_id"
+                .into(),
+            catalog_select_edge: "SELECT body FROM faucet_catalog_edges \
+                WHERE src_id=? AND dst_id=?"
                 .into(),
             catalog_insert_stat: "INSERT INTO faucet_catalog_stats \
                 (dataset_id, recorded_at, run_id, records) VALUES (?,?,?,?) \
@@ -8470,24 +8478,56 @@ macro_rules! impl_sql_history {
                 }
 
                 // One edge per input dataset — a merge/join sink has several
-                // (#459). Fetched once and reused across the inputs.
+                // (#459). Each edge is read, merged and written inside one
+                // transaction serialised by the sink dataset's row lock (the row
+                // the loop above just wrote, so it exists): two observations of
+                // one edge read the same count one after the other, never
+                // together (R232). All of an update's edges share the one
+                // transaction, so a merge/join takes the lock once.
                 let dst_id = catalog::dataset_id(&update.sink.uri);
-                let existing_edges = self.catalog_all_edges().await?;
+                let mut tx = self.pool.begin_with($begin_write).await.map_err(backend)?;
+                sqlx::query(&self.stmts.catalog_lock_dataset)
+                    .bind(&dst_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend)?;
+                // Two inputs sharing one URI collapse to one edge advanced once
+                // (#466 L2): remember which keys this transaction already wrote.
+                let mut before: std::collections::HashMap<
+                    String,
+                    Option<catalog::CatalogLineageEdge>,
+                > = std::collections::HashMap::new();
                 for source in &update.sources {
                     let src_id = catalog::dataset_id(&source.uri);
-                    let existing = existing_edges
-                        .iter()
-                        .find(|e| e.src_id == src_id && e.dst_id == dst_id);
-                    let edge = catalog::apply_edge(existing, update, source);
+                    if !before.contains_key(&src_id) {
+                        let existing = sqlx::query(&self.stmts.catalog_select_edge)
+                            .bind(&src_id)
+                            .bind(&dst_id)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(backend)?
+                            .map(|r| r.try_get::<String, _>("body"))
+                            .transpose()
+                            .map_err(backend)?
+                            .map(|b| sql::decode_json::<catalog::CatalogLineageEdge>(&b, "catalog edge"))
+                            .transpose()?;
+                        before.insert(src_id.clone(), existing);
+                    }
+                    let edge = catalog::apply_edge(
+                        before.get(&src_id).and_then(|e| e.as_ref()),
+                        update,
+                        source,
+                    );
                     sqlx::query(&self.stmts.catalog_upsert_edge)
                         .bind(&edge.src_id)
                         .bind(&edge.dst_id)
                         .bind(&now_s)
                         .bind(sql::encode_json(&edge, "catalog edge")?)
-                        .execute(&self.pool)
+                        .execute(&mut *tx)
                         .await
                         .map_err(backend)?;
                 }
+                tx.commit().await.map_err(backend)?;
                 Ok(())
             }
 
@@ -8637,6 +8677,7 @@ macro_rules! impl_sql_history {
 
                 let (edges, bad) = self.catalog_edges_touching(&[id.to_string()]).await?;
                 let skipped_edges = bad.len();
+                let edges: Vec<_> = edges.into_iter().map(|e| e.externally_visible()).collect();
                 let (downstream, rest): (Vec<_>, Vec<_>) =
                     edges.into_iter().partition(|e| e.src_id == id);
                 let upstream = rest.into_iter().filter(|e| e.dst_id == id).collect();
@@ -8718,7 +8759,28 @@ macro_rules! impl_sql_history {
                 Ok(self.catalog_lineage_report(root, depth).await?.edges)
             }
 
+            /// The external view: writers without their column-lineage facets.
             async fn catalog_lineage_report(
+                &self,
+                root: Option<&str>,
+                depth: u32,
+            ) -> Result<
+                $crate::serve::history::catalog::LineageReport,
+                $crate::serve::history::HistoryError,
+            > {
+                let mut report = self.catalog_lineage_full(root, depth).await?;
+                report.edges = report
+                    .edges
+                    .into_iter()
+                    .map(|e| e.externally_visible())
+                    .collect();
+                Ok(report)
+            }
+
+            /// Edges with every writer's facet: what impact analysis reads. A
+            /// frontier query when rooted (only the edges touching the walked
+            /// slice are loaded).
+            async fn catalog_lineage_full(
                 &self,
                 root: Option<&str>,
                 depth: u32,

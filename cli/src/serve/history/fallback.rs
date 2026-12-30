@@ -911,6 +911,13 @@ impl RunHistory for FallbackHistory {
     ) -> Result<crate::serve::history::catalog::LineageReport, HistoryError> {
         via!(self, p => p.catalog_lineage_report(root, depth), f => f.catalog_lineage_report(root, depth))
     }
+    async fn catalog_lineage_full(
+        &self,
+        root: Option<&str>,
+        depth: u32,
+    ) -> Result<crate::serve::history::catalog::LineageReport, HistoryError> {
+        strict!(self, p => p.catalog_lineage_full(root, depth), f => f.catalog_lineage_full(root, depth))
+    }
     async fn tenant_upsert(
         &self,
         tenant: &super::tenants::TenantRecord,

@@ -988,6 +988,10 @@ impl RunHistory for MemoryHistory {
                 .then_with(|| a.src_id.cmp(&b.src_id))
                 .then_with(|| a.dst_id.cmp(&b.dst_id))
         });
+        let all: Vec<CatalogLineageEdge> = all
+            .into_iter()
+            .map(CatalogLineageEdge::externally_visible)
+            .collect();
         let (downstream, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| e.src_id == id);
         let upstream = rest.into_iter().filter(|e| e.dst_id == id).collect();
         let profile = catalog::profile_view(
@@ -1051,6 +1055,28 @@ impl RunHistory for MemoryHistory {
         root: Option<&str>,
         depth: u32,
     ) -> Result<Vec<CatalogLineageEdge>, HistoryError> {
+        Ok(self.catalog_lineage_report(root, depth).await?.edges)
+    }
+
+    async fn catalog_lineage_report(
+        &self,
+        root: Option<&str>,
+        depth: u32,
+    ) -> Result<catalog::LineageReport, HistoryError> {
+        let mut report = self.catalog_lineage_full(root, depth).await?;
+        report.edges = report
+            .edges
+            .into_iter()
+            .map(CatalogLineageEdge::externally_visible)
+            .collect();
+        Ok(report)
+    }
+
+    async fn catalog_lineage_full(
+        &self,
+        root: Option<&str>,
+        depth: u32,
+    ) -> Result<catalog::LineageReport, HistoryError> {
         let cat = self
             .catalog
             .lock()
@@ -1062,7 +1088,10 @@ impl RunHistory for MemoryHistory {
                 .cmp(&a.last_seen)
                 .then_with(|| (&a.src_id, &a.dst_id).cmp(&(&b.src_id, &b.dst_id)))
         });
-        Ok(catalog::lineage_slice(edges, root, depth))
+        Ok(catalog::LineageReport {
+            edges: catalog::lineage_slice(edges, root, depth),
+            skipped: 0,
+        })
     }
 
     async fn catalog_purge(

@@ -115,19 +115,15 @@ fn collect_now_token_contexts(v: &Value, out: &mut Vec<TokenCtx>) {
 }
 
 /// Infer an `infer_schema`-shaped record schema from a run's sample, `None`
-/// when nothing was sampled (empty run, or non-object records only).
+/// when no object record was sampled (an empty run, or scalar / array rows
+/// only, which carry no record shape). A sample of **empty objects** is a real
+/// observation: the empty schema is returned so the timeline records that every
+/// column went away rather than keeping the earlier fields (R554).
 pub fn schema_from_samples(samples: &[Value]) -> Option<Value> {
-    if samples.is_empty() {
+    if !samples.iter().any(Value::is_object) {
         return None;
     }
-    let schema = faucet_core::schema::infer_schema(samples);
-    // A sample of non-object records infers no properties — not a schema
-    // worth a timeline entry.
-    schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .is_some_and(|p| !p.is_empty())
-        .then_some(schema)
+    Some(faucet_core::schema::infer_schema(samples))
 }
 
 #[cfg(test)]
@@ -212,6 +208,17 @@ mod tests {
         let raw = json!({"path": "s3://bucket-07/data/${now.month}/part.jsonl"});
         let uri = canonicalize_uri("s3://bucket-07/data/07/part.jsonl", &raw, clock());
         assert_eq!(uri, "s3://bucket-07/data/${now.month}/part.jsonl");
+    }
+
+    /// A run that sampled only empty objects records the empty schema; scalars
+    /// alone still record nothing (R554).
+    #[test]
+    fn schema_from_samples_records_empty_objects() {
+        let empty = schema_from_samples(&[json!({}), json!({})]).unwrap();
+        assert_eq!(empty["properties"], json!({}));
+        assert!(schema_from_samples(&[json!({}), json!("scalar")]).is_some());
+        assert!(schema_from_samples(&[json!("a"), json!(1)]).is_none());
+        assert!(schema_from_samples(&[]).is_none());
     }
 
     #[test]
