@@ -161,7 +161,11 @@ pub fn read_google_credentials_file(
         .metadata()
         .map_err(|e| refused(connector, field, format!("reading the key file: {e}")))?;
     if !meta.is_file() {
-        return Err(refused(connector, field, "the key file is not a regular file"));
+        return Err(refused(
+            connector,
+            field,
+            "the key file is not a regular file",
+        ));
     }
     let mut text = String::new();
     file.take(MAX_KEY_FILE_BYTES + 1)

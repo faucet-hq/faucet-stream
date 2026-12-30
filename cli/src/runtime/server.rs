@@ -2477,7 +2477,11 @@ mod tests {
         };
         let a = write("jsonl", "one");
         assert_eq!(a, write("jsonl", "one"), "stable");
-        assert_ne!(a, write("stdout", "one"), "a changed sink is another document");
+        assert_ne!(
+            a,
+            write("stdout", "one"),
+            "a changed sink is another document"
+        );
     }
 
     #[test]

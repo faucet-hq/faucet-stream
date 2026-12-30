@@ -497,7 +497,10 @@ async fn object_arrival_drains_a_backlog_in_bounded_polls() {
     )
     .with_max_objects(Some(2));
     for expected in [2usize, 4, 5] {
-        assert!(w.poll(&state).await.unwrap(), "a poll fires the next objects");
+        assert!(
+            w.poll(&state).await.unwrap(),
+            "a poll fires the next objects"
+        );
         wait_for_runs(&state, expected).await;
     }
     assert!(!w.poll(&state).await.unwrap(), "the backlog is drained");
