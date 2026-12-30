@@ -904,6 +904,13 @@ impl RunHistory for FallbackHistory {
     ) -> Result<Vec<crate::serve::history::catalog::CatalogLineageEdge>, HistoryError> {
         via!(self, p => p.catalog_lineage(root, depth), f => f.catalog_lineage(root, depth))
     }
+    async fn catalog_lineage_report(
+        &self,
+        root: Option<&str>,
+        depth: u32,
+    ) -> Result<crate::serve::history::catalog::LineageReport, HistoryError> {
+        via!(self, p => p.catalog_lineage_report(root, depth), f => f.catalog_lineage_report(root, depth))
+    }
     async fn tenant_upsert(
         &self,
         tenant: &super::tenants::TenantRecord,

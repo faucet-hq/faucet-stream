@@ -2278,6 +2278,8 @@ paths:
                   edges:
                     type: array
                     items: { $ref: "#/components/schemas/CatalogLineageEdge" }
+                  partial: { type: boolean, description: "Present and `true` when an unreadable edge was left out of a rooted slice, so the graph may be incomplete." }
+                  skipped_edges: { type: integer, description: "How many unreadable edges were left out (present with `partial`)." }
         "401": { $ref: "#/components/responses/Error" }
         "403": { description: Principal's role lacks the required permission }
   /v1/changes:
@@ -5552,6 +5554,8 @@ components:
         - type: object
           required: [schema_timeline, stats, upstream, downstream]
           properties:
+            partial: { type: boolean, description: "Present and `true` when an unreadable edge touching this dataset was left out, so `upstream` / `downstream` may be incomplete." }
+            skipped_edges: { type: integer, description: "How many unreadable edges were left out (present with `partial`)." }
             schema_timeline:
               type: array
               description: Oldest first.

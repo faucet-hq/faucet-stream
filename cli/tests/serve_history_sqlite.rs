@@ -3660,3 +3660,32 @@ async fn a_confirmed_crossing_is_settled_and_cannot_be_retracted() {
     s.trigger_edge_retract("q", second).await.unwrap();
     assert_eq!(s.trigger_edge_pending("q").await.unwrap(), None);
 }
+
+/// #1168 R412: a rooted lineage read touches only the edges around its root;
+/// an unreadable edge there is skipped and counted (`partial`), an unreadable
+/// edge elsewhere is never read.
+#[tokio::test]
+async fn a_rooted_lineage_read_reports_unreadable_neighbours_and_ignores_the_rest() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "lineage.db").await;
+    let mut conn = sqlx::SqliteConnection::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("lineage.db").display()
+    ))
+    .await
+    .unwrap();
+    for (src, dst) in [("a", "b"), ("x", "y")] {
+        sqlx::query("INSERT INTO faucet_catalog_edges (src_id, dst_id, last_seen, body) VALUES (?, ?, '2026-01-01T00:00:00.000000000Z', 'not json')")
+            .bind(src)
+            .bind(dst)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let report = s.catalog_lineage_report(Some("a"), 3).await.unwrap();
+    assert!(report.edges.is_empty());
+    assert_eq!(report.skipped, 1, "only the edge next to the root was read");
+    let elsewhere = s.catalog_lineage_report(Some("z"), 3).await.unwrap();
+    assert_eq!(elsewhere.skipped, 0, "an unrelated unreadable edge is not read");
+}

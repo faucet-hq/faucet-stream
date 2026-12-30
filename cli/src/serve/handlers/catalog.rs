@@ -167,6 +167,16 @@ pub struct LineageQuery {
 #[derive(Debug, Serialize)]
 pub struct LineageResponse {
     pub edges: Vec<CatalogLineageEdge>,
+    /// `true` when an unreadable edge was left out (#1168, R412).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    /// How many unreadable edges were left out.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub skipped_edges: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// `GET /v1/catalog/lineage` → 200.
@@ -178,10 +188,14 @@ pub async fn lineage(
         .depth
         .unwrap_or(LINEAGE_DEFAULT_DEPTH)
         .clamp(1, MAX_DEPTH);
-    let edges = state
+    let report = state
         .history()
-        .catalog_lineage(query.root.as_deref(), depth)
+        .catalog_lineage_report(query.root.as_deref(), depth)
         .await
         .map_err(ServeError::from)?;
-    Ok(Json(LineageResponse { edges }))
+    Ok(Json(LineageResponse {
+        edges: report.edges,
+        partial: report.skipped > 0,
+        skipped_edges: report.skipped,
+    }))
 }

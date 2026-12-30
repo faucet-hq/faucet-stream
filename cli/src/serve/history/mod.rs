@@ -2185,6 +2185,19 @@ pub trait RunHistory: Send + Sync {
         Ok(())
     }
 
+    /// [`catalog_lineage`](Self::catalog_lineage) that also says how many
+    /// unreadable edges the slice left out. Default: none were.
+    async fn catalog_lineage_report(
+        &self,
+        root: Option<&str>,
+        depth: u32,
+    ) -> Result<catalog::LineageReport, HistoryError> {
+        Ok(catalog::LineageReport {
+            edges: self.catalog_lineage(root, depth).await?,
+            skipped: 0,
+        })
+    }
+
     /// List catalogued datasets, filtered + keyset-paginated
     /// (`last_seen DESC, id DESC`). Default: empty.
     async fn catalog_list_datasets(

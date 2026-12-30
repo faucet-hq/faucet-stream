@@ -612,7 +612,7 @@ export async function renderDatasets(host, params) {
 
   function overviewTab() {
     return html`${cadenceAlert()}${volumeCard()}
-      ${card({ icon: "lineage", title: "Lineage", right: html`${fmtInt((d.upstream || []).length)} up · ${fmtInt((d.downstream || []).length)} down · ${lnk("open graph", href.lineage(dId))}`, body: miniGraph() })}
+      ${card({ icon: "lineage", title: "Lineage", right: html`${fmtInt((d.upstream || []).length)} up · ${fmtInt((d.downstream || []).length)} down${d.partial ? html` · <span class="bad" title="An unreadable lineage edge was left out; this list may be incomplete">${fmtInt(d.skipped_edges || 1)} unreadable edge${(d.skipped_edges || 1) === 1 ? "" : "s"} left out</span>` : ""} · ${lnk("open graph", href.lineage(dId))}`, body: miniGraph() })}
       <div class="two">${stewardCard()}${barsCard()}</div>`;
   }
 

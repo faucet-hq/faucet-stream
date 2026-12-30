@@ -996,6 +996,8 @@ impl RunHistory for MemoryHistory {
             upstream,
             downstream,
             profile,
+            partial: false,
+            skipped_edges: 0,
         }))
     }
 

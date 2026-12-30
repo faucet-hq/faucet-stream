@@ -338,6 +338,17 @@ pub struct CatalogDatasetPage {
     pub total: Option<usize>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Lineage edges plus how many unreadable ones were left out (#1168, R412).
+#[derive(Debug, Default)]
+pub struct LineageReport {
+    pub edges: Vec<CatalogLineageEdge>,
+    pub skipped: usize,
+}
+
 /// The full detail view for one dataset.
 #[derive(Debug, Serialize)]
 pub struct CatalogDatasetDetail {
@@ -357,6 +368,13 @@ pub struct CatalogDatasetDetail {
     /// this dataset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<CatalogProfile>,
+    /// `true` when an edge touching this dataset was unreadable and left out,
+    /// so `upstream` / `downstream` may be incomplete (#1168, R412).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    /// How many unreadable edges were left out (`0` when none).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_edges: usize,
 }
 
 /// One run's column profile as recorded in the catalog (#708), keyed by the
