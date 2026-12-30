@@ -297,7 +297,7 @@
       ]
     },
     "GraphqlOffsetPagination": {
-      "description": "Offset-into-query-variable pagination (query languages that embed `LIMIT … OFFSET …`).\n\nIncrements an integer offset injected into a GraphQL variable and\nterminates on a **short page** (fewer than `page_size` records) — unlike\ncursor pagination, which follows a `pageInfo` boolean. Suited to APIs whose\nquery language embeds `LIMIT … OFFSET …`: bake the limit\ninto the query string and parameterize only the offset with `${…}`.\n\nThe offset starts at `0`, is sent as a JSON number in the `variables` map on\nevery request, and advances by `page_size` after each page.",
+      "description": "Offset-into-query-variable pagination (query languages that embed `LIMIT … OFFSET …`).\n\nIncrements an integer offset injected into a GraphQL variable and\nterminates on a **short page** (fewer than `page_size` records) — unlike\ncursor pagination, which follows a `pageInfo` boolean. Suited to APIs whose\nquery language embeds `LIMIT … OFFSET …`: bake the limit\ninto the query string and parameterize only the offset with `${…}`.\n\nThe offset starts at `0`, is sent as a JSON number in the `variables` map on\nevery request, and advances by the rows each page returned. A page\nidentical to the previous one fails the run unless `allow_repeated_pages`\nis set.",
       "type": "object",
       "properties": {
         "type": {
@@ -315,7 +315,7 @@
           "minimum": 0
         },
         "stop_when_short": {
-          "description": "Terminate when a page yields fewer than `page_size` records (default\n`false`: pagination continues until a fully empty page, an identical\nrepeated page, or `max_pages`). A server that caps the page below\n`page_size` returns short pages mid-stream, so enable this only when the\nAPI is known never to clamp.",
+          "description": "Terminate when a page yields fewer than `page_size` records (default\n`false`: pagination continues until a fully empty page or `max_pages`;\na page identical to the previous one fails the run unless\n`allow_repeated_pages`). A server that caps the page below\n`page_size` returns short pages mid-stream, so enable this only when the\nAPI is known never to clamp.",
           "type": "boolean",
           "default": false
         },
@@ -323,6 +323,18 @@
           "description": "Substitute `${offset_variable}` occurrences in the **query string** with\nthe current offset before each request, instead of sending it as a\nGraphQL variable. Required for query languages that embed the offset in a\nstring-literal argument — e.g.\n`reportQuery(query: \"… LIMIT 250 OFFSET ${q_offset}\")`, where a GraphQL\nvariable cannot interpolate into a string literal (#569). Default\n`false` (variable injection, the #550 behavior).",
           "type": "boolean",
           "default": false
+        },
+        "rows_path": {
+          "description": "JSONPath to the page's upstream row array, counted to decide whether\nthe page was full and how far the offset advances. Set it when\n`records_path` can return fewer rows than the server sent (a filter, a\nslice, or a path that drops rows missing a nested field): otherwise\nthe offset advances by the extracted count and rows are skipped. Also\nthe rows a repeated-page check fingerprints. When unset, behaviour is\nunchanged and `records_path` is the page.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "jsonpath"
+        },
+        "allow_repeated_pages": {
+          "description": "Page past a page identical to the one just before it (and to an\nearlier one) instead of failing the run. Requires `max_pages`, which\nthen bounds a server that ignores the offset. An identical adjacent\npage otherwise fails the run: the server may ignore the offset or clamp\nit to its last page (every row may already have been read), or two\npages carry identical projected records. This flag accepts duplicate\nrows: a server that clamps the offset to its last page is read up to\n`max_pages` times, duplicating that page. Try `rows_path` or a unique\nprojected field first.",
+          "type": "boolean"
         }
       },
       "additionalProperties": false,

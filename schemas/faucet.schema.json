@@ -12843,7 +12843,7 @@
           ]
         },
         "locator_body": {
-          "description": "`fetch` only (#557): JSONPath into the fetch response **body** for the\ncontinuation locator, when it rides the body rather than a header.\nAlternative to [`locator_header`](Self::locator_header).",
+          "description": "`fetch` only (#557): JSONPath into the fetch response **body** for the\ncontinuation locator, when it rides the body rather than a header.\nAlternative to [`locator_header`](Self::locator_header). The locator is\nread from the parsed JSON response, so this needs `response_format: json`\nand no `decode:` chain (a decoded or CSV / Excel / JSONL page has no\nparsed body to read it from); use `locator_header` there.",
           "type": [
             "string",
             "null"
@@ -12872,6 +12872,13 @@
           },
           "default": [
             "null"
+          ]
+        },
+        "locator_echo_is_end": {
+          "description": "`fetch` only (#1168): treat a locator that comes back **unchanged** (the\nserver returns the locator it was just sent) as the end of the result.\nOff by default: an echoed locator cannot be told from a stalled server,\nso an incremental job fails on it rather than store a bookmark for rows\nnever read (a full-table job ends with a warning and no bookmark). Set\nit for a server that echoes the locator on completion with a value no\nfixed `locator_terminal_values` entry can name (a job-specific cursor or\nself-link). An **earlier** locator coming back is always an error.",
+          "type": [
+            "boolean",
+            "string"
           ]
         }
       },
@@ -13018,7 +13025,7 @@
           ]
         },
         "locator_body": {
-          "description": "`fetch` only (#557): JSONPath into the fetch response **body** for the\ncontinuation locator, when it rides the body rather than a header.\nAlternative to [`locator_header`](Self::locator_header).",
+          "description": "`fetch` only (#557): JSONPath into the fetch response **body** for the\ncontinuation locator, when it rides the body rather than a header.\nAlternative to [`locator_header`](Self::locator_header). The locator is\nread from the parsed JSON response, so this needs `response_format: json`\nand no `decode:` chain (a decoded or CSV / Excel / JSONL page has no\nparsed body to read it from); use `locator_header` there.",
           "type": [
             "string",
             "null"
@@ -13047,6 +13054,13 @@
           },
           "default": [
             "null"
+          ]
+        },
+        "locator_echo_is_end": {
+          "description": "`fetch` only (#1168): treat a locator that comes back **unchanged** (the\nserver returns the locator it was just sent) as the end of the result.\nOff by default: an echoed locator cannot be told from a stalled server,\nso an incremental job fails on it rather than store a bookmark for rows\nnever read (a full-table job ends with a warning and no bookmark). Set\nit for a server that echoes the locator on completion with a value no\nfixed `locator_terminal_values` entry can name (a job-specific cursor or\nself-link). An **earlier** locator coming back is always an error.",
+          "type": [
+            "boolean",
+            "string"
           ]
         },
         "count_path": {
@@ -13612,7 +13626,7 @@
       }
     },
     "source_graphql__GraphqlOffsetPagination": {
-      "description": "Offset-into-query-variable pagination (query languages that embed `LIMIT … OFFSET …`).\n\nIncrements an integer offset injected into a GraphQL variable and\nterminates on a **short page** (fewer than `page_size` records) — unlike\ncursor pagination, which follows a `pageInfo` boolean. Suited to APIs whose\nquery language embeds `LIMIT … OFFSET …`: bake the limit\ninto the query string and parameterize only the offset with `${…}`.\n\nThe offset starts at `0`, is sent as a JSON number in the `variables` map on\nevery request, and advances by `page_size` after each page.",
+      "description": "Offset-into-query-variable pagination (query languages that embed `LIMIT … OFFSET …`).\n\nIncrements an integer offset injected into a GraphQL variable and\nterminates on a **short page** (fewer than `page_size` records) — unlike\ncursor pagination, which follows a `pageInfo` boolean. Suited to APIs whose\nquery language embeds `LIMIT … OFFSET …`: bake the limit\ninto the query string and parameterize only the offset with `${…}`.\n\nThe offset starts at `0`, is sent as a JSON number in the `variables` map on\nevery request, and advances by the rows each page returned. A page\nidentical to the previous one fails the run unless `allow_repeated_pages`\nis set.",
       "type": "object",
       "properties": {
         "type": {
@@ -13633,7 +13647,7 @@
           "minimum": 0
         },
         "stop_when_short": {
-          "description": "Terminate when a page yields fewer than `page_size` records (default\n`false`: pagination continues until a fully empty page, an identical\nrepeated page, or `max_pages`). A server that caps the page below\n`page_size` returns short pages mid-stream, so enable this only when the\nAPI is known never to clamp.",
+          "description": "Terminate when a page yields fewer than `page_size` records (default\n`false`: pagination continues until a fully empty page or `max_pages`;\na page identical to the previous one fails the run unless\n`allow_repeated_pages`). A server that caps the page below\n`page_size` returns short pages mid-stream, so enable this only when the\nAPI is known never to clamp.",
           "type": [
             "boolean",
             "string"
@@ -13647,6 +13661,21 @@
             "string"
           ],
           "default": false
+        },
+        "rows_path": {
+          "description": "JSONPath to the page's upstream row array, counted to decide whether\nthe page was full and how far the offset advances. Set it when\n`records_path` can return fewer rows than the server sent (a filter, a\nslice, or a path that drops rows missing a nested field): otherwise\nthe offset advances by the extracted count and rows are skipped. Also\nthe rows a repeated-page check fingerprints. When unset, behaviour is\nunchanged and `records_path` is the page.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-faucet-format": "jsonpath"
+        },
+        "allow_repeated_pages": {
+          "description": "Page past a page identical to the one just before it (and to an\nearlier one) instead of failing the run. Requires `max_pages`, which\nthen bounds a server that ignores the offset. An identical adjacent\npage otherwise fails the run: the server may ignore the offset or clamp\nit to its last page (every row may already have been read), or two\npages carry identical projected records. This flag accepts duplicate\nrows: a server that clamps the offset to its last page is read up to\n`max_pages` times, duplicating that page. Try `rows_path` or a unique\nprojected field first.",
+          "type": [
+            "boolean",
+            "string"
+          ]
         }
       },
       "additionalProperties": true
@@ -29361,7 +29390,7 @@
                           ]
                         },
                         "allow_repeated_pages": {
-                          "description": "Keep paging when a `PageNumber` / `Offset` / `OffsetInBody` page holds\nthe same records as an earlier, non-adjacent page of the pass, instead\nof failing the run. For feeds whose pages can legitimately repeat (a\nsparse report returning `[{\"count\": 0}]` on several pages). Requires\n`max_pages`, which then bounds a server that cycles pages. A page\nidentical to the page just before it still ends paging.",
+                          "description": "Page past repeated pages instead of failing the run: for `Offset` /\n`OffsetInBody`, a page identical to the page just before it (otherwise\nan error: the server may ignore or clamp the offset, so rows may be\nunread); for `PageNumber` / `Offset` / `OffsetInBody`, a page identical\nto an earlier, non-adjacent page of the pass. For feeds whose pages can\nlegitimately repeat (a sparse report returning `[{\"count\": 0}]` on\nseveral pages). Requires `max_pages`, which then bounds a server that\ncycles pages. It accepts duplicate rows: a server that clamps the\noffset to its last page is read up to `max_pages` times, duplicating\nthat page, so try a `total_path`, a `rows_path` or a unique projected\nfield first. It does not apply to a `PageNumber` page identical to the\npage just before it (a clamp-to-last-page echo): that still ends\npaging, and an incremental pass keeps no bookmark over it.",
                           "anyOf": [
                             {
                               "type": [
@@ -30733,7 +30762,7 @@
                           ]
                         },
                         "allow_repeated_pages": {
-                          "description": "Keep paging when a page holds the same records as an earlier,\nnon-adjacent page of the read, instead of failing the run — for feeds\nwhose pages can legitimately repeat. Requires `max_pages`, which then\nbounds a server that cycles pages. A page identical to the one just\nbefore it still ends paging, and a body cursor that repeats an earlier\none always fails.",
+                          "description": "Page past repeated pages instead of failing the run — for feeds whose\npages can legitimately repeat. Requires `max_pages`, which then bounds\na server that cycles pages. For `Offset` paging it covers a page\nidentical to the one just before it (otherwise an error) and one\nidentical to an earlier, non-adjacent page. It accepts duplicate rows:\na server that clamps the offset to its last page is read up to\n`max_pages` times, duplicating that page. It has no effect on\n`PageNumber` paging's adjacent echo (a repeat of the previous page\nstill ends paging, with a warning and a\n`faucet_source_page_echo_stops_total` count, because a server that\nignores the page parameter looks the same as a clamp), and a body\ncursor that repeats an earlier one always fails.",
                           "anyOf": [
                             {
                               "type": [
@@ -46295,7 +46324,7 @@
                               ]
                             },
                             "allow_repeated_pages": {
-                              "description": "Keep paging when a `PageNumber` / `Offset` / `OffsetInBody` page holds\nthe same records as an earlier, non-adjacent page of the pass, instead\nof failing the run. For feeds whose pages can legitimately repeat (a\nsparse report returning `[{\"count\": 0}]` on several pages). Requires\n`max_pages`, which then bounds a server that cycles pages. A page\nidentical to the page just before it still ends paging.",
+                              "description": "Page past repeated pages instead of failing the run: for `Offset` /\n`OffsetInBody`, a page identical to the page just before it (otherwise\nan error: the server may ignore or clamp the offset, so rows may be\nunread); for `PageNumber` / `Offset` / `OffsetInBody`, a page identical\nto an earlier, non-adjacent page of the pass. For feeds whose pages can\nlegitimately repeat (a sparse report returning `[{\"count\": 0}]` on\nseveral pages). Requires `max_pages`, which then bounds a server that\ncycles pages. It accepts duplicate rows: a server that clamps the\noffset to its last page is read up to `max_pages` times, duplicating\nthat page, so try a `total_path`, a `rows_path` or a unique projected\nfield first. It does not apply to a `PageNumber` page identical to the\npage just before it (a clamp-to-last-page echo): that still ends\npaging, and an incremental pass keeps no bookmark over it.",
                               "anyOf": [
                                 {
                                   "type": [
@@ -47667,7 +47696,7 @@
                               ]
                             },
                             "allow_repeated_pages": {
-                              "description": "Keep paging when a page holds the same records as an earlier,\nnon-adjacent page of the read, instead of failing the run — for feeds\nwhose pages can legitimately repeat. Requires `max_pages`, which then\nbounds a server that cycles pages. A page identical to the one just\nbefore it still ends paging, and a body cursor that repeats an earlier\none always fails.",
+                              "description": "Page past repeated pages instead of failing the run — for feeds whose\npages can legitimately repeat. Requires `max_pages`, which then bounds\na server that cycles pages. For `Offset` paging it covers a page\nidentical to the one just before it (otherwise an error) and one\nidentical to an earlier, non-adjacent page. It accepts duplicate rows:\na server that clamps the offset to its last page is read up to\n`max_pages` times, duplicating that page. It has no effect on\n`PageNumber` paging's adjacent echo (a repeat of the previous page\nstill ends paging, with a warning and a\n`faucet_source_page_echo_stops_total` count, because a server that\nignores the page parameter looks the same as a clamp), and a body\ncursor that repeats an earlier one always fails.",
                               "anyOf": [
                                 {
                                   "type": [

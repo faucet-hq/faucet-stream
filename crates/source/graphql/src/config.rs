@@ -109,8 +109,9 @@ pub struct GraphqlOffsetPagination {
     /// request — bake the limit into your query (`LIMIT 250 OFFSET ${q_offset}`).
     pub page_size: usize,
     /// Terminate when a page yields fewer than `page_size` records (default
-    /// `false`: pagination continues until a fully empty page, an identical
-    /// repeated page, or `max_pages`). A server that caps the page below
+    /// `false`: pagination continues until a fully empty page or `max_pages`;
+    /// a page identical to the previous one fails the run unless
+    /// `allow_repeated_pages`). A server that caps the page below
     /// `page_size` returns short pages mid-stream, so enable this only when the
     /// API is known never to clamp.
     #[serde(default)]

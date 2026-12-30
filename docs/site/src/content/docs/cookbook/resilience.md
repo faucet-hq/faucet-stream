@@ -170,6 +170,7 @@ is distinguishable from one that is slow for any other reason:
 | `faucet_source_throttled_total` | counter | `pipeline, row, connector` | Rate-limit responses received (`429`, a `RateLimited` error) — every one, retried or not. |
 | `faucet_source_throttle_wait_seconds` | histogram | `pipeline, row, connector` | Time actually slept after each one. |
 | `faucet_source_retries_total` | counter | `pipeline, row, connector, class` | Every source-side retry by class (`rate_limited`, `http_5xx`, `connection`, `timeout`) — the source-side mirror of `faucet_resilience_retries_total`. |
+| `faucet_source_page_echo_stops_total` | counter | `pipeline, row, connector, style` | Paging passes a source ended because a page repeated the previous one (a clamped last page, or a server ignoring the page parameter), by paging style. |
 
 The wait is **measured**, not read from the header: `rest`, `graphql` and `xml`
 sleep the server's `Retry-After` (seconds or an HTTP date; on `xml`/`graphql`
