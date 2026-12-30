@@ -9,7 +9,15 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const VERSION: u32 = 1;
-const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest handoff journal one parent invocation may store. It lives in the
+/// run's state store as one record, so it is bounded by what the stores accept
+/// (Postgres `jsonb`, Redis values) with room to spare; sixteen megabytes
+/// refused a parent of ~100k records, which `execution.max_fan_out_records`
+/// allows.
+pub(super) const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What the journal needs beyond its records (bookmarks, capture spec, clock).
+pub(super) const JOURNAL_OVERHEAD_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct CaptureSpec {

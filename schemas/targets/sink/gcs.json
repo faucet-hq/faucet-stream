@@ -6,12 +6,14 @@
   "properties": {
     "bucket": {
       "description": "GCS bucket name.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "connection"
     },
     "prefix": {
       "description": "Object-name prefix for written files.",
       "type": "string",
-      "default": ""
+      "default": "",
+      "x-faucet-destination": "object"
     },
     "path": {
       "description": "Object key template inside the bucket, after `prefix` — the file\nsink's `path` (#777). May contain `{part}` (numbered objects) and\n`${now.*}` tokens; a trailing `/` is a directory of\n`part-{part}<extension>` objects. When set, `file_extension` is not\nused. Unset: every run writes new objects named\n`<prefix><run id>-<part><file_extension>` (`<run id>` is a fresh\ntime-ordered UUID, `<part>` is `00001`, `00002`, …).\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
@@ -19,7 +21,8 @@
         "string",
         "null"
       ],
-      "x-faucet-format": "object-key"
+      "x-faucet-format": "object-key",
+      "x-faucet-destination": "object"
     },
     "if_exists": {
       "description": "What to do when an object of the same name already exists\n(`if_exists`): `replace` it (default), `append` to it (JSON Lines, CSV,\nraw text) or fail with `error` (#777). Needs `path`. `mode` is\naccepted as another name for this key, and `overwrite` /\n`error_if_exists` for its values.\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
@@ -86,7 +89,8 @@
         "string",
         "null"
       ],
-      "x-faucet-resource": "url"
+      "x-faucet-resource": "url",
+      "x-faucet-destination": "connection"
     },
     "compression": {
       "description": "Compression codec applied to each uploaded object body. Defaults to\n[`CompressionConfig::Auto`](faucet_core::CompressionConfig::Auto) —\nresolves against the object name (`path`'s, else `file_extension`, so\n`.jsonl.gz` triggers gzip).\nRequires the crate-local `compression` feature. Note: this sink does\n**not** set the GCS `Content-Encoding` metadata, so consumers must\ndecompress explicitly.",

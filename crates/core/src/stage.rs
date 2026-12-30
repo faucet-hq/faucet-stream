@@ -622,11 +622,27 @@ impl CompiledExplode {
         self.apply_with_limit(rec, 0, crate::MAX_BATCH_SIZE)
     }
 
+    #[cfg(test)]
     fn apply_with_limit(
         &self,
         rec: Value,
         produced: usize,
         limit: usize,
+    ) -> Result<Vec<Value>, FaucetError> {
+        self.apply_with_budget(rec, produced, limit, &mut 0, u64::MAX)
+    }
+
+    /// [`apply_with_limit`](Self::apply_with_limit) that also counts the
+    /// estimated JSON bytes of each row as it is made, into `bytes`, and stops
+    /// at the first row that takes the page past `max_bytes`: the bound holds
+    /// while one record explodes, not after.
+    fn apply_with_budget(
+        &self,
+        rec: Value,
+        produced: usize,
+        limit: usize,
+        bytes: &mut u64,
+        max_bytes: u64,
     ) -> Result<Vec<Value>, FaucetError> {
         let elements_count = match self.path.resolve(&rec)? {
             Some(Value::Array(elements)) if !elements.is_empty() => Some(elements.len()),
@@ -656,6 +672,14 @@ impl CompiledExplode {
         for element in elements {
             let mut child = rec.clone();
             self.merge_one(&mut child, &parent_segments, &leaf, element)?;
+            *bytes = bytes.saturating_add(crate::usage::estimate_json_bytes(&child));
+            if *bytes > max_bytes {
+                return Err(FaucetError::BudgetExceeded {
+                    budget: "explode output bytes".into(),
+                    limit: max_bytes,
+                    actual: *bytes,
+                });
+            }
             out.push(child);
         }
         Ok(out)
@@ -1316,12 +1340,8 @@ fn apply_stage_to_records(
         }
         #[cfg(feature = "transform-explode")]
         CompiledStage::Explode(e) => {
-            let limit = records.len().max(crate::MAX_BATCH_SIZE);
-            let mut out = Vec::new();
-            for record in records {
-                out.extend(e.apply_with_limit(record, out.len(), limit)?);
-            }
-            Ok(out)
+            let limit = explode_limit(records.len());
+            explode_page(records, e, limit, EXPLODE_PAGE_BYTES)
         }
         #[cfg(feature = "transform-cdc-unwrap")]
         CompiledStage::CdcUnwrap(c) => fan_out(records, |rec| c.apply(rec)),
@@ -1339,6 +1359,42 @@ fn apply_stage_to_records(
     }
 }
 
+/// Explode `records` with `e`, refusing more than `limit` rows or `max_bytes`
+/// estimated JSON bytes in the output.
+#[cfg(feature = "transform-explode")]
+fn explode_page(
+    records: Vec<Value>,
+    e: &CompiledExplode,
+    limit: usize,
+    max_bytes: u64,
+) -> Result<Vec<Value>, FaucetError> {
+    let mut out = Vec::new();
+    let mut bytes = 0u64;
+    for record in records {
+        let exploded = e.apply_with_budget(record, out.len(), limit, &mut bytes, max_bytes)?;
+        out.extend(exploded);
+    }
+    Ok(out)
+}
+
+/// The most estimated JSON bytes one explode stage may produce for a page:
+/// memory must not scale with records times fan-out whatever the row count.
+#[cfg(feature = "transform-explode")]
+const EXPLODE_PAGE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The most records one explode stage may produce from a page of `input`
+/// records: 10,000 per input record, never below [`crate::MAX_BATCH_SIZE`] (one
+/// record may fan out that far) and never above four times it. A tighter
+/// bound refused ordinary pages (a thousand orders of a few thousand lines
+/// each); the row ceiling and [`EXPLODE_PAGE_BYTES`] together still stop a
+/// runaway amplification from exhausting memory.
+#[cfg(feature = "transform-explode")]
+fn explode_limit(input: usize) -> usize {
+    input
+        .saturating_mul(10_000)
+        .clamp(crate::MAX_BATCH_SIZE, 4 * crate::MAX_BATCH_SIZE)
+}
+
 fn fan_out(
     records: Vec<Value>,
     mut each: impl FnMut(Value) -> Result<Vec<Value>, FaucetError>,
@@ -1352,6 +1408,45 @@ fn fan_out(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "transform-explode")]
+    #[test]
+    fn the_explode_limit_scales_with_the_page_and_is_capped() {
+        use crate::MAX_BATCH_SIZE;
+        assert_eq!(explode_limit(0), MAX_BATCH_SIZE);
+        assert_eq!(explode_limit(1), MAX_BATCH_SIZE);
+        assert_eq!(
+            explode_limit(1000),
+            4 * MAX_BATCH_SIZE,
+            "1000 records of 2000 lines fit"
+        );
+        assert_eq!(explode_limit(usize::MAX), 4 * MAX_BATCH_SIZE);
+    }
+
+    #[cfg(feature = "transform-explode")]
+    #[test]
+    fn explode_bounds_the_output_bytes_of_a_page() {
+        let compiled = CompiledExplode::compile(&ExplodeSpec {
+            path: "items".into(),
+            prefix: None,
+            separator: "_".into(),
+            on_missing: OnMissing::Passthrough,
+        })
+        .unwrap();
+        let record = json!({"items": ["aaaaaaaaaa", "bbbbbbbbbb"]});
+        assert_eq!(
+            explode_page(vec![record.clone()], &compiled, 100, 1000)
+                .unwrap()
+                .len(),
+            2
+        );
+        match explode_page(vec![record.clone(), record], &compiled, 100, 20) {
+            Err(FaucetError::BudgetExceeded { budget, limit, .. }) => {
+                assert_eq!((budget.as_str(), limit), ("explode output bytes", 20));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[cfg(feature = "transform-filter")]
     #[test]
     fn json_eq_compares_two_non_integers_by_value() {

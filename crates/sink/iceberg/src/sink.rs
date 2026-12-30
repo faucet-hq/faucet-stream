@@ -949,9 +949,15 @@ fn active_watermark<'a>(
         None => Ok(None),
         Some((_, value)) if active && !conflicting => Ok(Some(value.to_owned())),
         Some(_) if conflicting => Err(watermark_recovery_error(scope, "conflicting tokens")),
+        // Not repaired automatically on purpose: a token carried as a table
+        // property outlives `expire_snapshots`, but it also outlives a
+        // rolled-back commit, and the two cannot be told apart once the
+        // snapshot is gone. Trusting it would skip pages after a rollback.
         Some(_) => Err(watermark_recovery_error(
             scope,
-            "token outside retained main ancestry",
+            "token outside retained main ancestry (its snapshot was expired, or the commit was \
+             rolled back); if it was only expired, set the table's commit-token property for \
+             this scope to the last confirmed token",
         )),
     }
 }

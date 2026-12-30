@@ -7,11 +7,13 @@
     "connection_url": {
       "description": "PostgreSQL connection URL (e.g. `postgres://user:pass@host/db`).",
       "type": "string",
-      "x-faucet-resource": "url"
+      "x-faucet-resource": "url",
+      "x-faucet-destination": "connection"
     },
     "table_name": {
       "description": "Target table name.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "schema": {
       "description": "Optional schema (namespace) qualifying [`table_name`](Self::table_name).\n\nWhen set, both the AutoMap column-discovery probe and the `INSERT`\ntarget `schema.table_name` explicitly. When unset (the default), the\ntable resolves against the connection's `search_path`, and column\ndiscovery is scoped to whichever schema the `INSERT` actually resolves\nto — so a same-named table in another schema no longer pollutes the\nAutoMap column set (#146 M13).",
@@ -19,7 +21,8 @@
         "string",
         "null"
       ],
-      "default": null
+      "default": null,
+      "x-faucet-destination": "object"
     },
     "column_mapping": {
       "description": "How to map JSON records to columns. Defaults to a single `jsonb`\ncolumn named `data`.",

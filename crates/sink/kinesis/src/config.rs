@@ -84,13 +84,15 @@ pub enum ValueFormat {
 #[serde(deny_unknown_fields)]
 pub struct KinesisSinkConfig {
     /// Kinesis Data Stream name.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub stream_name: String,
     /// AWS region. `None` uses the SDK default chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-destination" = "connection"))]
     pub region: Option<String>,
     /// Custom endpoint URL for LocalStack / VPC endpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-faucet-resource" = "url"))]
+    #[schemars(extend("x-faucet-resource" = "url", "x-faucet-destination" = "connection"))]
     pub endpoint_url: Option<String>,
     /// AWS credentials. Defaults to the SDK default provider chain.
     #[serde(default)]

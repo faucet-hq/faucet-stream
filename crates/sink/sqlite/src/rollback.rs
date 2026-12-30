@@ -8,8 +8,8 @@ use crate::sink::quote_ident_sqlite;
 use crate::sink::{BEGIN_WRITE, SqliteDriver};
 use faucet_core::FaucetError;
 use faucet_core::rollback::{
-    JournalEntry, JournalSql, RollbackMode, RollbackOptions, RollbackOutcome, canonical_key,
-    key_json,
+    JournalEntry, JournalSql, RollbackMode, RollbackOptions, RollbackOutcome, TOMBSTONE_TABLE,
+    already_undone, canonical_key, key_json, parse_tombstone_image, tombstone_image, tombstone_key,
 };
 use serde_json::Value;
 use sqlx::{Row, TypeInfo, ValueRef};
@@ -575,6 +575,11 @@ impl SqliteDriver {
                 "sqlite rollback requires column_mapping: auto_map".into(),
             ));
         }
+        // A committed undo left a tombstone (written in its own transaction): a
+        // repeat answers from it and touches nothing.
+        if let Some((deleted, restored)) = self.undo_tombstone(run_id).await? {
+            return Ok(already_undone(deleted, restored));
+        }
         if !self.table_exists(&self.config.table_name).await? {
             return Ok(RollbackOutcome::nothing(format!(
                 "table {} does not exist",
@@ -591,6 +596,19 @@ impl SqliteDriver {
             RollbackMode::Upsert => self.rollback_upsert(&mut tx, run_id, opts).await?,
             RollbackMode::Overwrite => self.rollback_overwrite(&mut tx, run_id, opts).await?,
         };
+        if outcome.applied && !opts.dry_run && outcome.note.is_none() {
+            // SQLite DDL is transactional, so the journal is created inside
+            // the undo's own transaction when it is missing.
+            self.ensure_journal(&mut tx).await?;
+            sqlx::query(&journal_sql().insert(1))
+                .bind(run_id)
+                .bind(TOMBSTONE_TABLE)
+                .bind(tombstone_key(&self.config.table_name))
+                .bind(tombstone_image(outcome.deleted, outcome.restored))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| sink_err("write tombstone", e))?;
+        }
         if outcome.applied && !opts.dry_run {
             tx.commit().await.map_err(|e| sink_err("commit", e))?;
         } else {
@@ -599,6 +617,29 @@ impl SqliteDriver {
                 .map_err(|e| sink_err("rollback tx", e))?;
         }
         Ok(outcome)
+    }
+
+    /// What a committed undo of `run_id` against this table did, when its
+    /// tombstone exists.
+    async fn undo_tombstone(&self, run_id: &str) -> Result<Option<(u64, u64)>, FaucetError> {
+        if !self.table_exists(JOURNAL).await? {
+            return Ok(None);
+        }
+        let rows = sqlx::query(&journal_sql().select())
+            .bind(run_id)
+            .bind(TOMBSTONE_TABLE)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| sink_err("read tombstone", e))?;
+        let want = tombstone_key(&self.config.table_name);
+        for r in &rows {
+            let key: String = r.get(0);
+            if key == want {
+                let image: Option<String> = r.get(1);
+                return Ok(Some(parse_tombstone_image(image.as_deref())));
+            }
+        }
+        Ok(None)
     }
 
     async fn rollback_append(
@@ -1006,6 +1047,15 @@ impl SqliteDriver {
         .execute(&mut *tx)
         .await
         .map_err(|e| sink_err("forget run", e))?;
+        // The undo's tombstone lives exactly as long as the intent.
+        sqlx::query(&format!(
+            "DELETE FROM {JOURNAL} WHERE run_id = ? AND table_name = ?"
+        ))
+        .bind(run_id)
+        .bind(TOMBSTONE_TABLE)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| sink_err("forget tombstone", e))?;
         tx.commit().await.map_err(|e| sink_err("commit", e))?;
         Ok(())
     }

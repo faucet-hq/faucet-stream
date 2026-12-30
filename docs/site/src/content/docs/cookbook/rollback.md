@@ -132,7 +132,8 @@ so the undone rows are not read again.
 `POST /v1/runs/{id}/rollback` undoes one invocation of a run submitted to
 `faucet serve` (`{invocation_id?, row?, config?, dry_run, force}` — the
 config is taken from the stored run when the server keeps it, otherwise pass
-it). Admin-only (`Rollback` permission), audited as `run.rollback`. The web
+it). Admin-only (`Rollback` permission), audited as `run.rollback`
+(`run.rollback.resume` when it carries `resume`). The web
 console's run detail page shows each invocation's run id and a **Roll back…**
 panel with the same dry-run / force controls.
 
@@ -140,6 +141,57 @@ Rolling back a run that a [feed](/faucet-stream/cookbook/feeds/#rolling-back-a-d
 delivery started undoes the destination only. The feed keeps its position,
 the delivery is paused, and the report's `note` says whether resuming
 redelivers the events or which event to replay from.
+
+## Interrupted rollbacks
+
+A rollback undoes the destination and then rewinds the bookmark (and the
+exactly-once watermark). If the process dies between the two, the marker of the
+run in the state store keeps an `undo` record, and every later run of the row,
+every other rollback of it and every run that writes the same scope is refused
+until it is finished, so the bookmark is never left past rows that were undone.
+
+What finishes it:
+
+- **The next run of the row.** Holding the row's own lease, before it reads the
+  bookmark or builds a source, it completes the interrupted rollback exactly as
+  it was requested: `--force` only if the original request carried it, and only
+  against the same sink settings (kind, destination, write mode, key, column
+  mapping, scope). A marker written by an older release, one whose sink settings
+  changed since, one that failed five times, and one belonging to another row are
+  left to a person: the run is refused with the usual message. Runs derived for
+  backfill, mirror snapshots, verify repairs, DLQ replays, and members of an
+  overwrite group, are always refused rather than completed.
+- **`faucet rollback config.yaml --resume`** (`--row` to pick a row) finishes
+  every interrupted rollback of the config, whatever the reason a run would not.
+  `--list` marks the interrupted ones: "the next run finishes it", or "needs
+  manual resume" for a marker an older release wrote.
+- **`faucet serve`.** Each rollback it starts is remembered in the run history
+  (`rollback_intent:<run>`, at most 1000 open) before it begins. A clustered
+  server finishes the open ones at its next lease tick from the run's stored
+  config, as `system`, under the run's tenant, audited as `run.rollback.resume`
+  with both the original requester and the resumer. A single server stores no
+  config (it would keep possibly literal credentials in the history for as long
+  as the intent lives), so it only reports: `/readyz` shows `rollbacks_pending`,
+  the `FaucetServeRollbackPending` alert fires after 15 minutes, and the console
+  shows a banner to admins. Finish them with `faucet rollback --resume`, or
+  repeat `POST /v1/runs/{id}/rollback` with `"resume": true` and the run's
+  `config`. At 1000 open ones a new rollback is refused (`503
+  rollback_intents_full`); none is ever dropped to make room.
+
+Every step is safe to repeat. A sink that has undone a run writes a
+**tombstone** in the same transaction as the undo; a repeat of the undo answers
+from it, applied, with the first undo's counts and without touching the
+destination, even when the kept previous table is gone (an overwrite) or the
+journal was cleared (an upsert). The bookmark and watermark are put back to
+absolute values from the marker. MySQL swaps tables with auto-committing DDL, so
+its overwrite undo brackets the swap with an `undoing` row committed first and
+the `undone` row after it, and a retry reads the tables to see where it
+stopped; MySQL needs InnoDB tables, as the sink does everywhere. The tombstone
+rows live in `_faucet_run_journal` and are removed when the run is forgotten; an
+older release's cleanup leaves at most one small row per rolled-back run behind.
+
+A sink plugin that implements `rollback_run` must make a repeat safe: either
+the same answer, or "nothing found" (the older inference still applies to it).
 
 ## Limits
 

@@ -527,7 +527,7 @@ pub async fn reload(
             .delivering(rec.pipeline_name_suffix.as_deref(), rec.feed.is_some()),
     )
     .await?;
-    check_dynamic_rows(&loaded, rec.dynamic_rows_digest.as_deref())?;
+    check_dynamic_rows(state, &loaded, rec.dynamic_rows_digest.as_deref()).await?;
     Ok(loaded)
 }
 
@@ -635,13 +635,44 @@ pub(crate) fn dynamic_rows_digest(loaded: &LoadedSubmission) -> Result<Option<St
     Ok(Some(format!("{:x}", Sha256::digest(material))))
 }
 
-fn check_dynamic_rows(loaded: &LoadedSubmission, admitted: Option<&str>) -> Result<(), ServeError> {
+async fn check_dynamic_rows(
+    state: &ServerState,
+    loaded: &LoadedSubmission,
+    admitted: Option<&str>,
+) -> Result<(), ServeError> {
     let current = dynamic_rows_digest(loaded)?;
-    if current.as_deref() == admitted {
+    // A run recorded without a digest was enqueued by a replica from before the
+    // digest existed. That is only possible while such a replica can still be
+    // running: once every live member records digests, a missing one is
+    // refused rather than trusted.
+    let tolerate_missing = admitted.is_none()
+        && current.is_some()
+        && !members_have(state, crate::serve::history::CAP_DYNAMIC_ROWS_PIN)
+            .await
+            .map_err(ServeError::from)?;
+    if tolerate_missing {
+        tracing::warn!(
+            "running a stored run that has no generated-row digest (a replica without the digest is still a member)"
+        );
+    }
+    dynamic_rows_verdict(current.as_deref(), admitted, tolerate_missing)
+}
+
+fn dynamic_rows_verdict(
+    current: Option<&str>,
+    admitted: Option<&str>,
+    tolerate_missing: bool,
+) -> Result<(), ServeError> {
+    if admitted.is_none() && (current.is_none() || tolerate_missing) {
+        return Ok(());
+    }
+    if current == admitted {
         return Ok(());
     }
     Err(ServeError::Unprocessable {
-        message: "generated row selection differs from the admitted run or was never recorded; submit a new run".into(),
+        message: "generated row selection differs from the admitted run or was admitted without \
+                  one; submit a new run"
+            .into(),
         details: None,
     })
 }
@@ -1563,19 +1594,58 @@ pub async fn rollback(
         auth,
     };
     let nodes = loaded.nodes.clone();
+    let dry_run = req.dry_run;
+    // Remember the rollback before it starts, so a restart can find and finish
+    // it (#1168 O3). Refused at the cap rather than dropping an older one.
+    if !dry_run {
+        crate::serve::rollback_intents::record(
+            state,
+            &crate::serve::rollback_intents::RollbackIntent {
+                run_id: id.to_string(),
+                invocation_id: inputs.run_id.clone(),
+                row: inputs.row.clone(),
+                tenant: rec.tenant.clone(),
+                requested_by: principal.actor().principal.clone(),
+                requested_at: chrono::Utc::now(),
+                force: req.force,
+            },
+        )
+        .await?;
+    }
+    let audit_action = if req.resume {
+        "run.rollback.resume"
+    } else {
+        "run.rollback"
+    };
     // A rollback undoes the destination and then rewinds the bookmark: it
     // finishes even if the client goes away, so it never stops between them,
     // and its audit record is written with it, whatever the outcome.
     let (audit_state, actor, run_id) = (state.clone(), principal.actor(), id.to_string());
-    let dry_run = req.dry_run;
+    let requester = actor.principal.clone();
     let report = detached(None, async move {
         let _permit = permit;
         let outcome = caught(
             "rollback",
-            super::local::rollback_nodes(&run_as, &nodes, &inputs),
+            crate::rollback::REQUESTER.scope(
+                requester,
+                super::local::rollback_nodes(&run_as, &nodes, &inputs),
+            ),
         )
         .await
         .map_err(cli_to_serve);
+        // Whatever the rollback answered, nothing is left in flight unless it
+        // failed: a failure may have left its marker, which the intent keeps
+        // findable.
+        // A failure that left no partly applied undo (an unknown or unreadable
+        // marker, a live run holding the lease, a changed sink) also closes
+        // it, or stale intents would fill the cap and keep the alert up.
+        if !dry_run {
+            let settled =
+                outcome.is_ok() || !crate::rollback::undo_may_be_partial(&nodes, &inputs).await;
+            if settled {
+                crate::serve::rollback_intents::clear(&audit_state, &run_id, &inputs.run_id).await;
+            }
+        }
         match &outcome {
             Ok(report) => {
                 let result = if dry_run {
@@ -1590,7 +1660,7 @@ pub async fn rollback(
                 crate::serve::audit::write(
                     &audit_state,
                     &actor,
-                    "run.rollback",
+                    audit_action,
                     Some(run_id),
                     None,
                     result,
@@ -1601,7 +1671,7 @@ pub async fn rollback(
                 crate::serve::audit::write_detail(
                     &audit_state,
                     &actor,
-                    "run.rollback",
+                    audit_action,
                     Some(run_id),
                     crate::secrets::registry::redact_message(&e.to_string()),
                     "error",
@@ -2611,13 +2681,113 @@ matrix:
             policy_pin: None,
         };
         let digest = dynamic_rows_digest(&loaded).unwrap().unwrap();
+        let verdict = |loaded: &LoadedSubmission, admitted: Option<&str>, tolerate: bool| {
+            dynamic_rows_verdict(
+                dynamic_rows_digest(loaded).unwrap().as_deref(),
+                admitted,
+                tolerate,
+            )
+        };
         loaded.nodes.reverse();
-        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_ok());
-        assert!(check_dynamic_rows(&loaded, None).is_err());
+        assert!(verdict(&loaded, Some(&digest), false).is_ok());
+        // A run with no digest is refused once every member records one, and
+        // tolerated only while a replica from before the digest may be running.
+        assert!(verdict(&loaded, None, false).is_err());
+        assert!(verdict(&loaded, None, true).is_ok());
         loaded.nodes[0].id = "new-dataset".into();
-        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_err());
+        assert!(verdict(&loaded, Some(&digest), false).is_err());
         loaded.nodes.pop();
-        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_err());
+        assert!(verdict(&loaded, Some(&digest), true).is_err());
+    }
+
+    fn generated_rows_submission() -> LoadedSubmission {
+        let yaml = r#"
+version: 1
+pipeline:
+  source:
+    type: rest
+    config:
+      base_url: https://example.invalid
+      discovery: { fan_out: true }
+  sink: { type: stdout, config: {} }
+matrix:
+  - id: admitted
+"#;
+        let cfg = crate::config::parse_with_extension(yaml, "yaml").unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        LoadedSubmission {
+            cfg,
+            nodes,
+            tenant: None,
+            policy_pin: None,
+        }
+    }
+
+    /// A single server (every member records digests) refuses a stored run
+    /// with no digest and accepts one with the right digest.
+    #[tokio::test]
+    async fn a_single_server_refuses_a_run_admitted_without_a_digest() {
+        let state = crate::serve::test_support::test_state();
+        let loaded = generated_rows_submission();
+        let digest = dynamic_rows_digest(&loaded).unwrap().unwrap();
+        check_dynamic_rows(&state, &loaded, Some(&digest))
+            .await
+            .unwrap();
+        let err = check_dynamic_rows(&state, &loaded, None).await.unwrap_err();
+        assert!(matches!(err, ServeError::Unprocessable { .. }), "{err:?}");
+        // A config with no generated rows has nothing to record or compare.
+        let mut plain = generated_rows_submission();
+        plain.cfg.pipeline.source.as_mut().unwrap().config = serde_json::json!({});
+        check_dynamic_rows(&state, &plain, None).await.unwrap();
+    }
+
+    /// While a live member lacks the digest capability (a rolling upgrade) a
+    /// stored run without a digest is tolerated.
+    #[tokio::test]
+    async fn a_missing_digest_is_tolerated_while_a_member_lacks_the_capability() {
+        use crate::serve::history::RunHistory as _;
+        let dir = tempfile::tempdir().unwrap();
+        let history = crate::serve::history::sqlite::SqliteHistory::connect(
+            &format!("sqlite:{}", dir.path().join("h.db").display()),
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(30),
+            "old".into(),
+        )
+        .await
+        .unwrap();
+        history
+            .heartbeat_instance(&crate::serve::history::InstanceHeartbeat {
+                started_at: chrono::Utc::now(),
+                listen: None,
+                max_concurrent: 1,
+                in_flight: 0,
+                state_format: 0,
+                pools: Vec::new(),
+                capabilities: Vec::new(),
+                clock_offset_ms: None,
+            })
+            .await
+            .unwrap();
+        let mut config = crate::serve::test_support::test_config();
+        config.cluster.enabled = true;
+        let state = ServerState::new(
+            &config,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            std::sync::Arc::new(history),
+            crate::serve::logs::LogHub::new(),
+            None,
+            #[cfg(feature = "triggers")]
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        let loaded = generated_rows_submission();
+        check_dynamic_rows(&state, &loaded, None).await.unwrap();
+        // A digest that does not match is refused whatever the members.
+        assert!(
+            check_dynamic_rows(&state, &loaded, Some("other"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

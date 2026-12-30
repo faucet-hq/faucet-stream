@@ -69,6 +69,12 @@ pub async fn with_lease_loss<F: std::future::Future>(
     LEASE_LOSS.scope(lost, future).await
 }
 
+/// The lease-loss token installed on the current task, if any, so a caller
+/// that spawns its own tasks (the topology's node tasks) can install it there.
+pub(crate) fn current_lease_loss() -> Option<tokio_util::sync::CancellationToken> {
+    LEASE_LOSS.try_with(Clone::clone).ok().flatten()
+}
+
 pub(crate) fn check_lease_admission() -> Result<(), FaucetError> {
     if LEASE_LOSS
         .try_with(|lost| lost.as_ref().is_some_and(|token| token.is_cancelled()))
@@ -4283,6 +4289,31 @@ mod tests {
     }
 
     // ── Streaming mode tests ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn the_lease_loss_token_can_be_read_back_to_re_scope_spawned_tasks() {
+        assert!(current_lease_loss().is_none());
+        let lost = tokio_util::sync::CancellationToken::new();
+        with_lease_loss(Some(lost.clone()), async {
+            let seen = current_lease_loss().expect("installed");
+            assert!(check_lease_admission().is_ok());
+            lost.cancel();
+            assert!(seen.is_cancelled());
+            assert!(check_lease_admission().is_err());
+            // A spawned task starts without it until it is re-scoped.
+            let inner = tokio::spawn(async { current_lease_loss().is_none() })
+                .await
+                .unwrap();
+            assert!(inner);
+            let rescoped = tokio::spawn(with_lease_loss(Some(seen), async {
+                check_lease_admission().is_err()
+            }))
+            .await
+            .unwrap();
+            assert!(rescoped);
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn lease_loss_while_polling_refuses_the_page_and_terminal_flush() {

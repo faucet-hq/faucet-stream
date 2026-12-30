@@ -978,34 +978,301 @@ fn recovery_evidence(mem: &Mem) -> std::collections::BTreeMap<String, Vec<u8>> {
 }
 
 #[tokio::test]
-async fn partial_overwrite_refuses_begin_abort_and_commit_without_mutation() {
+async fn an_interrupted_move_into_place_is_finished_by_the_next_run() {
+    let mem = Arc::new(Mem::default());
+    for n in [1, 2, 3] {
+        mem.objects.lock().unwrap().insert(
+            format!("pre/d/part-0000{n}.jsonl"),
+            b"{\"old\":1}\n".to_vec(),
+        );
+    }
+    let w = overwrite_remote(&mem);
+    w.begin_overwrite().await.unwrap();
+    w.write_rows(&rows(2)).await.unwrap();
+    w.flush().await.unwrap();
+    let swap = format!("pre/d/{}/part-00002.jsonl", w.template().swap_dir_name());
+    *mem.fail_rename_key.lock().unwrap() = Some(swap);
+    assert!(w.commit_overwrite().await.is_err());
+    *mem.fail_rename_key.lock().unwrap() = None;
+
+    overwrite_remote(&mem).begin_overwrite().await.unwrap();
+    let keys: Vec<String> = mem
+        .keys()
+        .into_iter()
+        .filter(|k| !k.contains(".faucet-"))
+        .collect();
+    assert_eq!(keys, ["pre/d/part-00001.jsonl", "pre/d/part-00002.jsonl"]);
+    assert_eq!(mem.text("pre/d/part-00002.jsonl"), "{\"i\":1}\n");
+}
+
+#[tokio::test]
+async fn an_abort_after_the_move_started_finishes_it() {
     let mem = Arc::new(Mem::default());
     let w = overwrite_remote(&mem);
     w.begin_overwrite().await.unwrap();
     w.write_rows(&rows(2)).await.unwrap();
     w.flush().await.unwrap();
-    let tag = w.template().swap_dir_name();
-    let swap = format!("pre/d/{tag}/part-00002.jsonl");
-    *mem.fail_rename_key.lock().unwrap() = Some(swap.clone());
+    let swap = format!("pre/d/{}/part-00002.jsonl", w.template().swap_dir_name());
+    *mem.fail_rename_key.lock().unwrap() = Some(swap);
     assert!(w.commit_overwrite().await.is_err());
     *mem.fail_rename_key.lock().unwrap() = None;
+    overwrite_remote(&mem).abort_overwrite().await.unwrap();
+    assert_eq!(
+        output_keys(&mem),
+        ["pre/d/part-00001.jsonl", "pre/d/part-00002.jsonl"]
+    );
+    overwrite_remote(&mem).commit_overwrite().await.unwrap_err();
+}
+
+/// The recovery table's remaining rows: a file lost from both places is an
+/// error; a marker a newer commit superseded is only dropped; a ledger at the
+/// marker's sequence with no receipt (the previous release's order) is a
+/// finished commit.
+async fn partial_commit(mem: &Arc<Mem>) {
+    let w = overwrite_remote(mem);
+    w.begin_overwrite().await.unwrap();
+    w.write_rows(&rows(2)).await.unwrap();
+    w.flush().await.unwrap();
+    let swap = format!("pre/d/{}/part-00002.jsonl", w.template().swap_dir_name());
+    *mem.fail_rename_key.lock().unwrap() = Some(swap);
+    assert!(w.commit_overwrite().await.is_err());
+    *mem.fail_rename_key.lock().unwrap() = None;
+}
+
+fn marker_manifest(mem: &Mem) -> CommitManifest {
+    let objects = mem.objects.lock().unwrap();
+    let (_, bytes) = objects
+        .iter()
+        .find(|(k, _)| k.ends_with(&format!("/{COMMIT_MARKER}")))
+        .expect("a commit marker");
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    serde_json::from_str(text.lines().nth(1).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_staged_file_lost_from_both_places_is_an_error() {
+    let mem = Arc::new(Mem::default());
+    partial_commit(&mem).await;
+    let swapped: Vec<String> = mem
+        .keys()
+        .into_iter()
+        .filter(|k| k.ends_with("/part-00002.jsonl") && k.contains(".faucet-overwrite-"))
+        .collect();
+    assert_eq!(swapped.len(), 1);
+    mem.objects.lock().unwrap().remove(&swapped[0]);
+    let err = overwrite_remote(&mem).begin_overwrite().await.unwrap_err();
+    assert!(
+        matches!(&err, FaucetError::Sink(e) if e.contains("neither")),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn an_older_file_of_the_same_name_is_not_taken_for_a_moved_one() {
+    let mem = Arc::new(Mem::default());
+    for n in [1, 2] {
+        mem.objects.lock().unwrap().insert(
+            format!("pre/d/part-0000{n}.jsonl"),
+            b"{\"old\":1}\n".to_vec(),
+        );
+    }
+    partial_commit(&mem).await;
+    // The staged copy vanished (an operator cleaned it) and nothing records
+    // that this commit started moving it.
+    let staged = mem
+        .keys()
+        .into_iter()
+        .find(|k| k.ends_with("/part-00002.jsonl") && k.contains(".faucet-overwrite-"))
+        .unwrap();
+    mem.objects.lock().unwrap().remove(&staged);
     mem.objects
         .lock()
         .unwrap()
-        .insert("pre/d/part-00002.jsonl".into(), b"old2".to_vec());
-    let before = recovery_evidence(&mem);
-    assert_eq!(before["pre/d/part-00001.jsonl"], b"{\"i\":0}\n");
-    assert!(before.contains_key(&swap));
-    for action in ["begin", "abort", "commit"] {
-        let retry = overwrite_remote(&mem);
-        let result = match action {
-            "begin" => retry.begin_overwrite().await,
-            "abort" => retry.abort_overwrite().await,
-            _ => retry.commit_overwrite().await,
-        };
-        assert!(matches!(result, Err(FaucetError::Sink(e)) if e.contains("does not match")));
-        assert_eq!(recovery_evidence(&mem), before, "{action}");
+        .retain(|k, _| !k.contains("/moving-"));
+    let err = overwrite_remote(&mem).begin_overwrite().await.unwrap_err();
+    assert!(
+        matches!(&err, FaucetError::Sink(e) if e.contains("cannot be shown")),
+        "{err}"
+    );
+    assert_eq!(mem.text("pre/d/part-00002.jsonl"), "{\"old\":1}\n");
+}
+
+#[tokio::test]
+async fn a_marker_a_newer_commit_superseded_is_dropped_not_validated() {
+    let mem = Arc::new(Mem::default());
+    partial_commit(&mem).await;
+    let ledger = mem
+        .keys()
+        .into_iter()
+        .find(|k| k.ends_with(".commits/last"))
+        .expect("a ledger");
+    let newer = marker_manifest(&mem).seq + 1;
+    mem.objects
+        .lock()
+        .unwrap()
+        .insert(ledger, newer.to_string().into_bytes());
+    // The staging no longer matches the manifest, as after a partial move.
+    overwrite_remote(&mem).begin_overwrite().await.unwrap();
+    assert!(
+        !mem.keys()
+            .iter()
+            .any(|k| k.ends_with(&format!("/{COMMIT_MARKER}"))),
+        "{:?}",
+        mem.keys()
+    );
+}
+
+#[tokio::test]
+async fn a_ledger_at_the_marker_sequence_without_a_receipt_is_a_finished_commit() {
+    let mem = Arc::new(Mem::default());
+    partial_commit(&mem).await;
+    let ledger = mem
+        .keys()
+        .into_iter()
+        .find(|k| k.ends_with(".commits/last"))
+        .expect("a ledger");
+    let seq = marker_manifest(&mem).seq;
+    mem.objects
+        .lock()
+        .unwrap()
+        .insert(ledger, seq.to_string().into_bytes());
+    mem.objects
+        .lock()
+        .unwrap()
+        .retain(|k, _| !k.ends_with("/overwrite-receipt"));
+    overwrite_remote(&mem).begin_overwrite().await.unwrap();
+    let receipt = mem
+        .keys()
+        .into_iter()
+        .find(|k| k.ends_with("/overwrite-receipt"))
+        .expect("the receipt is written");
+    assert!(mem.text(&receipt).contains(&format!("\"seq\":{seq}")));
+}
+
+/// A writer that holds the output's fence and one that has no advisory locks
+/// (another client of the same export) share the lease lock, so they can never
+/// run an overwrite's begin, commit or abort at the same time.
+#[tokio::test]
+async fn a_fence_mode_writer_and_a_lease_only_writer_exclude_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = jsonl();
+    s.write_mode = FileWriteMode::Overwrite;
+    let fenced = local(dir.path(), "o.jsonl", s.clone()).with_lock_timings(timeout_timings());
+    assert!(fenced.backend.requires_execution_fence());
+    let full = dir.path().join("o.jsonl");
+    let (d, t) =
+        NameTemplate::from_path(full.to_str().unwrap(), s.format, s.codec, s.rolls_over()).unwrap();
+    let backend = LocalBackend::new(&d, &t, true).without_fence();
+    let lease_only = FileWriter::new(s.clone(), t, Arc::new(backend))
+        .unwrap()
+        .with_lock_timings(hold_timings());
+    assert!(!lease_only.backend.requires_execution_fence());
+
+    // The lease-only writer holds the commit lock: the fenced one's
+    // begin, commit and abort are all refused, not run beside it.
+    let Acquired::Held(held) = lease_only
+        .lock(Purpose::Commit, std::time::Duration::from_secs(5))
+        .await
+        .unwrap()
+    else {
+        panic!("the lease lock is available");
+    };
+    for result in [
+        fenced.begin_overwrite().await,
+        fenced.commit_overwrite().await,
+        fenced.abort_overwrite().await,
+    ] {
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("another run"), "{e}");
     }
+    held.release().await;
+    // Released, the fenced writer proceeds, and holds the lock while it does:
+    // the lease-only writer is refused during a fenced begin.
+    fenced.begin_overwrite().await.unwrap();
+    fenced.abort_overwrite().await.unwrap();
+}
+
+/// The moving records are JSON, so any name round-trips, one file per batch;
+/// and they are removed when the marker they belong to is dropped.
+#[tokio::test]
+async fn moving_records_round_trip_any_name_and_go_with_their_marker() {
+    let mem = Arc::new(Mem::default());
+    let w = overwrite_remote(&mem);
+    w.begin_overwrite().await.unwrap();
+    let names: Vec<String> = vec!["line\nbreak".into(), "tab\tname".into(), "cr\rname".into()];
+    w.backend
+        .write_side_file("moving-5-0", &serde_json::to_string(&names[..2]).unwrap())
+        .await
+        .unwrap();
+    w.backend
+        .write_side_file("moving-5-1", &serde_json::to_string(&names[2..]).unwrap())
+        .await
+        .unwrap();
+    w.backend
+        .write_side_file("moving-5-2", "not json")
+        .await
+        .unwrap();
+    let read = w.read_moving(5).await.unwrap();
+    assert_eq!(read, names.iter().cloned().collect());
+    assert!(w.read_moving(6).await.unwrap().is_empty());
+    w.drop_moving(5, None).await;
+    assert!(w.read_moving(5).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_promotion_is_taken_as_moved_only_when_the_staged_file_is_gone_and_the_new_one_is_in_place()
+ {
+    let mem = Arc::new(Mem::default());
+    let w = overwrite_remote(&mem);
+    w.begin_overwrite().await.unwrap();
+    w.write_rows(&rows(1)).await.unwrap();
+    w.flush().await.unwrap();
+    let name = "part-00001.jsonl";
+    // Still staged: not moved.
+    assert!(!w.moved_despite_error(None, true, name).await);
+    w.backend.promote(name).await.unwrap();
+    assert!(w.moved_despite_error(None, true, name).await);
+    // Neither staged nor placed: not moved.
+    assert!(!w.moved_despite_error(None, true, "part-00009.jsonl").await);
+}
+
+#[tokio::test]
+async fn a_nested_object_in_the_swap_area_does_not_block_the_run() {
+    let mem = Arc::new(Mem::default());
+    let w = overwrite_remote(&mem);
+    w.begin_overwrite().await.unwrap();
+    let tag = w.template().swap_dir_name();
+    mem.objects
+        .lock()
+        .unwrap()
+        .insert(format!("pre/d/{tag}/folder/child"), b"x".to_vec());
+    w.write_rows(&rows(2)).await.unwrap();
+    w.flush().await.unwrap();
+    w.commit_overwrite().await.unwrap();
+    assert_eq!(output_keys(&mem).len(), 2 + 1);
+}
+
+#[tokio::test]
+async fn a_scratch_file_beside_a_marker_does_not_block_recovery() {
+    let mem = Arc::new(Mem::default());
+    partial_commit(&mem).await;
+    let marker = mem
+        .keys()
+        .into_iter()
+        .find(|k| k.ends_with(&format!("/{COMMIT_MARKER}")))
+        .unwrap();
+    mem.objects
+        .lock()
+        .unwrap()
+        .insert(format!("{marker}.faucet-tmp"), b"half".to_vec());
+    overwrite_remote(&mem).begin_overwrite().await.unwrap();
+    assert_eq!(
+        output_keys(&mem)
+            .into_iter()
+            .filter(|k| !k.contains(".faucet-"))
+            .collect::<Vec<_>>(),
+        ["pre/d/part-00001.jsonl", "pre/d/part-00002.jsonl"]
+    );
 }
 
 #[tokio::test]
@@ -2509,6 +2776,7 @@ fn overwrite_metadata_decodes_only_supported_complete_records() {
         seq: 42,
         written: Some(7),
         names: vec!["line\nbreak".into(), "tab\tname".into()],
+        replaced: Some(vec!["tab\tname".into()]),
     };
     let text = m.render(Some("67000000abcdef"), "part-{part}").unwrap();
     assert_eq!(
@@ -2532,7 +2800,6 @@ fn overwrite_metadata_decodes_only_supported_complete_records() {
         "#faucet-commit",
         "#faucet-commit x y\nc",
         "#faucet-commit 1 2 3\nc",
-        "#faucet-commit 1 2\n",
         "#faucet-commit-v2\na",
         "#faucet-commit-v1\n{}\n",
     ] {
@@ -2544,6 +2811,10 @@ fn overwrite_metadata_decodes_only_supported_complete_records() {
     let legacy = CommitMarker::parse("a\nb", None, "part-{part}").unwrap();
     assert_eq!((legacy.seq, legacy.written), (0, None));
     assert_eq!(legacy.names, ["a", "b"]);
+    // The previous release rendered a zero-file overwrite as a bare header.
+    let empty = CommitMarker::parse("#faucet-commit 1 2\n", None, "part-{part}").unwrap();
+    assert_eq!((empty.seq, empty.written), (1, Some(2)));
+    assert!(empty.names.is_empty());
     assert!(!legacy.owner_alive(100));
     assert!(
         !CommitMarker::parse("#faucet-commit 1 0\na", None, "part-{part}")
@@ -2850,6 +3121,7 @@ async fn overwrite_recovery_accepts_explicit_empty_and_escaped_names() {
         seq: 12,
         written: Some(0),
         names: vec![name.into()],
+        replaced: None,
     };
     let manifest = marker.render(None, name).unwrap();
     std::fs::write(area.join(COMMIT_MARKER), &manifest).unwrap();
@@ -3063,7 +3335,7 @@ async fn concurrent_local_overwrite_commits_never_blend() {
 }
 
 #[tokio::test]
-async fn a_commit_that_loses_its_lock_stops_with_recovery_evidence() {
+async fn a_commit_that_loses_its_lock_stops_and_keeps_its_marker() {
     let mem = Arc::new(Mem::default());
     let w = overwrite_remote(&mem).with_lock_timings(crate::write::lock::timings());
     w.begin_overwrite().await.unwrap();
@@ -3080,19 +3352,18 @@ async fn a_commit_that_loses_its_lock_stops_with_recovery_evidence() {
         ..crate::write::lock::timings()
     });
     let tag = w.template().swap_dir_name();
-    let before = recovery_evidence(&mem);
-    if output_keys(&mem)
-        .iter()
-        .any(|key| !key.contains(".faucet-overwrite-"))
-    {
-        assert!(before.contains_key(&format!("pre/d/{tag}/{COMMIT_MARKER}")));
-        let err = w.commit_overwrite().await.unwrap_err();
-        assert!(matches!(err, FaucetError::Sink(e) if e.contains("does not match")));
-        assert_eq!(recovery_evidence(&mem), before);
-    } else {
-        w.commit_overwrite().await.unwrap();
-        assert_eq!(output_keys(&mem).len(), 20);
-    }
+    assert!(
+        mem.keys()
+            .iter()
+            .any(|k| k.ends_with(&format!("{tag}/{COMMIT_MARKER}"))),
+        "the marker is kept for recovery"
+    );
+    w.commit_overwrite().await.unwrap();
+    assert_eq!(
+        output_keys(&mem).len(),
+        20,
+        "a later commit finishes the move"
+    );
 }
 
 /// Two runs appending numbered parts to one output at once get distinct

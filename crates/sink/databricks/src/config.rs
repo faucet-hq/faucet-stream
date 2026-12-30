@@ -95,7 +95,7 @@ pub const STATEMENT_TEXT_LIMIT: usize = 16 * 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DatabricksSinkConfig {
     /// Workspace base URL, e.g. `https://dbc-abc123.cloud.databricks.com`.
-    #[schemars(extend("x-faucet-resource" = "url"))]
+    #[schemars(extend("x-faucet-resource" = "url", "x-faucet-destination" = "connection"))]
     pub workspace_url: String,
     /// Target SQL warehouse id.
     pub warehouse_id: String,
@@ -104,10 +104,13 @@ pub struct DatabricksSinkConfig {
     pub auth: AuthSpec<DatabricksAuth>,
     /// Unity Catalog catalog. When unset, the warehouse's default catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub catalog: Option<String>,
     /// Target schema.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub schema: String,
     /// Target table.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub table: String,
     /// Create the table from the first page's inferred schema when it does not
     /// exist. Default `true`.

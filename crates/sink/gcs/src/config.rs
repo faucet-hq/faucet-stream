@@ -87,9 +87,11 @@ impl GcsSinkFormat {
 #[schemars(extend("x-faucet-aliases" = ["mode"]))]
 pub struct GcsSinkConfig {
     /// GCS bucket name.
+    #[schemars(extend("x-faucet-destination" = "connection"))]
     pub bucket: String,
     /// Object-name prefix for written files.
     #[serde(default)]
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub prefix: String,
     /// Object key template inside the bucket, after `prefix` — the file
     /// sink's `path` (#777). May contain `{part}` (numbered objects) and
@@ -102,7 +104,7 @@ pub struct GcsSinkConfig {
     /// **Experimental** (PRINCIPLES.md §3): this block's shape may change in a
     /// minor release; any change is called out in the changelog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-faucet-format" = "object-key"))]
+    #[schemars(extend("x-faucet-format" = "object-key", "x-faucet-destination" = "object"))]
     pub path: Option<String>,
     /// What to do when an object of the same name already exists
     /// (`if_exists`): `replace` it (default), `append` to it (JSON Lines, CSV,
@@ -169,7 +171,7 @@ pub struct GcsSinkConfig {
     ///
     /// Process-held credentials (`application_default`, a key file) are sent
     /// only to a Google endpoint; use `auth: { type: anonymous }` elsewhere.
-    #[schemars(extend("x-faucet-resource" = "url"))]
+    #[schemars(extend("x-faucet-resource" = "url", "x-faucet-destination" = "connection"))]
     pub storage_host: Option<String>,
     /// Compression codec applied to each uploaded object body. Defaults to
     /// [`CompressionConfig::Auto`](faucet_core::CompressionConfig::Auto) —

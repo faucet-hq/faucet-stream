@@ -32,9 +32,10 @@ impl Default for SqliteColumnMapping {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SqliteSinkConfig {
     /// SQLite database URL (file path or `:memory:`).
-    #[schemars(extend("x-faucet-resource" = "path"))]
+    #[schemars(extend("x-faucet-resource" = "path", "x-faucet-destination" = "connection"))]
     pub database_url: String,
     /// Target table name.
+    #[schemars(extend("x-faucet-destination" = "object:ci"))]
     pub table_name: String,
     /// How to map JSON records to columns.
     pub column_mapping: SqliteColumnMapping,

@@ -451,14 +451,21 @@ impl RemoteBackend {
         format!("{}{}/", self.base, self.template.commit_ledger_dir_name())
     }
 
-    /// Download `key` into a private scratch file and read it as text.
+    /// List the direct children of the swap prefix `prefix` as names.
     async fn list_staged(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
         let mut names = Vec::new();
         for key in self.client.list(prefix).await? {
             match key.strip_prefix(prefix) {
                 Some("") => {}
                 Some(name) if !name.contains('/') => names.push(name.to_owned()),
-                _ => {
+                // Something else under the swap prefix (a console-made
+                // "folder" with children) is not staged output: leave it, so
+                // an operator's stray object never blocks recovery.
+                Some(_) => tracing::warn!(
+                    key = %self.client.describe(&key),
+                    "remote file sink: ignoring a nested object in the overwrite swap area"
+                ),
+                None => {
                     return Err(FaucetError::Sink(
                         "remote file sink: invalid entry in overwrite swap area".into(),
                     ));

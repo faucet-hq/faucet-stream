@@ -142,9 +142,13 @@ fn descriptors_to_rows(
     sink_ref: Option<&str>,
 ) -> CliResult<Vec<MatrixRow>> {
     let ids = crate::commands::discover::unique_row_ids(descriptors)?;
+    let legacy = crate::commands::discover::legacy_row_ids(descriptors)?;
     let mut rows = Vec::with_capacity(descriptors.len());
-    for (d, id) in descriptors.iter().zip(&ids) {
+    for ((d, id), old) in descriptors.iter().zip(&ids).zip(&legacy) {
         let mut row = json!({ "id": id, "source": { "config": d.config_patch } });
+        if !old.is_empty() {
+            row["legacy_state_ids"] = json!(old);
+        }
         if src_ref != "default" {
             row["source"]["ref"] = json!(src_ref);
         }
@@ -186,7 +190,13 @@ mod tests {
         ];
         let rows = descriptors_to_rows(&ds, "default", Some("bigquery")).unwrap();
         assert_eq!(rows.len(), 2);
-        assert!(rows[0].id.as_deref().unwrap().starts_with("Account-"));
+        assert_eq!(rows[0].id.as_deref(), Some("Account"));
+        assert!(
+            rows[0]
+                .legacy_state_ids
+                .iter()
+                .any(|id| id.starts_with("Account-"))
+        );
         // default source template → no explicit ref
         let src = rows[0].source.as_ref().unwrap();
         assert!(src.r#ref.is_none());
@@ -316,7 +326,7 @@ mod tests {
             resolve_dynamic_fanout(&mut cfg, &catalog()).await.unwrap();
             assert_eq!(cfg.matrix.len(), 2);
             let row = &cfg.matrix[0];
-            assert!(row.id.as_deref().unwrap().starts_with("Account-"));
+            assert_eq!(row.id.as_deref(), Some("Account"));
             let src = row.source.as_ref().unwrap();
             assert_eq!(src.r#ref.as_deref(), Some("api"));
             assert_eq!(src.config.as_ref().unwrap()["path"], "/account");
@@ -347,8 +357,7 @@ mod tests {
             assert!(has_fanout_source(&cfg).unwrap());
             resolve_dynamic_fanout(&mut cfg, &catalog()).await.unwrap();
             let ids: Vec<_> = cfg.matrix.iter().map(|r| r.id.clone().unwrap()).collect();
-            assert!(ids[0].starts_with("Account-"));
-            assert!(ids[1].starts_with("Lead-"));
+            assert_eq!(ids, ["Account", "Lead"]);
 
             let err = resolve_dynamic_fanout(&mut cfg, &catalog())
                 .await

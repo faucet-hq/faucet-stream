@@ -6,14 +6,16 @@
   "properties": {
     "stream_name": {
       "description": "Kinesis Data Stream name.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "region": {
       "description": "AWS region. `None` uses the SDK default chain.",
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "x-faucet-destination": "connection"
     },
     "endpoint_url": {
       "description": "Custom endpoint URL for LocalStack / VPC endpoints.",
@@ -21,7 +23,8 @@
         "string",
         "null"
       ],
-      "x-faucet-resource": "url"
+      "x-faucet-resource": "url",
+      "x-faucet-destination": "connection"
     },
     "credentials": {
       "description": "AWS credentials. Defaults to the SDK default provider chain.",

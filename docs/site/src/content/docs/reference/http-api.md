@@ -1957,9 +1957,13 @@ cookbook](/faucet-stream/cookbook/rollback/).
 
 ```json
 { "invocation_id": "019…", "row": "orders", "config": "version: 1\n…",
-  "config_format": "yaml", "dry_run": false, "force": false }
+  "config_format": "yaml", "dry_run": false, "force": false, "resume": false }
 ```
 
+- **`resume`** — finish an interrupted rollback of the invocation (audited as
+  `run.rollback.resume`); `force` is only what the original request carried.
+  `GET /readyz` shows `rollbacks_pending`. At 1000 open interrupted rollbacks a
+  new one is refused with `503` (`rollback_intents_full`).
 - **`invocation_id`** — one of the run's `invocations[].run_id`; optional when
   the run has exactly one invocation.
 - **`config`** — the config the run was made with; optional when the server

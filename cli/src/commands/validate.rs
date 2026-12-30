@@ -352,11 +352,22 @@ async fn report(cfg: PipelineConfig, args: ValidateArgs) -> CliResult<()> {
     #[cfg(feature = "schedule")]
     if let Some(spec) = &cfg.schedule {
         crate::schedule::compiled::CompiledSchedule::compile(spec)?;
+        crate::schedule::cursor::check_catch_up(&cfg)?;
         if !args.json {
             println!(
                 "schedule: cron '{}' tz '{}' — valid",
                 spec.cron, spec.timezone
             );
+            if spec.catch_up {
+                println!(
+                    "schedule: catch_up on (state: {}); a claimed tick runs at most once — a crash \
+                     between the claim and the run loses that tick",
+                    cfg.pipeline
+                        .state
+                        .as_ref()
+                        .map_or("none", |s| s.kind.as_str())
+                );
+            }
         }
     }
 

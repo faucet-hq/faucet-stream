@@ -56,6 +56,35 @@ pub struct RunMarker {
     /// finding nothing to undo and leaving the bookmark past the undone rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<UndoProgress>,
+    /// Who asked for the rollback in flight and with what, kept beside
+    /// [`undo`](Self::undo) so an interrupted one can be finished exactly as
+    /// requested (#1168 O3). A marker an older release rewrote has none: it is
+    /// never completed automatically, only by an explicit retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_request: Option<UndoRequest>,
+    /// Digest of the rollback-relevant sink settings at the time of the run
+    /// (kind, destination, write mode, key, column mapping, scope, run-id
+    /// column). An automatic completion runs only against the same settings;
+    /// a marker without one (written by an older release) is never completed
+    /// automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_digest: Option<String>,
+}
+
+/// The request behind an in-flight rollback (see [`RunMarker::undo_request`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoRequest {
+    /// Who asked (a principal, or `cli`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_at: Option<DateTime<Utc>>,
+    /// `--force` was part of the request. A completion never adds it.
+    #[serde(default)]
+    pub force: bool,
+    /// Attempts made, including the first.
+    #[serde(default)]
+    pub attempt: u32,
 }
 
 /// How far a rollback of a run got (see [`RunMarker::undo`]).
@@ -194,10 +223,40 @@ mod tests {
             bookmark_before: Some(serde_json::json!({"updated_at": "2026-01-01"})),
             token_before: None,
             undo: None,
+            undo_request: None,
+            sink_digest: None,
         };
         let v = serde_json::to_value(&m).unwrap();
         assert!(v.get("token_before").is_none());
         assert!(v.get("undo").is_none());
+        assert!(v.get("undo_request").is_none() && v.get("sink_digest").is_none());
         assert_eq!(serde_json::from_value::<RunMarker>(v).unwrap(), m);
+    }
+
+    /// A marker an older release wrote has neither new field and still reads;
+    /// one rewritten by that release drops them again (so it is never
+    /// completed automatically), and one with them survives a round trip.
+    #[test]
+    fn a_marker_reads_with_and_without_the_completion_fields() {
+        let old = serde_json::json!({
+            "run_id": "r", "pipeline": "p", "row": "row", "state_key": "p::row",
+            "started_at": "2026-01-01T00:00:00Z", "clock": "2026-01-01T00:00:00+00:00",
+            "sink_kind": "sqlite", "sink_uri": "sqlite:///x#t", "mode": "append",
+            "delivery": "at_least_once", "run_id_column": "_faucet_run_id",
+            "undo": { "rewind": true, "applied": false }
+        });
+        let m: RunMarker = serde_json::from_value(old).unwrap();
+        assert!(m.undo.is_some() && m.undo_request.is_none() && m.sink_digest.is_none());
+        let mut new = m.clone();
+        new.sink_digest = Some("abc".into());
+        new.undo_request = Some(UndoRequest {
+            requested_by: Some("alice".into()),
+            requested_at: Some(Utc::now()),
+            force: true,
+            attempt: 2,
+        });
+        let back: RunMarker = serde_json::from_value(serde_json::to_value(&new).unwrap()).unwrap();
+        assert_eq!(back, new);
+        assert!(UndoProgress::default() == UndoProgress::default());
     }
 }

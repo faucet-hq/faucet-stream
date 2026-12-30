@@ -84,6 +84,9 @@ export function summaryText(c) {
 /** Whether the signed-in caller is the one to act on `c`. */
 function needsMe(c, me) {
   if (c.status !== "pending" || !can("change_approve")) return false;
+  // The server's verdict for this caller (#1168 R453); absent on an older
+  // server, which falls back to the role-based guess below.
+  if (typeof c.may_approve === "boolean") return c.may_approve;
   if (!me) return true;
   return c.requester !== me.principal && !(c.approvals || []).some((a) => a.principal === me.principal);
 }
@@ -440,9 +443,20 @@ export async function renderChanges(host, params) {
     ];
     const me = whoami();
     const mine = isPolicy(c) && me && me.principal === c.requester;
-    const actions = !pending ? "" : mine
-      ? html`${btn("Withdraw", { kind: "danger", icon: "x", data: { decide: "reject" } })}${btn("Approve", { kind: "primary", icon: "check", disabled: true, title: "You cannot approve your own request" })}`
-      : html`${btn("Reject", { kind: "danger", icon: "x", perm: "change_approve", data: { decide: "reject" } })}${btn(quorumLabel(c), { kind: "primary", icon: "check", perm: "change_approve", data: { decide: "approve" } })}`;
+    // The server says whether this caller may decide and why not (#1168 R453);
+    // an older server sends neither, and the buttons keep the role gating.
+    const verdict = typeof c.may_approve === "boolean";
+    const approveBtn = verdict
+      ? btn(quorumLabel(c), { kind: "primary", icon: "check", perm: "change_approve", data: { decide: "approve" }, disabled: !c.may_approve, title: c.may_approve ? "" : c.approve_blocked_reason || "" })
+      : mine
+        ? btn("Approve", { kind: "primary", icon: "check", disabled: true, title: "You cannot approve your own request" })
+        : btn(quorumLabel(c), { kind: "primary", icon: "check", perm: "change_approve", data: { decide: "approve" } });
+    const rejectBtn = verdict
+      ? btn(me && me.principal === c.requester ? "Withdraw" : "Reject", { kind: "danger", icon: "x", perm: "change_approve", data: { decide: "reject" }, disabled: !c.may_reject, title: c.may_reject ? "" : c.reject_blocked_reason || "" })
+      : mine
+        ? btn("Withdraw", { kind: "danger", icon: "x", data: { decide: "reject" } })
+        : btn("Reject", { kind: "danger", icon: "x", perm: "change_approve", data: { decide: "reject" } });
+    const actions = !pending ? "" : html`${rejectBtn}${approveBtn}`;
     const tabsHtml = dtabs([["Plan", null, "Plan"], ["Impact", impactN || null, "Impact"], ["History", null, "History"]], state.dtab);
     const body = state.dtab === "Impact" ? impactPane(c) : state.dtab === "History" ? historyPane(c) : planPane(c);
     return html`${dhead(tabsHtml, actions, { href: listHref(), label: "Changes" })}${head(title, sub)}${body}`;

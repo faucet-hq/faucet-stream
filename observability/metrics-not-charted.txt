@@ -35,3 +35,9 @@ faucet_serve_trigger_edge_confirm_failures_total: a queue_depth crossing was sub
 faucet_serve_trigger_listing_timeouts_total: an object_arrival poll's listing outlived its whole-poll deadline (#1168); a rare store fault, the trigger shows the error; alerted on by FaucetServeTriggerListingTimingOut
 faucet_serve_trigger_listing_capped_total: an object_arrival poll found more new objects than max_objects_per_poll (#1168); per_object drains the rest over later polls, batch fails the poll
 faucet_serve_inline_abandoned_last_unix_seconds: unix time of the last shutdown that abandoned a rollback, verify repair or DLQ replay, read from the history at startup; alerted on by FaucetServeInlineOperationAbandoned (#1168)
+faucet_standalone_schedule_missed_ticks_total: ticks found missed at a standalone `faucet schedule` start (schedule.catch_up, #1168); a rare event, read the startup WARN
+faucet_standalone_schedule_catchup_runs_total: start-up catch-up decisions and ticks taken by a peer process (#1168); nothing to trend
+faucet_standalone_schedule_state_errors_total: failed cursor writes of a standalone schedule (#1168); the run went on, read the WARN
+faucet_standalone_schedule_exhausted: 1 while a standalone schedule idles because max_runs was already reached (#1168); a steady state, not a fault
+faucet_serve_rollbacks_pending: interrupted rollbacks the server remembers (#1168); alerted on by FaucetServeRollbackPending and shown on /readyz and in the console banner
+faucet_serve_rollback_resumes_total: completions of interrupted rollbacks by a clustered server (done|stale|error, #1168); read with faucet_serve_rollbacks_pending

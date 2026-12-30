@@ -92,6 +92,8 @@ async fn conformance_overwrite_lifecycle() {
 #[test]
 fn descriptor_matches_built_sink() {
     let dir = tempfile::tempdir().unwrap();
+    // `mut` is only needed when a file-format feature extends the list.
+    #[allow(unused_mut)]
     let mut paths = vec![
         ("a.jsonl", serde_json::json!({})),
         ("b.json", serde_json::json!({})),

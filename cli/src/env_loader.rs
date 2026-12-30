@@ -46,9 +46,11 @@ pub fn load_env_file_if_present(path: Option<&Path>) -> CliResult<()> {
 }
 
 pub(crate) fn effective_profile(profile: Option<&str>) -> Option<String> {
-    profile
-        .map(str::to_owned)
-        .or_else(|| std::env::var("FAUCET_PROFILE").ok())
+    profile.map(str::to_owned).or_else(|| {
+        std::env::var("FAUCET_PROFILE")
+            .ok()
+            .filter(|p| !p.is_empty())
+    })
 }
 
 /// Probe `dir` for `faucet.yaml`, `faucet.yml`, then `faucet.json`. Returns the

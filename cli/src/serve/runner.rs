@@ -1413,11 +1413,8 @@ pub(crate) async fn enqueue(
         ..
     } = admitted;
 
-    let dynamic_rows_digest = if state.cluster().enabled() {
-        crate::runtime::server::dynamic_rows_digest(&loaded)?
-    } else {
-        None
-    };
+    // Recorded on a single server too, so a restart's resume is checked.
+    let dynamic_rows_digest = crate::runtime::server::dynamic_rows_digest(&loaded)?;
     // At-least-once duplicate-write warning for clustered / source-sharded runs
     // with an append-mode destination (F26/F39).
     let sharded = loaded.cfg.shard.as_ref().is_some_and(|s| s.count >= 2);

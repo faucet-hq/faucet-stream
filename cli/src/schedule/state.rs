@@ -112,6 +112,18 @@ impl SchedulerState {
         dropped
     }
 
+    /// Successful runs counted so far (seeded from the durable cursor when
+    /// `schedule.catch_up` is on, so `max_runs` counts across restarts).
+    pub fn successful_runs(&self) -> u64 {
+        self.successful_runs
+    }
+
+    /// Replace the successful-run count (the cursor's, at start or after a
+    /// reload reset it).
+    pub fn set_successful_runs(&mut self, n: u64) {
+        self.successful_runs = n;
+    }
+
     pub fn consecutive_failures(&self) -> u64 {
         self.consecutive_failures
     }

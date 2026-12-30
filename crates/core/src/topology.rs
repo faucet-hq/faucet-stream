@@ -1142,11 +1142,18 @@ impl Topology {
             .iter()
             .filter_map(|(id, _)| by_id.remove(id))
             .collect();
+        // A node task does not inherit the caller's task-locals: carry the
+        // run's lease-loss token into each, so a node whose run lost its lease
+        // is refused new writes and checkpoints like a linear pipeline is.
+        let lease_loss = crate::pipeline::current_lease_loss();
         let handles: Vec<tokio::task::JoinHandle<Result<NodeOutcome, FaucetError>>> = futs
             .into_iter()
             .map(|f| {
                 tokio::spawn(tracing::Instrument::in_current_span(
-                    crate::http::inherit_reference_policy(f),
+                    crate::pipeline::with_lease_loss(
+                        lease_loss.clone(),
+                        crate::http::inherit_reference_policy(f),
+                    ),
                 ))
             })
             .collect();

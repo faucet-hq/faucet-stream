@@ -181,7 +181,14 @@ paths:
         body. A key a later run changed since is a conflict: the response then
         carries `applied: false` and `conflicts > 0`, and nothing was changed
         (pass `force` to restore anyway). Requires the `Rollback` permission
-        (admin); audited as `run.rollback`.
+        (admin); audited as `run.rollback`. A rollback that is interrupted
+        (the process dies between the undo and the state rewind) is finished by
+        the next run of the row, by a clustered server at its next lease tick
+        (from the stored config), or by repeating this call with `resume`
+        (audited as `run.rollback.resume`); a repeat of a committed undo is
+        answered from its tombstone, applied, without touching the destination.
+        At 1000 open interrupted rollbacks a new one is refused with 503
+        `rollback_intents_full`.
       operationId: rollbackRun
       security: [{ bearerAuth: [] }]
       parameters: [ { $ref: "#/components/parameters/RunId" } ]
@@ -198,6 +205,7 @@ paths:
                 config_format: { type: string, enum: [yaml, json], default: yaml }
                 dry_run: { type: boolean, default: false }
                 force: { type: boolean, default: false }
+                resume: { type: boolean, default: false, description: "Finish an interrupted rollback of this invocation (audited as `run.rollback.resume`). `force` is only what the original request carried." }
       responses:
         "200":
           description: The rollback report (`applied`, `deleted`, `restored`, `conflicts`, `bookmark_rewound`, `token_rewound`).
@@ -208,6 +216,7 @@ paths:
         "404": { $ref: "#/components/responses/Error" }
         "409": { description: The run has not finished yet }
         "422": { description: The run's config is not stored and none was supplied, or it recorded no invocation ids }
+        "503": { description: The history is unreachable, or 1000 interrupted rollbacks are open (`rollback_intents_full`) }
   /v1/runs/{id}/config:
     get:
       summary: A run's stored config
@@ -2341,7 +2350,7 @@ paths:
             application/json:
               schema:
                 type: array
-                items: { $ref: "#/components/schemas/ChangeRequest" }
+                items: { $ref: "#/components/schemas/ChangeView" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
   /v1/changes/counts:
@@ -2382,7 +2391,7 @@ paths:
           description: The request.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ChangeRequest" }
+              schema: { $ref: "#/components/schemas/ChangeView" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
   /v1/changes/{id}/approve:
@@ -2414,7 +2423,7 @@ paths:
           description: The updated request.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ChangeRequest" }
+              schema: { $ref: "#/components/schemas/ChangeView" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
@@ -2441,7 +2450,7 @@ paths:
           description: The rejected request.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ChangeRequest" }
+              schema: { $ref: "#/components/schemas/ChangeView" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
@@ -4053,6 +4062,7 @@ paths:
                     properties:
                       since: { type: string, format: date-time, nullable: true }
                   pending_finalize: { type: integer, description: "Finished runs whose terminal record waits for the history; retried from every lease tick (#1050)." }
+                  rollbacks_pending: { type: integer, description: "Interrupted rollbacks this server remembers (#1168). Informational: the scope they fence is the pipeline's, not the server's. A clustered server finishes the ones whose run stored its config; others are finished by the next run of the row, `faucet rollback --resume`, or `POST /v1/runs/{id}/rollback` with `resume`." }
                   sweep_blocked:
                     type: object
                     description: "Sharded runs whose shards all finished but whose record this binary cannot read (a newer release wrote it); they stay `sharded` until a binary that can read them sweeps them (#1168). Informational: never makes the probe fail."
@@ -5146,6 +5156,17 @@ components:
             version: { type: integer }
         error: { type: string, description: "Why execution failed or the approval was invalidated." }
         deferred: { type: boolean, description: "Approved, and its execution was refused for a reason that passes on its own (the history unreachable, a full queue): the server runs it again. Omitted when false." }
+    ChangeView:
+      description: A change request as one caller sees it, with what that caller may do with it now. Computed per read, never stored; the server re-checks every decision.
+      allOf:
+        - { $ref: "#/components/schemas/ChangeRequest" }
+        - type: object
+          required: [may_approve, may_reject]
+          properties:
+            may_approve: { type: boolean, description: "The caller may approve this change now (pending, the approval rules, tenant scope, not already approved)." }
+            approve_blocked_reason: { type: string, description: "Why not. A caller without the approve permission sees only their own role named." }
+            may_reject: { type: boolean, description: "The caller may reject or withdraw this change now. Needs the approve permission." }
+            reject_blocked_reason: { type: string, description: "Why not." }
     CostSignal:
       type: object
       description: A backend-reported usage figure a connector learned during the run (BigQuery `bytes_billed`, a streaming insert's payload size, …).

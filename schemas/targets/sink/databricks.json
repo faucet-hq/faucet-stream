@@ -7,7 +7,8 @@
     "workspace_url": {
       "description": "Workspace base URL, e.g. `https://dbc-abc123.cloud.databricks.com`.",
       "type": "string",
-      "x-faucet-resource": "url"
+      "x-faucet-resource": "url",
+      "x-faucet-destination": "connection"
     },
     "warehouse_id": {
       "description": "Target SQL warehouse id.",
@@ -22,15 +23,18 @@
       "type": [
         "string",
         "null"
-      ]
+      ],
+      "x-faucet-destination": "object"
     },
     "schema": {
       "description": "Target schema.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "table": {
       "description": "Target table.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "create_table": {
       "description": "Create the table from the first page's inferred schema when it does not\nexist. Default `true`.",

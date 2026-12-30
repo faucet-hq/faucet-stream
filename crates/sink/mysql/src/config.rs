@@ -32,9 +32,10 @@ impl Default for MysqlColumnMapping {
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MysqlSinkConfig {
     /// MySQL connection URL (e.g. `mysql://user:pass@host/db`).
-    #[schemars(extend("x-faucet-resource" = "url"))]
+    #[schemars(extend("x-faucet-resource" = "url", "x-faucet-destination" = "connection"))]
     pub connection_url: String,
     /// Target table name.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub table_name: String,
     /// How to map JSON records to columns. Defaults to a single JSON column.
     #[serde(default)]

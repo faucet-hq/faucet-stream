@@ -34,6 +34,7 @@ pub mod preview;
 pub mod rbac;
 pub mod references;
 pub mod registry;
+pub mod rollback_intents;
 pub mod runner;
 #[cfg(all(feature = "schedule", feature = "templates"))]
 pub mod schedules;

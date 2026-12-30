@@ -59,6 +59,9 @@ pub enum KeySuffix {
     FanOut,
     /// `{pipeline}::__replication__` — the snapshot→CDC phase marker.
     Replication,
+    /// `{pipeline}::__schedule__` — the standalone scheduler's cursor (the last
+    /// scheduled tick it dispatched), for `schedule.catch_up`.
+    Schedule,
     /// `{pipeline}::__backfill__::{range hash}` — a backfill's progress marker.
     Backfill(String),
     /// `{pipeline}::__serve_backfill__::{range hash}` — a served backfill range.
@@ -70,7 +73,7 @@ impl KeySuffix {
     pub fn is_pipeline_level(&self) -> bool {
         matches!(
             self,
-            Self::Replication | Self::Backfill(_) | Self::ServeBackfill(_)
+            Self::Replication | Self::Schedule | Self::Backfill(_) | Self::ServeBackfill(_)
         )
     }
 
@@ -84,6 +87,7 @@ impl KeySuffix {
             Self::Lease => ("__lease__", None),
             Self::FanOut => ("__fan_out__", None),
             Self::Replication => ("__replication__", None),
+            Self::Schedule => ("__schedule__", None),
             Self::Backfill(h) => ("__backfill__", Some(h.as_str())),
             Self::ServeBackfill(h) => ("__serve_backfill__", Some(h.as_str())),
         };
@@ -408,6 +412,9 @@ impl StateKey {
             "__replication__" if segs.len() == 1 => {
                 return Some(base.with_suffix(KeySuffix::Replication));
             }
+            "__schedule__" if segs.len() == 1 => {
+                return Some(base.with_suffix(KeySuffix::Schedule));
+            }
             "__backfill__" if segs.len() > 1 => {
                 return Some(base.with_suffix(KeySuffix::Backfill(join(&segs[1..]))));
             }
@@ -686,6 +693,7 @@ mod tests {
         }
         for (suffix, want) in [
             (KeySuffix::Replication, "p::__replication__"),
+            (KeySuffix::Schedule, "p::__schedule__"),
             (KeySuffix::Backfill("h".into()), "p::__backfill__::h"),
             (
                 KeySuffix::ServeBackfill("h".into()),
