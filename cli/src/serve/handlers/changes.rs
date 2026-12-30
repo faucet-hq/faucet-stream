@@ -13,7 +13,7 @@
 //! the policy is a `403` naming the rule.
 
 use crate::serve::changes::{
-    self, ChangeKind, ChangeListFilter, ChangeRequest, ChangeStatus, NewChange,
+    self, ChangeKind, ChangeListFilter, ChangeRequest, ChangeStatus, ChangeView, NewChange,
 };
 use crate::serve::error::ServeError;
 use crate::serve::rbac::AuthContext;
@@ -67,7 +67,7 @@ pub async fn list_changes(
     State(state): State<ServerState>,
     Extension(actor): Extension<AuthContext>,
     Query(q): Query<ListQuery>,
-) -> Result<Json<Vec<ChangeRequest>>, ServeError> {
+) -> Result<Json<Vec<ChangeView>>, ServeError> {
     let status = q
         .status
         .as_deref()
@@ -91,7 +91,7 @@ pub async fn list_changes(
         changes::list(&state, &filter)
             .await?
             .into_iter()
-            .map(|c| c.redacted_for(&actor))
+            .map(|c| ChangeView::for_caller(&state, &actor, c))
             .collect(),
     ))
 }
@@ -150,17 +150,15 @@ async fn visible_change(
     Ok(change)
 }
 
-/// `GET /v1/changes/{id}` → the full record, plan included.
+/// `GET /v1/changes/{id}` → the full record, plan included, with what this
+/// caller may do with it (`may_approve` / `may_reject` and the reasons).
 pub async fn get_change(
     State(state): State<ServerState>,
     Extension(actor): Extension<AuthContext>,
     Path(id): Path<String>,
-) -> Result<Json<ChangeRequest>, ServeError> {
-    Ok(Json(
-        visible_change(&state, &actor, &id)
-            .await?
-            .redacted_for(&actor),
-    ))
+) -> Result<Json<ChangeView>, ServeError> {
+    let change = visible_change(&state, &actor, &id).await?;
+    Ok(Json(ChangeView::for_caller(&state, &actor, change)))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -178,14 +176,11 @@ pub async fn approve_change(
     Extension(actor): Extension<AuthContext>,
     Path(id): Path<String>,
     body: Option<Json<ApproveBody>>,
-) -> Result<Json<ChangeRequest>, ServeError> {
+) -> Result<Json<ChangeView>, ServeError> {
     let comment = body.and_then(|b| b.0.comment);
     visible_change(&state, &actor, &id).await?;
-    Ok(Json(
-        changes::approve(&state, &actor, &id, comment)
-            .await?
-            .redacted_for(&actor),
-    ))
+    let change = changes::approve(&state, &actor, &id, comment).await?;
+    Ok(Json(ChangeView::for_caller(&state, &actor, change)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,14 +195,11 @@ pub async fn reject_change(
     Extension(actor): Extension<AuthContext>,
     Path(id): Path<String>,
     Json(body): Json<RejectBody>,
-) -> Result<Json<ChangeRequest>, ServeError> {
+) -> Result<Json<ChangeView>, ServeError> {
     if body.reason.trim().is_empty() {
         return Err(ServeError::BadConfig("a rejection needs a reason".into()));
     }
     visible_change(&state, &actor, &id).await?;
-    Ok(Json(
-        changes::reject(&state, &actor, &id, body.reason)
-            .await?
-            .redacted_for(&actor),
-    ))
+    let change = changes::reject(&state, &actor, &id, body.reason).await?;
+    Ok(Json(ChangeView::for_caller(&state, &actor, change)))
 }

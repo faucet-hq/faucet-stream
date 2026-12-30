@@ -201,6 +201,90 @@ fn csv_config(input: &std::path::Path, output: &std::path::Path, name: &str) -> 
     )
 }
 
+/// Every read of a change tells the caller what they may do with it and why
+/// not (#1168 R453): the console disables a button with the reason.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn a_change_view_tells_each_caller_what_they_may_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.csv");
+    std::fs::write(&input, "id,name\n1,alice\n").unwrap();
+    let output = dir.path().join("out.jsonl");
+    let port = free_port();
+    spawn_server(port, dir.path(), Vec::new()).await;
+    let api = Api {
+        base: format!("http://127.0.0.1:{port}"),
+        client: reqwest::Client::new(),
+    };
+    let config = csv_config(&input, &output, "chg-view");
+    let (code, change) = api
+        .post(
+            "bob-tok",
+            "/v1/changes",
+            json!({ "kind": "run", "payload": { "config": config }, "reason": "view" }),
+        )
+        .await;
+    assert_eq!(code, 201, "{change}");
+    let id = change["id"].as_str().unwrap().to_string();
+    // Creation answers the bare record.
+    assert!(change.get("may_approve").is_none(), "{change}");
+
+    // The requester: may not approve their own request, may withdraw it.
+    let (_, v) = api.get("bob-tok", &format!("/v1/changes/{id}")).await;
+    assert_eq!(v["may_approve"], false, "{v}");
+    assert!(
+        v["approve_blocked_reason"]
+            .as_str()
+            .unwrap()
+            .contains("self-approval"),
+        "{v}"
+    );
+    assert_eq!(v["may_reject"], true, "{v}");
+    // A viewer sees only their own role named.
+    let (_, v) = api.get("viewer-tok", &format!("/v1/changes/{id}")).await;
+    assert_eq!(v["may_approve"], false);
+    assert_eq!(
+        v["approve_blocked_reason"],
+        "role viewer cannot approve changes"
+    );
+    assert_eq!(v["may_reject"], false);
+    // Another operator may do both, and the list carries the same verdict.
+    let (_, v) = api.get("dave-tok", &format!("/v1/changes/{id}")).await;
+    assert_eq!(v["may_approve"], true, "{v}");
+    assert!(v.get("approve_blocked_reason").is_none());
+    let (_, list) = api.get("dave-tok", "/v1/changes?status=pending").await;
+    assert_eq!(list[0]["may_approve"], true, "{list}");
+    let (_, list) = api.get("bob-tok", "/v1/changes?status=pending").await;
+    assert_eq!(list[0]["may_approve"], false, "{list}");
+
+    // The route still decides: the approval answers the view afterwards.
+    let (code, done) = api
+        .post("dave-tok", &format!("/v1/changes/{id}/approve"), json!({}))
+        .await;
+    assert_eq!(code, 200, "{done}");
+    assert_eq!(done["may_approve"], false, "{done}");
+    assert!(
+        done["approve_blocked_reason"]
+            .as_str()
+            .unwrap()
+            .contains("not pending"),
+        "{done}"
+    );
+    // A stale click is a 409 with the real reason.
+    let (code, err) = api
+        .post(
+            "alice-tok-missing",
+            &format!("/v1/changes/{id}/approve"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 401, "{err}");
+    let (code, _) = api
+        .post("admin-tok", &format!("/v1/changes/{id}/approve"), json!({}))
+        .await;
+    assert_eq!(code, 409);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial]
 async fn plan_approve_run_with_policy_budget_rejection_and_audit() {

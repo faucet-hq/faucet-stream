@@ -2325,7 +2325,7 @@ paths:
             application/json:
               schema:
                 type: array
-                items: { $ref: "#/components/schemas/ChangeRequest" }
+                items: { $ref: "#/components/schemas/ChangeView" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
   /v1/changes/counts:
@@ -2366,7 +2366,7 @@ paths:
           description: The request.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ChangeRequest" }
+              schema: { $ref: "#/components/schemas/ChangeView" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
   /v1/changes/{id}/approve:
@@ -2398,7 +2398,7 @@ paths:
           description: The updated request.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ChangeRequest" }
+              schema: { $ref: "#/components/schemas/ChangeView" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
@@ -2425,7 +2425,7 @@ paths:
           description: The rejected request.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ChangeRequest" }
+              schema: { $ref: "#/components/schemas/ChangeView" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
@@ -5130,6 +5130,17 @@ components:
             version: { type: integer }
         error: { type: string, description: "Why execution failed or the approval was invalidated." }
         deferred: { type: boolean, description: "Approved, and its execution was refused for a reason that passes on its own (the history unreachable, a full queue): the server runs it again. Omitted when false." }
+    ChangeView:
+      description: A change request as one caller sees it, with what that caller may do with it now. Computed per read, never stored; the server re-checks every decision.
+      allOf:
+        - { $ref: "#/components/schemas/ChangeRequest" }
+        - type: object
+          required: [may_approve, may_reject]
+          properties:
+            may_approve: { type: boolean, description: "The caller may approve this change now (pending, the approval rules, tenant scope, not already approved)." }
+            approve_blocked_reason: { type: string, description: "Why not. A caller without the approve permission sees only their own role named." }
+            may_reject: { type: boolean, description: "The caller may reject or withdraw this change now. Needs the approve permission." }
+            reject_blocked_reason: { type: string, description: "Why not." }
     CostSignal:
       type: object
       description: A backend-reported usage figure a connector learned during the run (BigQuery `bytes_billed`, a streaming insert's payload size, …).

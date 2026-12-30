@@ -36,7 +36,7 @@ pub use policy::{ApprovalPolicy, ApprovalRule, EffectiveRule};
 
 use crate::serve::error::ServeError;
 use crate::serve::history::HistoryError;
-use crate::serve::rbac::{AuthContext, Role};
+use crate::serve::rbac::{AuthContext, Permission, Role};
 use crate::serve::runner::SubmitRequest;
 use crate::serve::state::ServerState;
 use chrono::{DateTime, Utc};
@@ -1445,6 +1445,195 @@ pub(crate) fn approver_in_scope(
     }
 }
 
+/// Why a caller may not decide a change (#1168 R453). One type for the
+/// approve and reject routes and for the verdict the console reads, so the
+/// button state and the route cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// The request is no longer pending (409).
+    NotPending(String),
+    /// This principal already approved it (409).
+    AlreadyApproved(String),
+    /// The approval rules refuse this caller (403).
+    Forbidden(String),
+    /// The caller is confined to another tenant (403).
+    Scope(String),
+}
+
+impl Refusal {
+    fn into_error(self) -> ServeError {
+        match self {
+            Refusal::NotPending(m) | Refusal::AlreadyApproved(m) => ServeError::Conflict(m),
+            Refusal::Forbidden(m) | Refusal::Scope(m) => ServeError::Forbidden(m),
+        }
+    }
+
+    fn text(&self) -> &str {
+        match self {
+            Refusal::NotPending(m)
+            | Refusal::AlreadyApproved(m)
+            | Refusal::Forbidden(m)
+            | Refusal::Scope(m) => m,
+        }
+    }
+}
+
+fn not_pending(change: &ChangeRequest) -> Refusal {
+    Refusal::NotPending(format!(
+        "change {} is {}, not pending",
+        change.id,
+        change.status.as_str()
+    ))
+}
+
+/// The scope rules shared by approve and reject: a policy change's tenant
+/// layer, and a schedule or feed's owning tenant.
+fn scope_verdict(actor: &AuthContext, change: &ChangeRequest) -> Result<(), Refusal> {
+    #[cfg(feature = "policy")]
+    if change.kind.is_policy() {
+        policy_update::approver_in_scope(actor, change.tenant.as_deref())
+            .map_err(Refusal::Scope)?;
+    }
+    if owned_by_object(change.kind) {
+        approver_in_scope(actor, change.tenant.as_deref()).map_err(Refusal::Scope)?;
+    }
+    Ok(())
+}
+
+/// Whether `actor` may approve `change` now, evaluated in the order the
+/// approve route applies it: pending, the approval rules (every rule, or any
+/// one for a change whose rules are met independently), tenant scope, then
+/// "already approved". `approve` calls this, so a verdict is never more
+/// generous than the route.
+pub(crate) fn approver_verdict(
+    state: &ServerState,
+    actor: &AuthContext,
+    change: &ChangeRequest,
+) -> Result<(), Refusal> {
+    if change.status != ChangeStatus::Pending {
+        return Err(not_pending(change));
+    }
+    let kinds = approval_kinds(state, change.kind, &change.payload);
+    let policy = state.approvals();
+    if rules_met_independently(change.kind) {
+        let reasons: Vec<String> = kinds
+            .iter()
+            .filter_map(|k| policy.may_approve(*k, actor, &change.requester).err())
+            .collect();
+        if reasons.len() == kinds.len() {
+            return Err(Refusal::Forbidden(reasons.join("; ")));
+        }
+    } else {
+        for kind in &kinds {
+            policy
+                .may_approve(*kind, actor, &change.requester)
+                .map_err(Refusal::Forbidden)?;
+        }
+    }
+    scope_verdict(actor, change)?;
+    if change
+        .approvals
+        .iter()
+        .any(|a| a.principal == actor.principal)
+    {
+        return Err(Refusal::AlreadyApproved(format!(
+            "'{}' already approved change {}",
+            actor.principal, change.id
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `actor` may reject `change` now: pending, and either its
+/// requester withdrawing it or someone the approval rules allow, inside
+/// their tenant scope.
+pub(crate) fn reject_verdict(
+    state: &ServerState,
+    actor: &AuthContext,
+    change: &ChangeRequest,
+) -> Result<(), Refusal> {
+    if change.status != ChangeStatus::Pending {
+        return Err(not_pending(change));
+    }
+    if actor.principal != change.requester {
+        let kinds = approval_kinds(state, change.kind, &change.payload);
+        let policy = state.approvals();
+        let refusals: Vec<String> = kinds
+            .iter()
+            .filter_map(|k| policy.may_approve(*k, actor, "").err())
+            .collect();
+        let refused = if rules_met_independently(change.kind) {
+            refusals.len() == kinds.len()
+        } else {
+            !refusals.is_empty()
+        };
+        if refused {
+            return Err(Refusal::Forbidden(refusals.join("; ")));
+        }
+        scope_verdict(actor, change)?;
+    }
+    Ok(())
+}
+
+/// A change request as one caller sees it: the record plus what that caller
+/// may do with it now. Built by the handlers only, never stored, so a stale
+/// verdict cannot outlive the read that computed it. The server re-checks on
+/// every decision, so a verdict that has gone stale by the click is safe.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ChangeView {
+    #[serde(flatten)]
+    pub change: ChangeRequest,
+    /// The caller may approve this change now.
+    pub may_approve: bool,
+    /// Why not, when `may_approve` is false. A caller who cannot approve
+    /// changes at all sees only their own role named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approve_blocked_reason: Option<String>,
+    /// The caller may reject (or withdraw) this change now.
+    pub may_reject: bool,
+    /// Why not, when `may_reject` is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reject_blocked_reason: Option<String>,
+}
+
+impl ChangeView {
+    /// The view of `change` for `actor`: redacted as `redacted_for` does, with
+    /// the verdicts of [`approver_verdict`] and [`reject_verdict`]. Reads no
+    /// history: the verdicts use the in-memory approval policy only.
+    pub fn for_caller(state: &ServerState, actor: &AuthContext, change: ChangeRequest) -> Self {
+        let can_decide = actor.role.grants(Permission::ChangeApprove);
+        let generic = |what: &str| format!("role {} cannot {what} changes", actor.role.as_str());
+        let reason = |r: Refusal, what: &str| match r {
+            // A tenant caller learns the rule text only for their own scope.
+            Refusal::Forbidden(_) if actor.tenant.is_some() => generic(what),
+            r => r.text().to_string(),
+        };
+        let (may_approve, approve_blocked_reason) = if !can_decide {
+            (false, Some(generic("approve")))
+        } else {
+            match approver_verdict(state, actor, &change) {
+                Ok(()) => (true, None),
+                Err(r) => (false, Some(reason(r, "approve"))),
+            }
+        };
+        let (may_reject, reject_blocked_reason) = if !can_decide {
+            (false, Some(generic("approve or reject")))
+        } else {
+            match reject_verdict(state, actor, &change) {
+                Ok(()) => (true, None),
+                Err(r) => (false, Some(reason(r, "reject"))),
+            }
+        };
+        Self {
+            change: change.redacted_for(actor),
+            may_approve,
+            approve_blocked_reason,
+            may_reject,
+            reject_blocked_reason,
+        }
+    }
+}
+
 /// One request, expiry applied.
 pub async fn get(state: &ServerState, id: &str) -> Result<ChangeRequest, ServeError> {
     let change = load(state, id).await?;
@@ -1462,57 +1651,15 @@ pub async fn approve(
     let lock = change_lock(id);
     let _held = lock.lock().await;
     let mut change = get(state, id).await?;
-    if change.status != ChangeStatus::Pending {
-        return Err(ServeError::Conflict(format!(
-            "change {id} is {}, not pending",
-            change.status.as_str()
-        )));
+    if let Err(refusal) = approver_verdict(state, actor, &change) {
+        if matches!(refusal, Refusal::Forbidden(_) | Refusal::Scope(_)) {
+            record_metric(change.kind, "denied");
+        }
+        return Err(refusal.into_error());
     }
     let before = change.clone();
     let kinds = approval_kinds(state, change.kind, &change.payload);
     let policy = state.approvals();
-    if rules_met_independently(change.kind) {
-        let reasons: Vec<String> = kinds
-            .iter()
-            .filter_map(|k| policy.may_approve(*k, actor, &change.requester).err())
-            .collect();
-        if reasons.len() == kinds.len() {
-            record_metric(change.kind, "denied");
-            return Err(ServeError::Forbidden(reasons.join("; ")));
-        }
-    } else {
-        for kind in &kinds {
-            policy
-                .may_approve(*kind, actor, &change.requester)
-                .map_err(|reason| {
-                    record_metric(change.kind, "denied");
-                    ServeError::Forbidden(reason)
-                })?;
-        }
-    }
-    #[cfg(feature = "policy")]
-    if change.kind.is_policy() {
-        policy_update::approver_in_scope(actor, change.tenant.as_deref()).map_err(|reason| {
-            record_metric(change.kind, "denied");
-            ServeError::Forbidden(reason)
-        })?;
-    }
-    if owned_by_object(change.kind) {
-        approver_in_scope(actor, change.tenant.as_deref()).map_err(|reason| {
-            record_metric(change.kind, "denied");
-            ServeError::Forbidden(reason)
-        })?;
-    }
-    if change
-        .approvals
-        .iter()
-        .any(|a| a.principal == actor.principal)
-    {
-        return Err(ServeError::Conflict(format!(
-            "'{}' already approved change {id}",
-            actor.principal
-        )));
-    }
     change.approvals.push(Approval {
         principal: actor.principal.clone(),
         role: actor.role,
@@ -1572,36 +1719,7 @@ pub async fn reject(
     let lock = change_lock(id);
     let _held = lock.lock().await;
     let mut change = get(state, id).await?;
-    if change.status != ChangeStatus::Pending {
-        return Err(ServeError::Conflict(format!(
-            "change {id} is {}, not pending",
-            change.status.as_str()
-        )));
-    }
-    if actor.principal != change.requester {
-        let kinds = approval_kinds(state, change.kind, &change.payload);
-        let policy = state.approvals();
-        let refusals: Vec<String> = kinds
-            .iter()
-            .filter_map(|k| policy.may_approve(*k, actor, "").err())
-            .collect();
-        let refused = if rules_met_independently(change.kind) {
-            refusals.len() == kinds.len()
-        } else {
-            !refusals.is_empty()
-        };
-        if refused {
-            return Err(ServeError::Forbidden(refusals.join("; ")));
-        }
-        #[cfg(feature = "policy")]
-        if change.kind.is_policy() {
-            policy_update::approver_in_scope(actor, change.tenant.as_deref())
-                .map_err(ServeError::Forbidden)?;
-        }
-        if owned_by_object(change.kind) {
-            approver_in_scope(actor, change.tenant.as_deref()).map_err(ServeError::Forbidden)?;
-        }
-    }
+    reject_verdict(state, actor, &change).map_err(Refusal::into_error)?;
     change.status = ChangeStatus::Rejected;
     change.rejection = Some(Rejection {
         principal: actor.principal.clone(),
@@ -2571,6 +2689,99 @@ mod tests {
             caller_params: Default::default(),
             deferred: false,
         }
+    }
+
+    #[tokio::test]
+    async fn the_verdict_and_the_route_agree() {
+        let state = crate::serve::test_support::test_state();
+        let mut viewer = actor("vera");
+        viewer.role = Role::Viewer;
+        let mut scoped = actor("tess");
+        scoped.tenant = Some("acme".into());
+        let callers = [actor("alice"), actor("bob"), viewer, scoped];
+        for caller in &callers {
+            for status in [ChangeStatus::Pending, ChangeStatus::Rejected] {
+                let mut c = stored(ChangeKind::Run, json!({}), "m", 1);
+                c.status = status;
+                save(&state, &c).await.unwrap();
+                let verdict = approver_verdict(&state, caller, &c);
+                let view = ChangeView::for_caller(&state, caller, c.clone());
+                let routed = if caller.role.grants(Permission::ChangeApprove) {
+                    approve(&state, caller, &c.id, None).await
+                } else {
+                    // The route is never reached below the permission.
+                    Err(ServeError::Forbidden("role".into()))
+                };
+                assert_eq!(
+                    routed.is_ok(),
+                    verdict.is_ok() && caller.role.grants(Permission::ChangeApprove),
+                    "{} / {}",
+                    caller.principal,
+                    status.as_str()
+                );
+                assert_eq!(
+                    view.may_approve,
+                    verdict.is_ok() && caller.role.grants(Permission::ChangeApprove)
+                );
+                assert_eq!(view.approve_blocked_reason.is_none(), view.may_approve);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_view_names_only_the_callers_own_role_below_the_approve_permission() {
+        let state = crate::serve::test_support::test_state();
+        let mut viewer = actor("vera");
+        viewer.role = Role::Viewer;
+        let c = stored(ChangeKind::Run, json!({}), "m", 1);
+        let v = ChangeView::for_caller(&state, &viewer, c.clone());
+        assert!(!v.may_approve && !v.may_reject);
+        assert_eq!(
+            v.approve_blocked_reason.as_deref(),
+            Some("role viewer cannot approve changes")
+        );
+        assert_eq!(
+            v.reject_blocked_reason.as_deref(),
+            Some("role viewer cannot approve or reject changes")
+        );
+        // A requester who may approve may withdraw.
+        let mut op = actor("bob");
+        op.role = Role::Operator;
+        let v = ChangeView::for_caller(&state, &op, c.clone());
+        assert!(v.may_reject);
+        // Decided requests answer "not pending" to both.
+        let mut done = c;
+        done.status = ChangeStatus::Executed;
+        let v = ChangeView::for_caller(&state, &actor("alice"), done);
+        assert!(!v.may_approve && !v.may_reject);
+        assert!(v.approve_blocked_reason.unwrap().contains("not pending"));
+        let json = serde_json::to_value(&v.change).unwrap();
+        assert!(json.get("may_approve").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_already_approved_principal_is_blocked_and_a_scoped_tenant_is_confined() {
+        let state = crate::serve::test_support::test_state();
+        let mut c = stored(ChangeKind::Schedule, json!({}), "m", 2);
+        c.tenant = Some("acme".into());
+        c.approvals.push(Approval {
+            principal: "alice".into(),
+            role: Role::Admin,
+            at: Utc::now(),
+            comment: None,
+        });
+        assert!(matches!(
+            approver_verdict(&state, &actor("alice"), &c),
+            Err(Refusal::AlreadyApproved(_))
+        ));
+        let mut other = actor("tess");
+        other.tenant = Some("globex".into());
+        let r = approver_verdict(&state, &other, &c).unwrap_err();
+        assert!(matches!(r, Refusal::Scope(_)), "{r:?}");
+        assert!(reject_verdict(&state, &other, &c).is_err());
+        let v = ChangeView::for_caller(&state, &other, c);
+        assert!(!v.may_approve);
+        assert!(v.approve_blocked_reason.unwrap().contains("globex"));
     }
 
     #[test]
