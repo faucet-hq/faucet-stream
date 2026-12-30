@@ -2327,6 +2327,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_described_statement_neutralises_the_bookmark_token() {
+        let full = lazy_source(PostgresSourceConfig::new(
+            "postgres://u@127.0.0.1:1/db",
+            "SELECT * FROM t",
+        ));
+        let ctx = std::collections::HashMap::new();
+        assert!(full.declared_statement(&ctx).contains("SELECT * FROM t"));
+        let inc = lazy_source(
+            PostgresSourceConfig::new(
+                "postgres://u@127.0.0.1:1/db",
+                format!("SELECT * FROM t WHERE ts >= {BOOKMARK_TOKEN}"),
+            )
+            .incremental("ts", serde_json::json!(0)),
+        );
+        let text = inc.declared_statement(&ctx);
+        assert!(text.contains("NULL"), "{text}");
+        assert!(!text.contains(BOOKMARK_TOKEN), "{text}");
+    }
+
+    #[tokio::test]
     async fn apply_shard_then_shard_wrap_narrows_query() {
         use faucet_core::Source as _;
         let mut config =

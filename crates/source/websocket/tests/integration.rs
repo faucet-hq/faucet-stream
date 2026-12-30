@@ -911,3 +911,11 @@ async fn a_partial_page_is_yielded_while_the_feed_is_quiet() {
     assert_eq!(page.records.len(), 1);
     assert_eq!(page.bookmark, Some(serde_json::json!({"received": 1})));
 }
+
+#[tokio::test]
+async fn dataset_uri_drops_url_credentials() {
+    let source = WebsocketSource::new(base_config("ws://user:s3cret@127.0.0.1:9/feed")).unwrap();
+    let uri = source.dataset_uri();
+    assert!(!uri.contains("s3cret"), "{uri}");
+    assert!(uri.contains("127.0.0.1:9/feed"), "{uri}");
+}

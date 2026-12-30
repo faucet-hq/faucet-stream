@@ -681,3 +681,85 @@ async fn an_oversized_response_body_is_a_typed_error() {
         .expect("ResponseTooLarge");
     assert_eq!(too_large.limit, 1024);
 }
+
+/// RUNNING until `after` has passed since creation, then SUCCEEDED.
+struct Flip(std::time::Instant, Duration);
+
+impl Respond for Flip {
+    fn respond(&self, _: &Request) -> ResponseTemplate {
+        let state = if self.0.elapsed() >= self.1 {
+            "SUCCEEDED"
+        } else {
+            "RUNNING"
+        };
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"statement_id": "f", "status": {"state": state}}))
+    }
+}
+
+#[tokio::test]
+async fn a_statement_that_finishes_during_the_cancel_is_returned() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"statement_id": "f", "status": {"state": "RUNNING"}})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements/f/cancel"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(Flip(std::time::Instant::now(), Duration::from_millis(40)))
+        .mount(&server)
+        .await;
+    let mut o = opts();
+    // The first poll sees RUNNING; the pause outlasts both the deadline and
+    // the flip, so the deadline read finds the statement finished.
+    o.statement_timeout = Some(Duration::from_millis(60));
+    o.poll_interval = Duration::from_millis(100);
+    let done = client(&server.uri(), o)
+        .execute(&StatementRequest::new("x"))
+        .await
+        .unwrap();
+    assert_eq!(done.statement_id.as_deref(), Some("f"));
+}
+
+#[tokio::test]
+async fn a_whole_second_deadline_is_reported_in_seconds_with_the_last_state() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"statement_id": "s", "status": {"state": "RUNNING"}})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements/s/cancel"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"statement_id": "s", "status": {"state": "RUNNING"}})),
+        )
+        .mount(&server)
+        .await;
+    let mut o = opts();
+    o.statement_timeout = Some(Duration::from_secs(1));
+    o.poll_interval = Duration::from_millis(50);
+    let err = client(&server.uri(), o)
+        .execute(&StatementRequest::new("x"))
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("within 1s"), "{text}");
+    assert!(text.contains("last known state RUNNING"), "{text}");
+}

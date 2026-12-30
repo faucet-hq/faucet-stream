@@ -1205,6 +1205,32 @@ mod tests {
     }
 
     #[test]
+    fn field_pairs_reject_malformed_replies_and_accept_both_shapes() {
+        use redis::Value as V;
+        let b = |s: &str| V::BulkString(s.as_bytes().to_vec());
+        assert!(field_pairs(&V::Nil, "k").unwrap().is_empty());
+        let odd = field_pairs(&V::Array(vec![b("a")]), "k").unwrap_err();
+        assert!(
+            odd.to_string().contains("odd number of field items"),
+            "{odd}"
+        );
+        let bad_name = field_pairs(&V::Array(vec![V::Int(1), b("v")]), "k").unwrap_err();
+        assert!(
+            bad_name.to_string().contains("field name is not a string"),
+            "{bad_name}"
+        );
+        let pairs = field_pairs(&V::Map(vec![(b("a"), b("1"))]), "k").unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, "a");
+        assert!(field_pairs(&V::Map(vec![(V::Int(1), b("1"))]), "k").is_err());
+        let not_list = field_pairs(&V::Int(1), "k").unwrap_err();
+        assert!(
+            not_list.to_string().contains("fields are not a list"),
+            "{not_list}"
+        );
+    }
+
+    #[test]
     fn stream_entry_to_json_extracts_id_and_fields() {
         let entry = RawEntry {
             id: "100-0".into(),

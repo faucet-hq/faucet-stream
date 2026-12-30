@@ -626,6 +626,14 @@ mod tests {
     }
 
     #[test]
+    fn the_default_adopt_statement_is_the_plain_upsert() {
+        assert_eq!(
+            Ansi.commit_token_adopt_sql(),
+            Ansi.commit_token_upsert_sql()
+        );
+    }
+
+    #[test]
     fn provided_builders_have_a_generic_shape() {
         let d = Ansi;
         let t = TableTarget::new("t", "\"t\"");

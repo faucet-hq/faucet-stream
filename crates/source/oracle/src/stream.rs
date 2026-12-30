@@ -694,6 +694,19 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_run_refuses_to_begin_a_statement() {
+        let handle = RunHandle::default();
+        assert!(handle.begin_execution().is_ok());
+        let other = RunHandle::default();
+        other.cancel();
+        match other.begin_execution() {
+            Err(FaucetError::Cancelled { .. }) => {}
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("a cancelled run must not begin"),
+        }
+    }
+
+    #[test]
     fn query_error_hints_native_json() {
         let e = query_error("DPI-xxxx: unsupported Oracle type JSON");
         assert!(e.to_string().contains("JSON_SERIALIZE"), "{e}");

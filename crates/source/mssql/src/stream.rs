@@ -1186,6 +1186,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_lone_empty_result_set_reads_as_no_rows() {
+        assert!(single_result_set(vec![Vec::new()]).unwrap().is_empty());
+        assert!(single_result_set(Vec::new()).unwrap().is_empty());
+        assert!(
+            single_result_set(vec![Vec::new(), Vec::new()])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn single_precision_type_names() {
         for t in ["real", " REAL ", "float(24)", "float(1)", "FLOAT( 7 )"] {
             assert!(is_real_type_name(t), "{t}");

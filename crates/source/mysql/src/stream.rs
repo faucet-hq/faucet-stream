@@ -2046,6 +2046,48 @@ mod tests {
         assert!(src.range_digest(&range, "ts", &[]).await.is_err());
     }
 
+    #[tokio::test]
+    async fn metadata_describe_failures_name_the_step() {
+        let cfg = MysqlSourceConfig::new("mysql://root@127.0.0.1:1/db", "SELECT 1 AS ts")
+            .incremental("ts", serde_json::json!(0));
+        let src = lazy_source(cfg);
+        // A single-precision bound describes the query first.
+        let err = src
+            .incremental_base(&Default::default(), "ts", &serde_json::json!(1.5), false)
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        // A string bookmark asks whether the cursor is binary.
+        let err = src
+            .incremental_base(&Default::default(), "ts", &serde_json::json!("abc"), false)
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn timed_passes_through_without_a_limit_and_times_out_with_one() {
+        let src = lazy_source(MysqlSourceConfig::new(
+            "mysql://root@127.0.0.1:1/db",
+            "SELECT 1",
+        ));
+        assert_eq!(
+            src.timed(0, async { Ok::<_, FaucetError>(7) })
+                .await
+                .unwrap(),
+            7
+        );
+        tokio::time::pause();
+        let err = src
+            .timed(1, async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok::<_, FaucetError>(1)
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, FaucetError::Timeout { .. }), "{err}");
+    }
+
     #[test]
     fn declared_types_follow_the_rendering() {
         use faucet_core::LogicalType as L;

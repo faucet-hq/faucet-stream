@@ -1871,4 +1871,48 @@ mod tests {
         ];
         assert_eq!(plan_writes_typed_ordered(&page, &spec).len(), 3);
     }
+
+    #[test]
+    fn plan_writes_runs_splits_case_variants() {
+        let spec = upsert_spec(&["id"]);
+        let page = vec![
+            json!({"id": "abc", "v": 1}),
+            json!({"id": "ABC", "v": 2, "extra": 1}),
+        ];
+        assert_eq!(plan_writes_runs(&page, &spec).len(), 2);
+    }
+
+    #[test]
+    fn temporal_text_rejects_malformed_times() {
+        assert_eq!(
+            temporal_text("2020-01-01 10:00:00"),
+            Some("2020-01-01 10:00:00".into())
+        );
+        assert_eq!(
+            temporal_text("2020-01-01 10:00"),
+            Some("2020-01-01 10:00:00".into())
+        );
+        assert_eq!(temporal_text("2020-01-01 1a:00"), None);
+        assert_eq!(temporal_text("2020-01-01 10:00:0"), None);
+        assert_eq!(temporal_text("2020-01-01 10:00:00x"), None);
+        assert_eq!(temporal_text("2020-01-01 10:00:00.1x"), None);
+        assert_eq!(
+            temporal_text("2020-01-01 10:00:00.50"),
+            Some("2020-01-01 10:00:00.5".into())
+        );
+    }
+
+    #[test]
+    fn decimal_text_handles_signs_and_exponents() {
+        assert_eq!(decimal_text("+01.50"), Some("1.5".into()));
+        assert_eq!(decimal_text("-0.0"), Some("0".into()));
+        assert_eq!(decimal_text("-2"), Some("-2".into()));
+        assert_eq!(decimal_text("1E3"), Some("1e3e".into()));
+        assert_eq!(decimal_text("1e"), None);
+        assert_eq!(decimal_text("1e+"), None);
+        assert_eq!(decimal_text("1ex"), None);
+        assert_eq!(decimal_text("."), None);
+        assert_eq!(decimal_text("1a"), None);
+        assert_eq!(decimal_text(""), None);
+    }
 }

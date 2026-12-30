@@ -676,6 +676,8 @@ mod tests {
         // a NULL cursor value keeps the column present
         let mut nul = CursorTracker::new("ts", CursorBookmark::initial(json!(0)));
         assert!(nul.resolve_column(&json!({"ts": null})).is_ok());
+        let mut raw = CursorTracker::new("ts", CursorBookmark::initial(json!(0)));
+        assert!(raw.resolve_column(&json!("not an object")).is_ok());
     }
 
     #[test]
