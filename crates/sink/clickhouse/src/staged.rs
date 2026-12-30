@@ -115,7 +115,7 @@ pub fn clickhouse_stage_insert_sql(
     ))
 }
 
-/// [`clickhouse_stage_insert_sql`] with the destination's column types: the
+/// `clickhouse_stage_insert_sql` with the destination's column types: the
 /// statement names the columns on both sides and gives the file's structure
 /// explicitly (`'name Type, ..'`), so the load maps by name, not by position,
 /// and the file is typed by the destination rather than inferred from its
