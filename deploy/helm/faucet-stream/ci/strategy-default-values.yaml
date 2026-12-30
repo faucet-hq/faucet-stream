@@ -1,0 +1,9 @@
+# #1168 R312: a single, non-clustered replica rolls by Recreate whatever its
+# history, so two servers never run at once on one history.
+# expect: type: Recreate
+# expect: Upgrades: one replica without --cluster
+serve:
+  persistence:
+    enabled: false
+  history:
+    backend: memory

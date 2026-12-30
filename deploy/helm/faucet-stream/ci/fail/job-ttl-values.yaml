@@ -1,0 +1,11 @@
+# expect-error: runs the pipeline again
+job:
+  enabled: true
+  ttlSecondsAfterFinished: 3600
+pipelineConfig:
+  create: true
+  content: |
+    version: 1
+    pipeline:
+      source: { type: rest, config: { base_url: https://example.com, path: /items } }
+      sink: { type: stdout, config: {} }

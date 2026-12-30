@@ -1,0 +1,33 @@
+# #1168 R469: PVC, Secrets and the other ConfigMap accept 253 characters, so a
+# 63-character fullname keeps their `<fullname>-<suffix>` names (renaming them
+# would orphan the claim and rotate the serve token); only the -feeds Service
+# and the CronJob are shortened.
+# expect: name: faucet-stream-long-release-name-for-the-chart-tests-xyz-0123456-data
+# expect: name: faucet-stream-long-release-name-for-the-chart-tests-xyz-0123456-env
+# expect: name: faucet-stream-long-release-name-for-the-chart-tests-xyz-0123456-serve-auth
+# expect: name: faucet-stream-long-release-name-for-the-chart-tests-xyz-0123456-serve-history
+# expect: name: faucet-stream-long-release-name-for-the-chart-tests-xyz-0123456-config
+# expect: name: faucet-stream-long-release-name-for-the-chart-tests-xyz-0-feeds
+# expect: name: faucet-stream-long-release-name-for-the-chart-t-cron
+fullnameOverride: faucet-stream-long-release-name-for-the-chart-tests-xyz-0123456
+secret:
+  create: true
+  data:
+    TOKEN: x
+cronjob:
+  enabled: true
+serve:
+  persistence:
+    enabled: true
+  history:
+    url: "sqlite:/var/lib/faucet/h.db"
+  feeds:
+    listen:
+      enabled: true
+pipelineConfig:
+  create: true
+  content: |
+    version: 1
+    pipeline:
+      source: { type: rest, config: { base_url: https://example.com, path: /items } }
+      sink: { type: stdout, config: {} }

@@ -1,0 +1,10 @@
+# expect-error: must be under the data volume
+serve:
+  persistence:
+    enabled: true
+  feeds:
+    enabled: true
+    existingConfigMap: my-feeds
+    stores:
+      - name: scratch
+        url: sqlite:/tmp/feeds.db

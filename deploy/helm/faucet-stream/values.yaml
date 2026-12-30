@@ -116,6 +116,10 @@ pipelineConfig:
   fileName: pipeline.yaml
   mountPath: /etc/faucet
   content: ""
+  # Whether serve loads the file as --default-config (#1168 R314). null = only
+  # for a chart-owned file (create: true); true also for an existingConfigMap,
+  # which must then hold `fileName` or the server refuses to start; false never.
+  serveDefault: null
   #   version: 1
   #   name: my-pipeline
   #   pipeline:
@@ -489,8 +493,12 @@ serve:
     existingSecret: ""
     fileName: otel.yaml
 
-  # Multi-tenant embedded integrations (#709). Image feature `tenants`. The
-  # vault key seals tenant connection credentials at rest (at least 32 bytes of
+  # Multi-tenant embedded integrations (#709). Image feature `tenants`.
+  # `enabled` supplies the tenant vault key and the durability checks below; it
+  # is NOT an on/off switch for the feature. The tenant routes are part of the
+  # image's `full` feature set and are governed by RBAC (TenantAdmin is admin
+  # only) whether or not this is true. To confine access use serve.auth roles.
+  # The vault key seals tenant connection credentials at rest (at least 32 bytes of
   # random key material); it reaches the pod as FAUCET_VAULT_KEY from your
   # Secret, never from values. Needs a persistent history backend.
   tenants:
@@ -507,10 +515,11 @@ serve:
     #    existingSecretKey: FAUCET_VAULT_KEY
 
   # Change requests (#703): actions that need an approved change request first.
-  # Kinds: run, template_register, template_launch, schedule, feed →
-  # --require-approval.
-  # Who may approve is the `approvals:` block of the RBAC auth config
-  # (auth.rbacConfig). template_* cannot be combined with templatesSync.
+  # Kinds: run, template_register, template_launch, template_delete,
+  # template_deprecate, schedule, feed → --require-approval (the hyphenated
+  # spellings are accepted too). Who may approve is the `approvals:` block of
+  # the RBAC auth config (auth.rbacConfig). template_* cannot be combined with
+  # templatesSync.
   approvals:
     require: []
     # Seconds a pending change request stays approvable (--approval-expiry-secs);
@@ -543,10 +552,16 @@ serve:
       cpu: "1"
       memory: 512Mi
 
-  # Update strategy of the serve Deployment. Empty picks Recreate for a single
-  # replica with a volume (a ReadWriteOnce disk can't attach to the new pod's
-  # node while the old pod holds it, and two servers must not share one SQLite
-  # file), else the RollingUpdate default. Set it to override either way.
+  # Update strategy of the serve Deployment. Empty picks Recreate for every
+  # single replica that is not clustered (replicaCount 1, no autoscaling, no
+  # cluster.enabled): a ReadWriteOnce disk can't attach to the new pod's node
+  # while the old pod holds it, and two servers must not run at once on one
+  # history (memory, a SQLite file, or Postgres without --cluster: each would
+  # have its own run records and idempotency keys). The cost is a gap with no
+  # pod during a rollout: the old pod's shutdown (up to
+  # terminationGracePeriodSeconds) plus the new pod's startup (up to the
+  # startup probe's budget). A clustered server or several replicas keep the
+  # RollingUpdate default. Set this to override either way.
   strategy: {}
   #   type: RollingUpdate
   #   rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
@@ -572,6 +587,23 @@ serve:
     # mountPath so they survive restarts, e.g.:
     #   sink: { type: jsonl, config: { path: /var/lib/faucet/out.jsonl } }
 
+  # Startup probe (#1168 R134): Kubernetes holds the liveness and readiness
+  # probes until it succeeds, so the aggressive liveness probe below does not
+  # kill a server that is still opening its listener. The server binds only
+  # after the history connects and the first serve.templatesSync pull ends
+  # (120 s per origin, one after another). failureThreshold null = computed:
+  # ceil((300 s + 120 s per inline templatesSync origin + 60 s) / periodSeconds),
+  # 36 (360 s) without sync. An existingConfigMap / existingSecret sync file
+  # cannot be read at render time and is budgeted as 10 origins. An explicit
+  # failureThreshold is used as given; the chart refuses one that is shorter
+  # than the inline budget. Set `startupProbe: null` to drop the probe.
+  startupProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: null
   livenessProbe:
     httpGet:
       path: /healthz
@@ -619,6 +651,9 @@ serve:
     targetCPUUtilizationPercentage: 80
     targetMemoryUtilizationPercentage: null
 
+  # maxUnavailable, when set (a number, including 0, or a percentage), wins over
+  # minAvailable; "" or unset leaves minAvailable in force. 0 blocks every
+  # voluntary eviction.
   podDisruptionBudget:
     enabled: false
     minAvailable: 1
@@ -681,8 +716,19 @@ job:
   # Extra args appended after `run <config>`.
   extraArgs: []
   backoffLimit: 3
-  # Delete the Job object this long after completion (requires TTL controller).
-  ttlSecondsAfterFinished: 3600
+  # Delete the Job object this long after completion (requires the TTL
+  # controller). Unset by default (#1168 R310): once the TTL deletes the Job,
+  # the next `helm upgrade` creates it again and runs the pipeline again (an
+  # append sink duplicates its rows). Helm removes the previous Job itself when
+  # the pod template changes (the name carries its hash), so Jobs do not
+  # accumulate in a Helm-managed release; `helm template | kubectl apply` and
+  # Argo CD do not prune it, so there set `helmHook` (re-run on every upgrade,
+  # which a TTL cannot harm) or this TTL together with acceptRerunAfterTtl.
+  # A TTL (0 included) needs helmHook or acceptRerunAfterTtl: true.
+  ttlSecondsAfterFinished: null
+  # Acknowledge that the pipeline runs again on the first upgrade after the TTL
+  # deleted the Job.
+  acceptRerunAfterTtl: false
   restartPolicy: Never
   resources:
     requests:
@@ -692,7 +738,11 @@ job:
       cpu: "1"
       memory: 512Mi
   # The Job's name carries a hash of its pod template, so `helm upgrade`
-  # replaces it whenever the Job changes and leaves it alone otherwise.
+  # replaces it whenever the Job changes and leaves it alone otherwise. The
+  # template includes a checksum of a chart-owned pipelineConfig, so editing
+  # that file re-runs the Job. The chart cannot read an
+  # pipelineConfig.existingConfigMap: when you edit one, change
+  # job.podAnnotations (e.g. a checksum of your own) to re-run it.
   # A hook re-runs it on every install/upgrade instead. "" = no hook.
   helmHook: ""   # e.g. post-install,post-upgrade
   # The run pod's working directory (serve.persistence.mountPath) is an

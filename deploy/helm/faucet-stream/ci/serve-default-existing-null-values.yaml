@@ -1,0 +1,5 @@
+# #1168 R314: unset keeps today's behaviour and NOTES name the key.
+# expect-not: --default-config
+# expect: Note: pipelineConfig.existingConfigMap is mounted but not passed to serve
+pipelineConfig:
+  existingConfigMap: my-pipeline

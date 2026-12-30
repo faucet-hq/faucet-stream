@@ -1,0 +1,34 @@
+# #1168 R468/R469: a long fullname is shortened, keeping the suffix whole, only
+# for the kinds with a real limit (serve file ConfigMaps 63, CronJob 52, Job 63).
+# expect: name: faucet-stream-long-release-name-for-the-chart-test-serve-policy
+# expect: name: faucet-stream-long-release-name-for-the-chart-t-serve-schedules
+# expect: name: faucet-stream-long-release-name-for-the-chart-te-serve-triggers
+# expect: name: faucet-stream-long-release-name-for-the-chart-t-cron
+# expect: name: faucet-stream-long-release-name-for-the-chart-test-run-
+fullnameOverride: faucet-stream-long-release-name-for-the-chart-tests-xyz
+job:
+  enabled: true
+cronjob:
+  enabled: true
+serve:
+  policy:
+    enabled: true
+    content: |
+      version: 1
+  schedules:
+    enabled: true
+    content: |
+      version: 1
+      schedules: []
+  triggers:
+    enabled: true
+    content: |
+      version: 1
+      triggers: []
+pipelineConfig:
+  create: true
+  content: |
+    version: 1
+    pipeline:
+      source: { type: rest, config: { base_url: https://example.com, path: /items } }
+      sink: { type: stdout, config: {} }

@@ -1,0 +1,5 @@
+# #1168 R472: the delete and deprecate kinds the server accepts.
+# expect: - --require-approval=template_delete,template_deprecate
+serve:
+  approvals:
+    require: [template_delete, template_deprecate]

@@ -1,0 +1,4 @@
+# #1168 R474: tenants.enabled supplies the vault key; it does not switch the routes off.
+# expect: Note: serve.tenants.enabled=false does not switch tenant management off
+serve:
+  enabled: true

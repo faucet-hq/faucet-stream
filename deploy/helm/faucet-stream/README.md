@@ -185,13 +185,25 @@ serve:
   that pod. Write durable outputs to object storage or a database, or mount a
   shared volume with `persistence.existingClaim`. A claim created by an
   earlier release is kept, not deleted.
-- **Upgrades**: one replica with a volume (`persistence.enabled` or
-  `persistence.existingClaim`) upgrades with the `Recreate` strategy: the old
-  pod stops before the new one starts, a short outage. With a rolling update
-  the new pod would wait for a ReadWriteOnce disk the old pod still holds, and
-  two servers would briefly share one SQLite file. `serve.strategy` overrides
-  it (the install notes then warn). For upgrades without downtime use postgres
-  history with no volume, or two replicas.
+- **Upgrades**: every single, non-clustered replica (`replicaCount: 1`, no
+  autoscaling, no `serve.cluster.enabled`) upgrades with the `Recreate`
+  strategy: the old pod stops before the new one starts, a gap with no pod
+  (its shutdown, up to `terminationGracePeriodSeconds`, plus the new pod's
+  startup, up to the startup probe's budget). With a rolling update two
+  servers would run at once on one history (memory, a SQLite file, or Postgres
+  without `--cluster`), each with its own run records and idempotency keys, and
+  a ReadWriteOnce disk could not follow the new pod. `serve.strategy` overrides
+  it (the install notes then warn). For upgrades without downtime run two or
+  more replicas with `serve.cluster.enabled` and a Postgres history.
+- **Startup probe**: `faucet serve` opens its listener only after the history
+  connects and the first `serve.templatesSync` pull ends (120 s per origin, one
+  after another). A startup probe on `/healthz` holds the liveness and readiness
+  probes until then, so a slow first sync is not mistaken for a hung server.
+  Its `failureThreshold` is computed as `ceil((300 s + 120 s per inline sync
+  origin + 60 s) / periodSeconds)` (36 without sync); an
+  `existingConfigMap` / `existingSecret` sync file cannot be read at render time
+  and is budgeted as 10 origins. Set `serve.startupProbe.failureThreshold` to
+  override it (the chart refuses a value shorter than the inline budget).
 - **Submitting runs**: `POST /v1/runs` takes JSON, the config text plus its
   format: `jq -Rs '{config: ., config_format: "yaml"}' pipeline.yaml | curl -sX POST
   …/v1/runs -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json'
@@ -222,6 +234,20 @@ be changed after it is created, so a `helm upgrade` that changes the Job
 replaces it with a new one, which runs; an upgrade that leaves it unchanged
 keeps the finished Job and does not re-run it. To re-run it on every install
 and upgrade, set `job.helmHook: post-install,post-upgrade`.
+
+- A chart-owned `pipelineConfig` (`create: true`) is checksummed into the pod
+  template, so editing its content replaces the Job and runs it again. The chart
+  cannot read a `pipelineConfig.existingConfigMap`: when you edit one, change
+  `job.podAnnotations` (for example a checksum of your own) to re-run the Job.
+- `job.ttlSecondsAfterFinished` is unset by default. Once a TTL deletes the
+  finished Job, the next `helm upgrade` creates it again and runs the pipeline
+  again (an append sink duplicates its rows), so the chart refuses a TTL unless
+  `job.helmHook` is set (a re-run on every upgrade is then intended) or
+  `job.acceptRerunAfterTtl: true` acknowledges it. Without a TTL, Helm removes
+  the previous Job itself when the pod template changes, so Jobs do not
+  accumulate in a Helm-managed release. `helm template | kubectl apply` and
+  Argo CD do not prune the old Job: with those use `job.helmHook`, or a TTL
+  together with `job.acceptRerunAfterTtl`.
 
 ### 3. Scheduled pipeline (`cronjob`)
 
@@ -411,6 +437,11 @@ or `sqlite` history without `serve.persistence` (tenants and their sealed
 connections live in the run history, and an emptyDir is lost on restart).
 `serve.connectProviders` requires `serve.tenants`.
 
+`serve.tenants.enabled` supplies the vault key and those checks; it is **not**
+an on/off switch for tenant management. The tenant routes are part of the
+image's `full` feature set and are governed by RBAC (`TenantAdmin` is admin
+only) whether or not it is true. To confine access use the `serve.auth` roles.
+
 ### Approvals and MCP
 
 ```yaml
@@ -588,14 +619,17 @@ See [`values.yaml`](./values.yaml) — every key is commented. Common ones:
 | `serve.cluster.vaultKey.existingSecret` | `""` | vault key (`FAUCET_VAULT_KEY`) that seals clustered template runs' `secret: true` params; `cluster.previousKeys` open values sealed under an earlier key |
 | `serve.tenants.enabled` | `false` | tenants; needs `vaultKey.existingSecret` (+ `existingSecretKey`, default `FAUCET_VAULT_KEY`) and persistent history |
 | `serve.tenants.previousKeys` | `[]` | `{existingSecret, existingSecretKey}` entries → `FAUCET_VAULT_PREVIOUS_KEYS` |
-| `serve.approvals.require` | `[]` | change kinds needing approval: `run`, `template_register`, `template_launch`, `schedule`, `feed` |
+| `serve.approvals.require` | `[]` | change kinds needing approval: `run`, `template_register`, `template_launch`, `template_delete`, `template_deprecate`, `schedule`, `feed` |
 | `serve.approvals.expirySecs` | `null` | `--approval-expiry-secs` (server default 86400) |
 | `serve.mcp.enabled` / `.allowMutations` | `false` / `false` | `/mcp` endpoint / its mutating tools |
 | `serve.allowedHosts` | `[]` | `--allowed-host`: host names the server answers; a request naming another `Host` is refused |
 | `serve.allowedOrigins` | `[]` | `--allowed-origin`: extra browser origins that may send state-changing requests |
 | `serve.autoscaling.enabled` | `false` | HPA on the Deployment |
 | `serve.persistence.enabled` | `true` | PVC for the data dir (the default SQLite history, bookmarks); `false` = emptyDir. With several replicas the claim is created only when `accessModes` lists `ReadWriteMany`; otherwise each pod gets an emptyDir |
-| `serve.strategy` | `{}` | Deployment update strategy; empty = `Recreate` for one replica with a volume, else `RollingUpdate` |
+| `serve.strategy` | `{}` | Deployment update strategy; empty = `Recreate` for one non-clustered replica, else `RollingUpdate` |
+| `serve.startupProbe` | `/healthz`, 10 s | holds liveness / readiness until the listener opens; `failureThreshold: null` = computed from the sync origins (see Upgrades above); `null` drops the probe |
+| `pipelineConfig.serveDefault` | `null` | pass the pipeline file as serve `--default-config`: `null` = for a chart-owned file only, `true` also for `existingConfigMap` (which must hold `fileName`), `false` never |
+| `job.ttlSecondsAfterFinished` | `null` | TTL of the finished Job; needs `job.helmHook` or `job.acceptRerunAfterTtl: true` |
 | `job.enabled` | `false` | one-shot `faucet run` |
 | `cronjob.enabled` | `false` | scheduled `faucet run` |
 | `cronjob.schedule` | `0 * * * *` | cron expression |
@@ -624,5 +658,7 @@ The history PVC (`serve.persistence`) and a generated auth-token Secret carry
 you want a clean slate.
 
 ## Upgrade notes
+
+- **Chart 0.3.0 (#1168): the one-shot Job is replaced once.** The Job's pod template now carries a checksum of a chart-owned `pipelineConfig` (and gains `extraInitContainers`, the `secretFiles` volume and, for a data mount other than `/var/lib/faucet`, a `workingDir`), so the first `helm upgrade` to this chart renames the Job for installs that use any of those and **runs it once more**. Installs with none of them keep their Job name. `job.ttlSecondsAfterFinished` now defaults to unset (it was 3600) and a TTL needs `job.helmHook` or `job.acceptRerunAfterTtl: true`: a values file that pins a TTL without either fails to render. Single, non-clustered `serve` replicas now roll with `Recreate` (a short gap instead of two live servers; set `serve.strategy` for the old behaviour). `serve` gets a startup probe. CronJob, Job, the `-feeds` Service and serve-file ConfigMap names are shortened only when they exceeded the Kubernetes limit (PVC, Secrets and other ConfigMaps are never renamed). An explicit `maxUnavailable: 0` on the PodDisruptionBudget (and `startingDeadlineSeconds: 0` on the CronJob) is now rendered instead of ignored; a SQLite file outside the data volume no longer counts as durable history, and the render refuses it where tenants or feeds need durability.
 
 - **`serve.terminationGracePeriodSeconds` floor (#1168).** `faucet serve` now waits for in-flight rollback, verify-repair and DLQ-replay operations at shutdown (`--shutdown-inline-grace-secs`, default 30 s), so the default period is **160** (was 130). The chart refuses a period below the sum of the shutdown windows plus 70 s (`serve.shutdownGraceSecs` + `serve.shutdownInlineGraceSecs` + 70, or the same flags in `serve.extraArgs`) and prints the arithmetic. A values file that pins `130` or lower fails to render on `helm upgrade` until you raise it to at least 160 or lower the windows.

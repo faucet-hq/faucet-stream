@@ -1,0 +1,10 @@
+# #1168 R312: a clustered server keeps the rolling update, even with one replica.
+# expect: - --cluster
+# expect-not: type: Recreate
+serve:
+  replicaCount: 1
+  cluster:
+    enabled: true
+  history:
+    backend: postgres
+    existingSecret: faucet-history

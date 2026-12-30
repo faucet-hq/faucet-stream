@@ -1,0 +1,7 @@
+# #1168 R473: "" stays the unset spelling of maxUnavailable.
+# expect: minAvailable: 1
+# expect-not: maxUnavailable
+serve:
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: ""

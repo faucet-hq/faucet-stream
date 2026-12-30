@@ -37,6 +37,8 @@ spec:
 {{- end }}
 {{- if and (include "faucet-stream.feedsListen" .) .Values.serve.feeds.listen.ingress.enabled }}
 {{- $feedsName := printf "%s-feeds" (include "faucet-stream.fullname" .) }}
+{{- /* The backend must be the -feeds Service, whose name is kept within 63 characters (#1168 R469); the Ingress keeps its own name. */}}
+{{- $feedsService := include "faucet-stream.childName" (dict "root" . "suffix" "feeds" "max" 63) }}
 {{- $feedsPort := .Values.serve.feeds.listen.service.port }}
 ---
 # Feed ingest only (#1034): routes to the ingest listener's Service.
@@ -69,7 +71,7 @@ spec:
             pathType: {{ .pathType | default "Prefix" }}
             backend:
               service:
-                name: {{ $feedsName }}
+                name: {{ $feedsService }}
                 port:
                   number: {{ $feedsPort }}
           {{- end }}

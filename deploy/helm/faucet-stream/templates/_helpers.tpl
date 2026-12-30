@@ -245,8 +245,21 @@ connectProviders: { flag: connect-providers, volume: serve-connect-providers, di
 otel: { flag: otel-config, volume: serve-otel, dir: /etc/faucet-serve-otel }
 {{- end -}}
 
+{{/*
+`<fullname>-<suffix>` that fits `max` characters by shortening the fullname and
+keeping the suffix whole (#1168 R468, R469). Unchanged when it already fits.
+Only for kinds with a real name limit (CronJob 52, Job 63, a Service 63, a
+ConfigMap 63 for the serve file volumes): a name accepted today is never
+renamed, so PVCs, Secrets and the other objects keep their `<fullname>-<suffix>`.
+Usage: {{ include "faucet-stream.childName" (dict "root" . "suffix" "cron" "max" 52) }}
+*/}}
+{{- define "faucet-stream.childName" -}}
+{{- $keep := int (sub (int .max) (add (len .suffix) 1)) -}}
+{{- printf "%s-%s" (include "faucet-stream.fullname" .root | trunc $keep | trimSuffix "-") .suffix -}}
+{{- end -}}
+
 {{- define "faucet-stream.serveFileConfigMapName" -}}
-{{- printf "%s-%s" (include "faucet-stream.fullname" .root) .volume | trunc 63 | trimSuffix "-" -}}
+{{- include "faucet-stream.childName" (dict "root" .root "suffix" .volume "max" 63) -}}
 {{- end -}}
 
 {{/* A file block's content: a string verbatim, or a mapping rendered as YAML. */}}
@@ -272,16 +285,25 @@ otel: { flag: otel-config, volume: serve-otel, dir: /etc/faucet-serve-otel }
 {{- end -}}
 
 {{/*
-The serve Deployment's update strategy (#906): `serve.strategy` when set, else
-Recreate for a single replica with a volume, so the new pod never needs the
-old pod's volume (a ReadWriteOnce disk attaches to one node) and two servers
-never share one SQLite file. Anything else keeps the RollingUpdate default.
+The serve Deployment's update strategy (#906, #1168 R312): `serve.strategy`
+when set, else Recreate for every single, non-clustered replica, so the new pod
+never needs the old pod's volume (a ReadWriteOnce disk attaches to one node)
+and never runs beside the old server on one history (memory, SQLite or
+Postgres without --cluster). A clustered server or several replicas keep the
+RollingUpdate default.
 */}}
 {{- define "faucet-stream.serveStrategy" -}}
 {{- if .Values.serve.strategy -}}
 {{- toYaml .Values.serve.strategy -}}
-{{- else if include "faucet-stream.serveSingleWithVolume" . -}}
+{{- else if include "faucet-stream.serveSingleNonCluster" . -}}
 type: Recreate
+{{- end -}}
+{{- end -}}
+
+{{/* "true" for one replica, no autoscaling and no --cluster. */}}
+{{- define "faucet-stream.serveSingleNonCluster" -}}
+{{- if and (eq (int .Values.serve.replicaCount) 1) (not .Values.serve.autoscaling.enabled) (not .Values.serve.cluster.enabled) -}}
+true
 {{- end -}}
 {{- end -}}
 
@@ -341,9 +363,91 @@ on a persistent volume (without one the file sits on an emptyDir).
 */}}
 {{- define "faucet-stream.durableHistory" -}}
 {{- $h := include "faucet-stream.historyBackend" . -}}
-{{- if or (eq $h "postgres") (and (eq $h "sqlite") (include "faucet-stream.serveDataClaim" .)) -}}
+{{- if or (eq $h "postgres") (and (eq $h "sqlite") (include "faucet-stream.serveDataClaim" .) (include "faucet-stream.historyOnMount" .)) -}}
 true
 {{- end -}}
+{{- end -}}
+
+{{/*
+"true" when a SQLite `url` (sqlite:<path> or sqlite://<path>) names a file under
+`mountPath`, the data volume (#1168 R313). A relative path resolves against the
+working directory, which is the data mount (workingDir). `sqlite::memory:` is
+never on the mount. Usage: include "faucet-stream.sqliteOnMount" (dict "url" $u "mountPath" $m)
+*/}}
+{{- define "faucet-stream.sqliteOnMount" -}}
+{{- $p := toString .url -}}
+{{- $p = trimPrefix "sqlite://" $p | trimPrefix "sqlite:" -}}
+{{- $p = index (splitList "?" $p) 0 -}}
+{{- $m := .mountPath | trimSuffix "/" -}}
+{{- if and $p (not (hasPrefix ":memory:" $p)) (or (not (hasPrefix "/" $p)) (hasPrefix (printf "%s/" $m) $p)) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* "true" when the history file is on the data mount: no url (the default file), or a sqlite url under it. */}}
+{{- define "faucet-stream.historyOnMount" -}}
+{{- $u := toString (default "" .Values.serve.history.url) -}}
+{{- if or (not $u) (not (hasPrefix "sqlite:" $u)) (include "faucet-stream.sqliteOnMount" (dict "url" $u "mountPath" .Values.serve.persistence.mountPath)) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+Seconds the server may spend before its listener opens (#1168 R134): 300 for
+the history connect and migrations, 120 per template-sync origin (the server's
+INITIAL_TEMPLATE_SYNC_TIMEOUT, serial) and 60 of margin. Origins are counted
+from inline serve.templatesSync.content; an existingConfigMap / existingSecret
+cannot be read at render time, so it counts as 10 origins.
+*/}}
+{{- define "faucet-stream.startupBudgetSecs" -}}
+{{- $ts := .Values.serve.templatesSync -}}
+{{- $origins := 0 -}}
+{{- if $ts.enabled -}}
+{{- if or $ts.existingConfigMap $ts.existingSecret -}}
+{{- $origins = 10 -}}
+{{- else if $ts.content -}}
+{{- $c := $ts.content -}}
+{{- if kindIs "string" $c -}}{{- $c = fromYaml $c -}}{{- end -}}
+{{- $origins = len (default list $c.origins) -}}
+{{- end -}}
+{{- end -}}
+{{- add 300 (mul 120 $origins) 60 -}}
+{{- end -}}
+
+{{/* The startup probe's failureThreshold: ceil(budget / periodSeconds). */}}
+{{- define "faucet-stream.startupThreshold" -}}
+{{- $p := int (default 10 .Values.serve.startupProbe.periodSeconds) -}}
+{{- $b := int (include "faucet-stream.startupBudgetSecs" .) -}}
+{{- div (add $b (sub $p 1)) $p -}}
+{{- end -}}
+
+{{/*
+The working directory of a faucet container: the data mount, set only when it
+differs from the image's WORKDIR so a default install keeps its pod template
+(#1168 R315). The literal must equal the Dockerfile's WORKDIR (a test pins it).
+*/}}
+{{- define "faucet-stream.workingDir" -}}
+{{- $m := .Values.serve.persistence.mountPath | trimSuffix "/" -}}
+{{- if ne $m "/var/lib/faucet" -}}
+workingDir: {{ $m }}
+{{- end -}}
+{{- end -}}
+
+{{/* The secret-files volume and mount shared by the serve, job and cronjob pods (#1168 R317). */}}
+{{- define "faucet-stream.secretFilesVolume" -}}
+{{- if .Values.secretFiles.enabled }}
+- name: secret-files
+  secret:
+    secretName: {{ .Values.secretFiles.existingSecret | default (include "faucet-stream.envSecretName" .) }}
+{{- end }}
+{{- end -}}
+
+{{- define "faucet-stream.secretFilesMount" -}}
+{{- if .Values.secretFiles.enabled }}
+- name: secret-files
+  mountPath: {{ .Values.secretFiles.mountPath }}
+  readOnly: true
+{{- end }}
 {{- end -}}
 
 {{/*

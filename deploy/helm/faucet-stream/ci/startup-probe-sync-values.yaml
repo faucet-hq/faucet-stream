@@ -1,0 +1,27 @@
+# #1168 R134: two inline sync origins add 2 x 120 s: ceil((300+240+60)/10) = 60.
+# expect: startupProbe:
+# expect-count: 1 failureThreshold: 60
+serve:
+  history:
+    backend: sqlite
+  persistence:
+    enabled: true
+  templatesSync:
+    enabled: true
+    content: |
+      version: 1
+      origins:
+        - name: platform
+          source:
+            type: github
+            config:
+              repo: acme/data-templates
+              ref: main
+          prefix: platform-
+        - name: growth
+          source:
+            type: github
+            config:
+              repo: acme/growth-templates
+              ref: main
+          prefix: growth-

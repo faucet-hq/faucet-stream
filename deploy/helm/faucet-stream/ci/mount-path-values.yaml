@@ -1,0 +1,17 @@
+# #1168 R315: a data mount other than the image's WORKDIR becomes the working
+# directory of the serve, Job and CronJob containers.
+# expect-count: 3 workingDir: /data
+job:
+  enabled: true
+cronjob:
+  enabled: true
+serve:
+  persistence:
+    mountPath: /data
+pipelineConfig:
+  create: true
+  content: |
+    version: 1
+    pipeline:
+      source: { type: rest, config: { base_url: https://example.com, path: /items } }
+      sink: { type: stdout, config: {} }

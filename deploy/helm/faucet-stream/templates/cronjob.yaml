@@ -2,7 +2,7 @@
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: {{ include "faucet-stream.fullname" . }}-cron
+  name: {{ include "faucet-stream.childName" (dict "root" . "suffix" "cron" "max" 52) }}
   labels:
     {{- include "faucet-stream.labels" . | nindent 4 }}
     app.kubernetes.io/component: run
@@ -12,8 +12,9 @@ spec:
   timeZone: {{ . | quote }}
   {{- end }}
   concurrencyPolicy: {{ .Values.cronjob.concurrencyPolicy }}
-  {{- with .Values.cronjob.startingDeadlineSeconds }}
-  startingDeadlineSeconds: {{ . }}
+  {{- /* #1168 R473: a numeric 0 is a value (miss immediately); nil and "" are unset. */}}
+  {{- if not (or (kindIs "invalid" .Values.cronjob.startingDeadlineSeconds) (eq (toString .Values.cronjob.startingDeadlineSeconds) "")) }}
+  startingDeadlineSeconds: {{ .Values.cronjob.startingDeadlineSeconds }}
   {{- end }}
   successfulJobsHistoryLimit: {{ .Values.cronjob.successfulJobsHistoryLimit }}
   failedJobsHistoryLimit: {{ .Values.cronjob.failedJobsHistoryLimit }}
@@ -26,9 +27,14 @@ spec:
           labels:
             {{- include "faucet-stream.selectorLabels" . | nindent 12 }}
             app.kubernetes.io/component: run
-          {{- with .Values.cronjob.podAnnotations }}
+          {{- if or .Values.cronjob.podAnnotations .Values.pipelineConfig.create }}
           annotations:
+            {{- if .Values.pipelineConfig.create }}
+            checksum/pipeline-config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+            {{- end }}
+            {{- with .Values.cronjob.podAnnotations }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
         spec:
           restartPolicy: {{ .Values.cronjob.restartPolicy }}
@@ -40,14 +46,22 @@ spec:
           securityContext:
             {{- toYaml .Values.podSecurityContext | nindent 12 }}
           {{- $verify := include "faucet-stream.verifyInitContainer" . }}
-          {{- if trim $verify }}
+          {{- if or (trim $verify) .Values.extraInitContainers }}
           initContainers:
+            {{- if trim $verify }}
             {{- $verify | nindent 12 }}
+            {{- end }}
+            {{- with .Values.extraInitContainers }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           containers:
             - name: run
               image: {{ include "faucet-stream.image" . }}
               imagePullPolicy: {{ .Values.image.pullPolicy }}
+              {{- with include "faucet-stream.workingDir" . }}
+              {{ . }}
+              {{- end }}
               args:
                 - run
                 - {{ include "faucet-stream.configFilePath" . }}
@@ -74,6 +88,7 @@ spec:
                   mountPath: {{ .Values.pipelineConfig.mountPath }}
                   readOnly: true
                 {{- with include "faucet-stream.logSpoolMount" . | trim }}{{ . | nindent 16 }}{{- end }}
+                {{- with include "faucet-stream.secretFilesMount" . | trim }}{{ . | nindent 16 }}{{- end }}
                 {{- with include "faucet-stream.extraVolumeMounts" . | trim }}{{ . | nindent 16 }}{{- end }}
           volumes:
             - name: tmp
@@ -86,6 +101,7 @@ spec:
               emptyDir: {}
               {{- end }}
             {{- with include "faucet-stream.logSpoolVolume" . | trim }}{{ . | nindent 12 }}{{- end }}
+            {{- with include "faucet-stream.secretFilesVolume" . | trim }}{{ . | nindent 12 }}{{- end }}
             - name: pipeline-config
               configMap:
                 name: {{ include "faucet-stream.configMapName" . }}

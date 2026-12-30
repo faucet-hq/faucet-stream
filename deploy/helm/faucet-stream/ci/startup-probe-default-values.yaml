@@ -1,0 +1,6 @@
+# #1168 R134: a startup probe holds liveness and readiness while the server
+# opens its listener; without template sync the budget is 360 s (36 x 10 s).
+# expect: startupProbe:
+# expect-count: 1 failureThreshold: 36
+serve:
+  enabled: true

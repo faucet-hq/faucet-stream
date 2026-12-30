@@ -27,7 +27,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "faucet-stream.fullname" . }}-feeds
+  name: {{ include "faucet-stream.childName" (dict "root" . "suffix" "feeds" "max" 63) }}
   labels:
     {{- include "faucet-stream.labels" . | nindent 4 }}
     app.kubernetes.io/component: feeds-ingest

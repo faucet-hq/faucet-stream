@@ -116,3 +116,10 @@ target wired up.
 ## Upgrade note: serve termination grace
 
 Since #1168 `faucet serve` waits for rollback / verify / replay operations at shutdown (`--shutdown-inline-grace-secs`, default 30 s). The Helm chart's `serve.terminationGracePeriodSeconds` default is 160 (was 130), and the chart refuses a value below the sum of the shutdown windows plus 70 s. Values files that pinned 130 or lower must be updated before `helm upgrade`. Docker `--stop-timeout` and systemd `TimeoutStopSec` follow the same arithmetic.
+
+## Upgrade note: Helm chart 0.3.0
+
+- The first `helm upgrade` renames the one-shot Job (and so **runs it once more**) for installs with a chart-owned `pipelineConfig`, `extraInitContainers`, `secretFiles`, or a data mount other than `/var/lib/faucet` (the Job's pod template changed). Installs with none of these keep their Job.
+- `job.ttlSecondsAfterFinished` is unset by default (was 3600): once a TTL deletes the Job the next upgrade runs the pipeline again. A TTL now needs `job.helmHook` or `job.acceptRerunAfterTtl: true`; a values file pinning a TTL without either fails to render.
+- A single, non-clustered `serve` replica now rolls with `Recreate` (a short gap instead of two live servers on one history); `serve.strategy` overrides it. `serve` has a startup probe, so a slow first template sync no longer restarts the pod.
+- With `helm template | kubectl apply` or Argo CD, finished Jobs of earlier pod templates are not pruned: use `job.helmHook`, or a TTL with `job.acceptRerunAfterTtl`.

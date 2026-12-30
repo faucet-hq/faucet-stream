@@ -3,9 +3,16 @@ metadata:
   labels:
     {{- include "faucet-stream.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: run
-  {{- with .Values.job.podAnnotations }}
+  {{- /* #1168 R311: the Job is named by a hash of this template, so a changed
+         chart-owned pipeline file must change the template too. */}}
+  {{- if or .Values.job.podAnnotations .Values.pipelineConfig.create }}
   annotations:
+    {{- if .Values.pipelineConfig.create }}
+    checksum/pipeline-config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    {{- end }}
+    {{- with .Values.job.podAnnotations }}
     {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- end }}
 spec:
   restartPolicy: {{ .Values.job.restartPolicy }}
@@ -17,14 +24,22 @@ spec:
   securityContext:
     {{- toYaml .Values.podSecurityContext | nindent 4 }}
   {{- $verify := include "faucet-stream.verifyInitContainer" . }}
-  {{- if trim $verify }}
+  {{- if or (trim $verify) .Values.extraInitContainers }}
   initContainers:
+    {{- if trim $verify }}
     {{- $verify | nindent 4 }}
+    {{- end }}
+    {{- with .Values.extraInitContainers }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- end }}
   containers:
     - name: run
       image: {{ include "faucet-stream.image" . }}
       imagePullPolicy: {{ .Values.image.pullPolicy }}
+      {{- with include "faucet-stream.workingDir" . }}
+      {{ . }}
+      {{- end }}
       args:
         - run
         - {{ include "faucet-stream.configFilePath" . }}
@@ -51,6 +66,7 @@ spec:
           mountPath: {{ .Values.pipelineConfig.mountPath }}
           readOnly: true
         {{- with include "faucet-stream.logSpoolMount" . | trim }}{{ . | nindent 8 }}{{- end }}
+        {{- with include "faucet-stream.secretFilesMount" . | trim }}{{ . | nindent 8 }}{{- end }}
         {{- with include "faucet-stream.extraVolumeMounts" . | trim }}{{ . | nindent 8 }}{{- end }}
   volumes:
     - name: tmp
@@ -66,6 +82,7 @@ spec:
     - name: pipeline-config
       configMap:
         name: {{ include "faucet-stream.configMapName" . }}
+    {{- with include "faucet-stream.secretFilesVolume" . | trim }}{{ . | nindent 4 }}{{- end }}
     {{- with include "faucet-stream.extraVolumes" . | trim }}{{ . | nindent 4 }}{{- end }}
   {{- with .Values.job.nodeSelector }}
   nodeSelector:
@@ -87,7 +104,7 @@ apiVersion: batch/v1
 kind: Job
 metadata:
   {{- /* A Job's pod template is immutable, so its hash names the Job (#903). */}}
-  name: {{ include "faucet-stream.fullname" . }}-run-{{ $pod | sha256sum | trunc 8 }}
+  name: {{ include "faucet-stream.childName" (dict "root" . "suffix" (printf "run-%s" ($pod | sha256sum | trunc 8)) "max" 63) }}
   labels:
     {{- include "faucet-stream.labels" . | nindent 4 }}
     app.kubernetes.io/component: run
@@ -98,7 +115,8 @@ metadata:
   {{- end }}
 spec:
   backoffLimit: {{ .Values.job.backoffLimit }}
-  {{- if .Values.job.ttlSecondsAfterFinished }}
+  {{- /* #1168 R473: only nil and "" are unset; a numeric 0 is a value. */}}
+  {{- if not (or (kindIs "invalid" .Values.job.ttlSecondsAfterFinished) (eq (toString .Values.job.ttlSecondsAfterFinished) "")) }}
   ttlSecondsAfterFinished: {{ .Values.job.ttlSecondsAfterFinished }}
   {{- end }}
   template:

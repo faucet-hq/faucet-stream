@@ -80,6 +80,9 @@ spec:
         - name: serve
           image: {{ include "faucet-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with include "faucet-stream.workingDir" . }}
+          {{ . }}
+          {{- end }}
           args:
             - serve
             - --listen=0.0.0.0:8080
@@ -137,7 +140,8 @@ spec:
             - --feeds-allowed-host={{ . }}
             {{- end }}
             {{- end }}
-            {{- if .Values.pipelineConfig.create }}
+            {{- /* #1168 R314: serveDefault null keeps the flag for a chart-owned file only. */}}
+            {{- if or (and .Values.pipelineConfig.create (ne (toString .Values.pipelineConfig.serveDefault) "false")) (and .Values.pipelineConfig.existingConfigMap (eq (toString .Values.pipelineConfig.serveDefault) "true")) }}
             - --default-config={{ include "faucet-stream.configFilePath" . }}
             {{- end }}
             {{- range $key, $f := $features }}
@@ -300,6 +304,16 @@ spec:
           envFrom:
             {{- $envFrom | nindent 12 }}
           {{- end }}
+          {{- /* #1168 R134: liveness and readiness wait for this probe, so a slow
+                 first template sync is not mistaken for a hung server. */}}
+          {{- with .Values.serve.startupProbe }}
+          {{- $sp := deepCopy . }}
+          {{- if not $sp.failureThreshold }}
+          {{- $_ := set $sp "failureThreshold" (int (include "faucet-stream.startupThreshold" $)) }}
+          {{- end }}
+          startupProbe:
+            {{- toYaml $sp | nindent 12 }}
+          {{- end }}
           livenessProbe:
             {{- toYaml .Values.serve.livenessProbe | nindent 12 }}
           readinessProbe:
@@ -335,11 +349,7 @@ spec:
               readOnly: true
             {{- end }}
             {{- end }}
-            {{- if .Values.secretFiles.enabled }}
-            - name: secret-files
-              mountPath: {{ .Values.secretFiles.mountPath }}
-              readOnly: true
-            {{- end }}
+            {{- with include "faucet-stream.secretFilesMount" . | trim }}{{ . | nindent 12 }}{{- end }}
             {{- with include "faucet-stream.extraVolumeMounts" . | trim }}{{ . | nindent 12 }}{{- end }}
       volumes:
         - name: tmp
@@ -380,11 +390,7 @@ spec:
           secret:
             secretName: {{ .Values.serve.auth.existingSecret | default (include "faucet-stream.authSecretName" .) }}
         {{- end }}
-        {{- if .Values.secretFiles.enabled }}
-        - name: secret-files
-          secret:
-            secretName: {{ .Values.secretFiles.existingSecret | default (include "faucet-stream.envSecretName" .) }}
-        {{- end }}
+        {{- with include "faucet-stream.secretFilesVolume" . | trim }}{{ . | nindent 8 }}{{- end }}
         {{- with include "faucet-stream.extraVolumes" . | trim }}{{ . | nindent 8 }}{{- end }}
       {{- with .Values.serve.nodeSelector }}
       nodeSelector:

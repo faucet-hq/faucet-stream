@@ -1,0 +1,23 @@
+# #1168 R473: an explicit zero is a value, not "unset".
+# expect: ttlSecondsAfterFinished: 0
+# expect: startingDeadlineSeconds: 0
+# expect: maxUnavailable: 0
+# expect-not: minAvailable
+job:
+  enabled: true
+  ttlSecondsAfterFinished: 0
+  helmHook: post-upgrade
+cronjob:
+  enabled: true
+  startingDeadlineSeconds: 0
+serve:
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 0
+pipelineConfig:
+  create: true
+  content: |
+    version: 1
+    pipeline:
+      source: { type: rest, config: { base_url: https://example.com, path: /items } }
+      sink: { type: stdout, config: {} }

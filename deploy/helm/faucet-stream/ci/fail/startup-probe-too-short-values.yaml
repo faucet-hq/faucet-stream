@@ -1,0 +1,21 @@
+# expect-error: serve.startupProbe.failureThreshold is 12
+serve:
+  history:
+    backend: sqlite
+  persistence:
+    enabled: true
+  templatesSync:
+    enabled: true
+    content: |
+      version: 1
+      origins:
+        - name: platform
+          source: { type: github, config: { repo: acme/data-templates, ref: main } }
+        - name: growth
+          source: { type: github, config: { repo: acme/growth-templates, ref: main } }
+  startupProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    periodSeconds: 10
+    failureThreshold: 12

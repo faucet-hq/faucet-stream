@@ -1,0 +1,5 @@
+# #1168 R314: serveDefault=true passes an external ConfigMap's file to serve.
+# expect: - --default-config=/etc/faucet/pipeline.yaml
+pipelineConfig:
+  existingConfigMap: my-pipeline
+  serveDefault: true
