@@ -2431,7 +2431,9 @@ where
                                 Err(
                                     e @ (FaucetError::BudgetExceeded { .. }
                                     | FaucetError::PolicyViolation { .. }
-                                    | FaucetError::RowsUnaccounted { .. }),
+                                    | FaucetError::RowsUnaccounted { .. }
+                                    | FaucetError::ConsumerClosed { .. }
+                                    | FaucetError::OutcomeUnknown { .. }),
                                 ) => {
                                     outcomes.record(BatchOutcome::Failed);
                                     return Err(e);
@@ -8081,6 +8083,64 @@ mod tests {
         assert!(matches!(err, FaucetError::BudgetExceeded { .. }), "{err:?}");
         assert!(dlq_sink.written().is_empty());
         assert_eq!(store.get("k").await.unwrap(), None);
+    }
+
+    /// #1168 R251 / N2: a closed consumer and an unknown-outcome failure are
+    /// exempt from `dlq_all` like a budget refusal: the run fails, the DLQ stays
+    /// empty and the bookmark does not move.
+    #[tokio::test]
+    async fn consumer_closed_and_unknown_outcome_under_dlq_all_are_not_dlqd() {
+        use crate::dlq::{DlqConfig, OnBatchError};
+        struct FailingSink(fn() -> FaucetError);
+        #[async_trait]
+        impl Sink for FailingSink {
+            async fn write_batch(&self, _r: &[Value]) -> Result<usize, FaucetError> {
+                unreachable!()
+            }
+            async fn write_batch_partial(
+                &self,
+                _r: &[Value],
+            ) -> Result<Vec<crate::RowOutcome>, FaucetError> {
+                Err((self.0)())
+            }
+            fn batch_atomicity(&self) -> crate::dlq::BatchAtomicity {
+                crate::dlq::BatchAtomicity::Atomic
+            }
+        }
+        let cases: [fn() -> FaucetError; 2] = [
+            || FaucetError::ConsumerClosed {
+                sink: "stdout".into(),
+            },
+            || FaucetError::OutcomeUnknown {
+                operation: "sqs send".into(),
+                message: "timed out".into(),
+            },
+        ];
+        for make in cases {
+            let dlq_sink = std::sync::Arc::new(MockSink::new());
+            let store = std::sync::Arc::new(crate::state::MemoryStateStore::new());
+            let mut dlq = DlqConfig::new(dlq_sink.clone());
+            dlq.on_batch_error = OnBatchError::DlqAll;
+            let pages = Box::pin(futures::stream::iter(vec![Ok(StreamPage {
+                records: vec![json!({"id": 1}), json!({"id": 2})],
+                bookmark: Some(json!({"cursor": 2})),
+            })]));
+            let opts = RunStreamOptions::new()
+                .with_dlq(dlq)
+                .with_state(store.clone(), "k");
+            let err = run_stream(pages, &FailingSink(make), opts)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    FaucetError::ConsumerClosed { .. } | FaucetError::OutcomeUnknown { .. }
+                ),
+                "{err:?}"
+            );
+            assert!(dlq_sink.written().is_empty());
+            assert_eq!(store.get("k").await.unwrap(), None);
+        }
     }
 
     /// CORE-58: a sink returning fewer outcomes than rows fails the page.

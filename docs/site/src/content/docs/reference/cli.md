@@ -75,6 +75,14 @@ boundary and flushes its sink (Parquet footers, multipart uploads, overwrite
 staging), bookmarks stay at the last committed page, and the command exits
 **130**. A second signal exits at once.
 
+A pipe that closes under the `stdout` sink (`faucet run ... | head`) fails the
+page in flight with `ConsumerClosed` instead of ending quietly in the sink: the
+page is not checkpointed, nothing is dead-lettered and a destructive source does
+not delete it. `faucet run` exits **0** without an error when that is the only
+failure of the run (every failed row closed its consumer); any other failure in
+any row keeps the non-zero exit. A closed consumer is left out of SLA checks and
+`run_failure` notifications, and `--output json` survives the closed pipe.
+
 Flags:
 
 | Flag | Purpose |

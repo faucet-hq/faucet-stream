@@ -88,6 +88,13 @@ impl StdoutDriver {
     }
 }
 
+/// The error a closed pipe raises, wherever it is noticed.
+fn consumer_closed() -> FaucetError {
+    FaucetError::ConsumerClosed {
+        sink: "stdout".into(),
+    }
+}
+
 fn encode_tsv(record: &Value) -> Result<Vec<u8>, FaucetError> {
     let obj = record.as_object().ok_or_else(|| {
         FaucetError::Sink("Tsv format requires each record to be a JSON object".into())
@@ -176,8 +183,11 @@ impl SinkDriver for StdoutDriver {
         }
     }
 
-    /// Records past `max_records`, or after the consumer closed the pipe, are
-    /// dropped by design and reported as skipped (#879).
+    /// Records past `max_records` are dropped by design and reported as
+    /// skipped (#879). A consumer that closed the pipe fails the write with
+    /// [`FaucetError::ConsumerClosed`] (#1168 R251): rows already printed may
+    /// have reached it, but the page is not checkpointed and a destructive
+    /// source does not delete it.
     async fn write(
         &self,
         _calls: &CallSlot,
@@ -198,16 +208,18 @@ impl SinkDriver for StdoutDriver {
         )
     }
 
-    /// A consumer that closed the pipe ends output cleanly, here as on write.
+    /// A consumer that closed the pipe fails the flush with
+    /// [`FaucetError::ConsumerClosed`], here as on write: the page is then not
+    /// checkpointed (#1168 R251).
     async fn flush(&self, _calls: &CallSlot) -> Result<(), FaucetError> {
         let mut state = self.state.lock().await;
         if state.closed {
-            return Ok(());
+            return Err(consumer_closed());
         }
         match state.writer.flush().await {
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
                 state.closed = true;
-                Ok(())
+                Err(consumer_closed())
             }
             other => other.map_err(|e| FaucetError::Sink(format!("flush failed: {e}"))),
         }
@@ -244,7 +256,7 @@ impl StdoutDriver {
 
         let mut state = self.state.lock().await;
         if state.closed {
-            return Ok((0, Vec::new()));
+            return Err(consumer_closed());
         }
 
         let remaining = match self.config.max_records {
@@ -277,8 +289,11 @@ impl StdoutDriver {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
                     state.closed = true;
-                    tracing::debug!("stdout consumer closed pipe; stopping writes");
-                    return Ok((written_this_call, failed));
+                    tracing::info!(
+                        written_this_call,
+                        "stdout consumer closed the pipe; failing the page so it is not checkpointed"
+                    );
+                    return Err(consumer_closed());
                 }
                 Err(e) => return Err(FaucetError::Sink(format!("write failed: {e}"))),
             }
@@ -579,18 +594,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broken_pipe_is_treated_as_clean_termination() {
+    async fn a_closed_pipe_fails_the_write_with_consumer_closed() {
         // Writer accepts 1 write then errors with BrokenPipe.
         let capture = CaptureWriter::fail_after(1);
         let sink = StdoutSink::with_writer(StdoutSinkConfig::new(), Box::new(capture.clone()));
-        let n = sink
+        let err = sink
             .write_batch(&[json!({"id": 1}), json!({"id": 2}), json!({"id": 3})])
             .await
-            .unwrap();
-        assert_eq!(n, 1);
-        // Further writes are no-ops because the sink is now marked closed.
-        let n2 = sink.write_batch(&[json!({"id": 4})]).await.unwrap();
-        assert_eq!(n2, 0);
+            .unwrap_err();
+        assert!(
+            matches!(&err, FaucetError::ConsumerClosed { sink } if sink == "stdout"),
+            "{err:?}"
+        );
+        assert!(!err.is_retriable());
+    }
+
+    #[tokio::test]
+    async fn a_closed_pipe_keeps_failing_later_writes_and_flush() {
+        let capture = CaptureWriter::fail_after(0);
+        let sink = StdoutSink::with_writer(StdoutSinkConfig::new(), Box::new(capture.clone()));
+        let first = sink.write_batch(&[json!({"id": 1})]).await.unwrap_err();
+        assert!(matches!(first, FaucetError::ConsumerClosed { .. }));
+        // Sticky: the next page and the flush fail the same way, without
+        // touching the writer again.
+        let again = sink.write_batch(&[json!({"id": 2})]).await.unwrap_err();
+        assert!(matches!(again, FaucetError::ConsumerClosed { .. }));
+        let flush = sink.flush().await.unwrap_err();
+        assert!(matches!(flush, FaucetError::ConsumerClosed { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_empty_page_after_close_is_not_an_error() {
+        let capture = CaptureWriter::fail_after(0);
+        let sink = StdoutSink::with_writer(StdoutSinkConfig::new(), Box::new(capture));
+        let _ = sink.write_batch(&[json!({"id": 1})]).await;
+        assert_eq!(sink.write_batch(&[]).await.unwrap(), 0);
     }
 
     #[tokio::test]

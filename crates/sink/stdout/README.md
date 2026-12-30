@@ -16,7 +16,7 @@ Reach for it whenever you want to *see* what a pipeline produces: debugging a ne
 - **Buffered, async writes** — records go through a buffered `tokio` async writer, so high-volume runs aren't bottlenecked on per-record syscalls.
 - **Live-preview flushing** — `flush_per_record` flushes after every record for low-latency, line-at-a-time output (e.g. tailing a streaming source).
 - **Record cap** — `max_records` stops after *N* records, which is exactly what powers `faucet preview --limit N`.
-- **Pipe-friendly** — a `BrokenPipe` from the consumer (e.g. `… | head`) is treated as a clean stop, not an error, so piping into truncating commands Just Works.
+- **Pipe-friendly** — a `BrokenPipe` from the consumer (e.g. `… | head`) fails the page in flight with the typed `FaucetError::ConsumerClosed`, so it is never checkpointed or acknowledged to a destructive source; `faucet run` turns a run whose only failure is a closed pipe into a quiet exit 0, so piping into truncating commands still works.
 - **Writer override** — `StdoutSink::with_writer` accepts any `Box<dyn AsyncWrite + Unpin + Send>`, handy for tests, in-memory capture, or redirecting into a log file.
 
 ## Installation
@@ -62,7 +62,7 @@ All fields are optional; an empty `config: {}` writes JSON Lines to stdout with 
 | `destination` | `stdout` \| `stderr` | `stdout` | Which standard stream to write to. `stderr` is useful when stdout is reserved for the pipeline's own structured output. |
 | `format` | `json_lines` \| `pretty_json` \| `tsv` \| `csv` | `json_lines` | How each record is serialized — see [Formats](#formats). |
 | `flush_per_record` | bool | `false` | Flush the underlying writer after every record instead of at batch boundaries. Lower latency for live preview, slightly lower throughput. |
-| `max_records` | int | *(unset → unlimited)* | Stop after this many records. Once reached, subsequent `write_batch` calls become no-ops; the records past the cap (or after the consumer closed the pipe) are reported as *skipped* to the pipeline's row accounting. Powers `faucet preview --limit N`. |
+| `max_records` | int | *(unset → unlimited)* | Stop after this many records. Once reached, subsequent `write_batch` calls become no-ops; the records past the cap are reported as *skipped* to the pipeline's row accounting. (A consumer that closed the pipe is not a skip: it fails the page, see below.) Powers `faucet preview --limit N`. |
 | `batch_size` | int | `1000` | Records per upstream `StreamPage`. **No behavioural impact at this sink** — present only for config parity across the workspace. See [Streaming & batching](#streaming--batching). |
 
 ### Formats
@@ -191,7 +191,7 @@ sink.flush().await?;
 1. `new()` opens the buffered async writer for the configured `destination` **eagerly** (at construction, not on first write).
 2. `write_batch` iterates the page, serializing each record per the chosen `format` and writing it through the buffer. When `max_records` is set, it stops once the cap is hit and turns further writes into no-ops.
 3. With `flush_per_record`, the buffer is flushed after every record; otherwise it flushes at batch boundaries and on `flush()`.
-4. A `BrokenPipe` error from the consumer is caught and treated as a clean termination — subsequent `write_batch` calls return `Ok(0)` rather than erroring.
+4. A `BrokenPipe` error from the consumer fails the write (or the flush) with `FaucetError::ConsumerClosed` and stays failed. The error is exempt from `on_batch_error: dlq_all` and from poison-pill handling, so nothing is dead-lettered, the bookmark does not advance past the page, and a destructive source does not delete it. Rows of the page printed before the pipe closed may have reached the consumer; a later run replays the page.
 5. The default `Sink` impl does **not** flush on `Drop`, so call `flush()` explicitly if you need buffered output durably written before the program exits.
 
 ## Lineage dataset URI
@@ -211,7 +211,7 @@ This crate has no optional features of its own; enable it in the CLI/umbrella vi
 | `tsv` format errors on some records | TSV requires every record to be a JSON **object**. A source emitting bare scalars or arrays can't be flattened to columns — switch to `json_lines`, or shape records into objects with a transform first. |
 | Output looks buffered / nothing prints until the run ends | The writer buffers by default. For line-at-a-time output (e.g. tailing a live source), set `flush_per_record: true`. |
 | Setting `batch_size` changes nothing | Expected — `batch_size` is a no-op for this per-record sink (present only for config parity). To bound per-page memory, set the **source's** `batch_size`; to control flush cadence, use `flush_per_record`. |
-| Pipeline stops early when piping into `head` / `sed` | Not an error — the consumer closed the pipe (`BrokenPipe`), which this sink treats as a clean stop. Remove the truncating command, or raise its limit, to see all records. |
+| Pipeline stops early when piping into `head` / `sed` | The consumer closed the pipe (`BrokenPipe`). The sink fails the page with `ConsumerClosed`; `faucet run` exits 0 quietly when that is the only failure, and the page is not checkpointed. Remove the truncating command, or raise its limit, to see all records. |
 | TSV column order changes between records | Keys are sorted **alphabetically** per record for stable columns. If different records have different key sets, their columns won't line up — normalize the shape upstream (e.g. `select` / `set` transforms). |
 | Want only the first N records | Set `max_records: N` (this is what `faucet preview --limit N` uses), rather than relying on a downstream `head`. |
 | Pretty JSON is hard to pipe into `jq` | Use `format: json_lines` for tooling that expects newline-delimited JSON; reserve `pretty_json` for human reading. |
@@ -243,7 +243,7 @@ implements `faucet_core::driver::SinkDriver` — encode a page in the configured
 format, write it to the stream, flush — and `StdoutSink` wraps it in a
 `DriverSink`, which derives the capabilities (append only) and serves the
 plain, reported and per-row write paths with row accounting. Rows past
-`max_records`, or after the consumer closed the pipe, are reported as skipped.
+`max_records` are reported as skipped. A consumer that closed the pipe is not reported as skipped: the write fails with `ConsumerClosed`.
 The public type and config are unchanged.
 
 ## License

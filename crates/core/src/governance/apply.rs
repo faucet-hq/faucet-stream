@@ -393,7 +393,9 @@ pub(crate) fn dlq_write_error(context: &str, e: FaucetError) -> FaucetError {
     match e {
         e @ (FaucetError::PolicyViolation { .. }
         | FaucetError::BudgetExceeded { .. }
-        | FaucetError::RowsUnaccounted { .. }) => e,
+        | FaucetError::RowsUnaccounted { .. }
+        | FaucetError::ConsumerClosed { .. }
+        | FaucetError::OutcomeUnknown { .. }) => e,
         e => FaucetError::Sink(format!("{context}: {e}")),
     }
 }

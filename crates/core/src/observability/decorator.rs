@@ -462,6 +462,8 @@ pub(crate) fn error_kind(e: &FaucetError) -> &'static str {
         FaucetError::CircuitOpen { .. } => "CircuitOpen",
         FaucetError::Timeout { .. } => "Timeout",
         FaucetError::Cancelled { .. } => "Cancelled",
+        FaucetError::ConsumerClosed { .. } => "ConsumerClosed",
+        FaucetError::OutcomeUnknown { .. } => "OutcomeUnknown",
         FaucetError::Custom(_) => "Custom",
     }
 }

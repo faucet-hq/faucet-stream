@@ -646,6 +646,13 @@ the sink committed its token and before the bookmark is persisted, so the next
 run resumes from the sink's watermark and the run is never reported green.
 `Pipeline::with_row_accounts(Arc<RowAccounts>)` exposes the counts, including
 `non_finite` — values with no JSON rendering a source wrote as `null`.
+Two typed write failures are never dead-lettered, whatever `on_batch_error` says,
+and never retried by the resilience layer: `FaucetError::ConsumerClosed` (the
+consumer of a sink such as stdout went away; `faucet run` exits 0 quietly when
+that is the run's only failure) and `FaucetError::OutcomeUnknown` (a write whose
+outcome cannot be known and must not be resent in the run, for example an
+ordered FIFO queue). Both fail the page before its bookmark advances, like
+`BudgetExceeded`, `PolicyViolation` and `RowsUnaccounted`.
 The pipeline refuses malformed stored watermarks before skipping or writing a
 page. Existing sequence-only watermarks remain readable.
 
