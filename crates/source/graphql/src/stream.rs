@@ -616,7 +616,6 @@ impl GraphqlDriver {
         Box::pin(async_stream::try_stream! {
             let mut cursor: Option<Value> = None;
             let mut offset = 0usize;
-            let mut warned_lossy_extraction = false;
             let mut cursor_guard = CursorGuard::new();
             let mut prev_fingerprint: Option<u64> = None;
             let mut seen_fingerprints: std::collections::HashSet<u64> =
@@ -661,21 +660,29 @@ impl GraphqlDriver {
                     })) => Some(upstream_rows(&body, path)?),
                     _ => None,
                 };
+                // Without `rows_path`, the collection `records_path` walks (the
+                // parent of its first selector, e.g. `edges`) is the structural
+                // signal for a lossy extraction: measured before the records
+                // are moved out of the body.
+                let parent_rows = match (&self.config.pagination, &upstream, &self.config.records_path) {
+                    (Some(GraphqlPaginationSpec::Offset(_)), None, Some(rp)) => {
+                        parent_collection_len(&body, rp)
+                    }
+                    _ => 0,
+                };
                 let mut records = self.take_records(&mut body)?;
                 let records_in_page = records.len();
-                if upstream.is_none()
-                    && !warned_lossy_extraction
-                    && records_in_page == 0
-                    && matches!(&self.config.pagination, Some(GraphqlPaginationSpec::Offset(_)))
-                    && self.config.records_path.is_some()
-                    && holds_rows_elsewhere(&body)
-                {
-                    tracing::warn!(
-                        "graphql: records_path extracted 0 rows from a non-empty response; offset \
-                         pagination advances by the extracted count and stops on an empty page; \
-                         set pagination.rows_path if rows can be dropped by the path"
-                    );
-                    warned_lossy_extraction = true;
+                if records_in_page == 0 && parent_rows > 0 {
+                    // The offset advances by the extracted count, so stopping
+                    // here would end the run green with rows unread and
+                    // continuing would resend the same offset.
+                    Err::<(), _>(FaucetError::Source(format!(
+                        "graphql: records_path `{}` extracted 0 records from a page whose parent \
+                         collection holds {parent_rows} upstream row(s), so the offset cannot \
+                         advance and rows would be left unread; fix `records_path` or set \
+                         pagination.rows_path to the unfiltered rows array",
+                        self.config.records_path.as_deref().unwrap_or_default()
+                    )))?;
                 }
                 let fingerprint = match &self.config.pagination {
                     Some(GraphqlPaginationSpec::Offset(_)) => match &upstream {
@@ -1197,17 +1204,17 @@ fn upstream_rows(body: &Value, path: &str) -> Result<UpstreamRows, FaucetError> 
     })
 }
 
-/// Whether `data` holds a non-empty array anywhere (shallowly): the response
-/// carries rows the extraction missed.
-fn holds_rows_elsewhere(body: &Value) -> bool {
-    fn walk(v: &Value, depth: usize) -> bool {
-        match v {
-            Value::Array(a) => !a.is_empty(),
-            Value::Object(m) if depth < 6 => m.values().any(|c| walk(c, depth + 1)),
-            _ => false,
-        }
+/// Length of the array a `records_path` walks before its first bracket
+/// selector (`$.data.edges[*].node` walks `$.data.edges`); 0 when the path has
+/// no such parent or it is not a non-empty array.
+fn parent_collection_len(body: &Value, records_path: &str) -> usize {
+    let Some(end) = records_path.find('[') else {
+        return 0;
+    };
+    match body.query(&records_path[..end]).ok().as_deref() {
+        Some([Value::Array(a)]) => a.len(),
+        _ => 0,
     }
-    body.get("data").is_some_and(|d| walk(d, 0))
 }
 
 /// Content fingerprint of a page's extracted records, the offset-pagination

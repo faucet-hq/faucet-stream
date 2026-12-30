@@ -622,10 +622,10 @@ fn allow_repeated_pages_requires_max_pages() {
     );
 }
 
-/// A page whose records path extracts nothing while the response holds rows
-/// elsewhere logs one warning and ends paging (R508 runtime guard).
+/// A page whose parent collection holds rows but whose `records_path` extracts
+/// none, with no `rows_path`, fails the pass instead of ending green (R508).
 #[tokio::test(flavor = "multi_thread")]
-async fn lossy_extraction_stops_with_a_warning_when_rows_path_is_unset() {
+async fn lossy_extraction_fails_when_rows_path_is_unset() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(
@@ -646,6 +646,42 @@ async fn lossy_extraction_stops_with_a_warning_when_rows_path_is_unset() {
                 rows_path: None,
                 allow_repeated_pages: false,
             });
-    let records = GraphqlStream::new(config).fetch_all().await.unwrap();
-    assert!(records.is_empty());
+    let err = GraphqlStream::new(config)
+        .fetch_all()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("extracted 0 records") && err.contains("rows_path"),
+        "{err}"
+    );
+}
+
+/// An empty parent collection is the normal end of data.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_parent_collection_still_ends_cleanly() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": { "orders": [] } })))
+        .mount(&server)
+        .await;
+    let config =
+        GraphqlStreamConfig::new(server.uri(), "query($o: Int) { orders(offset: $o) { id } }")
+            .records_path("$.data.orders[*].node")
+            .offset_pagination(GraphqlOffsetPagination {
+                r#type: OffsetPaginationKind::Offset,
+                offset_variable: "o".into(),
+                page_size: 1,
+                stop_when_short: false,
+                substitute_in_query: false,
+                rows_path: None,
+                allow_repeated_pages: false,
+            });
+    assert!(
+        GraphqlStream::new(config)
+            .fetch_all()
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

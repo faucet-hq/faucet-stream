@@ -130,8 +130,10 @@ pub struct GraphqlOffsetPagination {
     /// `records_path` can return fewer rows than the server sent (a filter, a
     /// slice, or a path that drops rows missing a nested field): otherwise
     /// the offset advances by the extracted count and rows are skipped. Also
-    /// the rows a repeated-page check fingerprints. When unset, behaviour is
-    /// unchanged and `records_path` is the page.
+    /// the rows a repeated-page check fingerprints. When unset, `records_path`
+    /// is the page, and a page whose parent collection (the part of
+    /// `records_path` before its first `[`) is non-empty but extracts 0
+    /// records fails the run instead of ending with rows unread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-faucet-format" = "jsonpath"))]
     pub rows_path: Option<String>,

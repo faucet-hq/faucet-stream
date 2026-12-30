@@ -325,7 +325,7 @@
           "default": false
         },
         "rows_path": {
-          "description": "JSONPath to the page's upstream row array, counted to decide whether\nthe page was full and how far the offset advances. Set it when\n`records_path` can return fewer rows than the server sent (a filter, a\nslice, or a path that drops rows missing a nested field): otherwise\nthe offset advances by the extracted count and rows are skipped. Also\nthe rows a repeated-page check fingerprints. When unset, behaviour is\nunchanged and `records_path` is the page.",
+          "description": "JSONPath to the page's upstream row array, counted to decide whether\nthe page was full and how far the offset advances. Set it when\n`records_path` can return fewer rows than the server sent (a filter, a\nslice, or a path that drops rows missing a nested field): otherwise\nthe offset advances by the extracted count and rows are skipped. Also\nthe rows a repeated-page check fingerprints. When unset, `records_path`\nis the page, and a page whose parent collection (the part of\n`records_path` before its first `[`) is non-empty but extracts 0\nrecords fails the run instead of ending with rows unread.",
           "type": [
             "string",
             "null"
