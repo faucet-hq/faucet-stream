@@ -20,6 +20,7 @@ use gcloud_pubsub::client::Client;
 use gcloud_pubsub::publisher::{Publisher, PublisherConfig};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
 
 /// Bytes one publish chunk may hold. A `Publish` request is capped at 10 MB and
 /// the SDK bundles by message count only, so a chunk stays under it with room
@@ -43,6 +44,50 @@ pub(crate) struct PubsubDriver {
     config: PubsubSinkConfig,
     client: Client,
     publisher: Publisher,
+    /// Ordering keys that failed earlier in this sink's life (#1168 R128).
+    held: Mutex<HeldKeys>,
+}
+
+/// The most ordering keys one sink holds before it fails the write instead.
+pub(crate) const MAX_HELD_KEYS: usize = 100_000;
+
+/// Ordering keys that failed earlier in this sink's life, so a later page cannot
+/// publish a message of a key ahead of the failed one a dead-letter queue will
+/// replay.
+#[derive(Debug, Default)]
+pub(crate) struct HeldKeys {
+    keys: HashSet<String>,
+}
+
+impl HeldKeys {
+    /// The keys held now.
+    pub(crate) fn snapshot(&self) -> HashSet<String> {
+        self.keys.clone()
+    }
+
+    /// Hold `failed` keys. Returns the ones newly held, or an error when the
+    /// set would pass `cap`. Unkeyed messages are never held.
+    pub(crate) fn note_failures(
+        &mut self,
+        failed: impl IntoIterator<Item = String>,
+        cap: usize,
+    ) -> Result<Vec<String>, FaucetError> {
+        let mut added = Vec::new();
+        for key in failed {
+            if key.is_empty() || self.keys.contains(&key) {
+                continue;
+            }
+            if self.keys.len() >= cap {
+                return Err(FaucetError::Sink(format!(
+                    "pubsub: more than {cap} ordering keys have failed and are held; refusing \
+                     to hold more. Fix the failing keys or set hold_failed_ordering_keys: false"
+                )));
+            }
+            self.keys.insert(key.clone());
+            added.push(key);
+        }
+        Ok(added)
+    }
 }
 
 /// Encode every record; per-record failures (bad payload, unresolvable
@@ -79,7 +124,40 @@ pub(crate) fn publisher_config(config: &PubsubSinkConfig) -> PublisherConfig {
     PublisherConfig {
         bundle_size: config.batch_size.max(1),
         workers: config.concurrency.max(1),
+        retry_setting: Some(publish_retry()),
         ..PublisherConfig::default()
+    }
+}
+
+/// The SDK's own retry of a `Publish` RPC. Its default also resends after
+/// `Unknown`, `Aborted`, `Cancelled`, `DeadlineExceeded` and `Internal`, which
+/// can follow a request the service already applied. Only the two codes that
+/// mean the service did not act are kept, three attempts (at most four
+/// sends). A lost response on `Unavailable` can still duplicate: Pub/Sub is
+/// at-least-once (#1168 R131).
+pub(crate) fn publish_retry() -> gcloud_gax::retry::RetrySetting {
+    use gcloud_gax::grpc::Code;
+    gcloud_gax::retry::RetrySetting {
+        codes: vec![Code::ResourceExhausted, Code::Unavailable],
+        take: 3,
+        ..Default::default()
+    }
+}
+
+/// How one confirmation wait ended. A wait that elapsed is a typed
+/// [`FaucetError::Timeout`]: the SDK worker keeps the message and may still
+/// publish it, so the outcome is unknown, and the row must not be re-sent in
+/// this run (#1168 R131).
+pub(crate) fn confirm_outcome<E: std::fmt::Display>(
+    confirmed: Result<Result<String, E>, tokio::time::error::Elapsed>,
+) -> Result<(), FaucetError> {
+    match confirmed {
+        Ok(Ok(_message_id)) => Ok(()),
+        Ok(Err(e)) => Err(FaucetError::Sink(format!("pubsub: publish failed: {e}"))),
+        Err(_) => Err(FaucetError::Timeout {
+            operation: "pubsub publish".into(),
+            after: PUBLISH_TIMEOUT,
+        }),
     }
 }
 
@@ -214,6 +292,7 @@ impl PubsubSink {
                 config,
                 client,
                 publisher,
+                held: Mutex::new(HeldKeys::default()),
             })),
         })
     }
@@ -234,8 +313,9 @@ const ENCODE_FAILED: &str = "\0faucet-encode-failed";
 /// could not be encoded and for each later message of that ordering key.
 fn split_encode_failures(
     group: Vec<OutboundMessage>,
+    held: &HashSet<String>,
 ) -> (Vec<(usize, Prepared)>, BTreeMap<usize, FaucetError>) {
-    let mut failed_keys: HashSet<String> = HashSet::new();
+    let mut failed_keys: HashSet<String> = held.clone();
     let mut failures = BTreeMap::new();
     let mut send = Vec::with_capacity(group.len());
     for (i, m) in group.into_iter().enumerate() {
@@ -318,12 +398,7 @@ impl PubsubDriver {
                     .await;
                 let result = match confirmed {
                     Err(spent) => Err(spent),
-                    Ok(Ok(r)) => r
-                        .map(|_message_id| ())
-                        .map_err(|e| FaucetError::Sink(format!("pubsub: publish failed: {e}"))),
-                    Ok(Err(_)) => Err(FaucetError::Sink(format!(
-                        "pubsub: publish not confirmed within {PUBLISH_TIMEOUT:?}"
-                    ))),
+                    Ok(timed) => confirm_outcome(timed),
                 };
                 (index, result)
             }))
@@ -342,9 +417,10 @@ impl PubsubDriver {
         &self,
         calls: &CallSlot,
         prepared: Vec<(usize, Prepared)>,
+        held: &HashSet<String>,
     ) -> BTreeMap<usize, Result<(), FaucetError>> {
         let mut merged = BTreeMap::new();
-        let mut failed_keys: HashSet<String> = HashSet::new();
+        let mut failed_keys: HashSet<String> = held.clone();
         for chunk in chunk_prepared(prepared, self.config.batch_size, MAX_CHUNK_BYTES) {
             let (send, held) = hold_failed_keys(chunk, &failed_keys);
             merged.extend(held);
@@ -457,9 +533,79 @@ impl MessageDriver for PubsubDriver {
         group: Vec<OutboundMessage>,
     ) -> Result<Vec<RowOutcome>, FaucetError> {
         let n = group.len();
-        let (prepared, failures) = split_encode_failures(group);
-        let shipped = self.publish_all(calls, prepared).await;
+        let keep = self.config.hold_failed_ordering_keys;
+        let held = if keep {
+            self.held
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .snapshot()
+        } else {
+            HashSet::new()
+        };
+        // Each row's ordering key and whether it could not be encoded, for the
+        // hold set below.
+        let row_keys: Vec<(Option<String>, bool)> = group
+            .iter()
+            .map(|m| {
+                (
+                    m.key
+                        .as_ref()
+                        .map(|k| String::from_utf8_lossy(k).into_owned())
+                        .filter(|k| !k.is_empty()),
+                    m.destination == ENCODE_FAILED,
+                )
+            })
+            .collect();
+        let (prepared, failures) = split_encode_failures(group, &held);
+        let shipped = self.publish_all(calls, prepared, &held).await;
         let outcomes = assemble_row_outcomes(n, failures, shipped);
+        let mut held_rows = 0usize;
+        let mut failed_keys: Vec<(String, &'static str)> = Vec::new();
+        for (outcome, (key, encode_failed)) in outcomes.iter().zip(&row_keys) {
+            let (Err(_), Some(key)) = (outcome, key) else {
+                continue;
+            };
+            if held.contains(key) {
+                held_rows += 1;
+                metrics::counter!(
+                    "faucet_sink_held_total",
+                    "connector" => "pubsub",
+                    "reason" => if *encode_failed { "encode" } else { "publish" }
+                )
+                .increment(1);
+            } else {
+                failed_keys.push((
+                    key.clone(),
+                    if *encode_failed { "encode" } else { "publish" },
+                ));
+            }
+        }
+        if keep {
+            let reasons: BTreeMap<String, &'static str> = failed_keys.iter().cloned().collect();
+            let added = self
+                .held
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .note_failures(reasons.keys().cloned(), MAX_HELD_KEYS)?;
+            for key in added {
+                tracing::warn!(
+                    topic = %self.config.topic,
+                    ordering_key = %key,
+                    reason = reasons.get(&key).copied().unwrap_or("publish"),
+                    "pubsub: a message with this ordering key failed, so the key is held: no \
+                     later message with it is published for the rest of this run (set \
+                     hold_failed_ordering_keys: false to hold per write call only)"
+                );
+            }
+        }
+        if held_rows > 0 {
+            tracing::warn!(
+                topic = %self.config.topic,
+                rows = held_rows,
+                "pubsub: {held_rows} message(s) of this page were not published because their \
+                 ordering key failed earlier"
+            );
+        }
         let delivered = outcomes.iter().filter(|o| o.is_ok()).count();
         tracing::info!(
             topic = %self.config.topic,
@@ -557,8 +703,10 @@ mod tests {
             OutboundMessage::new(ENCODE_FAILED, b"pubsub: bad".to_vec())
                 .with_key(key.as_bytes().to_vec())
         };
-        let (send, failures) =
-            split_encode_failures(vec![ok("a"), bad("a"), ok("b"), ok("a"), ok("")]);
+        let (send, failures) = split_encode_failures(
+            vec![ok("a"), bad("a"), ok("b"), ok("a"), ok("")],
+            &HashSet::new(),
+        );
         assert_eq!(
             send.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
             vec![0, 2, 4]
@@ -684,5 +832,84 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("batch_size"), "{err}");
+    }
+
+    #[test]
+    fn publisher_config_retries_only_pre_action_codes_with_take_three() {
+        use gcloud_gax::grpc::Code;
+        let cfg = publisher_config(&PubsubSinkConfig::new("t"));
+        let retry = cfg.retry_setting.expect("an explicit retry setting");
+        assert_eq!(retry.take, 3);
+        assert_eq!(
+            retry.codes,
+            vec![Code::ResourceExhausted, Code::Unavailable]
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_outcome_maps_elapsed_to_a_typed_timeout() {
+        let elapsed = tokio::time::timeout(
+            std::time::Duration::from_millis(1),
+            std::future::pending::<Result<String, String>>(),
+        )
+        .await;
+        assert!(elapsed.is_err());
+        assert!(matches!(
+            confirm_outcome(elapsed),
+            Err(FaucetError::Timeout { operation, .. }) if operation == "pubsub publish"
+        ));
+        assert!(confirm_outcome::<String>(Ok(Ok("id".into()))).is_ok());
+        let failed = confirm_outcome(Ok(Err("rejected".to_string()))).unwrap_err();
+        assert!(
+            failed.to_string().contains("publish failed: rejected"),
+            "{failed}"
+        );
+    }
+
+    #[test]
+    fn a_failed_key_stays_held_across_calls() {
+        let mut held = HeldKeys::default();
+        let added = held
+            .note_failures(["a".to_string(), "b".to_string()], 10)
+            .unwrap();
+        assert_eq!(added.len(), 2);
+        // Noting the same key again adds nothing.
+        assert!(
+            held.note_failures(["a".to_string()], 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(held.snapshot().contains("a") && held.snapshot().contains("b"));
+        // A held key holds back a later call's messages.
+        let (send, failures) = split_encode_failures(
+            vec![
+                OutboundMessage::new("t", b"x".to_vec()).with_key(b"a".to_vec()),
+                OutboundMessage::new("t", b"x".to_vec()).with_key(b"c".to_vec()),
+            ],
+            &held.snapshot(),
+        );
+        assert_eq!(send.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1]);
+        assert!(failures[&0].to_string().contains("ordering key 'a'"));
+    }
+
+    #[test]
+    fn unkeyed_messages_are_never_held() {
+        let mut held = HeldKeys::default();
+        assert!(held.note_failures([String::new()], 10).unwrap().is_empty());
+        assert!(held.snapshot().is_empty());
+    }
+
+    #[test]
+    fn the_set_is_capped() {
+        let mut held = HeldKeys::default();
+        held.note_failures(["a".to_string(), "b".to_string()], 2)
+            .unwrap();
+        let err = held
+            .note_failures(["c".to_string()], 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("more than 2 ordering keys"), "{err}");
+        // Keys already held do not count against the cap again.
+        assert!(held.note_failures(["a".to_string()], 2).unwrap().is_empty());
     }
 }

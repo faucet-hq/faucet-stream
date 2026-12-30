@@ -88,11 +88,25 @@ pub struct PubsubSinkConfig {
     /// Bounded concurrent in-flight publishes. Default 4.
     #[serde(default = "default_concurrency")]
     pub concurrency: usize,
+
+    /// After a message with an ordering key fails (it could not be encoded,
+    /// the publish failed, or its confirmation timed out), publish nothing more
+    /// with that ordering key for the life of this sink, so a later page cannot
+    /// overtake the message a dead-letter queue will replay. Default `true`:
+    /// after one failed message every later message of its key fails as held
+    /// (and is dead-lettered when a `dlq:` is configured). `false` keeps the
+    /// hold within one write call. At most 100 000 keys are held; beyond that
+    /// the write fails rather than grow.
+    #[serde(default = "default_true")]
+    pub hold_failed_ordering_keys: bool,
 }
 
 /// Pub/Sub caps a single `Publish` request at 1000 messages.
 pub const MAX_BATCH: usize = 1000;
 
+fn default_true() -> bool {
+    true
+}
 fn default_batch_size() -> usize {
     100
 }
@@ -111,6 +125,7 @@ impl PubsubSinkConfig {
             attributes_field: None,
             batch_size: default_batch_size(),
             concurrency: default_concurrency(),
+            hold_failed_ordering_keys: true,
         }
     }
 
