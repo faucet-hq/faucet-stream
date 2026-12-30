@@ -1,3 +1,6 @@
-# expect-error: serve.terminationGracePeriodSeconds must be at least 160
+# expect-error: serve.terminationGracePeriodSeconds is 130 but a stop can take 160 s
 serve:
+  enabled: true
+  history:
+    backend: sqlite
   terminationGracePeriodSeconds: 130
