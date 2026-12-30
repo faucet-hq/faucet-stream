@@ -40,18 +40,35 @@ sink:
 | `hash` | Dot-path value MD5-hashed — even spread over hot keys. |
 | `static` | One constant key → one shard (rarely what you want). |
 
-Keys must be 1–256 characters (per-record error otherwise). Records sharing a
-partition key (or explicit hash key) land on the same shard **in input
-order**: a page is split into `concurrency` lanes by key, each lane's
-`PutRecords` requests run one after another, so one key is never in two
-requests at once. When an entry is rejected, it is re-sent together with every
-later entry of its key from the same request (Kinesis may have written those
-ahead of it), and once a key's record fails for good its later records in
-subsequent requests fail too rather than overtaking it. On the final attempt a
-later same-key record that Kinesis accepted in the *same* request is not
-recalled, so it can land ahead of the failed one. An explicit hash key must be a decimal
-integer below 2^128. Only transient request failures (transport, 5xx,
-throttling) are retried; a missing stream or denied access fails at once.
+Keys must be 1–256 characters (per-record error otherwise). A page is split
+into `concurrency` lanes by key, each lane's `PutRecords` requests run one after
+another, so **one key is never in two requests at once**, and once a key's
+record fails for good its later records in subsequent requests fail too ("not
+sent") rather than overtaking it. Kinesis does **not** order the entries inside
+one request: after a partial failure only the entries Kinesis reported failed
+are sent again, and the entries it accepted are final (never reopened or
+resent). If a failed entry is accepted on a resend after a later entry of the
+same key, the key's order is inverted; this logs a warning and increments
+`faucet_sink_order_inversions_total{connector="kinesis"}`. An explicit hash key
+must be a decimal integer below 2^128.
+
+## Retries and unknown outcomes
+
+`PutRecords` is not idempotent, so a request is resent only when it provably
+did not take effect. The sink builds its client with the AWS SDK's own retry
+layer turned **off** (`faucet_common_kinesis::build_client_for_sink`), so the
+sink is the only place a request is resent. Disabling the SDK layer also removes
+its clock-skew and expired-credential retry; the sink resends the expiry codes
+itself.
+
+| Outcome | Examples | Action |
+|---|---|---|
+| **Refused** | access denied, stream not found, validation, KMS access errors | Never resent. Row error `kinesis: PutRecords ... refused: <code>`. |
+| **Not applied** | HTTP 429, `ProvisionedThroughputExceededException` / `LimitExceededException` / `KMSThrottlingException` / `ThrottlingException`, `ExpiredTokenException` / `RequestExpired` / clock skew, per-entry failures in a 200 response, a connection that could never be established (refused, host or network unreachable, address not available, DNS failure) | Resent (only the failed entries), up to `retry.max_attempts`. |
+| **Unknown** | a response timeout, a reset or EOF after the body was written, any 5xx (500, 502, 503, 504, `InternalFailure`), an unreadable response, a TLS error, the SDK connect timeout | **Never resent.** Row error `kinesis: PutRecords ... outcome unknown after N attempt(s): ...; the records may have been written and are not re-sent`. |
+
+An unknown-outcome row that reaches the DLQ can duplicate on a DLQ replay.
+Unknown rows are counted in `faucet_sink_unknown_outcome_rows_total{connector="kinesis"}`.
 
 ## Failure semantics
 
@@ -59,12 +76,15 @@ throttling) are retried; a missing stream or denied access fails at once.
   retried with backoff up to `retry.max_attempts`; on exhaustion those records
   come back as `Err` rows from `write_batch_partial` — the pipeline's `dlq:`
   router quarantines them.
-- **Whole-request failures** (network partition, auth) retry the same way; on
-  exhaustion the batch fails outright and the pipeline's `on_batch_error`
+- **A request that fails as a whole** is classified as above. When some rows
+  were already confirmed (an earlier request of the page, an earlier lane, or
+  the accepted entries of a partial response) the confirmed rows keep their
+  `Ok` outcome and only the still-open rows fail; the outer error is returned
+  only when no row anywhere was confirmed, and the pipeline's `on_batch_error`
   policy decides.
-- **Delivery is at-least-once**: an ambiguous failure retried after a partial
-  server-side write can double-write records. Key downstream consumers on an
-  idempotency field when replays must converge.
+- **Delivery is at-least-once** at the run level: a replayed page can
+  double-write. An ambiguous request is never resent inside the run. Key
+  downstream consumers on an idempotency field when replays must converge.
 
 ## Batch atomicity
 
@@ -83,8 +103,8 @@ Declares `write_mode: append` only; no idempotent writes. `faucet list --json` p
 Every `PutRecords` runs through the pipeline's `CallContext` (#880): each
 attempt is bounded by the default 300 s call timeout and any caller deadline,
 and metered as a `put` round trip. The per-entry partial-failure retry and its
-backoff (the `retry:` block) are unchanged; the backoff waits through the same
-context, so a deadline ends it.
+backoff (the `retry:` block) apply to the *not applied* outcomes only; the
+backoff waits through the same context, so a deadline ends it.
 
 ## How it is built
 

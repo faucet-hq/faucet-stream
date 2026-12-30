@@ -17,6 +17,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 schemars.workspace = true
 aws-sdk-sqs.workspace = true
+aws-smithy-runtime-api.workspace = true
+metrics.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time"] }

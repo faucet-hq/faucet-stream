@@ -8,10 +8,13 @@
 //! concurrent in-flight requests, per-entry partial-failure retry, and
 //! DLQ-routable per-record outcomes.
 //!
-//! Delivery is **at-least-once**: an ambiguous whole-request failure that is
-//! retried can double-write records that actually landed. Key downstream
-//! consumers on an idempotency field when replays must converge.
+//! Delivery is **at-least-once** at the run level (a replayed page can
+//! double-write), but a request whose outcome is unknown (a timeout, a reset
+//! after the body was written, any 5xx) is **never resent inside the run**:
+//! its records fail as "outcome unknown". Key downstream consumers on an
+//! idempotency field when replays must converge.
 
+mod classify;
 mod config;
 mod partition;
 mod sink;
@@ -23,7 +26,7 @@ pub use config::{
 pub use sink::KinesisSink;
 
 // Shared connection types, re-exported so users need only this crate.
-pub use faucet_common_kinesis::{KinesisCredentials, build_client};
+pub use faucet_common_kinesis::{KinesisCredentials, build_client, build_client_for_sink};
 
 /// The connector's static descriptor (RFC 0013): its capabilities, answered from config alone.
 pub const DESCRIPTOR: faucet_core::ConnectorDescriptor =

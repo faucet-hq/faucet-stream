@@ -132,6 +132,35 @@ pub async fn build_client(
     endpoint_url: Option<&str>,
     credentials: &KinesisCredentials,
 ) -> Result<aws_sdk_kinesis::Client, FaucetError> {
+    build_client_with(region, endpoint_url, credentials, true).await
+}
+
+/// [`build_client`] for a **write** path: the SDK's own retry layer is turned
+/// off (`RetryConfig::disabled()`).
+///
+/// `PutRecords` is not idempotent. The SDK resends a timed-out, reset or 5xx
+/// request inside `.send()` before faucet sees an error, so a request the
+/// service already applied is written twice and the sink cannot tell. With the
+/// SDK layer off the sink classifies each outcome itself and resends only what
+/// provably did not take effect. The source keeps [`build_client`]: reads are
+/// safe to retry.
+///
+/// Disabling the SDK retries also removes its clock-skew and expired-credential
+/// retry; the sink handles the expiry error codes itself.
+pub async fn build_client_for_sink(
+    region: Option<&str>,
+    endpoint_url: Option<&str>,
+    credentials: &KinesisCredentials,
+) -> Result<aws_sdk_kinesis::Client, FaucetError> {
+    build_client_with(region, endpoint_url, credentials, false).await
+}
+
+async fn build_client_with(
+    region: Option<&str>,
+    endpoint_url: Option<&str>,
+    credentials: &KinesisCredentials,
+    sdk_retries: bool,
+) -> Result<aws_sdk_kinesis::Client, FaucetError> {
     check_host_identity(region, credentials)?;
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
     if let Some(region) = region {
@@ -174,6 +203,10 @@ pub async fn build_client(
     }
     let sdk_config = loader.load().await;
     let mut kinesis_config = aws_sdk_kinesis::config::Builder::from(&sdk_config);
+    if !sdk_retries {
+        kinesis_config =
+            kinesis_config.retry_config(aws_sdk_kinesis::config::retry::RetryConfig::disabled());
+    }
     if let Some(endpoint) = endpoint_url {
         kinesis_config = kinesis_config.endpoint_url(endpoint);
     }

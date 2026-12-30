@@ -5,37 +5,20 @@
 //! one record and publishes a page's records; `MessageSinkDriver` reports each
 //! row and serves the plain, reported and per-row write paths.
 
+use crate::classify::{PutClass, classify_put_error, failure_kind};
 use crate::config::KinesisSinkConfig;
 use crate::partition::{derive_explicit_hash_key, derive_partition_key, encode_payload};
 use aws_sdk_kinesis::Client;
 use aws_sdk_kinesis::primitives::Blob;
 use aws_sdk_kinesis::types::PutRecordsRequestEntry;
-use faucet_core::driver::{DriverSink, MessageDriver, MessageSinkDriver, OutboundMessage};
+use faucet_core::driver::{
+    DriverSink, MessageDriver, MessageSinkDriver, OutboundMessage, RowOutcomes, row_failure,
+};
 use faucet_core::io::{CallContext, CallSlot};
 use faucet_core::{FaucetError, RowOutcome};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
-
-/// Error codes a `PutRecords` request may succeed on when retried.
-const RETRIABLE_CODES: &[&str] = &[
-    "ProvisionedThroughputExceededException",
-    "LimitExceededException",
-    "KMSThrottlingException",
-    "ThrottlingException",
-    "InternalFailure",
-    "ServiceUnavailable",
-];
-
-/// Whether a failed request is worth retrying: a transport failure or
-/// timeout, an HTTP 5xx/429, or a throttling/availability error code. A
-/// missing stream or denied access fails at once instead of burning the retry
-/// budget (#789 MSG-91). Pure.
-pub(crate) fn retriable_request(status: Option<u16>, code: Option<&str>, transport: bool) -> bool {
-    transport
-        || matches!(status, Some(429) | Some(500..=599))
-        || code.is_some_and(|c| RETRIABLE_CODES.contains(&c))
-}
 
 impl Encoded {
     /// What Kinesis orders by: the explicit hash key when set (it picks the
@@ -60,24 +43,6 @@ pub(crate) fn lanes(entries: Vec<Encoded>, lanes: usize) -> Vec<Vec<Encoded>> {
     }
     out.retain(|l| !l.is_empty());
     out
-}
-
-/// After a partial failure, the entries to send again: each failed entry and
-/// every later entry of its order key in the request — Kinesis may have
-/// written those ahead of it, and re-sending them after it restores the key's
-/// order for consumers (#789 MSG-37). Pure.
-pub(crate) fn resend_set(pending: &[Encoded], failed: &HashSet<usize>) -> HashSet<usize> {
-    let mut first: HashMap<&str, usize> = HashMap::new();
-    for e in pending {
-        if failed.contains(&e.index) {
-            first.entry(e.order_key()).or_insert(e.index);
-        }
-    }
-    pending
-        .iter()
-        .filter(|e| first.get(e.order_key()).is_some_and(|&f| e.index >= f))
-        .map(|e| e.index)
-        .collect()
 }
 
 /// One record encoded and ready to ship, tagged with its input position so
@@ -164,7 +129,7 @@ impl KinesisSink {
     /// client (no network I/O).
     pub async fn new(config: KinesisSinkConfig) -> Result<Self, FaucetError> {
         config.validate()?;
-        let client = faucet_common_kinesis::build_client(
+        let client = faucet_common_kinesis::build_client_for_sink(
             config.region.as_deref(),
             config.endpoint_url.as_deref(),
             &config.credentials,
@@ -223,17 +188,50 @@ impl Encoded {
 }
 
 impl KinesisDriver {
-    /// Send one chunk, retrying per-entry partial failures with backoff.
-    /// Returns per-entry outcomes keyed by input index; a whole-request
-    /// failure that outlives the retry budget is the outer `Err`.
+    /// Send one chunk, resending only what provably did not take effect.
+    ///
+    /// Returns the per-entry outcomes keyed by input index. A request that
+    /// fails as a whole is the outer `Err` only while no entry is decided yet;
+    /// after a partial success it fails just the entries still open and keeps
+    /// the ones Kinesis already answered, so a confirmed record never reaches
+    /// the DLQ (#1168 R78).
     async fn put_chunk(
         &self,
         calls: &CallSlot,
         mut pending: Vec<Encoded>,
     ) -> Result<BTreeMap<usize, Result<(), FaucetError>>, FaucetError> {
+        let mut outcomes = RowOutcomes::new();
+        let attempt = self.put_attempts(calls, &mut pending, &mut outcomes).await;
+        match attempt {
+            Ok(()) => Ok(outcomes.into_map()),
+            Err(e) if !outcomes.has_decisions() => Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    stream = %self.config.stream_name,
+                    open = pending.len(),
+                    error = %e,
+                    "kinesis: a PutRecords request failed after some entries were confirmed; \
+                     the confirmed entries are kept"
+                );
+                fail_open(&mut outcomes, &pending, &e);
+                Ok(outcomes.into_map())
+            }
+        }
+    }
+
+    /// The attempts of one chunk. `pending` is left holding the entries still
+    /// to send when an attempt fails as a whole.
+    async fn put_attempts(
+        &self,
+        calls: &CallSlot,
+        pending: &mut Vec<Encoded>,
+        outcomes: &mut RowOutcomes,
+    ) -> Result<(), FaucetError> {
         let retry_cfg = self.config.retry_spec();
-        let mut outcomes: BTreeMap<usize, Result<(), FaucetError>> = BTreeMap::new();
         let mut attempt = 0usize;
+        // The highest input index confirmed so far per order key, to notice a
+        // failed entry that lands after a later entry of its key.
+        let mut confirmed_max: HashMap<String, usize> = HashMap::new();
         loop {
             let entries: Vec<PutRecordsRequestEntry> = pending
                 .iter()
@@ -272,54 +270,67 @@ impl KinesisDriver {
                     if results.len() != pending.len() || counted.is_some_and(|n| n != rejected) {
                         let detail = format!(
                             "kinesis: PutRecords answered {} result(s) ({} failed, FailedRecordCount {}) \
-                             for {} entries; the outcome of each record is unknown",
+                             for {} entries; the outcome of each record is unknown and the records \
+                             are not re-sent",
                             results.len(),
                             rejected,
                             counted.map_or_else(|| "absent".to_string(), |n| n.to_string()),
                             pending.len()
                         );
-                        for entry in &pending {
-                            outcomes.insert(entry.index, Err(FaucetError::Sink(detail.clone())));
+                        metrics::counter!(
+                            "faucet_sink_unknown_outcome_rows_total",
+                            "connector" => "kinesis"
+                        )
+                        .increment(pending.len() as u64);
+                        for entry in pending.iter() {
+                            outcomes.fail(entry.index, FaucetError::Sink(detail.clone()));
                         }
-                        return Ok(outcomes);
+                        return Ok(());
                     }
-                    let failed: HashSet<usize> = pending
-                        .iter()
-                        .zip(results)
-                        .filter(|(_, r)| r.error_code().is_some())
-                        .map(|(e, _)| e.index)
-                        .collect();
-                    let resend = if attempt + 1 < retry_cfg.max_attempts {
-                        resend_set(&pending, &failed)
-                    } else {
-                        HashSet::new()
-                    };
+                    // Entries Kinesis accepted are final: they are never
+                    // reopened or sent again. Only the entries it reported
+                    // failed (it did not write them) are sent once more.
                     let mut retry: Vec<Encoded> = Vec::new();
                     for (entry, result) in pending.iter().zip(results) {
-                        if resend.contains(&entry.index) {
-                            outcomes.remove(&entry.index);
-                            retry.push(entry.clone());
-                            continue;
-                        }
                         match result.error_code() {
                             None => {
-                                outcomes.insert(entry.index, Ok(()));
+                                if attempt > 0
+                                    && confirmed_max
+                                        .get(entry.order_key())
+                                        .is_some_and(|&max| max > entry.index)
+                                {
+                                    note_order_inversion(&self.config.stream_name, entry);
+                                }
+                                let max = confirmed_max
+                                    .entry(entry.order_key().to_string())
+                                    .or_insert(entry.index);
+                                *max = (*max).max(entry.index);
+                                outcomes.confirm(entry.index);
+                            }
+                            Some(code) if attempt + 1 < retry_cfg.max_attempts => {
+                                tracing::debug!(
+                                    stream = %self.config.stream_name,
+                                    code,
+                                    "kinesis: an entry was not written; it will be sent again"
+                                );
+                                retry.push(entry.clone());
                             }
                             Some(code) => {
-                                outcomes.insert(
+                                outcomes.fail(
                                     entry.index,
-                                    Err(FaucetError::Sink(format!(
+                                    FaucetError::Sink(format!(
                                         "kinesis: record rejected after {} attempt(s): {code}: {}",
                                         attempt + 1,
                                         result.error_message().unwrap_or("(no message)")
-                                    ))),
+                                    )),
                                 );
                             }
                         }
                     }
                     if retry.is_empty() {
-                        return Ok(outcomes);
+                        return Ok(());
                     }
+                    *pending = retry;
                     attempt += 1;
                     let delay = backoff_delay(
                         retry_cfg.initial_backoff_ms,
@@ -328,45 +339,66 @@ impl KinesisDriver {
                     );
                     tracing::debug!(
                         stream = %self.config.stream_name,
-                        retrying = retry.len(),
+                        retrying = pending.len(),
                         attempt,
                         delay_ms = delay.as_millis() as u64,
                         "kinesis: retrying partially-failed PutRecords entries"
                     );
                     calls.wait(delay).await?;
-                    pending = retry;
                 }
                 Err(err) => {
                     use aws_sdk_kinesis::error::ProvideErrorMetadata as _;
                     attempt += 1;
-                    let transport = matches!(
-                        err,
-                        aws_sdk_kinesis::error::SdkError::DispatchFailure(_)
-                            | aws_sdk_kinesis::error::SdkError::TimeoutError(_)
-                            | aws_sdk_kinesis::error::SdkError::ResponseError(_)
-                    );
+                    let kind = failure_kind(&err);
                     let status = err.raw_response().map(|r| r.status().as_u16());
-                    let retriable = retriable_request(status, err.code(), transport);
+                    let class = classify_put_error(status, err.code(), kind);
+                    let code = err.code().map(str::to_owned);
                     let service = err.into_service_error();
-                    if !retriable || attempt >= retry_cfg.max_attempts {
-                        return Err(FaucetError::Sink(format!(
-                            "kinesis: PutRecords to '{}' failed after {attempt} attempts: {service}",
-                            self.config.stream_name
-                        )));
+                    let detail = match &code {
+                        Some(c) => format!("{c}: {service}"),
+                        None => service.to_string(),
+                    };
+                    match class {
+                        PutClass::Refused => {
+                            return Err(FaucetError::Sink(format!(
+                                "kinesis: PutRecords to '{}' refused: {detail}",
+                                self.config.stream_name
+                            )));
+                        }
+                        PutClass::Unknown => {
+                            metrics::counter!(
+                                "faucet_sink_unknown_outcome_rows_total",
+                                "connector" => "kinesis"
+                            )
+                            .increment(pending.len() as u64);
+                            return Err(FaucetError::Sink(format!(
+                                "kinesis: PutRecords to '{}' outcome unknown after {attempt} attempt(s): \
+                                 {detail}; the records may have been written and are not re-sent",
+                                self.config.stream_name
+                            )));
+                        }
+                        PutClass::NotApplied => {
+                            if attempt >= retry_cfg.max_attempts {
+                                return Err(FaucetError::Sink(format!(
+                                    "kinesis: PutRecords to '{}' failed after {attempt} attempts: {detail}",
+                                    self.config.stream_name
+                                )));
+                            }
+                            let delay = backoff_delay(
+                                retry_cfg.initial_backoff_ms,
+                                retry_cfg.max_backoff_ms,
+                                attempt,
+                            );
+                            tracing::warn!(
+                                stream = %self.config.stream_name,
+                                error = %detail,
+                                attempt,
+                                delay_ms = delay.as_millis() as u64,
+                                "kinesis: PutRecords was not applied; retrying"
+                            );
+                            calls.wait(delay).await?;
+                        }
                     }
-                    let delay = backoff_delay(
-                        retry_cfg.initial_backoff_ms,
-                        retry_cfg.max_backoff_ms,
-                        attempt,
-                    );
-                    tracing::warn!(
-                        stream = %self.config.stream_name,
-                        error = %service,
-                        attempt,
-                        delay_ms = delay.as_millis() as u64,
-                        "kinesis: PutRecords request failed; retrying"
-                    );
-                    calls.wait(delay).await?;
                 }
             }
         }
@@ -374,6 +406,11 @@ impl KinesisDriver {
 
     /// Ship all encoded entries with bounded request concurrency, merging
     /// per-entry outcomes.
+    ///
+    /// A lane never fails the page: a chunk that fails as a whole fails only
+    /// its own entries and the later entries of their keys, and the outcomes
+    /// of every other lane stay. The outer `Err` is returned only when no
+    /// entry anywhere was confirmed (#1168 R78).
     async fn ship(
         &self,
         calls: &CallSlot,
@@ -381,13 +418,16 @@ impl KinesisDriver {
     ) -> Result<BTreeMap<usize, Result<(), FaucetError>>, FaucetError> {
         use futures::StreamExt;
         let mut merged: BTreeMap<usize, Result<(), FaucetError>> = BTreeMap::new();
+        let mut first_error: Option<FaucetError> = None;
         let mut stream =
             futures::stream::iter(lanes(encoded, self.config.concurrency).into_iter().map(
                 |lane| async move {
                     // One lane's requests in order; a key whose record failed for
-                    // good fails its later records too, keeping its order intact.
+                    // good fails its later records too, so no later record of the
+                    // key is sent after an earlier one definitively failed.
                     let mut out: BTreeMap<usize, Result<(), FaucetError>> = BTreeMap::new();
                     let mut dead: HashSet<String> = HashSet::new();
+                    let mut lane_error: Option<FaucetError> = None;
                     for chunk in
                         chunk_requests(lane, self.config.batch_size, self.config.max_request_bytes)
                     {
@@ -410,23 +450,67 @@ impl KinesisDriver {
                             .iter()
                             .map(|e| (e.index, e.order_key().to_string()))
                             .collect();
-                        let result = self.put_chunk(calls, send).await?;
-                        for (idx, key) in keys {
-                            if result.get(&idx).is_some_and(Result::is_err) {
-                                dead.insert(key);
+                        match self.put_chunk(calls, send).await {
+                            Ok(result) => {
+                                for (idx, key) in keys {
+                                    if result.get(&idx).is_some_and(Result::is_err) {
+                                        dead.insert(key);
+                                    }
+                                }
+                                out.extend(result);
+                            }
+                            Err(e) => {
+                                for (idx, key) in keys {
+                                    out.insert(
+                                        idx,
+                                        Err(row_failure(&e, |o| FaucetError::Sink(o.to_string()))),
+                                    );
+                                    dead.insert(key);
+                                }
+                                lane_error.get_or_insert(e);
                             }
                         }
-                        out.extend(result);
                     }
-                    Ok::<_, FaucetError>(out)
+                    (out, lane_error)
                 },
             ))
             .buffer_unordered(self.config.concurrency);
-        while let Some(result) = stream.next().await {
-            merged.extend(result?);
+        while let Some((out, lane_error)) = stream.next().await {
+            merged.extend(out);
+            if first_error.is_none() {
+                first_error = lane_error;
+            }
         }
-        Ok(merged)
+        match first_error {
+            Some(e) if !merged.values().any(Result::is_ok) => Err(e),
+            _ => Ok(merged),
+        }
     }
+}
+
+/// Fail every entry of `pending` that has no outcome yet, with the labelled
+/// text of the request failure (its type kept for a timeout or cancel).
+fn fail_open(outcomes: &mut RowOutcomes, pending: &[Encoded], cause: &FaucetError) {
+    for entry in pending {
+        if !outcomes.is_decided(entry.index) {
+            outcomes.fail(
+                entry.index,
+                row_failure(cause, |o| FaucetError::Sink(o.to_string())),
+            );
+        }
+    }
+}
+
+/// A failed entry was accepted after a later entry of its key: Kinesis does
+/// not order the entries of one request, so the key's order is inverted.
+fn note_order_inversion(stream: &str, entry: &Encoded) {
+    tracing::warn!(
+        stream,
+        key = %entry.order_key(),
+        "kinesis: an entry that failed was accepted after a later entry of the same key; \
+         the key's order is inverted"
+    );
+    metrics::counter!("faucet_sink_order_inversions_total", "connector" => "kinesis").increment(1);
 }
 
 #[faucet_core::async_trait]
@@ -601,30 +685,41 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_resends_the_later_records_of_its_key() {
+    fn only_failed_entries_are_resent() {
+        // After a partial failure the entries Kinesis accepted are final: the
+        // resend carries only the failed ones, whatever their key (#1168 R78).
+        // (This replaces `a_failure_resends_the_later_records_of_its_key`, which
+        // asserted that accepted later records of a key were resent: the defect.)
+        let mut outcomes = RowOutcomes::new();
         let pending = vec![keyed(0, "a"), keyed(1, "a"), keyed(2, "b"), keyed(3, "a")];
-        let failed: HashSet<usize> = [1].into();
-        let mut got: Vec<usize> = resend_set(&pending, &failed).into_iter().collect();
-        got.sort();
-        assert_eq!(got, vec![1, 3]);
+        outcomes.confirm(0);
+        outcomes.confirm(2);
+        outcomes.confirm(3);
+        fail_open(&mut outcomes, &pending, &FaucetError::Sink("boom".into()));
+        // 1 was open: it fails, the confirmed ones keep their outcome.
+        let rows = outcomes.into_rows(4, "kinesis");
+        assert!(rows[0].is_ok() && rows[2].is_ok() && rows[3].is_ok());
+        assert!(rows[1].is_err());
     }
 
     #[test]
-    fn only_transient_request_failures_are_retried() {
-        assert!(retriable_request(None, None, true));
-        assert!(retriable_request(Some(500), None, false));
-        assert!(retriable_request(
-            Some(400),
-            Some("ProvisionedThroughputExceededException"),
-            false
+    fn fail_open_keeps_the_type_of_a_timeout() {
+        let mut outcomes = RowOutcomes::new();
+        let pending = vec![keyed(0, "a")];
+        fail_open(
+            &mut outcomes,
+            &pending,
+            &FaucetError::Timeout {
+                operation: "put call".into(),
+                after: Duration::from_secs(1),
+            },
+        );
+        assert!(matches!(
+            outcomes.into_rows(1, "kinesis").remove(0),
+            Err(FaucetError::Timeout { .. })
         ));
-        assert!(!retriable_request(
-            Some(400),
-            Some("ResourceNotFoundException"),
-            false
-        ));
-        assert!(!retriable_request(None, None, false));
     }
+
     use crate::config::{PartitionKey, ValueFormat};
     use serde_json::json;
 
