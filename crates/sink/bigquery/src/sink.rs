@@ -4959,4 +4959,28 @@ mod tests {
         assert_eq!(cols(b"a,\"never closed\n"), None);
         assert_eq!(cols(b"x,y"), Some(vec!["x".to_string(), "y".to_string()]));
     }
+
+    #[test]
+    fn an_unsettled_chunk_text_tells_a_rejection_from_an_unknown_outcome() {
+        use faucet_core::FaucetError;
+        let status = |s: u16| FaucetError::HttpStatus {
+            status: s,
+            url: "u".into(),
+            body: "b".into(),
+        };
+        assert!(
+            super::unsettled_chunk_text(&status(400))
+                .starts_with("BigQuery insertAll request was rejected")
+        );
+        for s in [408u16, 429, 500] {
+            assert!(
+                super::unsettled_chunk_text(&status(s))
+                    .contains("may or may not have been inserted"),
+                "{s}"
+            );
+        }
+        assert!(
+            super::unsettled_chunk_text(&FaucetError::Sink("x".into())).contains("may or may not")
+        );
+    }
 }
