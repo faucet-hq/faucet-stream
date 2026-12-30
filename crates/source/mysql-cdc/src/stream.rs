@@ -403,6 +403,23 @@ impl MysqlCdcSource {
             // 5. Drain loop.
             loop {
                 let now = std::time::Instant::now();
+                // Due-page and idle checks run before reading the next event,
+                // so a burst of events for excluded tables (which `continue`
+                // past the bottom block, and which a biased `select!` always
+                // prefers over the wait) cannot starve them (R395).
+                match housekeeping(
+                    pages.due(now),
+                    buffer.is_empty(),
+                    now.duration_since(last_event),
+                    idle_timeout,
+                ) {
+                    Housekeeping::None => {}
+                    Housekeeping::Emit => emit!(pages.take()),
+                    Housekeeping::EmitAndStop => {
+                        emit!(pages.take());
+                        break;
+                    }
+                }
                 let idle_left = idle_timeout.saturating_sub(now.duration_since(last_event));
                 let wait = pages.time_left(now).map_or(idle_left, |t| t.min(idle_left));
                 // The run's deadline and cancel token end the stream with an
@@ -502,8 +519,8 @@ impl MysqlCdcSource {
                                         if !known && commit_it {
                                             tracing::warn!(
                                                 connector = "mysql-cdc",
-                                                "an XA transaction prepared before this stream \
-                                                 started was committed; its rows were not captured"
+                                                "{}",
+                                                unknown_xa_commit_warning(&xid, &current_file, log_pos)
                                             );
                                         }
                                         emit!(ready);
@@ -975,6 +992,42 @@ fn build_request<'r>(
     }
 }
 
+/// What the drain loop does before reading the next event.
+#[derive(Debug, PartialEq, Eq)]
+enum Housekeeping {
+    None,
+    Emit,
+    EmitAndStop,
+}
+
+/// The loop's time-driven decisions: a due page is emitted; an idle stream
+/// with no open transaction (`buffer_empty`) emits what is pending and stops.
+/// An open transaction never idles out: a cut there would drop it and stop at
+/// the same place again next cycle.
+fn housekeeping(
+    due: bool,
+    buffer_empty: bool,
+    idle_elapsed: std::time::Duration,
+    idle_timeout: std::time::Duration,
+) -> Housekeeping {
+    if due {
+        Housekeeping::Emit
+    } else if buffer_empty && idle_elapsed >= idle_timeout {
+        Housekeeping::EmitAndStop
+    } else {
+        Housekeeping::None
+    }
+}
+
+/// The warning for an XA COMMIT whose PREPARE this stream never saw.
+fn unknown_xa_commit_warning(xid: &crate::query::XaId, file: &str, pos: u64) -> String {
+    format!(
+        "an XA transaction {xid} prepared before this stream started was committed at {file}:{pos}; \
+         its rows were not captured (the stream cannot know them). If the destination must \
+         contain them, re-snapshot the table"
+    )
+}
+
 /// How long a committed transaction may wait for its page to fill.
 const PAGE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -1379,6 +1432,36 @@ mod tests {
         assert_eq!(last, start, "no open transaction: not activity");
         touch_if_open(&mut last, &[serde_json::json!({"op": "u"})], later);
         assert_eq!(last, later, "an open captured transaction is activity");
+    }
+
+    #[test]
+    fn housekeeping_emits_due_pages_and_idles_only_outside_a_transaction() {
+        use std::time::Duration;
+        let idle = Duration::from_secs(10);
+        let past = Duration::from_secs(11);
+        assert_eq!(housekeeping(true, true, past, idle), Housekeeping::Emit);
+        assert_eq!(housekeeping(true, false, past, idle), Housekeeping::Emit);
+        assert_eq!(
+            housekeeping(false, true, past, idle),
+            Housekeeping::EmitAndStop
+        );
+        assert_eq!(housekeeping(false, false, past, idle), Housekeeping::None);
+        assert_eq!(
+            housekeeping(false, true, Duration::from_secs(1), idle),
+            Housekeeping::None
+        );
+    }
+
+    #[test]
+    fn the_unknown_xa_commit_warning_names_the_xid_and_the_position() {
+        let xid = crate::query::XaId {
+            format_id: 1,
+            gtrid: b"g".to_vec(),
+            bqual: Vec::new(),
+        };
+        let msg = unknown_xa_commit_warning(&xid, "b.000003", 77);
+        assert!(msg.contains("b.000003:77"), "{msg}");
+        assert!(msg.contains(&xid.to_string()), "{msg}");
     }
 
     #[test]
