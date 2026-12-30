@@ -276,11 +276,9 @@ fn retry_pending_end(
         let Some((run, generation)) = next else {
             return;
         };
-        let sent = if Instant::now() >= deadline {
-            Sent::TimedOut
-        } else {
-            enqueue_control_blocking(tx, Msg::End(run.clone(), generation), deadline, "end")
-        };
+        // Always one attempt, even with the budget spent: a deferred end gets
+        // its non-blocking `try_send` before it is put back.
+        let sent = enqueue_control_blocking(tx, Msg::End(run.clone(), generation), deadline, "end");
         match sent {
             Sent::Yes => tracing::debug!(run = %run, "a deferred log-spool run end landed"),
             Sent::WriterGone => return,
@@ -711,8 +709,16 @@ impl Drop for LogShipSession {
             .lock()
             .map(|mut o| std::mem::take(&mut *o))
             .unwrap_or_default();
-        // One shared budget across every open run, never 250 ms each.
-        let deadline = Instant::now() + PENDING_END_BUDGET;
+        // One shared budget across every open run, never 250 ms each. On an
+        // async worker thread there is no budget at all: each end gets one
+        // non-blocking attempt and a full queue defers it to the shipper tick,
+        // so a drop never sleeps a runtime thread.
+        let budget = if tokio::runtime::Handle::try_current().is_ok() {
+            Duration::ZERO
+        } else {
+            PENDING_END_BUDGET
+        };
+        let deadline = Instant::now() + budget;
         let c = capture_sink();
         for run in open {
             let generation = self.forget_run(&run);

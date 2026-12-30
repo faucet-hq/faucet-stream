@@ -618,7 +618,7 @@ serve:
     periodSeconds: 10
 
   # Shutdown windows passed to the server (unset = the server defaults, 60 and
-  # 30). terminationGracePeriodSeconds below must cover their sum plus 70 s; the
+  # 30). terminationGracePeriodSeconds below must cover their sum plus 78 s; the
   # chart derives that floor from these values (or from the same flags in
   # serve.extraArgs) and refuses a smaller period, showing the arithmetic.
   shutdownGraceSecs: null

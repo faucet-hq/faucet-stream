@@ -2845,8 +2845,6 @@ pipeline:
         assert!(ctx.column_lineage.is_none());
     }
 
-    /// An input whose identity was never recorded is dropped, not rendered as an
-    /// empty dataset name.
     /// R307: the stamped context carries the run's nominal start and finish.
     #[cfg(feature = "lineage")]
     #[test]
@@ -2887,6 +2885,8 @@ pipeline:
         assert_eq!(stamped.records, 3, "everything else is untouched");
     }
 
+    /// An input whose identity was never recorded is dropped, not rendered as an
+    /// empty dataset name.
     #[cfg(feature = "lineage")]
     #[test]
     fn lineage_ctx_skips_an_unknown_input() {

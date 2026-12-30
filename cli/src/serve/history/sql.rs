@@ -8408,54 +8408,65 @@ macro_rules! impl_sql_history {
                     } else if let Some(v) = existing.as_ref().and_then(catalog::heal_version) {
                         // Repair the gap the older two-step write could leave:
                         // the latest version's timeline row missing (or holding
-                        // another schema than the dataset's own).
-                        let inserted = sqlx::query(&self.stmts.catalog_insert_schema_version)
+                        // another schema than the dataset's own). Read first: the
+                        // steady state finds the row intact and writes nothing.
+                        // Only a backend error propagates; a row that cannot be
+                        // decoded is damage to replace, never a reason to fail
+                        // every later observation of the dataset.
+                        let stored = sqlx::query(&self.stmts.catalog_select_schema_version)
                             .bind(&v.dataset_id)
                             .bind(v.version.to_string())
-                            .bind(sql::fmt_ts(v.recorded_at))
-                            .bind(sql::encode_json(&v, "catalog schema version")?)
-                            .execute(&mut *tx)
+                            .fetch_optional(&mut *tx)
                             .await
                             .map_err(backend)?
-                            .rows_affected()
-                            == 1;
-                        if inserted {
-                            tracing::debug!(
-                                dataset = %v.dataset_id,
-                                version = v.version,
-                                "healed a missing catalog schema version"
-                            );
-                        } else {
-                            let stored = sqlx::query(&self.stmts.catalog_select_schema_version)
-                                .bind(&v.dataset_id)
-                                .bind(v.version.to_string())
-                                .fetch_optional(&mut *tx)
-                                .await
-                                .map_err(backend)?
-                                .map(|r| r.try_get::<String, _>("body"))
-                                .transpose()
-                                .map_err(backend)?
-                                .map(|b| {
-                                    sql::decode_json::<catalog::CatalogSchemaVersion>(
-                                        &b,
-                                        "catalog schema version",
-                                    )
-                                })
-                                .transpose()?;
-                            if stored.is_some_and(|s| s.schema_hash != v.schema_hash) {
-                                sqlx::query(&self.stmts.catalog_replace_schema_version)
-                                    .bind(sql::fmt_ts(v.recorded_at))
-                                    .bind(sql::encode_json(&v, "catalog schema version")?)
+                            .map(|r| r.try_get::<String, _>("body"))
+                            .transpose()
+                            .map_err(backend)?;
+                        match stored {
+                            None => {
+                                sqlx::query(&self.stmts.catalog_insert_schema_version)
                                     .bind(&v.dataset_id)
                                     .bind(v.version.to_string())
+                                    .bind(sql::fmt_ts(v.recorded_at))
+                                    .bind(sql::encode_json(&v, "catalog schema version")?)
                                     .execute(&mut *tx)
                                     .await
                                     .map_err(backend)?;
                                 tracing::debug!(
                                     dataset = %v.dataset_id,
                                     version = v.version,
-                                    "replaced a catalog schema version that disagreed with its dataset"
+                                    "healed a missing catalog schema version"
                                 );
+                            }
+                            Some(body) => {
+                                let agrees = sql::decode_json::<catalog::CatalogSchemaVersion>(
+                                    &body,
+                                    "catalog schema version",
+                                )
+                                .map(|s| s.schema_hash == v.schema_hash);
+                                if !agrees.as_ref().is_ok_and(|a| *a) {
+                                    sqlx::query(&self.stmts.catalog_replace_schema_version)
+                                        .bind(sql::fmt_ts(v.recorded_at))
+                                        .bind(sql::encode_json(&v, "catalog schema version")?)
+                                        .bind(&v.dataset_id)
+                                        .bind(v.version.to_string())
+                                        .execute(&mut *tx)
+                                        .await
+                                        .map_err(backend)?;
+                                    if agrees.is_err() {
+                                        tracing::warn!(
+                                            dataset = %v.dataset_id,
+                                            version = v.version,
+                                            "replaced a catalog schema version that could not be read"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            dataset = %v.dataset_id,
+                                            version = v.version,
+                                            "replaced a catalog schema version that disagreed with its dataset"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }

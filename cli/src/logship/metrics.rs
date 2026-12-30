@@ -69,6 +69,10 @@ pub fn describe() {
         "Deferred log-spool run ends dropped because too many were waiting for a stalled writer."
     );
     metrics::describe_counter!(
+        "faucet_logs_unreadable_ack_refused_total",
+        "OTLP/HTTP export acknowledgments that could not be decoded and carried a content type no OTLP response uses (for example text/html from a proxy); they stay retriable failures."
+    );
+    metrics::describe_counter!(
         "faucet_logs_unreadable_ack_accepted_total",
         "OTLP/HTTP export acknowledgments that could not be decoded and were accepted after the exporter learned its collector answers that way."
     );
@@ -103,6 +107,11 @@ pub fn spool_end_dropped() {
 /// An undecodable 2xx acknowledgment was accepted (exporter learned it).
 pub fn unreadable_ack_accepted() {
     metrics::counter!("faucet_logs_unreadable_ack_accepted_total").increment(1);
+}
+
+/// An undecodable 2xx with a non-OTLP content type was kept a failure.
+pub fn unreadable_ack_refused() {
+    metrics::counter!("faucet_logs_unreadable_ack_refused_total").increment(1);
 }
 
 pub fn local_write_failure(n: u64) {
@@ -143,6 +152,7 @@ mod tests {
         control_timeout("end");
         spool_end_dropped();
         unreadable_ack_accepted();
+        unreadable_ack_refused();
         set_buffer(BufferGauges::default());
     }
 }

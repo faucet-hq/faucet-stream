@@ -323,13 +323,16 @@ impl LogExport {
             }
             // The listing may predate another instance's ack: ship from the
             // row as it is now that the lease is ours.
-            let row = history.log_ship_row(&row.run_id).await?.unwrap_or(row);
+            // A failed read is an exit like any other: it must still release.
             let run_id = row.run_id.clone();
-            let res = match self.repaired(history, row).await {
-                Ok((Some(row), _)) if !row.damaged => {
-                    self.ship_run(history, &row, settle, &mut summary).await
-                }
-                Ok(_) => Ok(()),
+            let res = match history.log_ship_row(&run_id).await {
+                Ok(fresh) => match self.repaired(history, fresh.unwrap_or(row)).await {
+                    Ok((Some(row), _)) if !row.damaged => {
+                        self.ship_run(history, &row, settle, &mut summary).await
+                    }
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(e),
             };
             // A claim is re-entrant for its owner, so another pass (the

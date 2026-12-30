@@ -60,11 +60,21 @@ impl AckLearning {
         if n >= UNDECODABLE_ACKS_BEFORE_ACCEPT {
             self.unverifiable.store(true, Ordering::SeqCst);
             tracing::warn!(
-                "the OTLP/HTTP collector's acknowledgments cannot be decoded; accepting them from now                  on (a 2xx proves delivery, only the rejected-record count is unknown)"
+                "the OTLP/HTTP collector's acknowledgments cannot be decoded; accepting them from now on when they are protobuf or JSON (a 2xx proves delivery, only the rejected-record count is unknown)"
             );
         }
         false
     }
+}
+
+/// Whether an undecodable 2xx may still be accepted as an acknowledgment: only
+/// when the collector declared a type an OTLP response uses (protobuf or JSON)
+/// or none at all. A captive portal, an auth gateway or a CDN that answers 200
+/// with `text/html` never reached a collector, so accepting it would advance the
+/// spool past lines nobody received.
+fn acceptable_ack_type(content_type: &str) -> bool {
+    let t = content_type.trim().to_ascii_lowercase();
+    t.is_empty() || t.contains("protobuf") || t.contains("json")
 }
 
 /// One OTLP/HTTP acknowledgment body, decoded.
@@ -426,11 +436,24 @@ impl OtlpLogExporter {
                         }
                     }
                     Ack::Undecodable => {
-                        if self.learning.undecodable() {
+                        let learned = self.learning.undecodable();
+                        if learned && acceptable_ack_type(&content_type) {
                             // Accepted: the 2xx proves delivery.
                             crate::logship::metrics::export_error();
                             crate::logship::metrics::unreadable_ack_accepted();
                             ExportLogsServiceResponse::default()
+                        } else if learned {
+                            crate::logship::metrics::unreadable_ack_refused();
+                            return Err(ExportError {
+                                payload_rejected: false,
+                                message: "OTLP HTTP export acknowledgment undecodable".into(),
+                                detail: format!(
+                                    "OTLP HTTP export to {url}: a 2xx answered with content type \
+                                     {content_type:?}, which is not an OTLP response, so delivery \
+                                     is unproven: {}",
+                                    String::from_utf8_lossy(&body[..body.len().min(128)])
+                                ),
+                            });
                         } else {
                             return Err(ExportError {
                                 payload_rejected: false,
@@ -1089,6 +1112,49 @@ pub(crate) mod tests {
         assert_eq!(ex.export(&run, &lines).await, Ok(0));
         for _ in 0..3 {
             assert!(ex.export(&run, &lines).await.is_err());
+        }
+    }
+
+    /// After the learning bound an undecodable 2xx is accepted only when its
+    /// content type is an OTLP one or absent; an HTML page from a gateway
+    /// stays a retriable failure forever.
+    #[tokio::test]
+    async fn an_html_acknowledgment_is_never_accepted() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let respond: Respond =
+            Box::new(|_| answer("200 OK\r\ncontent-type: text/html", b"<html>sign in</html>"));
+        let ex = http_exporter(scripted_collector(std::sync::Arc::new(respond), hits).await);
+        let lines = [line(1, &[])];
+        let run = BTreeMap::new();
+        for n in 1..=6 {
+            let e = ex.export_classified(&run, &lines).await.unwrap_err();
+            assert!(!e.payload_rejected, "attempt {n}");
+            assert_eq!(e.message, "OTLP HTTP export acknowledgment undecodable");
+            if n > UNDECODABLE_ACKS_BEFORE_ACCEPT as usize {
+                assert!(e.detail.contains("not an OTLP response"), "{}", e.detail);
+            }
+        }
+    }
+
+    #[test]
+    fn only_protobuf_json_or_no_content_type_may_be_accepted_unread() {
+        for ok in [
+            "",
+            " ",
+            "application/x-protobuf",
+            "application/protobuf",
+            "application/json; charset=utf-8",
+            "application/problem+json",
+        ] {
+            assert!(acceptable_ack_type(ok), "{ok:?}");
+        }
+        for bad in [
+            "text/html",
+            "text/html; charset=utf-8",
+            "text/plain",
+            "application/xml",
+        ] {
+            assert!(!acceptable_ack_type(bad), "{bad:?}");
         }
     }
 
