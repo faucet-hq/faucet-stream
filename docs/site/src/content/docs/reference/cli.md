@@ -103,7 +103,7 @@ Flags:
 | `--source-hub` / `--sink-hub` / `--overlay-hub <hub>` | Look that side up in its own hub (e.g. a private source catalog next to the public sinks). See [`hub`](#hub). |
 | `--trust <owner\|id>` | Let hub templates from that owner (or that template id) use `${env:}` / `${file:}` / secret directives, `${sources.*}` / `${sinks.*}` / `${vars.*}` references and connectors that run a program, and (from a remote hub) name local paths, local or private network addresses, `file:` URLs, listeners, settings that turn off verification or this machine's own credentials. The owner is the template's namespace directory, not its `owner:` field. A template outside `faucet-hq` (or from any hub other than `faucet-hq/template-hub`) that reads this machine's environment, files or secrets is refused otherwise — pass credentials to it with `--param` / `--param-env`. Repeatable; `'*'` trusts all. |
 | `--overlay <id\|path>` | With `--source` / `--sink`: apply a `kind: deployment` overlay — state, DLQ, notifications, SLA and other operational blocks — over the composition. A path, or an id under `<hub>/deployments/`. See [Deployment overlays](/faucet-stream/cookbook/template-hub/#deployment-overlays). |
-| `--tui` | Show a live full-screen terminal UI while the pipeline runs: per-invocation source→sink route, records in/out, records/s, errors, DLQ counts, bookmark age, and a scrolling log pane. Press `q` (or `Ctrl-C`) to cancel cooperatively — in-flight invocations stop at their next page boundary and flush their sinks, and the command exits 130. Requires a binary built with the `cli-tui` feature (`cargo install faucet-cli --features cli-tui`); on a non-TTY stdout (CI, pipes) the flag logs a notice and runs normally. When the config has an `observability.prometheus` block, the `/metrics` endpoint stays up alongside the TUI; OTLP *metrics* export is skipped under `--tui` (traces are unaffected). |
+| `--tui` | Show a live full-screen terminal UI while the pipeline runs: per-invocation source→sink route, records in/out, records/s, errors, DLQ counts, bookmark age, and a scrolling log pane. Arrow keys / `j` `k` / `PgUp` `PgDn` / `Home` `End` scroll the invocation table. A terminal that cannot be opened, or that fails repeatedly mid-run, degrades the run to headless (logs on stderr) instead of cancelling it. Topology runs have no dashboard yet and log to stderr. Press `q` (or `Ctrl-C`) to cancel cooperatively — in-flight invocations stop at their next page boundary and flush their sinks, and the command exits 130. Requires a binary built with the `cli-tui` feature (`cargo install faucet-cli --features cli-tui`); on a non-TTY stdout (CI, pipes) the flag logs a notice and runs normally. When the config has an `observability.prometheus` block, the `/metrics` endpoint stays up alongside the TUI; OTLP *metrics* export is skipped under `--tui` (traces are unaffected). |
 | `--quiet` | Suppress the inline live progress line. |
 | `--force` | Start even though another process holds a row's live run lease. Without it, a row whose lease is live (another `faucet run` / `schedule` process is running it against the same `state:` store) fails with the holder's run id, pid and lease expiry, because two runs would start from the same bookmark and race it. A run that is cancelled or aborted releases its lease as it stops; a run whose process died on this host (same host name and PID namespace, pid no longer running) is taken over without `--force`, and the takeover is logged. A run on another host that crashed keeps its lease until it expires, a minute after it stops renewing. Use `--force` only when that run is known to be gone. Mirror, backfill and other orchestrators fail the whole run on a held lease rather than counting it as one failed table or unit. |
 
@@ -412,10 +412,12 @@ from the row's real source once at start and replays them on every save. A
 source that removes what it reads (a queue) or whose read has side effects (a
 CDC slot, a consumer group, a listener) is refused; use a fixture for those.
 
-Watches the config file's directory and the directories of any `extends:` /
-`!include` fragments, so editing an included fragment re-triggers a run. In a
-non-TTY (CI) or with `--once` it runs a single pass and exits. Debounce the
-watcher with `--debounce-ms`.
+Watches the directories of the config file and of every file its composition
+reads (nested `extends:` / `!include`, recomputed after each reload), so
+editing an included fragment, including a newly added one, re-triggers a run;
+file reads and opens do not. In a non-TTY (CI) or with `--once` it runs a
+single pass and exits non-zero when that sample run errored (watch mode keeps
+showing errors and loops). Debounce the watcher with `--debounce-ms`.
 
 ## `schema`
 
@@ -1092,7 +1094,12 @@ interactive confirmation on a terminal, or `--dry-run` to stop at the plan.
 Writing state commands reserve the pipeline namespace in each affected store
 before planning and applying the change. A live run lease blocks the change,
 including with `--force`. The flag still permits inspecting a dry-run plan
-under a lease or ignoring stale `catalog:` run history. The writing commands
+under a lease or ignoring stale `catalog:` run history. When the `catalog:`
+run history cannot be read (an unreachable store), `set`, `reset` and `import`
+refuse, `--force` included, because "no run in flight" cannot be known;
+`--ignore-unreadable-history` proceeds anyway (it logs a warning, and the
+state-store lease check still applies). With `--json`, the confirmation preview
+goes to stderr so stdout carries exactly one document, the result. The writing commands
 require state listing and atomic conditional writes. During a mixed-version
 upgrade, stop older writers before changing state because those writers do
 not check the reservation.
@@ -1962,6 +1969,13 @@ faucet history --json          # machine-readable
 ```
 
 Run records are written by `faucet serve`; point `history` at the same store.
+A run belongs to the pipeline when its `pipeline` label (else its name) matches
+the config, the same rule `faucet status` uses; `--row` pages back through the
+store (up to 50 pages) until the limit is met, and prints a note when older runs
+were not searched. When the catalog store is unreachable the command fails with
+an error rather than showing the empty in-memory fallback; every command that
+reads the catalog (`catalog`, `usage`, `plan --impact` / `--diff`, `cleanup`)
+does the same.
 
 ## `cleanup`
 
@@ -2035,7 +2049,9 @@ faucet run pipeline.yaml --output json      # one JSON document: per-row + total
 faucet run pipeline.yaml --output ndjson     # one JSON object per matrix row
 ```
 
-Each row reports `status` (`ok`, `failed`, or `skipped` for a row that never
+The document's own `status` is `ok`, `failed` or `cancelled`; `cancelled`
+(a SIGTERM / Ctrl-C stop, exit code 130) wins over the other two and does not
+change any row's status. Each row reports `status` (`ok`, `failed`, or `skipped` for a row that never
 ran because its parent or a `depends_on` row failed — counted under
 `totals.skipped`, not `totals.failed`), `error` (the failure message, redacted),
 `rows_in` / `rows_out`, `duration_ms`, `dlq_count`, `bookmark` (after the run),
