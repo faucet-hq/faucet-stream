@@ -216,9 +216,10 @@ impl WebsocketDriver {
     /// handshake the server rejects (a `401`, or a status the provider declares)
     /// re-authenticates the provider and connects once more (#789 API-06).
     async fn connect(&self, calls: &CallSlot, url: &str) -> Result<WsStream, FaucetError> {
+        let ctx = calls.get();
         calls
             .call("connect", || {
-                faucet_core::send_with_reauth(self.auth_provider.as_ref(), |cred| {
+                faucet_core::send_with_reauth_in(&ctx, self.auth_provider.as_ref(), |cred| {
                     self.connect_with(url, cred)
                 })
             })
@@ -362,6 +363,9 @@ impl SourceDriver for WebsocketDriver {
                     Ok(ws) => ws,
                     // A cancelled or out-of-time call context ends the read.
                     Err(e) if self.call_budget_spent(calls, &e) => {
+                        if !buffer.is_empty() {
+                            yield StreamPage { records: std::mem::take(&mut buffer), bookmark: Some(received(total)) };
+                        }
                         Err(e)?;
                         break 'outer;
                     }
@@ -374,6 +378,9 @@ impl SourceDriver for WebsocketDriver {
                             tracing::warn!(error = %e, attempt = reconnect_attempts, delay_ms = delay.as_millis() as u64, "websocket source: connect failed, retrying");
                             sleep_or_cancel(delay, &cancel).await;
                             continue 'outer;
+                        }
+                        if !buffer.is_empty() {
+                            yield StreamPage { records: std::mem::take(&mut buffer), bookmark: Some(received(total)) };
                         }
                         Err(e)?;
                         break 'outer; // unreachable; satisfies the type checker
@@ -543,6 +550,13 @@ impl SourceDriver for WebsocketDriver {
                         // and are lost. Inherent to live feeds (documented in the
                         // README under "Not resumable"), not a bug.
                         if reconnect && max_attempts.is_none_or(|m| reconnect_attempts < m) {
+                            // Deliver (and checkpoint) what arrived before the
+                            // gap now: the backoff sleep and the replacement
+                            // handshake can still fail, and a cancel can land
+                            // in either, which must not lose the buffered tail.
+                            if !buffer.is_empty() {
+                                yield StreamPage { records: std::mem::take(&mut buffer), bookmark: Some(received(total)) };
+                            }
                             let delay = reconnect_delay(reconnect_backoff, reconnect_attempts);
                             reconnect_attempts += 1;
                             tracing::warn!(attempt = reconnect_attempts, delay_ms = delay.as_millis() as u64, "websocket source: reconnecting");

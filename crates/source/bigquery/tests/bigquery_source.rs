@@ -1619,3 +1619,77 @@ async fn jobs_query_carries_a_request_id_and_a_retry_policy_is_honoured() {
         "{body}"
     );
 }
+
+/// A service that keeps returning the same result `pageToken` fails the read
+/// instead of looping forever, on both the buffered and the streaming path
+/// (R70).
+#[tokio::test]
+async fn a_repeated_page_token_fails_buffered_and_streaming() {
+    let server = MockServer::start().await;
+    mount_token(&server).await;
+    Mock::given(method("POST"))
+        .and(path(format!("/projects/{PROJECT_ID}/queries")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jobComplete": true,
+            "schema": schema_two_cols(),
+            "jobReference": {"projectId": PROJECT_ID, "jobId": "job-cycle"},
+            "rows": rows(0, 2),
+            "pageToken": "tok-1",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(results_path("job-cycle")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jobComplete": true,
+            "schema": schema_two_cols(),
+            "rows": rows(2, 2),
+            "pageToken": "tok-1",
+        })))
+        .mount(&server)
+        .await;
+
+    let (src, _f) = build_source(&server, default_config()).await;
+    let err = src.fetch_all().await.unwrap_err().to_string();
+    assert!(err.contains("repeated a result pageToken"), "{err}");
+
+    let (src, _f) = build_source(&server, default_config()).await;
+    let ctx = std::collections::HashMap::new();
+    let mut pages = src.stream_pages(&ctx, 10);
+    let mut failed = None;
+    while let Some(page) = futures::StreamExt::next(&mut pages).await {
+        if let Err(e) = page {
+            failed = Some(e.to_string());
+            break;
+        }
+    }
+    assert!(
+        failed.is_some_and(|e| e.contains("repeated a result pageToken")),
+        "the streaming loop refuses the cycle too"
+    );
+}
+
+/// A catalog listing whose next-page token repeats fails discovery (R70).
+#[tokio::test]
+async fn discovery_paging_cycle_fails() {
+    let server = MockServer::start().await;
+    mount_token(&server).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/projects/{PROJECT_ID}/datasets")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "kind": "bigquery#datasetList",
+            "etag": "e",
+            "datasets": [
+                {"datasetReference": {"projectId": PROJECT_ID, "datasetId": "a"}}
+            ],
+            "nextPageToken": "same"
+        })))
+        .mount(&server)
+        .await;
+    let (src, _f) = build_source(&server, default_config()).await;
+    let err = src.discover().await.unwrap_err().to_string();
+    assert!(
+        err.contains("repeated a dataset listing pageToken"),
+        "{err}"
+    );
+}

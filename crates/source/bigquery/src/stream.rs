@@ -152,6 +152,24 @@ fn settle(e: FaucetError) -> FaucetError {
     }
 }
 
+/// A catalog listing's next `pageToken`: one seen before in the same listing
+/// is a cycle, which would list the same entries forever.
+fn note_list_token(
+    seen: &mut std::collections::HashSet<String>,
+    token: Option<&str>,
+    what: &str,
+) -> Result<(), FaucetError> {
+    if let Some(t) = token
+        && !seen.insert(t.to_string())
+    {
+        return Err(FaucetError::Source(format!(
+            "BigQuery: the service repeated a {what} listing pageToken; reading on would \
+             list the same entries forever"
+        )));
+    }
+    Ok(())
+}
+
 /// Completeness evidence for a paged `getQueryResults` read: a `pageToken` seen
 /// before is a cycle (it would duplicate rows or never end), and when the
 /// result ends the rows received must equal the `totalRows` the service
@@ -494,6 +512,7 @@ impl BigQuerySource {
         // 1. Enumerate every dataset in the project (paged).
         let mut dataset_ids: Vec<String> = Vec::new();
         let mut page_token: Option<String> = None;
+        let mut seen_dataset_tokens = std::collections::HashSet::new();
         loop {
             let token = page_token.take();
             let resp = self
@@ -517,6 +536,7 @@ impl BigQuerySource {
                     .map(|d| d.dataset_reference.dataset_id.clone()),
             );
             page_token = resp.next_page_token;
+            note_list_token(&mut seen_dataset_tokens, page_token.as_deref(), "dataset")?;
             if page_token.is_none() {
                 break;
             }
@@ -527,6 +547,7 @@ impl BigQuerySource {
         let mut truncated = false;
         'datasets: for dataset_id in &dataset_ids {
             let mut page_token: Option<String> = None;
+            let mut seen_table_tokens = std::collections::HashSet::new();
             loop {
                 let token = page_token.take();
                 let resp = self
@@ -561,6 +582,7 @@ impl BigQuerySource {
                     refs.push((dataset_id.clone(), table.table_reference.table_id));
                 }
                 page_token = resp.next_page_token;
+                note_list_token(&mut seen_table_tokens, page_token.as_deref(), "table")?;
                 if page_token.is_none() {
                     break;
                 }
