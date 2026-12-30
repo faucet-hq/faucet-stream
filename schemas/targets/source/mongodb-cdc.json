@@ -42,7 +42,7 @@
       }
     },
     "aggregation_pipeline": {
-      "description": "Optional extra aggregation-pipeline stages, each a JSON object, appended\nafter the operation-type `$match`.",
+      "description": "Optional extra aggregation-pipeline stages, each a JSON object, appended\nafter the operation-type `$match`.\n\nKeep `lsid` and `txnNumber` in every projection: they identify the\nmulti-document transaction an event belongs to, and the page cut uses\nthem so one committed transaction is never split across pages. An\ninclusion `$project` that names neither gets both added. A stage that\ncan remove them (an exclusion `$project` or `$unset` naming either,\n`$replaceRoot` / `$replaceWith`, or `$set` / `$addFields` assigning\neither) logs a warning, and pages are then cut only when the stream has\nnothing more to deliver or the buffer reaches 100,000 events (or\n`max_staged_records` when smaller), which may split a transaction.",
       "type": "array",
       "items": true,
       "default": [],

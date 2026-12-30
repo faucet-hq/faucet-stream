@@ -161,6 +161,9 @@ that table's position alone.
 
 ### Exactly-once rows
 
+Switching a pipeline's `delivery` is safe in both directions. Going from `at_least_once` to `exactly_once` rewrites the bare bookmark as the exactly-once envelope before the first page is written, and going back to `exactly_once` after an at-least-once stretch keeps the newer bookmark the at-least-once run left (it never rewinds the source to the sink's older watermark). A watermark that carries no resume position (written by an earlier release) one page ahead of the state is skipped by count, with a warning and `faucet_pipeline_legacy_skip_total`; two or more pages ahead is refused, because replayed pages cannot be aligned without risking skipped records: restore the state to the sink's position, or reset both.
+
+
 A row under `delivery: exactly_once` stores its bookmark inside an envelope
 with the committed page sequence, and the sink commits the same sequence with
 each page. On resume the higher of the two wins. Writing a bare bookmark over

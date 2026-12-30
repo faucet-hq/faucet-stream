@@ -307,6 +307,14 @@
           "description": "A table whose last applied change is older than this (seconds) while\nothers advance is reported as lagging and logged as a warning — it is\nholding the shared stream's resume position back.",
           "default": 300,
           "x-faucet-unit": "seconds"
+        },
+        "stalled_send_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "description": "The **no-progress window** (seconds) after which a table whose feed is\nfull is dropped from the current stream cycle. It is not a limit on one\npage's processing time: a table stalls only when its pipeline has\nconfirmed no page for this long while its queue is full, so a slow but\nadvancing destination never stalls. A stalled table is retried from its\nown committed position after an exponential backoff (30 s, doubling to\n10 min) and never counts toward `max_table_failures`, so a slow sink\ndoes not pause into a re-snapshot. Keep it below the source's own\nkeepalive limit (PostgreSQL's `wal_sender_timeout` defaults to 60 s) and\nraise it per source for destinations that load in long batches. Must be\nat least 1.",
+          "default": 30,
+          "x-faucet-unit": "seconds"
         }
       },
       "description": "The table set of a multi-table mirror (`mirror.tables`, #731)."

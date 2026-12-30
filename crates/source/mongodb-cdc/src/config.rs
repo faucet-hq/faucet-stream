@@ -116,6 +116,16 @@ pub struct MongoCdcSourceConfig {
     pub start_from: StartFrom,
     /// Optional extra aggregation-pipeline stages, each a JSON object, appended
     /// after the operation-type `$match`.
+    ///
+    /// Keep `lsid` and `txnNumber` in every projection: they identify the
+    /// multi-document transaction an event belongs to, and the page cut uses
+    /// them so one committed transaction is never split across pages. An
+    /// inclusion `$project` that names neither gets both added. A stage that
+    /// can remove them (an exclusion `$project` or `$unset` naming either,
+    /// `$replaceRoot` / `$replaceWith`, or `$set` / `$addFields` assigning
+    /// either) logs a warning, and pages are then cut only when the stream has
+    /// nothing more to deliver or the buffer reaches 100,000 events (or
+    /// `max_staged_records` when smaller), which may split a transaction.
     #[serde(default)]
     #[schemars(extend("x-faucet-opaque" = "aggregation pipeline stage documents"))]
     pub aggregation_pipeline: Vec<Value>,

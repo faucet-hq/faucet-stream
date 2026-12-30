@@ -77,6 +77,14 @@
       "default": 1,
       "x-faucet-unit": "seconds"
     },
+    "start_offset_lookup_secs": {
+      "description": "How long, in seconds, partition assignment may keep retrying the\nbroker lookups that decide where each partition starts (the group's\ncommitted offsets and, for a partition with none, the log start or\nend that `auto_offset_reset` names). Within this window a failed\nlookup is retried; once it passes the run fails with an error rather\nthan start a partition at the live log tip, which would silently skip\nthe records produced since the last bookmark. `0` makes exactly one\nattempt. The lookups run inside the group rebalance, so the value is\ncapped at 60 to avoid holding it. Default 15.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 15,
+      "x-faucet-unit": "seconds"
+    },
     "session_timeout": {
       "description": "Kafka `session.timeout.ms`. Default 30 seconds.",
       "type": "integer",

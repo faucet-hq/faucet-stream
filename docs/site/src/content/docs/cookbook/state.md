@@ -555,6 +555,10 @@ Validate the config before the first run:
 faucet validate pipeline.yaml
 ```
 
+### Switching delivery modes
+
+An `exactly_once` run reconciles the state store with the sink's watermark before its first page. The watermark's embedded bookmark re-anchors the source only when that is provably not a rewind: the state is absent or already an exactly-once envelope, or a bare at-least-once bookmark the source can order as not newer than the token (`Source::position_le`). A bare bookmark newer than the token (exactly-once -> at-least-once -> exactly-once), or one the source cannot order, keeps its position and only adopts the watermark's sequence; a source that cannot order positions can therefore repeat at most one page in the rare crash window of an older release's at-least-once -> exactly-once migration. The first exactly-once run rewrites a bare state as the envelope holding the decided pair before any sink write. A sequence-only watermark (written before bookmarks were embedded, or adopted from the legacy key) exactly one page ahead is skipped by count with a warning and `faucet_pipeline_legacy_skip_total{pipeline,row}`; two or more pages ahead is refused with an error naming both sequences. Mixed-version clusters running exactly-once pipelines only see that refusal on binaries that carry it.
+
 ### Monitoring
 
 The `faucet_pipeline_pages_skipped_total{pipeline,row}` counter increments
