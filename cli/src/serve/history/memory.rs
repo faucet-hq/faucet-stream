@@ -3467,6 +3467,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_poisoned_confirmation_lock_is_a_backend_error_and_confirm_settles() {
+        let h = MemoryHistory::new(std::time::Duration::from_secs(3600));
+        let n = h.trigger_edge_rise("q").await.unwrap().unwrap();
+        h.trigger_edge_confirm("q", n).await.unwrap();
+        assert_eq!(h.trigger_edge_pending("q").await.unwrap(), None);
+        poison(&h.trigger_confirmed);
+        for err in [
+            h.trigger_edge_retract("q", n).await.unwrap_err(),
+            h.trigger_edge_confirm("q", n).await.unwrap_err(),
+            h.trigger_edge_pending("q").await.unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("poisoned"), "{err}");
+        }
+        let g = MemoryHistory::new(std::time::Duration::from_secs(3600));
+        poison(&g.trigger_edges);
+        assert!(g.trigger_edge_confirm("q", 1).await.is_err());
+        assert!(g.trigger_edge_pending("q").await.is_err());
+    }
+
+    #[tokio::test]
     async fn a_poisoned_lock_is_a_backend_error_not_a_panic() {
         use crate::serve::history::templates::{TemplateDraft, TemplateId};
         let h = MemoryHistory::new(std::time::Duration::from_secs(3600));

@@ -873,6 +873,18 @@ mod cursor_tests {
     }
 
     #[test]
+    fn listed_objects_order_by_age_then_key() {
+        let (a, b, c) = (obj("a", 5), obj("b", 5), obj("a", 9));
+        assert!(ByAge(a.clone()) == ByAge(a.clone()));
+        assert!(ByAge(a.clone()) != ByAge(b.clone()));
+        assert_eq!(
+            ByAge(a.clone()).partial_cmp(&ByAge(b.clone())),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert!(ByAge(c) > ByAge(b));
+    }
+
+    #[test]
     fn starting_now_ignores_existing() {
         let now = chrono::Utc.timestamp_opt(1000, 0).unwrap();
         let c = Cursor::starting_now(now);

@@ -317,6 +317,14 @@ mod tests {
     }
 
     #[test]
+    fn an_object_arrival_cap_of_zero_is_refused() {
+        let err = compile_err(
+            "version: 1\ntriggers:\n  - name: t\n    type: object_arrival\n    max_objects_per_poll: 0\n    store: { type: s3, bucket: b }\n    config: ./x.yaml\n",
+        );
+        assert!(err.contains("max_objects_per_poll must be >= 1"), "{err}");
+    }
+
+    #[test]
     fn config_template_and_tenants_are_validated() {
         let base = "version: 1\ntriggers:\n  - name: t\n    type: webhook\n";
         assert!(

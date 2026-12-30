@@ -544,3 +544,118 @@ async fn the_previous_releases_sql_and_this_one_never_both_finalize() {
     // Nothing is left running or wedged.
     assert!(new.claims_held().await.unwrap().is_empty());
 }
+
+/// R56: every branch of the in-doubt protocol answers `Conflict` when the
+/// request's fingerprint is not the claim's.
+#[tokio::test]
+async fn a_different_fingerprint_conflicts_in_every_claim_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = store(&dir, "fp.db", Duration::from_secs(60), "a").await;
+
+    // In doubt (run never recorded).
+    h.claim_idempotency_confirmed("doubt", "fp", "run1", WINDOW, policy(60_000, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.claim_idempotency_confirmed("doubt", "other", "run2", WINDOW, policy(60_000, true))
+            .await
+            .unwrap(),
+        Claim::Conflict
+    );
+
+    // Recorded run.
+    h.claim_idempotency_confirmed("rec", "fp", "run3", WINDOW, policy(5, true))
+        .await
+        .unwrap();
+    h.insert_new_confirming(&run("run3", RunStatus::Pending), Some("rec"))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.claim_idempotency_confirmed("rec", "other", "run4", WINDOW, policy(5, true))
+            .await
+            .unwrap(),
+        Claim::Conflict
+    );
+
+    // Removed run, and a claim with no phase.
+    sqlx::query("DELETE FROM faucet_serve_runs WHERE run_id = 'run3'")
+        .execute(&raw(&dir, "fp.db").await)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        h.claim_idempotency_confirmed("rec", "other", "run5", WINDOW, policy(5, true))
+            .await
+            .unwrap(),
+        Claim::Conflict
+    );
+
+    // Without a policy a live claim is a replay for its fingerprint and a
+    // conflict for another.
+    h.claim_idempotency("plain", "fp", "run6", WINDOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.claim_idempotency("plain", "fp", "run7", WINDOW)
+            .await
+            .unwrap(),
+        Claim::Replay("run6".into())
+    );
+    assert_eq!(
+        h.claim_idempotency("plain", "other", "run7", WINDOW)
+            .await
+            .unwrap(),
+        Claim::Conflict
+    );
+
+    // Past the window an expired claim is taken over without a policy.
+    assert_eq!(
+        h.claim_idempotency("plain", "other", "run8", Duration::ZERO)
+            .await
+            .unwrap(),
+        Claim::Fresh
+    );
+}
+
+/// R30: the sweep leaves a parent whose shards are not all terminal, and one
+/// whose body no longer says `sharded`, untouched.
+#[tokio::test]
+async fn the_sweep_skips_unfinished_and_already_settled_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = store(&dir, "sw.db", Duration::from_secs(60), "a").await;
+    let shard = || ShardInsert {
+        shard_id: "0".into(),
+        descriptor: serde_json::Value::Null,
+        size_estimate: None,
+    };
+    // Unfinished: its shard is still pending.
+    a.upsert(&run("open", RunStatus::Sharded)).await.unwrap();
+    a.insert_shards("open", &[shard()]).await.unwrap();
+    // Settled body, stale column.
+    a.upsert(&run("stale", RunStatus::Sharded)).await.unwrap();
+    a.insert_shards("stale", &[shard()]).await.unwrap();
+    let c = a.claim_shards(5, &pools()).await.unwrap();
+    let mine = c.iter().find(|c| c.run_id == "stale").unwrap();
+    assert!(
+        a.finalize_shard(
+            "stale",
+            "0",
+            ShardOutcome::Completed,
+            Fence::Claimed(&mine.claim)
+        )
+        .await
+        .unwrap()
+    );
+    let mut body = a.get("stale").await.unwrap().unwrap();
+    body.status = RunStatus::Completed;
+    sqlx::query("UPDATE faucet_serve_runs SET body = ? WHERE run_id = 'stale'")
+        .bind(serde_json::to_string(&body).unwrap())
+        .execute(&raw(&dir, "sw.db").await)
+        .await
+        .unwrap();
+    let done = a
+        .finalize_completed_sharded_parents_records()
+        .await
+        .unwrap();
+    assert!(done.is_empty());
+}

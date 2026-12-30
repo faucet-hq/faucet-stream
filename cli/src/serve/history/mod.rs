@@ -3760,6 +3760,21 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_bare_backend_answers_the_cluster_and_trigger_defaults() {
+        let b = Bare;
+        assert!(b.claims_held().await.unwrap().is_empty());
+        let t = ClaimToken::mint();
+        assert!(matches!(Fence::of(Some(&t)), Fence::Claimed(_)));
+        assert!(matches!(Fence::of(None), Fence::Unclaimed));
+        assert!(b.start_shard("r", "0", Fence::Unclaimed).await.unwrap());
+        assert!(!b.release_shard("r", "0", Fence::Unclaimed).await.unwrap());
+        assert!(b.trigger_edge_confirm("t", 1).await.is_err());
+        assert!(b.trigger_edge_pending("t").await.is_err());
+        assert!(!b.schedule_delete_expecting("s", "id", 1).await.unwrap());
+        assert_eq!(instance_capabilities(), instance_capabilities_with(None));
+    }
+
     /// `Bare`, but its change list fails and template deletes are counted.
     struct UnreadableChanges(std::sync::atomic::AtomicUsize);
 
