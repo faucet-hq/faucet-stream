@@ -428,18 +428,19 @@ async fn overwrite_rollback_renames_the_previous_table_back() {
         "{again:?}"
     );
 
-    overwrite_run(&url, "r1", true, &[user(5, "r1-row", "r1")]).await;
+    // A new run id: r1 was undone above, and its tombstone answers repeats.
+    overwrite_run(&url, "r4", true, &[user(5, "r4-row", "r4")]).await;
     overwrite_run(&url, "r2", true, &[user(6, "r2-row", "r2")]).await;
     let out = sink
-        .rollback_run("r1", &opts(RollbackMode::Overwrite))
+        .rollback_run("r4", &opts(RollbackMode::Overwrite))
         .await
         .unwrap();
     assert_eq!((out.conflicts, out.applied), (1, false), "{out:?}");
     let mut force = opts(RollbackMode::Overwrite);
     force.force = true;
-    let out = sink.rollback_run("r1", &force).await.unwrap();
+    let out = sink.rollback_run("r4", &force).await.unwrap();
     assert!(out.applied);
-    assert_eq!(rows(&url).await[0].1, "r1-row");
+    assert_eq!(rows(&url).await[0].1, "r4-row");
     overwrite_run(&url, "r3", false, &[user(7, "x", "r3")]).await;
     assert!(!table_exists(&url, "users__faucet_prev").await);
 }

@@ -1922,7 +1922,7 @@ mod tests {
     fn catch_cfg(dir: &std::path::Path, sched: &str, with_state: bool) -> PipelineConfig {
         let state = if with_state {
             format!(
-                "  state:\n    kind: file\n    config:\n      path: {}\n",
+                "  state:\n    type: file\n    config:\n      path: {}\n",
                 dir.join("st").display()
             )
         } else {

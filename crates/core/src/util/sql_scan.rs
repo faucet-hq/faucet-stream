@@ -396,8 +396,17 @@ mod tests {
     fn unterminated_block_comment_is_code() {
         let spans = scan("select /* open", Lex::Postgres);
         assert!(spans.iter().all(|(_, k)| *k == Kind::Code));
-        let spans = scan("select /* a /* b */", Lex::Postgres);
-        assert!(spans.iter().all(|(_, k)| *k == Kind::Code));
+        // The unterminated outer opener stays code; the closed inner comment
+        // after it is still a comment.
+        let q = "select /* a /* b */";
+        let spans = scan(q, Lex::Postgres);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|(r, k)| (&q[r.clone()], *k))
+                .collect::<Vec<_>>(),
+            vec![("select /* a ", Kind::Code), ("/* b */", Kind::Comment)]
+        );
     }
 
     #[test]

@@ -2861,13 +2861,9 @@ async fn invalid_recovery_census_blocks_all_file_mutations() {
             None,
             "conflicting commit sequence",
         ),
-        (
-            Some(pending),
-            None,
-            Some("10"),
-            None,
-            "conflicting commit sequence",
-        ),
+        // A ledger at the marker's sequence with no receipt is the previous
+        // release's finished commit, adopted rather than refused
+        // (`a_ledger_at_the_marker_sequence_without_a_receipt_is_a_finished_commit`).
         (None, None, Some("junk"), None, "invalid commit ledger"),
         (
             None,
@@ -2897,13 +2893,9 @@ async fn invalid_recovery_census_blocks_all_file_mutations() {
             None,
             "invalid or duplicate",
         ),
-        (
-            Some(pending),
-            Some("#faucet-commit 5 0\npart-00001.jsonl"),
-            None,
-            Some("nested/part-00002.jsonl"),
-            "invalid entry",
-        ),
+        // A nested object in a swap area is an operator's stray object, not
+        // staged output: it is ignored, never a block
+        // (`remote::tests::a_nested_object_in_the_swap_area_is_not_staged_output`).
     ] {
         let mem = Arc::new(Mem::default());
         let w = overwrite_remote(&mem);

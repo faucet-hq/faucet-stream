@@ -21,7 +21,7 @@ impl Drop for ResetTimings {
 }
 
 #[tokio::test]
-async fn a_local_commit_uses_the_execution_fence_instead_of_old_side_leases() {
+async fn a_local_commit_under_the_fence_takes_over_a_long_dead_side_lease() {
     let _serial = TIMINGS_GUARD.lock().await;
     let _reset = ResetTimings;
     set_lock_timings(Some(LockTimings {
@@ -33,8 +33,7 @@ async fn a_local_commit_uses_the_execution_fence_instead_of_old_side_leases() {
     let side = dir.path().join(".faucet-overwrite-o-_part_.jsonl.commits");
     std::fs::create_dir_all(&side).unwrap();
     let old = side.join(format!("lock-{:020}", 7));
-    let old_body = "owner=crashed beat=9 wall=1 purpose=commit";
-    std::fs::write(&old, old_body).unwrap();
+    std::fs::write(&old, "owner=crashed beat=9 wall=1 purpose=commit").unwrap();
     let cfg = json!({
         "path": dir.path().join("o-{part}.jsonl"),
         "write_mode": "overwrite",
@@ -50,7 +49,26 @@ async fn a_local_commit_uses_the_execution_fence_instead_of_old_side_leases() {
         std::fs::read_to_string(dir.path().join("o-00001.jsonl")).unwrap(),
         "{\"n\":1}\n"
     );
-    assert_eq!(std::fs::read_to_string(old).unwrap(), old_body);
+    // Holding the execution fence, the writer took over the crashed writer's
+    // lease (its heartbeat is decades old) instead of waiting it out, and
+    // pruned it like any lease older than the one it took. Every lease left
+    // is newer and released.
+    assert!(!old.exists(), "the long-dead lease was taken over");
+    let left: Vec<_> = std::fs::read_dir(&side)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("lock-"))
+        .collect();
+    assert!(!left.is_empty());
+    for name in left {
+        let epoch: u64 = name["lock-".len()..].parse().unwrap();
+        assert!(epoch > 7, "{name}");
+        assert_eq!(
+            std::fs::read_to_string(side.join(&name)).unwrap().trim(),
+            "released",
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]
