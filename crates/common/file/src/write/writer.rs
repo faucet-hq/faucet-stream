@@ -1617,7 +1617,11 @@ impl FileWriter {
                 // keep this run's own staging forever: without a commit
                 // marker of its own it holds nothing to recover, so clear it.
                 let own = self.overwrite_run.get().map(String::as_str);
-                if matches!(self.own_marker(own).await, Ok(None)) {
+                // Only for metadata that is invalid (another run's marker or
+                // ledger): a refused read or a store error is returned as it
+                // is, and no further read is made.
+                let invalid_metadata = error.to_string().contains("overwrite recovery:");
+                if invalid_metadata && matches!(self.own_marker(own).await, Ok(None)) {
                     tracing::warn!(
                         error = %error,
                         "file sink: the overwrite commit state is unreadable; clearing only this run's staging"
@@ -2323,6 +2327,11 @@ impl CommitMarker {
         } else if first.starts_with("#faucet-commit") {
             return Err(invalid());
         } else {
+            if text.is_empty() {
+                // A bare name list needs a name; only the headed form of the
+                // previous release's zero-file overwrite has an empty body.
+                return Err(invalid());
+            }
             (0, None, text)
         };
         let mut names = Vec::new();

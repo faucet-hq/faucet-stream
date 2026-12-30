@@ -2024,9 +2024,13 @@ async fn a_pending_undo_that_finds_nothing_finishes_the_rewind() {
     );
 }
 
-/// A failed sink undo keeps the fence while the destination still holds the run.
+/// A failed sink undo that provably left the destination as it was (the dry
+/// runs before and after count the same, here because the delete is one
+/// transaction) does not fence the scope: it is retried like any rollback. A
+/// partly applied or committed undo keeps its fence (unit tests in
+/// `rollback::tests`).
 #[tokio::test]
-async fn a_failed_undo_attempt_blocks_runs_until_it_is_retried() {
+async fn a_failed_undo_that_changed_nothing_does_not_fence_the_scope() {
     let d = fresh().await;
     exec(&d.dst, "DROP TABLE dst").await;
     exec(
@@ -2063,13 +2067,9 @@ async fn a_failed_undo_attempt_blocks_runs_until_it_is_retried() {
         .unwrap()
         .remove(0);
     assert!(
-        marker.undo.is_some_and(|progress| !progress.applied),
-        "{marker:?}"
+        marker.undo.is_none(),
+        "an untouched destination leaves no pending undo: {marker:?}"
     );
-    let refused = run_expanded(expand(&cfg).unwrap(), opts("mirror", &cfg))
-        .await
-        .unwrap();
-    assert!(refused.had_failures(), "{refused:?}");
     assert_eq!(rows(&d.dst).await.len(), 4);
 
     exec(&d.dst, "DROP TRIGGER hold").await;

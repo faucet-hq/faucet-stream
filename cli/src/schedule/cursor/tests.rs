@@ -174,9 +174,10 @@ async fn catch_up_counts_ticks_across_a_spring_forward_gap_like_the_live_loop() 
     assert_eq!(fixed.count_ticks(after, upto, 10).unwrap(), (1, false));
     assert!(live > after && live <= upto);
     let hourly = compiled("cron: \"0 * * * *\"\ntimezone: Europe/Berlin");
-    // 24 hours later by the wall clock, but one fewer hourly tick.
+    // 24 real hours apart: every hour has its tick (local 02:00 does not exist,
+    // but the hour after it, 03:00, does), so the count is the elapsed hours.
     let (n, _) = hourly.count_ticks(after, upto, 100).unwrap();
-    assert_eq!(n, 23);
+    assert_eq!(n, 24);
 }
 
 #[tokio::test]

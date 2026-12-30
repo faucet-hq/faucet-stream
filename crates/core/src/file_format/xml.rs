@@ -951,9 +951,10 @@ mod tests {
             .to_string();
         assert!(err.contains("`note`") && err.contains("U+0001"), "{err}");
         assert!(encode(&[json!({"t": "tab\tand\nnewline é"})], "rs", "r").is_ok());
-        for bad in [
-            "", "1rows", "a b", "ns:rows", "a:b:c", ":r", "x²", "\u{301}a",
-        ] {
+        // One prefix and a local name is a legal element name (declared on the
+        // root when written); see the prefixed round-trip test.
+        assert!(encode(&[], "ns:rows", "r").is_ok());
+        for bad in ["", "1rows", "a b", "a:b:c", ":r", "r:", "x²", "\u{301}a"] {
             assert!(encode(&[], bad, "r").is_err(), "{bad:?}");
             assert!(encode(&[], "rs", bad).is_err(), "{bad:?}");
         }

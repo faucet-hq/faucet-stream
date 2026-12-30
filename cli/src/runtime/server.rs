@@ -2780,6 +2780,21 @@ matrix:
             #[cfg(feature = "triggers")]
             crate::serve::triggers::health::TriggersHandle::empty(),
         );
+        // The cached view names a live member that has not got the capability.
+        state
+            .cluster()
+            .set_live_members(vec![crate::serve::history::InstanceRecord {
+                instance_id: "peer".into(),
+                started_at: chrono::Utc::now(),
+                last_heartbeat: chrono::Utc::now(),
+                listen: None,
+                max_concurrent: 1,
+                in_flight: 0,
+                state_format: 0,
+                pools: None,
+                capabilities: None,
+                clock_offset_ms: None,
+            }]);
         let loaded = generated_rows_submission();
         check_dynamic_rows(&state, &loaded, None).await.unwrap();
         // A digest that does not match is refused whatever the members.

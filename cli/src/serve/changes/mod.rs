@@ -1611,7 +1611,7 @@ pub struct ChangeView {
 
 impl ChangeView {
     /// The view of `change` for `actor`: redacted as `redacted_for` does, with
-    /// the verdicts of [`approver_verdict`] and [`reject_verdict`]. Reads no
+    /// the verdicts of `approver_verdict` and `reject_verdict`. Reads no
     /// history: the verdicts use the in-memory approval policy only.
     pub fn for_caller(state: &ServerState, actor: &AuthContext, change: ChangeRequest) -> Self {
         let can_decide = actor.role.grants(Permission::ChangeApprove);

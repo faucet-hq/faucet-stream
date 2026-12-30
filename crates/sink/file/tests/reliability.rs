@@ -216,6 +216,12 @@ async fn another_runs_interrupted_overwrite_is_finished_by_the_next_run() {
             .collect();
         let mut kept = kept;
         kept.sort();
+        // The lease lock's epoch file (`lock-<epoch>`, kept as the counter the
+        // next holder reads) sits beside the fence, ledger and receipt: a
+        // fenced writer shares that lock with lease-only clients of the output.
+        let locks = kept.iter().filter(|n| n.starts_with("lock-")).count();
+        assert_eq!(locks, 1, "{kept:?}");
+        kept.retain(|n| !n.starts_with("lock-"));
         assert_eq!(kept, [".execution-fence", "last", "overwrite-receipt"]);
         assert_eq!(std::fs::read_to_string(ledger.join("last")).unwrap(), "7");
         let receipt: faucet_core::Value = faucet_core::serde_json::from_slice(

@@ -2992,7 +2992,8 @@ description: Elasticsearch
 sink:
   type: elasticsearch
   config:
-    base_url: http://localhost:9200
+    base_url: https://search.acme.example
+    auth: {{ type: none }}
 {index}per_stream:
 {per_stream}
 "
@@ -3018,7 +3019,10 @@ sink:
         assert!(err.contains("write the same destination"), "{err}");
         assert!(err.contains("orders") && err.contains("customers"), "{err}");
         assert!(err.contains("index"), "{err}");
-        assert!(!err.contains("localhost"), "no value is printed: {err}");
+        assert!(
+            !err.contains("search.acme.example"),
+            "no value is printed: {err}"
+        );
 
         let own = register(&s, req(&es("", "  index: \"${stream}\"")))
             .await

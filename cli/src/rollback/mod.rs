@@ -1820,6 +1820,7 @@ mod tests {
         assert_ne!(d(&other_mode, "u"), base);
         assert_ne!(d(&cfg, "other"), base);
         assert_ne!(sink_digest("mysql", "u", &cfg, clock), base);
-        assert_eq!(base.len(), 64);
+        // `scope_key`'s form: the `__h:` marker and a SHA-256 in hex.
+        assert!(base.starts_with("__h:") && base.len() == 68, "{base}");
     }
 }

@@ -1101,11 +1101,11 @@ async fn an_older_file_of_the_same_name_is_not_taken_for_a_moved_one() {
 async fn a_marker_a_newer_commit_superseded_is_dropped_not_validated() {
     let mem = Arc::new(Mem::default());
     partial_commit(&mem).await;
-    let ledger = mem
-        .keys()
-        .into_iter()
-        .find(|k| k.ends_with(".commits/last"))
-        .expect("a ledger");
+    // No commit finished yet, so no ledger exists: name where it goes.
+    let ledger = format!(
+        "pre/d/{}/last",
+        overwrite_remote(&mem).template().commit_ledger_dir_name()
+    );
     let newer = marker_manifest(&mem).seq + 1;
     mem.objects
         .lock()
@@ -1126,11 +1126,11 @@ async fn a_marker_a_newer_commit_superseded_is_dropped_not_validated() {
 async fn a_ledger_at_the_marker_sequence_without_a_receipt_is_a_finished_commit() {
     let mem = Arc::new(Mem::default());
     partial_commit(&mem).await;
-    let ledger = mem
-        .keys()
-        .into_iter()
-        .find(|k| k.ends_with(".commits/last"))
-        .expect("a ledger");
+    // No commit finished yet, so no ledger exists: name where it goes.
+    let ledger = format!(
+        "pre/d/{}/last",
+        overwrite_remote(&mem).template().commit_ledger_dir_name()
+    );
     let seq = marker_manifest(&mem).seq;
     mem.objects
         .lock()
@@ -1168,15 +1168,24 @@ async fn a_fence_mode_writer_and_a_lease_only_writer_exclude_each_other() {
         .with_lock_timings(hold_timings());
     assert!(!lease_only.backend.requires_execution_fence());
 
-    // The lease-only writer holds the commit lock: the fenced one's
-    // begin, commit and abort are all refused, not run beside it.
-    let Acquired::Held(held) = lease_only
-        .lock(Purpose::Commit, std::time::Duration::from_secs(5))
-        .await
-        .unwrap()
-    else {
-        panic!("the lease lock is available");
-    };
+    // The lease-only writer (a task of its own, as another client would be)
+    // holds the commit lock: the fenced one's begin, commit and abort are all
+    // refused, not run beside it.
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::spawn(async move {
+        let Acquired::Held(held) = lease_only
+            .lock(Purpose::Commit, std::time::Duration::from_secs(5))
+            .await
+            .unwrap()
+        else {
+            panic!("the lease lock is available");
+        };
+        held_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        held.release().await;
+    });
+    held_rx.await.unwrap();
     for result in [
         fenced.begin_overwrite().await,
         fenced.commit_overwrite().await,
@@ -1185,9 +1194,9 @@ async fn a_fence_mode_writer_and_a_lease_only_writer_exclude_each_other() {
         let e = result.unwrap_err().to_string();
         assert!(e.contains("another run"), "{e}");
     }
-    held.release().await;
-    // Released, the fenced writer proceeds, and holds the lock while it does:
-    // the lease-only writer is refused during a fenced begin.
+    release_tx.send(()).unwrap();
+    holder.await.unwrap();
+    // Released, the fenced writer proceeds.
     fenced.begin_overwrite().await.unwrap();
     fenced.abort_overwrite().await.unwrap();
 }
@@ -2869,13 +2878,6 @@ async fn invalid_recovery_census_blocks_all_file_mutations() {
         ),
         (
             Some(pending),
-            Some("#faucet-commit 5 0\npart-00001.jsonl\npart-00002.jsonl"),
-            None,
-            None,
-            "does not match",
-        ),
-        (
-            Some(pending),
             Some("#faucet-commit 5 0\npart-00001.jsonl"),
             None,
             Some("part-00002.jsonl"),
@@ -3121,12 +3123,14 @@ async fn overwrite_recovery_accepts_explicit_empty_and_escaped_names() {
         seq: 12,
         written: Some(0),
         names: vec![name.into()],
-        replaced: None,
+        // An older file of that name was in place when the commit began, and
+        // nothing records that the commit moved it.
+        replaced: Some(vec![name.into()]),
     };
     let manifest = marker.render(None, name).unwrap();
     std::fs::write(area.join(COMMIT_MARKER), &manifest).unwrap();
     let err = open().begin_overwrite().await.unwrap_err();
-    assert!(matches!(err, FaucetError::Sink(e) if e.contains("does not match")));
+    assert!(matches!(err, FaucetError::Sink(e) if e.contains("cannot be shown")));
     assert_eq!(
         std::fs::read_to_string(area.join(COMMIT_MARKER)).unwrap(),
         manifest

@@ -1978,9 +1978,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.name.as_deref(), Some("42"));
+        // A connector's `config` is a deferred section: its escape is resolved
+        // by the runtime pass, so the loader leaves `$${` as written.
         assert_eq!(
             cfg.pipeline.source.unwrap().config["base_url"],
-            "https://x/${y}"
+            "https://x/$${y}"
         );
     }
 

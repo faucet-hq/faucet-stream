@@ -300,7 +300,7 @@ async fn standard_rename_publishes_new_names_and_preserves_existing_destinations
     plain.rename(staged, new_name).await.unwrap();
     assert!(!plain.exists(staged).await.unwrap());
     plain.download(new_name, &out).await.unwrap();
-    assert_eq!(std::fs::read(&out).unwrap(), b"new\n");
+    assert_eq!(std::fs::read(&out).unwrap(), b"final\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]

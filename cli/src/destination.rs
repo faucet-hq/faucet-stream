@@ -439,7 +439,7 @@ pub struct DeclaredDestination {
 /// case-insensitively. A sink with no annotation is identified by its whole
 /// config minus the tuning keys ([`identity`]), never by less. `None` when the
 /// destination is not known before the run: a per-record destination
-/// (`x-faucet-destination-dynamic` field set, [`ALWAYS_DYNAMIC_KINDS`]), a
+/// (`x-faucet-destination-dynamic` field set, `ALWAYS_DYNAMIC_KINDS`), a
 /// per-invocation token in a destination field, or no object field set.
 pub fn declared_destination(
     kind: &str,
@@ -476,7 +476,8 @@ pub fn declared_destination(
     // no schema name the same table.
     let default_schema = default_schema(kind, config).map(|s| Value::String(s.into()));
     for f in &annotated {
-        let v = match set(&f.name) {
+        let explicit = set(&f.name);
+        let v = match explicit {
             Some(v) => v,
             None if f.name == "schema" => match &default_schema {
                 Some(d) => d,
@@ -492,10 +493,14 @@ pub fn declared_destination(
             Value::String(t) => t.trim().to_string(),
             other => other.to_string(),
         };
-        any_object |= f.role == DestinationRole::Object;
+        // A default schema alone names no destination: an object must be set.
+        any_object |= f.role == DestinationRole::Object && explicit.is_some();
         parts.push(format!("{}={text}", f.name));
         fields.push(f.name.clone());
     }
+    // Named in a fixed order, so a message does not depend on whether the
+    // build keeps schema keys in declaration order.
+    fields.sort();
     any_object.then(|| DeclaredDestination {
         identity: format!("{kind}\u{0}{}", parts.join("\u{0}")),
         fields,
@@ -835,7 +840,7 @@ mod tests {
         let base =
             json!({"connection_url": "postgres://h/db", "table_name": "Orders", "schema": "s"});
         let a = d(base.clone()).unwrap();
-        assert_eq!(a.fields, vec!["connection_url", "table_name", "schema"]);
+        assert_eq!(a.fields, vec!["connection_url", "schema", "table_name"]);
         // Tuning is not identity.
         let mut tuned = base.clone();
         tuned["batch_size"] = json!(5);

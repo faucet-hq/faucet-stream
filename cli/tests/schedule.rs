@@ -182,17 +182,31 @@ fn read_cursor(store: &FileStateStore, key: &str) -> ScheduleCursor {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // waits on a real subprocess
 fn catch_up_runs_the_latest_missed_tick_once_and_counts_it() {
     let (dir, cfg, state_dir) = catch_up_fixture("  catch_up: true\n  max_runs: 1", FILE_STATE);
     let seeded = floor_hour(Utc::now()) - chrono::Duration::hours(3);
     let (store, key) = seed_cursor(&state_dir, seeded, 0);
-    Command::cargo_bin("faucet")
-        .unwrap()
+    // At `max_runs` the scheduler idles rather than exiting, so run it until
+    // the run is counted in the cursor, then stop it.
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("faucet"))
         .arg("schedule")
         .arg(&cfg)
-        .timeout(Duration::from_secs(60))
-        .assert()
-        .success();
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let began = std::time::Instant::now();
+    while began.elapsed() < Duration::from_secs(60) && read_cursor(&store, &key).successful_runs < 1
+    {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Idle after the cap: still running, not exited.
+    std::thread::sleep(Duration::from_secs(2));
+    let idling = child.try_wait().unwrap().is_none();
+    child.kill().ok();
+    child.wait().ok();
+    assert!(idling, "the scheduler idles at max_runs");
     let out = std::fs::read_to_string(dir.path().join("out.jsonl")).unwrap();
     assert_eq!(
         out.lines().count(),

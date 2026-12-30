@@ -317,7 +317,7 @@ async fn read(store: &dyn StateStore, key: &str) -> CliResult<Option<(Value, Sch
 
 /// One read-modify-write of the cursor: `f` maps the stored cursor (or `None`)
 /// to the one to store (`None` = leave it); a lost compare-and-put re-reads
-/// and calls `f` again, up to [`UPDATE_ATTEMPTS`] times. Returns the cursor
+/// and calls `f` again, up to `UPDATE_ATTEMPTS` times. Returns the cursor
 /// `f` last saw and whether `f` wrote one.
 pub async fn update<F>(
     store: &dyn StateStore,
