@@ -90,7 +90,7 @@ pub async fn connect_from_spec(spec: &CatalogSpec) -> CliResult<CatalogHandle> {
         // A writer never aborts a pipeline over a monitoring store, but the
         // records of this run are going to the in-memory fallback.
         tracing::warn!(
-            catalog = %crate::secrets::registry::redact(&spec.url),
+            catalog = %crate::secrets::registry::redact(&faucet_core::util::redact_uri_credentials(&spec.url)),
             since = ?store.degraded_since(),
             "catalog store is unreachable; catalog records for this run will be lost"
         );

@@ -878,29 +878,56 @@ async fn locate_own_edge(
         .map(|d| d.id)
         .collect();
     let known: HashSet<String> = sinks.iter().cloned().collect();
+    // A present writer entry anywhere wins over eviction evidence: a row that
+    // was evicted from an old sink's edge and now writes another sink is that
+    // other sink's writer. So every candidate is checked for a present entry
+    // before any eviction evidence is taken.
+    let mut evicted: Option<OwnEdge> = None;
     for id in sinks.iter().take(20) {
         let report = store.catalog_lineage_full(Some(id), depth).await?;
-        if let Some(own) = own_edge_in_known(&report.edges, pipeline, row, Some(&known)) {
-            let report = if own.edge.dst_id == *id {
-                report
-            } else {
-                store
-                    .catalog_lineage_full(Some(&own.edge.dst_id), depth)
-                    .await?
-            };
-            return Ok(Located {
-                edges: report.edges,
-                skipped: report.skipped,
-                own: Some(own),
-            });
+        if let Some(own) = present_edge(&report.edges, pipeline, row) {
+            return rooted(store, id, report, own, depth).await;
+        }
+        if evicted.is_none() {
+            evicted = evicted_edge(&report.edges, pipeline, row, Some(&known));
         }
     }
     let report = store.catalog_lineage_full(None, depth).await?;
-    let own = own_edge_in_known(&report.edges, pipeline, row, Some(&known));
+    if let Some(own) = present_edge(&report.edges, pipeline, row) {
+        let id = own.edge.dst_id.clone();
+        return rooted(store, &id, report, own, depth).await;
+    }
+    if let Some(own) = evicted.or_else(|| evicted_edge(&report.edges, pipeline, row, Some(&known)))
+    {
+        let id = own.edge.dst_id.clone();
+        return rooted(store, &id, report, own, depth).await;
+    }
     Ok(Located {
         edges: report.edges,
         skipped: report.skipped,
-        own,
+        own: None,
+    })
+}
+
+/// The walk for `own`, re-read rooted at its sink unless `report` already is.
+async fn rooted(
+    store: &dyn RunHistory,
+    read_at: &str,
+    report: crate::serve::history::catalog::LineageReport,
+    own: OwnEdge,
+    depth: u32,
+) -> Result<Located, crate::serve::history::HistoryError> {
+    let report = if own.edge.dst_id == read_at {
+        report
+    } else {
+        store
+            .catalog_lineage_full(Some(&own.edge.dst_id), depth)
+            .await?
+    };
+    Ok(Located {
+        edges: report.edges,
+        skipped: report.skipped,
+        own: Some(own),
     })
 }
 
@@ -914,12 +941,18 @@ fn own_edge_in(edges: &[CatalogLineageEdge], pipeline: &str, row: &str) -> Optio
 /// [`own_edge_in`] limited, for the eviction fallback, to edges into
 /// `known_sinks` (the datasets the pipeline is recorded as having written);
 /// `None` = no limit.
+#[cfg(test)]
 fn own_edge_in_known(
     edges: &[CatalogLineageEdge],
     pipeline: &str,
     row: &str,
     known_sinks: Option<&HashSet<String>>,
 ) -> Option<OwnEdge> {
+    present_edge(edges, pipeline, row).or_else(|| evicted_edge(edges, pipeline, row, known_sinks))
+}
+
+/// The row's own writer entry among `edges`, as a virtual edge.
+fn present_edge(edges: &[CatalogLineageEdge], pipeline: &str, row: &str) -> Option<OwnEdge> {
     let virtual_edge = |e: &CatalogLineageEdge, w: &crate::serve::history::catalog::EdgeWriter| {
         let mut edge = e.clone();
         edge.pipeline = w.pipeline.clone();
@@ -942,6 +975,17 @@ fn own_edge_in_known(
             });
         }
     }
+    None
+}
+
+/// An edge the row may have been evicted from: one naming it among its evicted
+/// writers, or (when names overflowed) one into a sink in `known_sinks`.
+fn evicted_edge(
+    edges: &[CatalogLineageEdge],
+    pipeline: &str,
+    row: &str,
+    known_sinks: Option<&HashSet<String>>,
+) -> Option<OwnEdge> {
     edges
         .iter()
         .find(|e| {
@@ -2498,6 +2542,61 @@ mod tests {
             r.notes
         );
         assert_eq!(r.severity, Severity::Unknown, "{r:?}");
+    }
+
+    /// A row evicted from an old sink's edge that now writes another sink is
+    /// that other sink's writer: a present entry wins over eviction evidence,
+    /// whichever sink is looked at first.
+    #[tokio::test]
+    async fn a_present_writer_entry_wins_over_an_old_eviction() {
+        let store = MemoryHistory::new(std::time::Duration::from_secs(60));
+        let big = |pad: usize| Some(json!({ "fields": { "id": ["id"] }, "pad": "p".repeat(pad) }));
+        let cols = || schema(&[("id", "integer")]);
+        // row-0 of `a` wrote old.jsonl, then `other` evicted it there.
+        for (pipeline, row) in [("a", "row-0"), ("other", "row-0")] {
+            store
+                .catalog_record(&update(
+                    pipeline,
+                    row,
+                    "file:///in.csv",
+                    cols(),
+                    "file:///old.jsonl",
+                    cols(),
+                    big(150 * 1024),
+                ))
+                .await
+                .unwrap();
+        }
+        // Another row of `a` keeps old.jsonl listed among `a`'s sinks.
+        store
+            .catalog_record(&update(
+                "a",
+                "row-1",
+                "file:///in.csv",
+                cols(),
+                "file:///old.jsonl",
+                cols(),
+                None,
+            ))
+            .await
+            .unwrap();
+        // row-0 now writes new.jsonl.
+        store
+            .catalog_record(&update(
+                "a",
+                "row-0",
+                "file:///in.csv",
+                cols(),
+                "file:///new.jsonl",
+                cols(),
+                None,
+            ))
+            .await
+            .unwrap();
+        let located = locate_own_edge(&store, "a", "row-0", 5).await.unwrap();
+        let own = located.own.expect("row-0 has an edge");
+        assert!(!own.evicted, "row-0 is a present writer of new.jsonl");
+        assert_eq!(own.edge.dst_uri, "file:///new.jsonl");
     }
 
     fn contract_snapshot(pipeline: &str, row: &str, fields: &[&str]) -> ConfigSnapshot {

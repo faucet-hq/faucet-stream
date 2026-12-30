@@ -89,7 +89,16 @@ pub fn dependencies(entry: &Path) -> Vec<PathBuf> {
                     // Listed without `..` steps so a path compares equal to
                     // the same file named another way, though it may not
                     // exist yet. Traversal keeps the path as written.
-                    out.push(lexically_normal(&target));
+                    let listed = lexically_normal(&target);
+                    // Through a symlink, `link/..` is not the link's parent:
+                    // list the file the path really reaches too, so an edit to
+                    // it is seen.
+                    if let Ok(real) = target.canonicalize()
+                        && real != listed
+                    {
+                        out.push(real);
+                    }
+                    out.push(listed);
                     next.push(target);
                 }
             }
@@ -565,6 +574,25 @@ mod tests {
         }
         // The cycle (mid -> top -> mid) terminates with each file listed once.
         assert_eq!(names.iter().filter(|n| *n == "sub/mid.yaml").count(), 1);
+    }
+
+    /// `link/../x` through a symlink reaches the parent of the link's target,
+    /// not `link`'s own parent: the real file is listed so its edits are seen.
+    #[cfg(unix)]
+    #[test]
+    fn dependencies_list_the_real_file_behind_a_symlinked_dot_dot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/inner")).unwrap();
+        std::fs::write(root.join("real/base.yaml"), "version: 1\n").unwrap();
+        std::os::unix::fs::symlink(root.join("real/inner"), root.join("link")).unwrap();
+        let entry = root.join("entry.yaml");
+        std::fs::write(&entry, "extends: link/../base.yaml\nversion: 1\n").unwrap();
+        let deps = dependencies(&entry);
+        assert!(
+            deps.contains(&root.join("real/base.yaml")),
+            "the file the path really reaches is watched: {deps:?}"
+        );
     }
 
     #[test]
