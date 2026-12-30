@@ -62,20 +62,20 @@ const RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(250);
 /// turned a brief upstream 503 into an amplifying burst of requests within
 /// microseconds — the thundering herd core's backoff exists to prevent.
 ///
-/// A non-idempotent method is not retried after a timeout: the endpoint may
-/// already have accepted the body, and a resend would deliver it twice.
+/// A non-idempotent method is not retried after a 5xx or a timeout: the
+/// endpoint may already have accepted the body, and a resend would deliver it
+/// twice. The call context is marked
+/// [`non_idempotent`](faucet_core::CallContext::non_idempotent) for it, so only
+/// a decline the endpoint answered without acting on (429, 503 with
+/// `Retry-After`) or a failure to connect is retried (#1168 R252).
 fn retry_policy(max_retries: usize, idempotent: bool) -> faucet_core::RetryPolicy {
     use faucet_core::RetryClass;
     let retry_on = if idempotent {
         faucet_core::RetryClassSet::default()
     } else {
-        [
-            RetryClass::Http5xx,
-            RetryClass::RateLimited,
-            RetryClass::Connection,
-        ]
-        .into_iter()
-        .collect()
+        [RetryClass::RateLimited, RetryClass::Connection]
+            .into_iter()
+            .collect()
     };
     faucet_core::RetryPolicy {
         max_attempts: u32::try_from(max_retries)
@@ -88,6 +88,10 @@ fn retry_policy(max_retries: usize, idempotent: bool) -> faucet_core::RetryPolic
         retry_on,
     }
 }
+
+/// Added to the configured request timeout for the attempt bound, so reqwest's
+/// own timeout fires first and the context bound is only a backstop.
+const ATTEMPT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// True for the methods RFC 9110 defines as idempotent.
 fn is_idempotent(method: &reqwest::Method) -> bool {
@@ -181,6 +185,30 @@ impl faucet_core::Sink for HttpSink {
 }
 
 impl Endpoint {
+    /// True when a resent body is safe: an idempotent method, or an endpoint
+    /// declared to de-duplicate (`idempotent_endpoint`).
+    fn treats_as_idempotent(&self) -> bool {
+        self.config.idempotent_endpoint || is_idempotent(&self.config.method)
+    }
+
+    /// Run a shared auth provider's future as one `auth` call: only the run's
+    /// deadline and cancel token bound it. A provider (`faucet-auth`) bounds
+    /// itself, and for a rotating refresh-token grant a request dropped by a
+    /// shorter sink-side timer can lose a token the IdP already issued, so no
+    /// attempt timeout is applied here (#1168 R253). A library-supplied
+    /// provider must bound itself.
+    async fn provider_call<T, Fut>(&self, calls: &CallSlot, fut: Fut) -> Result<T, FaucetError>
+    where
+        Fut: std::future::Future<Output = Result<T, FaucetError>>,
+    {
+        calls
+            .get()
+            .with_roundtrip_metering(false)
+            .without_timeout()
+            .call_once("auth", fut)
+            .await
+    }
+
     /// Resolve the effective auth for the current batch (the provider, if
     /// any, takes precedence over inline auth; a bare `AuthSpec::Reference`
     /// with no provider is an error), plus the shared provider's credential it
@@ -188,9 +216,12 @@ impl Endpoint {
     /// stale.
     async fn resolve_auth_and_credential(
         &self,
+        calls: &CallSlot,
     ) -> Result<(HttpSinkAuth, Option<Credential>), FaucetError> {
         if let Some(provider) = &self.auth_provider {
-            let cred = provider.credential().await?;
+            let cred = self
+                .provider_call(calls, async { provider.credential().await })
+                .await?;
             Ok((credential_to_auth(cred.clone()), Some(cred)))
         } else {
             Ok((self.inline_auth()?, None))
@@ -288,7 +319,7 @@ impl Endpoint {
                     .client
                     .send(req)
                     .await
-                    .map_err(|e| classify_send_error(e, is_idempotent(&self.config.method)))?;
+                    .map_err(|e| classify_send_error(e, self.treats_as_idempotent()))?;
                 match check_http_response_rate_limited(resp, DEFAULT_ERROR_BODY_MAX_LEN).await {
                     Ok(_) => Ok(()),
                     Err(FaucetError::Source(message)) => Err(FaucetError::Sink(message)),
@@ -317,12 +348,24 @@ impl HttpDriver for Endpoint {
     }
 
     /// `max_retries` over the run's recorder and deadline; each `send` round
-    /// trip is metered.
+    /// trip is metered. The attempt bound follows `timeout` (#1168 R254): `null`
+    /// lifts it, a value `t` bounds an attempt at `t` plus a grace period so
+    /// the HTTP client's own timeout fires first and reports its typed error.
+    /// A `POST` / `PATCH` on an endpoint not declared idempotent is marked
+    /// non-idempotent: only failures that provably did not take effect are
+    /// retried (#1168 R252).
     fn call_context(&self) -> CallContext {
-        CallContext::new().with_retry(retry_policy(
-            self.config.max_retries,
-            is_idempotent(&self.config.method),
-        ))
+        let idempotent = self.treats_as_idempotent();
+        let ctx = CallContext::new().with_retry(retry_policy(self.config.max_retries, idempotent));
+        let ctx = match self.config.timeout {
+            Some(t) => ctx.with_timeout(t + ATTEMPT_GRACE),
+            None => ctx.without_timeout(),
+        };
+        if idempotent {
+            ctx
+        } else {
+            ctx.non_idempotent()
+        }
     }
 
     fn batch_atomicity(&self) -> faucet_core::BatchAtomicity {
@@ -341,8 +384,8 @@ impl HttpDriver for Endpoint {
     }
 
     /// Resolve auth once per batch (provider-first, then inline).
-    async fn session(&self, _calls: &CallSlot) -> Result<Session, FaucetError> {
-        let (auth, sent) = self.resolve_auth_and_credential().await?;
+    async fn session(&self, calls: &CallSlot) -> Result<Session, FaucetError> {
+        let (auth, sent) = self.resolve_auth_and_credential(calls).await?;
         Ok(Session { auth, sent })
     }
 
@@ -375,14 +418,23 @@ impl HttpDriver for Endpoint {
     /// transport/connection error (no response at all) is a failure.
     async fn check(
         &self,
-        _calls: &CallSlot,
+        calls: &CallSlot,
         ctx: &faucet_core::check::CheckContext,
     ) -> Result<faucet_core::check::CheckReport, FaucetError> {
         use faucet_core::check::{CheckReport, Probe};
         // Resolve auth so authenticated endpoints don't reject the connection
         // before we learn the host is reachable. An unresolvable auth ref is a
-        // configuration failure surfaced on this probe.
-        let auth = match self.resolve_auth_and_credential().await {
+        // configuration failure surfaced on this probe. A provider that never
+        // answers is bounded by the probe timeout like the request itself.
+        let resolved = tokio::time::timeout(ctx.timeout, self.resolve_auth_and_credential(calls))
+            .await
+            .unwrap_or_else(|_| {
+                Err(FaucetError::Timeout {
+                    operation: "http auth".into(),
+                    after: ctx.timeout,
+                })
+            });
+        let auth = match resolved {
             Ok((a, _)) => a,
             Err(e) => {
                 return Ok(CheckReport::single(Probe::fail_hint(
@@ -443,7 +495,10 @@ impl Endpoint {
                         "the server rejected the shared credential; re-authenticating and \
                          retrying once"
                     );
-                    let fresh = credential_to_auth(provider.invalidate(sent).await?);
+                    let fresh = credential_to_auth(
+                        self.provider_call(calls, async { provider.invalidate(sent).await })
+                            .await?,
+                    );
                     self.send_with_retry(calls, &body, &fresh).await
                 }
                 _ => Err(e),
@@ -465,6 +520,65 @@ mod tests {
     use super::*;
     use crate::config::HttpSinkConfig;
     use faucet_core::Sink as _;
+
+    fn context_of(config: HttpSinkConfig) -> CallContext {
+        let sink = HttpSink::new(config);
+        sink.inner.driver().driver().call_context()
+    }
+
+    /// #1168 R254: the attempt bound follows `timeout` instead of the engine's
+    /// 300 s default, in both directions.
+    #[test]
+    fn call_context_follows_the_configured_timeout() {
+        use std::time::Duration;
+        let url = "https://api.example.com/ingest";
+        assert_eq!(
+            context_of(HttpSinkConfig::new(url).timeout(None)).timeout(),
+            None,
+            "null lifts the bound"
+        );
+        assert_eq!(
+            context_of(HttpSinkConfig::new(url).timeout(Some(Duration::from_secs(30)))).timeout(),
+            Some(Duration::from_secs(35))
+        );
+        // Above the 300 s default it is not cut back to it.
+        assert_eq!(
+            context_of(HttpSinkConfig::new(url).timeout(Some(Duration::from_secs(600)))).timeout(),
+            Some(Duration::from_secs(605))
+        );
+    }
+
+    /// #1168 R252: only a non-idempotent method on an endpoint that is not
+    /// declared idempotent is marked non-idempotent.
+    #[test]
+    fn only_an_undeclared_post_or_patch_is_non_idempotent() {
+        let url = "https://api.example.com/ingest";
+        assert!(context_of(HttpSinkConfig::new(url)).is_non_idempotent());
+        assert!(
+            context_of(HttpSinkConfig::new(url).method(reqwest::Method::PATCH)).is_non_idempotent()
+        );
+        assert!(
+            !context_of(HttpSinkConfig::new(url).idempotent_endpoint(true)).is_non_idempotent()
+        );
+        assert!(
+            !context_of(HttpSinkConfig::new(url).method(reqwest::Method::PUT)).is_non_idempotent()
+        );
+        assert!(
+            !context_of(HttpSinkConfig::new(url).method(reqwest::Method::DELETE))
+                .is_non_idempotent()
+        );
+    }
+
+    #[test]
+    fn a_non_idempotent_policy_never_lists_the_5xx_class() {
+        use faucet_core::RetryClass;
+        let policy = retry_policy(3, false);
+        assert!(!policy.retry_on.contains(RetryClass::Http5xx));
+        assert!(!policy.retry_on.contains(RetryClass::Timeout));
+        assert!(policy.retry_on.contains(RetryClass::RateLimited));
+        assert!(policy.retry_on.contains(RetryClass::Connection));
+        assert!(retry_policy(3, true).retry_on.contains(RetryClass::Http5xx));
+    }
 
     #[test]
     fn dataset_uri_redacts_credentials() {
