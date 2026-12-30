@@ -691,6 +691,40 @@ impl faucet_core::Source for SqliteSource {
 mod tests {
     use super::shard_bounds_query;
 
+    /// A step that outlives the run's deadline ends as a timeout; before it, the
+    /// step's own result (or error) passes through.
+    #[tokio::test]
+    async fn a_step_past_the_deadline_is_a_timeout() {
+        use super::step_row;
+        let past = faucet_core::CallContext::new()
+            .with_deadline(tokio::time::Instant::now() + std::time::Duration::from_millis(20));
+        let err = step_row(&past, async {
+            std::future::pending::<()>().await;
+            Ok::<_, sqlx::Error>(1)
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, faucet_core::FaucetError::Timeout { .. }),
+            "{err}"
+        );
+        let live = faucet_core::CallContext::new()
+            .with_deadline(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
+        assert_eq!(
+            step_row(&live, async { Ok::<_, sqlx::Error>(5) })
+                .await
+                .unwrap(),
+            5
+        );
+        let failed = step_row(&live, async { Err::<i32, _>(sqlx::Error::RowNotFound) })
+            .await
+            .unwrap_err();
+        assert!(
+            failed.to_string().contains("SQLite query failed"),
+            "{failed}"
+        );
+    }
+
     /// R161: rows after the first are read under the run's cancel token.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_context_stops_a_stream_after_its_first_page() {

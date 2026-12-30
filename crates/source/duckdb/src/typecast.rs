@@ -332,4 +332,38 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn malformed_types_are_refused_with_a_reason() {
+        let deep = format!("{}INTEGER{}", "STRUCT(a ".repeat(70), ")".repeat(70));
+        assert!(text_cast_target(&deep).is_err());
+        assert!(
+            text_cast_target("INTEGER[")
+                .unwrap_err()
+                .contains("unterminated '['")
+        );
+        assert!(
+            text_cast_target("STRUCT(\"abc")
+                .unwrap_err()
+                .contains("unterminated quoted")
+        );
+        assert!(text_cast_target("STRUCT(\"a\"\"b\" INTEGER)").is_ok());
+        assert!(text_cast_target("STRUCT( )").is_ok());
+        assert!(text_cast_target("ENUM('a''b', 'c')").is_ok());
+        assert!(
+            text_cast_target("ENUM('a")
+                .unwrap_err()
+                .contains("unterminated string")
+        );
+        assert!(text_cast_target("DECIMAL(10, (2))").is_ok());
+        assert!(text_cast_target("").is_err());
+        assert!(text_cast_target("INTEGER)").is_err());
+    }
+
+    #[test]
+    fn a_nested_hugeint_is_cast_but_a_top_level_one_is_not() {
+        assert_eq!(target("HUGEINT"), None);
+        assert_eq!(target("HUGEINT[]").as_deref(), Some("VARCHAR[]"));
+        assert_eq!(target("HUGEINT[3]").as_deref(), Some("VARCHAR[3]"));
+    }
 }

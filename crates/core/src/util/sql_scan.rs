@@ -382,4 +382,37 @@ mod tests {
             "select 1\n"
         );
     }
+
+    #[test]
+    fn mysql_double_quotes_are_literals_and_others_identifiers() {
+        let q = "select \"a\\\"b\", 1";
+        let my = scan(q, Lex::Mysql);
+        assert!(my.iter().any(|(_, k)| *k == Kind::Literal));
+        let pg = scan("select \"a\"", Lex::Postgres);
+        assert!(pg.iter().any(|(_, k)| *k == Kind::Ident));
+    }
+
+    #[test]
+    fn unterminated_block_comment_is_code() {
+        let spans = scan("select /* open", Lex::Postgres);
+        assert!(spans.iter().all(|(_, k)| *k == Kind::Code));
+        let spans = scan("select /* a /* b */", Lex::Postgres);
+        assert!(spans.iter().all(|(_, k)| *k == Kind::Code));
+    }
+
+    #[test]
+    fn empty_token_replaces_nothing() {
+        let (out, n) = replace_code_token("select ?", "", Lex::Postgres, |_| "x".into());
+        assert_eq!((out.as_str(), n), ("select ?", 0));
+    }
+
+    #[test]
+    fn trim_statement_skips_spans_past_the_end() {
+        assert_eq!(
+            trim_statement("select 1 ; -- c\n;", Lex::Postgres),
+            "select 1"
+        );
+        assert_eq!(trim_statement("select 'a'", Lex::Postgres), "select 'a'");
+        assert_eq!(trim_statement("", Lex::Postgres), "");
+    }
 }

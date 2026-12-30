@@ -2047,3 +2047,19 @@ fn a_schema_driver_matches_columns_exactly_by_default() {
         crate::ColumnMatching::Exact
     );
 }
+
+#[tokio::test]
+async fn commit_token_defaults_have_no_qualifier_and_no_legacy_token() {
+    let d = Full::default();
+    let calls = CallSlot::new(CallContext::new());
+    assert_eq!(CommitTokenDriver::token_qualifier(&d), None);
+    assert_eq!(
+        CommitTokenDriver::legacy_token(&d, &calls, "s")
+            .await
+            .unwrap(),
+        None
+    );
+    CommitTokenDriver::adopt_token(&d, &calls, "s", "t")
+        .await
+        .unwrap();
+}

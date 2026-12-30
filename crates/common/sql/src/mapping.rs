@@ -503,6 +503,18 @@ mod tests {
     }
 
     #[test]
+    fn a_case_variant_of_an_exact_field_collides_beside_unknown_fields() {
+        let c = cols(&["abc"]);
+        let o = obj(json!({"abc": 1, "ABC": 2, "zzz": 3}));
+        for m in [ColumnMatching::CaseInsensitive, ColumnMatching::FoldUnique] {
+            let idx = ColumnIndex::new(&c, m);
+            let cells = idx.match_record(&o);
+            let (field, column) = idx.collision(&o, cells.len()).expect("collision");
+            assert_eq!((field.as_str(), column.as_str()), ("ABC", "abc"), "{m:?}");
+        }
+    }
+
+    #[test]
     fn an_unknown_extra_field_is_not_a_collision() {
         let c = cols(&["abc"]);
         let o = obj(json!({"abc": 1, "zzz": 2}));

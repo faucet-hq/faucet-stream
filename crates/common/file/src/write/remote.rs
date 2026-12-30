@@ -1308,6 +1308,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_nested_object_in_the_swap_area_is_not_staged_output() {
+        let mem = Arc::new(Mem::default());
+        let b = RemoteBackend::new(mem.clone(), "b/", &template("x"), None).unwrap();
+        let swap = b.swap_prefix().to_owned();
+        {
+            let mut o = mem.objects.lock().unwrap();
+            o.insert(format!("{swap}part-1"), b"x".to_vec());
+            o.insert(format!("{swap}folder/child"), b"y".to_vec());
+            o.insert(swap.clone(), Vec::new());
+        }
+        assert_eq!(b.list(Area::Swap).await.unwrap(), ["part-1"]);
+    }
+
+    #[tokio::test]
     async fn publish_list_fetch_promote_and_delete() {
         let mem = Arc::new(Mem::default());
         let b = RemoteBackend::new(mem.clone(), "b/", &template("x"), None).unwrap();
