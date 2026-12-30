@@ -377,6 +377,14 @@ impl SqsSource {
             let mut pending: Vec<String> = Vec::new();
             // A buffered read keeps its collected pages' handles here, un-deleted.
             let mut kept: Vec<String> = Vec::new();
+            // A buffered read holds every message until the read ends; a lease
+            // that lapses (no renewal, or a failed one) makes SQS hand a message
+            // out again with a new receipt handle. Keyed by MessageId: the
+            // record is kept once and its handle replaced by the newest one,
+            // which is the only one SQS honours for the final delete.
+            let mut seen: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut redelivered = 0usize;
             let mut total = 0usize;
             let mut last_activity = Instant::now();
             let renew_secs = self.config.visibility_extension_secs;
@@ -469,6 +477,24 @@ impl SqsSource {
                 last_activity = Instant::now();
 
                 for msg in messages {
+                    if defer.is_some()
+                        && let (Some(id), Some(handle)) = (msg.message_id(), msg.receipt_handle())
+                        && let Some(old) = seen.insert(id.to_string(), handle.to_string())
+                    {
+                        replace_handle(&mut handles, &mut kept, &old, handle);
+                        if redelivered == 0 {
+                            tracing::warn!(
+                                queue = %self.config.queue_url,
+                                "sqs: a message was received again during a buffered read (its \
+                                 visibility lease lapsed); it is returned once and deleted with \
+                                 its newest receipt handle. Set visibility_extension_secs, or \
+                                 use stream_pages, for reads longer than the queue's visibility \
+                                 timeout"
+                            );
+                        }
+                        redelivered += 1;
+                        continue;
+                    }
                     let body = decode_body(msg.body().unwrap_or(""));
                     buffer.push(if self.config.include_metadata {
                         with_metadata(body, msg.message_id(), msg.message_attributes())
@@ -554,6 +580,26 @@ impl SqsSource {
             );
         })
     }
+}
+
+/// Replace a buffered message's stale receipt handle `old` with `new`,
+/// wherever it is held: not yet paged (`handles`) or paged and kept for the
+/// final settlement (`kept`). Returns whether it was found.
+fn replace_handle(
+    handles: &mut [Option<String>],
+    kept: &mut [String],
+    old: &str,
+    new: &str,
+) -> bool {
+    if let Some(slot) = handles.iter_mut().find(|h| h.as_deref() == Some(old)) {
+        *slot = Some(new.to_string());
+        return true;
+    }
+    if let Some(slot) = kept.iter_mut().find(|h| h.as_str() == old) {
+        *slot = new.to_string();
+        return true;
+    }
+    false
 }
 
 /// How far the final settlement of a buffered read got.
@@ -980,5 +1026,50 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("throttled"), "{err}");
+    }
+
+    #[test]
+    fn replace_handle_swaps_a_handle_not_yet_paged() {
+        let mut handles = vec![Some("rh-a".to_string()), None, Some("rh-b".to_string())];
+        let mut kept = vec!["rh-c".to_string()];
+        assert!(super::replace_handle(
+            &mut handles,
+            &mut kept,
+            "rh-b",
+            "rh-b2"
+        ));
+        assert_eq!(
+            handles,
+            vec![Some("rh-a".into()), None, Some("rh-b2".into())]
+        );
+        assert_eq!(kept, vec!["rh-c".to_string()]);
+    }
+
+    #[test]
+    fn replace_handle_swaps_a_kept_handle() {
+        let mut handles = vec![Some("rh-a".to_string())];
+        let mut kept = vec!["rh-c".to_string(), "rh-d".to_string()];
+        assert!(super::replace_handle(
+            &mut handles,
+            &mut kept,
+            "rh-d",
+            "rh-d2"
+        ));
+        assert_eq!(kept, vec!["rh-c".to_string(), "rh-d2".to_string()]);
+        assert_eq!(handles, vec![Some("rh-a".to_string())]);
+    }
+
+    #[test]
+    fn replace_handle_reports_an_unknown_handle() {
+        let mut handles = vec![Some("rh-a".to_string())];
+        let mut kept = vec!["rh-c".to_string()];
+        assert!(!super::replace_handle(
+            &mut handles,
+            &mut kept,
+            "rh-x",
+            "rh-y"
+        ));
+        assert_eq!(handles, vec![Some("rh-a".to_string())]);
+        assert_eq!(kept, vec!["rh-c".to_string()]);
     }
 }

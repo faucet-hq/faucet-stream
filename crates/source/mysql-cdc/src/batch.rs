@@ -42,12 +42,11 @@ pub(crate) struct PageBuilder {
     /// When each prepared XA transaction was seen.
     prepared_at: BTreeMap<XaId, Instant>,
     /// Rows of transactions committed while an XA transaction was undecided,
-    /// in commit order. Only the newest bookmark is kept: nothing is emitted
-    /// at an intermediate one, so metadata stays O(1) however many (possibly
-    /// empty) transactions commit behind the XA transaction.
+    /// in commit order. No bookmark is kept for them: they are released with
+    /// the deciding event's bookmark, which follows every held commit in the
+    /// binlog, so metadata stays O(1) however many (possibly empty)
+    /// transactions commit behind the XA transaction.
     held_rows: Vec<Value>,
-    /// The bookmark of the newest transaction held behind an XA transaction.
-    held_bookmark: Option<Bookmark>,
     max_records: Option<usize>,
     /// Set when holding a transaction would exceed `max_records`.
     error: Option<String>,
@@ -66,7 +65,6 @@ impl PageBuilder {
             prepared: BTreeMap::new(),
             prepared_at: BTreeMap::new(),
             held_rows: Vec::new(),
-            held_bookmark: None,
             max_records,
             error: None,
         }
@@ -110,19 +108,18 @@ impl PageBuilder {
         now: Instant,
     ) -> Vec<ReadyPage> {
         if !self.prepared.is_empty() {
-            self.hold(rows, bookmark);
+            self.hold(rows);
             return Vec::new();
         }
         self.add(rows, bookmark, now)
     }
 
     /// Hold a transaction's rows behind the undecided XA transaction(s).
-    fn hold(&mut self, rows: Vec<Value>, bookmark: Bookmark) {
+    fn hold(&mut self, rows: Vec<Value>) {
         if let Err(e) = self.check_capacity(rows.len()) {
             self.error.get_or_insert(e);
         }
         self.held_rows.extend(rows);
-        self.held_bookmark = Some(bookmark);
     }
 
     /// Rows currently held behind an undecided XA transaction.
@@ -199,7 +196,7 @@ impl PageBuilder {
             Vec::new()
         };
         if !self.prepared.is_empty() {
-            self.hold(rows, bookmark);
+            self.hold(rows);
             return (known, Vec::new());
         }
         // Every undecided XA transaction is decided: release the held commits
@@ -208,7 +205,6 @@ impl PageBuilder {
         // transaction whose outcome was still unknown (R31).
         let mut release = std::mem::take(&mut self.held_rows);
         release.extend(rows);
-        self.held_bookmark = None;
         (known, self.add_atomic(release, bookmark, now))
     }
 

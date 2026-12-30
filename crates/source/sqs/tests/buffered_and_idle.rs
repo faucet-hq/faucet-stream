@@ -121,6 +121,52 @@ async fn buffered_fetch_deletes_after_all_pages_are_collected() {
     );
 }
 
+/// With no lease renewal a message's visibility lapses during a long buffered
+/// read and SQS hands it out again with a new receipt handle. The read returns
+/// it once and deletes it with the newest handle (the only one SQS honours).
+#[tokio::test]
+async fn a_message_received_again_is_returned_once_and_deleted_with_its_newest_handle() {
+    let server = MockServer::start().await;
+    mount_receive(&server, received(&["a", "b"]), 1).await;
+    let again = ResponseTemplate::new(200)
+        .insert_header("content-type", "application/x-amz-json-1.0")
+        .set_body_json(json!({ "Messages": [{
+            "MessageId": "m-a",
+            "ReceiptHandle": "rh-a-again",
+            "Body": r#"{"id":"a"}"#,
+            "MD5OfBody": "x",
+        }]}));
+    mount_receive(&server, again, 1).await;
+    mount_receive(
+        &server,
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "application/x-amz-json-1.0")
+            .set_body_json(json!({})),
+        100,
+    )
+    .await;
+    mount_delete(&server).await;
+    let source = SqsSource::new(config(&server, "q")).await.unwrap();
+    let records = source.fetch_all().await.unwrap();
+    assert_eq!(records, vec![json!({"id": "a"}), json!({"id": "b"})]);
+    let bodies: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.headers
+                .get("x-amz-target")
+                .is_some_and(|v| v.to_str().unwrap_or("") == DELETE)
+        })
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    let all = bodies.join("\n");
+    assert!(all.contains("rh-a-again"), "newest handle deleted: {all}");
+    assert!(all.contains("rh-b"), "{all}");
+    assert!(!all.contains("\"rh-a\""), "stale handle not sent: {all}");
+}
+
 #[tokio::test]
 async fn a_fifo_buffered_fetch_is_refused() {
     let server = MockServer::start().await;
