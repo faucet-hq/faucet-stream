@@ -558,9 +558,8 @@ fn check_default_base_within(
     rec: &crate::serve::history::RunRecord,
     grace: std::time::Duration,
 ) -> Result<(), ServeError> {
-    static FIRST_MISMATCH: std::sync::LazyLock<
-        dashmap::DashMap<String, std::time::Instant>,
-    > = std::sync::LazyLock::new(dashmap::DashMap::new);
+    static FIRST_MISMATCH: std::sync::LazyLock<dashmap::DashMap<String, std::time::Instant>> =
+        std::sync::LazyLock::new(dashmap::DashMap::new);
     let Some(admitted) = rec.default_base_digest.as_deref() else {
         return Ok(());
     };

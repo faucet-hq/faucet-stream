@@ -634,3 +634,59 @@ async fn a_degraded_single_server_admits_nothing() {
     assert!(ready["degraded"]["since"].is_string(), "{ready}");
     assert!(ready["degraded"].get("journal").is_none(), "{ready}");
 }
+
+/// #1168 R410 / R409: `/readyz` is 503 while the policy seed is pending (a
+/// status-only load balancer must not route work to a server that refuses it),
+/// and a run list with counts is answered from one store, also while degraded.
+#[cfg(feature = "policy")]
+#[tokio::test]
+async fn readiness_waits_for_the_policy_seed_and_list_counts_come_from_one_store() {
+    let (fb, mode) = flaky();
+    let history: Arc<dyn RunHistory> = Arc::new(fb);
+    let cfg = config();
+    let state = ServerState::new(
+        &cfg,
+        None,
+        CancellationToken::new(),
+        history.clone(),
+        LogHub::new(),
+        None,
+        TriggersHandle::from_compiled(&[]),
+    );
+    let app = build_router(state.clone(), &cfg, &Default::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+    let client = reqwest::Client::new();
+    let get = |path: &'static str| {
+        let (client, base) = (client.clone(), base.clone());
+        async move {
+            let r = client.get(format!("{base}{path}")).send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap_or_default())
+        }
+    };
+    assert_eq!(get("/readyz").await.0, 200);
+    state.set_policy_seed_pending(true);
+    let (code, body) = get("/readyz").await;
+    assert_eq!(code, 503, "{body}");
+    assert!(body.contains("\"policy_seed\":\"pending\""), "{body}");
+    state.set_policy_seed_pending(false);
+    assert_eq!(get("/readyz").await.0, 200);
+
+    history.upsert(&run("r1")).await.unwrap();
+    let (code, body) = get("/v1/runs?counts=true").await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("\"counts\""), "{body}");
+    // Degraded: both the page and the counts come from the in-memory store.
+    mode.store(UNREACHABLE, Ordering::SeqCst);
+    history.upsert(&run("r2")).await.unwrap();
+    let (code, body) = get("/v1/runs?counts=true").await;
+    assert_eq!(code, 200, "{body}");
+    assert!(body.contains("\"counts\""), "{body}");
+}
