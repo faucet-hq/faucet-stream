@@ -892,6 +892,18 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_outcome_poisons_the_accumulator_path() {
+        let s = sink();
+        assert!(s.check_poison().is_ok());
+        s.poison(&FaucetError::Sink("boom".into()));
+        // Recorded once: a second report does not replace the first.
+        s.poison(&FaucetError::Sink("again".into()));
+        let e = s.check_poison().unwrap_err().to_string();
+        assert!(e.contains("boom") && !e.contains("again"), "{e}");
+        assert!(e.contains("outcome is unknown"), "{e}");
+    }
+
+    #[test]
     fn quote_table_quotes_each_segment() {
         assert_eq!(quote_table("events"), "\"events\"");
         assert_eq!(quote_table("analytics.events"), "\"analytics\".\"events\"");

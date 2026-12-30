@@ -221,8 +221,13 @@ async fn elasticsearch_sink_and_source_keep_the_corpus() {
         .step_by(2)
         .collect();
     assert_eq!(docs.len(), sent.len());
-    let mut page =
-        br#"{"_scroll_id":"s","hits":{"total":{"value":1,"relation":"eq"},"hits":["#.to_vec();
+    // The fake search reports the real count: the source now refuses a scroll
+    // that ends with a different number of hits than the search counted (R80).
+    let mut page = format!(
+        r#"{{"_scroll_id":"s","hits":{{"total":{{"value":{},"relation":"eq"}},"hits":["#,
+        sent.len()
+    )
+    .into_bytes();
     for (i, doc) in docs.iter().enumerate() {
         if i > 0 {
             page.push(b',');

@@ -291,3 +291,16 @@ fn offset_values_for_zone_less_columns_become_utc_wall_time() {
         std::borrow::Cow::Borrowed(_)
     ));
 }
+
+#[tokio::test]
+async fn an_unknown_outcome_poisons_the_accumulator_path() {
+    let s = sink(insert_config()).await;
+    let d = s.inner.driver();
+    assert!(d.check_poison().is_ok());
+    d.poison(&faucet_core::FaucetError::Sink("boom".into()));
+    // Recorded once: a second report does not replace the first.
+    d.poison(&faucet_core::FaucetError::Sink("again".into()));
+    let e = d.check_poison().unwrap_err().to_string();
+    assert!(e.contains("boom") && !e.contains("again"), "{e}");
+    assert!(e.contains("outcome is unknown"), "{e}");
+}

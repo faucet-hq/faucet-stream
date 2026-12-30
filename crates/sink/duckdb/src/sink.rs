@@ -774,11 +774,24 @@ impl DuckdbDriver {
         let mut task = tokio::task::spawn_blocking(move || {
             write_all_blocking(&conn, &config, &owned, &worker_state)
         });
+        // The worker's result, kept as soon as the task completes: the call
+        // wrapper can still report a timeout or cancel for a call whose task
+        // finished at that very moment, and a completed JoinHandle must never be
+        // polled again.
+        let finished: Arc<std::sync::Mutex<Option<Result<usize, FaucetError>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let finished_in = Arc::clone(&finished);
         let called = calls
             .call_once("write", async {
-                (&mut task)
+                let result = (&mut task)
                     .await
-                    .map_err(|e| FaucetError::Sink(format!("duckdb write task panicked: {e}")))?
+                    .map_err(|e| FaucetError::Sink(format!("duckdb write task panicked: {e}")))?;
+                let reported = match &result {
+                    Ok(n) => Ok(*n),
+                    Err(e) => Err(FaucetError::Sink(e.to_string())),
+                };
+                *finished_in.lock().unwrap_or_else(|p| p.into_inner()) = Some(reported);
+                result
             })
             .await;
         let n = match called {
@@ -803,6 +816,19 @@ impl DuckdbDriver {
                     tracing::warn!("duckdb write abandoned before commit");
                     metrics::counter!("faucet_duckdb_writes_abandoned_total").increment(1);
                     return Err(e);
+                }
+                // The task already finished: its own result is the truth (a page
+                // that landed is never reported as a timeout).
+                let done = finished.lock().unwrap_or_else(|p| p.into_inner()).take();
+                if let Some(result) = done {
+                    return result.map(|n| {
+                        tracing::info!(
+                            table = %self.config.table_name,
+                            rows = n,
+                            "DuckDB write complete"
+                        );
+                        n
+                    });
                 }
                 // The worker is committing: report what actually happened, so a
                 // timeout is never shown for a page that landed.

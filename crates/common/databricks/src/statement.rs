@@ -669,9 +669,13 @@ impl StatementClient {
             return Ok(done);
         }
         Err(self.side.error(format!(
-            "databricks: statement {id} did not finish within {}s (cancel requested; last known \
+            "databricks: statement {id} did not finish within {} (cancel requested; last known \
              state {})",
-            limit.as_secs(),
+            if limit.as_secs() == 0 {
+                format!("{}ms", limit.as_millis())
+            } else {
+                format!("{}s", limit.as_secs())
+            },
             if state.is_empty() {
                 "unknown"
             } else {

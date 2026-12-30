@@ -38,7 +38,7 @@ pub struct ScanBookmark {
     /// Segment index → cursor.
     #[serde(default)]
     pub segments: BTreeMap<u32, SegmentCursor>,
-    /// Fingerprint of the request the cursors belong to ([`request_fingerprint`]).
+    /// Fingerprint of the request the cursors belong to (`request_fingerprint`).
     /// A cursor only means something for the request that produced it: after the
     /// filter, index, key condition, projection or direction changes, resuming
     /// at it would skip rows. Absent on a bookmark written before it existed.

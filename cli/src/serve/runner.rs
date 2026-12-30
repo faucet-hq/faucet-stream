@@ -2929,7 +2929,7 @@ impl PendingFinalize {
                 shard_id,
                 claim,
             } => Some(LeaseKey {
-                key: format!("{run_id}::{shard_id}"),
+                key: crate::serve::registry::shard_key(run_id, shard_id),
                 claim: Some(claim.clone()),
             }),
         }

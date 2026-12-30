@@ -163,12 +163,23 @@ async fn a_transactional_id_prefix_isolates_commit_tokens() {
         cfg
     };
 
+    // A pre-prefix, pre-qualification release left its token under the bare
+    // scope; this release keys by destination, so the record is seeded directly.
     let legacy = KafkaSink::new(with_prefix(None, false)).await.unwrap();
-    legacy
-        .write_batch_idempotent(&[json!({"id": 1})], scope, &format_token(3))
-        .await
+    legacy.last_committed_token(scope).await.unwrap(); // creates the side-topic
+    let seed: rdkafka::producer::FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
         .unwrap();
-    legacy.flush().await.unwrap();
+    seed.send(
+        rdkafka::producer::FutureRecord::<str, str>::to("__faucet_commit_token")
+            .key(scope)
+            .payload(&format_token(3)),
+        Duration::from_secs(10),
+    )
+    .await
+    .map_err(|(e, _)| e)
+    .unwrap();
 
     let staging = KafkaSink::new(with_prefix(Some("staging"), false))
         .await

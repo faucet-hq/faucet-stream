@@ -5769,7 +5769,7 @@ macro_rules! impl_sql_history {
                         let key = if shard_id.is_empty() {
                             run_id.clone()
                         } else {
-                            format!("{run_id}::{shard_id}")
+                            crate::serve::registry::shard_key(&run_id, &shard_id)
                         };
                         let live: &[&str] = if shard_id.is_empty() {
                             &["pending", "queued", "running"]
@@ -6381,7 +6381,7 @@ macro_rules! impl_sql_history {
                     let shard_id: String = row.try_get("shard_id").map_err(backend)?;
                     let claim: String = row.try_get("claim").map_err(backend)?;
                     held.push(HeldClaim {
-                        key: format!("{run_id}::{shard_id}"),
+                        key: crate::serve::registry::shard_key(&run_id, &shard_id),
                         claim: ClaimToken::from_stored(claim),
                     });
                 }

@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 /// the parent run's key (which is the bare run id) lets `cancel_run_shards` fire
 /// all of a run's shard tokens via a `{run_id}::` prefix scan without colliding
 /// with the run's own token.
-fn shard_key(run_id: &str, shard_id: &str) -> String {
+pub(crate) fn shard_key(run_id: &str, shard_id: &str) -> String {
     format!("{run_id}::{shard_id}")
 }
 

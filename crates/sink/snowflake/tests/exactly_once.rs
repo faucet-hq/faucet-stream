@@ -101,7 +101,14 @@ async fn write_batch_idempotent_sends_one_atomic_multi_statement_transaction() {
     assert_eq!(tx["parameters"]["MULTI_STATEMENT_COUNT"], "6");
 
     assert!(tx.get("bindings").is_none(), "body: {tx}");
-    assert!(!tx_sql.contains('?'), "sql: {tx_sql}");
+    // No bind placeholder: the only `?` is the one inside the destination URI
+    // (`...?table=events`) of the qualified watermark key, in a string literal.
+    // The key joins scope and destination with U+001F, which neither a state
+    // key nor a URI can contain, so the split is unambiguous.
+    assert!(
+        !tx_sql.replace(&token_key(&sink), "").contains('?'),
+        "sql: {tx_sql}"
+    );
     assert!(
         tx_sql.contains(r#"PARSE_JSON('[{"id":0,"name":"row"},{"id":1,"name":"row"}]')"#),
         "sql: {tx_sql}"

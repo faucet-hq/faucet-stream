@@ -126,9 +126,11 @@ async fn a_legacy_watermark_one_page_ahead_is_adopted_for_a_static_destination()
     let (flag, result, qualified) = run(&config(&db, "events"), &db, Some(5), 4).await;
     assert!(flag);
     result.expect("the crash-window watermark is adopted, not refused");
-    // Adopted at 5, then the run's page committed at 6.
+    // Adopted at 5: that page was already committed in the crash window, so the
+    // run skips its own page 5 instead of writing it twice and the watermark
+    // stays at 5 (the old expectation of 6 asserted a duplicate write).
     let q = qualified.expect("qualified watermark");
-    assert_eq!(faucet_core::idempotency::parse_token(&q), Some(6));
+    assert_eq!(faucet_core::idempotency::parse_token(&q), Some(5));
 }
 
 #[tokio::test]

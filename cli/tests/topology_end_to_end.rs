@@ -2018,7 +2018,7 @@ async fn topology_destination_static_follows_the_config() {
     let csv = orders_csv(dir.path());
     let build = |sink_path: String, params: &str| {
         let text = format!(
-            "version: 1\nname: t\n{params}pipeline:\n  sources:\n    orders: {{ type: csv, config: {{ path: {csv} }} }}\n  sinks:\n    out: {{ type: jsonl, config: {{ path: {sink_path} }} }}\n  nodes:\n    src: {{ kind: source, ref: orders }}\n    w: {{ kind: sink, ref: out }}\n  edges:\n    - {{ from: src, to: w }}\n",
+            "version: 1\nname: t\n{params}pipeline:\n  sources:\n    orders: {{ type: csv, config: {{ path: {csv} }} }}\n  sinks:\n    out: {{ type: jsonl, config: {{ path: \"{sink_path}\" }} }}\n  nodes:\n    src: {{ kind: source, ref: orders }}\n    w: {{ kind: sink, ref: out }}\n  edges:\n    - {{ from: src, to: w }}\n",
             csv = csv.display()
         );
         faucet_cli::config::PipelineConfig::from_text(&text, Path::new("t.yaml")).unwrap()
