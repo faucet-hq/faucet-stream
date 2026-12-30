@@ -49,3 +49,4 @@ faucet_logs_writer_control_timeouts_total: a rare event (a control message, op=e
 faucet_logs_spool_end_dropped_total: a rare event (more than 1,024 deferred log-spool run ends waited on a stalled writer and the oldest was dropped, #1168); the run logs a WARN each time
 faucet_logs_unreadable_ack_accepted_total: a gateway whose OTLP/HTTP acknowledgments cannot be decoded and that the exporter has learned to accept (#1168); a WARN is logged once when it learns, nothing to trend
 faucet_serve_run_log_writer_register_failures_total: a rare event (the run-log writer watermark could not be registered at run start because the history was slow or down, #1168); the run falls back to registering at its first line and logs a WARN
+faucet_profile_state_conflicts_total: a rare event (a lost compare-and-put while folding a run into the profiling baseline, retried up to 8 times, #1168); a hot key shows as a steady rate, nothing to trend

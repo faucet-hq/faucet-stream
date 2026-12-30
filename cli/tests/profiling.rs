@@ -518,3 +518,55 @@ async fn each_run_profile_is_recorded_on_the_sink_dataset() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].run_id, profile.latest.run_id);
 }
+
+/// A reset removes the baseline; a late writer that read the baseline before
+/// the reset cannot restore it (R167). Two `FileStateStore` instances over one
+/// directory stand in for two processes: the file store's compare-and-put is
+/// atomic across them.
+#[tokio::test]
+async fn reset_then_late_writer_does_not_restore_old_baseline() {
+    use faucet_core::{FileStateStore, Profiler, ProfilingSpec};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let writer_store: Arc<dyn StateStore> = Arc::new(FileStateStore::new(dir.path()));
+    let reset_store: Arc<dyn StateStore> = Arc::new(FileStateStore::new(dir.path()));
+    let spec = ProfilingSpec::default();
+    let profile = || {
+        let mut p = Profiler::new(ProfilingSpec::default());
+        p.observe_page(&[serde_json::json!({"a": 1})]);
+        p.finish()
+    };
+    let key = profiling_state_key("p::r");
+    // Two earlier runs form the baseline.
+    for id in ["old1", "old2"] {
+        faucet_cli::profiling::evaluate_post_run(
+            &spec,
+            Some(&writer_store),
+            "p::r",
+            "p",
+            "r",
+            id,
+            profile(),
+            chrono::Utc::now(),
+        )
+        .await;
+    }
+    // The reset (another process) deletes it.
+    reset_store.delete(&key).await.unwrap();
+    // A run that finishes afterwards lands on the empty history.
+    let o = faucet_cli::profiling::evaluate_post_run(
+        &spec,
+        Some(&writer_store),
+        "p::r",
+        "p",
+        "r",
+        "new",
+        profile(),
+        chrono::Utc::now(),
+    )
+    .await;
+    assert!(o.persisted);
+    let history = ProfileHistory::from_value(reset_store.get(&key).await.unwrap().unwrap());
+    let ids: Vec<&str> = history.runs.iter().map(|r| r.run_id.as_str()).collect();
+    assert_eq!(ids, vec!["new"], "the old baseline stays gone");
+}

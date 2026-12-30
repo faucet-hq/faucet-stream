@@ -97,6 +97,7 @@ pub fn evaluate_late_success(spec: &SlaSpec, prior: &SlaState, now_unix: i64) ->
 fn staleness(spec: &SlaSpec, prior: &SlaState, now_unix: i64) -> Vec<SlaViolation> {
     match (spec.max_staleness_secs, prior.last_success_unix) {
         (Some(max_secs), Some(last)) => {
+            let last = super::state::effective_last_success(last, now_unix);
             let since_secs = now_unix.saturating_sub(last).max(0) as u64;
             if since_secs > max_secs {
                 vec![SlaViolation::Staleness {
