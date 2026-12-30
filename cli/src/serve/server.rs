@@ -2951,11 +2951,23 @@ mod tests {
             double.repaired.store(repaired, Ordering::SeqCst);
             double.fail_repair.store(fail, Ordering::SeqCst);
             lease_upkeep_pass(state.clone(), Duration::from_secs(5)).await;
-            assert_eq!(
-                double.repair_calls.load(Ordering::SeqCst),
-                1,
-                "the repair pass ran once (fail={fail})"
-            );
+            let first = double.repair_calls.load(Ordering::SeqCst);
+            if fail {
+                // The history wrapper retries a transient failure before it
+                // trips to its in-memory store, so a failing pass may call the
+                // backend more than once. The pass still returns: a failed
+                // repair does not stop the rest of the upkeep.
+                assert!(first >= 1, "the repair pass ran (fail={fail}): {first}");
+            } else {
+                assert_eq!(first, 1, "the repair pass ran once (fail={fail})");
+                // Every tick repairs again.
+                lease_upkeep_pass(state.clone(), Duration::from_secs(5)).await;
+                assert_eq!(
+                    double.repair_calls.load(Ordering::SeqCst),
+                    2,
+                    "the next tick ran the repair again"
+                );
+            }
         }
     }
 

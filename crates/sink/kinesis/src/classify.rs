@@ -100,13 +100,24 @@ pub(crate) fn classify_put_error(
 /// True when the error chain proves the connection was never established: an
 /// `io::Error` of kind `ConnectionRefused`, `HostUnreachable`,
 /// `NetworkUnreachable` or `AddrNotAvailable`, or the resolver's own
-/// [`ResolveDnsError`]. `UnexpectedEof`, `BrokenPipe`, `ConnectionReset`,
-/// `ConnectionAborted`, timeouts and TLS errors are deliberately **not**
-/// matched: they can follow a written body.
+/// [`ResolveDnsError`], or a connect error of the SDK's pooled HTTP client
+/// (name resolution, TCP connect or the TLS handshake failed before any
+/// request byte was written). `UnexpectedEof`, `BrokenPipe`,
+/// `ConnectionReset`, `ConnectionAborted`, timeouts and TLS errors on an
+/// established connection are deliberately **not** matched: they can follow a
+/// written body.
 pub(crate) fn is_connect_phase(err: &(dyn StdError + 'static)) -> bool {
     let mut current: Option<&(dyn StdError + 'static)> = Some(err);
     while let Some(e) = current {
         if e.downcast_ref::<ResolveDnsError>().is_some() {
+            return true;
+        }
+        // The SDK's HTTP client reports a failure to establish the
+        // connection (name resolution, TCP connect, TLS handshake) as a
+        // connect error of its pooled client: no request byte was written.
+        if e.downcast_ref::<hyper_util::client::legacy::Error>()
+            .is_some_and(hyper_util::client::legacy::Error::is_connect)
+        {
             return true;
         }
         match e.downcast_ref::<std::io::Error>() {
