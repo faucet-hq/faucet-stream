@@ -451,14 +451,39 @@ impl RemoteBackend {
         format!("{}{}/", self.base, self.template.commit_ledger_dir_name())
     }
 
-    /// Download `key` into a private scratch file and read it as text.
+    /// Move `from` to `to`. A move whose answer was lost (a copy that landed
+    /// and a delete that did not report, or another finisher's move) leaves
+    /// the source gone and the destination present: that is a finished move.
+    async fn rename_or_accept_moved(&self, from: &str, to: &str) -> Result<(), FaucetError> {
+        match self.client.rename(from, to).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if !self.client.exists(from).await.unwrap_or(true)
+                    && self.client.exists(to).await.unwrap_or(false)
+                {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    /// List the direct children of the swap prefix `prefix` as names.
     async fn list_staged(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
         let mut names = Vec::new();
         for key in self.client.list(prefix).await? {
             match key.strip_prefix(prefix) {
                 Some("") => {}
                 Some(name) if !name.contains('/') => names.push(name.to_owned()),
-                _ => {
+                // Something else under the swap prefix (a console-made
+                // "folder" with children) is not staged output: leave it, so
+                // an operator's stray object never blocks recovery.
+                Some(_) => tracing::warn!(
+                    key = %self.client.describe(&key),
+                    "remote file sink: ignoring a nested object in the overwrite swap area"
+                ),
+                None => {
                     return Err(FaucetError::Sink(
                         "remote file sink: invalid entry in overwrite swap area".into(),
                     ));
@@ -671,8 +696,7 @@ impl StorageBackend for RemoteBackend {
         name: &str,
     ) -> Result<(), FaucetError> {
         let from = format!("{}{name}", self.run_prefix(run));
-        self.client
-            .rename(&from, &self.key(Area::Destination, name))
+        self.rename_or_accept_moved(&from, &self.key(Area::Destination, name))
             .await
     }
 
@@ -721,12 +745,11 @@ impl StorageBackend for RemoteBackend {
     }
 
     async fn promote(&self, name: &str) -> Result<(), FaucetError> {
-        self.client
-            .rename(
-                &self.key(Area::Swap, name),
-                &self.key(Area::Destination, name),
-            )
-            .await
+        self.rename_or_accept_moved(
+            &self.key(Area::Swap, name),
+            &self.key(Area::Destination, name),
+        )
+        .await
     }
 
     fn part_size(&self) -> Option<usize> {

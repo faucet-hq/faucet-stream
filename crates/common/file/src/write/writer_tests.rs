@@ -1120,6 +1120,22 @@ async fn a_ledger_at_the_marker_sequence_without_a_receipt_is_a_finished_commit(
 }
 
 #[tokio::test]
+async fn a_nested_object_in_the_swap_area_does_not_block_the_run() {
+    let mem = Arc::new(Mem::default());
+    let w = overwrite_remote(&mem);
+    w.begin_overwrite().await.unwrap();
+    let tag = w.template().swap_dir_name();
+    mem.objects
+        .lock()
+        .unwrap()
+        .insert(format!("pre/d/{tag}/folder/child"), b"x".to_vec());
+    w.write_rows(&rows(2)).await.unwrap();
+    w.flush().await.unwrap();
+    w.commit_overwrite().await.unwrap();
+    assert_eq!(output_keys(&mem).len(), 2 + 1);
+}
+
+#[tokio::test]
 async fn a_scratch_file_beside_a_marker_does_not_block_recovery() {
     let mem = Arc::new(Mem::default());
     partial_commit(&mem).await;

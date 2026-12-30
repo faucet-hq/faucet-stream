@@ -1857,7 +1857,7 @@ async fn run_expanded_unredacted(
         }
     }
 
-    finish_handoffs(&captured, &mut outcomes, remaining.is_empty()).await;
+    finish_handoffs(&captured, &mut outcomes, remaining.is_empty(), &children_of).await;
     Ok(RunSummary {
         invocations: outcomes,
     })
@@ -1932,13 +1932,44 @@ fn check_handoff_modes(
     Ok(())
 }
 
-async fn finish_handoffs(captured: &Captures, outcomes: &mut [InvocationOutcome], complete: bool) {
+/// Every row below `row` in the parent/child tree.
+fn descendants_of(row: &str, children_of: &HashMap<String, Vec<String>>) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let mut stack = vec![row.to_string()];
+    while let Some(next) = stack.pop() {
+        for child in children_of.get(&next).into_iter().flatten() {
+            if found.insert(child.clone()) {
+                stack.push(child.clone());
+            }
+        }
+    }
+    found
+}
+
+async fn finish_handoffs(
+    captured: &Captures,
+    outcomes: &mut [InvocationOutcome],
+    complete: bool,
+    children_of: &HashMap<String, Vec<String>>,
+) {
     let mut pending = std::mem::take(&mut *captured.pending.lock().await);
-    let mut settled = complete && outcomes.iter().all(|outcome| outcome.error.is_none());
+    // A store failure while settling one parent stops settling the rest.
+    let mut store_ok = true;
     while let Some(handoff) = pending.pop() {
+        // A parent's bookmark settles when its own invocation and the rows
+        // below it succeeded; an unrelated row's failure (`on_error: continue`)
+        // must not hold it back, or the parent is re-read and its journal
+        // grows on every run.
+        let below = descendants_of(&handoff.row, children_of);
+        let subtree_ok = outcomes.iter().all(|outcome| {
+            outcome.error.is_none()
+                || !(below.contains(&outcome.row_id)
+                    || (outcome.row_id == handoff.row
+                        && outcome.parent_record_key == handoff.parent_key))
+        });
         let result = if handoff.lost().is_cancelled() {
             Err(crate::pipeline_state::markers::RunMarkers::lease_lost_error(&handoff.row))
-        } else if settled && !captured.cancel.is_cancelled() {
+        } else if complete && store_ok && subtree_ok && !captured.cancel.is_cancelled() {
             handoff
                 .settle(&captured.cancel)
                 .await
@@ -1947,7 +1978,7 @@ async fn finish_handoffs(captured: &Captures, outcomes: &mut [InvocationOutcome]
             Ok(())
         };
         if let Err(error) = result {
-            settled = false;
+            store_ok = false;
             if let Some(outcome) = outcomes.iter_mut().find(|outcome| {
                 outcome.row_id == handoff.row && outcome.parent_record_key == handoff.parent_key
             }) {
@@ -7534,6 +7565,22 @@ matrix:
 
     /// A bookmark a scheme-2 run left under a number parent key's untyped key
     /// is adopted by its typed key on the first scheme-3 run.
+    #[test]
+    fn descendants_cover_the_whole_subtree_and_nothing_else() {
+        let children_of: HashMap<String, Vec<String>> = HashMap::from([
+            ("p".into(), vec!["c1".into(), "c2".into()]),
+            ("c1".into(), vec!["g".into()]),
+            ("other".into(), vec!["x".into()]),
+        ]);
+        let below = descendants_of("p", &children_of);
+        assert_eq!(
+            below,
+            HashSet::from(["c1".to_string(), "c2".to_string(), "g".to_string()])
+        );
+        assert!(descendants_of("g", &children_of).is_empty());
+        assert!(!below.contains("x") && !below.contains("other"));
+    }
+
     #[tokio::test]
     async fn a_number_parent_keys_scheme_2_bookmark_is_adopted() {
         use faucet_core::StateStore as _;

@@ -855,13 +855,18 @@ async fn select_directory_files<
         let kind = entry.metadata.file_type();
         let regular = if kind.is_symlink() || !has_file_type(&entry.metadata) {
             let target = stat(entry.path.clone()).await?;
-            if !has_file_type(&target) {
-                return Err(FaucetError::Source(format!(
-                    "SFTP directory scan: file type unavailable after STAT for '{}'",
-                    entry.path
-                )));
+            if has_file_type(&target) {
+                target.file_type().is_file()
+            } else {
+                // A server that omits the type everywhere: neither skip the
+                // entry (silent loss) nor refuse the whole directory. Reading
+                // it either works or fails by name, loudly.
+                tracing::warn!(
+                    path = %entry.path,
+                    "SFTP directory scan: the server reports no file type; reading the entry as a file"
+                );
+                true
             }
-            target.file_type().is_file()
         } else {
             kind.is_file()
         };

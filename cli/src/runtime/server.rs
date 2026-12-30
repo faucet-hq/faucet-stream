@@ -549,12 +549,19 @@ pub(crate) fn dynamic_rows_digest(loaded: &LoadedSubmission) -> Result<Option<St
 }
 
 fn check_dynamic_rows(loaded: &LoadedSubmission, admitted: Option<&str>) -> Result<(), ServeError> {
+    // A run admitted without a digest was enqueued by a replica from before
+    // the digest existed (a rolling upgrade): there is nothing to compare
+    // with. A current replica records a digest whenever the config has
+    // generated rows, so this cannot hide a config that changed since admission.
+    let Some(admitted) = admitted else {
+        return Ok(());
+    };
     let current = dynamic_rows_digest(loaded)?;
-    if current.as_deref() == admitted {
+    if current.as_deref() == Some(admitted) {
         return Ok(());
     }
     Err(ServeError::Unprocessable {
-        message: "generated row selection differs from the admitted run or was never recorded; submit a new run".into(),
+        message: "generated row selection differs from the admitted run; submit a new run".into(),
         details: None,
     })
 }
@@ -2422,7 +2429,8 @@ matrix:
         let digest = dynamic_rows_digest(&loaded).unwrap().unwrap();
         loaded.nodes.reverse();
         assert!(check_dynamic_rows(&loaded, Some(&digest)).is_ok());
-        assert!(check_dynamic_rows(&loaded, None).is_err());
+        // A run a pre-digest replica enqueued has nothing to compare with.
+        assert!(check_dynamic_rows(&loaded, None).is_ok());
         loaded.nodes[0].id = "new-dataset".into();
         assert!(check_dynamic_rows(&loaded, Some(&digest)).is_err());
         loaded.nodes.pop();

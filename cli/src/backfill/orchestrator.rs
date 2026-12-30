@@ -96,6 +96,36 @@ impl BackfillRange {
     }
 }
 
+/// `config` without the values that rotate independently of what is read and
+/// written: rotating a password or token must not make a saved backfill
+/// unfindable for `--resume`. Routing (hosts, tables, paths, queries) stays.
+fn without_credentials(config: &serde_json::Value) -> serde_json::Value {
+    const SECRETISH: [&str; 7] = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "credential",
+        "api_key",
+        "private_key",
+    ];
+    match config {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .filter(|(key, _)| {
+                    let key = key.to_ascii_lowercase();
+                    !SECRETISH.iter().any(|word| key.contains(word))
+                })
+                .map(|(key, value)| (key.clone(), without_credentials(value)))
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(without_credentials).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 fn progress_descriptor(range: &BackfillRange, root: &ExpandedNode) -> CliResult<String> {
     let working_directory = serde_json::to_value(std::env::current_dir()?).map_err(|_| {
         CliError::Config("the backfill working directory is not valid UTF-8".into())
@@ -105,10 +135,10 @@ fn progress_descriptor(range: &BackfillRange, root: &ExpandedNode) -> CliResult<
         "row": root.id,
         "range": range.identity(),
         "source_kind": root.source.kind,
-        "source_config": root.source.config,
+        "source_config": without_credentials(&root.source.config),
         "sink_ref": root.sink_ref,
         "sink_kind": root.sink.kind,
-        "sink_config": root.sink.config,
+        "sink_config": without_credentials(&root.sink.config),
     });
     let canonical = faucet_core::util::canonical_json(&identity);
     let digest = faucet_core::idempotency::scope_key(&canonical, 0);
@@ -929,6 +959,25 @@ async fn run_one_unit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn credentials_do_not_change_a_backfill_identity() {
+        let a = serde_json::json!({
+            "host": "db", "table": "t",
+            "auth": { "type": "bearer", "config": { "token": "one" } },
+            "list": [{ "password": "x", "name": "n" }],
+        });
+        let mut b = a.clone();
+        b["auth"]["config"]["token"] = "two".into();
+        b["list"][0]["password"] = "y".into();
+        assert_eq!(without_credentials(&a), without_credentials(&b));
+        let mut c = a.clone();
+        c["table"] = "other".into();
+        assert_ne!(without_credentials(&a), without_credentials(&c));
+        assert_eq!(
+            without_credentials(&serde_json::json!(3)),
+            serde_json::json!(3)
+        );
+    }
 
     /// A change-stream double with its own multi-table hooks (#731).
     #[tokio::test]

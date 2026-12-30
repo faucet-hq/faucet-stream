@@ -1316,7 +1316,7 @@ fn apply_stage_to_records(
         }
         #[cfg(feature = "transform-explode")]
         CompiledStage::Explode(e) => {
-            let limit = records.len().max(crate::MAX_BATCH_SIZE);
+            let limit = explode_limit(records.len());
             let mut out = Vec::new();
             for record in records {
                 out.extend(e.apply_with_limit(record, out.len(), limit)?);
@@ -1339,6 +1339,18 @@ fn apply_stage_to_records(
     }
 }
 
+/// The most records one explode stage may produce from a page of `input`
+/// records: 10,000 per input record, never below [`crate::MAX_BATCH_SIZE`] (one
+/// record may fan out that far) and never above sixteen times it. A tighter
+/// bound refused ordinary pages (a thousand orders of a few thousand lines
+/// each); the ceiling still stops a runaway amplification from exhausting memory.
+#[cfg(feature = "transform-explode")]
+fn explode_limit(input: usize) -> usize {
+    input
+        .saturating_mul(10_000)
+        .clamp(crate::MAX_BATCH_SIZE, 16 * crate::MAX_BATCH_SIZE)
+}
+
 fn fan_out(
     records: Vec<Value>,
     mut each: impl FnMut(Value) -> Result<Vec<Value>, FaucetError>,
@@ -1352,6 +1364,20 @@ fn fan_out(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "transform-explode")]
+    #[test]
+    fn the_explode_limit_scales_with_the_page_and_is_capped() {
+        use crate::MAX_BATCH_SIZE;
+        assert_eq!(explode_limit(0), MAX_BATCH_SIZE);
+        assert_eq!(explode_limit(1), MAX_BATCH_SIZE);
+        assert_eq!(
+            explode_limit(1000),
+            10_000_000,
+            "1000 records of 2000 lines fit"
+        );
+        assert_eq!(explode_limit(usize::MAX), 16 * MAX_BATCH_SIZE);
+    }
+
     #[cfg(feature = "transform-filter")]
     #[test]
     fn json_eq_compares_two_non_integers_by_value() {

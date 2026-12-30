@@ -216,19 +216,40 @@ fn sanitize_row_id(name: &str) -> String {
     }
 }
 
+/// Assign each dataset a row id: its state key, and `${id}` in sink path
+/// templates, so it depends only on the dataset's own name, never on listing
+/// order, on which other datasets exist, or on a patch that may change between
+/// runs (#862 L-040).
+///
+/// A dataset whose name is already a valid, unreserved row id keeps it (the
+/// plain ids earlier releases assigned); any other gets its sanitized name plus
+/// a `-<hash>` of its full name. Only datasets listed under one identical name
+/// also hash their config patch. Two entries that still land on one id are
+/// refused rather than silently renumbered, because a renumbered row would
+/// move to another dataset's bookmark.
 pub(crate) fn unique_row_ids(datasets: &[DatasetDescriptor]) -> CliResult<Vec<String>> {
-    let mut seen = std::collections::HashSet::new();
+    use std::collections::{HashMap, HashSet};
+    let mut name_count: HashMap<&str, usize> = HashMap::new();
+    for d in datasets {
+        *name_count.entry(d.name.as_str()).or_default() += 1;
+    }
+    let mut seen: HashSet<String> = HashSet::new();
     datasets
         .iter()
-        .map(|dataset| {
-            let material = faucet_core::util::canonical_json(&json!([
-                dataset.name,
-                dataset.kind,
-                dataset.config_patch,
-                dataset.sink_patch,
-            ]));
-            let base = sanitize_row_id(&dataset.name);
-            let id = format!("{base}-{:016x}", fnv1a(&material));
+        .map(|d| {
+            let base = sanitize_row_id(&d.name);
+            let duplicate = name_count[d.name.as_str()] > 1;
+            let reserved = crate::expand::RESERVED_IDS.contains(&base.as_str());
+            let id = if d.name == base && !reserved && !duplicate {
+                base
+            } else {
+                let mut material = d.name.clone();
+                if duplicate {
+                    material.push('\0');
+                    material.push_str(&d.config_patch.to_string());
+                }
+                format!("{base}-{:08x}", fnv1a(&material) as u32)
+            };
             if !seen.insert(id.clone()) {
                 return Err(CliError::Config(format!(
                     "discovery returned duplicate row identity '{id}'"
@@ -237,6 +258,61 @@ pub(crate) fn unique_row_ids(datasets: &[DatasetDescriptor]) -> CliResult<Vec<St
             Ok(id)
         })
         .collect()
+}
+
+/// The ids earlier releases assigned each dataset, for the ones whose id
+/// differs now, so their bookmarks are adopted (`legacy_state_ids`): the plain
+/// sanitized name releases before #862 L-040 used (kept unless another dataset
+/// shared it), and the `<name>-<16 hex>` digest of name, kind and both patches
+/// the Batch 2 build briefly used. An id two datasets would claim is dropped:
+/// adopting it could hand one dataset another's bookmark.
+pub(crate) fn legacy_row_ids(datasets: &[DatasetDescriptor]) -> CliResult<Vec<Vec<String>>> {
+    use std::collections::{HashMap, HashSet};
+    let current = unique_row_ids(datasets)?;
+    let current_set: HashSet<&str> = current.iter().map(String::as_str).collect();
+    let mut base_count: HashMap<String, usize> = HashMap::new();
+    let mut name_count: HashMap<&str, usize> = HashMap::new();
+    for d in datasets {
+        *base_count.entry(sanitize_row_id(&d.name)).or_default() += 1;
+        *name_count.entry(d.name.as_str()).or_default() += 1;
+    }
+    let candidates: Vec<Vec<String>> = datasets
+        .iter()
+        .zip(&current)
+        .map(|(d, now)| {
+            let base = sanitize_row_id(&d.name);
+            let reserved = crate::expand::RESERVED_IDS.contains(&base.as_str())
+                || d.name.chars().all(|c| !c.is_ascii_alphanumeric());
+            let exact = d.name == base && name_count[d.name.as_str()] == 1;
+            let mut out = Vec::new();
+            if !reserved && (base_count[&base] == 1 || exact) {
+                out.push(base.clone());
+            }
+            let material = faucet_core::util::canonical_json(&json!([
+                d.name,
+                d.kind,
+                d.config_patch,
+                d.sink_patch,
+            ]));
+            out.push(format!("{base}-{:016x}", fnv1a(&material)));
+            out.retain(|id| id != now && !current_set.contains(id.as_str()));
+            out.dedup();
+            out
+        })
+        .collect();
+    let mut claims: HashMap<&str, usize> = HashMap::new();
+    for id in candidates.iter().flatten() {
+        *claims.entry(id.as_str()).or_default() += 1;
+    }
+    Ok(candidates
+        .iter()
+        .map(|ids| {
+            ids.iter()
+                .filter(|id| claims[id.as_str()] == 1)
+                .cloned()
+                .collect()
+        })
+        .collect())
 }
 
 fn fnv1a(s: &str) -> u64 {
@@ -405,6 +481,7 @@ fn render_discovered_config(
         .map_err(|e| CliError::Internal(format!("yaml render: {e}")))?;
 
     let row_ids = unique_row_ids(datasets)?;
+    let legacy_ids = legacy_row_ids(datasets)?;
     let shared_sink = shared_sink_spec(&root, sink_template);
     let destinations: Vec<Option<String>> = datasets
         .iter()
@@ -444,6 +521,9 @@ fn render_discovered_config(
         }
         let mut row =
             json!({ "id": id, "source": { "config": inert_directives(d.config_patch.clone()) } });
+        if !legacy_ids[i].is_empty() {
+            row["legacy_state_ids"] = json!(legacy_ids[i]);
+        }
         // Cost hint for `execution.schedule: lpt` (#644). Discovery is the one
         // place that knows both halves, so it is where the estimate belongs —
         // the executor just ranks by it.
@@ -757,12 +837,15 @@ mod tests {
         assert_eq!(sanitize_row_id("...."), "dataset");
         let ids = unique_row_ids(&[ds("public.orders", "table", json!({}))]).unwrap();
         assert!(ids[0].starts_with("public_orders-"), "{ids:?}");
-        let plain = unique_row_ids(&[ds("orders", "table", json!({}))]).unwrap();
-        assert!(plain[0].starts_with("orders-"));
+        assert_eq!(
+            unique_row_ids(&[ds("orders", "table", json!({}))]).unwrap(),
+            vec!["orders"]
+        );
     }
 
     /// #862 L-040: a dataset's id depends on it alone, so a newly discovered
-    /// dataset that sanitizes alike never renames an existing row.
+    /// dataset that sanitizes alike never renames an existing row; the ids an
+    /// earlier build used are reported so their state can be moved.
     #[test]
     fn a_new_look_alike_dataset_leaves_existing_ids_alone() {
         let before = [ds("public.orders", "table", json!({"q": 1}))];
@@ -774,6 +857,29 @@ mod tests {
             unique_row_ids(&before).unwrap()[0],
             unique_row_ids(&after).unwrap()[0]
         );
+        let legacy = legacy_row_ids(&before).unwrap();
+        assert_eq!(legacy[0][0], "public_orders");
+        assert_eq!(
+            legacy[0].len(),
+            2,
+            "the plain id and the digest id: {legacy:?}"
+        );
+        assert!(legacy[0][1].starts_with("public_orders-") && legacy[0][1].len() == 30);
+        assert!(
+            legacy_row_ids(&[ds("orders", "table", json!({}))]).unwrap()[0]
+                .iter()
+                .all(|id| id.starts_with("orders-")),
+            "a plain id is not its own legacy id"
+        );
+        // Another dataset sanitizing alike makes the plain id ambiguous: nobody
+        // claims it.
+        assert!(
+            legacy_row_ids(&after)
+                .unwrap()
+                .iter()
+                .flatten()
+                .all(|id| id != "public_orders")
+        );
         let rendered = render_discovered_config(
             "version: 1\nname: d\npipeline:\n  source: { type: sqlite, config: { path: x.db } }\n  sink: { type: stdout, config: {} }\n",
             "default",
@@ -782,7 +888,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !rendered.contains("legacy_state_ids") && rendered.contains("public_orders-"),
+            rendered.contains("legacy_state_ids") && rendered.contains("public_orders"),
             "{rendered}"
         );
     }
@@ -805,7 +911,7 @@ mod tests {
         let mut back = unique_row_ids(&reversed).unwrap();
         back.reverse();
         assert_eq!(ids, back, "order must not change any id");
-        assert!(ids[2].starts_with("a_b-"));
+        assert_eq!(ids[2], "a_b");
         assert!(
             ids[0].starts_with("a_b-") && ids[1].starts_with("a_b-"),
             "{ids:?}"
@@ -813,13 +919,12 @@ mod tests {
         assert_ne!(ids[0], ids[1]);
         assert!(ids[3].starts_with("window-"), "{ids:?}");
         assert!(ids[4].starts_with("dataset-"), "{ids:?}");
-        assert!(ids[5].starts_with("x-2-"));
+        assert_eq!(ids[5], "x-2");
         let first = ds("t", "table", json!({"p": 1}));
         let second = ds("t", "table", json!({"p": 2}));
-        let alone = unique_row_ids(std::slice::from_ref(&first)).unwrap();
         let together = unique_row_ids(&[first.clone(), second]).unwrap();
-        assert_eq!(alone[0], together[0]);
         assert_ne!(together[0], together[1]);
+        // Fully identical entries cannot be told apart: refused, not renumbered.
         assert!(unique_row_ids(&[first.clone(), first]).is_err());
     }
 
@@ -902,8 +1007,14 @@ pipeline:
         let cfg = crate::config::parse_with_extension(&doc, "yaml").unwrap();
         let nodes = crate::expand::expand(&cfg).unwrap();
         assert_eq!(nodes.len(), 2);
-        assert_eq!(nodes[0].id, "public_orders-29f039f4f1893018");
-        assert!(nodes[0].legacy_state_ids.is_empty());
+        assert_eq!(nodes[0].id, "public_orders-1f58f903");
+        assert_eq!(
+            nodes[0].legacy_state_ids,
+            vec![
+                "public_orders".to_string(),
+                "public_orders-29f039f4f1893018".to_string()
+            ]
+        );
         assert_eq!(
             nodes[0].source.config["query"], "SELECT * FROM \"public\".\"orders\"",
             "row patch deep-merged over the connection config"
@@ -916,11 +1027,11 @@ pipeline:
         // other, so each row writes its own file.
         assert_eq!(
             nodes[0].sink.config["path"],
-            "./out.public_orders-29f039f4f1893018.jsonl"
+            "./out.public_orders-1f58f903.jsonl"
         );
         assert_eq!(
             nodes[1].sink.config["path"],
-            "./out.sales_leads-976ada4471a4defa.jsonl"
+            "./out.sales_leads-befd6242.jsonl"
         );
     }
 
@@ -944,14 +1055,8 @@ pipeline:
         let doc = render_discovered_config(raw, "default", Some("lake"), &datasets).unwrap();
         let cfg = crate::config::parse_with_extension(&doc, "yaml").unwrap();
         let nodes = crate::expand::expand(&cfg).unwrap();
-        assert_eq!(
-            nodes[0].sink.config["path"],
-            "part-{part}.orders-86088339dfdf9db2.parquet"
-        );
-        assert_eq!(
-            nodes[1].sink.config["path"],
-            "part-{part}.leads-8bac485e3218cfce.parquet"
-        );
+        assert_eq!(nodes[0].sink.config["path"], "part-{part}.orders.parquet");
+        assert_eq!(nodes[1].sink.config["path"], "part-{part}.leads.parquet");
         assert_eq!(nodes[1].sink.config["bucket"], "b");
     }
 

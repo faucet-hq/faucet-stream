@@ -745,7 +745,15 @@ fn coerce_partition_value(raw: &str, dt: &DataType) -> Value {
         return Value::Null;
     }
     if raw == HIVE_MARKER {
-        return Value::String(raw.to_string());
+        // A string column may legitimately hold this text, so it stays. For
+        // any other type it cannot be a value of the column: it is the Hive
+        // layout's NULL, and a string would fail the typed column's assembly.
+        return match dt {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                Value::String(raw.to_string())
+            }
+            _ => Value::Null,
+        };
     }
     match dt {
         DataType::Boolean => match raw {
@@ -1152,6 +1160,19 @@ mod tests {
             assert_eq!(
                 coerce_partition_value(HIVE_MARKER, &data_type),
                 json!(HIVE_MARKER)
+            );
+        }
+        for data_type in [
+            DataType::Int32,
+            DataType::Date32,
+            DataType::Boolean,
+            DataType::Decimal128(10, 2),
+            DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
+        ] {
+            assert_eq!(
+                coerce_partition_value(HIVE_MARKER, &data_type),
+                Value::Null,
+                "{data_type:?}"
             );
         }
         assert_eq!(

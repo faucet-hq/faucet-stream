@@ -76,9 +76,21 @@ impl PostgresStateStore {
             faucet_core::libpq::connect_options("postgres state store", connection_url, |e| {
                 FaucetError::State(format!("PostgreSQL state-store connection failed: {e}"))
             })?;
+        // Set after connecting, not as a startup parameter: a connection
+        // pooler (PgBouncer before 1.20, or without
+        // `ignore_startup_parameters = options`) refuses unknown startup
+        // options and would fail the connection outright.
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
-            .connect_with(opts.options([("statement_timeout", STATEMENT_TIMEOUT_MS)]))
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query(&format!("SET statement_timeout = {STATEMENT_TIMEOUT_MS}"))
+                        .execute(conn)
+                        .await
+                        .map(|_| ())
+                })
+            })
+            .connect_with(opts)
             .await
             .map_err(|e| {
                 FaucetError::State(format!("PostgreSQL state-store connection failed: {e}"))

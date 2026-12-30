@@ -267,7 +267,13 @@ pub(crate) async fn refuse_pending(
 ) -> CliResult<()> {
     let index_key = state::index_key(scope);
     let prefix = faucet_core::StateKey::from_rendered(&index_key).children_prefix();
-    let mut keys: std::collections::BTreeSet<_> = store.list(&prefix).await?.into_iter().collect();
+    // A store that cannot enumerate its keys (a plugin's) is checked through
+    // the run index alone rather than failing every run of the scope.
+    let mut keys: std::collections::BTreeSet<_> = if store.supports_list() {
+        store.list(&prefix).await?.into_iter().collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let index = read_index(store, &index_key).await?;
     keys.extend(
         index
@@ -531,7 +537,31 @@ async fn rollback_with_sink(
                 store.put(&marker_k, &marker_value(&pending)?).await?;
             }
             check_lease(store.as_ref(), &marker.state_key, lease).await?;
-            sink.rollback_run(&marker.run_id, &opts).await?
+            match sink.rollback_run(&marker.run_id, &opts).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    // A failed undo may still have changed the destination
+                    // (auto-committing DDL, a commit whose acknowledgement was
+                    // lost), so the pending record stays unless a re-read
+                    // shows the run is still all there: only then a retry that
+                    // finds nothing cannot be this attempt's doing, and the
+                    // scope's runs need not be fenced off until the retry.
+                    if !inputs.dry_run && earlier.is_none() {
+                        let probe = RollbackOptions {
+                            dry_run: true,
+                            ..opts.clone()
+                        };
+                        let untouched = matches!(
+                            sink.rollback_run(&marker.run_id, &probe).await,
+                            Ok(o) if !nothing_undone(&o)
+                        );
+                        if untouched {
+                            store.put(&marker_k, &marker_value(&marker)?).await?;
+                        }
+                    }
+                    return Err(e.into());
+                }
+            }
         }
     };
     check_lease(store.as_ref(), &marker.state_key, lease).await?;
@@ -1008,9 +1038,11 @@ mod tests {
         assert_eq!(store.get("p::row").await.unwrap(), Some(json!({"seen": 1})));
     }
 
-    /// A failed undo keeps its admission fence until a retry settles it.
+    /// An undo that failed with the run still all in the destination drops
+    /// the pending record: a later retry that finds nothing is not taken for
+    /// this attempt's commit, and the scope's runs are not fenced off.
     #[tokio::test]
-    async fn an_undo_that_reports_an_error_retains_its_pending_record() {
+    async fn an_undo_that_left_the_run_in_place_drops_the_pending_record() {
         let store: Arc<dyn StateStore> = Arc::new(faucet_core::MemoryStateStore::new());
         let sink = FlakyUndo {
             commits: false,
@@ -1028,7 +1060,7 @@ mod tests {
         rollback_with_sink(&node, store.clone(), marker, &inputs, None, &sink)
             .await
             .expect_err("the undo failed");
-        assert!(stored_marker(store.as_ref()).await.undo.is_some());
+        assert!(stored_marker(store.as_ref()).await.undo.is_none());
     }
 
     #[tokio::test]

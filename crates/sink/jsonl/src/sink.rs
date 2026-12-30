@@ -184,10 +184,16 @@ impl JsonlDriver {
             })?;
         }
         if append && self.writes_plain_lines() {
+            // Only bytes this sink instance wrote itself (a re-open after its
+            // own failed write) are provably a torn write of ours; in a file
+            // an earlier run or another tool left, nothing is cut unless it
+            // is provably a torn JSON Lines record (see `repair_foreign_tail`).
             let trimmed = if self.config.pretty {
-                trim_partial_pretty_record(&self.config.path).await
-            } else {
+                trim_partial_pretty_record(&self.config.path, opened_before).await
+            } else if opened_before {
                 trim_partial_line(&self.config.path).await
+            } else {
+                repair_foreign_tail(&self.config.path).await
             };
             trimmed.map_err(|e| {
                 format!(
@@ -292,8 +298,12 @@ async fn refuse_sealed_file(
 /// Cut a torn last record of pretty-printed output, where one record spans
 /// several lines: keep everything through the last line that ends a
 /// top-level value (a complete line starting at column 0 that does not open
-/// an object or array).
-async fn trim_partial_pretty_record(path: &std::path::Path) -> std::io::Result<()> {
+/// an object or array). `own_write`: this sink wrote the file in this run; if
+/// not, a cut that would empty the file is not made.
+async fn trim_partial_pretty_record(
+    path: &std::path::Path,
+    own_write: bool,
+) -> std::io::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let mut file = match OpenOptions::new().read(true).write(true).open(path).await {
         Ok(f) => f,
@@ -318,6 +328,11 @@ async fn trim_partial_pretty_record(path: &std::path::Path) -> std::io::Result<(
         tail.splice(0..0, chunk[..n].iter().copied());
         tail_start = start;
     };
+    // In a file this run did not write, never empty it: with no complete
+    // record before the cut there is nothing to show the file is ours.
+    if keep == 0 && !own_write {
+        return Ok(());
+    }
     if keep < len {
         tracing::warn!(
             path = %path.display(),
@@ -349,6 +364,83 @@ fn last_value_end(buf: &[u8], at_file_start: bool) -> Option<usize> {
             return None;
         }
         end = line_start - 1;
+    }
+}
+
+/// The most an unterminated last record may span before it is treated as
+/// something other than a torn record of ours.
+const MAX_TORN_RECORD: u64 = 8 * 1024 * 1024;
+
+/// Add the newline a file lacks at its end, so the next record starts on a
+/// line of its own. Nothing already in the file is changed.
+async fn terminate_last_line(path: &std::path::Path) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+    let mut file = match OpenOptions::new().read(true).append(true).open(path).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata().await?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let mut last = [0u8; 1];
+    file.seek(std::io::SeekFrom::Start(len - 1)).await?;
+    file.read_exact(&mut last).await?;
+    if last[0] != b'\n' {
+        file.write_all(b"\n").await?;
+        file.sync_all().await?;
+    }
+    Ok(())
+}
+
+/// Make a file an earlier run or another tool left ready to append to.
+///
+/// An unterminated last line is cut only when it is provably a torn record of
+/// a JSON Lines file: it is not a complete JSON value, it is small, and the line
+/// before it is one. In every other case (a one-line file, a hand-made file
+/// whose last record lacks its newline, anything that is not JSON Lines) the
+/// bytes stay and the line is terminated, so nothing of the file is deleted.
+async fn repair_foreign_tail(path: &std::path::Path) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = match OpenOptions::new().read(true).write(true).open(path).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata().await?.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let mut last = [0u8; 1];
+    file.seek(std::io::SeekFrom::Start(len - 1)).await?;
+    file.read_exact(&mut last).await?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    let window = len.min(MAX_TORN_RECORD * 2 + 1);
+    let mut buf = vec![0u8; window as usize];
+    file.seek(std::io::SeekFrom::Start(len - window)).await?;
+    file.read_exact(&mut buf).await?;
+    drop(file);
+    let tail_start = buf.iter().rposition(|b| *b == b'\n').map(|i| i + 1);
+    let provably_torn = tail_start.is_some_and(|start| {
+        let tail = &buf[start..];
+        let before = &buf[..start - 1];
+        let previous = before
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map(|i| &before[i + 1..])
+            .or((window == len).then_some(before));
+        tail.len() as u64 <= MAX_TORN_RECORD
+            && serde_json::from_slice::<serde::de::IgnoredAny>(tail).is_err()
+            && previous
+                .is_some_and(|line| serde_json::from_slice::<serde::de::IgnoredAny>(line).is_ok())
+    });
+    if provably_torn {
+        trim_partial_line(path).await
+    } else {
+        terminate_last_line(path).await
     }
 }
 
@@ -674,6 +766,43 @@ mod tests {
         std::fs::write(&long, &torn).unwrap();
         trim_partial_line(&long).await.unwrap();
         assert_eq!(std::fs::read(&long).unwrap().len(), 0);
+
+        // The same torn line in a file this run did not start (a one-line
+        // file, a hand-made file whose last record has no newline, anything
+        // that is not JSON Lines) is kept and terminated, never deleted.
+        for (before, after) in [
+            ("{\"id\":1}", "{\"id\":1}\n"),
+            ("{\"id\":1}\n{\"id\":2}", "{\"id\":1}\n{\"id\":2}\n"),
+            ("{\"id\":2,\"na", "{\"id\":2,\"na\n"),
+            ("a,b\n1,\"x", "a,b\n1,\"x\n"),
+            ("{\"id\":1}\n{\"id\":2,\"na", "{\"id\":1}\n"),
+            ("{\"id\":1}\n", "{\"id\":1}\n"),
+        ] {
+            let p = dir.path().join("foreign.jsonl");
+            std::fs::write(&p, before).unwrap();
+            repair_foreign_tail(&p).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), after, "{before:?}");
+        }
+        repair_foreign_tail(&dir.path().join("missing.jsonl"))
+            .await
+            .unwrap();
+        terminate_last_line(&dir.path().join("missing.jsonl"))
+            .await
+            .unwrap();
+        let empty = dir.path().join("empty.jsonl");
+        std::fs::write(&empty, "").unwrap();
+        repair_foreign_tail(&empty).await.unwrap();
+        assert_eq!(std::fs::read(&empty).unwrap().len(), 0);
+        let one = dir.path().join("one.jsonl");
+        std::fs::write(&one, "{\"id\":1}").unwrap();
+        let sink = JsonlSink::new(JsonlSinkConfig::new(&one).append(true));
+        sink.write_batch(&[json!({"id": 2})]).await.unwrap();
+        sink.flush().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&one).unwrap(),
+            "{\"id\":1}\n{\"id\":2}\n",
+            "a single-line file is never emptied"
+        );
         trim_partial_line(&dir.path().join("missing.jsonl"))
             .await
             .unwrap();
@@ -695,9 +824,9 @@ mod tests {
         );
         let whole = dir.path().join("whole.jsonl");
         std::fs::write(&whole, "[]\n").unwrap();
-        trim_partial_pretty_record(&whole).await.unwrap();
+        trim_partial_pretty_record(&whole, false).await.unwrap();
         assert_eq!(std::fs::read_to_string(&whole).unwrap(), "[]\n");
-        trim_partial_pretty_record(&dir.path().join("missing.jsonl"))
+        trim_partial_pretty_record(&dir.path().join("missing.jsonl"), false)
             .await
             .unwrap();
     }
@@ -710,7 +839,7 @@ mod tests {
         let path = dir.path().join("big.jsonl");
         let torn_body = format!("{{\n  \"blob\": \"{}\",\n", "y".repeat(30_000));
         std::fs::write(&path, format!("{{\n  \"id\": 1\n}}\n{torn_body}")).unwrap();
-        trim_partial_pretty_record(&path).await.unwrap();
+        trim_partial_pretty_record(&path, false).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "{\n  \"id\": 1\n}\n"
@@ -718,8 +847,18 @@ mod tests {
 
         let only_torn = dir.path().join("torn.jsonl");
         std::fs::write(&only_torn, &torn_body).unwrap();
-        trim_partial_pretty_record(&only_torn).await.unwrap();
-        assert_eq!(std::fs::read(&only_torn).unwrap().len(), 0);
+        trim_partial_pretty_record(&only_torn, false).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&only_torn).unwrap(),
+            torn_body,
+            "a file with no whole record before the cut is not emptied"
+        );
+        trim_partial_pretty_record(&only_torn, true).await.unwrap();
+        assert_eq!(
+            std::fs::read(&only_torn).unwrap().len(),
+            0,
+            "this run's own torn write is cut"
+        );
     }
 
     #[test]

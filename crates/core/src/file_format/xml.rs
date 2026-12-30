@@ -120,8 +120,7 @@ pub fn encode(
     record_element: &str,
 ) -> Result<Vec<u8>, FaucetError> {
     for (what, name) in [("root", root_element), ("record", record_element)] {
-        let mut chars = name.chars();
-        if !chars.next().is_some_and(name_start) || !chars.all(name_char) {
+        if !legal_element_name(name) {
             return Err(FaucetError::Sink(format!(
                 "xml: the {what} element name `{name}` is not a legal XML element name"
             )));
@@ -197,6 +196,20 @@ fn write_value(
 
 fn is_xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
+}
+
+/// A legal element name for the root or record element: an XML name, or one
+/// prefix and a local name (`m:row`, which [`decode`] reads back by its local
+/// name) each of which is one.
+fn legal_element_name(name: &str) -> bool {
+    let part = |part: &str| {
+        let mut chars = part.chars();
+        chars.next().is_some_and(name_start) && chars.all(name_char)
+    };
+    match name.split_once(':') {
+        Some((prefix, local)) => part(prefix) && part(local),
+        None => part(name),
+    }
 }
 
 fn name_start(c: char) -> bool {
@@ -465,9 +478,10 @@ fn parse(
                 if let Some((obj, text)) = frame {
                     if depth == 1 && selector.is_some() {
                         root_matches = selector == Some(name.as_str());
+                        // Attributes alone (`<rows count="0"/>`) are an empty
+                        // export, not data the selector failed to find.
                         root_nonempty = Some(
                             root_has_children
-                                || !obj.is_empty()
                                 || !text.trim_matches([' ', '\t', '\r', '\n']).is_empty(),
                         );
                     } else {
@@ -729,7 +743,6 @@ mod tests {
         for xml in [
             "<rows><summary>empty export</summary></rows>",
             "<rows><summary/><totals/></rows>",
-            "<rows count='0'/>",
             "<rows>text</rows>",
             "<rows>&#160;</rows>",
         ] {
@@ -737,7 +750,7 @@ mod tests {
             assert!(matches!(err, FaucetError::Source(_)));
             assert!(err.to_string().contains("no <row> descendants"), "{err}");
         }
-        for xml in ["<rows/>", "<rows> \r\n\t </rows>"] {
+        for xml in ["<rows/>", "<rows> \r\n\t </rows>", "<rows count='0'/>"] {
             assert!(
                 decode(xml.as_bytes(), "row")
                     .expect("empty root")
@@ -915,6 +928,20 @@ mod tests {
         let s = String::from_utf8(bytes).unwrap();
         assert!(s.contains("<a_b_c>1</a_b_c>"), "{s}");
         assert!(s.contains("<_x>2</_x>"), "{s}");
+    }
+
+    #[test]
+    fn a_prefixed_root_or_record_name_is_written_and_read_back() {
+        let bytes = encode(&[json!({"id": 1})], "m:rows", "m:row").unwrap();
+        assert_eq!(
+            String::from_utf8(bytes.clone()).unwrap(),
+            "<m:rows><m:row><id>1</id></m:row></m:rows>"
+        );
+        assert_eq!(decode(&bytes, "row").unwrap(), [json!({"id": "1"})]);
+        for bad in ["a:b:c", ":a", "a:", "1a", "a b", ""] {
+            assert!(encode(&[], bad, "row").is_err(), "{bad:?}");
+            assert!(encode(&[], "rows", bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
