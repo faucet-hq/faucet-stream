@@ -1776,3 +1776,51 @@ fn conformance_kind_selects_one_postgres_scorecard_and_badge() {
         );
     }
 }
+
+/// A run that fails ends its OpenLineage run with FAIL and the error text.
+#[test]
+#[cfg(feature = "lineage")]
+fn a_failed_run_emits_a_fail_lineage_event() {
+    let dir = TempDir::new().unwrap();
+    let events = dir.path().join("lineage.jsonl");
+    let cfg = dir.path().join("p.yaml");
+    fs::write(
+        &cfg,
+        format!(
+            r#"version: 1
+name: lineage_fail
+lineage:
+  namespace: ns
+  transport: {{ type: file, config: {{ path: {ev} }} }}
+pipeline:
+  source: {{ type: csv, config: {{ path: {missing} }} }}
+  sink: {{ type: jsonl, config: {{ path: {out} }} }}
+"#,
+            ev = events.display(),
+            missing = dir.path().join("absent.csv").display(),
+            out = dir.path().join("o.jsonl").display(),
+        ),
+    )
+    .unwrap();
+    Command::cargo_bin("faucet")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["run", "--no-env-file"])
+        .arg(&cfg)
+        .assert()
+        .failure();
+    let kinds: Vec<String> = fs::read_to_string(&events)
+        .expect("the lineage file was written")
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v["eventType"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        kinds.first().map(String::as_str),
+        Some("START"),
+        "{kinds:?}"
+    );
+    assert_eq!(kinds.last().map(String::as_str), Some("FAIL"), "{kinds:?}");
+}

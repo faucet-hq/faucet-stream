@@ -320,4 +320,21 @@ mod tests {
         );
         assert!(st.note.unwrap().contains("encryption"));
     }
+
+    /// A listing failure that is not "no files yet" (a broken glob here) is an
+    /// unreadable DLQ with a note, never a readable zero.
+    #[test]
+    fn a_broken_location_is_unreadable_not_empty() {
+        let s = spec("jsonl", json!({"path": "/nonexistent/[broken.jsonl"}));
+        let st = backlog(Some(&s), "p", "r");
+        assert!(!st.readable, "{st:?}");
+        assert_eq!(st.count, 0);
+        assert!(
+            st.note
+                .as_deref()
+                .unwrap()
+                .contains("DLQ location unreadable"),
+            "{st:?}"
+        );
+    }
 }

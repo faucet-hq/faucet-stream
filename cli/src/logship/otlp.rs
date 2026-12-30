@@ -1034,6 +1034,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_json_acknowledgment_with_an_unusable_count_is_undecodable() {
+        assert_eq!(
+            parse_ack(
+                b"{\"partialSuccess\":{\"rejectedLogRecords\":\"many\"}}",
+                "application/json"
+            ),
+            Ack::Undecodable
+        );
+        assert_eq!(
+            parse_ack(b"{\"partialSuccess\":{\"rejectedLogRecords\":true}}", ""),
+            Ack::Undecodable
+        );
+        assert_eq!(
+            parse_ack(b"{\"partialSuccess\":{\"rejectedLogRecords\":\"-4\"}}", ""),
+            Ack::Rejected(0),
+            "a negative count is clamped"
+        );
+    }
+
+    #[test]
     fn acknowledgment_bodies_decode_as_empty_protobuf_or_json() {
         assert_eq!(parse_ack(b"", ""), Ack::Empty);
         assert_eq!(parse_ack(b"  \n", ""), Ack::Empty);

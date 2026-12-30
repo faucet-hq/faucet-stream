@@ -170,4 +170,22 @@ mod diagnostic_tests {
         assert!(!out.contains("diagnostic-secret-value"), "{out}");
         assert!(v["timestamp"].as_str().is_some());
     }
+
+    #[test]
+    fn other_levels_use_the_plain_prefix() {
+        assert_eq!(
+            render_diagnostic(LogFormat::Text, "info", "fyi", &[]),
+            "faucet: fyi\n"
+        );
+    }
+
+    #[test]
+    fn reporting_an_error_walks_its_source_chain() {
+        // Both go to stderr; this drives the chain walk and the block print.
+        report(&CliError::ReadConfig {
+            path: "x.yaml".into(),
+            source: std::io::Error::other("disk gone"),
+        });
+        emit_block("warn", "a rendered block\n");
+    }
 }

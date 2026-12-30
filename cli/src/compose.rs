@@ -988,4 +988,45 @@ mod tests {
             CliError::CompositionCycle { .. }
         ));
     }
+
+    #[test]
+    fn dependencies_read_json_documents_and_scan_text_that_does_not_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "base.yaml", "path: a.csv\n");
+        write(dir.path(), "second.yaml", "path: b.csv\n");
+        // A JSON entry: a string `extends`.
+        let one = write(dir.path(), "one.json", r#"{"extends": "base.yaml"}"#);
+        let names = |deps: Vec<PathBuf>| -> Vec<String> {
+            deps.iter()
+                .map(|p| p.strip_prefix(dir.path()).unwrap().display().to_string())
+                .collect()
+        };
+        assert_eq!(names(dependencies(&one)), vec!["one.json", "base.yaml"]);
+        // A JSON entry: an array `extends`, non-strings ignored.
+        let many = write(
+            dir.path(),
+            "many.json",
+            r#"{"extends": ["base.yaml", 3, "second.yaml"]}"#,
+        );
+        assert_eq!(
+            names(dependencies(&many)),
+            vec!["many.json", "base.yaml", "second.yaml"]
+        );
+        // A JSON document with no `extends` names nothing.
+        let none = write(dir.path(), "none.json", r#"{"extends": 7}"#);
+        assert_eq!(names(dependencies(&none)), vec!["none.json"]);
+        // YAML that does not parse falls back to the line scan.
+        let broken = write(
+            dir.path(),
+            "broken.yaml",
+            "extends: base.yaml\nbad: [unclosed\n",
+        );
+        assert_eq!(
+            names(dependencies(&broken)),
+            vec!["broken.yaml", "base.yaml"]
+        );
+        // An unknown extension has no format: scanned as text too.
+        let odd = write(dir.path(), "odd.cfg", "extends: second.yaml\n");
+        assert_eq!(names(dependencies(&odd)), vec!["odd.cfg", "second.yaml"]);
+    }
 }

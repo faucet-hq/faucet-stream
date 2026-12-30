@@ -618,6 +618,32 @@ mod tests {
         assert!(store.get(&key).await.unwrap().is_none());
     }
 
+    /// Resetting nothing is not an error: a missing history reports zero runs
+    /// whether one column or the whole history was asked for, and a column
+    /// reset of a stored history keeps the runs and reports what it cleared.
+    #[tokio::test]
+    async fn resetting_a_missing_history_reports_zero_runs() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let key = profiling_state_key("p::none");
+        assert_eq!(
+            reset_cas(store.as_ref(), &key, Some("a")).await.unwrap(),
+            (0, Some(0))
+        );
+        assert_eq!(
+            reset_cas(store.as_ref(), &key, None).await.unwrap(),
+            (0, None)
+        );
+        store.put(&key, &json!({"runs": []})).await.unwrap();
+        assert_eq!(
+            reset_cas(store.as_ref(), &key, Some("a")).await.unwrap(),
+            (0, Some(0))
+        );
+        assert!(
+            store.get(&key).await.unwrap().is_some(),
+            "the history stays"
+        );
+    }
+
     #[tokio::test]
     async fn a_column_reset_that_cannot_win_returns_an_error() {
         let mut inner = Scripted::new();

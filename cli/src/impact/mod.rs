@@ -2304,4 +2304,319 @@ mod tests {
         assert!(after_normal.delta.removed.is_empty(), "{after_normal:?}");
         assert_eq!(after_normal.severity, Severity::None, "{after_normal:?}");
     }
+
+    // ── #1168 coverage ────────────────────────────────────────────────────
+
+    /// A revisited dataset merges the columns and opacity a later path adds
+    /// into the writer it already lists, instead of listing the writer twice.
+    #[test]
+    fn a_revisited_dataset_merges_into_the_writer_it_already_lists() {
+        let own = plain_edge("s", "a", "w", Some(json!({"x": ["x"], "y": ["y"]})));
+        let edges = vec![
+            own.clone(),
+            plain_edge("a", "t", "direct", Some(json!({"cx": ["x"]}))),
+            plain_edge("a", "m", "mid", Some(json!({"my": ["y"]}))),
+            plain_edge("m", "t", "long", Some(json!({"cy": ["my"]}))),
+            // One writer reading both of t's columns: contributes on t's
+            // first visit and again when the longer path adds `cy`.
+            plain_edge("t", "z", "tail", Some(json!({"zx": ["cx"], "zy": ["cy"]}))),
+        ];
+        let out = walk_downstream(
+            &own,
+            &edges,
+            &HashMap::new(),
+            &removed(&["x", "y"]),
+            false,
+            5,
+        );
+        let z = out.iter().find(|d| d.id == "z").expect("z reached");
+        assert_eq!(z.writers.len(), 1, "{:?}", z.writers);
+        let cols: Vec<&str> = z.writers[0]
+            .columns
+            .iter()
+            .map(|c| c.column.as_str())
+            .collect();
+        assert_eq!(cols, vec!["zx", "zy"]);
+    }
+
+    /// A writer first seen with column lineage turns opaque when a later path
+    /// reaches its source opaquely.
+    #[test]
+    fn a_later_opaque_path_makes_an_already_listed_writer_opaque() {
+        let own = plain_edge("s", "a", "w", Some(json!({"x": ["x"]})));
+        let edges = vec![
+            own.clone(),
+            plain_edge("a", "t", "direct", Some(json!({"cx": ["x"]}))),
+            plain_edge("a", "m", "mid", Some(json!({"mx": ["x"]}))),
+            // No facet: everything past `m -> t` is unknown.
+            plain_edge("m", "t", "blind", None),
+            plain_edge("t", "z", "tail", Some(json!({"zx": ["cx"]}))),
+        ];
+        let out = walk_downstream(&own, &edges, &HashMap::new(), &removed(&["x"]), false, 5);
+        let z = out.iter().find(|d| d.id == "z").expect("z reached");
+        assert!(z.opaque, "{z:?}");
+        assert_eq!(z.writers.len(), 1);
+        assert!(z.writers[0].opaque, "the listed writer is now opaque");
+        assert_eq!(z.severity, Severity::Unknown);
+    }
+
+    #[test]
+    fn the_depth_bound_stops_the_walk() {
+        let own = plain_edge("s", "a", "w", Some(json!({"x": ["x"]})));
+        let edges = vec![
+            own.clone(),
+            plain_edge("a", "b", "p", Some(json!({"x": ["x"]}))),
+            plain_edge("b", "c", "p", Some(json!({"x": ["x"]}))),
+        ];
+        let out = walk_downstream(&own, &edges, &HashMap::new(), &removed(&["x"]), false, 1);
+        assert!(out.iter().any(|d| d.id == "b"));
+        assert!(out.iter().all(|d| d.id != "c"), "{out:?}");
+    }
+
+    /// An evicted-writer entry for a writer that is still listed adds no
+    /// second, opaque virtual edge.
+    #[test]
+    fn an_evicted_entry_for_a_listed_writer_is_not_doubled() {
+        let mut e = plain_edge("a", "t", "pa", Some(json!({"m": ["x"]})));
+        e.writers = vec![writer("pa", Some(json!({"m": ["x"]})))];
+        e.evicted_writers = vec![EvictedWriter {
+            pipeline: "pa".into(),
+            row: "row-0".into(),
+        }];
+        let virtual_edges = writer_edges(std::slice::from_ref(&e));
+        assert_eq!(virtual_edges.len(), 1);
+        assert!(virtual_edges[0].facet.is_some());
+    }
+
+    #[test]
+    fn merging_columns_keeps_the_worse_change_and_unions_the_reads() {
+        let col = |change: ColumnChange, reads: &[&str]| AffectedColumn {
+            column: "c".into(),
+            change,
+            reads: reads.iter().map(|r| r.to_string()).collect(),
+        };
+        let mut into = vec![col(ColumnChange::Added, &["a"])];
+        assert!(merge_columns(
+            &mut into,
+            vec![col(ColumnChange::Removed, &["a", "b"])]
+        ));
+        assert_eq!(into[0].change, ColumnChange::Removed);
+        assert_eq!(into[0].reads, vec!["a", "b"]);
+        // Nothing new: unchanged.
+        assert!(!merge_columns(
+            &mut into,
+            vec![col(ColumnChange::Added, &["b"])]
+        ));
+    }
+
+    #[test]
+    fn render_lists_each_writer_of_a_shared_dataset_and_marks_opaque_ones() {
+        let own = plain_edge("s", "a", "w", Some(json!({"email": ["email"]})));
+        let mut shared = plain_edge("a", "t", "pa", Some(json!({"m1": ["email"]})));
+        shared.writers = vec![
+            writer("pa", Some(json!({"m1": ["email"]}))),
+            writer("pb", Some(json!({"m2": ["email"]}))),
+        ];
+        shared.evicted_writers = vec![EvictedWriter {
+            pipeline: "gone".into(),
+            row: "row-0".into(),
+        }];
+        let affected = walk_downstream(
+            &own,
+            &[own.clone(), shared],
+            &HashMap::new(),
+            &removed(&["email"]),
+            false,
+            5,
+        );
+        let report = ImpactReport {
+            pipeline: "w".into(),
+            row: "row-0".into(),
+            dataset: None,
+            planned_from: PlannedFrom::Lineage,
+            delta: removed(&["email"]),
+            severity: Severity::Breaking,
+            affected,
+            owners: vec![],
+            notes: vec![],
+        };
+        let text = render_human(&report);
+        assert!(text.contains("via pa / row-0\n"), "{text}");
+        assert!(text.contains("via pb / row-0\n"), "{text}");
+        assert!(text.contains("via gone / row-0 (opaque)\n"), "{text}");
+    }
+
+    /// A row whose own writer entry was evicted from its edge is reported
+    /// unknown, with a note saying why.
+    #[tokio::test]
+    async fn a_row_evicted_from_its_edge_is_reported_unknown_with_a_note() {
+        let store = MemoryHistory::new(std::time::Duration::from_secs(60));
+        let big = |pad: usize| Some(json!({ "fields": { "id": ["id"] }, "pad": "p".repeat(pad) }));
+        let cols = || schema(&[("id", "integer")]);
+        for pipeline in ["a", "other"] {
+            store
+                .catalog_record(&update(
+                    pipeline,
+                    "row-0",
+                    "file:///in.csv",
+                    cols(),
+                    "file:///a.jsonl",
+                    cols(),
+                    big(150 * 1024),
+                ))
+                .await
+                .unwrap();
+        }
+        let n = node("");
+        let r = analyze(
+            &store,
+            ImpactInputs {
+                pipeline: "a",
+                node: &n,
+                planned_schema: None,
+                depth: 5,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.contains("keeps facets only for the most recent writers")),
+            "{:?}",
+            r.notes
+        );
+        assert_eq!(r.severity, Severity::Unknown, "{r:?}");
+    }
+
+    fn contract_snapshot(pipeline: &str, row: &str, fields: &[&str]) -> ConfigSnapshot {
+        let mut rows = std::collections::BTreeMap::new();
+        let conn = || crate::serve::history::catalog::ConnectorSnapshot {
+            kind: "jsonl".into(),
+            config: json!({}),
+        };
+        rows.insert(
+            row.to_string(),
+            RowSnapshot {
+                source: conn(),
+                sink: conn(),
+                transforms: vec![],
+                state_key: None,
+                delivery_guarantee: "x".into(),
+                on_error: "stop".into(),
+                dlq: false,
+                contract: Some(json!({
+                    "version": "3",
+                    "fields": fields.iter().map(|f| json!({"name": f, "type": "string"})).collect::<Vec<_>>()
+                })),
+            },
+        );
+        ConfigSnapshot {
+            pipeline: pipeline.into(),
+            recorded_at: Utc::now(),
+            faucet_version: "t".into(),
+            rows,
+        }
+    }
+
+    /// A contract whose declared fields the change does not touch is not
+    /// named; one on an opaque path names every declared field without
+    /// escalating the severity.
+    #[tokio::test]
+    async fn contracts_on_unaffected_or_opaque_paths_are_judged_separately() {
+        let store = seed().await;
+        // B declares only `id` (not touched by the email retype); C sits on
+        // an opaque path and declares `blob`.
+        store
+            .catalog_record_config_snapshot(&contract_snapshot("b", "row-0", &["id"]))
+            .await
+            .unwrap();
+        store
+            .catalog_record_config_snapshot(&contract_snapshot("c", "row-0", &["blob"]))
+            .await
+            .unwrap();
+        let n = node("");
+        let planned = schema(&[
+            ("id", "integer"),
+            ("email", "integer"),
+            ("amount", "integer"),
+        ]);
+        let r = analyze(
+            &store,
+            ImpactInputs {
+                pipeline: "a",
+                node: &n,
+                planned_schema: Some(&planned),
+                depth: 5,
+            },
+        )
+        .await
+        .unwrap();
+        let b = r
+            .affected
+            .iter()
+            .find(|a| a.uri.ends_with("b.jsonl"))
+            .unwrap();
+        assert!(b.contract.is_none(), "{b:?}");
+        let c = r
+            .affected
+            .iter()
+            .find(|a| a.uri.ends_with("c.jsonl"))
+            .unwrap();
+        let hit = c
+            .contract
+            .as_ref()
+            .expect("the opaque path names the contract");
+        assert_eq!(hit.fields, vec!["blob"]);
+        assert_eq!(
+            c.severity,
+            Severity::Unknown,
+            "an opaque path never escalates"
+        );
+    }
+
+    /// Two datasets written by one pipeline read its config snapshot once.
+    #[tokio::test]
+    async fn one_pipelines_snapshot_serves_every_dataset_it_writes() {
+        let store = seed().await;
+        store
+            .catalog_record(&update(
+                "c",
+                "row-1",
+                "file:///b.jsonl",
+                schema(&[("id", "integer"), ("contact", "string")]),
+                "file:///d.jsonl",
+                schema(&[("d1", "string")]),
+                Some(json!({ "fields": { "d1": ["contact"] } })),
+            ))
+            .await
+            .unwrap();
+        store
+            .catalog_record_config_snapshot(&contract_snapshot("c", "row-1", &["d1"]))
+            .await
+            .unwrap();
+        let n = node("");
+        let planned = schema(&[
+            ("id", "integer"),
+            ("email", "integer"),
+            ("amount", "integer"),
+        ]);
+        let r = analyze(
+            &store,
+            ImpactInputs {
+                pipeline: "a",
+                node: &n,
+                planned_schema: Some(&planned),
+                depth: 5,
+            },
+        )
+        .await
+        .unwrap();
+        let d = r
+            .affected
+            .iter()
+            .find(|a| a.uri.ends_with("d.jsonl"))
+            .unwrap();
+        assert_eq!(d.contract.as_ref().unwrap().fields, vec!["d1"]);
+    }
 }

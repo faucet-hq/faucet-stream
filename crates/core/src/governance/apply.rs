@@ -996,4 +996,20 @@ mod tests {
         assert!(kept.is_empty(), "a page without the required EMAIL");
         assert_eq!(env.len(), 1);
     }
+
+    #[test]
+    fn explicit_null_columns_skip_non_objects_and_resolve_case() {
+        let records = vec![
+            json!("not an object"),
+            json!({"Email": null, "name": "x", "other": null}),
+            json!(7),
+        ];
+        let columns = vec!["email".to_string(), "name".to_string()];
+        let got = explicit_null_columns(
+            &records,
+            &columns,
+            crate::columns::ColumnMatching::CaseInsensitive,
+        );
+        assert_eq!(got, ["email".to_string()].into_iter().collect());
+    }
 }

@@ -1092,6 +1092,25 @@ mod tests {
         );
     }
 
+    /// A vanished writer is not a timeout: nothing is deferred, and a retry
+    /// pass gives up at the first end it cannot hand over.
+    #[test]
+    fn a_vanished_writer_defers_nothing() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        drop(rx);
+        let pending = Mutex::new(VecDeque::new());
+        assert!(!end_bounded(&tx, &pending, "gone", 1, soon(50)));
+        assert!(pending.lock().unwrap().is_empty());
+        pending.lock().unwrap().push_back(("a".into(), 1));
+        pending.lock().unwrap().push_back(("b".into(), 1));
+        retry_pending_end(&tx, &pending, soon(50));
+        assert_eq!(
+            pending.lock().unwrap().len(),
+            1,
+            "the first end was taken off the queue and the pass stopped"
+        );
+    }
+
     /// A stalled writer cannot hold finish past its deadline, and the lost
     /// `End` is deferred; once the writer is back the deferred `End` lands and
     /// the run settles in the same process.

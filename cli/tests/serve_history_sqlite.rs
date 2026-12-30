@@ -4353,7 +4353,10 @@ async fn an_edge_over_its_writer_budget_evicts_or_stores_the_facet_opaque() {
     let edge = &full.edges[0];
     assert_eq!(edge.writers_evicted, 1, "{edge:?}");
     assert_eq!(edge.writers.len(), 1);
-    assert_eq!(edge.writers[0].pipeline, "pb", "the writer just updated stays");
+    assert_eq!(
+        edge.writers[0].pipeline, "pb",
+        "the writer just updated stays"
+    );
     assert_eq!(edge.evicted_writers.len(), 1);
     assert_eq!(edge.evicted_writers[0].pipeline, "pa");
 

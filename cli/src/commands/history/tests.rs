@@ -291,3 +291,19 @@ async fn pipeline_identity_is_the_label_then_the_name() {
     let (all, _) = collect_runs(&store, None, None, 10, vec![]).await.unwrap();
     assert_eq!(all.len(), 4);
 }
+
+/// A page that already fills the limit stops the scan with more runs left
+/// unsearched, and says so.
+#[tokio::test]
+async fn a_full_page_stops_the_scan_before_the_end() {
+    let runs: Vec<RunRecord> = (0..5)
+        .map(|i| seeded("demo", "us", &format!("run-{i}"), i))
+        .collect();
+    let store = store_with(runs).await;
+    let (found, scan) = collect_runs_bounded(&store, None, None, 2, vec![], 10)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(!scan.complete, "older runs were not searched");
+    assert_eq!(scan.scanned, 2);
+}

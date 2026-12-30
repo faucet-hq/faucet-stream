@@ -265,3 +265,50 @@ fn the_sample_fixture_and_the_env_file_are_watched() {
     };
     assert_eq!(data_files(&live), vec![dir.path().join(".env")]);
 }
+
+/// The watch loop reruns when a watched config is saved: after the first
+/// save the previous output is the new run's records, and a save that breaks
+/// the config reports the failure and keeps watching.
+#[tokio::test]
+async fn the_watch_loop_reruns_on_a_saved_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("p.yaml");
+    let valid = |n: usize| {
+        format!(
+            "version: 1\n# save {n}\npipeline:\n  source:\n    type: csv\n    config:\n      path: in.csv\n  sink:\n    type: jsonl\n    config:\n      path: out.jsonl\n"
+        )
+    };
+    std::fs::write(&cfg, valid(0)).unwrap();
+    let args = DevArgs {
+        config: cfg.clone(),
+        row: None,
+        sample: None,
+        live: false,
+        limit: 10,
+        once: false,
+        debounce_ms: 50,
+        profile: None,
+    };
+    let writer_cfg = cfg.clone();
+    let writer = tokio::spawn(async move {
+        // Editors save more than once; the loop must catch at least one.
+        for n in 1..=8 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            std::fs::write(&writer_cfg, valid(n)).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        std::fs::write(&writer_cfg, "version: 1\nnot: [closed\n").unwrap();
+    });
+    let mut prev: Vec<Value> = Vec::new();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        watch_loop(args, vec![json!({"a": 1})], &mut prev),
+    )
+    .await;
+    writer.abort();
+    assert!(
+        outcome.is_err(),
+        "the loop only ends on Ctrl-C: {outcome:?}"
+    );
+    assert_eq!(prev, vec![json!({"a": 1})], "the rerun's output is kept");
+}
