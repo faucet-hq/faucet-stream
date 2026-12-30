@@ -4,6 +4,7 @@
 //! tables, retiring dropped ones, and pausing a table whose pipeline keeps
 //! failing instead of stalling the rest.
 
+use crate::auth_catalog::AuthCatalog;
 use crate::config::{ConnectorSpec, PipelineConfig};
 use crate::error::{CliError, CliResult};
 use crate::executor::{RunSummary, build_state_key};
@@ -156,16 +157,19 @@ impl Shared {
         if sink.current_schema().await?.is_some() {
             return Ok(true);
         }
-        // A schemaless destination (a file, an object store) reports no
+        // A sink that reports its schema answers "missing" with `None`; a
+        // read-back would only query a destination that is not there and
+        // fail. A schemaless destination (a file, an object store) reports no
         // schema; where the sink offers a read-back, a first page that holds
-        // rows shows it is populated.
+        // rows shows it is populated. A read-back that fails is read as
+        // "populated" (the safe reading: never replace on a guess).
+        if crate::registry::sink_capabilities(&self.sink_kind, &plan.sink_config).schema_report()
+            == faucet_core::SchemaReport::Reported
+        {
+            return Ok(false);
+        }
         if let Some((kind, config)) = sink.readback_source() {
-            let source = build_source(&kind, config, &self.opts.auth, None).await?;
-            let ctx = HashMap::new();
-            let mut pages = source.stream_pages(&ctx, 1);
-            if let Some(page) = futures::StreamExt::next(&mut pages).await {
-                return Ok(!page?.records.is_empty());
-            }
+            return Ok(readback_populated(&kind, config, &self.opts.auth).await);
         }
         Ok(false)
     }
@@ -355,6 +359,22 @@ fn snapshot_resumes_midway(kind: &str, config: &Value) -> bool {
                 config.get("mode").and_then(Value::as_str),
                 None | Some("scan")
             ))
+}
+
+/// Whether a destination's read-back source returns a row. A failing
+/// read-back counts as populated.
+async fn readback_populated(kind: &str, config: Value, auth: &AuthCatalog) -> bool {
+    let source = match build_source(kind, config, auth, None).await {
+        Ok(s) => s,
+        Err(_) => return true,
+    };
+    let ctx = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 1);
+    match futures::StreamExt::next(&mut pages).await {
+        Some(Ok(page)) => !page.records.is_empty(),
+        Some(Err(_)) => true,
+        None => false,
+    }
 }
 
 /// How many ranges a table's snapshot is read in. A replacing sink replaces
