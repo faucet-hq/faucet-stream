@@ -2614,6 +2614,9 @@ async fn execute_run(
         }
     };
 
+    // Register this instance's log writer before the run can log, so a peer
+    // exporting a newer line of the same run cannot skip an older one (R299).
+    state.log_hub().open_run(&run_id).await;
     let span = tracing::info_span!(parent: None, "faucet.serve.run", serve_run_id = %run_id);
     let audit_state = state.clone();
     let audit_run_id = run_id.clone();

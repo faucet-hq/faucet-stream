@@ -1196,3 +1196,102 @@ async fn lines_with_an_unreadable_sequence_are_dropped_and_the_rest_ship() {
     assert_eq!(h.log_ship_row("mix").await.unwrap().unwrap().dropped, 1);
     assert_eq!(ex.maintain(&h).await.unwrap().dropped_position_lost, 0);
 }
+
+/// #1168 R303: a shipping pass cut between claim and release (the shutdown
+/// flush's timeout drops the future) leaves no lease behind: the exit path
+/// releases it, and a peer ships the run at once instead of waiting out the TTL.
+#[tokio::test]
+async fn a_cut_shipping_pass_releases_its_lease_at_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cut.db");
+    let a = sqlite(&db, "instance-a", Duration::from_secs(300)).await;
+    let b = sqlite(&db, "instance-b", Duration::from_secs(300)).await;
+    record_run(&a, "run", "orders", None).await;
+    a.record_run_logs("run", &lines_at(Duration::from_secs(10), 3, "line"))
+        .await
+        .unwrap();
+    // A collector that answers far too slowly for the flush grace.
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
+        .mount(&server)
+        .await;
+    let mut cfg = export_config(Some(otel(&server.uri(), faucet_core::OtelProtocol::Http)));
+    cfg.lease_ttl = Duration::from_secs(300);
+    let ex = LogExport::from_config(&cfg);
+    faucet_cli::serve::log_export::final_flush(&ex, &a, Duration::from_millis(400)).await;
+    assert!(ex.held_runs().is_empty(), "{:?}", ex.held_runs());
+    let row = a.log_ship_row("run").await.unwrap().unwrap();
+    assert!(row.owner.is_none(), "the lease was released: {row:?}");
+    assert!(
+        b.log_ship_claim("run", Duration::from_secs(300))
+            .await
+            .unwrap(),
+        "a peer claims the run without waiting for the TTL"
+    );
+}
+
+/// A normal pass leaves nothing held.
+#[tokio::test]
+async fn a_normal_pass_leaves_no_lease_held() {
+    let h = MemoryHistory::new(Duration::from_secs(60));
+    record_run(&h, "run", "orders", None).await;
+    h.record_run_logs("run", &lines_at(Duration::from_secs(10), 2, "line"))
+        .await
+        .unwrap();
+    let (_col, ep) = start_grpc().await;
+    let ex = LogExport::from_config(&export_config(Some(otel(
+        &ep,
+        faucet_core::OtelProtocol::Grpc,
+    ))));
+    assert_eq!(ex.ship_once(&h).await.unwrap().shipped, 2);
+    assert!(ex.held_runs().is_empty());
+}
+
+/// #1168 R299: two instances log one run; A registers its writer when the run
+/// opens and holds its writer back; B persists and ships a newer line. B's pass
+/// does not advance past A's registered floor, and once A's older line is
+/// stored it is exported exactly once, in order.
+#[tokio::test]
+async fn a_run_opened_on_one_instance_holds_delivery_back_before_its_first_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("open.db");
+    let a = std::sync::Arc::new(sqlite(&db, "instance-a", Duration::from_secs(30)).await);
+    let b = sqlite(&db, "instance-b", Duration::from_secs(30)).await;
+    let hub = faucet_cli::serve::logs::LogHub::new();
+    hub.enable_persistence(a.clone(), 100);
+    hub.open_run("run").await;
+    // B logged a newer line of the same run, already stored.
+    b.record_run_logs("run", &lines_at(Duration::from_secs(8), 1, "b-newer"))
+        .await
+        .unwrap();
+    let (col, ep) = start_grpc().await;
+    let ex = LogExport::from_config(&export_config(Some(otel(
+        &ep,
+        faucet_core::OtelProtocol::Grpc,
+    ))));
+    let floor = b
+        .log_ship_writer_floor("run", Duration::from_secs(30))
+        .await
+        .unwrap()
+        .expect("A registered before logging");
+    assert!(floor < seq_at(chrono::Utc::now() - chrono::Duration::seconds(8)));
+    assert_eq!(
+        ex.ship_once(&b).await.unwrap().shipped,
+        0,
+        "B's newer line stays behind A's registered floor"
+    );
+    // A's older line is stored late; A is done.
+    a.record_run_logs("run", &lines_at(Duration::from_secs(9), 1, "a-older"))
+        .await
+        .unwrap();
+    a.log_ship_writer_done("run").await.unwrap();
+    assert_eq!(ex.ship_once(&b).await.unwrap().shipped, 2);
+    let bodies: Vec<String> = col.records().iter().map(|r| r.body.clone()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(
+        bodies[0].contains("a-older") && bodies[1].contains("b-newer"),
+        "{bodies:?}"
+    );
+    hub.shutdown_persistence(Duration::from_secs(5)).await;
+}

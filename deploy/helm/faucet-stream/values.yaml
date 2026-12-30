@@ -630,12 +630,14 @@ serve:
   # rollback / verify / DLQ-replay operations that run inside a request
   # (--shutdown-inline-grace-secs, default 30 s; they have no cancel signal and
   # must finish their rewind), the drain of terminal writes the history refused
-  # (15 s), and the run-log persist and ship (10 s + 10 s), plus 5 s of margin:
-  # 60+30+30+15+10+10+5 = 160 with the default windows; the chart refuses a
-  # period below the sum of the windows it passes (or finds in extraArgs) + 70.
+  # (15 s), the run-log persist and ship (10 s + 10 s), the stop of the log
+  # shipper (up to 5 s) and the release of the delivery leases a cut shipping
+  # pass left (up to 3 s), plus 5 s of margin:
+  # 60+30+30+15+10+10+5+3+5 = 168 with the default windows; the chart refuses a
+  # period below the sum of the windows it passes (or finds in extraArgs) + 78.
   # UPGRADING from a release whose default was 130: a values file that pinned
   # 130 (or lower) now fails to render until you raise it or lower the windows.
-  terminationGracePeriodSeconds: 160
+  terminationGracePeriodSeconds: 168
 
   podAnnotations: {}
   podLabels: {}

@@ -115,7 +115,7 @@ target wired up.
 
 ## Upgrade note: serve termination grace
 
-Since #1168 `faucet serve` waits for rollback / verify / replay operations at shutdown (`--shutdown-inline-grace-secs`, default 30 s). The Helm chart's `serve.terminationGracePeriodSeconds` default is 160 (was 130), and the chart refuses a value below the sum of the shutdown windows plus 70 s. Values files that pinned 130 or lower must be updated before `helm upgrade`. Docker `--stop-timeout` and systemd `TimeoutStopSec` follow the same arithmetic.
+Since #1168 `faucet serve` waits for rollback / verify / replay operations at shutdown (`--shutdown-inline-grace-secs`, default 30 s). The Helm chart's `serve.terminationGracePeriodSeconds` default is 168 (was 130), and the chart refuses a value below the sum of the shutdown windows plus 78 s. Values files that pinned 130 or lower must be updated before `helm upgrade`. Docker `--stop-timeout` and systemd `TimeoutStopSec` follow the same arithmetic.
 
 ## Upgrade note: Helm chart 0.3.0
 

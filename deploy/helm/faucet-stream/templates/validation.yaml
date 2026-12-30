@@ -44,15 +44,16 @@
 {{- end -}}
 {{- /* #1168 R407: a stop waits for its drain, the cooperative flush (30 s), the
        inline rollback / verify / replay operations, the terminal writes the
-       history refused (15 s) and the log persist and ship (20 s), plus 5 s:
-       grace + inline + 70 (60 + 30 + 70 = 160 by default). A shorter period
+       history refused (15 s), the log persist and ship (20 s) and the stop of the
+       log shipper with the release of its delivery leases (8 s), plus 5 s:
+       grace + inline + 78 (60 + 30 + 78 = 168 by default). A shorter period
        kills the pod mid-rollback. The grace flags come from the chart values
        or serve.extraArgs. */ -}}
 {{- $grace := int (include "faucet-stream.graceArg" (list "--shutdown-grace-secs" .Values.serve.shutdownGraceSecs 60 .Values.serve.extraArgs)) -}}
 {{- $inline := int (include "faucet-stream.graceArg" (list "--shutdown-inline-grace-secs" .Values.serve.shutdownInlineGraceSecs 30 .Values.serve.extraArgs)) -}}
-{{- $floor := add $grace $inline 70 -}}
+{{- $floor := add $grace $inline 78 -}}
 {{- if and .Values.serve.enabled (lt (int .Values.serve.terminationGracePeriodSeconds) $floor) -}}
-{{- fail (printf "serve.terminationGracePeriodSeconds is %v but a stop can take %d s: %d s run drain (--shutdown-grace-secs) + 30 s flush of cancelled runs + %d s rollback / verify / replay operations (--shutdown-inline-grace-secs) + 15 s terminal writes + 20 s log persist and ship + 5 s margin. Raise it to at least %d, or lower the grace flags (serve.shutdownGraceSecs / serve.shutdownInlineGraceSecs)." .Values.serve.terminationGracePeriodSeconds $floor $grace $inline $floor) -}}
+{{- fail (printf "serve.terminationGracePeriodSeconds is %v but a stop can take %d s: %d s run drain (--shutdown-grace-secs) + 30 s flush of cancelled runs + %d s rollback / verify / replay operations (--shutdown-inline-grace-secs) + 15 s terminal writes + 20 s log persist and ship + 8 s log shipper stop and lease release + 5 s margin. Raise it to at least %d, or lower the grace flags (serve.shutdownGraceSecs / serve.shutdownInlineGraceSecs)." .Values.serve.terminationGracePeriodSeconds $floor $grace $inline $floor) -}}
 {{- end -}}
 {{- /* #1168 R134: the startup probe must outlast the server's own startup. An
        explicit failureThreshold is checked against the inline-content budget; an

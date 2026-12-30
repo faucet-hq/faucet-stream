@@ -16,7 +16,7 @@ use crate::logship::{
 use crate::serve::config::ServeConfig;
 use crate::serve::history::{HistoryError, LogShipRow, RunHistory, RunRecord};
 use chrono::{DateTime, Utc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +32,10 @@ pub const SETTLE: Duration = Duration::from_secs(2);
 pub const WRITER_STALE: Duration = Duration::from_secs(120);
 /// Shipping cadence while exports succeed.
 const SHIP_EVERY: Duration = Duration::from_secs(2);
+/// How long the exit path spends releasing leases a cut pass left held.
+pub const RELEASE_GRACE: Duration = Duration::from_secs(3);
+/// How long shutdown waits for the shipper to finish its pass before aborting it.
+pub const SHIPPER_STOP_GRACE: Duration = Duration::from_secs(5);
 /// How often retention + bounds run.
 const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
 
@@ -58,6 +62,10 @@ pub struct LogExport {
     link_template: Option<String>,
     notify_after: Duration,
     lease_ttl: Duration,
+    /// Run id -> passes that may hold its delivery lease. Counted before the
+    /// claim, so a pass cut between claim and release (an abort, a dropped
+    /// future at shutdown) still has its lease released at exit (#1168 R303).
+    held: std::sync::Mutex<HashMap<String, usize>>,
     #[cfg(feature = "notify")]
     notifiers: dashmap::DashMap<String, Arc<crate::notify::Notifier>>,
     #[cfg(all(feature = "encryption", feature = "notify"))]
@@ -104,6 +112,7 @@ impl LogExport {
             link_template: cfg.log_buffer.link_template.clone(),
             notify_after: cfg.log_buffer.notify_after,
             lease_ttl: cfg.lease_ttl,
+            held: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "notify")]
             notifiers: dashmap::DashMap::new(),
             #[cfg(all(feature = "encryption", feature = "notify"))]
@@ -297,7 +306,18 @@ impl LogExport {
             return Ok(summary);
         }
         for row in history.log_ship_rows(true).await? {
-            if !history.log_ship_claim(&row.run_id, self.lease_ttl).await? {
+            // Counted before the claim: a cancel between a successful claim
+            // and the insert would leak the lease.
+            self.hold(&row.run_id);
+            let claimed = match history.log_ship_claim(&row.run_id, self.lease_ttl).await {
+                Ok(c) => c,
+                Err(e) => {
+                    self.unhold(&row.run_id);
+                    return Err(e);
+                }
+            };
+            if !claimed {
+                self.unhold(&row.run_id);
                 summary.skipped += 1;
                 continue;
             }
@@ -312,12 +332,80 @@ impl LogExport {
                 Ok(_) => Ok(()),
                 Err(e) => Err(e),
             };
-            if let Err(e) = history.log_ship_release(&run_id).await {
+            // A claim is re-entrant for its owner, so another pass (the
+            // shutdown flush beside the shipper) may hold the same lease:
+            // release only when this was the last.
+            if self.unhold(&run_id)
+                && let Err(e) = history.log_ship_release(&run_id).await
+            {
                 tracing::warn!(run_id = %run_id, error = %e, "releasing the log-delivery lease failed");
             }
             res?;
         }
         Ok(summary)
+    }
+
+    fn hold(&self, run_id: &str) {
+        *self
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(run_id.to_string())
+            .or_default() += 1;
+    }
+
+    /// Drop one hold; `true` when it was the last.
+    fn unhold(&self, run_id: &str) -> bool {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        match held.get_mut(run_id) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
+            }
+            Some(_) => {
+                held.remove(run_id);
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Runs whose lease this instance may still hold.
+    pub fn held_runs(&self) -> Vec<String> {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Release every lease a cut pass may have left (shutdown). Best effort
+    /// and bounded: each release is instance-fenced, so it cannot release a
+    /// peer's lease; a hard kill is still covered by the lease TTL.
+    pub async fn release_held(&self, history: &dyn RunHistory, grace: Duration) {
+        let runs: Vec<String> = {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.drain().map(|(run, _)| run).collect()
+        };
+        if runs.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            runs = runs.len(),
+            "releasing log-delivery leases a cut shipping pass left held"
+        );
+        let release = async {
+            for run in &runs {
+                match history.log_ship_release(run).await {
+                    Ok(()) => tracing::debug!(run_id = %run, "released a held log-delivery lease"),
+                    Err(e) => {
+                        tracing::warn!(run_id = %run, error = %e, "releasing the log-delivery lease failed")
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout(grace, release).await;
     }
 
     /// Refresh the row after attempting repair under the held lease.
@@ -782,4 +870,6 @@ pub async fn final_flush(export: &LogExport, history: &dyn RunHistory, grace: Du
     if export.configured() {
         let _ = tokio::time::timeout(grace, export.ship_with(history, Duration::ZERO)).await;
     }
+    // The timeout may have dropped the pass between claim and release.
+    export.release_held(history, RELEASE_GRACE).await;
 }

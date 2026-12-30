@@ -1,5 +1,5 @@
 # expect-not: workingDir:
-# expect: terminationGracePeriodSeconds: 160
+# expect: terminationGracePeriodSeconds: 168
 serve:
   enabled: true
   history:

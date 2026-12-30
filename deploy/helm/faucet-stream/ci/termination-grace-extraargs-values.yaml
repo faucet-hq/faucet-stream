@@ -1,4 +1,4 @@
-# Both windows in extraArgs: 120 + 60 + 70 = 250 <= 300. The chart passes
+# Both windows in extraArgs: 120 + 60 + 78 = 258 <= 300. The chart passes
 # neither flag itself, so each appears once.
 # expect: terminationGracePeriodSeconds: 300
 # expect-count: 1 --shutdown-grace-secs=120
