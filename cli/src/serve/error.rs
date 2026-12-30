@@ -548,13 +548,16 @@ mod tests {
         // A ServeError and a plain success are left alone.
         let own = app
             .clone()
-            .oneshot(axum::http::Request::get("/own").body(Body::empty()).unwrap())
+            .oneshot(
+                axum::http::Request::get("/own")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(own.into_body(), 4096).await.unwrap(),
-        )
-        .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(own.into_body(), 4096).await.unwrap())
+                .unwrap();
         assert_eq!(v["error"]["message"], "mine");
         let ok = app
             .oneshot(axum::http::Request::get("/ok").body(Body::empty()).unwrap())

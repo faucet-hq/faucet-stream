@@ -1467,7 +1467,10 @@ mod tests {
         a.no_auth = true;
         a.shutdown_inline_grace_secs = 0;
         let err = ServeConfig::from_args(a).unwrap_err();
-        assert!(err.to_string().contains("--shutdown-inline-grace-secs"), "{err}");
+        assert!(
+            err.to_string().contains("--shutdown-inline-grace-secs"),
+            "{err}"
+        );
     }
 
     #[test]

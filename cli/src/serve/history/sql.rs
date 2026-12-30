@@ -60,7 +60,7 @@ pub fn dataset_like(id: &str) -> String {
 /// in `faucet_serve_schema`. A database stamped with a newer version is
 /// refused at startup instead of being written by code that does not know
 /// its columns.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// The oldest binary schema version that can still read a database this
 /// binary writes, kept as the `min_readable` row of `faucet_serve_schema`.
@@ -94,6 +94,13 @@ pub const ADDED_COLUMNS: &[(u32, &str, &str)] = &[
     (11, "faucet_serve_shards", "claim"),
     (11, "faucet_serve_shards", "claim_started"),
     (11, "faucet_serve_idem", "phase"),
+    // Whether a run's label rows are complete (`'1'`), written in the same
+    // transaction as the labels; the startup pass and the periodic repair index
+    // every run where it is NULL (#1168, R438/R439). Nullable: a v11 peer never
+    // writes it.
+    (12, "faucet_serve_runs", "labels_v"),
+    // The submission of a queue-depth crossing was confirmed (#1168, CORE-R19).
+    (12, "faucet_serve_trigger_edges", "confirmed"),
 ];
 
 /// The columns of a `faucet_serve_log_ship` row, in [`decode_log_ship`] order.
@@ -178,6 +185,14 @@ pub const POST_MIGRATION_DDL: &[&str] = &[
         ON faucet_serve_runs (status, pool, submitted_at)",
     "CREATE INDEX IF NOT EXISTS faucet_serve_runs_submitted_by_idx \
         ON faucet_serve_runs (submitted_by, submitted_at)",
+    // Created after the label backfill, so the first upgrade does not index
+    // every run (#1168, R438).
+    "CREATE INDEX IF NOT EXISTS faucet_serve_runs_labels_pending \
+        ON faucet_serve_runs (run_id) WHERE labels_v IS NULL",
+    // Neighbourhood reads of the lineage graph go by either end of an edge
+    // (#1168, R412).
+    "CREATE INDEX IF NOT EXISTS faucet_catalog_edges_dst \
+        ON faucet_catalog_edges (dst_id)",
 ];
 
 /// Decode `faucet_template_test_results` bodies.
@@ -246,49 +261,56 @@ pub fn readable_by_this_binary(min_readable: Option<u32>) -> bool {
 /// `ALTER TABLE` race is re-probed, and on Postgres the caller serializes the
 /// whole migration across instances (`postgres::migrate_serialized`, #914).
 macro_rules! migrate {
-    ($pool:expr) => {{
+    ($pool:expr, $begin_write:expr) => {{
         use sqlx::Row as _;
         use $crate::serve::history::sql::{
             ADDED_COLUMNS, DDL, MIN_READABLE_SCHEMA, POST_MIGRATION_DDL, SCHEMA_VERSION,
             classify_backend_error_with_context as ctx,
         };
         async {
-            for stmt in DDL {
-                sqlx::query(stmt)
-                    .execute($pool)
-                    .await
-                    .map_err(|e| ctx("creating run-history schema", e))?;
-            }
-            let found: Option<String> =
-                sqlx::query("SELECT version FROM faucet_serve_schema WHERE id='schema'")
-                    .fetch_optional($pool)
-                    .await
-                    .map_err(|e| ctx("reading the run-history schema version", e))?
-                    .map(|r| r.try_get::<String, _>("version"))
-                    .transpose()
-                    .map_err(|e| ctx("reading the run-history schema version", e))?;
-            let found: u32 = match found {
-                None => 0,
-                Some(raw) => $crate::serve::history::sql::stored_schema_version(&raw)?,
+            // Read the compatibility stamps first, read-only, so a database
+            // this binary refuses receives no `CREATE` / `ALTER` (#1168, R443).
+            // A missing stamp table is a fresh database; any other failure
+            // (including connectivity) is an error.
+            let stamps_exist = $crate::serve::history::sql::stamp_table_exists!($pool)?;
+            let (found, readable): (u32, Option<u32>) = if stamps_exist {
+                let found: Option<String> =
+                    sqlx::query("SELECT version FROM faucet_serve_schema WHERE id='schema'")
+                        .fetch_optional($pool)
+                        .await
+                        .map_err(|e| ctx("reading the run-history schema version", e))?
+                        .map(|r| r.try_get::<String, _>("version"))
+                        .transpose()
+                        .map_err(|e| ctx("reading the run-history schema version", e))?;
+                let found: u32 = match found {
+                    None => 0,
+                    Some(raw) => $crate::serve::history::sql::stored_schema_version(&raw)?,
+                };
+                let readable: Option<u32> =
+                    sqlx::query("SELECT version FROM faucet_serve_schema WHERE id='min_readable'")
+                        .fetch_optional($pool)
+                        .await
+                        .map_err(|e| ctx("reading the run-history schema version", e))?
+                        .and_then(|r| r.try_get::<String, _>("version").ok())
+                        .and_then(|raw| {
+                            $crate::serve::history::sql::parse_stored_num(
+                                &raw,
+                                $crate::serve::history::sql::StoredRow::Schema,
+                                "version",
+                                "min_readable",
+                            )
+                        });
+                (found, readable)
+            } else {
+                (0, None)
             };
-            let readable: Option<u32> =
-                sqlx::query("SELECT version FROM faucet_serve_schema WHERE id='min_readable'")
-                    .fetch_optional($pool)
-                    .await
-                    .map_err(|e| ctx("reading the run-history schema version", e))?
-                    .and_then(|r| r.try_get::<String, _>("version").ok())
-                    .and_then(|raw| {
-                        $crate::serve::history::sql::parse_stored_num(
-                            &raw,
-                            $crate::serve::history::sql::StoredRow::Schema,
-                            "version",
-                            "min_readable",
-                        )
-                    });
             if found > SCHEMA_VERSION {
                 if !$crate::serve::history::sql::readable_by_this_binary(readable) {
                     return Err($crate::serve::history::sql::newer_schema_error(found));
                 }
+            }
+            for stmt in DDL {
+                $crate::serve::history::sql::run_ddl!($pool, *stmt, "creating run-history schema")?;
             }
             for (_, table, column) in ADDED_COLUMNS {
                 let probe = format!("SELECT {column} FROM {table} WHERE 1=0");
@@ -296,127 +318,120 @@ macro_rules! migrate {
                     continue;
                 }
                 let alter = format!("ALTER TABLE {table} ADD COLUMN {column} TEXT");
-                if let Err(e) = sqlx::query(&alter).execute($pool).await
-                    && sqlx::query(&probe).fetch_optional($pool).await.is_err()
+                if let Err(e) = $crate::serve::history::sql::run_ddl!(
+                    $pool,
+                    &alter,
+                    &format!("adding {table}.{column}")
+                ) && sqlx::query(&probe).fetch_optional($pool).await.is_err()
                 {
-                    return Err(ctx(&format!("adding {table}.{column}"), e));
+                    return Err(e);
                 }
             }
             if found < 2 {
-                let rows = sqlx::query(
-                    "SELECT run_id, row_id, body FROM faucet_usage WHERE tenant IS NULL",
-                )
-                .fetch_all($pool)
-                .await
-                .map_err(|e| ctx("backfilling usage tenants", e))?;
-                for row in rows {
-                    let body: String = row.try_get("body").unwrap_or_default();
-                    let Some(t) = $crate::serve::history::sql::body_tenant(&body) else {
-                        continue;
-                    };
-                    let run_id: String = row.try_get("run_id").unwrap_or_default();
-                    let row_id: String = row.try_get("row_id").unwrap_or_default();
-                    sqlx::query(&format!(
-                        "UPDATE faucet_usage SET tenant={} WHERE run_id={} AND row_id={}",
+                // Keyset batches: only a small page of bodies is in memory at
+                // once (#1168, R440).
+                let mut after = (String::new(), String::new());
+                loop {
+                    let rows = sqlx::query(&format!(
+                        "SELECT run_id, row_id, body FROM faucet_usage WHERE tenant IS NULL \
+                         AND (run_id, row_id) > ({}, {}) ORDER BY run_id, row_id LIMIT {}",
                         $crate::serve::history::sql::bind_mark(&*$pool, 1),
                         $crate::serve::history::sql::bind_mark(&*$pool, 2),
-                        $crate::serve::history::sql::bind_mark(&*$pool, 3),
+                        $crate::serve::history::sql::MIGRATION_BATCH
                     ))
-                    .bind(t)
-                    .bind(run_id)
-                    .bind(row_id)
-                    .execute($pool)
-                    .await
-                    .map_err(|e| ctx("backfilling usage tenants", e))?;
-                }
-                let rows =
-                    sqlx::query("SELECT id, body FROM faucet_serve_changes WHERE tenant IS NULL")
-                        .fetch_all($pool)
-                        .await
-                        .map_err(|e| ctx("backfilling change tenants", e))?;
-                for row in rows {
-                    let body: String = row.try_get("body").unwrap_or_default();
-                    let Some(t) = $crate::serve::history::sql::body_tenant(&body) else {
-                        continue;
-                    };
-                    let id: String = row.try_get("id").unwrap_or_default();
-                    sqlx::query(&format!(
-                        "UPDATE faucet_serve_changes SET tenant={} WHERE id={}",
-                        $crate::serve::history::sql::bind_mark(&*$pool, 1),
-                        $crate::serve::history::sql::bind_mark(&*$pool, 2),
-                    ))
-                    .bind(t)
-                    .bind(id)
-                    .execute($pool)
-                    .await
-                    .map_err(|e| ctx("backfilling change tenants", e))?;
-                }
-            }
-            // A run without label rows (written before v7, or by a v6 peer
-            // during a rolling upgrade) gets them from its body (#958). Each
-            // pass reads only runs submitted since the previous one began,
-            // less a margin for clock skew and in-flight inserts.
-            let backfill_from =
-                $crate::serve::history::sql::label_backfill_mark(chrono::Utc::now());
-            let since: Option<String> = sqlx::query(&format!(
-                "SELECT version FROM faucet_serve_schema WHERE id='{}'",
-                $crate::serve::history::sql::LABEL_BACKFILL_ID
-            ))
-            .fetch_optional($pool)
-            .await
-            .map_err(|e| ctx("backfilling run labels", e))?
-            .and_then(|r| r.try_get::<String, _>("version").ok());
-            let scan = "SELECT r.run_id, r.body FROM faucet_serve_runs r WHERE NOT EXISTS \
-                 (SELECT 1 FROM faucet_serve_run_labels l WHERE l.run_id = r.run_id)";
-            let rows = match &since {
-                Some(from) => {
-                    sqlx::query(&format!(
-                        "{scan} AND r.submitted_at >= {}",
-                        $crate::serve::history::sql::bind_mark(&*$pool, 1)
-                    ))
-                    .bind(from)
+                    .bind(&after.0)
+                    .bind(&after.1)
                     .fetch_all($pool)
                     .await
+                    .map_err(|e| ctx("backfilling usage tenants", e))?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    for row in rows {
+                        let body: String = row.try_get("body").unwrap_or_default();
+                        let run_id: String = row.try_get("run_id").unwrap_or_default();
+                        let row_id: String = row.try_get("row_id").unwrap_or_default();
+                        after = (run_id.clone(), row_id.clone());
+                        let Some(t) = $crate::serve::history::sql::body_tenant(&body) else {
+                            continue;
+                        };
+                        sqlx::query(&format!(
+                            "UPDATE faucet_usage SET tenant={} WHERE run_id={} AND row_id={}",
+                            $crate::serve::history::sql::bind_mark(&*$pool, 1),
+                            $crate::serve::history::sql::bind_mark(&*$pool, 2),
+                            $crate::serve::history::sql::bind_mark(&*$pool, 3),
+                        ))
+                        .bind(t)
+                        .bind(run_id)
+                        .bind(row_id)
+                        .execute($pool)
+                        .await
+                        .map_err(|e| ctx("backfilling usage tenants", e))?;
+                    }
                 }
-                None => sqlx::query(scan).fetch_all($pool).await,
-            }
-            .map_err(|e| ctx("backfilling run labels", e))?;
-            for row in rows {
-                let body: String = row.try_get("body").unwrap_or_default();
-                let run_id: String = row.try_get("run_id").unwrap_or_default();
-                for (k, v) in $crate::serve::history::sql::body_labels(&body) {
-                    sqlx::query(&format!(
-                        "INSERT INTO faucet_serve_run_labels (run_id, key, value) \
-                         VALUES ({}, {}, {}) ON CONFLICT (run_id, key) DO NOTHING",
+                let mut after = String::new();
+                loop {
+                    let rows = sqlx::query(&format!(
+                        "SELECT id, body FROM faucet_serve_changes WHERE tenant IS NULL \
+                         AND id > {} ORDER BY id LIMIT {}",
                         $crate::serve::history::sql::bind_mark(&*$pool, 1),
-                        $crate::serve::history::sql::bind_mark(&*$pool, 2),
-                        $crate::serve::history::sql::bind_mark(&*$pool, 3),
+                        $crate::serve::history::sql::MIGRATION_BATCH
                     ))
-                    .bind(&run_id)
-                    .bind(k)
-                    .bind(v)
-                    .execute($pool)
+                    .bind(&after)
+                    .fetch_all($pool)
                     .await
-                    .map_err(|e| ctx("backfilling run labels", e))?;
+                    .map_err(|e| ctx("backfilling change tenants", e))?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    for row in rows {
+                        let body: String = row.try_get("body").unwrap_or_default();
+                        let id: String = row.try_get("id").unwrap_or_default();
+                        after = id.clone();
+                        let Some(t) = $crate::serve::history::sql::body_tenant(&body) else {
+                            continue;
+                        };
+                        sqlx::query(&format!(
+                            "UPDATE faucet_serve_changes SET tenant={} WHERE id={}",
+                            $crate::serve::history::sql::bind_mark(&*$pool, 1),
+                            $crate::serve::history::sql::bind_mark(&*$pool, 2),
+                        ))
+                        .bind(t)
+                        .bind(id)
+                        .execute($pool)
+                        .await
+                        .map_err(|e| ctx("backfilling change tenants", e))?;
+                    }
                 }
             }
-            sqlx::query(&format!(
-                "INSERT INTO faucet_serve_schema (id, version) VALUES ('{}', {}) \
-                 ON CONFLICT (id) DO UPDATE SET version = CASE \
-                 WHEN faucet_serve_schema.version < excluded.version \
-                 THEN excluded.version ELSE faucet_serve_schema.version END",
-                $crate::serve::history::sql::LABEL_BACKFILL_ID,
-                $crate::serve::history::sql::bind_mark(&*$pool, 1)
-            ))
-            .bind(backfill_from)
-            .execute($pool)
-            .await
-            .map_err(|e| ctx("backfilling run labels", e))?;
+            // Every run whose label rows are not marked complete gets them
+            // from its body, a small batch per transaction, until none is
+            // left. The server does not start serving before this finishes, so
+            // a label filter is complete from the first request (#1168,
+            // R438/R439).
+            let mut after = String::new();
+            let mut indexed = 0usize;
+            loop {
+                let (n, last) = $crate::serve::history::sql::label_batch!(
+                    $pool,
+                    $begin_write,
+                    &after,
+                    $crate::serve::history::sql::LABEL_BATCH
+                )?;
+                if n == 0 {
+                    break;
+                }
+                indexed += n;
+                after = last.unwrap_or(after);
+            }
+            if indexed > 0 {
+                tracing::info!(
+                    runs = indexed,
+                    "run history: indexed the labels of existing runs"
+                );
+            }
             for stmt in POST_MIGRATION_DDL {
-                sqlx::query(stmt)
-                    .execute($pool)
-                    .await
-                    .map_err(|e| ctx("creating run-history schema", e))?;
+                $crate::serve::history::sql::run_ddl!($pool, *stmt, "creating run-history schema")?;
             }
             // Both stamps only ever rise, so an older binary racing a newer
             // one cannot lower them.
@@ -451,6 +466,252 @@ macro_rules! migrate {
     }};
 }
 pub(crate) use migrate;
+
+/// Rows per page of the tenant backfills, which hold one page of bodies at a
+/// time (#1168, R440).
+pub const MIGRATION_BATCH: usize = 200;
+
+/// Runs per transaction of the label backfill (#1168, R438).
+pub const LABEL_BATCH: usize = 50;
+
+/// Index the label rows of up to `$limit` runs whose `labels_v` is NULL and
+/// whose id is after `$after`, in one transaction. Each run's body is re-read
+/// inside the transaction (row-locked on Postgres, under `BEGIN IMMEDIATE` on
+/// SQLite), so a peer rewriting its labels meanwhile cannot leave a stale set;
+/// the run's label rows are replaced, not merged, and marked complete in the
+/// same transaction. Yields `(runs processed, last run id)`; a body that does
+/// not decode has no labels and is marked done.
+macro_rules! label_batch {
+    ($pool:expr, $begin_write:expr, $after:expr, $limit:expr) => {{
+        use sqlx::Row as _;
+        use $crate::serve::history::sql::{
+            Dialect, bind_mark, classify_backend_error_with_context as ctx, dialect_of,
+        };
+        async {
+            let ids: Vec<String> = sqlx::query(&format!(
+                "SELECT run_id FROM faucet_serve_runs WHERE labels_v IS NULL AND run_id > {} \
+                 ORDER BY run_id LIMIT {}",
+                bind_mark(&*$pool, 1),
+                $limit
+            ))
+            .bind($after)
+            .fetch_all($pool)
+            .await
+            .map_err(|e| ctx("indexing run labels", e))?
+            .iter()
+            .filter_map(|r| r.try_get::<String, _>("run_id").ok())
+            .collect();
+            if ids.is_empty() {
+                return Ok::<(usize, Option<String>), $crate::serve::history::HistoryError>((
+                    0, None,
+                ));
+            }
+            let lock = if matches!(dialect_of(&*$pool), Dialect::Postgres) {
+                " FOR UPDATE"
+            } else {
+                ""
+            };
+            let mut tx = $pool
+                .begin_with($begin_write)
+                .await
+                .map_err(|e| ctx("indexing run labels", e))?;
+            for id in &ids {
+                let Some(row) = sqlx::query(&format!(
+                    "SELECT body FROM faucet_serve_runs WHERE run_id = {}{lock}",
+                    bind_mark(&*$pool, 1)
+                ))
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| ctx("indexing run labels", e))?
+                else {
+                    continue;
+                };
+                let body: String = row.try_get("body").unwrap_or_default();
+                sqlx::query(&format!(
+                    "DELETE FROM faucet_serve_run_labels WHERE run_id = {}",
+                    bind_mark(&*$pool, 1)
+                ))
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| ctx("indexing run labels", e))?;
+                for (k, v) in $crate::serve::history::sql::body_labels(&body) {
+                    sqlx::query(&format!(
+                        "INSERT INTO faucet_serve_run_labels (run_id, key, value) \
+                         VALUES ({}, {}, {}) ON CONFLICT (run_id, key) DO NOTHING",
+                        bind_mark(&*$pool, 1),
+                        bind_mark(&*$pool, 2),
+                        bind_mark(&*$pool, 3),
+                    ))
+                    .bind(id)
+                    .bind(k)
+                    .bind(v)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| ctx("indexing run labels", e))?;
+                }
+                sqlx::query(&format!(
+                    "UPDATE faucet_serve_runs SET labels_v = '1' WHERE run_id = {}",
+                    bind_mark(&*$pool, 1)
+                ))
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| ctx("indexing run labels", e))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| ctx("indexing run labels", e))?;
+            Ok((ids.len(), ids.last().cloned()))
+        }
+        .await
+    }};
+}
+pub(crate) use label_batch;
+
+/// The query that tells whether the schema stamp table exists, per dialect.
+pub fn stamp_table_probe(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => {
+            "SELECT 1 AS present FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_name = 'faucet_serve_schema'"
+        }
+        Dialect::Sqlite => {
+            "SELECT 1 AS present FROM sqlite_master \
+             WHERE type = 'table' AND name = 'faucet_serve_schema'"
+        }
+    }
+}
+
+/// Whether the schema stamp table exists. Only "missing" is a fresh database;
+/// a failed probe is an error, never "fresh" (#1168, R443).
+macro_rules! stamp_table_exists {
+    ($pool:expr) => {{
+        async {
+            sqlx::query($crate::serve::history::sql::stamp_table_probe(
+                $crate::serve::history::sql::dialect_of(&*$pool),
+            ))
+            .fetch_optional($pool)
+            .await
+            .map(|r| r.is_some())
+            .map_err(|e| {
+                $crate::serve::history::sql::classify_backend_error_with_context(
+                    "probing the run-history schema",
+                    e,
+                )
+            })
+        }
+        .await
+    }};
+}
+pub(crate) use stamp_table_exists;
+
+/// Attempts a migration statement makes when it cannot get its table lock
+/// (#1168, R441). Debug builds read `FAUCET_TEST_MIGRATION_LOCK_ATTEMPTS`.
+pub fn ddl_lock_attempts() -> u32 {
+    #[cfg(debug_assertions)]
+    if let Some(n) = std::env::var("FAUCET_TEST_MIGRATION_LOCK_ATTEMPTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return n;
+    }
+    10
+}
+
+/// The `lock_timeout` of the migration's own connections, in milliseconds.
+/// Short, so a queued `ALTER TABLE` never keeps peers' queries waiting behind
+/// it for long (#1168, R441). Debug builds read
+/// `FAUCET_TEST_MIGRATION_LOCK_TIMEOUT_MS`.
+pub fn migration_lock_timeout_ms() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(n) = std::env::var("FAUCET_TEST_MIGRATION_LOCK_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return n;
+    }
+    3_000
+}
+
+/// Whether a driver error is Postgres's `lock_not_available` (55P03).
+pub fn is_lock_timeout(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(db) if db.code().as_deref() == Some("55P03"))
+}
+
+/// Pause between lock attempts: 1 s growing to 15 s, with jitter.
+pub async fn lock_backoff(attempt: u32) {
+    let base_ms = (1_000u64 << attempt.min(4)).min(15_000);
+    let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) * 4;
+    #[cfg(debug_assertions)]
+    let base_ms = if std::env::var_os("FAUCET_TEST_MIGRATION_LOCK_ATTEMPTS").is_some() {
+        50
+    } else {
+        base_ms
+    };
+    #[allow(clippy::disallowed_methods)] // a bounded retry pause outside any backend call context
+    tokio::time::sleep(Duration::from_millis(base_ms + jitter)).await;
+}
+
+/// What a failed migration attempt does next.
+pub enum DdlStep {
+    /// Pause, then try again.
+    Retry,
+    /// Give up with this error.
+    Fail(HistoryError),
+}
+
+/// Decide the next step after attempt `attempt` of `attempts` failed with `e`:
+/// only a lock timeout is retried, and the last attempt fails with a message
+/// naming the wait (#1168, R441).
+pub fn ddl_failure(e: sqlx::Error, what: &str, attempt: u32, attempts: u32) -> DdlStep {
+    if is_lock_timeout(&e) {
+        if attempt >= attempts {
+            return DdlStep::Fail(HistoryError::Backend(format!(
+                "migration blocked waiting for a lock ({what}; {attempts} attempts); a \
+                 long-running session is holding it"
+            )));
+        }
+        tracing::warn!(
+            attempt,
+            what,
+            "run history: migration waiting for a table lock"
+        );
+        return DdlStep::Retry;
+    }
+    DdlStep::Fail(classify_backend_error_with_context(what, e))
+}
+
+/// Run one migration statement, retrying while its table lock cannot be taken.
+/// Each attempt waits at most the connection's short `lock_timeout`; after
+/// [`ddl_lock_attempts`] the migration fails (startup refuses) instead of
+/// stalling peers behind a queued lock request (#1168, R441).
+macro_rules! run_ddl {
+    ($pool:expr, $stmt:expr, $what:expr) => {{
+        async {
+            let attempts = $crate::serve::history::sql::ddl_lock_attempts().max(1);
+            let mut attempt = 1u32;
+            loop {
+                match sqlx::query($stmt).execute($pool).await {
+                    Ok(_) => break Ok(()),
+                    Err(e) => {
+                        match $crate::serve::history::sql::ddl_failure(e, $what, attempt, attempts)
+                        {
+                            $crate::serve::history::sql::DdlStep::Retry => {
+                                $crate::serve::history::sql::lock_backoff(attempt).await;
+                                attempt += 1;
+                            }
+                            $crate::serve::history::sql::DdlStep::Fail(err) => break Err(err),
+                        }
+                    }
+                }
+            }
+        }
+        .await
+    }};
+}
+pub(crate) use run_ddl;
 
 /// The `tenant` a stored JSON body carries, if any.
 pub fn body_tenant(body: &str) -> Option<String> {
@@ -1357,6 +1618,8 @@ pub struct Stmts {
     pub run_labels_exist: String,
     /// Drop every label row of one run.
     pub run_labels_delete: String,
+    /// Mark a run's label rows complete (`labels_v = '1'`). Param: run id.
+    pub run_labels_mark: String,
     /// Drop label rows whose run is gone. No params.
     pub purge_orphan_run_labels: String,
     pub state_ref_insert: String,
@@ -2563,6 +2826,7 @@ impl Stmts {
             run_labels_exist: "SELECT 1 FROM faucet_serve_run_labels WHERE run_id=$1 LIMIT 1"
                 .into(),
             run_labels_delete: "DELETE FROM faucet_serve_run_labels WHERE run_id=$1".into(),
+            run_labels_mark: "UPDATE faucet_serve_runs SET labels_v='1' WHERE run_id=$1".into(),
             purge_orphan_run_labels: "DELETE FROM faucet_serve_run_labels \
                 WHERE run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM faucet_serve_runs r \
                     WHERE r.run_id = faucet_serve_run_labels.run_id)"
@@ -3389,6 +3653,7 @@ impl Stmts {
             run_labels_exist: "SELECT 1 FROM faucet_serve_run_labels WHERE run_id=? LIMIT 1"
                 .into(),
             run_labels_delete: "DELETE FROM faucet_serve_run_labels WHERE run_id=?".into(),
+            run_labels_mark: "UPDATE faucet_serve_runs SET labels_v='1' WHERE run_id=?".into(),
             purge_orphan_run_labels: "DELETE FROM faucet_serve_run_labels \
                 WHERE run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM faucet_serve_runs r \
                     WHERE r.run_id = faucet_serve_run_labels.run_id)"
@@ -5237,6 +5502,11 @@ macro_rules! impl_sql_history {
                             .await
                             .map_err(backend)?;
                     }
+                    sqlx::query(&self.stmts.run_labels_mark)
+                        .bind(&rec.run_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
                 }
                 tx.commit().await.map_err(backend)?;
                 Ok(if inserted {
@@ -5299,6 +5569,11 @@ macro_rules! impl_sql_history {
                                 .await
                                 .map_err(backend)?;
                         }
+                        sqlx::query(&self.stmts.run_labels_mark)
+                            .bind(&rec.run_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(backend)?;
                     } else if !rec.labels.is_empty()
                         && sqlx::query(&self.stmts.run_labels_exist)
                             .bind(&rec.run_id)
@@ -5318,6 +5593,11 @@ macro_rules! impl_sql_history {
                                 .await
                                 .map_err(backend)?;
                         }
+                        sqlx::query(&self.stmts.run_labels_mark)
+                            .bind(&rec.run_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(backend)?;
                     }
                     break;
                 }
@@ -5362,6 +5642,11 @@ macro_rules! impl_sql_history {
                             .await
                             .map_err(backend)?;
                     }
+                    sqlx::query(&self.stmts.run_labels_mark)
+                        .bind(&rec.run_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
                 }
                 tx.commit().await.map_err(backend)?;
                 Ok(inserted)
@@ -5697,6 +5982,28 @@ macro_rules! impl_sql_history {
 
             async fn recover_orphans(&self) -> Result<usize, $crate::serve::history::HistoryError> {
                 self.recover_orphans_where(None).await
+            }
+
+            async fn repair_labels(
+                &self,
+                limit: usize,
+            ) -> Result<usize, $crate::serve::history::HistoryError> {
+                let mut done = 0usize;
+                let mut after = String::new();
+                while done < limit {
+                    let (n, last) = $crate::serve::history::sql::label_batch!(
+                        &self.pool,
+                        $begin_write,
+                        &after,
+                        $crate::serve::history::sql::LABEL_BATCH
+                    )?;
+                    if n == 0 {
+                        break;
+                    }
+                    done += n;
+                    after = last.unwrap_or(after);
+                }
+                Ok(done)
             }
 
             async fn recover_orphans_of_peers(

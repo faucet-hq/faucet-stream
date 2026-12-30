@@ -1573,7 +1573,9 @@ pub fn router(state: ServerState, guard: Arc<RequestGuard>) -> Router {
             crate::serve::guard::guard,
         ))
         .layer(axum::middleware::from_fn(strip_url_token))
-        .layer(axum::middleware::from_fn(crate::serve::error::json_rejections))
+        .layer(axum::middleware::from_fn(
+            crate::serve::error::json_rejections,
+        ))
         .with_state(state)
 }
 

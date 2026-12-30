@@ -1388,6 +1388,15 @@ pub trait RunHistory: Send + Sync {
     /// backend has nothing to recover (returns 0).
     async fn recover_orphans(&self) -> Result<usize, HistoryError>;
 
+    /// Index the label rows of up to `limit` runs whose label set is not
+    /// marked complete (written by a peer that predates the marker). Returns
+    /// how many it indexed. Backends without a label index return 0 (#1168,
+    /// R439).
+    async fn repair_labels(&self, limit: usize) -> Result<usize, HistoryError> {
+        let _ = limit;
+        Ok(0)
+    }
+
     /// Heartbeat: extend the lease of *this* instance's own non-terminal runs so
     /// a peer's [`recover_orphans`](Self::recover_orphans) won't reclaim them.
     /// Returns the number of leases renewed. The memory backend (single-process,

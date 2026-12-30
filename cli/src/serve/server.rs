@@ -420,7 +420,9 @@ pub fn build_router(
         ))
         // Outermost: a plain-text extractor rejection from any route (the MCP
         // route included) leaves as the JSON error envelope (#1168, R415).
-        .layer(axum::middleware::from_fn(crate::serve::error::json_rejections))
+        .layer(axum::middleware::from_fn(
+            crate::serve::error::json_rejections,
+        ))
         .with_state(state.clone());
     // Ingest routes authenticate themselves; `--feeds-listen` moves them (#1034).
     #[cfg(feature = "feeds")]
@@ -1098,8 +1100,26 @@ async fn lease_upkeep_pass(state: ServerState, member_ttl: Duration) {
         })
         .await;
     }
+    // Runs a peer that predates the label marker wrote are indexed here, in
+    // every mode; a history that is down just skips the pass (#1168, R439).
+    with_call_bound(bound, async {
+        match state.history().repair_labels(LABEL_REPAIR_PER_TICK).await {
+            Ok(n) if n > 0 => {
+                tracing::info!(
+                    runs = n,
+                    "run history: indexed the labels of runs a peer wrote"
+                )
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(error = %e, "label repair skipped"),
+        }
+    })
+    .await;
     with_call_bound(bound, clear_settled_forgotten(state)).await;
 }
+
+/// Runs whose labels one lease tick indexes at most.
+const LABEL_REPAIR_PER_TICK: usize = 200;
 
 /// Failover reclaim, the sealed-param purge and the flagged-shard cancel.
 async fn cluster_reclaim(state: &ServerState, cluster: &crate::serve::cluster::ClusterHandle) {

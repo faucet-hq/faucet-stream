@@ -5,8 +5,8 @@
 
 use crate::serve::history::{ClaimToken, LeaseKey};
 use dashmap::DashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -59,7 +59,9 @@ impl Drop for InlineGuard {
     fn drop(&mut self) {
         let _ = self
             .count
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| Some(n.saturating_sub(1)));
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
         self.drained.notify_waiters();
     }
 }

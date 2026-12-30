@@ -4272,10 +4272,7 @@ mod tests {
         drop(permit);
         assert_eq!(state.registry().inline_ops(), 0);
         state.set_draining();
-        assert!(matches!(
-            inline_permit(&state),
-            Err(ServeError::Draining)
-        ));
+        assert!(matches!(inline_permit(&state), Err(ServeError::Draining)));
         // The refused attempt released its count and its slot.
         assert_eq!(state.registry().inline_ops(), 0);
         assert_eq!(state.semaphore().available_permits(), 4);

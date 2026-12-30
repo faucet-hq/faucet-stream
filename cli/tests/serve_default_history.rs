@@ -320,8 +320,14 @@ async fn an_awkward_data_directory_name_keeps_the_database_and_lock_together() {
     let data = dir.path().join("a%20b?c");
     let port = free_port();
     let server = start(serve(port, dir.path(), Some(&data), &[]), port).await;
-    assert!(data.join("history.db").exists(), "the database is in the directory");
-    assert!(data.join("history.db.lock").exists(), "its lock is beside it");
+    assert!(
+        data.join("history.db").exists(),
+        "the database is in the directory"
+    );
+    assert!(
+        data.join("history.db.lock").exists(),
+        "its lock is beside it"
+    );
     assert!(
         !dir.path().join("a b").exists() && !dir.path().join("a b?c").exists(),
         "no differently named sibling was created"

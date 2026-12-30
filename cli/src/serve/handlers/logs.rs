@@ -173,15 +173,13 @@ async fn aged_out_link(
         return None;
     }
     let link = state.log_export().link(rec)?;
-    let captured = match crate::serve::log_export::LogExport::delivery(
-        state.history().as_ref(),
-        &rec.run_id,
-    )
-    .await
-    {
-        Ok((row, st)) => row.is_some() || st.total_seq.is_some() || st.dropped_lines > 0,
-        Err(_) => false,
-    };
+    let captured =
+        match crate::serve::log_export::LogExport::delivery(state.history().as_ref(), &rec.run_id)
+            .await
+        {
+            Ok((row, st)) => row.is_some() || st.total_seq.is_some() || st.dropped_lines > 0,
+            Err(_) => false,
+        };
     captured.then_some(link)
 }
 

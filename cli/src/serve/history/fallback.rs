@@ -532,6 +532,10 @@ impl RunHistory for FallbackHistory {
         via!(self, p => p.recover_orphans(), f => f.recover_orphans())
     }
 
+    async fn repair_labels(&self, limit: usize) -> Result<usize, HistoryError> {
+        via!(self, p => p.repair_labels(limit), f => f.repair_labels(limit))
+    }
+
     async fn renew_leases(&self) -> Result<usize, HistoryError> {
         strict!(self, p => p.renew_leases(), f => f.renew_leases())
     }

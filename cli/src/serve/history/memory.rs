@@ -2731,7 +2731,11 @@ mod tests {
             h.upsert(&r).await.unwrap();
         }
         // r2 was the last row of the previous page, but is Completed now.
-        let mut r2 = rec("r2", RunStatus::Completed, t0 + chrono::Duration::seconds(2));
+        let mut r2 = rec(
+            "r2",
+            RunStatus::Completed,
+            t0 + chrono::Duration::seconds(2),
+        );
         r2.finished_at = Some(t0);
         h.upsert(&r2).await.unwrap();
         let page = h
