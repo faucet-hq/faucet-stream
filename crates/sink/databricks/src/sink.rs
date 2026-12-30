@@ -1496,4 +1496,11 @@ mod tests {
         c.table = String::new();
         assert!(DatabricksSink::new(c).is_err());
     }
+
+    #[test]
+    fn rel_len_counts_only_a_values_relation() {
+        let rows: Vec<Vec<Option<String>>> = vec![vec![Some("a".into())], vec![None]];
+        assert_eq!(rel_len(&Relation::Values(&rows)), 2);
+        assert_eq!(rel_len(&Relation::File("s3://b/k")), 0);
+    }
 }

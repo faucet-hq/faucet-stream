@@ -1695,4 +1695,59 @@ RAISE USING MESSAGE = 'faucet-eo-watermark-ahead';\nEND IF"
             std::borrow::Cow::Borrowed(_)
         ));
     }
+
+    #[test]
+    fn nested_shapes_that_are_not_objects_are_left_alone() {
+        let f = |n: &str, ty: BqType, repeated: bool, fields: Vec<FieldSpec>| FieldSpec {
+            name: n.into(),
+            ty,
+            repeated,
+            fields,
+        };
+        let columns = vec![
+            f("Id", BqType::Int64, false, vec![]),
+            f(
+                "Addr",
+                BqType::Struct,
+                false,
+                vec![f("City", BqType::String, false, vec![])],
+            ),
+            f(
+                "Items",
+                BqType::Struct,
+                true,
+                vec![f("Sku", BqType::String, false, vec![])],
+            ),
+            f("Tags", BqType::String, true, vec![]),
+        ];
+        // A repeated struct whose item key is spelled differently needs the
+        // rename; a struct column holding a scalar does not.
+        let items_case = vec![json!({"Id": 1, "Items": [{"sku": "a"}, 7]})];
+        let out = canonical_records(&columns, &items_case);
+        assert_eq!(out[0], json!({"Id": 1, "Items": [{"Sku": "a"}, 7]}));
+        let scalar_struct = vec![json!({"Id": 1, "Addr": "x"})];
+        assert!(matches!(
+            canonical_records(&columns, &scalar_struct),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // A rename elsewhere in the record leaves a struct column the record
+        // does not carry, and one holding a scalar, as they are.
+        let mixed = vec![json!({"id": 1, "Addr": "x"}), json!({"id": 2})];
+        let out = canonical_records(&columns, &mixed);
+        assert_eq!(out[0], json!({"Id": 1, "Addr": "x"}));
+        assert_eq!(out[1], json!({"Id": 2}));
+        // Unknown-field and collision scans skip struct values that are no object.
+        let odd = vec![json!({"Addr": 5, "Items": [1, {"Sku": "a"}]})];
+        assert!(unknown_fields(&columns, &odd).is_empty());
+        assert!(nested_collisions(&columns, &odd).is_empty());
+        let odd = vec![json!({"Addr": 5})];
+        assert!(nested_collisions(&columns, &odd).is_empty());
+        // A repeated column naming a null element is reported, the others are checked.
+        let nulls = vec![json!({"Tags": ["a", null, "b"]})];
+        let out = shape_mismatches(&columns, &nulls, 5);
+        assert_eq!(
+            out,
+            vec!["`Tags[1]` (record 0: a repeated field cannot hold a null element)"]
+        );
+    }
 }

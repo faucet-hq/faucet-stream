@@ -494,4 +494,14 @@ mod tests {
         cfg.staging = Some(staging("'mergeSchema' = 'false'"));
         cfg.validate().unwrap();
     }
+
+    #[test]
+    fn copy_options_force_skips_a_force_key_without_a_value() {
+        assert_eq!(
+            copy_options_force("'force' , FORCE = 'TRUE'").as_deref(),
+            Some("true")
+        );
+        assert_eq!(copy_options_force("force"), None);
+        assert_eq!(copy_options_force("force, other = 1"), None);
+    }
 }

@@ -871,4 +871,16 @@ mod tests {
         let reserved = vec![col("id"), col("__faucet_p")];
         assert!(with_presence(&reserved, &["id".to_string()], &[]).is_err());
     }
+
+    #[test]
+    fn presence_leaves_a_non_object_record_as_it_is() {
+        let columns = vec![FieldSpec {
+            name: "id".into(),
+            ty: BqType::String,
+            repeated: false,
+            fields: vec![],
+        }];
+        let out = with_presence(&columns, &["id".to_string()], &[serde_json::json!(5)]).unwrap();
+        assert_eq!(out, vec![serde_json::json!(5)]);
+    }
 }
