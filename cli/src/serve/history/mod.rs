@@ -3274,6 +3274,14 @@ pub trait RunHistory: Send + Sync {
         None
     }
 
+    /// A counter that moves each time the backend switches between the
+    /// persistent store and its in-memory fallback. A read made of several
+    /// calls compares it before and after to know they were all served by one
+    /// store (#1168, R409). Always 0 for a backend with no fallback.
+    fn store_generation(&self) -> u64 {
+        0
+    }
+
     /// True when the backend is in fallback mode (drives `/readyz`). Always false
     /// for memory.
     fn degraded(&self) -> bool;

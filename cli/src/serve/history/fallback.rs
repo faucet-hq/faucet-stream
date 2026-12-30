@@ -25,7 +25,7 @@ use super::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Calls made against the primary for one request when it is unreachable.
@@ -82,6 +82,8 @@ pub struct FallbackHistory {
     connector: Option<PrimaryConnector>,
     fallback: MemoryHistory,
     degraded: AtomicBool,
+    /// Moves on every switch between the primary and the fallback.
+    transitions: AtomicU64,
     /// `"postgres"` / `"sqlite"` — for log + metric context.
     label: &'static str,
     /// Base of [`last_ok_ms`](Self::last_ok_ms).
@@ -108,6 +110,7 @@ impl FallbackHistory {
             connector: None,
             fallback: MemoryHistory::new(idem_retention),
             degraded: AtomicBool::new(false),
+            transitions: AtomicU64::new(0),
             label,
             epoch: std::time::Instant::now(),
             last_ok_ms: std::sync::atomic::AtomicU64::new(0),
@@ -145,6 +148,7 @@ impl FallbackHistory {
             connector: None,
             fallback: MemoryHistory::new(idem_retention),
             degraded: AtomicBool::new(true),
+            transitions: AtomicU64::new(0),
             label,
             epoch: std::time::Instant::now(),
             last_ok_ms: std::sync::atomic::AtomicU64::new(0),
@@ -168,6 +172,7 @@ impl FallbackHistory {
             connector: Some(connector),
             fallback: MemoryHistory::new(idem_retention),
             degraded: AtomicBool::new(true),
+            transitions: AtomicU64::new(0),
             label,
             epoch: std::time::Instant::now(),
             last_ok_ms: std::sync::atomic::AtomicU64::new(0),
@@ -227,6 +232,7 @@ impl FallbackHistory {
 
     fn leave_degraded(&self) {
         if self.degraded.swap(false, Ordering::AcqRel) {
+            self.transitions.fetch_add(1, Ordering::SeqCst);
             tracing::warn!(
                 backend = self.label,
                 "run-history backend reachable again; leaving degraded mode"
@@ -269,6 +275,9 @@ impl FallbackHistory {
     fn trip(&self, err: &HistoryError) {
         self.mark_since();
         if !self.degraded.swap(true, Ordering::AcqRel) {
+            // Before the failed call falls through to the fallback, so a reader
+            // that sees its answer also sees the new generation (#1168, R409).
+            self.transitions.fetch_add(1, Ordering::SeqCst);
             tracing::error!(
                 backend = self.label,
                 error = %err,
@@ -1424,6 +1433,10 @@ impl RunHistory for FallbackHistory {
         self.is_degraded()
     }
 
+    fn store_generation(&self) -> u64 {
+        self.transitions.load(Ordering::SeqCst)
+    }
+
     async fn recover_degraded(&self) -> bool {
         self.try_recover().await
     }
@@ -2033,6 +2046,21 @@ mod tests {
         // Subsequent reads are served from the in-memory fallback.
         let got = fb.get("r1").await.unwrap();
         assert_eq!(got.unwrap().run_id, "r1");
+    }
+
+    #[tokio::test]
+    async fn the_store_generation_moves_on_every_switch() {
+        // #1168 R409: a read of several calls compares it to know one store
+        // served them all.
+        let fb = FallbackHistory::healthy(Box::new(AlwaysFail), Duration::from_secs(60), "test");
+        let g0 = fb.store_generation();
+        fb.mark_unreachable();
+        let g1 = fb.store_generation();
+        assert_ne!(g0, g1, "tripping moves the generation");
+        fb.mark_unreachable();
+        assert_eq!(fb.store_generation(), g1, "already degraded: no switch");
+        fb.leave_degraded();
+        assert_ne!(fb.store_generation(), g1, "leaving degraded moves it again");
     }
 
     #[tokio::test]

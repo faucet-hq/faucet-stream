@@ -759,6 +759,17 @@ pub fn bind_mark<P: BindMark + ?Sized>(pool: &P, n: usize) -> String {
     pool.mark(n)
 }
 
+/// `n` placeholders of a pool's dialect numbered from `start`: `$3, $4` or `?, ?`.
+pub fn in_list<P: BindMark + ?Sized>(pool: &P, start: usize, n: usize) -> String {
+    (start..start + n)
+        .map(|i| pool.mark(i))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Ids per statement of a neighbourhood edge read (#1168, R412).
+pub const EDGE_CHUNK: usize = 200;
+
 /// The dialect a pool speaks.
 pub fn dialect_of<P: BindMark + ?Sized>(pool: &P) -> Dialect {
     if pool.mark(1).starts_with('$') {
@@ -8388,7 +8399,7 @@ macro_rules! impl_sql_history {
                     });
                 }
 
-                let edges = self.catalog_all_edges().await?;
+                let edges = self.catalog_edges_touching(&[id.to_string()]).await?;
                 let (downstream, rest): (Vec<_>, Vec<_>) =
                     edges.into_iter().partition(|e| e.src_id == id);
                 let upstream = rest.into_iter().filter(|e| e.dst_id == id).collect();
@@ -8466,8 +8477,41 @@ macro_rules! impl_sql_history {
                 $crate::serve::history::HistoryError,
             > {
                 use $crate::serve::history::catalog;
-                let edges = self.catalog_all_edges().await?;
-                Ok(catalog::lineage_slice(edges, root, depth))
+                let Some(root) = root else {
+                    return self.catalog_all_edges().await;
+                };
+                // Walk outward from the root over only the edges that touch
+                // the frontier, decoding only those rows (#1168, R412).
+                let mut frontier = vec![root.to_string()];
+                let mut reached: std::collections::HashSet<String> =
+                    std::collections::HashSet::from([root.to_string()]);
+                let mut kept: std::collections::BTreeMap<
+                    (String, String),
+                    catalog::CatalogLineageEdge,
+                > = std::collections::BTreeMap::new();
+                for _ in 0..depth.max(1) {
+                    let mut next = Vec::new();
+                    for e in self.catalog_edges_touching(&frontier).await? {
+                        for end in [&e.src_id, &e.dst_id] {
+                            if reached.insert(end.clone()) {
+                                next.push(end.clone());
+                            }
+                        }
+                        kept.entry((e.src_id.clone(), e.dst_id.clone())).or_insert(e);
+                    }
+                    if next.is_empty() {
+                        break;
+                    }
+                    frontier = next;
+                }
+                let mut edges: Vec<_> = kept.into_values().collect();
+                edges.sort_by(|a, b| {
+                    b.last_seen
+                        .cmp(&a.last_seen)
+                        .then_with(|| a.src_id.cmp(&b.src_id))
+                        .then_with(|| a.dst_id.cmp(&b.dst_id))
+                });
+                Ok(edges)
             }
 
             async fn catalog_purge(
@@ -10820,6 +10864,70 @@ macro_rules! impl_sql_history {
                 }
                 tx.commit().await.map_err(backend)?;
                 Ok(Some(deleted.rows_affected()))
+            }
+
+            /// Every edge with one end in `ids`, newest activity first. Only the
+            /// matching rows are read and decoded; one that does not decode is
+            /// skipped, logged and counted, never failing the read (#1168, R412).
+            async fn catalog_edges_touching(
+                &self,
+                ids: &[String],
+            ) -> Result<
+                Vec<$crate::serve::history::catalog::CatalogLineageEdge>,
+                $crate::serve::history::HistoryError,
+            > {
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let mut seen = std::collections::HashSet::new();
+                let mut edges: Vec<$crate::serve::history::catalog::CatalogLineageEdge> =
+                    Vec::new();
+                for chunk in ids.chunks(sql::EDGE_CHUNK) {
+                    let n = chunk.len();
+                    let query = format!(
+                        "SELECT src_id, dst_id, body FROM faucet_catalog_edges \
+                         WHERE src_id IN ({}) OR dst_id IN ({}) \
+                         ORDER BY last_seen DESC, src_id, dst_id",
+                        sql::in_list(&self.pool, 1, n),
+                        sql::in_list(&self.pool, n + 1, n),
+                    );
+                    let mut q = sqlx::query(&query);
+                    for id in chunk.iter().chain(chunk.iter()) {
+                        q = q.bind(id);
+                    }
+                    for r in q.fetch_all(&self.pool).await.map_err(backend)? {
+                        let src: String = r.try_get("src_id").map_err(backend)?;
+                        let dst: String = r.try_get("dst_id").map_err(backend)?;
+                        if !seen.insert((src.clone(), dst.clone())) {
+                            continue;
+                        }
+                        let body: String = r.try_get("body").map_err(backend)?;
+                        match sql::decode_json(&body, "catalog edge") {
+                            Ok(edge) => edges.push(edge),
+                            Err(e) => {
+                                $crate::serve::metrics::record_unparseable_values(
+                                    "catalog_edges",
+                                    "body",
+                                    1,
+                                );
+                                tracing::warn!(
+                                    src,
+                                    dst,
+                                    error = %e,
+                                    "run history: a lineage edge next to the requested dataset \
+                                     is unreadable and was left out"
+                                );
+                            }
+                        }
+                    }
+                }
+                edges.sort_by(|a, b| {
+                    b.last_seen
+                        .cmp(&a.last_seen)
+                        .then_with(|| a.src_id.cmp(&b.src_id))
+                        .then_with(|| a.dst_id.cmp(&b.dst_id))
+                });
+                Ok(edges)
             }
 
             /// Every catalog lineage edge, newest activity first (#279).

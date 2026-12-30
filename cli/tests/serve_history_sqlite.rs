@@ -3503,3 +3503,128 @@ async fn deleting_a_tenant_removes_queued_completion_deliveries() {
     );
     assert!(h.claim_completion_callback().await.unwrap().is_none());
 }
+
+/// #1168 R443: a database this binary refuses is not modified before the
+/// refusal: no table or index is created in it.
+#[tokio::test]
+async fn a_refused_database_receives_no_writes() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("future.db");
+    let url = format!("sqlite:{}?mode=rwc", path.display());
+    {
+        let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for stmt in [
+            "CREATE TABLE faucet_serve_schema (id TEXT PRIMARY KEY, version TEXT NOT NULL)",
+            "INSERT INTO faucet_serve_schema VALUES ('schema','99')",
+        ] {
+            sqlx::query(stmt).execute(&mut conn).await.unwrap();
+        }
+        conn.close().await.unwrap();
+    }
+    let err = SqliteHistory::connect(
+        &format!("sqlite:{}", path.display()),
+        Duration::from_secs(60),
+        Duration::from_secs(30),
+        "i1".into(),
+    )
+    .await
+    .err()
+    .expect("a newer schema without min_readable is refused");
+    assert!(
+        faucet_cli::serve::history::sql::schema_too_new(&err),
+        "{err}"
+    );
+    let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let objects: Vec<(String,)> = sqlx::query_as(
+        "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        objects,
+        vec![("faucet_serve_schema".to_string(),)],
+        "nothing was created in a refused database"
+    );
+}
+
+/// #1168 R438 / R439: a run whose label rows are incomplete or absent (a v11
+/// peer wrote it, or a migration was interrupted) is indexed by the startup
+/// pass and by the periodic repair, and a label filter then finds it.
+#[tokio::test]
+async fn label_rows_are_completed_at_startup_and_by_the_repair() {
+    use faucet_cli::serve::history::labels::LabelFilter;
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.db");
+    let url = format!("sqlite:{}?mode=rwc", path.display());
+    let labelled = |id: &str| {
+        let mut labels = BTreeMap::new();
+        labels.insert("env".to_string(), "prod".to_string());
+        labels.insert("team".to_string(), "data".to_string());
+        RunRecord::queued(id.into(), None, labels, None, Utc::now())
+    };
+    let filter = |raw: &str| ListFilter {
+        labels: vec![LabelFilter::parse(raw).unwrap()],
+        limit: 50,
+        ..Default::default()
+    };
+    {
+        let s = SqliteHistory::connect(
+            &format!("sqlite:{}", path.display()),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            "i1".into(),
+        )
+        .await
+        .unwrap();
+        for id in ["a", "b", "c"] {
+            s.upsert(&labelled(id)).await.unwrap();
+        }
+        assert_eq!(s.list(&filter("team:data")).await.unwrap().runs.len(), 3);
+    }
+    // Interrupted migration: run "a" kept one of its two labels and was never
+    // marked complete; a v11 peer wrote "b" with no label rows at all.
+    {
+        let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for stmt in [
+            "UPDATE faucet_serve_runs SET labels_v = NULL WHERE run_id IN ('a','b')",
+            "DELETE FROM faucet_serve_run_labels WHERE run_id = 'a' AND key = 'team'",
+            "DELETE FROM faucet_serve_run_labels WHERE run_id = 'b'",
+        ] {
+            sqlx::query(stmt).execute(&mut conn).await.unwrap();
+        }
+        conn.close().await.unwrap();
+    }
+    // Startup completes both before the server serves.
+    let s = SqliteHistory::connect(
+        &format!("sqlite:{}", path.display()),
+        Duration::from_secs(60),
+        Duration::from_secs(30),
+        "i2".into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.list(&filter("team:data")).await.unwrap().runs.len(),
+        3,
+        "the startup pass restored the missing label rows"
+    );
+    // A peer that predates the marker writes a run after startup: the repair
+    // finds it.
+    {
+        let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for stmt in [
+            "UPDATE faucet_serve_runs SET labels_v = NULL WHERE run_id = 'c'",
+            "DELETE FROM faucet_serve_run_labels WHERE run_id = 'c'",
+        ] {
+            sqlx::query(stmt).execute(&mut conn).await.unwrap();
+        }
+        conn.close().await.unwrap();
+    }
+    assert_eq!(s.list(&filter("env:prod")).await.unwrap().runs.len(), 2);
+    assert_eq!(s.repair_labels(10).await.unwrap(), 1);
+    assert_eq!(s.list(&filter("env:prod")).await.unwrap().runs.len(), 3);
+    assert_eq!(s.repair_labels(10).await.unwrap(), 0, "nothing is left");
+}
