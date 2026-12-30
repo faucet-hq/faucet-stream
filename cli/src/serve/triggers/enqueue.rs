@@ -412,15 +412,25 @@ async fn fire_one(
         use crate::serve::history::Claim;
         match state
             .history()
-            .claim_idempotency(&legacy, MARKER_FINGERPRINT, &marker_run, state.idempotency_retention())
+            .claim_idempotency(
+                &legacy,
+                MARKER_FINGERPRINT,
+                &marker_run,
+                state.idempotency_retention(),
+            )
             .await
         {
-            Ok(Claim::Fresh | Claim::InDoubt(_) | Claim::RunRemoved(_)) => marker = Some(marker_run),
+            Ok(Claim::Fresh | Claim::InDoubt(_) | Claim::RunRemoved(_)) => {
+                marker = Some(marker_run)
+            }
             // Another version-2 event (or this one, retried) holds the marker.
             Ok(Claim::Replay(id)) if id.starts_with(MARKER_PREFIX) => {}
             // A real version-1 fire holds the key.
             Ok(Claim::Replay(_) | Claim::Conflict) => {
-                tracing::info!(trigger = compiled.name(), "an event already fired under its original key");
+                tracing::info!(
+                    trigger = compiled.name(),
+                    "an event already fired under its original key"
+                );
                 metrics::coalesced(compiled.name());
                 return FireOutcome::Coalesced;
             }

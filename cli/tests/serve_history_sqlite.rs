@@ -3765,3 +3765,40 @@ async fn the_whole_graph_read_skips_and_counts_unreadable_edges() {
     let rooted = s.catalog_lineage_report(Some("b"), 3).await.unwrap();
     assert_eq!(rooted.skipped, 2);
 }
+
+/// A migration step that hit a lock timeout (SQLSTATE 55P03) is retried, and
+/// one that failed any other way is not (#1168, R441).
+#[tokio::test]
+async fn a_migration_step_retries_only_a_lock_timeout_by_code() {
+    use faucet_cli::serve::history::HistoryError;
+    use faucet_cli::serve::history::sql::{LOCK_TIMEOUT_TAG, retrying_locks};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = AtomicUsize::new(0);
+    let out = retrying_locks("test step", || async {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(HistoryError::BackendClassified {
+                message: format!("step: busy ({LOCK_TIMEOUT_TAG})"),
+                transience: faucet_cli::serve::history::Transience::Transient,
+            })
+        } else {
+            Ok(7)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(out, 7);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let calls = AtomicUsize::new(0);
+    let err = retrying_locks("test step", || async {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Err::<(), _>(HistoryError::BackendClassified {
+            message: "step: syntax error".into(),
+            transience: faucet_cli::serve::history::Transience::Unknown,
+        })
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("syntax error"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

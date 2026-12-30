@@ -3204,12 +3204,15 @@ async fn settle_bookmark(state: &ServerState, t: &Target) -> Result<(), ServeErr
     committed
 }
 
-/// Whether two spellings name one principal: equal, or equal once a tenant
-/// qualifier (`tenant:name` / `tenant::name`) is dropped from either, so a
-/// retry by the same caller is recognised however the store recorded it.
-pub(crate) fn same_principal(a: &str, b: &str) -> bool {
-    let bare = |s: &str| s.rsplit([':']).next().unwrap_or(s).to_string();
-    a == b || bare(a) == bare(b)
+/// Whether a recorded principal (`by`) is the caller: the whole normalised
+/// principal is equal, or equals the caller's name qualified with the request's
+/// tenant (`tenant:name`; `tenant::name` is the same spelling). A different
+/// principal that merely shares a last segment is never the same caller.
+pub(crate) fn same_principal(recorded: &str, actor: &str, tenant: Option<&str>) -> bool {
+    let norm = |s: &str| s.replace("::", ":");
+    let recorded = norm(recorded);
+    let actor = norm(actor);
+    recorded == actor || tenant.is_some_and(|t| recorded == format!("{t}:{actor}"))
 }
 
 /// Move a delivery forward past events that will not be delivered, leaving
@@ -3250,7 +3253,7 @@ pub async fn skip(
                 if gaps.iter().any(|g| {
                     g.from.get() == f
                         && g.to.get() == wanted
-                        && same_principal(&g.by, &actor.principal)
+                        && same_principal(&g.by, &actor.principal, tenant)
                 }) {
                     return Ok(Moved {
                         from: f,

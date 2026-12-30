@@ -155,6 +155,14 @@ pub fn read_google_credentials_file(
 ) -> Result<String, FaucetError> {
     use std::io::Read;
     let policy = caller_policy();
+    // The path policy and the server's file guard speak first: nothing about a
+    // path outside them (whether it exists, what kind of file it is) is read
+    // or revealed by a stat.
+    if let Some(p) = policy.as_deref().filter(|p| p.path_roots().is_some()) {
+        p.check_path(&path.to_string_lossy())
+            .map_err(|r| refused(connector, field, format!("'{}': {r}", path.display())))?;
+    }
+    crate::path_guard::check(path)?;
     // Stat before opening: opening a FIFO or device by name can block.
     if let Ok(meta) = std::fs::metadata(path)
         && !meta.is_file()
@@ -296,6 +304,23 @@ mod tests {
                 read_google_credentials_file("pubsub", "credentials", &ok).unwrap(),
                 SA
             );
+        })
+        .await;
+    }
+
+    /// A path outside the caller's roots is refused by the policy before any
+    /// stat, so the answer never says what kind of file it is.
+    #[tokio::test]
+    async fn a_path_outside_the_roots_is_refused_before_it_is_inspected() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let policy = Arc::new(ReferencePolicy::deny_all().with_path_roots([root.path()]));
+        crate::http::with_reference_policy(policy, async {
+            let err = read_google_credentials_file("pubsub", "credentials", outside.path())
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("regular file"), "{err}");
+            assert!(err.contains("pubsub: `credentials`"), "{err}");
         })
         .await;
     }

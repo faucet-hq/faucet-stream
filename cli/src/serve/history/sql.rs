@@ -371,18 +371,21 @@ macro_rules! migrate {
                         let Some(t) = $crate::serve::history::sql::body_tenant(&body) else {
                             continue;
                         };
-                        sqlx::query(&format!(
-                            "UPDATE faucet_usage SET tenant={} WHERE run_id={} AND row_id={}",
-                            $crate::serve::history::sql::bind_mark(&*$pool, 1),
-                            $crate::serve::history::sql::bind_mark(&*$pool, 2),
-                            $crate::serve::history::sql::bind_mark(&*$pool, 3),
-                        ))
-                        .bind(t)
-                        .bind(run_id)
-                        .bind(row_id)
-                        .execute($pool)
-                        .await
-                        .map_err(|e| ctx("backfilling usage tenants", e))?;
+                        $crate::serve::history::sql::retrying_locks("backfilling usage tenants", || async {
+                            sqlx::query(&format!(
+                                "UPDATE faucet_usage SET tenant={} WHERE run_id={} AND row_id={}",
+                                $crate::serve::history::sql::bind_mark(&*$pool, 1),
+                                $crate::serve::history::sql::bind_mark(&*$pool, 2),
+                                $crate::serve::history::sql::bind_mark(&*$pool, 3),
+                            ))
+                            .bind(t.clone())
+                            .bind(run_id.clone())
+                            .bind(row_id.clone())
+                            .execute($pool)
+                            .await
+                            .map_err(|e| ctx("backfilling usage tenants", e))
+                        })
+                        .await?;
                     }
                 }
                 let mut after = String::new();
@@ -407,16 +410,19 @@ macro_rules! migrate {
                         let Some(t) = $crate::serve::history::sql::body_tenant(&body) else {
                             continue;
                         };
-                        sqlx::query(&format!(
-                            "UPDATE faucet_serve_changes SET tenant={} WHERE id={}",
-                            $crate::serve::history::sql::bind_mark(&*$pool, 1),
-                            $crate::serve::history::sql::bind_mark(&*$pool, 2),
-                        ))
-                        .bind(t)
-                        .bind(id)
-                        .execute($pool)
-                        .await
-                        .map_err(|e| ctx("backfilling change tenants", e))?;
+                        $crate::serve::history::sql::retrying_locks("backfilling change tenants", || async {
+                            sqlx::query(&format!(
+                                "UPDATE faucet_serve_changes SET tenant={} WHERE id={}",
+                                $crate::serve::history::sql::bind_mark(&*$pool, 1),
+                                $crate::serve::history::sql::bind_mark(&*$pool, 2),
+                            ))
+                            .bind(t.clone())
+                            .bind(id.clone())
+                            .execute($pool)
+                            .await
+                            .map_err(|e| ctx("backfilling change tenants", e))
+                        })
+                        .await?;
                     }
                 }
             }
@@ -459,27 +465,30 @@ macro_rules! migrate {
                 ("schema", SCHEMA_VERSION),
                 ("min_readable", MIN_READABLE_SCHEMA),
             ] {
-                sqlx::query(&format!(
-                    "INSERT INTO faucet_serve_schema (id, version) VALUES ({}, {}) \
-                     ON CONFLICT (id) DO UPDATE SET version = CASE WHEN {} THEN \
-                     CASE WHEN CAST(faucet_serve_schema.version AS BIGINT) \
-                     < CAST(excluded.version AS BIGINT) \
-                     THEN excluded.version ELSE faucet_serve_schema.version END \
-                     WHEN faucet_serve_schema.id = 'min_readable' THEN excluded.version \
-                     ELSE faucet_serve_schema.version END",
-                    $crate::serve::history::sql::bind_mark(&*$pool, 1),
-                    $crate::serve::history::sql::bind_mark(&*$pool, 2),
-                    $crate::serve::history::sql::is_count(
-                        $crate::serve::history::sql::dialect_of(&*$pool),
-                        "faucet_serve_schema.version"
-                    )
-                ))
-                .bind(id)
-                .bind(version.to_string())
-                .execute($pool)
-                .await
-                .map(|_| ())
-                .map_err(|e| ctx("stamping the run-history schema version", e))?;
+                $crate::serve::history::sql::retrying_locks("stamping the schema version", || async {
+                    sqlx::query(&format!(
+                        "INSERT INTO faucet_serve_schema (id, version) VALUES ({}, {}) \
+                         ON CONFLICT (id) DO UPDATE SET version = CASE WHEN {} THEN \
+                         CASE WHEN CAST(faucet_serve_schema.version AS BIGINT) \
+                         < CAST(excluded.version AS BIGINT) \
+                         THEN excluded.version ELSE faucet_serve_schema.version END \
+                         WHEN faucet_serve_schema.id = 'min_readable' THEN excluded.version \
+                         ELSE faucet_serve_schema.version END",
+                        $crate::serve::history::sql::bind_mark(&*$pool, 1),
+                        $crate::serve::history::sql::bind_mark(&*$pool, 2),
+                        $crate::serve::history::sql::is_count(
+                            $crate::serve::history::sql::dialect_of(&*$pool),
+                            "faucet_serve_schema.version"
+                        )
+                    ))
+                    .bind(id)
+                    .bind(version.to_string())
+                    .execute($pool)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| ctx("stamping the run-history schema version", e))
+                })
+                .await?;
             }
             Ok::<(), $crate::serve::history::HistoryError>(())
         }
@@ -675,6 +684,11 @@ pub async fn lock_backoff(attempt: u32) {
     tokio::time::sleep(Duration::from_millis(base_ms + jitter)).await;
 }
 
+/// Added to the text of a PostgreSQL lock-not-available error (SQLSTATE
+/// 55P03), so a migration retry recognises it by code rather than by the
+/// server's wording.
+pub const LOCK_TIMEOUT_TAG: &str = "SQLSTATE 55P03";
+
 /// Run a migration step, retrying it when the database says it could not take
 /// a row or table lock within the migration's short `lock_timeout` (a busy
 /// peer holding a run row): the same bounded retries as [`run_ddl`], so a
@@ -687,7 +701,7 @@ where
     let attempts = ddl_lock_attempts().max(1);
     for attempt in 1..=attempts {
         match step().await {
-            Err(e) if attempt < attempts && e.to_string().contains("lock timeout") => {
+            Err(e) if attempt < attempts && e.to_string().contains(LOCK_TIMEOUT_TAG) => {
                 tracing::warn!(
                     attempt,
                     what,
@@ -4395,6 +4409,12 @@ fn classified(message: String, e: &sqlx::Error) -> HistoryError {
     {
         note_demoted_node();
     }
+    let message = match e {
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("55P03") => {
+            format!("{message} ({LOCK_TIMEOUT_TAG})")
+        }
+        _ => message,
+    };
     if matches!(e, sqlx::Error::PoolTimedOut) {
         HistoryError::PoolTimedOut(message)
     } else if unreachable_of(e) {

@@ -417,7 +417,7 @@ groups:
             paused automatically: open the schedule in the console to see each
             failed tick's reason, then fix it or pause it.
       - alert: FaucetServeInlineOperationAbandoned
-        expr: increase(faucet_serve_inline_abandoned_total[1h]) > 0
+        expr: (time() - faucet_serve_inline_abandoned_last_unix_seconds) < 86400
         labels:
           severity: critical
         annotations:

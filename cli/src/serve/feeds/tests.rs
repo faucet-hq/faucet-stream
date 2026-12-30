@@ -194,6 +194,21 @@ fn the_gap_and_the_batch_respect_the_tenant() {
 }
 
 #[test]
+fn the_byte_flush_threshold_ignores_the_batch_limit_and_honours_the_tenant_ceiling() {
+    let d = delivery(json!({
+        "name": "t", "template": {"id": "t"},
+        "flush": {"max_bytes": "10KB"}, "max_batch": {"bytes": "1KB"}
+    }));
+    let flush = d.flush.max_bytes.bytes();
+    assert_eq!(runner::byte_flush_threshold(&d, None), flush);
+    let limits = TenantLimits {
+        max_bytes_per_run: Some(4000),
+        ..Default::default()
+    };
+    assert_eq!(runner::byte_flush_threshold(&d, Some(&limits)), 3000);
+}
+
+#[test]
 fn a_refusal_that_passes_with_time_is_not_counted() {
     for e in [
         ServeError::Draining,
@@ -830,8 +845,11 @@ async fn forgetting_a_delete_proof_survives_an_unreachable_history() {
 #[test]
 fn a_skip_retry_is_recognised_across_principal_spellings() {
     use super::service::same_principal;
-    assert!(same_principal("alice", "alice"));
-    assert!(same_principal("acme:alice", "alice"));
-    assert!(same_principal("acme::alice", "acme:alice"));
-    assert!(!same_principal("acme:alice", "acme:bob"));
+    assert!(same_principal("alice", "alice", None));
+    assert!(same_principal("acme:alice", "alice", Some("acme")));
+    assert!(same_principal("acme::alice", "alice", Some("acme")));
+    assert!(same_principal("acme::alice", "acme:alice", None));
+    assert!(!same_principal("acme:alice", "alice", None));
+    assert!(!same_principal("other:alice", "alice", Some("acme")));
+    assert!(!same_principal("acme:alice", "acme:bob", Some("acme")));
 }

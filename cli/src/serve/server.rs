@@ -1648,6 +1648,19 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         });
         crate::templates::metrics::describe();
     }
+    if let Ok(Some(at)) = state
+        .history()
+        .meta_get(crate::serve::metrics::INLINE_ABANDONED_KEY)
+        .await
+        && let Ok(at) = at.parse::<i64>()
+    {
+        crate::serve::metrics::set_inline_abandoned_last(at);
+        tracing::warn!(
+            at,
+            "the last shutdown of this deployment abandoned a rollback, verify repair or DLQ \
+             replay (--shutdown-inline-grace-secs expired); check that destination and bookmark agree"
+        );
+    }
     #[cfg(feature = "policy")]
     if let (Some(p), Some(path)) = (policy, &config.policy_path) {
         apply_policy_file(&state, config.policy_store, p, path)
@@ -1995,6 +2008,16 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         .is_err()
     {
         crate::serve::metrics::record_inline_abandoned();
+        // This process is about to exit and cannot be scraped: leave a durable
+        // note for the next server to report.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            state.history().meta_put(
+                crate::serve::metrics::INLINE_ABANDONED_KEY,
+                &chrono::Utc::now().timestamp().to_string(),
+            ),
+        )
+        .await;
         tracing::error!(
             remaining = state.registry().inline_ops(),
             "shutdown: rollback / verify / replay operation(s) were still running when the \

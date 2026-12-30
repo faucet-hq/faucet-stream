@@ -63,6 +63,10 @@ pub fn preinit(trigger: &str, kind: &'static str) {
         .increment(0);
     counter!("faucet_serve_trigger_errors_total", "trigger" => trigger.to_string(), "type" => kind)
         .increment(0);
+    counter!("faucet_serve_trigger_edge_confirm_failures_total", "trigger" => trigger.to_string())
+        .increment(0);
+    counter!("faucet_serve_trigger_listing_timeouts_total", "trigger" => trigger.to_string())
+        .increment(0);
     healthy(trigger, true);
 }
 pub fn fired(trigger: &str, kind: &'static str) {

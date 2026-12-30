@@ -103,6 +103,18 @@ pub fn effective_batch(d: &DeliverySpec, tenant: Option<&TenantLimits>) -> (u64,
     (events.max(1), bytes.max(1))
 }
 
+/// The bytes at which a delivery flushes: its `flush.max_bytes`, lowered only
+/// by the tenant's per-run byte ceiling (a run could never read more than
+/// that), never by `max_batch.bytes` (a batch limit decides how much one run
+/// reads, not when a run starts).
+pub fn byte_flush_threshold(d: &DeliverySpec, tenant: Option<&TenantLimits>) -> u64 {
+    let mut bytes = d.flush.max_bytes.bytes();
+    if let Some(b) = tenant.and_then(|t| t.max_bytes_per_run) {
+        bytes = bytes.min((b / 4).saturating_mul(3).max(1));
+    }
+    bytes.max(1)
+}
+
 /// Decide what to do with a delivery from the store's view (`head`, `dh`,
 /// and `undelivered_bytes`: the bytes from its cursor on, or an upper bound)
 /// and the last status this server read. Pure.
@@ -582,8 +594,7 @@ async fn claim_step(
         let max_rows = w.delivery.flush.max_events.min(100_000);
         // The byte limit that applies to this delivery: a tenant's lower
         // limit counts, as it does for the batch.
-        let (_, effective_bytes) = effective_batch(&w.delivery, w.tenant_limits.as_ref());
-        let threshold = w.delivery.flush.max_bytes.bytes().min(effective_bytes);
+        let threshold = byte_flush_threshold(&w.delivery, w.tenant_limits.as_ref());
         let reached = w
             .store
             .reaches_bytes(&calls, &w.feed.uid, cursor, threshold, max_rows)
