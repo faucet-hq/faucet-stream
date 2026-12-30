@@ -1,0 +1,4 @@
+# expect: terminationGracePeriodSeconds: 160
+serve:
+  history:
+    backend: sqlite

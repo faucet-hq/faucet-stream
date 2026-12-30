@@ -188,8 +188,9 @@ the later claim registers, and counted in `faucet_serve_stale_attempts_total`.
   down longer than the drain, between the sink write and the terminal write
   keeps the at-least-once contract described below. Set
   `terminationGracePeriodSeconds` above the sum of the shutdown grace (60 s),
-  the cooperative flush (30 s), this drain (15 s) and the log flush (20 s); the
-  chart defaults to 130.
+  the cooperative flush (30 s), the rollback / verify / replay operations that
+  run inside a request (`--shutdown-inline-grace-secs`, 30 s), this drain
+  (15 s) and the log flush (20 s); the chart defaults to 160 and refuses less.
 - **A sharded run whose record this binary cannot read.** If every shard has
   finished but the parent's record was written by a newer release, the sweep
   skips it (it never rewrites a record it cannot read) and reports it:

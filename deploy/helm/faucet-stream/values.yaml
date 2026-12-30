@@ -588,9 +588,14 @@ serve:
   # Graceful drain: serve handles SIGTERM (--shutdown-grace-secs, default 60).
   # The worst case is the sum of what a stop does in turn: the run drain
   # (shutdown grace 60 s), the cooperative flush of cancelled runs (30 s), the
-  # drain of terminal writes the history refused (15 s), and the run-log
-  # persist and ship (10 s + 10 s), plus 5 s of margin: 60+30+15+10+10+5 = 130.
-  terminationGracePeriodSeconds: 130
+  # rollback / verify / DLQ-replay operations that run inside a request
+  # (--shutdown-inline-grace-secs, default 30 s; they have no cancel signal and
+  # must finish their rewind), the drain of terminal writes the history refused
+  # (15 s), and the run-log persist and ship (10 s + 10 s), plus 5 s of margin:
+  # 60+30+30+15+10+10+5 = 160. The chart refuses anything shorter. If you raise
+  # --shutdown-grace-secs or --shutdown-inline-grace-secs (serve.extraArgs),
+  # raise this by the same amount.
+  terminationGracePeriodSeconds: 160
 
   podAnnotations: {}
   podLabels: {}

@@ -374,6 +374,24 @@ sqlite
 {{- end -}}
 {{- end -}}
 
+{{/*
+The backend an inline serve.history.url names, read with the server's own
+--history grammar: "postgres", "sqlite" or "memory"; empty when there is no
+inline url or it is not one the server accepts. The process picks its backend
+from the url, so validation.yaml compares this with serve.history.backend and
+with what a clustered deployment needs (#1168, R301).
+*/}}
+{{- define "faucet-stream.historyUrlBackend" -}}
+{{- $u := toString (default "" .Values.serve.history.url) -}}
+{{- if or (hasPrefix "postgres://" $u) (hasPrefix "postgresql://" $u) -}}
+postgres
+{{- else if hasPrefix "sqlite:" $u -}}
+sqlite
+{{- else if eq $u "memory" -}}
+memory
+{{- end -}}
+{{- end -}}
+
 {{/* "true" when serve.history.url reaches the pod through the chart's Secret:
      any url but memory, unless an existingSecret is given. */}}
 {{- define "faucet-stream.historyUrlSecret" -}}

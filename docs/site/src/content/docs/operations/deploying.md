@@ -120,9 +120,11 @@ config file in the image
 
 A `faucet serve` pod needs `terminationGracePeriodSeconds` above the sum of
 what a stop does in turn: `--shutdown-grace-secs` (60 s), the cooperative flush
-of cancelled runs (30 s), the drain of terminal writes the history refused
-(15 s) and the run-log persist and ship (20 s) — 125 s, so the chart defaults
-to 130. The same arithmetic applies to a Docker `--stop-timeout` and a systemd
+of cancelled runs (30 s), the rollback, verify-repair and DLQ-replay operations
+that run inside a request and have no cancel signal
+(`--shutdown-inline-grace-secs`, 30 s), the drain of terminal writes the history
+refused (15 s) and the run-log persist and ship (20 s) — 155 s, so the chart
+defaults to 160 and refuses a smaller value. The same arithmetic applies to a Docker `--stop-timeout` and a systemd
 `TimeoutStopSec`.
 
 `faucet serve` keeps its run history in `$FAUCET_DATA_DIR/history.db` unless

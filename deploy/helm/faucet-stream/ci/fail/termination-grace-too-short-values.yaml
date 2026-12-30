@@ -1,0 +1,3 @@
+# expect-error: serve.terminationGracePeriodSeconds must be at least 160
+serve:
+  terminationGracePeriodSeconds: 130

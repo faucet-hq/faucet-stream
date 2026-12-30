@@ -795,7 +795,7 @@ template) `POST /v1/templates/{id}/runs`, `run_template` and a template trigger.
 | `POST` | `/v1/templates/{id}/fanout` | `200` | Trigger a template once per tenant (`tenants: "all" \| [ids]`, `fanout_concurrency`) — operator / `RunWrite` |
 | `GET` | `/v1/triggers` | `200` | The `--triggers` file's triggers with live health, `last_fire`, `fired_total` / `errors_total` since start, and for a webhook its `methods`, `debounce_secs`, `dedupe_header` and accepted `content_types` (viewer / `StatusRead`; `triggers` feature) |
 | `GET` | `/healthz` | `200` | Liveness (unauthenticated) |
-| `GET` | `/readyz` | `200`/`503` | Readiness (unauthenticated) |
+| `GET` | `/readyz` | `200`/`503` | Readiness (unauthenticated); `503` while the history is degraded or unreachable, the queue is full, the server is draining, or the policy seed is pending (#1168) |
 | `GET` | `/metrics` | `200` | Prometheus exposition (unauthenticated) |
 
 ### `POST /v1/runs`

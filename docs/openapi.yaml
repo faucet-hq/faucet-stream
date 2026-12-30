@@ -264,6 +264,13 @@ paths:
         (#806), the persisted read returns the log-service link instead of
         nothing — a trailing `{"aged_out":true,"link":"…"}` record (`jsonl`) or
         a closing line (`text`) — and the SSE stream opens with a `link` event.
+        Only a finished run that captured logs gets the link: a queued or
+        running run, or one that never logged, answers an empty page.
+
+
+        A persisted page carries `X-Faucet-Last-Seq` (the sequence of its last
+        line: pass it as `after` to continue; the `text` body has no sequence
+        numbers) and `X-Faucet-More` (`true` while more lines follow).
       operationId: streamRunLogs
       parameters:
         - { $ref: "#/components/parameters/RunId" }
@@ -285,6 +292,13 @@ paths:
       responses:
         "200":
           description: SSE stream (default), NDJSON (`format=jsonl`), or plain text (`format=text`).
+          headers:
+            X-Faucet-Last-Seq:
+              description: Persisted reads only. The sequence of the page's last line.
+              schema: { type: integer, format: int64 }
+            X-Faucet-More:
+              description: Persisted reads only. `true` when more lines follow the page.
+              schema: { type: string, enum: ["true", "false"] }
           content:
             text/event-stream:
               schema: { type: string }
