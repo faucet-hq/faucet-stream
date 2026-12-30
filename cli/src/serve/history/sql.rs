@@ -1362,6 +1362,10 @@ pub struct Stmts {
     pub trigger_edge_rearm: String,
     pub trigger_edge_retract: String,
     pub trigger_edge_current: String,
+    /// Mark crossing `ordinal` confirmed. Params: trigger, ordinal.
+    pub trigger_edge_confirm: String,
+    /// The ordinal of the latest crossing when disarmed and unconfirmed. Param: trigger.
+    pub trigger_edge_pending: String,
     /// List run IDs owned by this instance that have a pending cancellation request.
     pub pending_cancellations: String,
     /// Upsert this instance's membership heartbeat into `faucet_serve_instances`.
@@ -2355,10 +2359,18 @@ impl Stmts {
                 .into(),
             trigger_edge_retract: "UPDATE faucet_serve_trigger_edges \
                 SET ordinal = CAST(CAST(ordinal AS BIGINT) - 1 AS TEXT), armed = '1' \
-                WHERE trigger_name = $1 AND ordinal = $2 AND armed = '0'"
+                WHERE trigger_name = $1 AND ordinal = $2 AND armed = '0' \
+                AND (confirmed IS NULL OR confirmed <> ordinal)"
                 .into(),
             trigger_edge_current: "SELECT ordinal FROM faucet_serve_trigger_edges \
                 WHERE trigger_name = $1 AND armed = '0'"
+                .into(),
+            trigger_edge_confirm: "UPDATE faucet_serve_trigger_edges SET confirmed = $1 \
+                WHERE trigger_name = $2 AND ordinal = $3 AND armed = '0'"
+                .into(),
+            trigger_edge_pending: "SELECT ordinal FROM faucet_serve_trigger_edges \
+                WHERE trigger_name = $1 AND armed = '0' \
+                AND (confirmed IS NULL OR confirmed <> ordinal)"
                 .into(),
             cancel_flagged_pending_shards: "UPDATE faucet_serve_shards \
                 SET status = 'cancelled', finished_at = $1 \
@@ -3184,10 +3196,18 @@ impl Stmts {
                 .into(),
             trigger_edge_retract: "UPDATE faucet_serve_trigger_edges \
                 SET ordinal = CAST(CAST(ordinal AS INTEGER) - 1 AS TEXT), armed = '1' \
-                WHERE trigger_name = ? AND ordinal = ? AND armed = '0'"
+                WHERE trigger_name = ? AND ordinal = ? AND armed = '0' \
+                AND (confirmed IS NULL OR confirmed <> ordinal)"
                 .into(),
             trigger_edge_current: "SELECT ordinal FROM faucet_serve_trigger_edges \
                 WHERE trigger_name = ? AND armed = '0'"
+                .into(),
+            trigger_edge_confirm: "UPDATE faucet_serve_trigger_edges SET confirmed = ? \
+                WHERE trigger_name = ? AND ordinal = ? AND armed = '0'"
+                .into(),
+            trigger_edge_pending: "SELECT ordinal FROM faucet_serve_trigger_edges \
+                WHERE trigger_name = ? AND armed = '0' \
+                AND (confirmed IS NULL OR confirmed <> ordinal)"
                 .into(),
             cancel_flagged_pending_shards: "UPDATE faucet_serve_shards \
                 SET status = 'cancelled', finished_at = ? \
@@ -7326,6 +7346,40 @@ macro_rules! impl_sql_history {
                 use sqlx::Row as _;
                 let backend = $crate::serve::history::sql::classify_backend_error;
                 let row = sqlx::query(&self.stmts.trigger_edge_current)
+                    .bind(trigger)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                let ordinal: String = row.try_get("ordinal").map_err(backend)?;
+                $crate::serve::history::sql::parse_edge_ordinal(&ordinal).map(Some)
+            }
+
+            async fn trigger_edge_confirm(
+                &self,
+                trigger: &str,
+                ordinal: u64,
+            ) -> Result<(), $crate::serve::history::HistoryError> {
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                sqlx::query(&self.stmts.trigger_edge_confirm)
+                    .bind(ordinal.to_string())
+                    .bind(trigger)
+                    .bind(ordinal.to_string())
+                    .execute(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                Ok(())
+            }
+
+            async fn trigger_edge_pending(
+                &self,
+                trigger: &str,
+            ) -> Result<Option<u64>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let row = sqlx::query(&self.stmts.trigger_edge_pending)
                     .bind(trigger)
                     .fetch_optional(&self.pool)
                     .await

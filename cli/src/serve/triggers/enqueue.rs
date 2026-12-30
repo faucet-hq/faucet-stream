@@ -492,11 +492,22 @@ async fn fire_one(
             metrics::dropped(compiled.name(), TENANT_LIMIT);
             FireOutcome::Dropped(TENANT_LIMIT)
         }
-        Err(crate::serve::error::ServeError::Conflict(m)) if kind == "queue_depth" => {
+        // Only the idempotency key naming a run (a receipt that this crossing
+        // already submitted) settles a queue edge; any other conflict (a
+        // tenant connection missing or needing re-auth, a limit) stopped the
+        // submission before a key was claimed, so the edge is retried (#1168,
+        // CORE-R20).
+        Err(crate::serve::error::ServeError::Conflict(m))
+            if kind == "queue_depth" && m == crate::serve::runner::IDEMPOTENCY_CONFLICT =>
+        {
             count_error(state, compiled, kind);
             FireOutcome::Error(format!(
                 "{EDGE_KEY_USED} for a different run, not committing: {m}"
             ))
+        }
+        Err(crate::serve::error::ServeError::Conflict(m)) if kind == "queue_depth" => {
+            count_error(state, compiled, kind);
+            FireOutcome::Error(format!("submission refused, retrying: {m}"))
         }
         Err(crate::serve::error::ServeError::Conflict(m)) => {
             tracing::info!(trigger = compiled.name(), reason = %m, "trigger fire coalesced");
@@ -1072,6 +1083,8 @@ mod tests {
             key: "k".into(),
             size: 1,
             last_modified: "2026-06-12T00:00:00Z".into(),
+            etag: None,
+            key_v: 1,
         };
         let req = build_submit_request(&compiled_webhook(), &event, "version: 1".into(), "now");
         assert_eq!(req.name.as_deref(), Some("hook:k"));

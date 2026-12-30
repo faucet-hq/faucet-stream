@@ -563,6 +563,17 @@ impl Watcher for ObjectArrivalWatcher {
                 .then(a.key.cmp(&b.key))
         });
         let fired_at = chrono::Utc::now().to_rfc3339();
+        // The key shape every live member understands; a mixed cluster keeps
+        // the original one until the rollout is done (#1168, CORE-R21).
+        let key_v = match crate::runtime::server::members_have(
+            state,
+            crate::serve::history::CAP_TRIGGER_KEYS_V2,
+        )
+        .await
+        {
+            Ok(true) => 2,
+            _ => 1,
+        };
         let mut fired = false;
         // A fire a retry cannot fix (a config that does not load for this
         // object) is skipped past and reported, so one bad object cannot
@@ -579,6 +590,8 @@ impl Watcher for ObjectArrivalWatcher {
                         key: o.key.clone(),
                         size: o.size,
                         last_modified: o.last_modified.to_rfc3339(),
+                        etag: o.etag.clone(),
+                        key_v,
                     };
                     match enqueue::fire(state, &self.compiled, event, &fired_at).await {
                         outcome if outcome.committed() => {
@@ -609,7 +622,7 @@ impl Watcher for ObjectArrivalWatcher {
                 // time (unique, it only grows); a batch of late objects only
                 // shares its newest time with an earlier batch, so it also
                 // keys on what it holds.
-                let watermark = if new.iter().any(|o| self.cursor.is_newest(o)) {
+                let watermark = if key_v >= 2 || new.iter().any(|o| self.cursor.is_newest(o)) {
                     newest.to_rfc3339()
                 } else {
                     format!("{}:late:{}", newest.to_rfc3339(), batch_digest(&new))
@@ -618,6 +631,8 @@ impl Watcher for ObjectArrivalWatcher {
                     bucket: self.bucket.clone(),
                     count: new.len(),
                     watermark,
+                    digest: batch_digest(&new),
+                    key_v,
                 };
                 match enqueue::fire(state, &self.compiled, event, &fired_at).await {
                     outcome if outcome.committed() => {

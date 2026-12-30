@@ -3628,3 +3628,31 @@ async fn label_rows_are_completed_at_startup_and_by_the_repair() {
     assert_eq!(s.list(&filter("env:prod")).await.unwrap().runs.len(), 3);
     assert_eq!(s.repair_labels(10).await.unwrap(), 0, "nothing is left");
 }
+
+/// #1168 CORE-R19: a confirmed crossing is settled in the stored edge: it is
+/// no longer pending, a retract cannot undo it, and the next rise opens a new
+/// pending crossing.
+#[tokio::test]
+async fn a_confirmed_crossing_is_settled_and_cannot_be_retracted() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "edges.db").await;
+    let first = s.trigger_edge_rise("q").await.unwrap().expect("rises");
+    assert_eq!(s.trigger_edge_pending("q").await.unwrap(), Some(first));
+    s.trigger_edge_confirm("q", first).await.unwrap();
+    assert_eq!(s.trigger_edge_pending("q").await.unwrap(), None, "settled");
+    s.trigger_edge_retract("q", first).await.unwrap();
+    assert_eq!(
+        s.trigger_edge_current("q").await.unwrap(),
+        Some(first),
+        "a confirmed crossing stays disarmed"
+    );
+    // Confirming an ordinal that is not the latest does nothing.
+    s.trigger_edge_confirm("q", first + 5).await.unwrap();
+    s.trigger_edge_rearm("q").await.unwrap();
+    let second = s.trigger_edge_rise("q").await.unwrap().expect("rises again");
+    assert_eq!(second, first + 1);
+    assert_eq!(s.trigger_edge_pending("q").await.unwrap(), Some(second));
+    // An unconfirmed rise can still be retracted.
+    s.trigger_edge_retract("q", second).await.unwrap();
+    assert_eq!(s.trigger_edge_pending("q").await.unwrap(), None);
+}

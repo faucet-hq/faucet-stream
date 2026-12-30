@@ -757,6 +757,12 @@ impl RunHistory for FallbackHistory {
     async fn trigger_edge_retract(&self, trigger: &str, ordinal: u64) -> Result<(), HistoryError> {
         strict!(self, p => p.trigger_edge_retract(trigger, ordinal), f => f.trigger_edge_retract(trigger, ordinal))
     }
+    async fn trigger_edge_confirm(&self, trigger: &str, ordinal: u64) -> Result<(), HistoryError> {
+        strict!(self, p => p.trigger_edge_confirm(trigger, ordinal), f => f.trigger_edge_confirm(trigger, ordinal))
+    }
+    async fn trigger_edge_pending(&self, trigger: &str) -> Result<Option<u64>, HistoryError> {
+        strict!(self, p => p.trigger_edge_pending(trigger), f => f.trigger_edge_pending(trigger))
+    }
 
     async fn record_audit(&self, entry: &AuditEntry) -> Result<(), HistoryError> {
         via!(self, p => p.record_audit(entry), f => f.record_audit(entry))

@@ -43,10 +43,6 @@ pub enum ServeError {
     },
     /// 409 — delete on a running run, or idempotency key reused with a new payload.
     Conflict(String),
-    /// 409 — an idempotency key already names a different submission. The wire
-    /// body is the same as [`ServeError::Conflict`]; the type lets a caller tell
-    /// "this key already started a run" from any other conflict (#1168, CORE-R20).
-    IdempotencyConflict(String),
     /// 429 — the run queue is full.
     QueueFull {
         retry_after_secs: u64,
@@ -80,7 +76,7 @@ impl ServeError {
             ServeError::NotFound | ServeError::NotFoundBecause(_) => StatusCode::NOT_FOUND,
             ServeError::BadConfig(_) => StatusCode::BAD_REQUEST,
             ServeError::Unprocessable { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-            ServeError::Conflict(_) | ServeError::IdempotencyConflict(_) => StatusCode::CONFLICT,
+            ServeError::Conflict(_) => StatusCode::CONFLICT,
             ServeError::QueueFull { .. } => StatusCode::TOO_MANY_REQUESTS,
             ServeError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             ServeError::Unavailable(_)
@@ -98,7 +94,7 @@ impl ServeError {
             ServeError::NotFound | ServeError::NotFoundBecause(_) => "not_found",
             ServeError::BadConfig(_) => "bad_config",
             ServeError::Unprocessable { .. } => "unprocessable",
-            ServeError::Conflict(_) | ServeError::IdempotencyConflict(_) => "conflict",
+            ServeError::Conflict(_) => "conflict",
             ServeError::QueueFull { .. } => "queue_full",
             ServeError::TooManyRequests(_) => "limit_exceeded",
             ServeError::Unavailable(_) => "unavailable",
@@ -120,7 +116,7 @@ impl ServeError {
                 .into(),
             ServeError::BadConfig(m) => m.clone(),
             ServeError::Unprocessable { message, .. } => message.clone(),
-            ServeError::Conflict(m) | ServeError::IdempotencyConflict(m) => m.clone(),
+            ServeError::Conflict(m) => m.clone(),
             ServeError::QueueFull { .. } => "run queue is full; retry later".into(),
             ServeError::TooManyRequests(m) => m.clone(),
             ServeError::Unavailable(m) => m.clone(),
@@ -488,17 +484,6 @@ mod tests {
     fn display_is_code_then_message() {
         let e = ServeError::Conflict("busy".into());
         assert_eq!(e.to_string(), format!("{}: {}", e.code(), e.message()));
-    }
-
-    #[test]
-    fn an_idempotency_conflict_has_the_conflict_wire_shape() {
-        let a = ServeError::Conflict("k".into());
-        let b = ServeError::IdempotencyConflict("k".into());
-        assert_eq!(a.status(), b.status());
-        assert_eq!(
-            serde_json::to_value(a.api_error()).unwrap(),
-            serde_json::to_value(b.api_error()).unwrap()
-        );
     }
 
     #[tokio::test]

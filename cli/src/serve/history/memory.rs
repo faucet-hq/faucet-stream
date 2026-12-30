@@ -120,6 +120,8 @@ pub struct MemoryHistory {
     feed_tokens: Mutex<FeedTokenMap>,
     /// queue_depth trigger edges: trigger → (last ordinal, armed).
     trigger_edges: Mutex<std::collections::HashMap<String, (u64, bool)>>,
+    /// The latest confirmed crossing of each queue-depth trigger (#1168).
+    trigger_confirmed: Mutex<std::collections::HashMap<String, u64>>,
     /// Sealed secret params of clustered runs (#956): run id → sealed text.
     run_secrets: Mutex<RunSecrets>,
     /// Data-flow policy versions (#1043): scope → version → record.
@@ -360,6 +362,7 @@ impl MemoryHistory {
             feeds: Mutex::new(BTreeMap::new()),
             feed_tokens: Mutex::new(BTreeMap::new()),
             trigger_edges: Mutex::new(std::collections::HashMap::new()),
+            trigger_confirmed: Mutex::new(std::collections::HashMap::new()),
             run_secrets: Mutex::new(std::collections::HashMap::new()),
             policy_versions: Mutex::new(std::collections::HashMap::new()),
             run_budgets: Mutex::new(std::collections::HashMap::new()),
@@ -1746,14 +1749,54 @@ impl RunHistory for MemoryHistory {
             .trigger_edges
             .lock()
             .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?;
+        let confirmed = self
+            .trigger_confirmed
+            .lock()
+            .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?
+            .get(trigger)
+            .copied();
         if let Some((current, armed)) = edges.get_mut(trigger)
             && *current == ordinal
             && !*armed
+            && confirmed != Some(ordinal)
         {
             *current -= 1;
             *armed = true;
         }
         Ok(())
+    }
+
+    async fn trigger_edge_confirm(&self, trigger: &str, ordinal: u64) -> Result<(), HistoryError> {
+        let edges = self
+            .trigger_edges
+            .lock()
+            .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?;
+        if edges
+            .get(trigger)
+            .is_some_and(|(current, armed)| *current == ordinal && !*armed)
+        {
+            self.trigger_confirmed
+                .lock()
+                .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?
+                .insert(trigger.to_string(), ordinal);
+        }
+        Ok(())
+    }
+
+    async fn trigger_edge_pending(&self, trigger: &str) -> Result<Option<u64>, HistoryError> {
+        let edges = self
+            .trigger_edges
+            .lock()
+            .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?;
+        let confirmed = self
+            .trigger_confirmed
+            .lock()
+            .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?
+            .get(trigger)
+            .copied();
+        Ok(edges.get(trigger).and_then(|(ordinal, armed)| {
+            (!*armed && confirmed != Some(*ordinal)).then_some(*ordinal)
+        }))
     }
 
     // ── Pipeline-template registry (#444) ────────────────────────────────────

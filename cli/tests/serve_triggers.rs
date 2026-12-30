@@ -294,6 +294,8 @@ pipeline:
         key: "incoming/2026/10/06/data:part-1.jsonl".into(),
         size: 10,
         last_modified: "2026-10-06T00:00:00Z".into(),
+        etag: None,
+        key_v: 1,
     };
     let text = resolve_config_text(
         &PipelineRef::Path(s3_load.display().to_string()),
@@ -849,6 +851,77 @@ async fn queue_depth_fires_once_on_rising_edge() {
             page.runs.len()
         );
     }
+}
+
+/// #1168 CORE-R19: a crossing that was submitted is settled in the shared
+/// edge, so a restarted watcher (a new instance over the same history) with
+/// the queue still above the threshold does not fire it again, and the next
+/// real crossing still fires.
+#[cfg(any(feature = "triggers-redis", feature = "triggers-kafka"))]
+#[tokio::test]
+async fn a_submitted_crossing_is_not_fired_again_after_a_restart() {
+    use async_trait::async_trait;
+    use faucet_cli::serve::triggers::queue_depth::{DepthProbe, QueueDepthWatcher};
+    use faucet_cli::serve::triggers::watcher::Watcher;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Scripted(Arc<AtomicU64>, Vec<u64>);
+    #[async_trait]
+    impl DepthProbe for Scripted {
+        async fn depth(&self) -> Result<u64, String> {
+            let i = self.0.fetch_add(1, Ordering::SeqCst) as usize;
+            Ok(*self.1.get(i).unwrap_or(&self.1[self.1.len() - 1]))
+        }
+        fn queue_label(&self) -> String {
+            "jobs".into()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("in.csv");
+    std::fs::write(&csv, "a\n1\n").unwrap();
+    let out = dir.path().join("out.jsonl");
+    let inline = inline_pipeline(csv.to_str().unwrap(), out.to_str().unwrap());
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(&format!(
+        "version: 1\ntriggers:\n  - name: drain\n    type: queue_depth\n    threshold: 5\n    queue: {{ type: redis, url: \"redis://x\", key: jobs }}\n    config: {}\n",
+        serde_json::to_string(&inline).unwrap()
+    ))
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = build_state(&compiled);
+    let watcher = |readings: Vec<u64>| {
+        QueueDepthWatcher::new(
+            Arc::new(compiled.triggers[0].clone()),
+            Box::new(Scripted(Arc::new(AtomicU64::new(0)), readings)),
+            5,
+            Duration::from_secs(30),
+        )
+    };
+    let mut first = watcher(vec![9]);
+    assert!(first.poll(&state).await.unwrap(), "the crossing fires");
+    assert_eq!(
+        state.history().trigger_edge_pending("drain").await.unwrap(),
+        None,
+        "the crossing is settled in the shared edge"
+    );
+    // A restart: a new watcher over the same history, queue still deep.
+    let mut restarted = watcher(vec![9, 9, 0, 9]);
+    assert!(!restarted.poll(&state).await.unwrap(), "no second fire");
+    assert!(!restarted.poll(&state).await.unwrap());
+    assert!(!restarted.poll(&state).await.unwrap(), "drained: re-arm");
+    assert!(
+        restarted.poll(&state).await.unwrap(),
+        "the next real crossing fires"
+    );
+    wait_for_runs(&state, 2).await;
+    let page = state
+        .history()
+        .list(&ListFilter {
+            limit: 1_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.runs.len(), 2, "one run per crossing, not per watcher");
 }
 
 /// A queue_depth fire whose config cannot be built (here an unknown trigger

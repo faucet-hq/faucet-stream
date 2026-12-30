@@ -606,6 +606,12 @@ pub const CAP_HOST_CREDENTIALS: &str = "host_credentials";
 /// `x-faucet-resource: path | url | command` (a listener's address).
 pub const CAP_REFERENCE_KINDS_V2: &str = "reference_kinds_v2";
 
+/// A member keys an object_arrival fire on the object's ETag, and a batch fire
+/// on a digest of its members (#1168, CORE-R21): events are built with the
+/// new key only while every live member understands it, so two replicas never
+/// derive different keys for one event.
+pub const CAP_TRIGGER_KEYS_V2: &str = "trigger_keys_v2";
+
 /// This member enforces the admitted dynamic row set on claim and resume.
 pub const CAP_DYNAMIC_ROWS_PIN: &str = "dynamic_rows_pin";
 /// A member runs feeds (#1034): it knows the `feed` source and binds a
@@ -649,6 +655,7 @@ pub const INSTANCE_CAPABILITIES: &[&str] = &[
     CAP_HOST_CREDENTIALS,
     CAP_REFERENCE_KINDS_V2,
     CAP_DYNAMIC_ROWS_PIN,
+    CAP_TRIGGER_KEYS_V2,
     #[cfg(feature = "feeds")]
     CAP_FEEDS,
 ];
@@ -1816,6 +1823,28 @@ pub trait RunHistory: Send + Sync {
     /// (`None` when armed or never seen), so a watcher can re-fire a crossing
     /// whose fire was never confirmed. Default: unsupported.
     async fn trigger_edge_current(&self, trigger: &str) -> Result<Option<u64>, HistoryError> {
+        let _ = trigger;
+        Err(HistoryError::Backend(
+            "this run-history backend does not support queue_depth trigger edges".into(),
+        ))
+    }
+
+    /// Record that the crossing `ordinal` of `trigger` was submitted: it is
+    /// settled, and no watcher re-fires it after a restart (#1168, CORE-R19).
+    /// Applies only while `ordinal` is still the latest crossing. Default:
+    /// unsupported.
+    async fn trigger_edge_confirm(&self, trigger: &str, ordinal: u64) -> Result<(), HistoryError> {
+        let _ = (trigger, ordinal);
+        Err(HistoryError::Backend(
+            "this run-history backend does not support queue_depth trigger edges".into(),
+        ))
+    }
+
+    /// The ordinal of `trigger`'s latest crossing when its edge is disarmed and
+    /// that crossing was not confirmed: the one a watcher must (re-)fire under
+    /// its stable key. `None` when armed, settled or never seen (#1168,
+    /// CORE-R19). Default: unsupported.
+    async fn trigger_edge_pending(&self, trigger: &str) -> Result<Option<u64>, HistoryError> {
         let _ = trigger;
         Err(HistoryError::Backend(
             "this run-history backend does not support queue_depth trigger edges".into(),
