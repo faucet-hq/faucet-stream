@@ -201,7 +201,9 @@ async fn a_buffered_fetch_stalled_at_max_ack_pending_fails_typed() {
     let source = NatsSource::new(c).await.unwrap();
     let err = source.fetch_all().await.unwrap_err().to_string();
     assert!(
-        err.contains("stalled at 5 unacknowledged") && err.contains("stream_pages"),
+        err.contains("stalled with 3 message(s) still pending")
+            && err.contains("max_ack_pending is 5")
+            && err.contains("stream_pages"),
         "{err}"
     );
 }

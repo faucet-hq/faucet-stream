@@ -1309,6 +1309,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cursor_helpers_keep_the_type_and_the_text() {
+        let body = json!({"p": {"s": "abc", "n": 42, "b": true, "o": {}}});
+        assert_eq!(extract_cursor(&body, "$.p.s").as_deref(), Some("abc"));
+        assert_eq!(extract_cursor(&body, "$.p.n").as_deref(), Some("42"));
+        assert_eq!(extract_cursor(&body, "$.p.b"), None);
+        assert_eq!(extract_cursor(&body, "$.p.missing"), None);
+        assert_eq!(extract_cursor_value(&body, "$.p.s"), Some(json!("abc")));
+        assert_eq!(extract_cursor_value(&body, "$.p.n"), Some(json!(42)));
+        assert_eq!(extract_cursor_value(&body, "$.p.b"), None);
+        assert_eq!(extract_cursor_value(&body, "$.p.o"), None);
+        assert_eq!(cursor_text(&json!("abc")).as_deref(), Some("abc"));
+        assert_eq!(cursor_text(&json!(7)).as_deref(), Some("7"));
+        assert_eq!(cursor_text(&json!(true)), None);
+    }
+
+    #[test]
+    fn upstream_rows_counts_arrays_scalars_nulls_and_misses() {
+        let body = json!({"d": {"rows": [{"id": 1}, {"id": 2}], "one": {"id": 3}, "none": null,
+                                "list": [[1], [2]]}});
+        assert_eq!(upstream_rows(&body, "$.d.rows").unwrap().count, 2);
+        assert_eq!(upstream_rows(&body, "$.d.one").unwrap().count, 1);
+        assert_eq!(upstream_rows(&body, "$.d.none").unwrap().count, 0);
+        assert_eq!(upstream_rows(&body, "$.d.absent").unwrap().count, 0);
+        // Several matches count each non-null one.
+        assert_eq!(upstream_rows(&body, "$.d.rows[*].id").unwrap().count, 2);
+        // The fingerprint follows the rows, not their position in the body.
+        let again = json!({"x": {"rows": [{"id": 1}, {"id": 2}]}});
+        assert_eq!(
+            upstream_rows(&body, "$.d.rows").unwrap().fingerprint,
+            upstream_rows(&again, "$.x.rows").unwrap().fingerprint
+        );
+        assert!(matches!(
+            upstream_rows(&body, "$.d.rows["),
+            Err(FaucetError::JsonPath(_))
+        ));
+    }
+
+    #[test]
+    fn parent_collection_len_reads_the_array_before_the_first_selector() {
+        let body = json!({"d": {"edges": [{"node": null}, {"node": 1}], "obj": {"a": 1}}});
+        assert_eq!(parent_collection_len(&body, "$.d.edges[*].node"), 2);
+        assert_eq!(parent_collection_len(&body, "$.d.edges"), 0, "no selector");
+        assert_eq!(
+            parent_collection_len(&body, "$.d.obj[*]"),
+            0,
+            "not an array"
+        );
+        assert_eq!(parent_collection_len(&body, "$.d.gone[*]"), 0);
+    }
+
+    #[test]
     fn extract_string_from_json() {
         let body = json!({"data": {"users": {"pageInfo": {"endCursor": "abc123"}}}});
         assert_eq!(

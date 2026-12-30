@@ -289,6 +289,9 @@ async fn a_quiet_run_records_its_start_position_and_the_next_run_keeps_it() {
         seen.push(page.expect("page ok"));
     }
     drop(pages);
+    // Leave the group: a member that is still joined but no longer polling
+    // would hold the next run's join until its session times out.
+    drop(source);
     assert_eq!(seen.len(), 1, "one bookmark-only page: {seen:?}");
     assert!(seen[0].records.is_empty());
     let bookmark = seen[0].bookmark.clone().expect("the start position");
@@ -333,7 +336,7 @@ async fn a_reused_source_is_re_anchored_after_an_interrupted_stream() {
     let mut ids = Vec::new();
     while let Some(page) = pages.next().await {
         for r in page.expect("page ok").records {
-            ids.push(r["id"].as_i64().expect("id"));
+            ids.push(r["value"]["id"].as_i64().expect("id"));
         }
     }
     drop(pages);

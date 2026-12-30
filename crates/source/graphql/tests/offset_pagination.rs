@@ -514,9 +514,7 @@ async fn all_filtered_page_does_not_stop_pagination_with_rows_path() {
             let offset = request_offset(req).unwrap();
             seen.lock().unwrap().push(offset);
             let rows: Vec<Value> = if offset < 4 {
-                (offset..offset + 2)
-                    .map(|i| json!({ "id": i, "node": null }))
-                    .collect()
+                (offset..offset + 2).map(|i| json!({ "id": i })).collect()
             } else if offset == 4 {
                 vec![json!({ "id": 4, "node": { "v": 1 } })]
             } else {
@@ -630,7 +628,7 @@ async fn lossy_extraction_fails_when_rows_path_is_unset() {
     Mock::given(method("POST"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!({ "data": { "orders": [ { "id": 1, "node": null } ] } })),
+                .set_body_json(json!({ "data": { "orders": [ { "id": 1 } ] } })),
         )
         .mount(&server)
         .await;

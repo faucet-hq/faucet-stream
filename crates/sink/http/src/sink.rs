@@ -755,7 +755,8 @@ mod tests {
         let post = retry_policy(3, false).retry_on;
         assert!(!post.contains(RetryClass::Timeout));
         assert!(post.contains(RetryClass::Connection));
-        assert!(post.contains(RetryClass::Http5xx));
+        // #1168 R252: a 5xx may follow an accepted body, so it is not resent either.
+        assert!(!post.contains(RetryClass::Http5xx));
         assert!(post.contains(RetryClass::RateLimited));
         assert!(retry_policy(3, true).retry_on.contains(RetryClass::Timeout));
     }

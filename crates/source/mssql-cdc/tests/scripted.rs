@@ -228,6 +228,9 @@ async fn a_failed_change_query_replaces_every_connection() {
     let server = TdsServer::start().await.unwrap();
     preflight(&server, 1);
     server.on(CHANGES, Reply::error("function not found"));
+    // The column-type probe (R100) is the first statement against the change
+    // function; let it through so the failure is the change query's own.
+    server.on_times(CHANGES, changes(), 1);
     let source = MssqlCdcSource::new(cfg(&server, json!({}))).await.unwrap();
     let err = pages(&source).await.unwrap_err();
     assert!(err.contains("get_all_changes failed for dbo_t"), "{err}");
@@ -303,9 +306,58 @@ async fn a_hung_metadata_query_times_out() {
     let err = pages(&source).await.unwrap_err();
     assert!(err.contains("mssql-cdc: query failed"), "{err}");
 
+    // The column-type probe answers first (R100), then the change query hangs.
     server.on_times(CHANGES, Reply::Hang, 1);
+    server.on_times(CHANGES, changes(), 1);
     let err = pages(&source).await.unwrap_err();
     assert!(err.contains("get_all_changes timed out"), "{err}");
+}
+
+/// A change function that answers with no result set at all is refused, not
+/// read as an instance with no money columns (R100).
+#[tokio::test]
+async fn a_probe_without_column_metadata_fails() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(CHANGES, Reply::Done(0));
+    let source = MssqlCdcSource::new(cfg(&server, json!({}))).await.unwrap();
+    let err = pages(&source).await.unwrap_err();
+    assert!(err.contains("returned no column metadata"), "{err}");
+}
+
+/// A money column switches the instance to the casting statement, which needs
+/// the two leading alias columns; a function that does not start with them is
+/// refused before the poll reads anything (R100).
+#[tokio::test]
+async fn a_money_instance_without_the_leading_columns_is_refused() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(
+        CHANGES,
+        Reply::rows(
+            &[("amount", TdsType::Money), ("note", TdsType::NVarChar)],
+            vec![],
+        ),
+    );
+    let source = MssqlCdcSource::new(cfg(&server, json!({}))).await.unwrap();
+    let err = pages(&source).await.unwrap_err();
+    assert!(
+        err.contains("did not return the expected leading columns"),
+        "{err}"
+    );
+}
+
+/// The probe has its own statement timeout and message (R100).
+#[tokio::test]
+async fn a_hung_column_type_probe_times_out_on_its_own() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    let source = MssqlCdcSource::new(cfg(&server, json!({"statement_timeout_secs": 1})))
+        .await
+        .unwrap();
+    server.on_times(CHANGES, Reply::Hang, 1);
+    let err = pages(&source).await.unwrap_err();
+    assert!(err.contains("column type probe timed out"), "{err}");
 }
 
 #[tokio::test]

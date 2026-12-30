@@ -61,6 +61,9 @@ async fn a_closed_pipe_with_dlq_all_writes_nothing_to_the_dlq_and_keeps_the_book
 
     let err = Pipeline::new(&source, &sink)
         .with_state_store(store.clone())
+        // stdout is best-effort, so `dlq_all` needs this opt-in to be accepted at
+        // all; the point here is that a closed pipe still never reaches the DLQ.
+        .allow_dlq_all_duplicates(true)
         .with_dlq(DlqConfig {
             on_batch_error: OnBatchError::DlqAll,
             ..DlqConfig::new(dlq)

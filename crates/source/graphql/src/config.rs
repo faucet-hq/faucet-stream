@@ -1001,4 +1001,35 @@ mod debug_redaction_tests {
         let dbg = format!("{v:?}");
         assert!(!dbg.contains("S3CRET") && dbg.contains("***"), "{dbg}");
     }
+    #[test]
+    fn selects_a_subset_reads_quotes_escapes_and_nesting() {
+        // Filters, slices and unions are subsets, however they are spaced.
+        for path in [
+            "$.a[?(@.x)]",
+            "$.a[ ?(@.x)]",
+            "$.a[:10]",
+            "$.a[0,1]",
+            "$.a['b','c']",
+            "$.a[0][1:2]",
+        ] {
+            assert!(selects_a_subset(path), "{path}");
+        }
+        // Plain steps, wildcards, recursion and a quoted key holding the
+        // delimiters are not.
+        for path in [
+            "$.a[*].b",
+            "$..nodes",
+            "$.a['x:y,z']",
+            "$[\"a:b\"]",
+            "$.a['it\\'s:fine']",
+            "$.a[0]",
+            "$['a']['b']",
+            "$.a[[0]]",
+        ] {
+            assert!(!selects_a_subset(path), "{path}");
+        }
+        // A quote outside brackets hides what follows it.
+        assert!(!selects_a_subset("$.'a:b'"));
+        assert!(!selects_a_subset("$.'a\\'b:c'"));
+    }
 }

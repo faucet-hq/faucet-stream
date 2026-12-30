@@ -48,7 +48,7 @@ unacked page). The final page's acks are flushed before the run ends.
   acked (the messages are redelivered). Holding messages un-acked is bounded by
   the consumer's `max_ack_pending`: when a buffered read reaches it while the
   consumer still has messages to deliver, the read fails with a typed error
-  ("stalled at N unacknowledged messages") instead of ending short; use
+  ("stalled with N message(s) still pending") instead of ending short; use
   `stream_pages` (the pipeline path) or raise the limit. A read that holds
   exactly `max_ack_pending` messages and has nothing left to deliver succeeds.
 

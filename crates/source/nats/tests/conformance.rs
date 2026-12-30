@@ -241,8 +241,12 @@ mod docker {
     }
 
     async fn drain(source: &NatsSource) -> Vec<serde_json::Value> {
+        drain_pages_of(source, 4).await
+    }
+
+    async fn drain_pages_of(source: &NatsSource, page: usize) -> Vec<serde_json::Value> {
         let ctx = std::collections::HashMap::new();
-        let mut pages = source.stream_pages(&ctx, 4);
+        let mut pages = source.stream_pages(&ctx, page);
         let mut out = Vec::new();
         while let Some(page) = pages.next().await {
             let page = page.expect("page");
@@ -273,16 +277,14 @@ mod docker {
             })
             .await
             .expect("stream");
-        for name in ["renewed", "unrenewed"] {
-            stream
-                .create_consumer(PullConfig {
-                    durable_name: Some(name.into()),
-                    ack_wait: std::time::Duration::from_secs(3),
-                    ..Default::default()
-                })
-                .await
-                .expect("consumer");
-        }
+        stream
+            .create_consumer(PullConfig {
+                durable_name: Some("renewed".into()),
+                ack_wait: std::time::Duration::from_secs(3),
+                ..Default::default()
+            })
+            .await
+            .expect("consumer");
         for i in 0..2 {
             js.publish("orders.new", format!(r#"{{"i":{i}}}"#).into())
                 .await
@@ -297,24 +299,54 @@ mod docker {
             cfg.jetstream_stream = Some("ORDERS".into());
             cfg.jetstream_consumer = Some(consumer.into());
             cfg.idle_timeout_secs = Some(8);
-            cfg.batch_size = 4;
+            cfg.batch_size = 100;
             cfg.progress_interval_secs = progress;
             cfg
         };
+        // A page that is still being assembled is flushed once a pull window
+        // comes back empty (R214), so the messages must keep arriving for the
+        // page to outlive the consumer's 3 s `ack_wait`: 30 messages 200 ms
+        // apart hold the first of them for about 6 s.
+        let trickle = |js: async_nats::jetstream::Context| {
+            tokio::spawn(async move {
+                for i in 0..30 {
+                    js.publish("orders.new", format!(r#"{{"i":{}}}"#, 100 + i).into())
+                        .await
+                        .expect("publish")
+                        .await
+                        .expect("ack");
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            })
+        };
 
         let renewed = NatsSource::new(config("renewed", 1)).await.unwrap();
-        assert_eq!(
-            drain(&renewed).await.len(),
-            2,
-            "no redelivery while renewed"
-        );
+        let publisher = trickle(js.clone());
+        let got = drain_pages_of(&renewed, 100).await;
+        publisher.await.expect("publisher");
+        assert_eq!(got.len(), 32, "no redelivery while renewed");
         let again = NatsSource::new(config("renewed", 1)).await.unwrap();
         assert!(drain(&again).await.is_empty(), "the page was acked");
 
+        // Created now, delivering only what is published from here on, so it
+        // meets the same trickle.
+        stream
+            .create_consumer(PullConfig {
+                durable_name: Some("unrenewed".into()),
+                ack_wait: std::time::Duration::from_secs(3),
+                deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::New,
+                ..Default::default()
+            })
+            .await
+            .expect("consumer");
         let unrenewed = NatsSource::new(config("unrenewed", 0)).await.unwrap();
+        let publisher = trickle(js.clone());
+        let got = drain_pages_of(&unrenewed, 100).await;
+        publisher.await.expect("publisher");
         assert!(
-            drain(&unrenewed).await.len() > 2,
-            "without in-progress acks the held messages come back (proves the test can fail)"
+            got.len() > 30,
+            "without in-progress acks the held messages come back (proves the test can fail): {}",
+            got.len()
         );
     }
 
