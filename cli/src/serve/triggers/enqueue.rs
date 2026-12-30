@@ -381,7 +381,70 @@ async fn fire_targets(
     }
 }
 
+/// Fire one event. A version-2 event first claims its version-1 key as a
+/// marker (constant fingerprint, so another version-2 event that shares the
+/// version-1 key is not mistaken for a version-1 fire; only a real version-1
+/// fire conflicts), so a peer still deriving the original keys cannot fire the
+/// same event too. Order: marker, then the submission; the marker is released
+/// when the fire does not commit, so a failed fire never keeps the event from a
+/// later retry (#1168, CORE-R21). A crash between the marker and the
+/// submission leaves the marker for the idempotency retention: the same
+/// server's retry accepts its own marker, while a version-1 peer that polls in
+/// that window coalesces the event. That window exists only in a mixed
+/// cluster, and the choice is made so the event is never fired twice.
 async fn fire_one(
+    state: &ServerState,
+    compiled: &CompiledTrigger,
+    event: &TriggerEvent,
+    fired_at: &str,
+    tenant: Option<&str>,
+) -> FireOutcome {
+    let kind = compiled.kind_label();
+    let idem = |key: String| match tenant {
+        Some(t) => format!("{key}:{t}"),
+        None => key,
+    };
+    let mut marker: Option<String> = None;
+    if let Some(legacy) = context::legacy_key(compiled.name(), event) {
+        let primary = idem(context::idempotency_key(compiled.name(), event));
+        let legacy = idem(legacy);
+        let marker_run = format!("{MARKER_PREFIX}{primary}");
+        use crate::serve::history::Claim;
+        match state
+            .history()
+            .claim_idempotency(&legacy, MARKER_FINGERPRINT, &marker_run, state.idempotency_retention())
+            .await
+        {
+            Ok(Claim::Fresh | Claim::InDoubt(_) | Claim::RunRemoved(_)) => marker = Some(marker_run),
+            // Another version-2 event (or this one, retried) holds the marker.
+            Ok(Claim::Replay(id)) if id.starts_with(MARKER_PREFIX) => {}
+            // A real version-1 fire holds the key.
+            Ok(Claim::Replay(_) | Claim::Conflict) => {
+                tracing::info!(trigger = compiled.name(), "an event already fired under its original key");
+                metrics::coalesced(compiled.name());
+                return FireOutcome::Coalesced;
+            }
+            Err(e) => {
+                count_error(state, compiled, kind);
+                return FireOutcome::Error(format!("recording the original key: {e}"));
+            }
+        }
+    }
+    let outcome = fire_one_inner(state, compiled, event, fired_at, tenant).await;
+    if let Some(run_id) = marker
+        && !outcome.committed()
+        && let Err(e) = state.history().release_idempotency(&run_id).await
+    {
+        tracing::warn!(trigger = compiled.name(), error = %e, "could not release the original-key marker of an uncommitted fire");
+    }
+    outcome
+}
+
+/// The run id a version-1 key marker is claimed under.
+pub const MARKER_PREFIX: &str = "trigmarker:";
+const MARKER_FINGERPRINT: &str = "v2-marker";
+
+async fn fire_one_inner(
     state: &ServerState,
     compiled: &CompiledTrigger,
     event: &TriggerEvent,
@@ -395,40 +458,6 @@ async fn fire_one(
         Some(t) => format!("{key}:{t}"),
         None => key,
     };
-    // A version-2 event also claims its version-1 key: a peer still deriving
-    // the original keys that fires the same event finds it taken, and an event
-    // a peer already fired under its original key is not fired again (#1168,
-    // CORE-R21).
-    if let Some(legacy) = context::legacy_key(compiled.name(), event) {
-        let primary = idem(context::idempotency_key(compiled.name(), event));
-        let legacy = idem(legacy);
-        use crate::serve::history::Claim;
-        match state
-            .history()
-            .claim_idempotency(
-                &legacy,
-                &format!("v2-marker:{primary}"),
-                &format!("trigmarker:{primary}"),
-                state.idempotency_retention(),
-            )
-            .await
-        {
-            Ok(Claim::Fresh | Claim::InDoubt(_) | Claim::RunRemoved(_)) => {}
-            Ok(Claim::Replay(id)) if id.starts_with("trigmarker:") => {}
-            Ok(Claim::Replay(_) | Claim::Conflict) => {
-                tracing::info!(
-                    trigger = compiled.name(),
-                    "an event already fired under its original key"
-                );
-                metrics::coalesced(compiled.name());
-                return FireOutcome::Coalesced;
-            }
-            Err(e) => {
-                count_error(state, compiled, kind);
-                return FireOutcome::Error(format!("recording the original key: {e}"));
-            }
-        }
-    }
     let result = match (&compiled.spec.config, &compiled.spec.template) {
         (Some(config), _) => {
             let sub = match resolve_config(config, event, compiled.name(), fired_at).await {

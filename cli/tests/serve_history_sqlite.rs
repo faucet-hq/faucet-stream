@@ -3692,3 +3692,46 @@ async fn a_rooted_lineage_read_reports_unreadable_neighbours_and_ignores_the_res
         "an unrelated unreadable edge is not read"
     );
 }
+
+/// #1168 CORE-R21: an original-key marker of a version-2 trigger fire is not
+/// taken over as an abandoned claim; another version-2 marker is a replay, a
+/// real version-1 fire (another fingerprint) conflicts.
+#[tokio::test]
+async fn a_trigger_marker_is_never_taken_over_as_abandoned() {
+    use faucet_cli::serve::history::{Claim, InDoubtPolicy};
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "markers.db").await;
+    let window = Duration::from_secs(3600);
+    let eager = || InDoubtPolicy {
+        after: Duration::ZERO,
+        takeover: true,
+    };
+    assert!(matches!(
+        s.claim_idempotency_confirmed("trig:t:k", "v2-marker", "trigmarker:a", window, eager())
+            .await
+            .unwrap(),
+        Claim::Fresh
+    ));
+    // Another version-2 event sharing the original key: a replay, not a conflict.
+    assert!(matches!(
+        s.claim_idempotency_confirmed("trig:t:k", "v2-marker", "trigmarker:b", window, eager())
+            .await
+            .unwrap(),
+        Claim::Replay(id) if id == "trigmarker:a"
+    ));
+    // A version-1 fire (its own fingerprint) conflicts, however old the marker.
+    assert!(matches!(
+        s.claim_idempotency_confirmed("trig:t:k", "request-fp", "run-1", window, eager())
+            .await
+            .unwrap(),
+        Claim::Conflict
+    ));
+    // Released, the key is free again.
+    s.release_idempotency("trigmarker:a").await.unwrap();
+    assert!(matches!(
+        s.claim_idempotency_confirmed("trig:t:k", "request-fp", "run-1", window, eager())
+            .await
+            .unwrap(),
+        Claim::Fresh
+    ));
+}

@@ -5172,6 +5172,16 @@ macro_rules! impl_sql_history {
                             Claim::Conflict
                         });
                     }
+                    // An original-key marker of a version-2 trigger fire has no run
+                    // to record; it is never taken over as abandoned (#1168,
+                    // CORE-R21), only expired with the idempotency window.
+                    if existing_run.starts_with("trigmarker:") {
+                        return Ok(if existing_fp == fingerprint {
+                            Claim::Replay(existing_run)
+                        } else {
+                            Claim::Conflict
+                        });
+                    }
                     if phase.as_deref() != Some("claimed") {
                         // Confirmed, or written before confirmation existed:
                         // retention removed the run; never take the key over.
