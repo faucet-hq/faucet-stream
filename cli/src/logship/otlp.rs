@@ -14,12 +14,120 @@ use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost_otlp::Message as _;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 /// Lines per export request.
 pub const BATCH_LINES: usize = 512;
 /// Approximate bytes per export request.
 pub const BATCH_BYTES: u64 = 1024 * 1024;
+/// The most of an acknowledgment body that is read.
+pub const MAX_ACK_BYTES: usize = 1024 * 1024;
+/// Consecutive undecodable acknowledgments after which the exporter accepts
+/// them (see [`AckLearning`]).
+pub const UNDECODABLE_ACKS_BEFORE_ACCEPT: u32 = 3;
+
+/// What an exporter has learned about how its collector acknowledges: a 2xx
+/// proves the request was accepted and only the rejected count is unknown, so
+/// retrying an unreadable acknowledgment forever would duplicate a stream at a
+/// collector that took every batch. The first
+/// [`UNDECODABLE_ACKS_BEFORE_ACCEPT`] consecutive undecodable acknowledgments
+/// are failures (retried with the normal backoff); after that the exporter is
+/// marked "acks unverifiable" and accepts them with one WARN and a counter. Any
+/// decodable (or empty) acknowledgment clears the mark. In memory and per
+/// exporter: a restart or another instance learns again (a few extra
+/// duplicates at most).
+#[derive(Debug, Default)]
+pub struct AckLearning {
+    consecutive: AtomicU32,
+    unverifiable: AtomicBool,
+}
+
+impl AckLearning {
+    /// A decodable or empty acknowledgment: forget everything.
+    fn clear(&self) {
+        self.consecutive.store(0, Ordering::SeqCst);
+        self.unverifiable.store(false, Ordering::SeqCst);
+    }
+
+    /// An undecodable 2xx acknowledgment: `true` when it is to be accepted.
+    fn undecodable(&self) -> bool {
+        if self.unverifiable.load(Ordering::SeqCst) {
+            return true;
+        }
+        let n = self.consecutive.fetch_add(1, Ordering::SeqCst) + 1;
+        if n >= UNDECODABLE_ACKS_BEFORE_ACCEPT {
+            self.unverifiable.store(true, Ordering::SeqCst);
+            tracing::warn!(
+                "the OTLP/HTTP collector's acknowledgments cannot be decoded; accepting them from now                  on (a 2xx proves delivery, only the rejected-record count is unknown)"
+            );
+        }
+        false
+    }
+}
+
+/// One OTLP/HTTP acknowledgment body, decoded.
+#[derive(Debug, PartialEq, Eq)]
+enum Ack {
+    /// An empty body: a full-success acknowledgment (the proto3 default).
+    Empty,
+    /// The number of records the collector rejected.
+    Rejected(u64),
+    /// Not an `ExportLogsServiceResponse` (protobuf or JSON).
+    Undecodable,
+}
+
+/// Decode an acknowledgment: empty, protobuf, or JSON (`partialSuccess`).
+fn parse_ack(body: &[u8], content_type: &str) -> Ack {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ack::Empty;
+    }
+    let jsonish = content_type.to_ascii_lowercase().contains("json")
+        || body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+    if jsonish {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return Ack::Undecodable;
+        };
+        let rejected = &v["partialSuccess"]["rejectedLogRecords"];
+        return match rejected {
+            serde_json::Value::Null => Ack::Rejected(0),
+            serde_json::Value::Number(n) => Ack::Rejected(n.as_i64().unwrap_or(0).max(0) as u64),
+            // Proto3 JSON writes int64 as a string.
+            serde_json::Value::String(t) => t
+                .parse::<i64>()
+                .map(|n| Ack::Rejected(n.max(0) as u64))
+                .unwrap_or(Ack::Undecodable),
+            _ => Ack::Undecodable,
+        };
+    }
+    match ExportLogsServiceResponse::decode(body) {
+        Ok(r) => Ack::Rejected(
+            r.partial_success
+                .map(|p| p.rejected_log_records.max(0) as u64)
+                .unwrap_or(0),
+        ),
+        Err(_) => Ack::Undecodable,
+    }
+}
+
+/// Read at most `max` bytes of a response body. `Err` when the body could not
+/// be read to its end (a transport error mid-body): the acknowledgment is
+/// then unproven.
+async fn read_body_bounded(
+    mut r: reqwest::Response,
+    max: usize,
+) -> Result<Vec<u8>, reqwest::Error> {
+    let mut out = Vec::new();
+    while let Some(chunk) = r.chunk().await? {
+        let room = max.saturating_sub(out.len());
+        out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if out.len() >= max {
+            break;
+        }
+    }
+    Ok(out)
+}
 
 fn kv(key: &str, value: &str) -> KeyValue {
     KeyValue {
@@ -145,6 +253,7 @@ pub struct OtlpLogExporter {
     timeout: Duration,
     transport: Transport,
     headers: Vec<(String, String)>,
+    learning: Arc<AckLearning>,
 }
 
 #[derive(Clone)]
@@ -208,6 +317,7 @@ impl OtlpLogExporter {
                 .iter()
                 .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
                 .collect(),
+            learning: Arc::new(AckLearning::default()),
         })
     }
 
@@ -271,8 +381,14 @@ impl OtlpLogExporter {
                     detail: format!("OTLP HTTP export to {url} failed: {e}"),
                 })?;
                 let status = r.status();
-                let body = r.bytes().await.unwrap_or_default();
+                let content_type = r
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
                 if !status.is_success() {
+                    let body = read_body_bounded(r, 256).await.unwrap_or_default();
                     return Err(ExportError {
                         payload_rejected: payload_rejected_status(status.as_u16()),
                         message: format!("OTLP HTTP export returned {status}"),
@@ -282,7 +398,52 @@ impl OtlpLogExporter {
                         ),
                     });
                 }
-                ExportLogsServiceResponse::decode(body.as_ref()).unwrap_or_default()
+                // A 2xx whose body cannot be read leaves delivery unproven:
+                // always a retriable failure.
+                let body = read_body_bounded(r, MAX_ACK_BYTES)
+                    .await
+                    .map_err(|e| ExportError {
+                        payload_rejected: false,
+                        message: "OTLP HTTP export acknowledgment unreadable".into(),
+                        detail: format!(
+                            "OTLP HTTP export to {url}: reading the acknowledgment failed: {e}"
+                        ),
+                    })?;
+                match parse_ack(&body, &content_type) {
+                    Ack::Empty => {
+                        self.learning.clear();
+                        ExportLogsServiceResponse::default()
+                    }
+                    Ack::Rejected(n) => {
+                        self.learning.clear();
+                        ExportLogsServiceResponse {
+                            partial_success: Some(
+                                opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess {
+                                    rejected_log_records: n as i64,
+                                    error_message: String::new(),
+                                },
+                            ),
+                        }
+                    }
+                    Ack::Undecodable => {
+                        if self.learning.undecodable() {
+                            // Accepted: the 2xx proves delivery.
+                            crate::logship::metrics::export_error();
+                            crate::logship::metrics::unreadable_ack_accepted();
+                            ExportLogsServiceResponse::default()
+                        } else {
+                            return Err(ExportError {
+                                payload_rejected: false,
+                                message: "OTLP HTTP export acknowledgment undecodable".into(),
+                                detail: format!(
+                                    "OTLP HTTP export to {url}: the acknowledgment is not an \
+                                     ExportLogsServiceResponse: {}",
+                                    String::from_utf8_lossy(&body[..body.len().min(128)])
+                                ),
+                            });
+                        }
+                    }
+                }
             }
         };
         let rejected = resp
@@ -819,5 +980,135 @@ pub(crate) mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    // ── #1168 R298 ───────────────────────────────────────────────────────
+
+    fn http_exporter(url: String) -> OtlpLogExporter {
+        OtlpLogExporter::new(&OtelConfig {
+            endpoint: url,
+            protocol: OtelProtocol::Http,
+            timeout_secs: 5,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn answer(status_and_headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut r = format!(
+            "HTTP/1.1 {status_and_headers}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        r.extend_from_slice(body);
+        r
+    }
+
+    async fn fixed_collector(resp: Vec<u8>) -> String {
+        let respond: Respond = Box::new(move |_| resp.clone());
+        scripted_collector(std::sync::Arc::new(respond), Default::default()).await
+    }
+
+    #[test]
+    fn acknowledgment_bodies_decode_as_empty_protobuf_or_json() {
+        assert_eq!(parse_ack(b"", ""), Ack::Empty);
+        assert_eq!(parse_ack(b"  \n", ""), Ack::Empty);
+        assert_eq!(parse_ack(b"{}", "application/json"), Ack::Rejected(0));
+        assert_eq!(parse_ack(b"{\"partialSuccess\":{}}", ""), Ack::Rejected(0));
+        assert_eq!(
+            parse_ack(
+                b"{\"partialSuccess\":{\"rejectedLogRecords\":2}}",
+                "application/json"
+            ),
+            Ack::Rejected(2)
+        );
+        assert_eq!(
+            parse_ack(b"{\"partialSuccess\":{\"rejectedLogRecords\":\"3\"}}", ""),
+            Ack::Rejected(3)
+        );
+        assert_eq!(
+            parse_ack(b"{not json", "application/json"),
+            Ack::Undecodable
+        );
+        assert_eq!(parse_ack(b"not protobuf", "text/plain"), Ack::Undecodable);
+        assert_eq!(
+            parse_ack(b"<html>502</html>", "text/html"),
+            Ack::Undecodable
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_json_acknowledgment_is_a_full_or_partial_success() {
+        let lines = [line(1, &[])];
+        let ex = http_exporter(fixed_collector(answer("200 OK", b"")).await);
+        assert_eq!(ex.export(&BTreeMap::new(), &lines).await, Ok(0));
+        let ex = http_exporter(
+            fixed_collector(answer("200 OK\r\ncontent-type: application/json", b"{}")).await,
+        );
+        assert_eq!(ex.export(&BTreeMap::new(), &lines).await, Ok(0));
+        let ex = http_exporter(
+            fixed_collector(answer(
+                "200 OK\r\ncontent-type: application/json",
+                b"{\"partialSuccess\":{\"rejectedLogRecords\":2}}",
+            ))
+            .await,
+        );
+        assert_eq!(ex.export(&BTreeMap::new(), &lines).await, Ok(2));
+    }
+
+    /// An undecodable acknowledgment is a failure three times, then the
+    /// exporter has learned its collector and accepts it; a decodable answer
+    /// forgets the lesson.
+    #[tokio::test]
+    async fn undecodable_acknowledgments_are_retried_three_times_then_accepted() {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut scripted = vec![answer("200 OK", b"not protobuf"); 3];
+        scripted.push(answer("200 OK", b"not protobuf"));
+        scripted.push(answer("200 OK", b""));
+        scripted.extend(vec![answer("200 OK", b"not protobuf"); 3]);
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            scripted,
+        )));
+        let respond: Respond = Box::new(move |_| {
+            queue
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| answer("200 OK", b""))
+        });
+        let ex = http_exporter(scripted_collector(std::sync::Arc::new(respond), hits).await);
+        let lines = [line(1, &[])];
+        let run = BTreeMap::new();
+        for n in 1..=3 {
+            let e = ex.export_classified(&run, &lines).await.unwrap_err();
+            assert!(!e.payload_rejected, "attempt {n}");
+            assert_eq!(e.message, "OTLP HTTP export acknowledgment undecodable");
+        }
+        assert_eq!(ex.export(&run, &lines).await, Ok(0), "the 4th is accepted");
+        // An empty acknowledgment clears the mark: three failures again.
+        assert_eq!(ex.export(&run, &lines).await, Ok(0));
+        for _ in 0..3 {
+            assert!(ex.export(&run, &lines).await.is_err());
+        }
+    }
+
+    /// A body cut off mid-stream is always a retriable failure.
+    #[tokio::test]
+    async fn a_cut_off_acknowledgment_is_always_a_failure() {
+        let ex = http_exporter(
+            fixed_collector(
+                b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 100\r\n\r\nshort"
+                    .to_vec(),
+            )
+            .await,
+        );
+        for _ in 0..5 {
+            let e = ex
+                .export_classified(&BTreeMap::new(), &[line(1, &[])])
+                .await
+                .unwrap_err();
+            assert!(!e.payload_rejected);
+            assert_eq!(e.message, "OTLP HTTP export acknowledgment unreadable");
+        }
     }
 }

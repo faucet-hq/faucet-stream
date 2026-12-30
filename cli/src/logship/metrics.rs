@@ -60,6 +60,18 @@ pub fn describe() {
         "faucet_logs_local_write_failures_total",
         "Run-log lines that could not be written to the local buffer."
     );
+    metrics::describe_counter!(
+        "faucet_logs_writer_control_timeouts_total",
+        "Control messages (op=end|flush) the log-spool writer queue had no room for before their deadline."
+    );
+    metrics::describe_counter!(
+        "faucet_logs_spool_end_dropped_total",
+        "Deferred log-spool run ends dropped because too many were waiting for a stalled writer."
+    );
+    metrics::describe_counter!(
+        "faucet_logs_unreadable_ack_accepted_total",
+        "OTLP/HTTP export acknowledgments that could not be decoded and were accepted after the exporter learned its collector answers that way."
+    );
 }
 
 pub fn shipped(n: u64) {
@@ -76,6 +88,21 @@ pub fn dropped(reason: DropReason, n: u64) {
 pub fn export_error() {
     metrics::counter!("faucet_logs_export_errors_total").increment(1);
     metrics::counter!("faucet_otel_export_failures_total", "signal" => "logs").increment(1);
+}
+
+/// A control message timed out waiting for room in the writer queue.
+pub fn control_timeout(op: &'static str) {
+    metrics::counter!("faucet_logs_writer_control_timeouts_total", "op" => op).increment(1);
+}
+
+/// A deferred run end was dropped to stay under the cap.
+pub fn spool_end_dropped() {
+    metrics::counter!("faucet_logs_spool_end_dropped_total").increment(1);
+}
+
+/// An undecodable 2xx acknowledgment was accepted (exporter learned it).
+pub fn unreadable_ack_accepted() {
+    metrics::counter!("faucet_logs_unreadable_ack_accepted_total").increment(1);
 }
 
 pub fn local_write_failure(n: u64) {
@@ -113,6 +140,9 @@ mod tests {
         dropped(DropReason::MaxAge, 2);
         export_error();
         local_write_failure(1);
+        control_timeout("end");
+        spool_end_dropped();
+        unreadable_ack_accepted();
         set_buffer(BufferGauges::default());
     }
 }

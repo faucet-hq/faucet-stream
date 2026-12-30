@@ -11,8 +11,9 @@ use crate::logship::capture;
 use crate::logship::otlp::OtlpLogExporter;
 use crate::logship::spool::{PassReport, RunMeta, ShipOptions, Spool, SpoolWriter, ship_pass};
 use crate::logship::{LogExportView, LogsSpec, ShipLine};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -29,10 +30,24 @@ const WRITER_TICK: Duration = Duration::from_secs(1);
 const SHIP_EVERY: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
+/// How long one retry pass over the deferred `End` messages may block.
+const PENDING_END_BUDGET: Duration = Duration::from_millis(250);
+/// Deferred `End` messages kept; past it the oldest is dropped (counted).
+const PENDING_END_CAP: usize = 1024;
+/// How long one control wait polls between attempts to enqueue.
+const CONTROL_POLL: Duration = Duration::from_millis(5);
+
+/// A run's writer generation: every `begin_run` of an id takes a newer one, so
+/// a deferred `End` of an earlier generation cannot end the run that replaced
+/// it (#1168 R88).
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
 enum Msg {
-    Begin(Spool, RunMeta, u64),
+    /// `(spool, meta, max_lines, generation)`.
+    Begin(Spool, RunMeta, u64, u64),
     Line(String, ShipLine),
-    End(String),
+    /// `(run, generation)`.
+    End(String, u64),
     Flush(SyncSender<()>),
 }
 
@@ -40,6 +55,12 @@ struct Capture {
     tx: SyncSender<Msg>,
     default_run: RwLock<Option<String>>,
     queue_drops: Mutex<HashMap<String, u64>>,
+    /// The generation of each run begun and not yet ended.
+    generations: Mutex<HashMap<String, u64>>,
+    /// `End` messages that found the queue full until their deadline: retried
+    /// (never from the async task) so a stalled writer does not leave a run
+    /// open for the life of a long-lived process.
+    pending_end: Mutex<VecDeque<(String, u64)>>,
 }
 
 static CAPTURE: OnceLock<Capture> = OnceLock::new();
@@ -56,6 +77,8 @@ fn capture_sink() -> &'static Capture {
             tx,
             default_run: RwLock::new(None),
             queue_drops: Mutex::new(HashMap::new()),
+            generations: Mutex::new(HashMap::new()),
+            pending_end: Mutex::new(VecDeque::new()),
         }
     })
 }
@@ -63,13 +86,15 @@ fn capture_sink() -> &'static Capture {
 fn writer_loop(rx: Receiver<Msg>) {
     let mut writers: HashMap<PathBuf, SpoolWriter> = HashMap::new();
     let mut run_dir: HashMap<String, PathBuf> = HashMap::new();
+    let mut run_gen: HashMap<String, u64> = HashMap::new();
     let mut last_flush = Instant::now();
     loop {
         let msg = rx.recv_timeout(WRITER_TICK);
         match msg {
-            Ok(Msg::Begin(spool, meta, max)) => {
+            Ok(Msg::Begin(spool, meta, max, generation)) => {
                 let dir = spool.dir().to_path_buf();
                 run_dir.insert(meta.run_id.clone(), dir.clone());
+                run_gen.insert(meta.run_id.clone(), generation);
                 writers
                     .entry(dir)
                     .or_insert_with(|| SpoolWriter::new(spool))
@@ -80,7 +105,16 @@ fn writer_loop(rx: Receiver<Msg>) {
                     w.append(&run, line);
                 }
             }
-            Ok(Msg::End(run)) => {
+            Ok(Msg::End(run, generation)) => {
+                // An `End` of an older generation belongs to a run that has
+                // since begun again: it must not end the new one.
+                if run_gen
+                    .get(&run)
+                    .is_some_and(|current| *current > generation)
+                {
+                    continue;
+                }
+                run_gen.remove(&run);
                 apply_queue_drops(&mut writers, &run_dir);
                 if let Some(d) = run_dir.remove(&run)
                     && let Some(w) = writers.get_mut(&d)
@@ -152,6 +186,142 @@ fn enqueue(tx: &SyncSender<Msg>, drops: &Mutex<HashMap<String, u64>>, msg: Msg) 
         Err(TrySendError::Full(other)) => tx.send(other).is_ok(),
         Err(TrySendError::Disconnected(_)) => false,
     }
+}
+
+/// The outcome of handing a control message to the writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Enqueued.
+    Yes,
+    /// The writer thread is gone: nothing will ever land it.
+    WriterGone,
+    /// The queue stayed full until the deadline.
+    TimedOut,
+}
+
+/// Hand a control message (`End`, `Flush`) to the writer, waiting for queue
+/// room only until `deadline`. A timeout is counted per `op` (closed set
+/// `end` | `flush`).
+///
+/// Polls with a thread sleep, so it may only run on a blocking thread
+/// (`spawn_blocking`) or in `Drop`, never on the async task.
+#[allow(clippy::disallowed_methods)] // blocking poll on a blocking thread, deadline-bounded
+fn enqueue_control_blocking(
+    tx: &SyncSender<Msg>,
+    mut msg: Msg,
+    deadline: Instant,
+    op: &'static str,
+) -> Sent {
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => return Sent::Yes,
+            Err(TrySendError::Disconnected(_)) => return Sent::WriterGone,
+            Err(TrySendError::Full(back)) => msg = back,
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            crate::logship::metrics::control_timeout(op);
+            tracing::warn!(
+                op,
+                "log-spool writer is stalled; a control message timed out"
+            );
+            return Sent::TimedOut;
+        }
+        std::thread::sleep(CONTROL_POLL.min(deadline - now));
+    }
+}
+
+/// Send `End` for `run`; when it cannot be enqueued by `deadline`, remember it
+/// in `pending` for a later retry from a blocking context.
+fn end_bounded(
+    tx: &SyncSender<Msg>,
+    pending: &Mutex<VecDeque<(String, u64)>>,
+    run: &str,
+    generation: u64,
+    deadline: Instant,
+) -> bool {
+    match enqueue_control_blocking(tx, Msg::End(run.to_string(), generation), deadline, "end") {
+        Sent::Yes => true,
+        Sent::WriterGone => false,
+        Sent::TimedOut => {
+            defer_end(pending, run, generation);
+            false
+        }
+    }
+}
+
+/// Remember an `End` the queue had no room for (capped; the oldest goes).
+fn defer_end(pending: &Mutex<VecDeque<(String, u64)>>, run: &str, generation: u64) {
+    let mut q = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= PENDING_END_CAP {
+        q.pop_front();
+        crate::logship::metrics::spool_end_dropped();
+        tracing::warn!("too many deferred log-spool run ends; dropping the oldest");
+    }
+    q.push_back((run.to_string(), generation));
+}
+
+/// Retry the deferred `End` messages until `deadline`, stopping at the first
+/// timeout (the rest wait for the next pass).
+fn retry_pending_end(
+    tx: &SyncSender<Msg>,
+    pending: &Mutex<VecDeque<(String, u64)>>,
+    deadline: Instant,
+) {
+    loop {
+        let next = pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front();
+        let Some((run, generation)) = next else {
+            return;
+        };
+        let sent = if Instant::now() >= deadline {
+            Sent::TimedOut
+        } else {
+            enqueue_control_blocking(tx, Msg::End(run.clone(), generation), deadline, "end")
+        };
+        match sent {
+            Sent::Yes => tracing::debug!(run = %run, "a deferred log-spool run end landed"),
+            Sent::WriterGone => return,
+            Sent::TimedOut => {
+                pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_front((run, generation));
+                return;
+            }
+        }
+    }
+}
+
+/// Wait until the writer has fsynced everything queued so far, or `deadline`.
+fn flush_until(tx: &SyncSender<Msg>, deadline: Instant) -> bool {
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+    if enqueue_control_blocking(tx, Msg::Flush(ack_tx), deadline, "flush") != Sent::Yes {
+        return false;
+    }
+    ack_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .is_ok()
+}
+
+/// What `finish_run` does off the async thread: retry deferred ends, end the
+/// run, then flush, all under one `deadline`.
+fn end_and_flush(
+    tx: &SyncSender<Msg>,
+    pending: &Mutex<VecDeque<(String, u64)>>,
+    run: &str,
+    generation: u64,
+    deadline: Instant,
+) {
+    retry_pending_end(
+        tx,
+        pending,
+        deadline.min(Instant::now() + PENDING_END_BUDGET),
+    );
+    end_bounded(tx, pending, run, generation, deadline);
+    flush_until(tx, deadline);
 }
 
 /// The tracing layer that feeds the spool. Inert until a session starts.
@@ -395,6 +565,18 @@ impl LogShipSession {
         if let Ok(mut o) = self.open.lock() {
             o.push(run_id.to_string());
         }
+        // This begin supersedes any earlier run of the id: a deferred `End`
+        // of the old one must not end this one.
+        let c = capture_sink();
+        let generation = GENERATION.fetch_add(1, Ordering::SeqCst);
+        c.generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(run_id.to_string(), generation);
+        c.pending_end
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(r, _)| r != run_id);
         send(Msg::Begin(
             self.spool.clone(),
             RunMeta {
@@ -404,6 +586,7 @@ impl LogShipSession {
                 ..Default::default()
             },
             self.spec.max_lines_per_run,
+            generation,
         ));
     }
 
@@ -415,9 +598,11 @@ impl LogShipSession {
         }
     }
 
-    /// Close a run; its lines keep shipping in the background.
-    pub fn end_run(&self, run_id: &str) {
-        if let Ok(mut d) = capture_sink().default_run.write()
+    /// Forget `run_id` locally and return its writer generation (`u64::MAX`
+    /// for a run this process never began: its `End` always applies).
+    fn forget_run(&self, run_id: &str) -> u64 {
+        let c = capture_sink();
+        if let Ok(mut d) = c.default_run.write()
             && d.as_deref() == Some(run_id)
         {
             *d = None;
@@ -425,26 +610,48 @@ impl LogShipSession {
         if let Ok(mut o) = self.open.lock() {
             o.retain(|r| r != run_id);
         }
-        send(Msg::End(run_id.to_string()));
+        c.generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(run_id)
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Close a run; its lines keep shipping in the background. Never waits:
+    /// an `End` the queue has no room for is deferred and retried from a
+    /// blocking context ([`finish_run`](Self::finish_run), the shipper tick,
+    /// `shutdown`, `Drop`).
+    pub fn end_run(&self, run_id: &str) {
+        let generation = self.forget_run(run_id);
+        let c = capture_sink();
+        match c.tx.try_send(Msg::End(run_id.to_string(), generation)) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Full(_)) => defer_end(&c.pending_end, run_id, generation),
+        }
     }
 
     /// Wait (up to `timeout`) for the writer to fsync everything queued so far.
     pub async fn flush_writer(&self, timeout: Duration) {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if !send(Msg::Flush(tx)) {
-            return;
-        }
-        let _ = tokio::task::spawn_blocking(move || rx.recv_timeout(timeout)).await;
+        let deadline = Instant::now() + timeout;
+        let tx = capture_sink().tx.clone();
+        let _ = tokio::task::spawn_blocking(move || flush_until(&tx, deadline)).await;
     }
 
     /// Close `run_id` and ship its lines for at most `flush_timeout_secs`.
     /// Returns the run's export status.
     #[allow(clippy::disallowed_methods)] // a runtime timer, not a connector backend call
     pub async fn finish_run(&self, run_id: &str) -> LogExportView {
-        self.end_run(run_id);
         let timeout = self.spec.flush_timeout();
         let deadline = Instant::now() + timeout;
-        self.flush_writer(timeout).await;
+        let generation = self.forget_run(run_id);
+        // The control sends wait for queue room, so they run on a blocking
+        // thread under the same deadline as everything after them.
+        let tx = capture_sink().tx.clone();
+        let run = run_id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            end_and_flush(&tx, &capture_sink().pending_end, &run, generation, deadline);
+        })
+        .await;
         let shipper = self.shipper();
         let mut last = None;
         loop {
@@ -473,9 +680,23 @@ impl LogShipSession {
     /// Stop the background shipper after one last bounded flush.
     pub async fn shutdown(mut self) {
         let timeout = self.spec.flush_timeout();
-        self.flush_writer(timeout).await;
+        let deadline = Instant::now() + timeout;
+        let tx = capture_sink().tx.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            retry_pending_end(
+                &tx,
+                &capture_sink().pending_end,
+                deadline.min(Instant::now() + PENDING_END_BUDGET),
+            );
+            flush_until(&tx, deadline);
+        })
+        .await;
         let shipper = self.shipper();
-        let _ = tokio::time::timeout(timeout, shipper.pass()).await;
+        let _ = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            shipper.pass(),
+        )
+        .await;
         self.stop.cancel();
         if let Some(t) = self.task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(1), t).await;
@@ -490,9 +711,14 @@ impl Drop for LogShipSession {
             .lock()
             .map(|mut o| std::mem::take(&mut *o))
             .unwrap_or_default();
+        // One shared budget across every open run, never 250 ms each.
+        let deadline = Instant::now() + PENDING_END_BUDGET;
+        let c = capture_sink();
         for run in open {
-            self.end_run(&run);
+            let generation = self.forget_run(&run);
+            end_bounded(&c.tx, &c.pending_end, &run, generation, deadline);
         }
+        retry_pending_end(&c.tx, &c.pending_end, deadline);
         self.stop.cancel();
     }
 }
@@ -504,6 +730,18 @@ async fn background(shipper: Shipper, stop: faucet_core::CancellationToken) {
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = tokio::time::sleep(wait) => {}
+        }
+        // Deferred run ends are retried here, on a blocking thread.
+        if capture_sink()
+            .pending_end
+            .lock()
+            .is_ok_and(|q| !q.is_empty())
+        {
+            let _ = tokio::task::spawn_blocking(|| {
+                let c = capture_sink();
+                retry_pending_end(&c.tx, &c.pending_end, Instant::now() + PENDING_END_BUDGET);
+            })
+            .await;
         }
         let report = shipper.pass().await;
         wait = if report.failed {
@@ -573,14 +811,14 @@ mod tests {
             n
         });
         assert!(
-            enqueue(&tx, &drops, Msg::End("r".into())),
+            enqueue(&tx, &drops, Msg::End("r".into(), 0)),
             "a control message waits"
         );
         drop(tx);
         assert_eq!(reader.join().unwrap(), 2);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         drop(rx);
-        assert!(!enqueue(&tx, &drops, Msg::End("r".into())));
+        assert!(!enqueue(&tx, &drops, Msg::End("r".into(), 0)));
     }
 
     #[test]
@@ -775,5 +1013,176 @@ mod tests {
         let off = crate::config::parse_with_extension(&yaml("traces"), "yaml").unwrap();
         assert!(!logs_enabled(&off));
         assert!(LogShipSession::start(&off, "p").is_none());
+    }
+
+    // ── #1168 R88 ────────────────────────────────────────────────────────
+
+    fn begin_msg(spool: &Spool, run: &str, generation: u64) -> Msg {
+        Msg::Begin(
+            spool.clone(),
+            RunMeta {
+                run_id: run.into(),
+                ..Default::default()
+            },
+            10,
+            generation,
+        )
+    }
+
+    fn soon(ms: u64) -> Instant {
+        Instant::now() + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn a_control_message_waits_only_until_its_deadline() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = ::metrics::set_default_local_recorder(&recorder);
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(Msg::End("held".into(), 0)).unwrap();
+        let started = Instant::now();
+        let sent = enqueue_control_blocking(&tx, Msg::End("r".into(), 1), soon(150), "end");
+        let took = started.elapsed();
+        assert_eq!(sent, Sent::TimedOut);
+        assert!(
+            took >= Duration::from_millis(140) && took < Duration::from_millis(250),
+            "{took:?}"
+        );
+        let timeouts: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(k, ..)| k.key().name() == "faucet_logs_writer_control_timeouts_total")
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Counter(c) => c,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(timeouts, 1);
+    }
+
+    #[test]
+    fn a_writer_that_frees_room_mid_wait_lets_the_message_land() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(Msg::End("held".into(), 0)).unwrap();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let mut seen = 0;
+            while rx.recv_timeout(Duration::from_millis(300)).is_ok() {
+                seen += 1;
+            }
+            seen
+        });
+        let sent = enqueue_control_blocking(&tx, Msg::End("r".into(), 1), soon(2000), "end");
+        assert_eq!(sent, Sent::Yes);
+        drop(tx);
+        assert_eq!(reader.join().unwrap(), 2);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        drop(rx);
+        assert_eq!(
+            enqueue_control_blocking(&tx, Msg::End("r".into(), 1), soon(50), "end"),
+            Sent::WriterGone
+        );
+    }
+
+    /// A stalled writer cannot hold finish past its deadline, and the lost
+    /// `End` is deferred; once the writer is back the deferred `End` lands and
+    /// the run settles in the same process.
+    #[test]
+    fn a_deferred_end_lands_once_the_writer_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::open(dir.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(begin_msg(&spool, "d", 1)).unwrap();
+        let pending = Mutex::new(VecDeque::new());
+        let started = Instant::now();
+        end_and_flush(&tx, &pending, "d", 1, soon(200));
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(pending.lock().unwrap().len(), 1, "the End was deferred");
+        let writer = std::thread::spawn(move || writer_loop(rx));
+        retry_pending_end(&tx, &pending, soon(2000));
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(flush_until(&tx, soon(2000)));
+        assert!(spool.read_meta("d").unwrap().ended_at.is_some());
+        drop(tx);
+        writer.join().unwrap();
+    }
+
+    /// R3-1: an `End` of an older generation cannot end the run that replaced
+    /// it.
+    #[test]
+    fn a_deferred_end_of_an_older_generation_leaves_the_new_run_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::open(dir.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let writer = std::thread::spawn(move || writer_loop(rx));
+        tx.send(begin_msg(&spool, "g", 1)).unwrap();
+        tx.send(begin_msg(&spool, "g", 2)).unwrap();
+        tx.send(Msg::End("g".into(), 1)).unwrap();
+        assert!(flush_until(&tx, soon(2000)));
+        assert!(spool.read_meta("g").unwrap().ended_at.is_none());
+        tx.send(Msg::End("g".into(), 2)).unwrap();
+        assert!(flush_until(&tx, soon(2000)));
+        assert!(spool.read_meta("g").unwrap().ended_at.is_some());
+        drop(tx);
+        writer.join().unwrap();
+    }
+
+    /// R3-2: one retry pass has one small budget, however many ends wait.
+    #[test]
+    fn a_retry_pass_over_a_full_backlog_stays_within_its_budget() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(Msg::End("held".into(), 0)).unwrap();
+        let pending = Mutex::new(VecDeque::new());
+        for i in 0..PENDING_END_CAP {
+            pending.lock().unwrap().push_back((format!("r{i}"), 1));
+        }
+        let started = Instant::now();
+        retry_pending_end(&tx, &pending, Instant::now() + PENDING_END_BUDGET);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(pending.lock().unwrap().len(), PENDING_END_CAP);
+        assert_eq!(pending.lock().unwrap().front().unwrap().0, "r0");
+    }
+
+    #[test]
+    fn the_deferred_backlog_is_capped() {
+        let pending = Mutex::new(VecDeque::new());
+        for i in 0..PENDING_END_CAP + 3 {
+            defer_end(&pending, &format!("r{i}"), 1);
+        }
+        let q = pending.lock().unwrap();
+        assert_eq!(q.len(), PENDING_END_CAP);
+        assert_eq!(q.front().unwrap().0, "r3");
+    }
+
+    #[tokio::test]
+    async fn a_new_begin_supersedes_a_deferred_end_of_the_same_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = cfg("  otel: { export: [logs] }\n");
+        let spec = LogsSpec {
+            spool_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let s = LogShipSession::with_exporter(spec, None, "p", &ok).unwrap();
+        defer_end(&capture_sink().pending_end, "begin-supersedes", 1);
+        s.begin_run("begin-supersedes", Default::default());
+        assert!(
+            !capture_sink()
+                .pending_end
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(r, _)| r == "begin-supersedes")
+        );
+        s.end_run("begin-supersedes");
     }
 }
