@@ -6145,4 +6145,36 @@ mod patch_edge_tests {
         let plain = RestStream::new(RestStreamConfig::new("https://api.example.com", "")).unwrap();
         assert!(faucet_core::Source::native_output_formats(&plain).is_empty());
     }
+    #[test]
+    fn a_locator_walk_refuses_to_forget_a_locator() {
+        let job = bulk_job_json(None);
+        let mut walk = LocatorWalk::new(&job, None);
+        walk.seen = (0..MAX_SEEN_LOCATORS as u128).collect();
+        let err = walk
+            .step(None, Some("fresh".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("more than 1000000 distinct locators"), "{err}");
+    }
+
+    #[test]
+    fn a_status_error_body_is_cut_on_a_character_boundary() {
+        // Under the limit: kept whole.
+        match http_status_error(500, "u".into(), "short".into()) {
+            FaucetError::HttpStatus { body, .. } => assert_eq!(body, "short"),
+            other => panic!("{other:?}"),
+        }
+        // Over it: truncated, never inside a multi-byte character.
+        let long = "é".repeat(700);
+        match http_status_error(502, "u".into(), long.clone()) {
+            FaucetError::HttpStatus { status, body, .. } => {
+                assert_eq!(status, 502);
+                assert!(body.ends_with("...(truncated)"), "{body}");
+                assert!(body.len() < long.len());
+                assert!(body.is_char_boundary(body.len() - "...(truncated)".len()));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(truncated_body("tiny"), "tiny");
+    }
 }

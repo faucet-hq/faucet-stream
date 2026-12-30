@@ -838,6 +838,33 @@ mod tests {
     }
 
     #[test]
+    fn locator_echo_is_end_needs_a_locator_source() {
+        let make = |fetch: Value| -> AsyncJobConfig {
+            serde_json::from_value(json!({
+                "submit": { "method": "POST", "url": "/jobs" },
+                "job_id": "$.id",
+                "poll": { "url": "/jobs/${job_id}" },
+                "status": { "path": "$.state", "success": ["Done"] },
+                "fetch": fetch
+            }))
+            .unwrap()
+        };
+        let err = make(json!({ "url": "/r", "locator_echo_is_end": true }))
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("locator_echo_is_end"), "{err}");
+        make(json!({
+            "url": "/r",
+            "locator_header": "X-Locator",
+            "locator_param": "loc",
+            "locator_echo_is_end": true
+        }))
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
     fn validate_locator_continuation_fields() {
         let make = |fetch: Value| -> AsyncJobConfig {
             serde_json::from_value(json!({

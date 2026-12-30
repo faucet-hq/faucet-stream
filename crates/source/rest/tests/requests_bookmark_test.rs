@@ -252,9 +252,11 @@ async fn zero_row_run_carries_a_matched_stored_value_forward() {
     assert_eq!(bookmark, Some(json!({"requests": {US: 50, "~": 50}})));
 }
 
-/// Nothing is stored from `start_replication_value` alone.
+/// A fresh one-entry source whose first run is empty keeps the start value it
+/// was configured with, as the page stream always did (it used to store the
+/// plain scalar), now in the per-entry form. Nothing else is invented.
 #[tokio::test]
-async fn zero_row_first_run_does_not_create_state_from_start_replication_value() {
+async fn zero_row_first_run_keeps_only_the_configured_start_in_per_entry_form() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/items/us"))
@@ -264,7 +266,8 @@ async fn zero_row_first_run_does_not_create_state_from_start_replication_value()
     let mut cfg = one_entry(&server, "us");
     cfg.start_replication_value = Some(json!(10));
     let (records, bookmark) = drain(&RestStream::new(cfg).unwrap()).await;
-    assert_eq!((records, bookmark), (0, None));
+    assert_eq!(records, 0);
+    assert_eq!(bookmark, Some(json!({"requests": {US: 10, "~": 10}})));
 }
 
 /// The frozen single-entry shape parses and resumes.

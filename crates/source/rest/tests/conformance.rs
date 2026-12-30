@@ -158,7 +158,7 @@ fn conformance_descriptor_matches_built_source() {
             }))
         }),
         json!({
-            "base_url": base, "path": "/items", "response_format": "csv",
+            "base_url": base, "path": "/items", "response_format": "json",
             "async_job": async_job(json!({
                 "url": "/jobs/${job_id}/result", "locator_body": "$.next", "locator_param": "loc"
             }))

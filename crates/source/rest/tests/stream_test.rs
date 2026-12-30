@@ -179,11 +179,14 @@ async fn an_offset_ignoring_server_with_changing_metadata_still_stops() {
             }),
     )
     .unwrap();
-    let records = tokio::time::timeout(std::time::Duration::from_secs(30), stream.fetch_all())
+    // #1168 R284: the repeat is detected despite the changing metadata (the
+    // fingerprint covers the records) and is now an error, not a quiet stop.
+    let err = tokio::time::timeout(std::time::Duration::from_secs(30), stream.fetch_all())
         .await
         .expect("must terminate")
-        .unwrap();
-    assert_eq!(records.len(), 2);
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("identical to the previous page"), "{err}");
     assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
@@ -735,6 +738,7 @@ async fn test_fetch_all_incremental_returns_bookmark() {
     let stream = RestStream::new(
         RestStreamConfig::new(&server.uri(), "/api/events")
             .records_path("$.items[*]")
+            .replication_method(ReplicationMethod::Incremental)
             .replication_key("updated_at"),
     )
     .unwrap();

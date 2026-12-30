@@ -1285,6 +1285,27 @@ mod new_style_tests {
         assert!(read_total(&json!({}), "$[").is_err());
     }
 
+    #[test]
+    fn rows_fingerprint_follows_the_rows_not_their_place_in_the_body() {
+        let a = json!({"x": {"r": [{"id": 1}, {"id": 2}]}, "meta": 1});
+        let b = json!({"y": {"r": [{"id": 1}, {"id": 2}]}, "meta": 2});
+        assert_eq!(
+            rows_fingerprint(&a, "$.x.r").unwrap(),
+            rows_fingerprint(&b, "$.y.r").unwrap()
+        );
+        // A path matching several single values fingerprints those values.
+        let c = json!({"r": [{"id": 1}, {"id": 2}]});
+        assert_eq!(
+            rows_fingerprint(&c, "$.r").unwrap(),
+            rows_fingerprint(&c, "$.r[*]").unwrap()
+        );
+        assert_ne!(
+            rows_fingerprint(&a, "$.x.r").unwrap(),
+            rows_fingerprint(&json!({"x": {"r": [{"id": 9}]}}), "$.x.r").unwrap()
+        );
+        assert!(rows_fingerprint(&a, "$[").is_err());
+    }
+
     fn keyset(into: RecordCursorTarget) -> PaginationStyle {
         PaginationStyle::RecordFieldCursor {
             field: "JournalNumber".into(),
