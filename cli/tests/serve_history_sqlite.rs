@@ -3735,3 +3735,33 @@ async fn a_trigger_marker_is_never_taken_over_as_abandoned() {
         Claim::Fresh
     ));
 }
+
+/// #1168 R412: the unrooted lineage read also skips an unreadable edge and
+/// reports it, and an edge two hops reach is counted once.
+#[tokio::test]
+async fn the_whole_graph_read_skips_and_counts_unreadable_edges() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "whole.db").await;
+    let mut conn = sqlx::SqliteConnection::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("whole.db").display()
+    ))
+    .await
+    .unwrap();
+    for (src, dst) in [("a", "b"), ("b", "c")] {
+        sqlx::query("INSERT INTO faucet_catalog_edges (src_id, dst_id, last_seen, body) VALUES (?, ?, '2026-01-01T00:00:00.000000000Z', 'not json')")
+            .bind(src)
+            .bind(dst)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let all = s.catalog_lineage_report(None, 3).await.unwrap();
+    assert!(all.edges.is_empty());
+    assert_eq!(all.skipped, 2);
+    // Rooted at b, both edges touch the frontier at hop 1 and again at hop 2
+    // (a and c are reached): each is still counted once.
+    let rooted = s.catalog_lineage_report(Some("b"), 3).await.unwrap();
+    assert_eq!(rooted.skipped, 2);
+}

@@ -8510,8 +8510,8 @@ macro_rules! impl_sql_history {
                     });
                 }
 
-                let (edges, skipped_edges) =
-                    self.catalog_edges_touching(&[id.to_string()]).await?;
+                let (edges, bad) = self.catalog_edges_touching(&[id.to_string()]).await?;
+                let skipped_edges = bad.len();
                 let (downstream, rest): (Vec<_>, Vec<_>) =
                     edges.into_iter().partition(|e| e.src_id == id);
                 let upstream = rest.into_iter().filter(|e| e.dst_id == id).collect();
@@ -8603,10 +8603,32 @@ macro_rules! impl_sql_history {
             > {
                 use $crate::serve::history::catalog;
                 let Some(root) = root else {
-                    return Ok(catalog::LineageReport {
-                        edges: self.catalog_all_edges().await?,
-                        skipped: 0,
-                    });
+                    // The whole graph: an unreadable edge is left out and
+                    // counted, as in a rooted read (#1168, R412).
+                    use sqlx::Row as _;
+                    let backend = $crate::serve::history::sql::classify_backend_error;
+                    let rows = sqlx::query(&self.stmts.catalog_select_edges)
+                        .fetch_all(&self.pool)
+                        .await
+                        .map_err(backend)?;
+                    let mut edges = Vec::with_capacity(rows.len());
+                    let mut skipped = 0usize;
+                    for r in &rows {
+                        let body: String = r.try_get("body").map_err(backend)?;
+                        match $crate::serve::history::sql::decode_json(&body, "catalog edge") {
+                            Ok(e) => edges.push(e),
+                            Err(e) => {
+                                skipped += 1;
+                                $crate::serve::metrics::record_unparseable_values(
+                                    "catalog_edges",
+                                    "body",
+                                    1,
+                                );
+                                tracing::warn!(error = %e, "run history: an unreadable lineage edge was left out");
+                            }
+                        }
+                    }
+                    return Ok(catalog::LineageReport { edges, skipped });
                 };
                 // Walk outward from the root over only the edges that touch
                 // the frontier, decoding only those rows (#1168, R412).
@@ -8617,11 +8639,12 @@ macro_rules! impl_sql_history {
                     (String, String),
                     catalog::CatalogLineageEdge,
                 > = std::collections::BTreeMap::new();
-                let mut skipped = 0usize;
+                // Each unreadable edge counts once, however many hops reach it.
+                let mut skipped_keys = std::collections::BTreeSet::new();
                 for _ in 0..depth.max(1) {
                     let mut next = Vec::new();
                     let (found, bad) = self.catalog_edges_touching(&frontier).await?;
-                    skipped += bad;
+                    skipped_keys.extend(bad);
                     for e in found {
                         for end in [&e.src_id, &e.dst_id] {
                             if reached.insert(end.clone()) {
@@ -8642,7 +8665,10 @@ macro_rules! impl_sql_history {
                         .then_with(|| a.src_id.cmp(&b.src_id))
                         .then_with(|| a.dst_id.cmp(&b.dst_id))
                 });
-                Ok(catalog::LineageReport { edges, skipped })
+                Ok(catalog::LineageReport {
+                    edges,
+                    skipped: skipped_keys.len(),
+                })
             }
 
             async fn catalog_purge(
@@ -11045,14 +11071,14 @@ macro_rules! impl_sql_history {
             ) -> Result<
                 (
                     Vec<$crate::serve::history::catalog::CatalogLineageEdge>,
-                    usize,
+                    std::collections::BTreeSet<(String, String)>,
                 ),
                 $crate::serve::history::HistoryError,
             > {
                 use sqlx::Row as _;
                 use $crate::serve::history::sql;
                 let backend = $crate::serve::history::sql::classify_backend_error;
-                let mut skipped = 0usize;
+                let mut skipped = std::collections::BTreeSet::new();
                 let mut seen = std::collections::HashSet::new();
                 let mut edges: Vec<$crate::serve::history::catalog::CatalogLineageEdge> =
                     Vec::new();
@@ -11079,7 +11105,7 @@ macro_rules! impl_sql_history {
                         match sql::decode_json(&body, "catalog edge") {
                             Ok(edge) => edges.push(edge),
                             Err(e) => {
-                                skipped += 1;
+                                skipped.insert((src.clone(), dst.clone()));
                                 $crate::serve::metrics::record_unparseable_values(
                                     "catalog_edges",
                                     "body",
