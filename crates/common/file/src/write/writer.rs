@@ -3,7 +3,7 @@
 
 use super::backend::{Area, SideCreate, StorageBackend};
 use super::encode::{Closed, Ctx, Failure, OpenFile, PublishedFile, remove_fetched};
-use super::layout::{NameTemplate, OLD_ROLE, tmp_path};
+use super::layout::{NameTemplate, OLD_ROLE, is_scratch_name, tmp_path};
 use super::lock::{Acquired, ExecutionFence, LockGuard, Purpose};
 use super::options::{FileWriteMode, IfExists, JsonLinesOptions, ParquetCodec, ParquetOptions};
 use faucet_core::{Compression, FaucetError, FileFormat, FormatOptions};
@@ -437,15 +437,9 @@ impl FileWriter {
             .lock_timings()
             .poll
             .min(std::time::Duration::from_millis(50));
-        let owner = ExecutionFence::acquire(&*self.backend, &self.lock_label(), wait, poll, &ctx)
-            .await?
-            .ok_or_else(|| {
-                FaucetError::Sink(format!(
-                    "file sink: local execution fencing is unavailable for '{}'",
-                    self.lock_label()
-                ))
-            })?;
-        Ok(Some(owner))
+        // `None`: the filesystem has no advisory locks (the backend warned and
+        // stopped requiring the fence); callers fall back to the lease lock.
+        ExecutionFence::acquire(&*self.backend, &self.lock_label(), wait, poll, &ctx).await
     }
 
     async fn writer_execution(
@@ -1531,16 +1525,15 @@ impl FileWriter {
     /// Discard this run's staging or recover a commit with intact staging.
     pub async fn abort_overwrite(&self) -> Result<(), FaucetError> {
         let wait = self.lock_timings().abort_wait;
-        if self.backend.requires_execution_fence() {
+        {
             let mut st = self.state.lock().await;
-            let owner = self.acquire_execution(wait).await?;
-            return execution_scope(owner.as_ref(), async {
-                self.discard_inner(&mut st).await;
-                self.abort_locked(None).await
-            })
-            .await;
+            // Drop the open file's scratch files and append hold first: a busy
+            // fence must not leave them behind.
+            self.discard_inner(&mut st).await;
+            if let Some(owner) = self.acquire_execution(wait).await? {
+                return execution_scope(Some(&owner), self.abort_locked(None)).await;
+            }
         }
-        self.discard().await;
         let guard = match self.lock(Purpose::Commit, wait).await? {
             Acquired::Held(g) => Some(g),
             Acquired::Unsupported => None,
@@ -1556,7 +1549,28 @@ impl FileWriter {
     }
 
     async fn abort_locked(&self, g: Option<&LockGuard>) -> Result<(), FaucetError> {
-        let census = self.commit_census().await?;
+        let census = match self.commit_census().await {
+            Ok(census) => census,
+            Err(error) => {
+                // A census another run's metadata makes unreadable must not
+                // keep this run's own staging forever: without a commit
+                // marker of its own it holds nothing to recover, so clear it.
+                let own = self.overwrite_run.get().map(String::as_str);
+                if matches!(self.own_marker(own).await, Ok(None)) {
+                    tracing::warn!(
+                        error = %error,
+                        "file sink: the overwrite commit state is unreadable; clearing only this run's staging"
+                    );
+                    verify(g).await?;
+                    return fenced(g, async {
+                        self.backend.cancel().await;
+                        self.clear_swap().await
+                    })
+                    .await;
+                }
+                return Err(error);
+            }
+        };
         if self.recover(census, g).await? == OwnMove::None {
             verify(g).await?;
             fenced(g, async {
@@ -1643,7 +1657,12 @@ impl FileWriter {
         };
         async move {
             let mut names = listing.await?;
-            names.retain(|name| name != SWAP_MARKER && name != COMMIT_MARKER);
+            // A scratch file left beside a marker by a crash between its
+            // write and its rename is not staged output (the next prepare
+            // sweeps it).
+            names.retain(|name| {
+                name != SWAP_MARKER && name != COMMIT_MARKER && !is_scratch_name(name)
+            });
             validate_names(&self.template, &names)?;
             names.sort_unstable();
             Ok(names)
@@ -1658,7 +1677,7 @@ impl FileWriter {
             .as_deref()
             .map(parse_ledger)
             .transpose()?;
-        let receipt = self
+        let mut receipt = self
             .backend
             .read_side_file(COMPLETION_RECEIPT)
             .await?
@@ -1720,11 +1739,42 @@ impl FileWriter {
                 continue;
             }
             if ledger == Some(marker.seq) {
-                return Err(overwrite_metadata("conflicting commit sequence"));
+                if receipt.is_some() {
+                    return Err(overwrite_metadata("conflicting commit sequence"));
+                }
+                // The previous release recorded the ledger before it dropped
+                // the area (the receipt came later), so a ledger at the
+                // marker's sequence with no receipt is a finished commit:
+                // adopt it, write the receipt and drop the area.
+                receipt = Some(CommitReceipt {
+                    version: 1,
+                    seq: marker.seq,
+                    run: run_identity.to_owned(),
+                    template: self.template.name.clone(),
+                    names: marker.names.clone(),
+                });
+                completed = Some(CompletedCommit { run, own: is_own });
+                continue;
             }
             let live = !is_own && marker.owner_alive(now);
-            if !live && self.staged_names(run.as_deref(), is_own).await? != marker.names {
-                return Err(overwrite_metadata("manifest does not match staged files"));
+            // A marker an already-recorded newer commit superseded is only
+            // dropped (its staging is irrelevant). Otherwise staging may hold
+            // fewer files than the manifest (a promotion that stopped part
+            // way moved some of them) but never a file the manifest does not
+            // name; each name is then in staging or already in place.
+            let superseded = receipt
+                .as_ref()
+                .map(|r| r.seq)
+                .or(ledger)
+                .is_some_and(|newest| newest > marker.seq);
+            if !live && !superseded {
+                let staged = self.staged_names(run.as_deref(), is_own).await?;
+                if staged
+                    .iter()
+                    .any(|n| marker.names.binary_search(n).is_err())
+                {
+                    return Err(overwrite_metadata("manifest does not match staged files"));
+                }
             }
             markers.push(PendingCommit {
                 run,
@@ -1809,10 +1859,34 @@ impl FileWriter {
         g: Option<&LockGuard>,
     ) -> Result<(), FaucetError> {
         let stale = self.unlisted_destination(&marker.names).await?;
+        // Files a stopped promotion already moved are no longer staged: move
+        // what is still staged, accept what is already in place, and refuse
+        // only a name found in neither.
+        let staged: HashSet<String> = self.staged_names(run, own).await?.into_iter().collect();
+        let placed: HashSet<String> = if staged.len() == marker.names.len() {
+            HashSet::new()
+        } else {
+            self.existing(Area::Destination)
+                .await?
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect()
+        };
         verify(g).await?;
+        let staged = &staged;
+        let placed = &placed;
         let moves = stream::iter(0..marker.names.len())
             .map(|index| async move {
                 let name = &marker.names[index];
+                if !staged.contains(name) {
+                    return if placed.contains(name) {
+                        Ok(())
+                    } else {
+                        Err(overwrite_metadata(
+                            "a staged file is in neither the swap area nor the destination",
+                        ))
+                    };
+                }
                 if own {
                     fenced(g, self.backend.promote(name)).await
                 } else {
@@ -2074,7 +2148,9 @@ impl CommitMarker {
             (0, None, text)
         };
         let mut names = Vec::new();
-        for name in body.split('\n') {
+        // The previous release wrote the names joined by newlines, so a
+        // zero-file overwrite has an empty body.
+        for name in body.split('\n').filter(|_| !body.is_empty()) {
             if name.is_empty() || name.contains('\r') {
                 return Err(invalid());
             }

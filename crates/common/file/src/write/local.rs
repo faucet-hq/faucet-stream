@@ -29,6 +29,10 @@ pub struct LocalBackend {
     create_dirs: bool,
     /// This writer's own scratch directory, shared by its clones.
     scratch: std::sync::Arc<OwnedScratch>,
+    /// Set once the filesystem refused advisory locks: the writer then
+    /// coordinates through the lease lock's side files alone, as remote
+    /// backends do.
+    fence_unavailable: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The scratch directory one writer builds destination files in, beside the
@@ -98,6 +102,7 @@ impl LocalBackend {
             dir,
             template: template.clone(),
             create_dirs,
+            fence_unavailable: std::sync::Arc::default(),
         }
     }
 
@@ -188,12 +193,6 @@ fn parent(path: &Path) -> &Path {
     path.parent().unwrap_or_else(|| Path::new("."))
 }
 
-fn sync_file(path: &Path) -> Result<(), FaucetError> {
-    std::fs::File::open(path)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| io_err("syncing", path, e))
-}
-
 #[derive(Debug)]
 struct UncertainRename(FaucetError);
 
@@ -228,8 +227,15 @@ fn rename_durably(
     to: &Path,
     mut sync: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<(), FaucetError> {
-    sync_file(from)?;
-    std::fs::rename(from, to).map_err(|e| io_err("renaming into place", to, e))?;
+    match std::fs::File::open(from).and_then(|f| f.sync_all()) {
+        Ok(()) => {
+            std::fs::rename(from, to).map_err(|e| io_err("renaming into place", to, e))?;
+        }
+        // Another finisher (or an earlier attempt whose directory barrier
+        // failed) already moved it: only the barriers are left to run.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && to.exists() => {}
+        Err(e) => return Err(io_err("syncing", from, e)),
+    }
     let destination = parent(to);
     let source = parent(from);
     let mut post_rename = || {
@@ -357,6 +363,7 @@ fn sync_prepared_ancestors(
     let absolute = std::path::absolute(dir)
         .map_err(|e| io_err("resolving directory for preparation", dir, e))?;
     let mut synced = std::collections::HashSet::new();
+    let mut attempted = 0_usize;
     // Resolve each prefix because a symlink or `..` can leave the final directory's ancestry.
     for prefix in absolute.ancestors() {
         let resolved = prefix
@@ -366,7 +373,21 @@ fn sync_prepared_ancestors(
             if !synced.insert(parent.to_path_buf()) {
                 break;
             }
-            sync(parent).map_err(|e| io_err("syncing directory for preparation", parent, e))?;
+            // The directory and its parent are the ones this process may have
+            // created. Further up, an ancestor it cannot open (mode 0711 home,
+            // hardened volume) or a filesystem refusing a directory fsync is
+            // not a reason to refuse the output.
+            attempted += 1;
+            if let Err(e) = sync(parent) {
+                let tolerated = attempted > 2
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+                    );
+                if !tolerated {
+                    return Err(io_err("syncing directory for preparation", parent, e));
+                }
+            }
         }
         if prefix == resolved.as_path() {
             break;
@@ -429,6 +450,15 @@ fn check_side_file_name(name: &str, operation: &str) -> Result<(), FaucetError> 
 }
 
 #[cfg(unix)]
+/// Whether a lock failure means the filesystem has no advisory locks (rather
+/// than a fault worth failing the write for).
+#[cfg(unix)]
+fn lock_unsupported(e: &std::io::Error) -> bool {
+    // ENOLCK / ENOSYS / EOPNOTSUPP on Linux and the BSD family.
+    e.kind() == std::io::ErrorKind::Unsupported
+        || matches!(e.raw_os_error(), Some(37 | 38 | 45 | 77 | 78 | 95 | 102))
+}
+
 fn open_execution_fence(path: &Path) -> Result<std::fs::File, FaucetError> {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt as _;
@@ -511,7 +541,13 @@ impl StorageBackend for LocalBackend {
     }
 
     fn requires_execution_fence(&self) -> bool {
-        true
+        // Advisory file locks need the std lock API's platform support and a
+        // filesystem that grants them; without either, the lease lock's side
+        // files (created exclusively on every platform) coordinate writers.
+        cfg!(unix)
+            && !self
+                .fence_unavailable
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     async fn try_execution_fence(&self) -> Result<ExecutionFenceAttempt, FaucetError> {
@@ -523,6 +559,7 @@ impl StorageBackend for LocalBackend {
             let ledger = dir.join(&ledger_name);
             let lock_name = PathBuf::from(ledger_name).join(EXECUTION_FENCE_FILE);
             let lock_path = dir.join(&lock_name);
+            let flag = self.fence_unavailable.clone();
             fs(move || {
                 faucet_core::path_guard::check(&dir)?;
                 let directory = match std::fs::File::open(&dir) {
@@ -570,6 +607,18 @@ impl StorageBackend for LocalBackend {
                         Ok(ExecutionFenceAttempt::Held(fence))
                     }
                     Err(std::fs::TryLockError::WouldBlock) => Ok(ExecutionFenceAttempt::Busy),
+                    Err(std::fs::TryLockError::Error(e)) if lock_unsupported(&e) => {
+                        if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::warn!(
+                                dir = %dir.display(),
+                                error = %e,
+                                "file sink: this filesystem does not support advisory locks; \
+                                 concurrent writers of the output are coordinated by the lease \
+                                 lock alone"
+                            );
+                        }
+                        Ok(ExecutionFenceAttempt::Unsupported)
+                    }
                     Err(std::fs::TryLockError::Error(e)) => {
                         Err(io_err("locking the output family", &lock_path, e))
                     }
@@ -578,9 +627,7 @@ impl StorageBackend for LocalBackend {
             .await
         }
         #[cfg(not(unix))]
-        Err(FaucetError::Sink(
-            "file sink: local execution fencing is unsupported on this platform".into(),
-        ))
+        Ok(ExecutionFenceAttempt::Unsupported)
     }
 
     fn scratch_path(&self, area: Area, name: &str) -> PathBuf {
@@ -950,7 +997,19 @@ mod tests {
             }
             assert_eq!(std::fs::read(&to).unwrap(), b"intended");
             assert!(!from.exists());
-            let err = rename_durably(&from, &to, |_| panic!("no rename")).unwrap_err();
+            // A retry from the visible destination (the source is gone) only
+            // re-runs the barriers and succeeds.
+            let mut barriers = 0;
+            rename_durably(&from, &to, |_| {
+                barriers += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(barriers, 2);
+            assert_eq!(std::fs::read(&to).unwrap(), b"intended");
+            // With neither file present it is a real error.
+            std::fs::remove_file(&to).unwrap();
+            let err = rename_durably(&from, &to, |_| panic!("no barrier")).unwrap_err();
             assert!(!rename_outcome_uncertain(&err));
         }
     }
@@ -1528,6 +1587,34 @@ mod tests {
             synced,
             dir.ancestors().map(Path::to_path_buf).collect::<Vec<_>>()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_tolerates_unreadable_distant_ancestors_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dir = root.join("a").join("out");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Everything above the directory and its parent refuses to open.
+        sync_prepared_ancestors(&dir, |path| {
+            if path == dir.as_path() || path == dir.parent().unwrap() {
+                Ok(())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }
+        })
+        .unwrap();
+        // The parent itself failing is still an error.
+        let error = sync_prepared_ancestors(&dir, |path| {
+            if path == dir.parent().unwrap() {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(error, FaucetError::Sink(_)), "{error}");
     }
 
     #[cfg(unix)]
