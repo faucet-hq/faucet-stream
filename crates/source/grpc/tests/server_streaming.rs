@@ -1105,3 +1105,20 @@ async fn a_steady_trickle_flushes_by_record_age() {
     assert_eq!(page.records.len(), 1);
     assert!(started.elapsed() >= std::time::Duration::from_secs(4));
 }
+
+/// R514: a decode failure (a message over the client's size limit) after good
+/// messages still delivers the good ones, then errors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_decode_failure_after_good_messages_delivers_them_then_errors() {
+    let server = common::start_server().await;
+    let mut config = tail(&server, json!({ "count": 3, "big_last": true })).with_batch_size(10);
+    config.max_decoding_message_size = Some(1024);
+    let stream = GrpcStream::new(config).unwrap();
+    let ctx = std::collections::HashMap::new();
+    let (records, error) = collect_until_end(stream.stream_pages(&ctx, 10)).await;
+    assert!(
+        records.len() >= 3,
+        "the good messages arrive first: {records:?}"
+    );
+    assert!(error.is_some());
+}

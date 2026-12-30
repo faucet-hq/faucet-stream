@@ -7401,6 +7401,8 @@ dependencies = [
  "flate2",
  "futures",
  "jsonpath-rust",
+ "metrics",
+ "metrics-util",
  "quick-xml 0.42.0",
  "reqwest 0.13.5",
  "rust_xlsxwriter",

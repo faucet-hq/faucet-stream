@@ -873,3 +873,155 @@ async fn eight_consecutive_matched_throttles_then_success_completes() {
         1
     );
 }
+
+// ── Buffered bookmarks, matcher budget (R286, R289) ─────────────────────────
+
+#[tokio::test]
+async fn buffered_incremental_with_advance_from_returns_response_position() {
+    use faucet_core::ReplicationBind;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/events"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": 1, "updated_at": "2024-07-01T00:00:00Z" }],
+            "max_updated": "2024-07-15T00:00:00Z"
+        })))
+        .mount(&server)
+        .await;
+    let cfg = RestStreamConfig::new(&server.uri(), "/events")
+        .records_path("$.data[*]")
+        .replication_method(faucet_core::ReplicationMethod::Incremental)
+        .replication_key("updated_at")
+        .start_replication_value(json!("2024-06-01"))
+        .replication_bind(ReplicationBind {
+            into: faucet_core::BindTarget::Query,
+            name: "updated_after".to_owned(),
+            template: "gte|${bookmark}".to_owned(),
+            format: faucet_core::BindFormat::Iso8601,
+            advance_from: Some("$.max_updated".to_owned()),
+            path: None,
+            value_type: Default::default(),
+        });
+    let (records, bookmark) = RestStream::new(cfg)
+        .unwrap()
+        .fetch_all_incremental()
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(bookmark, Some(json!("2024-07-15T00:00:00Z")));
+}
+
+#[tokio::test]
+async fn buffered_windowed_returns_window_end() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/w"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "updated_at": "2024-01-01T10:00:00Z" }]
+        })))
+        .mount(&server)
+        .await;
+    let window: faucet_source_rest::WindowSpec = serde_json::from_value(json!({
+        "step": "1d",
+        "lower": {"into": "query", "name": "start_date", "format": "date"},
+        "upper": {"into": "query", "name": "end_date", "format": "date"},
+    }))
+    .unwrap();
+    let cfg = RestStreamConfig::new(&server.uri(), "/w")
+        .records_path("$.data[*]")
+        .replication_method(faucet_core::ReplicationMethod::Incremental)
+        .replication_key("updated_at")
+        .start_replication_value(json!("2024-01-01"))
+        .window(window);
+    let (records, bookmark) = RestStream::new(cfg)
+        .unwrap()
+        .with_now_override_rfc3339("2024-01-02T00:00:00Z")
+        .fetch_all_incremental()
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    let bm = bookmark.expect("the window end");
+    assert!(
+        bm.as_str().unwrap().starts_with("2024-01-02T00:00:00"),
+        "{bm}"
+    );
+}
+
+/// Each request has its own matcher count, so two pages that each recover
+/// after two matches both succeed within a budget of two retries.
+#[tokio::test]
+async fn counter_resets_after_a_non_matching_success() {
+    let server = MockServer::start().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    Mock::given(method("GET"))
+        .and(path("/items"))
+        .respond_with(move |req: &Request| {
+            let n = h.fetch_add(1, Ordering::SeqCst);
+            let second = req.url.query_pairs().any(|(k, _)| k == "after");
+            // Per page: two matched 503s then a 200.
+            let attempt = if second { n - 3 } else { n };
+            if attempt % 3 < 2 {
+                ResponseTemplate::new(503)
+            } else if second {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "items": [{ "id": 2 }], "next": null }))
+            } else {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "items": [{ "id": 1 }], "next": "c2" }))
+            }
+        })
+        .mount(&server)
+        .await;
+    let mut cfg = RestStreamConfig::new(&server.uri(), "/items")
+        .records_path("$.items[*]")
+        .pagination(PaginationStyle::Cursor {
+            next_token_path: "$.next".into(),
+            param_name: "after".into(),
+        })
+        .max_retries(2)
+        .retry_backoff(std::time::Duration::from_millis(1));
+    cfg.retry_on_response = vec![rule(json!({ "status": [503] }))];
+    assert_eq!(
+        RestStream::new(cfg)
+            .unwrap()
+            .fetch_all()
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+/// With a wait source the matcher's terminal error is what the caller sees,
+/// after exactly 10 retried matches, before the call layer's own budget.
+#[tokio::test]
+async fn matcher_terminal_error_precedes_the_call_layer_rate_limit_budget() {
+    let server = MockServer::start().await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    Mock::given(method("GET"))
+        .and(path("/items"))
+        .respond_with(move |_: &Request| {
+            h.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(503).insert_header("Retry-After", "0")
+        })
+        .mount(&server)
+        .await;
+    let mut cfg = RestStreamConfig::new(&server.uri(), "/items")
+        .records_path("$.items[*]")
+        .pagination(PaginationStyle::None)
+        .max_retries(2)
+        .retry_backoff(std::time::Duration::from_millis(1));
+    cfg.retry_on_response = vec![rule(json!({ "status": [503] }))];
+    let err = RestStream::new(cfg).unwrap().fetch_all().await.unwrap_err();
+    assert!(
+        matches!(err, faucet_core::FaucetError::Source(_)),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string().contains("still matched retry_on_response"),
+        "{err}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 11);
+}

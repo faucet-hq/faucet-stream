@@ -50,6 +50,8 @@ futures.workspace = true
 tempfile = "3"
 wiremock = "0.6"
 rust_xlsxwriter.workspace = true
+metrics.workspace = true
+metrics-util.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

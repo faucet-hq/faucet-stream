@@ -116,6 +116,14 @@ impl EchoService for EchoServer {
                 }
                 emitted += 1;
             }
+            if req.big_last {
+                let _ = tx
+                    .send(Ok(Event {
+                        seq: u64::from(emitted),
+                        payload: "x".repeat(64 * 1024),
+                    }))
+                    .await;
+            }
             if req.hold_open || (req.first_hold && attempt == 0) {
                 tx.closed().await;
             }
