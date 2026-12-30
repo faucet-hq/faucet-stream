@@ -2117,4 +2117,93 @@ mod tests {
         assert!(started.first_tick.is_none());
         assert_eq!(started.successes, 3);
     }
+
+    fn sched_state(c: &CompiledSchedule) -> SchedulerState {
+        SchedulerState::new(c)
+    }
+
+    #[test]
+    fn stored_runs_at_max_runs_idle_the_scheduler() {
+        let c = compiled("cron: \"* * * * *\"\ntimezone: UTC\nmax_runs: 3\n");
+        let mut st = sched_state(&c);
+        assert!(!adopt_stored_runs(2, &mut st, &c, "p"));
+        assert_eq!(st.successful_runs(), 2);
+        assert!(adopt_stored_runs(3, &mut st, &c, "p"));
+        let uncapped = compiled("cron: \"* * * * *\"\ntimezone: UTC\n");
+        assert!(!adopt_stored_runs(
+            99,
+            &mut sched_state(&uncapped),
+            &uncapped,
+            "p"
+        ));
+    }
+
+    async fn catch_for(
+        dir: &std::path::Path,
+        sched: &str,
+        yaml: &str,
+    ) -> (CatchUp, CompiledSchedule) {
+        let c = compiled(yaml);
+        let cfg = catch_cfg(dir, sched, true);
+        (CatchUp::start(&cfg, &c, "cu", W).await.unwrap(), c)
+    }
+
+    #[tokio::test]
+    async fn a_due_tick_is_won_once_and_then_found_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, comp) = catch_for(dir.path(), EVERY_MINUTE, EVERY_MINUTE_YAML).await;
+        let tick = Utc::now() + chrono::Duration::minutes(1);
+        assert!(!claim_due_tick(&c, &comp, tick, Utc::now(), "cu").await);
+        assert!(
+            claim_due_tick(&c, &comp, tick, Utc::now(), "cu").await,
+            "a second claim of the same tick finds it taken"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_last_allowed_run_idles_instead_of_exiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let sched = "  cron: \"* * * * *\"\n  timezone: UTC\n  catch_up: true\n  max_runs: 2\n";
+        let yaml = "cron: \"* * * * *\"\ntimezone: UTC\ncatch_up: true\nmax_runs: 2\n";
+        let (c, comp) = catch_for(dir.path(), sched, yaml).await;
+        let mut st = sched_state(&comp);
+        let (idle, after) =
+            record_success(&c, &mut st, &comp, Utc::now(), AfterRun::ExitOk, "cu").await;
+        assert!(!idle);
+        assert!(matches!(after, AfterRun::ExitOk), "one of two runs done");
+        assert_eq!(st.successful_runs(), 1);
+        let (idle, after) =
+            record_success(&c, &mut st, &comp, Utc::now(), AfterRun::ExitOk, "cu").await;
+        assert!(idle);
+        assert!(
+            matches!(
+                after,
+                AfterRun::Continue {
+                    dispatch_pending: false
+                }
+            ),
+            "never exit into a restart loop"
+        );
+        assert_eq!(st.successful_runs(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_reload_that_changes_the_cron_resets_the_count_and_one_that_does_not_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, comp) = catch_for(dir.path(), EVERY_MINUTE, EVERY_MINUTE_YAML).await;
+        let mut st = sched_state(&comp);
+        crate::schedule::cursor::record_success(&*c.store, &c.key, &comp, Utc::now())
+            .await
+            .unwrap();
+        st.set_successful_runs(1);
+        // Same schedule: nothing resets.
+        assert!(!reset_cursor_on_reload(&c, &mut st, &comp, "cu").await);
+        assert_eq!(st.successful_runs(), 1);
+        // A different cron starts the cursor afresh.
+        let other = compiled("cron: \"*/5 * * * *\"\ntimezone: UTC\ncatch_up: true\nmax_runs: 1\n");
+        st.set_successful_runs(1);
+        let idle = reset_cursor_on_reload(&c, &mut st, &other, "cu").await;
+        assert_eq!(st.successful_runs(), 0);
+        assert!(!idle, "the count restarted below max_runs");
+    }
 }
