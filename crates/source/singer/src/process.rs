@@ -435,4 +435,51 @@ mod tests {
             .expect("spawn fails");
         assert!(err.to_string().contains("failed to spawn tap"), "{err}");
     }
+
+    #[cfg(unix)]
+    fn script_tap(dir: &std::path::Path, body: &str) -> SingerSourceConfig {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("tap-script.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        SingerSourceConfig::new(path.to_string_lossy(), "s")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finish_after_eof_reports_a_failed_exit_with_the_stderr_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script_tap(dir.path(), "echo boom-from-tap >&2\nexit 3");
+        let mut tap = TapProcess::spawn(&cfg, None).unwrap();
+        let err = tap
+            .finish_after_eof(Duration::from_secs(10))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tap exited with status"), "{err}");
+        assert!(err.contains("boom-from-tap"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finish_after_eof_accepts_a_clean_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script_tap(dir.path(), "exit 0");
+        let mut tap = TapProcess::spawn(&cfg, None).unwrap();
+        tap.finish_after_eof(Duration::from_secs(10)).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finish_after_eof_fails_a_tap_that_outlives_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script_tap(dir.path(), "exec sleep 30");
+        let mut tap = TapProcess::spawn(&cfg, None).unwrap();
+        let err = tap
+            .finish_after_eof(Duration::from_millis(200))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not exit within"), "{err}");
+    }
 }

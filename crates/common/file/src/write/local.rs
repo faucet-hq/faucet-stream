@@ -1744,4 +1744,18 @@ mod tests {
         assert_eq!(parent(Path::new("no-directory-part")), Path::new(""));
         assert!(sync_directory(Path::new("")).is_ok());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_unsupported_error_means_advisory_locks_are_not_implemented() {
+        assert!(lock_unsupported(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        assert!(!lock_unsupported(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(!lock_unsupported(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+    }
 }

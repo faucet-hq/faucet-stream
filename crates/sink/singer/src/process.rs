@@ -599,4 +599,45 @@ mod tests {
             "{err}"
         );
     }
+
+    #[cfg(unix)]
+    fn script_target(dir: &std::path::Path, body: &str) -> SingerSinkConfig {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("target-script.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        SingerSinkConfig::new(path.to_string_lossy())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_target_that_never_echoes_the_flush_state_is_terminated_with_its_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script_target(dir.path(), "echo quiet-target >&2\nexec sleep 30");
+        let mut target = TargetProcess::spawn(&cfg, &Redactor::default()).unwrap();
+        let err = target
+            .wait_for_echo(1, Duration::from_millis(300))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not echo the flush STATE within"), "{err}");
+        assert!(err.contains("flush_on: exit"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_target_that_exits_before_echoing_fails_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script_target(dir.path(), "echo gone-early >&2\nexit 0");
+        let mut target = TargetProcess::spawn(&cfg, &Redactor::default()).unwrap();
+        let err = target
+            .wait_for_echo(1, Duration::from_secs(10))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exited before echoing the flush STATE"),
+            "{err}"
+        );
+    }
 }

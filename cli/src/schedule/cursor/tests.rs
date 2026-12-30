@@ -583,3 +583,31 @@ async fn a_failing_store_surfaces_a_typed_error() {
             .is_err()
     );
 }
+
+/// A store that never answers.
+struct Silent;
+
+#[faucet_core::async_trait]
+impl StateStore for Silent {
+    async fn get(&self, _key: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
+        std::future::pending().await
+    }
+    async fn put(&self, _key: &str, _value: &Value) -> Result<(), faucet_core::FaucetError> {
+        std::future::pending().await
+    }
+    async fn delete(&self, _key: &str) -> Result<(), faucet_core::FaucetError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_that_never_answers_fails_the_read_after_the_call_bound() {
+    let err = stored_successes(&Silent, "p::__schedule__")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("schedule cursor: read: the state store did not answer within 15s"),
+        "{err}"
+    );
+}

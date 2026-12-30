@@ -436,4 +436,29 @@ mod tests {
         .await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn a_missing_key_file_is_an_auth_error_naming_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let err =
+            read_google_credentials_file("pubsub", "credentials", &dir.path().join("nope.json"))
+                .unwrap_err();
+        match err {
+            FaucetError::Auth(m) => {
+                assert!(
+                    m.contains("pubsub: `credentials`: reading the key file"),
+                    "{m}"
+                );
+            }
+            other => panic!("expected Auth, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_readable_key_file_is_returned_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.json");
+        std::fs::write(&path, SA).unwrap();
+        let text = read_google_credentials_file("pubsub", "credentials", &path).unwrap();
+        assert_eq!(text, SA);
+    }
 }

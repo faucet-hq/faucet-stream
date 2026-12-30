@@ -613,4 +613,22 @@ mod tests {
             Err(other) => panic!("expected Auth error, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn a_key_file_holding_bad_json_is_an_auth_error() {
+        let dir = std::env::temp_dir().join(format!("bq-badkey-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.json");
+        std::fs::write(&path, "not json").unwrap();
+        let creds = BigQueryCredentials::ServiceAccountKeyPath {
+            path: path.to_string_lossy().into_owned(),
+        };
+        let res = build_client(&creds).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        match res {
+            Err(FaucetError::Auth(m)) => assert!(m.contains("invalid service account JSON"), "{m}"),
+            Err(other) => panic!("expected Auth error, got {other:?}"),
+            Ok(_) => panic!("bad JSON must not build a client"),
+        }
+    }
 }

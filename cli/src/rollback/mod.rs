@@ -1823,4 +1823,27 @@ mod tests {
         // `scope_key`'s form: the `__h:` marker and a SHA-256 in hex.
         assert!(base.starts_with("__h:") && base.len() == 68, "{base}");
     }
+
+    /// A store with only `get` / `put` / `delete`: it cannot enumerate keys.
+    struct Bare;
+
+    #[async_trait::async_trait]
+    impl StateStore for Bare {
+        async fn get(&self, _k: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
+            Ok(None)
+        }
+        async fn put(&self, _k: &str, _v: &Value) -> Result<(), faucet_core::FaucetError> {
+            Ok(())
+        }
+        async fn delete(&self, _k: &str) -> Result<(), faucet_core::FaucetError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_list_has_no_pending_rollbacks_without_an_index() {
+        assert!(!Bare.supports_list());
+        assert!(pending_markers(&Bare, "p::row").await.unwrap().is_empty());
+        refuse_pending(&Bare, "p::row", None).await.unwrap();
+    }
 }
