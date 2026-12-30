@@ -1261,8 +1261,8 @@ async fn build_topology_inner(
     // Static when nothing in the pipeline spec can move a destination between
     // runs: no `params:` block and no surviving `${...}` token anywhere in it
     // (conservative: a token in a source also counts).
-    let destination_static =
-        cfg.params.is_empty() && !serde_json::to_string(spec).is_ok_and(|text| text.contains("${"));
+    let destination_static = !crate::expand::params_move_destination(cfg)
+        && !serde_json::to_string(spec).is_ok_and(|text| text.contains("${"));
     builder
         .build()
         .map(|t| t.with_destination_static(destination_static))

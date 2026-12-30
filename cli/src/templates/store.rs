@@ -1811,7 +1811,25 @@ fn bind_document_for_run(
     } else {
         carried.clone()
     };
+    // Binding removes every trace of a param in the sink config. Record that one
+    // reached it, so the destination is not mistaken for a constant later (a
+    // legacy exactly-once watermark of another destination must not be adopted).
+    let params_reach_sink = crate::expand::document_params_reach_sink(&doc);
     let bound = params::bind_document_traced(&mut doc, supplied, BindMode::Strict, &carried)?;
+    if params_reach_sink && let Some(map) = doc.as_object_mut() {
+        let vars = map
+            .entry("vars")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if !vars.is_object() {
+            *vars = Value::Object(Default::default());
+        }
+        if let Some(vars) = vars.as_object_mut() {
+            vars.insert(
+                crate::expand::PARAM_DESTINATION_MARK.to_string(),
+                Value::Bool(true),
+            );
+        }
+    }
     // Drop the declaration block: materialization is the moment params cease to
     // exist. Leaving it would make any later load re-run the bind pass with no
     // supplied values and reject the config for a "missing" required param —
