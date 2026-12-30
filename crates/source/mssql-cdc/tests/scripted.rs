@@ -449,3 +449,155 @@ async fn no_instance_is_marked_past_the_poll_s_upper_bound() {
         );
     }
 }
+
+fn money_probe() -> Reply {
+    Reply::rows(
+        &[
+            ("__faucet_lsn", TdsType::NVarChar),
+            ("__faucet_seqval", TdsType::NVarChar),
+            ("__$operation", TdsType::Int),
+            ("amount", TdsType::Money),
+        ],
+        vec![],
+    )
+}
+
+fn money_changes() -> Reply {
+    Reply::rows(
+        &[
+            ("__faucet_lsn", TdsType::NVarChar),
+            ("__faucet_seqval", TdsType::NVarChar),
+            ("__$operation", TdsType::Int),
+            ("amount", TdsType::Decimal { scale: 4 }),
+        ],
+        vec![vec![
+            LSN1.into(),
+            LSN1.into(),
+            TdsValue::Int(2),
+            TdsValue::Decimal(9_000_000_000_000_000_001),
+        ]],
+    )
+}
+
+fn probes(server: &TdsServer) -> usize {
+    server
+        .requests()
+        .iter()
+        .filter(|r| r.contains(CHANGES) && r.contains("WHERE 1 = 0"))
+        .count()
+}
+
+/// R100: an instance with a MONEY column is read through a statement that
+/// casts it to `DECIMAL(19,4)`, so the driver returns an exact numeric
+/// instead of an `f64`; the column types are learned once per process.
+#[tokio::test]
+async fn a_money_column_is_cast_to_an_exact_decimal_after_one_probe() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(CHANGES, money_probe());
+    server.on("DECIMAL(19,4)", money_changes());
+    let source = MssqlCdcSource::new(cfg(&server, json!({}))).await.unwrap();
+    let records: Vec<Value> = pages(&source)
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|p| p.records)
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let row = records[0].get("after").unwrap_or(&records[0]);
+    assert_eq!(row["amount"], json!("900000000000000.0001"), "{records:?}");
+    assert!(server.saw("CAST([amount] AS DECIMAL(19,4)) AS [amount]"));
+    // A second cycle reuses what the probe learned.
+    pages(&source).await.unwrap();
+    assert_eq!(probes(&server), 1);
+}
+
+/// R100: an instance without a money column keeps the unchanged `SELECT *`
+/// statement and is probed once per process.
+#[tokio::test]
+async fn an_instance_without_money_keeps_the_original_statement() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on(CHANGES, changes());
+    let source = MssqlCdcSource::new(cfg(&server, json!({}))).await.unwrap();
+    pages(&source).await.unwrap();
+    pages(&source).await.unwrap();
+    assert!(!server.saw("DECIMAL(19,4)"));
+    assert!(server.saw(
+        "AS __faucet_seqval, * FROM cdc.fn_cdc_get_all_changes_dbo_t(CONVERT(BINARY(10), @P1, 2)"
+    ));
+    assert_eq!(probes(&server), 1);
+}
+
+/// R100: a probe the server refuses is the poll's own typed error; the float
+/// path is never used as a fallback.
+#[tokio::test]
+async fn a_refused_probe_fails_the_poll_without_a_float_fallback() {
+    let server = TdsServer::start().await.unwrap();
+    preflight(&server, 1);
+    server.on_times(CHANGES, Reply::error("permission denied"), 1);
+    let source = MssqlCdcSource::new(cfg(&server, json!({}))).await.unwrap();
+    let err = pages(&source).await.unwrap_err();
+    assert!(
+        err.contains("reading the column types of dbo_t failed"),
+        "{err}"
+    );
+    let requests = server
+        .requests()
+        .iter()
+        .filter(|r| r.contains(CHANGES))
+        .count();
+    assert_eq!(requests, 1, "only the probe ran, no unprobed read");
+}
+
+/// R96: every instance a fresh `current` start anchors is persisted in one
+/// page, so a restart cannot find a map holding only the first.
+#[tokio::test]
+async fn fresh_instances_are_anchored_in_one_page() {
+    let server = TdsServer::start().await.unwrap();
+    server
+        .on(
+            STATUS,
+            Reply::rows(
+                &[("db", TdsType::NVarChar), ("enabled", TdsType::Int)],
+                vec![vec!["sales".into(), TdsValue::Int(1)]],
+            ),
+        )
+        .on(
+            CHANGE_TABLES,
+            nv(
+                &["ci", "src_schema", "src_table"],
+                vec![
+                    vec!["dbo_t".into(), "dbo".into(), "t".into()],
+                    vec!["dbo_u".into(), "dbo".into(), "u".into()],
+                ],
+            ),
+        )
+        .on(
+            BOUNDS,
+            nv(
+                &["min_lsn", "max_lsn", "start_lsn"],
+                vec![vec![LSN1.into(), LSN2.into(), LSN1.into()]],
+            ),
+        );
+    let source = MssqlCdcSource::new(cfg(
+        &server,
+        json!({
+            "capture_instances": ["dbo_t", "dbo_u"],
+            "start_position": {"type": "current"}
+        }),
+    ))
+    .await
+    .unwrap();
+    let got = pages(&source).await.unwrap();
+    assert_eq!(
+        got.len(),
+        1,
+        "one anchor page, not one per instance: {got:?}"
+    );
+    let bookmark = got[0].bookmark.clone().expect("the anchors");
+    assert!(
+        bookmark.to_string().contains("dbo_t") && bookmark.to_string().contains("dbo_u"),
+        "{bookmark}"
+    );
+}

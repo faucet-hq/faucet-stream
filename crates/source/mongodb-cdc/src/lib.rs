@@ -8,6 +8,7 @@ mod config;
 mod envelope;
 mod state;
 mod stream;
+mod txn;
 
 pub use config::{FullDocument, FullDocumentBeforeChange, MongoCdcSourceConfig, Scope, StartFrom};
 pub use state::{Bookmark, STATE_SCHEMA, migrate_state, state_key};

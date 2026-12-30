@@ -189,10 +189,32 @@ impl MongoCdcSourceConfig {
             )));
         }
         faucet_core::validate_batch_size(self.batch_size)?;
+        if self.stages_may_drop_transaction_fields() {
+            tracing::warn!(
+                connector = "mongodb-cdc",
+                "an aggregation_pipeline stage may remove `lsid` / `txnNumber` from change \
+                 events: events of one transaction can then be split across pages. Keep `lsid` \
+                 and `txnNumber` in the projection"
+            );
+        }
         // Validate the derived state key is store-safe.
         let key = crate::state::state_key(&self.scope);
         faucet_core::state::validate_state_key(&key)?;
         Ok(())
+    }
+}
+
+impl MongoCdcSourceConfig {
+    /// Whether a configured stage can remove the transaction identity of an
+    /// event (see `txn::stage_may_drop_txn_fields`). Inclusion `$project`
+    /// stages are repaired when the pipeline is built, so they do not count.
+    pub(crate) fn stages_may_drop_transaction_fields(&self) -> bool {
+        self.aggregation_pipeline.iter().any(|stage| {
+            matches!(
+                mongodb::bson::to_bson(stage),
+                Ok(mongodb::bson::Bson::Document(d)) if crate::txn::stage_may_drop_txn_fields(&d)
+            )
+        })
     }
 }
 
@@ -262,6 +284,31 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(c.scope, Scope::Cluster);
+    }
+
+    #[test]
+    fn stages_that_can_drop_the_transaction_fields_are_detected_at_load() {
+        let with = |stage: Value| -> MongoCdcSourceConfig {
+            serde_json::from_value(json!({
+                "connection_uri": "mongodb://h/?replicaSet=rs0",
+                "aggregation_pipeline": [stage]
+            }))
+            .unwrap()
+        };
+        assert!(
+            with(json!({"$replaceRoot": {"newRoot": "$fullDocument"}}))
+                .stages_may_drop_transaction_fields()
+        );
+        assert!(with(json!({"$project": {"lsid": 0}})).stages_may_drop_transaction_fields());
+        // An inclusion projection is repaired, not flagged; validate still passes.
+        let inclusion = with(json!({"$project": {"ns": 1}}));
+        assert!(!inclusion.stages_may_drop_transaction_fields());
+        assert!(inclusion.validate().is_ok());
+        assert!(
+            with(json!({"$replaceRoot": {"newRoot": "$fullDocument"}}))
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use crate::config::{MongoCdcSourceConfig, StartFrom};
 use crate::envelope::to_envelope;
 use crate::state::{Bookmark, state_key};
+use crate::txn::{Cut, cut_decision};
 use async_trait::async_trait;
 use faucet_core::{FaucetError, Source, Stream, StreamPage};
 use mongodb::Client;
@@ -236,7 +237,12 @@ pub(crate) fn build_pipeline(config: &MongoCdcSourceConfig) -> Result<Vec<Docume
         let b = bson::to_bson(stage)
             .map_err(|e| FaucetError::Config(format!("mongodb-cdc: pipeline stage {i}: {e}")))?;
         match b {
-            bson::Bson::Document(d) => pipeline.push(d),
+            bson::Bson::Document(mut d) => {
+                // A custom inclusion projection must not drop the transaction
+                // identity the page cut reads (R97).
+                crate::txn::augment_projection(&mut d);
+                pipeline.push(d);
+            }
             other => {
                 return Err(FaucetError::Config(format!(
                     "mongodb-cdc: aggregation_pipeline[{i}] must be an object, got {other:?}"
@@ -587,6 +593,7 @@ impl MongoCdcSource {
                 start = StartPosition::AtOperationTime(oldest);
             }
             let pipeline = build_pipeline(&self.config)?;
+            let pipeline_unreliable = crate::txn::pipeline_drops_txn_fields(&pipeline);
             let report_invalidate = reports_invalidate(&self.config);
 
             // Open the change stream scoped to collection, database, or cluster.
@@ -675,6 +682,10 @@ impl MongoCdcSource {
             }
 
             let chunk = if per_batch { batch_size } else { usize::MAX };
+            // A pipeline stage that can remove `lsid` / `txnNumber` makes the
+            // transaction identity of an event unreliable (R97).
+            let unreliable = pipeline_unreliable;
+            let degrade_at = crate::txn::degrade_threshold(max_staged);
             let mut buffer: Vec<Value> = Vec::new();
             // Bookmark of the last record currently in `buffer`. `None` only when
             // the buffer is empty (no events seen this cycle).
@@ -723,12 +734,18 @@ impl MongoCdcSource {
                             self.note_position(u64::from(ts.time));
                         }
                         let txn = txn_key(event.lsid.as_ref(), event.txn_number);
-                        if per_batch && buffer.len() >= chunk && txn != buffered_txn {
-                            open_txn = None;
-                            yield StreamPage {
-                                records: std::mem::take(&mut buffer),
-                                bookmark: last_bookmark.take(),
-                            };
+                        if per_batch {
+                            match cut_decision(unreliable, buffer.len(), chunk, degrade_at, txn != buffered_txn) {
+                                Cut::No => {}
+                                cut => {
+                                    note_degraded_cut(&cut);
+                                    open_txn = None;
+                                    yield StreamPage {
+                                        records: std::mem::take(&mut buffer),
+                                        bookmark: last_bookmark.take(),
+                                    };
+                                }
+                            }
                         }
                         if txn.is_none() {
                             open_txn = None;
@@ -766,12 +783,18 @@ impl MongoCdcSource {
                             };
                             break;
                         }
-                        if per_batch && buffer.len() >= chunk && buffered_txn.is_none() {
-                            open_txn = None;
-                            yield StreamPage {
-                                records: std::mem::take(&mut buffer),
-                                bookmark: last_bookmark.take(),
-                            };
+                        if per_batch {
+                            match cut_decision(unreliable, buffer.len(), chunk, degrade_at, buffered_txn.is_none()) {
+                                Cut::No => {}
+                                cut => {
+                                    note_degraded_cut(&cut);
+                                    open_txn = None;
+                                    yield StreamPage {
+                                        records: std::mem::take(&mut buffer),
+                                        bookmark: last_bookmark.take(),
+                                    };
+                                }
+                            }
                         }
                     }
                     Ok(Err(e)) => {
@@ -808,14 +831,23 @@ impl MongoCdcSource {
                         }
                         break;
                     }
-                    // The poll outlived its bound (a dead connection): flush
-                    // what was read with its own bookmark. The driver's resume
-                    // token must not be read here — the poll is mid-flight.
+                    // The poll outlived its bound (a dead connection). The
+                    // driver's resume token must not be read here — the poll
+                    // is mid-flight.
                     Err(_) => {
-                        if let Some(page) = complete_prefix(&mut buffer, last_bookmark.take(), open_txn.take()) {
+                        // Flush what precedes the open transaction, then fail:
+                        // a dead connection is not a healthy, idle cycle, and
+                        // ending it successfully would repeat forever (R101).
+                        let (page, error) = on_stall(
+                            &mut buffer,
+                            last_bookmark.take(),
+                            open_txn.take(),
+                            poll_bound,
+                        );
+                        if let Some(page) = page {
                             yield page;
                         }
-                        break;
+                        Err(error)?;
                     }
                 }
             }
@@ -977,6 +1009,40 @@ fn earliest_from(
         Some(format!(
             "mongodb-cdc: start_from: earliest — {reason}; {TAIL}"
         )),
+    )
+}
+
+/// A degraded cut splits a transaction the source could not identify: say so
+/// and count it (R97).
+fn note_degraded_cut(cut: &Cut) {
+    if *cut == Cut::Degraded {
+        tracing::warn!(
+            connector = "mongodb-cdc",
+            "the buffer reached its limit while transaction identity (lsid / txnNumber) is \
+             unreliable; cutting the page here may split a source transaction. Keep `lsid` \
+             and `txnNumber` in the aggregation pipeline"
+        );
+        metrics::counter!("faucet_mongodb_cdc_unreliable_txn_cuts_total").increment(1);
+    }
+}
+
+/// The page to flush and the error to raise when a poll outlives its bound: a
+/// stalled `getMore` flushes the safe prefix (rows before the open
+/// transaction, with the bookmark preceding it) and then fails with a
+/// retriable timeout, so the run is not reported healthy and the persisted
+/// position is exactly what was flushed.
+fn on_stall(
+    buffer: &mut Vec<Value>,
+    last_bookmark: Option<Value>,
+    open_txn: Option<(usize, Option<Value>)>,
+    poll_bound: std::time::Duration,
+) -> (Option<StreamPage>, FaucetError) {
+    (
+        complete_prefix(buffer, last_bookmark, open_txn),
+        FaucetError::Timeout {
+            operation: "mongodb-cdc getMore (stalled)".into(),
+            after: poll_bound,
+        },
     )
 }
 
@@ -1286,6 +1352,32 @@ mod tests {
     }
 
     #[test]
+    fn an_inclusion_projection_gains_the_transaction_fields_in_the_built_pipeline() {
+        let c: MongoCdcSourceConfig = serde_json::from_value(json!({
+            "connection_uri": "mongodb://h/?replicaSet=rs0",
+            "aggregation_pipeline": [
+                { "$project": { "fullDocument._id": 1 } },
+                { "$project": { "fullDocument": 0 } }
+            ]
+        }))
+        .unwrap();
+        let p = build_pipeline(&c).unwrap();
+        let first = p[0].get_document("$project").unwrap();
+        assert_eq!(first.get_i32("lsid"), Ok(1));
+        assert_eq!(first.get_i32("txnNumber"), Ok(1));
+        assert_eq!(p[1].get_document("$project").unwrap().len(), 1);
+        assert!(!crate::txn::pipeline_drops_txn_fields(&p));
+        let dropper: MongoCdcSourceConfig = serde_json::from_value(json!({
+            "connection_uri": "mongodb://h/?replicaSet=rs0",
+            "aggregation_pipeline": [{ "$replaceRoot": { "newRoot": "$fullDocument" } }]
+        }))
+        .unwrap();
+        assert!(crate::txn::pipeline_drops_txn_fields(
+            &build_pipeline(&dropper).unwrap()
+        ));
+    }
+
+    #[test]
     fn pipeline_object_stages_without_operation_match() {
         // No operation_types → no leading $match; only the user object stage.
         let c: MongoCdcSourceConfig = serde_json::from_value(json!({
@@ -1334,6 +1426,42 @@ mod tests {
     // dataset_uri is a pure-config method; MongoCdcSource requires a live
     // MongoDB async constructor, so we verify the logic directly using config
     // deserialization (which is sync).
+    #[test]
+    fn a_stalled_poll_flushes_the_safe_prefix_then_fails_retriably() {
+        let bound = std::time::Duration::from_secs(9);
+        let mut buffer = vec![json!(1), json!(2), json!(3)];
+        let (page, err) = on_stall(
+            &mut buffer,
+            Some(json!("b3")),
+            Some((1, Some(json!("b1")))),
+            bound,
+        );
+        let page = page.expect("the rows before the open transaction");
+        assert_eq!(page.records, vec![json!(1)]);
+        assert_eq!(page.bookmark, Some(json!("b1")));
+        assert!(
+            matches!(&err, FaucetError::Timeout { operation, after }
+                if operation.contains("getMore") && *after == bound),
+            "{err:?}"
+        );
+        assert!(err.is_retriable());
+        // No open transaction: everything buffered goes out with its bookmark.
+        let mut buffer = vec![json!(1)];
+        let (page, _) = on_stall(&mut buffer, Some(json!("b1")), None, bound);
+        assert_eq!(page.unwrap().bookmark, Some(json!("b1")));
+        // Nothing buffered: only the error.
+        let (page, err) = on_stall(&mut Vec::new(), None, None, bound);
+        assert!(page.is_none());
+        assert!(matches!(err, FaucetError::Timeout { .. }));
+    }
+
+    #[test]
+    fn a_degraded_cut_is_counted_and_a_clean_one_is_not() {
+        note_degraded_cut(&Cut::Yes);
+        note_degraded_cut(&Cut::No);
+        note_degraded_cut(&Cut::Degraded);
+    }
+
     #[test]
     fn an_abrupt_end_flushes_only_what_precedes_the_open_transaction() {
         let mut buffer = vec![json!(1), json!(2), json!(3)];

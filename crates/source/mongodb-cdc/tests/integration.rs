@@ -846,3 +846,59 @@ async fn pages_never_split_a_source_transaction() {
     writer.await.unwrap();
     assert_eq!(sizes, vec![3], "the 3-insert transaction is one page");
 }
+
+/// R97: a custom projection (or a stage that rebuilds the event) must not
+/// turn one committed transaction into several pages.
+async fn transaction_stays_on_one_page(pipeline: Value) {
+    let (_container, uri) = start_repl_set().await;
+    seed(&uri, vec![doc! { "_id": 0 }]).await;
+    let mut cfg = config(&uri);
+    cfg.batch_size = 2;
+    cfg.aggregation_pipeline = vec![pipeline];
+    let source = MongoCdcSource::new(cfg).await.expect("source");
+    let writer_uri = uri.clone();
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let client = Client::with_uri_str(&writer_uri).await.unwrap();
+        let coll = client.database(DB).collection::<Document>(COLL);
+        let mut session = client.start_session().await.unwrap();
+        session.start_transaction().await.unwrap();
+        for i in 10..13 {
+            coll.insert_one(doc! { "_id": i })
+                .session(&mut session)
+                .await
+                .unwrap();
+        }
+        session.commit_transaction().await.unwrap();
+    });
+    let ctx: HashMap<String, Value> = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 2);
+    let mut sizes = Vec::new();
+    while let Some(page) = pages.next().await {
+        let page = page.expect("page");
+        if !page.records.is_empty() {
+            sizes.push(page.records.len());
+        }
+    }
+    writer.await.unwrap();
+    assert_eq!(sizes, vec![3], "the 3-insert transaction is one page");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inclusion_projection_keeps_a_transaction_on_one_page() {
+    transaction_stays_on_one_page(json!({
+        "$project": { "operationType": 1, "documentKey": 1, "fullDocument": 1, "ns": 1 }
+    }))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replace_root_stage_still_keeps_a_transaction_on_one_page() {
+    transaction_stays_on_one_page(json!({
+        "$replaceRoot": { "newRoot": {
+            "_id": "$_id", "operationType": "$operationType", "documentKey": "$documentKey",
+            "ns": "$ns", "fullDocument": "$fullDocument"
+        } }
+    }))
+    .await;
+}

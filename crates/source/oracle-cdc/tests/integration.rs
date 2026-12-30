@@ -164,6 +164,12 @@ async fn oracle_logminer_cdc_end_to_end() {
         anchor["restart_scn"].as_u64().is_some_and(|s| s > 0),
         "{anchor}"
     );
+    // R98: the mirror anchor carries the incarnation it was taken in, so a
+    // RESETLOGS between the capture and the first read is refused.
+    assert!(
+        anchor["resetlogs_scn"].as_u64().is_some_and(|s| s > 0),
+        "{anchor}"
+    );
     common::exec(
         &conn,
         &[

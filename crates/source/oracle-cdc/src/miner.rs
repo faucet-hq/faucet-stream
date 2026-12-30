@@ -37,6 +37,10 @@ pub mod op {
     pub const LOB_WRITE: i64 = 10;
     /// `LOB_TRIM`.
     pub const LOB_TRIM: i64 = 11;
+    /// `LOB_ERASE`.
+    pub const LOB_ERASE: i64 = 29;
+    /// `MISSING_SCN`: LogMiner found a gap in the redo it was given.
+    pub const MISSING_SCN: i64 = 34;
     /// `ROLLBACK`.
     pub const ROLLBACK: i64 = 36;
     /// `XML DOC BEGIN` (binary XMLType).
@@ -452,6 +456,15 @@ impl Miner {
                 Ok(_) => self.unsupported(row, "dictionary mismatch"),
                 Err(e) => self.unsupported(row, &e),
             },
+            // A gap in the mined redo is lost data, so it is never skipped:
+            // `on_unsupported: skip` must not hide it (R95).
+            op::MISSING_SCN => Err(FaucetError::Source(format!(
+                "oracle-cdc: LogMiner reported missing redo (MISSING_SCN) at SCN {}: the \
+                 changes in that range were not mined. Make every redo and archived log of the \
+                 window available, or re-snapshot the captured tables and restart capture",
+                row.scn
+            ))),
+            op::LOB_ERASE => self.unsupported(row, "a LOB erase, which the connector cannot apply"),
             op::XML_DOC_BEGIN | op::XML_DOC_WRITE | op::XML_DOC_END => self.unsupported(
                 row,
                 "a binary XMLType change, which LogMiner cannot reconstruct as SQL",
@@ -1274,6 +1287,38 @@ mod tests {
         assert_eq!(
             to_envelope(&c.events[0], &c, &TableMeta::new())["op"],
             "ddl"
+        );
+    }
+
+    #[test]
+    fn a_missing_scn_row_always_fails_and_a_lob_erase_follows_on_unsupported() {
+        let missing = row(40, op::MISSING_SCN, "U", "");
+        let err = Miner::new(OnUnsupported::Fail, None)
+            .apply(&missing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("MISSING_SCN") && err.contains("SCN 40"),
+            "{err}"
+        );
+        // `skip` must not hide lost redo.
+        let err = Miner::new(OnUnsupported::Skip, None)
+            .apply(&missing)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("MISSING_SCN"), "{err}");
+
+        let erase = row(41, op::LOB_ERASE, "U", "");
+        let err = Miner::new(OnUnsupported::Fail, None)
+            .apply(&erase)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a LOB erase"), "{err}");
+        assert!(
+            Miner::new(OnUnsupported::Skip, None)
+                .apply(&erase)
+                .unwrap()
+                .is_none()
         );
     }
 

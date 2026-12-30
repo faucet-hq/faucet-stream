@@ -112,6 +112,23 @@ milliseconds (`2026-03-04T10:00:00.003`, as SQL Server displays it),
 `DATETIME2` with its fraction, `DATETIMEOFFSET` as RFC 3339, `DATE` as
 `YYYY-MM-DD`.
 
+`MONEY` / `SMALLMONEY` columns are exact four-decimal strings (`"900000000000000.0001"`).
+The driver hands MONEY over as a float, which loses precision above about 9e11,
+so the first time an instance is read the source runs a zero-row copy of the
+change statement (same function, same permissions) to learn its column types;
+an instance with a money column is then read through a statement that casts
+those columns to `DECIMAL(19,4)` on the server. Instances without money columns
+keep the original query. Money values stored inside `sql_variant` columns are not
+covered.
+
+### Starting several capture instances
+
+With `start_position: current`, every capture instance that has no bookmark yet
+is anchored at the same poll's upper LSN and persisted in **one** page, so a
+restart cannot find a bookmark naming only some of them. An instance added to
+`capture_instances` later, with `start_position: current`, anchors at the then
+current maximum LSN (changes between its creation and that point are not read).
+
 ## Mirroring to an upsert sink
 
 Pair the envelope with the `cdc_unwrap` transform stage (which normalizes `op`
