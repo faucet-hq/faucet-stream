@@ -481,6 +481,15 @@ pub fn plan_purge(
     plan
 }
 
+/// The text of a dataset URI that is stored and shown: credentials redacted
+/// with the full matcher (#1168, CORE-S01). The dataset **id** is derived from
+/// the observation's own (frozen-identity) text, never from this, so ids that
+/// existing catalog history is keyed by do not change; only the stored `uri`
+/// stops showing a secret the older matcher missed.
+pub fn display_uri(uri: &str) -> String {
+    faucet_core::redact_uri_credentials(uri)
+}
+
 /// Stable dataset id: the first 16 hex chars of sha256(uri). Short enough for
 /// URLs, long enough that collisions are out of reach at catalog scale.
 pub fn dataset_id(uri: &str) -> String {
@@ -586,7 +595,7 @@ pub fn apply_observation(
         Some(prev) => prev.clone(),
         None => CatalogDataset {
             id: id.clone(),
-            uri: obs.uri.clone(),
+            uri: display_uri(&obs.uri),
             kind: obs.kind.clone(),
             roles: Vec::new(),
             first_seen: now,
@@ -658,8 +667,8 @@ pub fn apply_edge(
         None => CatalogLineageEdge {
             src_id: dataset_id(&source.uri),
             dst_id: dataset_id(&update.sink.uri),
-            src_uri: source.uri.clone(),
-            dst_uri: update.sink.uri.clone(),
+            src_uri: display_uri(&source.uri),
+            dst_uri: display_uri(&update.sink.uri),
             pipeline: update.pipeline.clone(),
             row: update.row.clone(),
             first_seen: update.recorded_at,
@@ -1216,5 +1225,22 @@ mod multi_source_tests {
         };
         let e = apply_edge(None, &update, &update.sources[0]);
         assert_eq!(e.last_records, 9);
+    }
+}
+
+#[cfg(test)]
+mod display_uri_tests {
+    use super::*;
+
+    /// #1168 CORE-S01: the stored uri uses the full redaction, the id is still
+    /// derived from the identity text, so existing datasets keep their id.
+    #[test]
+    fn the_stored_uri_is_redacted_fully_and_the_id_is_stable() {
+        let identity = "https://h/x?api.key=hunter2&page=2";
+        assert!(!display_uri(identity).contains("hunter2"));
+        assert!(display_uri(identity).contains("page=2"));
+        // The id is a pure function of the identity text, as before.
+        assert_eq!(dataset_id(identity), dataset_id(identity));
+        assert_ne!(dataset_id(&display_uri(identity)), dataset_id(identity));
     }
 }

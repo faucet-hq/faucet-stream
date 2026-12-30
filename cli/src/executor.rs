@@ -2969,7 +2969,7 @@ async fn build_usage_record(
                 crate::catalog::model::canonicalize_uri(uri, &node.sink.config, opts.clock);
             (
                 Some(crate::serve::history::catalog::dataset_id(&canonical)),
-                Some(canonical),
+                Some(crate::serve::history::catalog::display_uri(&canonical)),
             )
         }
         None => (None, None),
