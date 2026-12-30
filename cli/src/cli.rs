@@ -2678,6 +2678,12 @@ pub struct ServeArgs {
     /// SIGTERM/SIGINT drain window in seconds.
     #[arg(long, default_value_t = 60)]
     pub shutdown_grace_secs: u64,
+    /// After the drain window, how long shutdown still waits for rollback,
+    /// verify-repair and DLQ-replay operations that run inside a request (they
+    /// have no cancel signal and must finish their rewind). Raise it together
+    /// with the Helm `terminationGracePeriodSeconds`.
+    #[arg(long, default_value_t = 30)]
+    pub shutdown_inline_grace_secs: u64,
     /// Retain terminal run records this long (seconds).
     #[arg(long, default_value_t = 604_800)]
     pub retain_terminal_runs_secs: u64,

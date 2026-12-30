@@ -43,6 +43,10 @@ pub enum ServeError {
     },
     /// 409 — delete on a running run, or idempotency key reused with a new payload.
     Conflict(String),
+    /// 409 — an idempotency key already names a different submission. The wire
+    /// body is the same as [`ServeError::Conflict`]; the type lets a caller tell
+    /// "this key already started a run" from any other conflict (#1168, CORE-R20).
+    IdempotencyConflict(String),
     /// 429 — the run queue is full.
     QueueFull {
         retry_after_secs: u64,
@@ -76,7 +80,7 @@ impl ServeError {
             ServeError::NotFound | ServeError::NotFoundBecause(_) => StatusCode::NOT_FOUND,
             ServeError::BadConfig(_) => StatusCode::BAD_REQUEST,
             ServeError::Unprocessable { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-            ServeError::Conflict(_) => StatusCode::CONFLICT,
+            ServeError::Conflict(_) | ServeError::IdempotencyConflict(_) => StatusCode::CONFLICT,
             ServeError::QueueFull { .. } => StatusCode::TOO_MANY_REQUESTS,
             ServeError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             ServeError::Unavailable(_)
@@ -94,7 +98,7 @@ impl ServeError {
             ServeError::NotFound | ServeError::NotFoundBecause(_) => "not_found",
             ServeError::BadConfig(_) => "bad_config",
             ServeError::Unprocessable { .. } => "unprocessable",
-            ServeError::Conflict(_) => "conflict",
+            ServeError::Conflict(_) | ServeError::IdempotencyConflict(_) => "conflict",
             ServeError::QueueFull { .. } => "queue_full",
             ServeError::TooManyRequests(_) => "limit_exceeded",
             ServeError::Unavailable(_) => "unavailable",
@@ -116,7 +120,7 @@ impl ServeError {
                 .into(),
             ServeError::BadConfig(m) => m.clone(),
             ServeError::Unprocessable { message, .. } => message.clone(),
-            ServeError::Conflict(m) => m.clone(),
+            ServeError::Conflict(m) | ServeError::IdempotencyConflict(m) => m.clone(),
             ServeError::QueueFull { .. } => "run queue is full; retry later".into(),
             ServeError::TooManyRequests(m) => m.clone(),
             ServeError::Unavailable(m) => m.clone(),
@@ -227,6 +231,57 @@ impl IntoResponse for ServeError {
         }
         resp
     }
+}
+
+/// Rewrite axum's plain-text extractor rejections (bad JSON, bad query, bad
+/// path, wrong content type, body over the limit) into the JSON error envelope
+/// every other failure uses (#1168, R415). A response is a rejection when its
+/// status is 400, 413, 415 or 422 and it carries no content type or
+/// `text/plain`; [`ServeError`] always answers `application/json`.
+pub async fn json_rejections(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if !matches!(status.as_u16(), 400 | 413 | 415 | 422) {
+        return resp;
+    }
+    let plain = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|ct| ct.starts_with("text/plain"));
+    if !plain {
+        return resp;
+    }
+    let (_, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 4096).await.unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    rejection_response(status, text)
+}
+
+/// The envelope for one rejection.
+fn rejection_response(status: StatusCode, text: String) -> Response {
+    let (code, fallback) = match status.as_u16() {
+        413 => ("payload_too_large", "the request body is too large"),
+        415 => ("unsupported_media_type", "unsupported content type"),
+        422 => ("unprocessable", "the request could not be processed"),
+        _ => ("bad_config", "the request is malformed"),
+    };
+    let message = if text.is_empty() {
+        fallback.to_string()
+    } else {
+        crate::secrets::registry::redact_message(&text)
+    };
+    let body = ApiError {
+        error: ApiErrorBody {
+            code: code.to_string(),
+            message,
+            details: None,
+        },
+    };
+    (status, Json(body)).into_response()
 }
 
 #[cfg(test)]
@@ -433,5 +488,84 @@ mod tests {
     fn display_is_code_then_message() {
         let e = ServeError::Conflict("busy".into());
         assert_eq!(e.to_string(), format!("{}: {}", e.code(), e.message()));
+    }
+
+    #[test]
+    fn an_idempotency_conflict_has_the_conflict_wire_shape() {
+        let a = ServeError::Conflict("k".into());
+        let b = ServeError::IdempotencyConflict("k".into());
+        assert_eq!(a.status(), b.status());
+        assert_eq!(
+            serde_json::to_value(a.api_error()).unwrap(),
+            serde_json::to_value(b.api_error()).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_text_rejections_become_the_json_envelope() {
+        use axum::body::Body;
+        use axum::routing::{get, post};
+        use tower::ServiceExt;
+        async fn needs_json(axum::Json(_): axum::Json<serde_json::Value>) {}
+        async fn json_400() -> Response {
+            ServeError::BadConfig("mine".into()).into_response()
+        }
+        async fn text_ok() -> &'static str {
+            "plain"
+        }
+        let app = axum::Router::new()
+            .route("/j", post(needs_json))
+            .route("/own", get(json_400))
+            .route("/ok", get(text_ok))
+            .layer(axum::middleware::from_fn(json_rejections));
+        // A malformed body is axum's plain-text 400/415/422.
+        for (ct, body, expect) in [
+            ("application/json", "{not json", 400u16),
+            ("text/plain", "x", 415),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::post("/j")
+                        .header("content-type", ct)
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), expect);
+            assert_eq!(
+                resp.headers()["content-type"],
+                "application/json",
+                "rejection {expect} is the JSON envelope"
+            );
+            let v: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 4096).await.unwrap(),
+            )
+            .unwrap();
+            assert!(v["error"]["code"].is_string() && v["error"]["message"].is_string());
+        }
+        // A ServeError and a plain success are left alone.
+        let own = app
+            .clone()
+            .oneshot(axum::http::Request::get("/own").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(own.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v["error"]["message"], "mine");
+        let ok = app
+            .oneshot(axum::http::Request::get("/ok").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+    }
+
+    #[test]
+    fn an_oversized_body_rejection_names_its_code() {
+        let resp = rejection_response(StatusCode::PAYLOAD_TOO_LARGE, String::new());
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

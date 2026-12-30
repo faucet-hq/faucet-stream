@@ -450,6 +450,16 @@ impl RunHistory for MemoryHistory {
     }
 
     async fn list(&self, filter: &ListFilter) -> Result<ListPage, HistoryError> {
+        // A bare-id cursor names a boundary run whatever the filter says (the
+        // SQL backend resolves it the same way), so a boundary run that no
+        // longer matches the filter cannot restart the page (#1168, R417).
+        let bare_boundary = filter.cursor.as_deref().and_then(|c| {
+            if crate::serve::history::decode_run_cursor(c).is_some() {
+                None
+            } else {
+                self.runs.get(c).map(|r| (r.submitted_at, r.run_id.clone()))
+            }
+        });
         let mut rows: Vec<RunRecord> = self
             .runs
             .iter()
@@ -465,8 +475,8 @@ impl RunHistory for MemoryHistory {
         if let Some(cursor) = &filter.cursor {
             if let Some((ts, id)) = crate::serve::history::decode_run_cursor(cursor) {
                 rows.retain(|r| (r.submitted_at, r.run_id.as_str()) < (ts, id.as_str()));
-            } else if let Some(pos) = rows.iter().position(|r| &r.run_id == cursor) {
-                rows.drain(..=pos);
+            } else if let Some((ts, id)) = bare_boundary {
+                rows.retain(|r| (r.submitted_at, r.run_id.as_str()) < (ts, id.as_str()));
             }
         }
         let limit = filter.limit.max(1);
@@ -2704,6 +2714,47 @@ mod tests {
             r.finished_at = Some(submitted);
         }
         r
+    }
+
+    #[tokio::test]
+    async fn a_bare_id_cursor_resolves_its_boundary_run_whatever_the_filter_says() {
+        // #1168 R417: the boundary run no longer matches the status filter; the
+        // page must still continue after it, not start over.
+        let h = MemoryHistory::new(Duration::from_secs(60));
+        let t0 = Utc::now();
+        for i in 0..4 {
+            let r = rec(
+                &format!("r{i}"),
+                RunStatus::Failed,
+                t0 + chrono::Duration::seconds(i),
+            );
+            h.upsert(&r).await.unwrap();
+        }
+        // r2 was the last row of the previous page, but is Completed now.
+        let mut r2 = rec("r2", RunStatus::Completed, t0 + chrono::Duration::seconds(2));
+        r2.finished_at = Some(t0);
+        h.upsert(&r2).await.unwrap();
+        let page = h
+            .list(&ListFilter {
+                status: vec![RunStatus::Failed],
+                limit: 10,
+                cursor: Some("r2".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<&str> = page.runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["r1", "r0"], "continues after the boundary run");
+        let unknown = h
+            .list(&ListFilter {
+                status: vec![RunStatus::Failed],
+                limit: 10,
+                cursor: Some("no-such-run".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(unknown.runs.len(), 3, "an unknown id is ignored, as in SQL");
     }
 
     #[tokio::test]

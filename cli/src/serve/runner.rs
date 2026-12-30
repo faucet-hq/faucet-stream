@@ -236,14 +236,31 @@ pub(crate) fn refuse_unapproved_write(state: &ServerState, what: &str) -> Result
 
 /// A run slot for work that executes inline in the request (verify, DLQ
 /// replay), so it counts against `--max-concurrent-runs` like a queued run.
-pub(crate) fn inline_permit(
-    state: &ServerState,
-) -> Result<tokio::sync::OwnedSemaphorePermit, ServeError> {
-    state.semaphore().try_acquire_owned().map_err(|_| {
+pub(crate) fn inline_permit(state: &ServerState) -> Result<InlinePermit, ServeError> {
+    let permit = state.semaphore().try_acquire_owned().map_err(|_| {
         ServeError::TooManyRequests(
             "every run slot is busy (--max-concurrent-runs); retry when a run finishes".into(),
         )
+    })?;
+    // Count the operation before looking at the drain flag: either the drain
+    // sees this operation, or this request sees the drain and refuses (#1168,
+    // R407). The reverse order lets an operation start after the drain has
+    // already decided nothing is running.
+    let guard = state.registry().begin_inline();
+    if state.is_draining() {
+        return Err(ServeError::Draining);
+    }
+    Ok(InlinePermit {
+        _permit: permit,
+        _guard: guard,
     })
+}
+
+/// A run slot plus the drain count of an inline operation; both release when
+/// the detached task that owns it ends.
+pub(crate) struct InlinePermit {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _guard: crate::serve::registry::InlineGuard,
 }
 
 /// Fold a request-level budget (#703) into the config document, so the
@@ -4248,6 +4265,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_inline_action_counts_for_the_drain_and_is_refused_while_draining() {
+        let state = crate::serve::test_support::test_state();
+        let permit = inline_permit(&state).expect("a slot is free");
+        assert_eq!(state.registry().inline_ops(), 1);
+        drop(permit);
+        assert_eq!(state.registry().inline_ops(), 0);
+        state.set_draining();
+        assert!(matches!(
+            inline_permit(&state),
+            Err(ServeError::Draining)
+        ));
+        // The refused attempt released its count and its slot.
+        assert_eq!(state.registry().inline_ops(), 0);
+        assert_eq!(state.semaphore().available_permits(), 4);
+    }
+
+    #[tokio::test]
     async fn a_queued_run_is_failed_by_a_shutdown_before_it_starts() {
         let state = crate::serve::test_support::test_state();
         let _held = state.semaphore().acquire_many_owned(4).await.unwrap();
@@ -4380,6 +4414,7 @@ mod tests {
             cors_origins: vec![],
             body_limit_bytes: 1_048_576,
             shutdown_grace: Duration::from_secs(60),
+            shutdown_inline_grace: Duration::from_secs(30),
             retain_terminal_runs: Duration::from_secs(60),
             idempotency_retention: Duration::from_secs(60),
             log_retention: std::time::Duration::from_secs(0),
@@ -4509,6 +4544,7 @@ mod tests {
             cors_origins: vec![],
             body_limit_bytes: 1_048_576,
             shutdown_grace: Duration::from_secs(60),
+            shutdown_inline_grace: Duration::from_secs(30),
             retain_terminal_runs: Duration::from_secs(60),
             idempotency_retention: Duration::from_secs(60),
             log_retention: std::time::Duration::from_secs(0),
@@ -4610,6 +4646,7 @@ mod tests {
             cors_origins: vec![],
             body_limit_bytes: 1_048_576,
             shutdown_grace: Duration::from_secs(60),
+            shutdown_inline_grace: Duration::from_secs(30),
             retain_terminal_runs: Duration::from_secs(60),
             idempotency_retention: Duration::from_secs(60),
             log_retention: std::time::Duration::from_secs(0),
@@ -4765,6 +4802,7 @@ mod tests {
             cors_origins: vec![],
             body_limit_bytes: 1_048_576,
             shutdown_grace: Duration::from_secs(60),
+            shutdown_inline_grace: Duration::from_secs(30),
             retain_terminal_runs: Duration::from_secs(60),
             idempotency_retention: Duration::from_secs(60),
             log_retention: std::time::Duration::from_secs(0),
@@ -4905,6 +4943,7 @@ mod tests {
                 cors_origins: vec![],
                 body_limit_bytes: 1_048_576,
                 shutdown_grace: Duration::from_secs(60),
+                shutdown_inline_grace: Duration::from_secs(30),
                 retain_terminal_runs: Duration::from_secs(60),
                 idempotency_retention: Duration::from_secs(60),
                 log_retention: std::time::Duration::from_secs(0),

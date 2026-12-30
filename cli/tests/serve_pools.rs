@@ -41,6 +41,7 @@ fn args(port: u16, history: String, cluster: bool, pools: &[&str]) -> faucet_cli
         cors_origin: vec![],
         body_limit_bytes: 1_048_576,
         shutdown_grace_secs: 5,
+        shutdown_inline_grace_secs: 30,
         retain_terminal_runs_secs: 604_800,
         idempotency_retention_secs: 86_400,
         log_retention_secs: 0,

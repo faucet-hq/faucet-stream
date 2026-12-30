@@ -418,6 +418,9 @@ pub fn build_router(
             guard.clone(),
             crate::serve::guard::guard,
         ))
+        // Outermost: a plain-text extractor rejection from any route (the MCP
+        // route included) leaves as the JSON error envelope (#1168, R415).
+        .layer(axum::middleware::from_fn(crate::serve::error::json_rejections))
         .with_state(state.clone());
     // Ingest routes authenticate themselves; `--feeds-listen` moves them (#1034).
     #[cfg(feature = "feeds")]
@@ -1942,6 +1945,25 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         state.registry().wait_drained(),
     )
     .await;
+    // Rollback, verify-repair and DLQ-replay operations run inside a request
+    // with no cancel signal and must finish their rewind, so wait for them
+    // for their own bounded window (#1168, R407).
+    if state.registry().inline_ops() > 0
+        && tokio::time::timeout(
+            config.shutdown_inline_grace,
+            state.registry().wait_inline_drained(),
+        )
+        .await
+        .is_err()
+    {
+        crate::serve::metrics::record_inline_abandoned();
+        tracing::error!(
+            remaining = state.registry().inline_ops(),
+            "shutdown: rollback / verify / replay operation(s) were still running when the \
+             inline grace (--shutdown-inline-grace-secs) expired; a rollback cut off here can \
+             leave the destination undone but the bookmark not rewound"
+        );
+    }
     // The claim loop was aborted at the first signal, possibly mid-claim: wait
     // until it is really gone, then write the terminal results still queued
     // (the leases keep renewing meanwhile, so no peer requeues a run whose

@@ -25,6 +25,7 @@ fn test_config_with(listen: &str, concurrent: usize, queued: usize) -> ServeConf
         cors_origin: vec![],
         body_limit_bytes: 1_048_576,
         shutdown_grace_secs: 5,
+        shutdown_inline_grace_secs: 30,
         retain_terminal_runs_secs: 60,
         idempotency_retention_secs: 60,
         log_retention_secs: 604_800,

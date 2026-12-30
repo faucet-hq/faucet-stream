@@ -186,6 +186,12 @@ pub fn record_stale_attempt(stage: &'static str) {
     metrics::counter!("faucet_serve_stale_attempts_total", "stage" => stage).increment(1);
 }
 
+/// Shutdown left rollback / verify / replay operations running because the
+/// inline grace expired (#1168, R407).
+pub fn record_inline_abandoned() {
+    metrics::counter!("faucet_serve_inline_abandoned_total").increment(1);
+}
+
 /// A claim this instance held no execution for was released (#1168, R24):
 /// `kind` is `run` or `shard`, `outcome` `released` or `lost` (a peer or a
 /// finish got there first).

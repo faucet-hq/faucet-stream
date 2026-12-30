@@ -14,13 +14,20 @@ pub async fn healthz() -> impl IntoResponse {
 }
 
 /// Readiness: 503 if the history backend is degraded or did not answer the
-/// last lease renewal, the queue is full, or the server is draining; else 200.
+/// last lease renewal, the queue is full, the policy seed is pending, or the
+/// server is draining; else 200.
 /// The JSON body surfaces history/queue health and cluster membership.
 pub async fn readyz(State(state): State<ServerState>) -> impl IntoResponse {
     let history_ok = !state.history().degraded() && state.cluster().history_reachable();
     let queue_ok = !state.registry().is_full();
     let draining = state.is_draining();
-    let code = if history_ok && queue_ok && !draining {
+    // A pending policy seed refuses every writing request with 503, so a
+    // status-only load balancer must not route work here (#1168, R410).
+    #[cfg(feature = "policy")]
+    let policy_ok = !state.policy_seed_pending();
+    #[cfg(not(feature = "policy"))]
+    let policy_ok = true;
+    let code = if history_ok && queue_ok && !draining && policy_ok {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -132,6 +139,7 @@ mod tests {
             cors_origins: vec![],
             body_limit_bytes: 1_048_576,
             shutdown_grace: Duration::from_secs(60),
+            shutdown_inline_grace: Duration::from_secs(30),
             retain_terminal_runs: Duration::from_secs(60),
             idempotency_retention: Duration::from_secs(60),
             log_retention: std::time::Duration::from_secs(0),
@@ -229,6 +237,26 @@ mod tests {
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["draining"], true);
+    }
+
+    #[cfg(feature = "policy")]
+    #[tokio::test]
+    async fn readyz_is_not_ready_while_the_policy_seed_is_pending() {
+        let st = state(false);
+        st.set_policy_seed_pending(true);
+        let resp = readyz(axum::extract::State(st.clone()))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["policy_seed"], "pending");
+        assert_eq!(v["status"], "not_ready");
+        st.set_policy_seed_pending(false);
+        let resp = readyz(axum::extract::State(st)).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
