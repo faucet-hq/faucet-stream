@@ -76,6 +76,7 @@ fn record(id: &str, row_id: &str) -> RunRecord {
         feed: None,
         pipeline_name_suffix: None,
         claim: None,
+        default_base_digest: None,
     }
 }
 

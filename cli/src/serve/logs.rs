@@ -925,6 +925,11 @@ mod tests {
     fn concurrent_producers_publish_in_sequence_order() {
         // Many producers racing on one buffer: a live subscriber must see every
         // sequence in strictly increasing order with no gap (#1168, R411).
+        // Fewer lines than the broadcast depth: a subscriber that falls
+        // BROADCAST_CAPACITY behind is lagged by design (a `truncated` event),
+        // which is not what this test is about.
+        const PER_THREAD: usize = 120;
+        const { assert!(8 * PER_THREAD < BROADCAST_CAPACITY) };
         let hub = LogHub::new();
         hub.append("r", "seed".into());
         let (_snapshot, mut rx, _) = hub.reader("r").unwrap();
@@ -932,7 +937,7 @@ mod tests {
             .map(|t| {
                 let hub = hub.clone();
                 std::thread::spawn(move || {
-                    for i in 0..200 {
+                    for i in 0..PER_THREAD {
                         hub.append("r", format!("{t}-{i}"));
                     }
                 })
@@ -952,7 +957,7 @@ mod tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 8 * 200);
+        assert_eq!(seen, 8 * PER_THREAD);
     }
 
     #[test]
