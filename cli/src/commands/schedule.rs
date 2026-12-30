@@ -1983,4 +1983,87 @@ mod tests {
         let b = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
         assert!(b.first_tick.is_none());
     }
+
+    async fn seeded(
+        dir: &std::path::Path,
+        sched: &str,
+        edit: impl FnOnce(&mut crate::schedule::cursor::ScheduleCursor),
+        c: &CompiledSchedule,
+    ) -> PipelineConfig {
+        let cfg = catch_cfg(dir, sched, true);
+        let store = crate::state::build_state_store(cfg.pipeline.state.as_ref().unwrap())
+            .await
+            .unwrap();
+        let mut cursor = crate::schedule::cursor::ScheduleCursor::fresh(c, Utc::now());
+        edit(&mut cursor);
+        store
+            .put(
+                &crate::schedule::cursor::cursor_key("cu"),
+                &serde_json::to_value(&cursor).unwrap(),
+            )
+            .await
+            .unwrap();
+        cfg
+    }
+
+    const EVERY_MINUTE: &str = "  cron: \"* * * * *\"\n  timezone: UTC\n  catch_up: true\n";
+    const EVERY_MINUTE_YAML: &str = "cron: \"* * * * *\"\ntimezone: UTC\ncatch_up: true\n";
+
+    #[tokio::test]
+    async fn catch_up_start_runs_the_latest_missed_tick_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = compiled(EVERY_MINUTE_YAML);
+        let cfg = seeded(
+            dir.path(),
+            EVERY_MINUTE,
+            |cur| cur.last_tick = Utc::now() - chrono::Duration::minutes(10),
+            &c,
+        )
+        .await;
+        let started = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        let tick = started.first_tick.expect("a missed tick is run");
+        assert!(tick <= Utc::now());
+        // The range is recorded and the tick claimed: a second process finds it taken.
+        let again = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        assert!(again.first_tick.is_none());
+    }
+
+    #[tokio::test]
+    async fn catch_up_start_resets_a_cursor_of_another_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = compiled(EVERY_MINUTE_YAML);
+        let cfg = seeded(
+            dir.path(),
+            EVERY_MINUTE,
+            |cur| {
+                cur.cron_hash = "another".into();
+                cur.last_tick = Utc::now() - chrono::Duration::minutes(10);
+                cur.successful_runs = 7;
+            },
+            &c,
+        )
+        .await;
+        let started = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        assert!(started.first_tick.is_none(), "no catch-up after a reset");
+        assert_eq!(started.successes, 0, "the cursor started afresh");
+    }
+
+    #[tokio::test]
+    async fn catch_up_start_keeps_a_cursor_ahead_of_the_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = compiled(EVERY_MINUTE_YAML);
+        let cfg = seeded(
+            dir.path(),
+            EVERY_MINUTE,
+            |cur| {
+                cur.last_tick = Utc::now() + chrono::Duration::hours(1);
+                cur.successful_runs = 3;
+            },
+            &c,
+        )
+        .await;
+        let started = CatchUp::start(&cfg, &c, "cu", W).await.unwrap();
+        assert!(started.first_tick.is_none());
+        assert_eq!(started.successes, 3);
+    }
 }

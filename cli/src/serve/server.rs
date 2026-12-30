@@ -2133,6 +2133,9 @@ mod tests {
         members: std::sync::Mutex<Vec<crate::serve::history::InstanceRecord>>,
         pending: std::sync::Mutex<Vec<(String, usize)>>,
         terminal_writes: AtomicUsize,
+        repaired: AtomicUsize,
+        repair_calls: AtomicUsize,
+        fail_repair: AtomicBool,
     }
 
     async fn stall_if(flag: &AtomicBool) {
@@ -2192,6 +2195,13 @@ mod tests {
         }
         async fn renew_shard_leases(&self) -> Result<usize, HistoryError> {
             Ok(0)
+        }
+        async fn repair_labels(&self, _: usize) -> Result<usize, HistoryError> {
+            self.repair_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_repair.load(Ordering::SeqCst) {
+                return Err(HistoryError::Unreachable("down".into()));
+            }
+            Ok(self.repaired.load(Ordering::SeqCst))
         }
         async fn lease_lost(&self, run_id: &str) -> Result<bool, HistoryError> {
             self.single_checks.fetch_add(1, Ordering::SeqCst);
@@ -2910,5 +2920,21 @@ mod tests {
             history.get("live").await.unwrap().is_some(),
             "non-terminal run must be kept"
         );
+    }
+
+    #[tokio::test]
+    async fn the_label_repair_runs_every_tick_and_a_failure_does_not_stop_upkeep() {
+        for (repaired, fail) in [(3usize, false), (0, true)] {
+            let (state, double) = stalling_state(false);
+            double.repaired.store(repaired, Ordering::SeqCst);
+            double.fail_repair.store(fail, Ordering::SeqCst);
+            let mut health = LeaseHealth::new(std::time::Instant::now());
+            maintain_leases(&state, &mut health, Duration::from_secs(5)).await;
+            assert_eq!(
+                double.repair_calls.load(Ordering::SeqCst),
+                1,
+                "the repair pass ran once (fail={fail})"
+            );
+        }
     }
 }

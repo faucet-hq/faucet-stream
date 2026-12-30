@@ -614,4 +614,16 @@ mod tests {
         }
         assert!(ServeError::Draining.message().contains("shutting down"));
     }
+
+    #[test]
+    fn an_idempotency_in_doubt_answer_names_itself_and_says_when_to_retry() {
+        let e = ServeError::IdempotencyInDoubt {
+            retry_after_secs: 2,
+        };
+        assert_eq!(e.code(), "idempotency_in_doubt");
+        assert!(e.message().contains("retry shortly"), "{}", e.message());
+        let resp = e.into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "2");
+    }
 }

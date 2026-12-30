@@ -1055,6 +1055,91 @@ mod tests {
     }
 
     /// A config trigger whose `brokers` (and `topics`) come from `brokers`.
+    fn v2_object() -> TriggerEvent {
+        TriggerEvent::Object {
+            bucket: "b".into(),
+            key: "k".into(),
+            size: 1,
+            last_modified: "2026-01-01T00:00:00Z".into(),
+            etag: Some("e".into()),
+            key_v: 2,
+        }
+    }
+
+    /// An event whose original-key fire already ran is not fired again under
+    /// the newer key.
+    #[tokio::test]
+    async fn an_event_already_fired_under_its_original_key_is_coalesced() {
+        let state = crate::serve::test_support::test_state();
+        let c = compiled_webhook();
+        let event = v2_object();
+        let legacy = context::legacy_key(c.name(), &event).expect("a v2 object has a v1 key");
+        state
+            .history()
+            .claim_idempotency(
+                &legacy,
+                "the-real-fire",
+                "run-1",
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        let outcome = fire_one(&state, &c, &event, "f", None).await;
+        assert!(matches!(outcome, FireOutcome::Coalesced), "{outcome:?}");
+    }
+
+    /// The original-key claim is part of the tenant's key too, and an
+    /// uncommitted fire (the config cannot load) gives its marker back.
+    #[tokio::test]
+    async fn an_uncommitted_tenant_fire_releases_its_marker() {
+        let state = crate::serve::test_support::test_state();
+        let c = compiled_webhook();
+        let event = v2_object();
+        let outcome = fire_one(&state, &c, &event, "f", Some("acme")).await;
+        assert!(!outcome.committed(), "{outcome:?}");
+        let legacy = format!("{}:acme", context::legacy_key(c.name(), &event).unwrap());
+        let again = state
+            .history()
+            .claim_idempotency(
+                &legacy,
+                MARKER_FINGERPRINT,
+                "trigmarker:other",
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(again, crate::serve::history::Claim::Fresh),
+            "the marker was released: {again:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_history_that_refuses_the_original_key_claim_is_an_error() {
+        let history = std::sync::Arc::new(crate::serve::test_support::Flaky {
+            inner: std::sync::Arc::new(crate::serve::history::memory::MemoryHistory::new(
+                std::time::Duration::from_secs(60),
+            )),
+            down: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            writes_down: Default::default(),
+        });
+        let state = crate::serve::state::ServerState::new(
+            &crate::serve::test_support::test_config(),
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            history,
+            crate::serve::logs::LogHub::new(),
+            None,
+            #[cfg(feature = "triggers")]
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        let outcome = fire_one(&state, &compiled_webhook(), &v2_object(), "f", None).await;
+        match outcome {
+            FireOutcome::Error(m) => assert!(m.starts_with("recording the original key"), "{m}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
     #[cfg(all(feature = "source-kafka", feature = "sink-jsonl"))]
     fn kafka_trigger(brokers: &str, params: Option<serde_json::Value>) -> CompiledTrigger {
         let mut doc = serde_json::json!({
