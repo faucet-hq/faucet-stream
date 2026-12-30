@@ -265,6 +265,12 @@ pub struct RunRecord {
     /// Digest of the generated row identities admitted for a clustered run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_rows_digest: Option<String>,
+    /// Digest of the `--default-config` document (composed, directives
+    /// unresolved) the run was admitted under, set for a clustered run: a
+    /// replica whose default config differs fails the claim instead of running
+    /// the run against other defaults (#1168, R300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_base_digest: Option<String>,
     /// The completion dependencies the run request added between its rows /
     /// streams (#960), as the caller sent them. Already folded into the
     /// stored config, so a claim or shard applies them; kept here to show
@@ -475,6 +481,7 @@ impl RunRecord {
             tenant: None,
             selection: None,
             dynamic_rows_digest: None,
+            default_base_digest: None,
             depends_on: None,
             host_access: false,
             caller_config: false,

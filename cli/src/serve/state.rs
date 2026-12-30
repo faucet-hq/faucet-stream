@@ -32,6 +32,8 @@ struct Inner {
     /// The `--default-config` merge base, hot-reloadable via `POST /v1/reload`
     /// (#198). An `RwLock` so a reload can swap it while runs read it.
     default_base: RwLock<Option<Value>>,
+    /// Digest of the unresolved `--default-config` document (#1168, R300).
+    default_base_digest: RwLock<Option<String>>,
     /// Path the default-config was loaded from, so a reload can re-read it.
     default_config_path: Option<PathBuf>,
     /// When the current merge base was loaded (startup or the last reload).
@@ -147,6 +149,7 @@ impl ServerState {
                 log_export: Arc::new(crate::serve::log_export::LogExport::from_config(config)),
                 default_loaded_at: RwLock::new(default_base.as_ref().map(|_| chrono::Utc::now())),
                 default_base: RwLock::new(default_base),
+                default_base_digest: RwLock::new(None),
                 default_config_path: config.default_config_path.clone(),
                 idempotency_retention: config.idempotency_retention,
                 probe_timeout: config.probe_timeout,
@@ -514,6 +517,19 @@ impl ServerState {
     /// lock, so a concurrent hot reload can't tear it).
     pub fn default_base(&self) -> Option<Value> {
         self.inner.default_base.read().unwrap().clone()
+    }
+
+    /// The digest of the `--default-config` document as composed, before any
+    /// `${env:}` / `${secret:}` directive is resolved: what a clustered run
+    /// records at admission so a claim on a replica with other defaults fails
+    /// (#1168, R300). `None` without a default config.
+    pub fn default_base_digest(&self) -> Option<String> {
+        self.inner.default_base_digest.read().unwrap().clone()
+    }
+
+    /// Set the digest of the default config's unresolved document.
+    pub fn set_default_base_digest(&self, digest: Option<String>) {
+        *self.inner.default_base_digest.write().unwrap() = digest;
     }
 
     /// The run-history backend: `memory`, `sqlite` or `postgres` (#1049).

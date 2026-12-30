@@ -512,6 +512,7 @@ pub async fn reload(
     rec: &crate::serve::history::RunRecord,
     body: &str,
 ) -> Result<LoadedSubmission, ServeError> {
+    check_default_base(state, rec)?;
     let principal = Principal::stored(state, AuthContext::runtime(), rec);
     let opened = crate::serve::sealed::open_body(state, &rec.run_id, body)?;
     let body = crate::serve::sealed::unseal(state, &rec.run_id, &opened).await?;
@@ -528,6 +529,39 @@ pub async fn reload(
     .await?;
     check_dynamic_rows(&loaded, rec.dynamic_rows_digest.as_deref())?;
     Ok(loaded)
+}
+
+/// A stored run executes on whichever replica claims it, but its config was
+/// merged with the `--default-config` of the replica that admitted it. A
+/// replica whose default config is another document would run the same body
+/// against other defaults (another sink, state store, transforms), so the run
+/// fails instead; the caller submits it again (#1168, R300). A record without
+/// a digest (a run admitted by an older release, or without a default config)
+/// is run as before.
+fn check_default_base(
+    state: &ServerState,
+    rec: &crate::serve::history::RunRecord,
+) -> Result<(), ServeError> {
+    let Some(admitted) = rec.default_base_digest.as_deref() else {
+        return Ok(());
+    };
+    let current = state.default_base_digest();
+    if current.as_deref() == Some(admitted) {
+        return Ok(());
+    }
+    let short = |d: Option<&str>| d.map_or("none".to_string(), |d| d.chars().take(12).collect());
+    tracing::warn!(
+        run_id = %rec.run_id,
+        admitted = %short(Some(admitted)),
+        current = %short(current.as_deref()),
+        "a claimed run was admitted under a different --default-config; failing it"
+    );
+    Err(ServeError::Unprocessable {
+        message: "default_config_changed: the run was admitted under a different \
+                  --default-config than this server has; submit it again"
+            .into(),
+        details: None,
+    })
 }
 
 fn has_dynamic_rows(loaded: &LoadedSubmission) -> Result<bool, ServeError> {
@@ -2395,6 +2429,56 @@ mod templates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1168 R300: a stored run executes only where the `--default-config` it
+    /// was admitted under is the one this server has.
+    #[test]
+    fn a_run_admitted_under_other_defaults_fails_its_claim() {
+        let state = crate::serve::test_support::test_state();
+        let mut rec = crate::serve::history::RunRecord::queued(
+            "r1".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        // No digest recorded (an older run, or no default config): runs as before.
+        assert!(check_default_base(&state, &rec).is_ok());
+        // Admitted under defaults this server does not have.
+        rec.default_base_digest = Some("aaaaaaaaaaaaaaaaaaaa".into());
+        let err = check_default_base(&state, &rec).unwrap_err();
+        assert!(
+            matches!(&err, ServeError::Unprocessable { message, .. } if message.starts_with("default_config_changed")),
+            "{err:?}"
+        );
+        // The same document: fine; a different one: refused.
+        state.set_default_base_digest(Some("aaaaaaaaaaaaaaaaaaaa".into()));
+        assert!(check_default_base(&state, &rec).is_ok());
+        state.set_default_base_digest(Some("bbbbbbbbbbbbbbbbbbbb".into()));
+        assert!(check_default_base(&state, &rec).is_err());
+    }
+
+    /// The digest covers the composed document, not resolved values: a changed
+    /// environment variable behind `${env:…}` does not change it, a changed
+    /// sink does.
+    #[test]
+    fn the_default_base_digest_ignores_resolved_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.yaml");
+        let write = |sink: &str, env_default: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "version: 1\nvars: {{ token: \"${{env:FAUCET_R300_TOKEN:-{env_default}}}\" }}\npipeline:\n  sink: {{ type: {sink}, config: {{}} }}\n"
+                ),
+            )
+            .unwrap();
+            crate::serve::server::default_base_digest(&path, None).expect("composes")
+        };
+        let a = write("jsonl", "one");
+        assert_eq!(a, write("jsonl", "one"), "stable");
+        assert_ne!(a, write("stdout", "one"), "a changed sink is another document");
+    }
 
     #[test]
     fn a_generated_run_checks_the_admitted_row_identities() {

@@ -1584,6 +1584,9 @@ pub(crate) async fn enqueue(
     rec.tenant = principal.tenant().map(str::to_string);
     rec.selection = req.selection.clone();
     rec.dynamic_rows_digest = dynamic_rows_digest;
+    if state.cluster().enabled() {
+        rec.default_base_digest = state.default_base_digest();
+    }
     rec.depends_on = req.depends_on.clone().filter(|d| !d.is_empty());
     rec.host_access = req.server_file;
     rec.caller_config = principal.caller_body();

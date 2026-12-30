@@ -513,6 +513,18 @@ async fn load_default_base(config: &ServeConfig) -> CliResult<Option<Value>> {
     }
 }
 
+/// The digest of the default config document as composed (`extends:`,
+/// `!include`, `profiles:` applied) but not interpolated: its structure (the
+/// sink, state store, transforms) is what a run admitted under it depends on,
+/// and a rotated secret value or an unrelated environment change must not
+/// make replicas disagree. Nothing resolved goes into it, so nothing resolved
+/// is stored (#1168, R300).
+pub(crate) fn default_base_digest(path: &std::path::Path, profile: Option<&str>) -> Option<String> {
+    let text = crate::compose::compose(path, profile).ok()?;
+    let doc: Value = crate::yaml::from_str(&text).ok()?;
+    Some(crate::serve::idempotency::fingerprint(&doc, None))
+}
+
 /// How often the background maintenance task purges expired history.
 ///
 /// A quarter of the shorter of the two retention windows, clamped to
@@ -1586,6 +1598,12 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         #[cfg(feature = "triggers")]
         triggers_handle,
     );
+    if let Some(path) = &config.default_config_path {
+        state.set_default_base_digest(default_base_digest(
+            path,
+            std::env::var("FAUCET_PROFILE").ok().as_deref(),
+        ));
+    }
     // Template versions this server's own files pin are never pruned.
     {
         #[allow(unused_mut)]
