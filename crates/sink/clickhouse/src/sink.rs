@@ -893,7 +893,8 @@ mod tests {
 
     #[test]
     fn an_unknown_outcome_poisons_the_accumulator_path() {
-        let s = sink();
+        let sink = sink();
+        let s = sink.inner.driver();
         assert!(s.check_poison().is_ok());
         s.poison(&FaucetError::Sink("boom".into()));
         // Recorded once: a second report does not replace the first.
