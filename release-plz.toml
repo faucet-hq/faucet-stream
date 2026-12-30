@@ -144,3 +144,9 @@ commit_parsers = [
 [[package]]
 name = "faucet-cli"
 git_release_enable = true
+# The release is created as an ordinary stable release but NOT marked latest
+# (#1168 R382): `/releases/latest/download/faucet-cli-installer.sh` would name
+# it before release-binaries.yml has uploaded the installer. The binary workflow
+# marks the highest stable release latest after the assets are on it
+# (scripts/flip-release.sh).
+git_release_latest = false

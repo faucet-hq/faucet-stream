@@ -269,91 +269,13 @@ jobs:
           esac
           echo "RELEASED_CRATES=${selected[*]}" >> "$GITHUB_ENV"
 
-          # ── Sparse-index helpers ────────────────────────────────────────
-          #
-          # crates.io's sparse index serves one newline-delimited-JSON file per
-          # crate under a name-length-derived prefix. `index_has` answers "is
-          # version V of crate C resolvable yet?" — the authoritative check for
-          # both "already published" and "has propagated".
-          index_path() {
-            local name="$1"
-            case ${#name} in
-              1) echo "1/$name" ;;
-              2) echo "2/$name" ;;
-              3) echo "3/${name:0:1}/$name" ;;
-              *) echo "${name:0:2}/${name:2:2}/$name" ;;
-            esac
-          }
-          index_has() {
-            local name="$1" version="$2"
-            curl -sf "https://index.crates.io/$(index_path "$name")" \
-              | jq -e --arg v "$version" 'select(.vers == $v)' >/dev/null 2>&1
-          }
-          # Block until `version` of `name` is resolvable, or time out.
-          wait_for_index() {
-            local name="$1" version="$2" waited=0
-            while [ "$waited" -lt "$INDEX_TIMEOUT" ]; do
-              if index_has "$name" "$version"; then
-                echo "  index: $name@$version resolvable after ${waited}s"
-                return 0
-              fi
-              sleep "$INDEX_POLL"
-              waited=$(( waited + INDEX_POLL ))
-            done
-            echo "  index: $name@$version NOT resolvable after ${waited}s" >&2
-            return 1
-          }
-          # Publish one crate, tolerating only the two benign outcomes:
-          # already-published (idempotent re-run) and a dependency that has not
-          # propagated yet (retried). Anything else fails.
-          publish_one() {
-            local crate="$1" version="$2" attempt=1 log rc
-            if index_has "$crate" "$version"; then
-              echo "  $crate@$version already on crates.io — skipping"
-              return 0
-            fi
-            while [ "$attempt" -le "$PUBLISH_ATTEMPTS" ]; do
-              echo "  Publishing $crate@$version (attempt $attempt/$PUBLISH_ATTEMPTS)..."
-              log=$(cargo publish -p "$crate" --no-verify 2>&1)
-              rc=$?
-              echo "$log"
-              if [ "$rc" -eq 0 ]; then
-                wait_for_index "$crate" "$version" || return 1
-                return 0
-              fi
-              # Already on the registry (a re-run, or a racing publish): fine.
-              if grep -qiE "already (been )?uploaded|crate version .* is already" <<< "$log"; then
-                echo "  $crate@$version already uploaded — treating as published"
-                wait_for_index "$crate" "$version" || return 1
-                return 0
-              fi
-              # Dependency not visible on the index yet — the propagation race
-              # this step exists to defeat. Back off and retry.
-              if grep -qiE "no matching package named|failed to select a version|could not find .* in registry" <<< "$log"; then
-                echo "  $crate: dependency not yet propagated; retrying in ${PUBLISH_RETRY_WAIT}s" >&2
-                sleep "$PUBLISH_RETRY_WAIT"
-                attempt=$(( attempt + 1 ))
-                continue
-              fi
-              # Rate limited — wait out the window and retry.
-              if grep -qiE "429|too many requests|rate limit" <<< "$log"; then
-                echo "  $crate: rate limited; waiting ${RATE_LIMIT_WAIT}s" >&2
-                sleep "$RATE_LIMIT_WAIT"
-                attempt=$(( attempt + 1 ))
-                continue
-              fi
-              echo "  $crate: publish failed with a non-retriable error" >&2
-              return 1
-            done
-            echo "  $crate: publish still failing after $PUBLISH_ATTEMPTS attempt(s)" >&2
-            return 1
-          }
-
-          INDEX_POLL=10
-          INDEX_TIMEOUT=600        # 10 min for a version to appear on the index
-          PUBLISH_ATTEMPTS=5
-          PUBLISH_RETRY_WAIT=60    # dependency-propagation backoff
-          RATE_LIMIT_WAIT=630      # crates.io: 1 new crate per 10 minutes
+          # The sparse-index helpers, `publish_one` and `publish_waves` live in
+          # scripts/publish-waves.sh, where they have tests (#1168 R211):
+          # defaults INDEX_POLL=10, INDEX_TIMEOUT=600 (10 min for a version to
+          # appear), PUBLISH_ATTEMPTS=5, PUBLISH_RETRY_WAIT=60,
+          # RATE_LIMIT_WAIT=630 (crates.io: 1 new crate per 10 minutes).
+          # shellcheck source=scripts/publish-waves.sh
+          source scripts/publish-waves.sh
 
           # If 5 or fewer crates, publish directly with cargo-release, which
           # bumps, publishes in dependency order, and waits for propagation
@@ -395,38 +317,16 @@ jobs:
           done < <(cargo metadata --no-deps --format-version 1 \
                    | jq -r '.packages[] | "\(.name)\t\(.version)"')
 
-          # Step 2: Publish in waves of 5 with 15-minute waits between waves.
-          WAVE_SIZE=5
-          WAVE_WAIT=900  # 15 minutes
+          # Step 2: Publish in waves of 5. The 15-minute wait between waves is
+          # for crates.io's new-crate rate limit, so it is taken only after a
+          # wave that published something (a re-run over crates already on the
+          # index goes straight on).
           total=${#selected[@]}
-          wave=1
-          failed=()
-
-          for (( i=0; i<total; i+=WAVE_SIZE )); do
-            wave_crates=("${selected[@]:i:WAVE_SIZE}")
-            echo ""
-            echo "==> Wave $wave: publishing ${wave_crates[*]}"
-
-            for crate in "${wave_crates[@]}"; do
-              version="${target_version[$crate]:-}"
-              if [ -z "$version" ]; then
-                echo "  $crate: no version in cargo metadata — cannot verify publish" >&2
-                failed+=("$crate (unknown version)")
-                continue
-              fi
-              if ! publish_one "$crate" "$version"; then
-                failed+=("$crate@$version")
-              fi
-            done
-
-            remaining=$(( total - i - WAVE_SIZE ))
-            if [ $remaining -gt 0 ]; then
-              echo "==> Waiting ${WAVE_WAIT}s for crates.io rate limit reset..."
-              sleep $WAVE_WAIT
-            fi
-
-            wave=$((wave + 1))
+          pairs=()
+          for crate in "${selected[@]}"; do
+            pairs+=("${crate}@${target_version[$crate]:-}")
           done
+          publish_waves 5 900 "${pairs[@]}"
 
           # A partial release must never report success (#447). Tags/bumps are
           # already on the branch, so the recovery is to re-run this workflow

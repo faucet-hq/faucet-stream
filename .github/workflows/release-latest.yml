@@ -1,0 +1,59 @@
+name: Release latest marker
+
+# Rehearse or repair which faucet-cli release is marked "latest" (#1168 R382).
+# release-plz creates the release not-latest and release-binaries.yml marks the
+# highest stable one after its assets are uploaded; this runs the same script
+# (scripts/flip-release.sh) on demand, so it is both the rehearsal (the default,
+# dry_run=true, edits nothing) and the recovery for a flip that failed.
+# See RELEASING.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "faucet-cli-vX.Y.Z release to finish"
+        type: string
+        required: true
+      dry_run:
+        description: "Only print the command and the release's current state"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-latest
+  cancel-in-progress: false
+
+jobs:
+  flip:
+    # Dispatch from main only: the script run is reviewed code.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the tag
+        run: |
+          if ! [[ "$TAG" =~ ^faucet-cli-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a faucet-cli-vX.Y.Z tag"
+            exit 1
+          fi
+      - name: Finish the release
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+          scripts/flip-release.sh "$TAG" "${args[@]}"

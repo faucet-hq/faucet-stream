@@ -28,3 +28,6 @@ examples/docker-compose.yml
 **/.env
 *.pem
 *.key
+
+smoke
+list.txt

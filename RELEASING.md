@@ -70,15 +70,66 @@ checksums, and a Homebrew formula pushed to the `homebrew-faucet-stream` tap.
   `gh workflow run release-binaries.yml --ref faucet-cli-vX.Y.Z`.
 - A dispatch runs only on a `faucet-cli-vX.Y.Z` tag ref (and `tag`, if given,
   must name that tag). Re-running keeps release assets whose bytes match and
-  refuses ones that differ; pass `-f replace_assets=true` to replace them.
+  refuses ones that differ; pass `-f replace_assets=true` to replace them. A
+  regenerated `.sigstore.json` bundle for an asset that did not change is kept
+  as it is (the old bundle stays valid for the same subject).
+
+### Which release is "latest"
+
+release-plz creates the faucet-cli GitHub release as an ordinary stable release
+that is **not** marked latest (`git_release_latest = false` in
+`release-plz.toml`), so `/releases/latest/download/faucet-cli-installer.sh` (the
+README installer, `mise`, API consumers) keeps naming the previous release,
+whose installer exists, while the binaries build. The `host` job of
+`release-binaries.yml` then uploads the installer, archives and bundles and runs
+`scripts/flip-release.sh`: it undrafts the release and marks it latest only when
+it is the **highest stable** faucet-cli release (a pre-release never; a re-run
+for an older tag leaves latest alone). "Latest" therefore means the installer,
+archives and bundles are attached; the SLSA provenance, connector feed,
+Homebrew and helm-bundle jobs run after it.
+
+- The `published` release event, the image build and the site see an ordinary
+  stable release at creation as before. The **floating image tags**
+  (`:latest`, `:<profile>`) move when the images are published, at the
+  `published` event, before `/releases/latest` flips; the gap is the binary
+  build time.
+- **Recovery** (the binary workflow failed after the upload, or never ran, so
+  the release is left not-latest): once its assets are verified, dispatch
+  `release-latest.yml` from `main` with the tag and `dry_run=false` (or run
+  `gh release edit faucet-cli-vX.Y.Z --latest`). The reverse (the wrong release
+  is marked latest): `release-latest.yml` for the release that should be latest.
+- **Rehearsal:** dispatch `release-latest.yml` with `dry_run=true` (the
+  default) on the previous tag before a release: it prints the command it would
+  run and the release's current `isLatest` / `isPrerelease` / `isDraft`.
+- The first release after this was introduced is the live test of the
+  `git_release_latest` key against the pinned release-plz.
+
+### Running CI on the release PR
+
+The release PR skips CI unless it carries the `release-ci` label. Adding the
+label later does not start a run (a re-run reuses the original event): add it,
+then **close and reopen the PR** (the `reopened` event starts a fresh run that
+sees the label) or push to it. There is deliberately no `labeled` trigger: it
+would start a full run for every label ever added, and a cheap run for an
+unrelated label could post green required checks while the real run is pending.
+
+### Docker images
+
+Per-profile images are pushed by digest, the digest is pulled back and
+smoke-tested, and only then tagged (`.github/workflows/docker-images.yml`).
+Merge jobs queue per profile, so a release publish and a manual re-image of the
+same profile wait for one another; a pending run replaced by a newer one for the
+profile is cancelled by GitHub: re-run it with
+`gh workflow run docker-images.yml -f push=true -f release=X.Y.Z`.
 
 ## The manual fallback
 
 `.github/workflows/release.yml` ("Release (manual fallback)") is a
 `workflow_dispatch` workflow for ad-hoc or bulk re-publishes (a registry
 incident, re-publishing every crate from a known-good revision). It bumps with
-`cargo-release` and publishes in **waves of 5 with a 15-minute wait between
-waves**. Use it only as a fallback; day-to-day releases go through release-plz.
+`cargo-release` and publishes in **waves of 5**; it waits 15 minutes only after a wave
+that actually published something (waves of crates already on the index are
+skipped without waiting). Use it only as a fallback; day-to-day releases go through release-plz.
 Both paths share the `<crate>-v<X.Y.Z>` tag format so they do not fight.
 
 ## Gotchas learned the hard way
