@@ -175,6 +175,27 @@ fn canonical_record(record: &Value, names: &[String]) -> Result<Value, String> {
     )))
 }
 
+/// The input rows each commit chunk stands for: `covers` is the rows of every
+/// planned mutation in order, `lens` the number of mutations in each chunk.
+fn split_covers(covers: Vec<Vec<usize>>, lens: &[usize]) -> Vec<Vec<usize>> {
+    let mut covers = covers.into_iter();
+    lens.iter()
+        .map(|n| covers.by_ref().take(*n).flatten().collect())
+        .collect()
+}
+
+/// Fail the rows of a chunk that was cut (outcome unknown) or never sent, with
+/// `cause`, unless they already failed for their own reason.
+fn fail_cut_rows(outcomes: &mut [faucet_core::RowOutcome], rows: Vec<usize>, cause: &FaucetError) {
+    let mut failed = faucet_core::driver::RowOutcomes::new();
+    failed.fail_undecided(rows, cause, "spanner");
+    for (idx, outcome) in failed.into_map() {
+        if outcomes[idx].is_ok() {
+            outcomes[idx] = outcome;
+        }
+    }
+}
+
 /// One planned mutation plus the number of cells it mutates (drives the
 /// per-commit cell budget).
 #[derive(Debug)]
@@ -1770,11 +1791,12 @@ impl SpannerDriver {
             outcomes[idx] = Err(FaucetError::Sink(format!("spanner {mode}: {msg}")));
         }
         let chunks = chunk_by_cells(planned, self.config.batch_size, CELL_BUDGET);
-        let mut covers = covers.into_iter();
+        let lens: Vec<usize> = chunks.iter().map(Vec::len).collect();
+        let mut chunk_rows = split_covers(covers, &lens).into_iter();
         let mut committed = false;
         let mut cut: Option<(FaucetError, Vec<usize>)> = None;
         for chunk in chunks {
-            let rows: Vec<usize> = covers.by_ref().take(chunk.len()).flatten().collect();
+            let rows = chunk_rows.next().unwrap_or_default();
             if cut.is_some() {
                 // Not sent: an earlier chunk already failed.
                 if let Some((_, later)) = cut.as_mut() {
@@ -1798,13 +1820,7 @@ impl SpannerDriver {
             }
             // Earlier chunks committed and keep their outcomes; the cut chunk
             // and every later one fail (outcome unknown or not sent).
-            let mut failed = faucet_core::driver::RowOutcomes::new();
-            failed.fail_undecided(rows, &cause, "spanner");
-            for (idx, outcome) in failed.into_map() {
-                if outcomes[idx].is_ok() {
-                    outcomes[idx] = outcome;
-                }
-            }
+            fail_cut_rows(&mut outcomes, rows, &cause);
         }
         Ok(outcomes)
     }
@@ -1968,6 +1984,35 @@ impl SpannerDriver {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn chunk_rows_follow_the_mutations_and_a_cut_fails_it_and_every_later_chunk() {
+        // Mutations cover rows [0], [1,2] (a coalesced key), [3], [4]; chunks of
+        // 2, 1 and 1 mutations.
+        let covers = vec![vec![0], vec![1, 2], vec![3], vec![4]];
+        let chunks = split_covers(covers, &[2, 1, 1]);
+        assert_eq!(chunks, vec![vec![0, 1, 2], vec![3], vec![4]]);
+
+        // Chunk 1 committed; chunk 2 was cut; chunk 3 was never sent. Row 5
+        // had already failed for its own reason and keeps it.
+        let mut outcomes: Vec<faucet_core::RowOutcome> = (0..6).map(|_| Ok(())).collect();
+        outcomes[5] = Err(FaucetError::Sink("bad key".into()));
+        let cause = FaucetError::Sink("commit failed".into());
+        let mut later = chunks[1].clone();
+        later.extend(chunks[2].clone());
+        later.push(5);
+        fail_cut_rows(&mut outcomes, later, &cause);
+        for committed in [0, 1, 2] {
+            assert!(outcomes[committed].is_ok(), "row {committed} committed");
+        }
+        for failed in [3, 4] {
+            assert!(outcomes[failed].is_err(), "row {failed} was cut or unsent");
+        }
+        assert!(
+            matches!(&outcomes[5], Err(FaucetError::Sink(m)) if m == "bad key"),
+            "an earlier failure is kept"
+        );
+    }
     use super::*;
     use faucet_core::{WriteMode, WriteSpec};
     use gcloud_googleapis::spanner::v1::mutation::Operation;

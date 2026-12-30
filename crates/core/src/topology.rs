@@ -486,6 +486,12 @@ impl Topology {
         self
     }
 
+    /// Whether the sink destinations were declared static
+    /// ([`with_destination_static`](Self::with_destination_static)).
+    pub fn destination_static(&self) -> bool {
+        self.destination_static
+    }
+
     /// Start building a topology.
     pub fn builder() -> TopologyBuilder {
         TopologyBuilder::default()
