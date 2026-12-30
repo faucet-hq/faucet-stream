@@ -739,6 +739,109 @@ async fn run_once(
     Ok(())
 }
 
+/// Seed the scheduler's run count from the cursor (`max_runs` across
+/// restarts). Returns whether `max_runs` is already reached, in which case the
+/// scheduler idles.
+fn adopt_stored_runs(
+    successes: u64,
+    state: &mut SchedulerState,
+    compiled: &CompiledSchedule,
+    pipeline: &str,
+) -> bool {
+    state.set_successful_runs(successes);
+    let idle = compiled.max_runs.is_some_and(|max| successes >= max);
+    if idle {
+        tracing::warn!(pipeline = %pipeline, runs = successes, "max_runs already reached; idling (remove the `__schedule__` state key to reset)");
+    }
+    m::exhausted(pipeline, idle);
+    idle
+}
+
+/// Claim `tick` in the cursor before it can run: the first process to move the
+/// cursor to it owns it. Returns whether a peer already took it. A store that
+/// fails does not stop the run; at worst a peer runs the tick too.
+async fn claim_due_tick(
+    c: &CatchUp,
+    compiled: &CompiledSchedule,
+    tick: DateTime<Utc>,
+    now: DateTime<Utc>,
+    pipeline: &str,
+) -> bool {
+    match crate::schedule::cursor::claim_tick(&*c.store, &c.key, compiled, tick, &c.owner, now)
+        .await
+    {
+        Ok(crate::schedule::cursor::Claim::Won) => false,
+        Ok(crate::schedule::cursor::Claim::Peer) => true,
+        Err(e) => {
+            m::state_error(pipeline, "claim");
+            tracing::warn!(pipeline = %pipeline, error = %e, "could not claim the tick in the state store; running it anyway");
+            false
+        }
+    }
+}
+
+/// Count a successful run in the cursor so processes sharing it agree on how
+/// many there were. Returns whether `max_runs` is now reached (the scheduler
+/// idles, never exiting into a restart loop) and the possibly adjusted
+/// follow-up.
+async fn record_success(
+    c: &CatchUp,
+    state: &mut SchedulerState,
+    compiled: &CompiledSchedule,
+    done_at: DateTime<Utc>,
+    mut after: AfterRun,
+    pipeline: &str,
+) -> (bool, AfterRun) {
+    let mut idle = false;
+    match crate::schedule::cursor::record_success(&*c.store, &c.key, compiled, done_at).await {
+        Ok(total) => {
+            state.set_successful_runs(total);
+            if compiled.max_runs.is_some_and(|max| total >= max) {
+                idle = true;
+                m::exhausted(pipeline, true);
+                tracing::info!(pipeline = %pipeline, runs = total, "max_runs reached; idling (remove the `__schedule__` state key to reset)");
+                if matches!(after, AfterRun::ExitOk) {
+                    after = AfterRun::Continue {
+                        dispatch_pending: false,
+                    };
+                }
+            }
+        }
+        Err(e) => {
+            m::state_error(pipeline, "success");
+            tracing::warn!(pipeline = %pipeline, error = %e, "could not record the successful run in the state store");
+        }
+    }
+    (idle, after)
+}
+
+/// After a reload: a changed cron or time zone starts the cursor afresh (the
+/// old cadence is never replayed), and `max_runs` is re-judged against the
+/// count. Returns whether the scheduler now idles.
+async fn reset_cursor_on_reload(
+    c: &CatchUp,
+    state: &mut SchedulerState,
+    compiled: &CompiledSchedule,
+    pipeline: &str,
+) -> bool {
+    match crate::schedule::cursor::reset_if_changed(&*c.store, &c.key, compiled, Utc::now()).await {
+        Ok(true) => {
+            state.set_successful_runs(0);
+            tracing::warn!(pipeline = %pipeline, "the reloaded schedule changed its cron or timezone; the cursor starts afresh (no catch-up)");
+        }
+        Ok(false) => {}
+        Err(e) => {
+            m::state_error(pipeline, "reload");
+            tracing::warn!(pipeline = %pipeline, error = %e, "could not reset the schedule cursor on reload");
+        }
+    }
+    let idle = compiled
+        .max_runs
+        .is_some_and(|max| state.successful_runs() >= max);
+    m::exhausted(pipeline, idle);
+    idle
+}
+
 /// The scheduling loop.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::disallowed_methods)] // a runtime timer, not a connector backend call
@@ -772,12 +875,7 @@ async fn run_loop(
     let mut idle = false;
     let mut claimed_tick: Option<DateTime<Utc>> = None;
     if let Some(c) = &catch {
-        state.set_successful_runs(c.successes);
-        idle = compiled.max_runs.is_some_and(|max| c.successes >= max);
-        if idle {
-            tracing::warn!(pipeline = %pipeline_name, runs = c.successes, "max_runs already reached; idling (remove the `__schedule__` state key to reset)");
-        }
-        m::exhausted(&pipeline_name, idle);
+        idle = adopt_stored_runs(c.successes, &mut state, &compiled, &pipeline_name);
     }
     // The circuit-breaker re-entry cooldown, if a breaker is configured. Used to
     // delay the next tick after a run trips the breaker. Recomputed on reload.
@@ -848,23 +946,12 @@ async fn run_loop(
             // Claim the tick before it can run: the first process to move the
             // cursor to it owns it (#1168 R345). A store that fails here does
             // not stop the run; at worst a peer runs the tick too.
-            let mut taken = false;
-            if let Some(c) = &catch
-                && claimed_tick != Some(next_due)
-            {
-                match crate::schedule::cursor::claim_tick(
-                    &*c.store, &c.key, &compiled, next_due, &c.owner, now,
-                )
-                .await
-                {
-                    Ok(crate::schedule::cursor::Claim::Won) => {}
-                    Ok(crate::schedule::cursor::Claim::Peer) => taken = true,
-                    Err(e) => {
-                        m::state_error(&pipeline_name, "claim");
-                        tracing::warn!(pipeline = %pipeline_name, error = %e, "could not claim the tick in the state store; running it anyway");
-                    }
+            let taken = match &catch {
+                Some(c) if claimed_tick != Some(next_due) => {
+                    claim_due_tick(c, &compiled, next_due, now, &pipeline_name).await
                 }
-            }
+                _ => false,
+            };
             let action = if taken {
                 None
             } else {
@@ -1044,30 +1131,11 @@ async fn run_loop(
                 if let Some(c) = &catch
                     && finished.outcome == RunOutcome::Success
                 {
-                    match crate::schedule::cursor::record_success(
-                        &*c.store, &c.key, &compiled, done_at,
-                    )
-                    .await
-                    {
-                        Ok(total) => {
-                            // Count from the cursor, so processes sharing it
-                            // agree on how many runs there have been.
-                            state.set_successful_runs(total);
-                            if compiled.max_runs.is_some_and(|max| total >= max) {
-                                idle = true;
-                                m::exhausted(&pipeline_name, true);
-                                tracing::info!(pipeline = %pipeline_name, runs = total, "max_runs reached; idling (remove the `__schedule__` state key to reset)");
-                                if matches!(after, AfterRun::ExitOk) {
-                                    // Idle, never exit into a restart loop.
-                                    after = AfterRun::Continue { dispatch_pending: false };
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            m::state_error(&pipeline_name, "success");
-                            tracing::warn!(pipeline = %pipeline_name, error = %e, "could not record the successful run in the state store");
-                        }
-                    }
+                    let (now_idle, next_after) =
+                        record_success(c, &mut state, &compiled, done_at, after, &pipeline_name)
+                            .await;
+                    idle |= now_idle;
+                    after = next_after;
                 }
                 m::consecutive_failures(&pipeline_name, state.consecutive_failures());
                 match after {
@@ -1157,25 +1225,8 @@ async fn run_loop(
                         // A changed cron or time zone starts the cursor afresh,
                         // so the old cadence is never replayed (#1168 R345).
                         if let Some(c) = &catch {
-                            match crate::schedule::cursor::reset_if_changed(
-                                &*c.store, &c.key, &compiled, Utc::now(),
-                            )
-                            .await
-                            {
-                                Ok(true) => {
-                                    state.set_successful_runs(0);
-                                    tracing::warn!(pipeline = %pipeline_name, "the reloaded schedule changed its cron or timezone; the cursor starts afresh (no catch-up)");
-                                }
-                                Ok(false) => {}
-                                Err(e) => {
-                                    m::state_error(&pipeline_name, "reload");
-                                    tracing::warn!(pipeline = %pipeline_name, error = %e, "could not reset the schedule cursor on reload");
-                                }
-                            }
-                            idle = compiled
-                                .max_runs
-                                .is_some_and(|max| state.successful_runs() >= max);
-                            m::exhausted(&pipeline_name, idle);
+                            idle = reset_cursor_on_reload(c, &mut state, &compiled, &pipeline_name)
+                                .await;
                         }
                         nodes = b.nodes;
                         execution = b.execution;
