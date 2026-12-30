@@ -320,7 +320,7 @@ fn start_immediately_with_catch_up_runs_once_across_two_starts() {
     std::fs::write(
         &cfg,
         format!(
-            "version: 1\nname: sched-test\nschedule:\n  cron: \"0 * * * *\"\n  catch_up: true\n  start_immediately: true\npipeline:\n  source: {{ type: csv, config: {{ path: {csv} }} }}\n  sink: {{ type: jsonl, config: {{ path: {out}, append: true }} }}\n  state: {{ type: file, config: {{ path: \"{state}\" }} }}\n",
+            "version: 1\nname: sched-test\nschedule:\n  cron: \"0 0 1 1 *\"\n  catch_up: true\n  start_immediately: true\npipeline:\n  source: {{ type: csv, config: {{ path: {csv} }} }}\n  sink: {{ type: jsonl, config: {{ path: {out}, append: true }} }}\n  state: {{ type: file, config: {{ path: \"{state}\" }} }}\n",
             csv = csv.display(),
             out = out.display(),
             state = state_dir.display(),
@@ -363,7 +363,21 @@ fn start_immediately_with_catch_up_runs_once_across_two_starts() {
             .tick,
         cur.last_tick
     );
-    assert_eq!(cur.last_tick, floor_hour(cur.last_tick));
+    // The latest occurrence of the yearly cron: the next one is months away,
+    // so nothing but the immediate run can happen during the test.
+    {
+        use chrono::Datelike;
+        assert_eq!(
+            (
+                cur.last_tick.month(),
+                cur.last_tick.day(),
+                cur.last_tick.hour(),
+                cur.last_tick.minute(),
+                cur.last_tick.second()
+            ),
+            (1, 1, 0, 0, 0)
+        );
+    }
 
     // A second process on the same store: the occurrence is taken.
     let mut second = start();
