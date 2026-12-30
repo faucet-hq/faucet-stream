@@ -821,13 +821,12 @@ impl DuckdbDriver {
                 // that landed is never reported as a timeout).
                 let done = finished.lock().unwrap_or_else(|p| p.into_inner()).take();
                 if let Some(result) = done {
-                    return result.map(|n| {
+                    return result.inspect(|&n| {
                         tracing::info!(
                             table = %self.config.table_name,
                             rows = n,
                             "DuckDB write complete"
                         );
-                        n
                     });
                 }
                 // The worker is committing: report what actually happened, so a
