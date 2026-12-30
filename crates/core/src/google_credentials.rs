@@ -173,11 +173,16 @@ pub fn read_google_credentials_file(
             "the key file is not a regular file",
         ));
     }
-    let file = crate::path_guard::open_within(path, policy.as_deref())
-        .map_err(|e| refused(connector, field, format!("reading the key file: {e}")))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| refused(connector, field, format!("reading the key file: {e}")))?;
+    // A file that cannot be opened or read is an auth failure (the key is
+    // missing); a refusal by the path policy stays a config error.
+    let io_err = |e: &dyn std::fmt::Display| {
+        FaucetError::Auth(format!("{connector}: `{field}`: reading the key file: {e}"))
+    };
+    let file = crate::path_guard::open_within(path, policy.as_deref()).map_err(|e| match e {
+        FaucetError::Source(_) => io_err(&e),
+        other => other,
+    })?;
+    let meta = file.metadata().map_err(|e| io_err(&e))?;
     if !meta.is_file() {
         return Err(refused(
             connector,
@@ -188,7 +193,7 @@ pub fn read_google_credentials_file(
     let mut text = String::new();
     file.take(MAX_KEY_FILE_BYTES + 1)
         .read_to_string(&mut text)
-        .map_err(|e| refused(connector, field, format!("reading the key file: {e}")))?;
+        .map_err(|e| io_err(&e))?;
     if text.len() as u64 > MAX_KEY_FILE_BYTES {
         return Err(refused(
             connector,
@@ -297,7 +302,14 @@ mod tests {
         std::fs::write(&user, r#"{"type": "authorized_user"}"#).unwrap();
         let ok = dir.path().join("sa.json");
         std::fs::write(&ok, SA).unwrap();
-        let policy = Arc::new(ReferencePolicy::deny_all().with_path_roots([dir.path()]));
+        // The key's `token_uri` is held to the policy's URL rules too, so the
+        // policy must allow Google's https token endpoint for the valid key.
+        let policy = Arc::new(
+            ReferencePolicy::deny_all()
+                .with_path_roots([dir.path()])
+                .any_url_scheme()
+                .any_url_host(),
+        );
         crate::http::with_reference_policy(policy, async {
             assert!(read_google_credentials_file("pubsub", "credentials", &user).is_err());
             assert_eq!(
