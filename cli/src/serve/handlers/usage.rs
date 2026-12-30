@@ -79,6 +79,7 @@ pub async fn list_usage(
         .map_err(ServeError::from)?;
     let mut report = aggregate(&records, by, &report_currency(&records));
     report.truncated = crate::usage::listing_truncated(records.len(), filter.limit);
+    let report = report.with_window(filter.since, filter.until);
     Ok(Json(UsageResponse {
         report,
         records: q.include_records.then_some(records),

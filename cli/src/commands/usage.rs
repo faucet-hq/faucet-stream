@@ -60,6 +60,9 @@ pub async fn run(args: UsageArgs) -> CliResult<()> {
         .map_err(|e| CliError::Internal(format!("usage read: {e}")))?;
     let mut report = aggregate(&records, by, &report_currency(&records));
     report.truncated = crate::usage::listing_truncated(records.len(), args.limit);
+    crate::catalog::ensure_readable(handle.store.as_ref(), None)?;
+    // Echo the window the listing applied (R233).
+    let report = report.with_window(filter.since, filter.until);
     if args.common.json {
         println!(
             "{}",
