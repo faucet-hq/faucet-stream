@@ -330,6 +330,10 @@ fn container_labels<'a>(
     }
 }
 
+/// The column name a record that is itself a scalar is classified under: it
+/// has no field name, so only its value can carry a label (#1168, CORE-S03).
+pub const ROOT_COLUMN: &str = "<record>";
+
 /// `path` is the dot-path of `value`, built in one buffer that is extended
 /// for a child and cut back afterwards.
 fn walk(
@@ -366,6 +370,15 @@ fn walk(
         Value::Null => {}
         scalar => {
             if path.is_empty() {
+                // A record that is itself a scalar has no field name to match,
+                // but its value can still be classified (#1168, CORE-S03).
+                let by_value = policy.labels_for_scalar(scalar);
+                if !by_value.is_empty() {
+                    out.entry(ROOT_COLUMN.to_string())
+                        .or_insert_with(|| (BTreeSet::new(), "value"))
+                        .0
+                        .extend(by_value);
+                }
                 return;
             }
             let by_name = labels_by_name(policy, names, path);
@@ -430,6 +443,13 @@ fn walk_reference(
         Value::Null => {}
         scalar => {
             if path.is_empty() {
+                let by_value = policy.labels_for_scalar(scalar);
+                if !by_value.is_empty() {
+                    out.entry(ROOT_COLUMN.to_string())
+                        .or_insert_with(|| (BTreeSet::new(), "value"))
+                        .0
+                        .extend(by_value);
+                }
                 return;
             }
             let mut labels = by_name(path);
@@ -739,6 +759,12 @@ mod tests {
             ]
         );
         assert!(classify_record(&p, &json!("scalar")).is_empty());
+        // A scalar record is classified by its value, under a synthetic name.
+        let root = classify_record(&p, &json!("someone@example.com"));
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0].name, ROOT_COLUMN);
+        assert_eq!(root[0].via.as_deref(), Some("value"));
+        assert!(classify_record(&p, &json!(42)).is_empty());
     }
 
     #[test]
