@@ -4166,6 +4166,12 @@ async fn run_one_invocation(
         .map(|p| (Arc::clone(&captured), Arc::clone(p)));
     let tap_limit = limit_left.clone();
     let tap_padded = Arc::clone(&observers.limit_padded);
+    let journal_limit = (capture.is_some()
+        && !opts.dry_run
+        && opts.limit.is_none()
+        && opts.shard.is_none()
+        && durable_handoff_store(node, opts))
+    .then_some(handoff::MAX_JOURNAL_BYTES - handoff::JOURNAL_OVERHEAD_BYTES);
     let fan_out_cap = FanOutCap::new(
         crate::config::ExecutionSpec::fan_out_cap(opts.execution.as_ref()),
         &node.id,
@@ -4182,6 +4188,7 @@ async fn run_one_invocation(
             Some((buf, projection)) => Box::new(
                 CapturingSink::wrap(s, buf, projection)
                     .with_limit(tap_limit)
+                    .with_journal_limit(journal_limit)
                     .with_fan_out_cap(fan_out_cap),
             ),
             None => s,
@@ -5617,6 +5624,22 @@ struct CapturingSink {
     projection: Arc<Projection>,
     limit: Option<Arc<AtomicUsize>>,
     fan_out: Option<FanOutCap>,
+    /// Serialized-size bound of the capture when a durable journal stores it.
+    journal_limit: Option<u64>,
+    held_bytes: std::sync::atomic::AtomicU64,
+}
+
+/// Counts the bytes a value serializes to.
+struct SizeCount(u64);
+
+impl std::io::Write for SizeCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len() as u64);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// `execution.max_fan_out_records` for one parent invocation's capture.
@@ -5670,11 +5693,45 @@ impl FanOutCap {
 impl CapturingSink {
     /// Check the fan-out cap before writing a page that would capture
     /// `incoming` more rows.
-    async fn admit(&self, incoming: usize) -> Result<(), FaucetError> {
+    async fn admit(&self, records: &[Value], take: usize) -> Result<(), FaucetError> {
+        if let Some(limit) = self.journal_limit {
+            // The durable handoff journal is one state record written after the
+            // page lands: a page that would push it past what the store takes
+            // is refused here, before anything is written, so the run never
+            // fails "after the data landed" for a size known in advance.
+            let mut incoming = 0u64;
+            for record in records.iter().take(take) {
+                let mut size = SizeCount(0);
+                let _ = serde_json::to_writer(&mut size, &project_record(record, &self.projection));
+                incoming = incoming.saturating_add(size.0);
+            }
+            let held = self.held_bytes.fetch_add(incoming, Ordering::Relaxed);
+            let total = held.saturating_add(incoming);
+            if total > limit {
+                self.held_bytes.fetch_sub(incoming, Ordering::Relaxed);
+                tracing::error!(
+                    limit,
+                    bytes = total,
+                    "fan-out handoff would pass its size limit: the page is refused before it \
+                     is written; lower execution.max_fan_out_records or reference fewer parent fields"
+                );
+                return Err(FaucetError::BudgetExceeded {
+                    budget: "fan-out handoff bytes".into(),
+                    limit,
+                    actual: total,
+                });
+            }
+        }
         match &self.fan_out {
-            Some(cap) => cap.admit(self.captured.lock().await.len(), incoming),
+            Some(cap) => cap.admit(self.captured.lock().await.len(), take),
             None => Ok(()),
         }
+    }
+
+    /// Bound the captured projection's serialized size by `limit` bytes.
+    fn with_journal_limit(mut self, limit: Option<u64>) -> Self {
+        self.journal_limit = limit;
+        self
     }
 
     fn with_fan_out_cap(mut self, cap: FanOutCap) -> Self {
@@ -5747,6 +5804,8 @@ impl CapturingSink {
             projection,
             limit: None,
             fan_out: None,
+            journal_limit: None,
+            held_bytes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -5771,7 +5830,7 @@ impl Sink for CapturingSink {
         records: &[Value],
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(take).await?;
+        self.admit(records, take).await?;
         let report = self.inner.write_batch_reported(records).await?;
         self.capture_report(records, take, &report).await?;
         Ok(report)
@@ -5782,7 +5841,7 @@ impl Sink for CapturingSink {
         page: &faucet_core::governance::GovernedPage<'_>,
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let take = self.within_cap(page.len());
-        self.admit(take).await?;
+        self.admit(page.records(), take).await?;
         let report = self.inner.write_governed(page).await?;
         self.capture_report(page.records(), take, &report).await?;
         Ok(report)
@@ -5790,7 +5849,7 @@ impl Sink for CapturingSink {
 
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(take).await?;
+        self.admit(records, take).await?;
         let written = self.inner.write_batch(records).await?;
         self.capture(records, take, written, false).await?;
         Ok(written)
@@ -5802,7 +5861,7 @@ impl Sink for CapturingSink {
         records: &[Value],
     ) -> Result<Vec<faucet_core::RowOutcome>, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(take).await?;
+        self.admit(records, take).await?;
         let outcomes = self.inner.write_batch_partial(records).await?;
         let mut buf = self.captured.lock().await;
         buf.extend(
@@ -5823,7 +5882,7 @@ impl Sink for CapturingSink {
         token: &str,
     ) -> Result<usize, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(take).await?;
+        self.admit(records, take).await?;
         let written = self
             .inner
             .write_batch_idempotent(records, scope, token)
@@ -5839,7 +5898,7 @@ impl Sink for CapturingSink {
         token: &str,
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(take).await?;
+        self.admit(records, take).await?;
         let report = self
             .inner
             .write_batch_idempotent_reported(records, scope, token)
@@ -10433,6 +10492,26 @@ execution:
             crate::config::ExecutionSpec::fan_out_cap(None),
             crate::config::DEFAULT_MAX_FAN_OUT_RECORDS
         );
+    }
+
+    #[tokio::test]
+    async fn a_page_that_would_overflow_the_handoff_journal_is_refused_before_it_is_written() {
+        let projection = Arc::new(Projection::Full);
+        let inner: Box<dyn Sink> = Box::new(CountingSink::new());
+        let sink = CapturingSink::wrap(inner, Arc::new(Mutex::new(Vec::new())), projection)
+            .with_journal_limit(Some(20));
+        let page = vec![json!({"id": 1})];
+        // `{"id":1}` is eight bytes: fits.
+        sink.admit(&page, 1).await.unwrap();
+        let big: Vec<Value> = (0..100).map(|n| json!({"id": n})).collect();
+        let err = sink.admit(&big, 100).await.unwrap_err();
+        assert!(
+            matches!(&err, FaucetError::BudgetExceeded { budget, limit, .. }
+                if budget == "fan-out handoff bytes" && *limit == 20),
+            "{err}"
+        );
+        // The refused page is not counted: a smaller one still fits.
+        sink.admit(&page, 1).await.unwrap();
     }
 
     #[test]
