@@ -2784,7 +2784,7 @@ async fn execute_run(
 /// until it lands, so no peer re-runs it meanwhile). `false` = the store
 /// answered that the run is not this instance's to release; the caller then
 /// writes its fenced terminal result, which is a no-op if it is not ours.
-async fn release_for_peer(state: &ServerState, own: &RunRecord) -> bool {
+pub(crate) async fn release_for_peer(state: &ServerState, own: &RunRecord) -> bool {
     match state.history().release_owned(own).await {
         Ok(true) => {
             tracing::info!(run_id = %own.run_id, "run handed back to the cluster as pending");
