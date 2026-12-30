@@ -2,12 +2,16 @@
 //! that decides *what* to show (formatting, column selection under narrow
 //! widths, status labels) is a pure function with unit tests.
 
+use super::ScrollCmd;
 use super::metrics::{RowStats, TuiModel};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
+use ratatui::widgets::{
+    Block, Borders, Cell, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table,
+    TableState,
+};
 
 /// A column of the invocation table. Order = display order; `min_width` is
 /// the terminal width at which the column is still shown (columns with the
@@ -180,6 +184,49 @@ fn cell_for(col: Column, id: &str, row: &RowStats, now_unix: f64) -> Cell<'stati
     }
 }
 
+/// Scroll position of the invocation table (R204).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewState {
+    /// The highlighted row.
+    pub selected: usize,
+    /// The first row on screen, as ratatui last laid it out.
+    pub offset: usize,
+    /// Rows that fit on screen, as last rendered (paging moves by this).
+    pub visible: usize,
+    /// The user jumped to the end: keep the last row selected as rows arrive.
+    pub follow_end: bool,
+}
+
+/// Apply one scroll command to `state` for a table of `rows` rows with
+/// `visible` rows on screen. The selection is clamped to the table; new rows do
+/// not move it unless the user is following the end. Pure.
+pub fn apply_scroll(
+    mut state: ViewState,
+    cmd: ScrollCmd,
+    rows: usize,
+    visible: usize,
+) -> ViewState {
+    if rows == 0 {
+        return ViewState::default();
+    }
+    let last = rows - 1;
+    let page = visible.max(1);
+    state.follow_end = false;
+    state.selected = match cmd {
+        ScrollCmd::Up => state.selected.saturating_sub(1),
+        ScrollCmd::Down => state.selected.saturating_add(1),
+        ScrollCmd::PageUp => state.selected.saturating_sub(page),
+        ScrollCmd::PageDown => state.selected.saturating_add(page),
+        ScrollCmd::Home => 0,
+        ScrollCmd::End => {
+            state.follow_end = true;
+            last
+        }
+    }
+    .min(last);
+    state
+}
+
 /// Draw one frame: header, invocation table, log pane, footer.
 pub fn draw(
     frame: &mut Frame<'_>,
@@ -188,6 +235,28 @@ pub fn draw(
     elapsed: std::time::Duration,
     logs: &[String],
     cancelling: bool,
+) {
+    draw_with(
+        frame,
+        pipeline,
+        model,
+        elapsed,
+        logs,
+        cancelling,
+        &mut ViewState::default(),
+    );
+}
+
+/// [`draw`] with a scrollable table: `state` is read for the selection and
+/// updated with the layout ratatui chose.
+pub fn draw_with(
+    frame: &mut Frame<'_>,
+    pipeline: &str,
+    model: &TuiModel,
+    elapsed: std::time::Duration,
+    logs: &[String],
+    cancelling: bool,
+    state: &mut ViewState,
 ) {
     let area = frame.area();
     let [header_a, table_a, logs_a, footer_a] = Layout::vertical([
@@ -199,13 +268,18 @@ pub fn draw(
     .areas(area);
 
     frame.render_widget(header(pipeline, model, elapsed, cancelling), header_a);
-    render_table(frame, table_a, model);
+    render_table(frame, table_a, model, state);
     render_logs(frame, logs_a, logs);
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(" q ", Style::default().add_modifier(Modifier::BOLD)),
         Span::raw("cancel (flush at page boundary) · "),
         Span::styled("Ctrl-C ", Style::default().add_modifier(Modifier::BOLD)),
-        Span::raw("cancel"),
+        Span::raw("cancel · "),
+        Span::styled(
+            "↑↓ PgUp PgDn Home End ",
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("scroll"),
     ]))
     .style(Style::default().fg(Color::DarkGray));
     frame.render_widget(footer, footer_a);
@@ -238,7 +312,7 @@ fn header<'a>(
     Paragraph::new(Line::from(spans))
 }
 
-fn render_table(frame: &mut Frame<'_>, area: Rect, model: &TuiModel) {
+fn render_table(frame: &mut Frame<'_>, area: Rect, model: &TuiModel, state: &mut ViewState) {
     let cols = visible_columns(area.width);
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -253,13 +327,59 @@ fn render_table(frame: &mut Frame<'_>, area: Rect, model: &TuiModel) {
                 .collect::<Vec<_>>(),
         )
     });
+    let total = model.rows.len();
+    // The top border and the header take two lines.
+    let visible = area.height.saturating_sub(2) as usize;
+    // Clamp to the current row count; follow the end while asked to.
+    state.selected = if state.follow_end {
+        total.saturating_sub(1)
+    } else {
+        state.selected.min(total.saturating_sub(1))
+    };
+    state.visible = visible;
+    let mut table_state = TableState::default();
+    if total > 0 {
+        table_state.select(Some(state.selected));
+        *table_state.offset_mut() = state.offset.min(total.saturating_sub(1));
+    }
+    let title = if total > visible && visible > 0 {
+        // Where the window will sit after ratatui keeps the selection in view.
+        let offset = window_offset(state.offset, state.selected, visible, total);
+        format!(
+            " invocations · rows {}-{} of {total} ",
+            offset + 1,
+            (offset + visible).min(total)
+        )
+    } else {
+        " invocations ".to_string()
+    };
     let widths: Vec<Constraint> = cols.iter().map(|c| c.constraint()).collect();
-    let table = Table::new(rows, widths).header(header).block(
-        Block::default()
-            .borders(Borders::TOP)
-            .title(" invocations "),
-    );
-    frame.render_widget(table, area);
+    let table = Table::new(rows, widths)
+        .header(header)
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .block(Block::default().borders(Borders::TOP).title(title));
+    frame.render_stateful_widget(table, area, &mut table_state);
+    state.offset = table_state.offset();
+    if total > visible && visible > 0 {
+        let mut bar = ScrollbarState::new(total.saturating_sub(visible)).position(state.offset);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight),
+            area,
+            &mut bar,
+        );
+    }
+}
+
+/// The first visible row once the selection is kept in a window of `visible`
+/// rows that started at `offset`. Pure; mirrors what ratatui does.
+pub fn window_offset(offset: usize, selected: usize, visible: usize, total: usize) -> usize {
+    let mut o = offset.min(total.saturating_sub(1));
+    if selected < o {
+        o = selected;
+    } else if visible > 0 && selected >= o + visible {
+        o = selected + 1 - visible;
+    }
+    o.min(total.saturating_sub(visible))
 }
 
 fn render_logs(frame: &mut Frame<'_>, area: Rect, logs: &[String]) {
@@ -493,5 +613,115 @@ mod tests {
         assert_eq!(row_status(&row).0, "done");
         row.finished = Some(false);
         assert_eq!(row_status(&row).0, "failed");
+    }
+
+    #[test]
+    fn apply_scroll_moves_and_clamps_the_selection() {
+        let s = ViewState::default();
+        let s = apply_scroll(s, ScrollCmd::Down, 30, 5);
+        assert_eq!(s.selected, 1);
+        let s = apply_scroll(s, ScrollCmd::PageDown, 30, 5);
+        assert_eq!(s.selected, 6);
+        let s = apply_scroll(s, ScrollCmd::End, 30, 5);
+        assert_eq!((s.selected, s.follow_end), (29, true));
+        let s = apply_scroll(s, ScrollCmd::Down, 30, 5);
+        assert_eq!(
+            (s.selected, s.follow_end),
+            (29, false),
+            "clamped, no longer following"
+        );
+        let s = apply_scroll(s, ScrollCmd::PageUp, 30, 5);
+        assert_eq!(s.selected, 24);
+        let s = apply_scroll(s, ScrollCmd::Home, 30, 5);
+        assert_eq!(s.selected, 0);
+        let s = apply_scroll(s, ScrollCmd::Up, 30, 5);
+        assert_eq!(s.selected, 0);
+        assert_eq!(apply_scroll(s, ScrollCmd::Down, 0, 5), ViewState::default());
+        // A shrinking table pulls the selection back in range.
+        let s = apply_scroll(
+            ViewState {
+                selected: 29,
+                ..Default::default()
+            },
+            ScrollCmd::Up,
+            10,
+            5,
+        );
+        assert_eq!(s.selected, 9);
+    }
+
+    #[test]
+    fn window_offset_keeps_the_selection_in_view() {
+        assert_eq!(window_offset(0, 0, 5, 30), 0);
+        assert_eq!(window_offset(0, 6, 5, 30), 2);
+        assert_eq!(window_offset(10, 3, 5, 30), 3);
+        assert_eq!(window_offset(0, 29, 5, 30), 25);
+    }
+
+    fn many_rows(n: usize) -> TuiModel {
+        let mut model = TuiModel::default();
+        for i in 1..=n {
+            model.rows.insert(
+                format!("row{i:02}"),
+                RowStats {
+                    source: "rest".into(),
+                    sink: "jsonl".into(),
+                    records_out: i as u64,
+                    ..Default::default()
+                },
+            );
+        }
+        model
+    }
+
+    fn draw_state(model: &TuiModel, state: &mut ViewState, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(100, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                draw_with(
+                    frame,
+                    "p",
+                    model,
+                    std::time::Duration::from_secs(1),
+                    &[],
+                    false,
+                    state,
+                )
+            })
+            .expect("draw");
+        buffer_text(&terminal)
+    }
+
+    /// 30 rows in a short window: the title says which rows show, scrolling
+    /// brings a later row into view, and a scroll bar is drawn (R204).
+    #[test]
+    fn rows_beyond_the_viewport_are_reachable() {
+        let model = many_rows(30);
+        let mut state = ViewState::default();
+        // Table area = height - 8 (header, logs, footer) rows; 2 are chrome.
+        let text = draw_state(&model, &mut state, 15);
+        assert!(text.contains("rows 1-5 of 30"), "{text}");
+        assert!(text.contains("row01") && !text.contains("row07"), "{text}");
+        assert_eq!(state.visible, 5);
+        for _ in 0..6 {
+            state = apply_scroll(state, ScrollCmd::Down, 30, state.visible);
+        }
+        let text = draw_state(&model, &mut state, 15);
+        assert!(text.contains("row07"), "{text}");
+        assert!(text.contains("rows 3-7 of 30"), "{text}");
+        assert!(
+            text.contains('█') || text.contains('║'),
+            "scroll bar: {text}"
+        );
+    }
+
+    #[test]
+    fn a_table_that_fits_has_no_indicator_and_no_scrollbar() {
+        let model = many_rows(2);
+        let mut state = ViewState::default();
+        let text = draw_state(&model, &mut state, 24);
+        assert!(!text.contains(" of 2"), "{text}");
+        assert!(!text.contains('█'), "{text}");
     }
 }

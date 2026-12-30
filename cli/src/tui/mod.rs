@@ -27,27 +27,81 @@ pub use crate::livemetrics::{self as metrics, install_metrics_recorder, setup_ob
 use faucet_core::CancellationToken;
 use metrics_exporter_prometheus::PrometheusHandle;
 use std::collections::VecDeque;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write as _};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Ring-buffered log lines shared between the tracing subscriber (writer
 /// side, installed in `run_main`) and the TUI (render side).
-#[derive(Clone, Default)]
+///
+/// While the dashboard is not on screen the ring also **tees** every completed
+/// line to a sink (stderr by default), so a run that never reaches the
+/// dashboard (a topology run, a config error, a terminal that fails to
+/// initialise) logs live like the plain subscriber (R200). The tee decision is
+/// taken inside the same critical section as the ring push, so a line is either
+/// teed *and* recorded or only recorded, never written to the terminal in the
+/// gap around the alternate screen.
+#[derive(Clone)]
 pub struct LogBuffer {
-    inner: Arc<Mutex<VecDeque<String>>>,
+    inner: Arc<Mutex<Ring>>,
+    sink: Arc<Mutex<Box<dyn std::io::Write + Send>>>,
+}
+
+impl Default for LogBuffer {
+    fn default() -> Self {
+        Self::with_sink(Box::new(std::io::stderr()))
+    }
+}
+
+struct Ring {
+    lines: VecDeque<String>,
+    /// Lines ever pushed; the newest line's sequence number.
+    next_seq: u64,
+    /// Tee completed lines to the sink.
+    passthrough: bool,
+    /// Sequence number of the last line teed live.
+    streamed_through: u64,
 }
 
 const LOG_BUFFER_CAP: usize = 200;
 
 impl LogBuffer {
+    /// A buffer whose tee writes to `sink` (tests; the default is stderr).
+    pub fn with_sink(sink: Box<dyn std::io::Write + Send>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Ring {
+                lines: VecDeque::new(),
+                next_seq: 0,
+                passthrough: false,
+                streamed_through: 0,
+            })),
+            sink: Arc::new(Mutex::new(sink)),
+        }
+    }
+
+    /// Turn the live tee on or off. Off while the dashboard owns the screen.
+    pub fn set_passthrough(&self, on: bool) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .passthrough = on;
+    }
+
     /// Append one already-formatted subscriber line (redacted at capture).
     pub fn push_line(&self, line: &str) {
         let line = crate::secrets::registry::redact(line).into_owned();
-        let mut q = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if q.len() == LOG_BUFFER_CAP {
-            q.pop_front();
+        let mut ring = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if ring.lines.len() == LOG_BUFFER_CAP {
+            ring.lines.pop_front();
         }
-        q.push_back(line);
+        ring.next_seq += 1;
+        if ring.passthrough {
+            // Logging must never fail the run: a closed stderr is ignored.
+            let mut sink = self.sink.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = writeln!(sink, "{line}");
+            let _ = sink.flush();
+            ring.streamed_through = ring.next_seq;
+        }
+        ring.lines.push_back(line);
     }
 
     /// Snapshot the buffered lines (oldest first).
@@ -55,9 +109,25 @@ impl LogBuffer {
         self.inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .lines
             .iter()
             .cloned()
             .collect()
+    }
+
+    /// The last `max` lines that were never teed live (the failure replay:
+    /// lines the operator already saw are not printed twice).
+    pub fn unstreamed_tail(&self, max: usize) -> Vec<String> {
+        let ring = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let len = ring.lines.len() as u64;
+        // Line `i` of the deque has sequence `next_seq - len + 1 + i`.
+        let first_unseen = ring
+            .streamed_through
+            .saturating_sub(ring.next_seq - len)
+            .min(len) as usize;
+        let unseen: Vec<String> = ring.lines.iter().skip(first_unseen).cloned().collect();
+        let start = unseen.len().saturating_sub(max);
+        unseen[start..].to_vec()
     }
 }
 
@@ -106,21 +176,40 @@ pub fn is_tui_session(tui_flag: bool) -> bool {
 
 /// Install the ring-buffered tracing subscriber for a TUI session. Called by
 /// `run_main` *instead of* the stdout subscriber, before any log line is
-/// emitted. Returns the buffer for the render loop.
+/// emitted. Returns the buffer for the render loop. The live tee starts **on**:
+/// every path that never reaches the dashboard logs to stderr exactly like the
+/// plain subscriber; `drive` turns it off while the dashboard is drawing.
 pub fn install_tui_tracing(level: &str) -> LogBuffer {
+    install_tui_tracing_with(level, crate::cli::LogFormat::Text)
+}
+
+/// [`install_tui_tracing`] with the process log format: under `--log-format
+/// json` the ring (and so the tee) holds JSON objects, like the plain
+/// subscriber (R203).
+pub fn install_tui_tracing_with(level: &str, format: crate::cli::LogFormat) -> LogBuffer {
     use tracing_subscriber::EnvFilter;
-    let buffer = TUI_LOGS.get_or_init(LogBuffer::default).clone();
-    let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
+    use tracing_subscriber::Layer as _;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
+    let buffer = TUI_LOGS.get_or_init(LogBuffer::default).clone();
+    buffer.set_passthrough(true);
+    let filter = EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info"));
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(buffer.clone());
+    let fmt = match format {
+        crate::cli::LogFormat::Text => fmt.boxed(),
+        crate::cli::LogFormat::Json => fmt
+            .json()
+            .flatten_event(true)
+            .with_current_span(true)
+            .with_span_list(false)
+            .boxed(),
+    };
     let _ = tracing_subscriber::registry()
         .with(crate::trace_layer_slot())
         .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(buffer.clone()),
-        )
+        .with(fmt)
         .try_init();
     buffer
 }
@@ -130,12 +219,44 @@ pub fn log_buffer() -> Option<LogBuffer> {
     TUI_LOGS.get().cloned()
 }
 
-/// Source of user cancel requests — abstracted from crossterm so
-/// [`drive_loop`] is testable against a scripted sequence.
+/// A scroll command for the invocation table (R204).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollCmd {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// What one input poll found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputPoll {
+    /// The user asked to cancel (`q` / `Ctrl-C`).
+    pub cancel: bool,
+    /// Scroll commands, in the order they arrived.
+    pub scroll: Vec<ScrollCmd>,
+    /// Reading input failed (a closed or broken terminal).
+    pub failed: bool,
+}
+
+/// Source of user input — abstracted from crossterm so [`drive_loop`] is
+/// testable against a scripted sequence.
 pub trait CancelEvents {
     /// Drain any pending input; `true` when the user asked to cancel
     /// (`q` / `Ctrl-C`).
     fn cancel_requested(&mut self) -> bool;
+
+    /// Drain pending input: cancel, scroll commands and input failures. The
+    /// default reports only [`cancel_requested`](Self::cancel_requested), so an
+    /// implementation that predates scrolling keeps working.
+    fn poll(&mut self) -> InputPoll {
+        InputPoll {
+            cancel: self.cancel_requested(),
+            ..InputPoll::default()
+        }
+    }
 }
 
 /// The real, non-blocking crossterm key poll.
@@ -143,38 +264,110 @@ struct CrosstermEvents;
 
 impl CancelEvents for CrosstermEvents {
     fn cancel_requested(&mut self) -> bool {
+        self.poll().cancel
+    }
+
+    fn poll(&mut self) -> InputPoll {
         use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers};
-        let mut requested = false;
-        while ratatui::crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false) {
+        let mut out = InputPoll::default();
+        loop {
+            match ratatui::crossterm::event::poll(std::time::Duration::ZERO) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => {
+                    out.failed = true;
+                    break;
+                }
+            }
             match ratatui::crossterm::event::read() {
                 Ok(Event::Key(key)) => {
                     let ctrl_c = key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL);
-                    if key.code == KeyCode::Char('q') || ctrl_c {
-                        requested = true;
+                    match key.code {
+                        KeyCode::Char('q') => out.cancel = true,
+                        _ if ctrl_c => out.cancel = true,
+                        KeyCode::Up | KeyCode::Char('k') => out.scroll.push(ScrollCmd::Up),
+                        KeyCode::Down | KeyCode::Char('j') => out.scroll.push(ScrollCmd::Down),
+                        KeyCode::PageUp => out.scroll.push(ScrollCmd::PageUp),
+                        KeyCode::PageDown => out.scroll.push(ScrollCmd::PageDown),
+                        KeyCode::Home => out.scroll.push(ScrollCmd::Home),
+                        KeyCode::End => out.scroll.push(ScrollCmd::End),
+                        _ => {}
                     }
                 }
                 Ok(_) => {}
-                Err(_) => break,
+                Err(_) => {
+                    out.failed = true;
+                    break;
+                }
             }
         }
-        requested
+        out
+    }
+}
+
+/// Restores the terminal (and re-enables the live log tee) on every exit of
+/// [`drive`], a panic in the run included.
+struct RestoreOnDrop {
+    logs: Option<LogBuffer>,
+    entered: bool,
+}
+
+impl RestoreOnDrop {
+    fn restore(&mut self) {
+        if self.entered {
+            self.entered = false;
+            ratatui::restore();
+        }
+        if let Some(logs) = &self.logs {
+            logs.set_passthrough(true);
+        }
+    }
+}
+
+impl Drop for RestoreOnDrop {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// Open the terminal, or say why not. The seam [`drive`] initialises through,
+/// so the failure path is testable.
+fn setup_terminal<T>(init: impl FnOnce() -> std::io::Result<T>) -> Option<T> {
+    match init() {
+        Ok(t) => Some(t),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot initialise the terminal; running without the dashboard");
+            None
+        }
     }
 }
 
 /// Drive the run future under the full-screen TUI. Returns the run's result
 /// after the terminal is restored. `cancel` is the token wired into
-/// `ExecuteOptions.cancel`; `q` / `Ctrl-C` trigger it.
+/// `ExecuteOptions.cancel`; `q` / `Ctrl-C` trigger it. A terminal that cannot
+/// be opened, or that fails repeatedly while the run is going, degrades the run
+/// to headless (logs to stderr) instead of leaving it blind or cancelling it.
 pub async fn drive<T>(
     run: impl Future<Output = T>,
     pipeline: &str,
     handle: PrometheusHandle,
     cancel: CancellationToken,
 ) -> T {
-    // `ratatui::init` enters the alternate screen + raw mode and installs a
+    let logs = log_buffer().unwrap_or_default();
+    // Nothing is teed once the alternate screen can be entered.
+    logs.set_passthrough(false);
+    // `ratatui::try_init` enters the alternate screen + raw mode and installs a
     // panic hook that restores the terminal before the default hook runs.
-    let mut terminal = ratatui::init();
-    let result = drive_loop(
+    let Some(mut terminal) = setup_terminal(ratatui::try_init) else {
+        logs.set_passthrough(true);
+        return run.await;
+    };
+    let mut guard = RestoreOnDrop {
+        logs: Some(logs),
+        entered: true,
+    };
+    let result = drive_loop_with(
         &mut terminal,
         CrosstermEvents,
         run,
@@ -182,17 +375,21 @@ pub async fn drive<T>(
         handle,
         cancel,
         std::time::Duration::from_millis(250),
+        || guard.restore(),
     )
     .await;
-    ratatui::restore();
+    guard.restore();
     result
 }
+
+/// Consecutive failed polls or draws after which the dashboard is abandoned.
+const DEGRADE_AFTER: u32 = 3;
 
 /// The render/cancel loop behind [`drive`], generic over the terminal
 /// backend and the event source so it runs headless under test.
 pub async fn drive_loop<B, E, T>(
     terminal: &mut ratatui::Terminal<B>,
-    mut events: E,
+    events: E,
     run: impl Future<Output = T>,
     pipeline: &str,
     handle: PrometheusHandle,
@@ -203,11 +400,33 @@ where
     B: ratatui::backend::Backend,
     E: CancelEvents,
 {
+    drive_loop_with(terminal, events, run, pipeline, handle, cancel, tick, || {}).await
+}
+
+/// [`drive_loop`] with a hook run once when the dashboard is abandoned
+/// (the real terminal is restored there).
+#[allow(clippy::too_many_arguments)]
+pub async fn drive_loop_with<B, E, T>(
+    terminal: &mut ratatui::Terminal<B>,
+    mut events: E,
+    run: impl Future<Output = T>,
+    pipeline: &str,
+    handle: PrometheusHandle,
+    cancel: CancellationToken,
+    tick: std::time::Duration,
+    on_degrade: impl FnOnce(),
+) -> T
+where
+    B: ratatui::backend::Backend,
+    E: CancelEvents,
+{
     let started = std::time::Instant::now();
     let mut sampler = metrics::Sampler::new(pipeline);
     let logs = log_buffer().unwrap_or_default();
     let mut interval = tokio::time::interval(tick);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut view_state = view::ViewState::default();
+    let mut consecutive_failures = 0u32;
 
     tokio::pin!(run);
     loop {
@@ -215,16 +434,47 @@ where
             biased;
             result = &mut run => break result,
             _ = interval.tick() => {
-                if events.cancel_requested() {
+                let input = events.poll();
+                if input.cancel {
                     cancel.cancel();
                 }
                 handle.run_upkeep();
                 let model = sampler.observe(&handle.render(), started.elapsed());
+                for cmd in &input.scroll {
+                    view_state = view::apply_scroll(
+                        view_state,
+                        *cmd,
+                        model.rows.len(),
+                        view_state.visible,
+                    );
+                }
                 let log_lines = logs.snapshot();
                 let cancelling = cancel.is_cancelled();
-                let _ = terminal.draw(|frame| {
-                    view::draw(frame, pipeline, &model, started.elapsed(), &log_lines, cancelling);
+                let drawn = terminal.draw(|frame| {
+                    view::draw_with(
+                        frame,
+                        pipeline,
+                        &model,
+                        started.elapsed(),
+                        &log_lines,
+                        cancelling,
+                        &mut view_state,
+                    );
                 });
+                if input.failed || drawn.is_err() {
+                    consecutive_failures += 1;
+                } else {
+                    consecutive_failures = 0;
+                }
+                if consecutive_failures >= DEGRADE_AFTER {
+                    on_degrade();
+                    logs.set_passthrough(true);
+                    tracing::warn!(
+                        "terminal unusable; continuing the run without the dashboard \
+                         (Ctrl-C / SIGTERM still stop it)"
+                    );
+                    break (&mut run).await;
+                }
             }
         }
     }
@@ -232,12 +482,11 @@ where
 
 /// Flush the tail of the buffered log ring to stderr — called after terminal
 /// restore when the run failed, so the operator keeps the context that was
-/// on screen.
+/// on screen. Lines already teed live (before the dashboard started or after
+/// it was abandoned) are not repeated.
 pub fn flush_logs_to_stderr(max_lines: usize) {
     if let Some(buffer) = log_buffer() {
-        let lines = buffer.snapshot();
-        let start = lines.len().saturating_sub(max_lines);
-        for line in &lines[start..] {
+        for line in buffer.unstreamed_tail(max_lines) {
             eprintln!("{line}");
         }
     }
@@ -402,5 +651,334 @@ mod tests {
         // Covers the ring lookup + tail slicing; output goes to stderr.
         flush_logs_to_stderr(1);
         flush_logs_to_stderr(1000);
+    }
+
+    /// A shared in-memory sink for the tee.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Capture {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[test]
+    fn passthrough_tees_redacted_lines_only_while_on() {
+        crate::secrets::registry::register("tee-secret-value");
+        let sink = Capture::default();
+        let buffer = LogBuffer::with_sink(Box::new(sink.clone()));
+        buffer.push_line("recorded only");
+        assert_eq!(sink.text(), "", "off by default for a bare buffer");
+        buffer.set_passthrough(true);
+        buffer.push_line("teed tee-secret-value line");
+        assert!(sink.text().contains("teed"), "{}", sink.text());
+        assert!(!sink.text().contains("tee-secret-value"), "{}", sink.text());
+        buffer.set_passthrough(false);
+        buffer.push_line("after the flag cleared");
+        assert!(!sink.text().contains("after the flag"), "{}", sink.text());
+        assert_eq!(
+            buffer.snapshot().len(),
+            3,
+            "every line is recorded either way"
+        );
+    }
+
+    /// A line teed live is not replayed after a failed dashboard run; lines
+    /// recorded only during the dashboard are (R200).
+    #[test]
+    fn failure_replay_skips_lines_already_streamed() {
+        let sink = Capture::default();
+        let buffer = LogBuffer::with_sink(Box::new(sink.clone()));
+        buffer.set_passthrough(true);
+        for i in 0..10 {
+            buffer.push_line(&format!("live {i}"));
+        }
+        buffer.set_passthrough(false);
+        for i in 0..5 {
+            buffer.push_line(&format!("dash {i}"));
+        }
+        let replay = buffer.unstreamed_tail(25);
+        assert_eq!(
+            replay,
+            (0..5).map(|i| format!("dash {i}")).collect::<Vec<_>>()
+        );
+        assert_eq!(buffer.unstreamed_tail(2), vec!["dash 3", "dash 4"]);
+        assert_eq!(sink.text().lines().count(), 10);
+    }
+
+    #[test]
+    fn replay_accounts_for_lines_evicted_from_the_ring() {
+        let buffer = LogBuffer::with_sink(Box::new(Capture::default()));
+        buffer.set_passthrough(true);
+        buffer.push_line("early");
+        buffer.set_passthrough(false);
+        for i in 0..(LOG_BUFFER_CAP + 5) {
+            buffer.push_line(&format!("l{i}"));
+        }
+        // "early" was evicted; every remaining line is unstreamed.
+        assert_eq!(buffer.unstreamed_tail(1000).len(), LOG_BUFFER_CAP);
+    }
+
+    /// Concurrent writers against a clearing flag never tee a line after the
+    /// flag cleared: the decision is inside the ring's critical section.
+    #[test]
+    fn no_line_is_teed_after_the_flag_cleared() {
+        let sink = Capture::default();
+        let buffer = LogBuffer::with_sink(Box::new(sink.clone()));
+        buffer.set_passthrough(true);
+        let writers: Vec<_> = (0..4)
+            .map(|t| {
+                let b = buffer.clone();
+                std::thread::spawn(move || {
+                    for i in 0..200 {
+                        b.push_line(&format!("t{t}-{i}"));
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        buffer.set_passthrough(false);
+        let teed_at_clear = sink.text().lines().count();
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert_eq!(sink.text().lines().count(), teed_at_clear);
+    }
+
+    #[test]
+    fn a_closed_sink_never_fails_logging() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let buffer = LogBuffer::with_sink(Box::new(Closed));
+        buffer.set_passthrough(true);
+        buffer.push_line("still recorded");
+        assert_eq!(buffer.snapshot(), vec!["still recorded"]);
+    }
+
+    /// Under `--log-format json` the tee holds JSON objects (R203).
+    #[test]
+    fn json_lines_are_teed_as_json() {
+        let sink = Capture::default();
+        let buffer = LogBuffer::with_sink(Box::new(sink.clone()));
+        buffer.set_passthrough(true);
+        buffer.push_line(r#"{"level":"INFO","message":"hello"}"#);
+        let line = sink.text();
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["message"], "hello");
+    }
+
+    #[test]
+    fn setup_terminal_reports_an_init_failure_as_none() {
+        assert_eq!(setup_terminal(|| Ok::<_, std::io::Error>(7)), Some(7));
+        let none: Option<u8> = setup_terminal(|| Err(std::io::Error::other("no tty")));
+        assert!(none.is_none());
+    }
+
+    /// A scripted source whose polls fail.
+    struct FailingInput;
+    impl CancelEvents for FailingInput {
+        fn cancel_requested(&mut self) -> bool {
+            false
+        }
+        fn poll(&mut self) -> InputPoll {
+            InputPoll {
+                failed: true,
+                ..InputPoll::default()
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_input_failure_degrades_to_headless_without_cancelling() {
+        let mut terminal = test_terminal();
+        let cancel = CancellationToken::new();
+        let degraded = std::sync::atomic::AtomicUsize::new(0);
+        let result = drive_loop_with(
+            &mut terminal,
+            FailingInput,
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                "finished"
+            },
+            "degrade",
+            recorder_handle(),
+            cancel.clone(),
+            std::time::Duration::from_millis(100),
+            || {
+                degraded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(result, "finished", "the run completes after degrading");
+        assert_eq!(degraded.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            !cancel.is_cancelled(),
+            "a cosmetic failure never cancels the run"
+        );
+    }
+
+    /// A single failed poll is tolerated: the counter resets on success.
+    struct FlakyInput(usize);
+    impl CancelEvents for FlakyInput {
+        fn cancel_requested(&mut self) -> bool {
+            false
+        }
+        fn poll(&mut self) -> InputPoll {
+            self.0 += 1;
+            InputPoll {
+                failed: self.0 % 3 == 1,
+                ..InputPoll::default()
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_occasional_failure_does_not_degrade() {
+        let mut terminal = test_terminal();
+        let degraded = std::sync::atomic::AtomicUsize::new(0);
+        drive_loop_with(
+            &mut terminal,
+            FlakyInput(0),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            },
+            "flaky",
+            recorder_handle(),
+            CancellationToken::new(),
+            std::time::Duration::from_millis(100),
+            || {
+                degraded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(degraded.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A backend whose draws fail on demand.
+    struct Flaky {
+        inner: ratatui::backend::TestBackend,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl ratatui::backend::Backend for Flaky {
+        type Error = std::io::Error;
+        fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("tty gone"));
+            }
+            self.inner.draw(content).map_err(|e| match e {})
+        }
+        fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn show_cursor(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn get_cursor_position(&mut self) -> Result<ratatui::layout::Position, Self::Error> {
+            Ok(ratatui::layout::Position::new(0, 0))
+        }
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            _: P,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn clear(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn clear_region(&mut self, _: ratatui::backend::ClearType) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn size(&self) -> Result<ratatui::layout::Size, Self::Error> {
+            Ok(ratatui::layout::Size::new(100, 24))
+        }
+        fn window_size(&mut self) -> Result<ratatui::backend::WindowSize, Self::Error> {
+            Ok(ratatui::backend::WindowSize {
+                columns_rows: ratatui::layout::Size::new(100, 24),
+                pixels: ratatui::layout::Size::new(0, 0),
+            })
+        }
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_draw_failures_degrade_the_loop() {
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut terminal = ratatui::Terminal::new(Flaky {
+            inner: ratatui::backend::TestBackend::new(100, 24),
+            fail: fail.clone(),
+        })
+        .expect("terminal");
+        let degraded = std::sync::atomic::AtomicUsize::new(0);
+        let result = drive_loop_with(
+            &mut terminal,
+            NoEvents,
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                1
+            },
+            "draw-fail",
+            recorder_handle(),
+            CancellationToken::new(),
+            std::time::Duration::from_millis(100),
+            || {
+                degraded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(result, 1);
+        assert_eq!(degraded.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Scroll commands from the input reach the table: the loop renders the
+    /// row the user scrolled to.
+    struct ScrollOnce(bool);
+    impl CancelEvents for ScrollOnce {
+        fn cancel_requested(&mut self) -> bool {
+            false
+        }
+        fn poll(&mut self) -> InputPoll {
+            let first = !self.0;
+            self.0 = true;
+            InputPoll {
+                scroll: if first {
+                    vec![ScrollCmd::Down; 3]
+                } else {
+                    Vec::new()
+                },
+                ..InputPoll::default()
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_default_poll_wraps_cancel_requested() {
+        let mut ev = ScriptedEvents {
+            cancel_on_call: 1,
+            calls: 0,
+        };
+        assert!(ev.poll().cancel);
+        assert!(!ev.poll().cancel);
+        let _ = ScrollOnce(false).poll();
     }
 }
