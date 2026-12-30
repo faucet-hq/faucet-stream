@@ -101,19 +101,48 @@ pub fn diff_dirs(old: &BTreeSet<PathBuf>, new: &BTreeSet<PathBuf>) -> (Vec<PathB
 }
 
 /// The files and directories to watch for `config`: its composition closure.
+#[cfg(test)]
 fn watch_set(config: &Path) -> (std::collections::HashSet<PathBuf>, BTreeSet<PathBuf>) {
+    watch_set_with(config, &[])
+}
+
+/// [`watch_set`] plus `extra` data files (the `--sample` fixture, the env file
+/// beside the config): editing one reruns the sample like editing the config.
+/// The path filter still applies, so a sibling nobody reads stays ignored.
+fn watch_set_with(
+    config: &Path,
+    extra: &[PathBuf],
+) -> (std::collections::HashSet<PathBuf>, BTreeSet<PathBuf>) {
     let mut files = std::collections::HashSet::new();
     let mut dirs = BTreeSet::new();
-    for f in crate::compose::dependencies(config) {
+    let own = crate::compose::dependencies(config);
+    for f in own.iter().chain(extra) {
         let dir = f
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         dirs.insert(dir);
-        files.insert(norm_path(&f));
+        files.insert(norm_path(f));
     }
     (files, dirs)
+}
+
+/// The non-composition files a rerun reads: the offline sample fixture and the
+/// `.env` beside the config (watched even before it exists, so creating it
+/// reruns).
+fn data_files(args: &DevArgs) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(sample) = &args.sample {
+        out.push(sample.clone());
+    }
+    let dir = args
+        .config
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    out.push(dir.join(".env"));
+    out
 }
 
 /// The one-shot / non-interactive ending: a sample run that errored is a
@@ -279,7 +308,7 @@ async fn watch_loop(args: DevArgs, sample: Vec<Value>, prev: &mut Vec<Value>) ->
     // Watch the directories of the config and of every file its composition
     // reads (nested `extends:` / `!include`), recomputed after each reload so
     // a newly added fragment is watched too.
-    let (files, mut dirs) = watch_set(&args.config);
+    let (files, mut dirs) = watch_set_with(&args.config, &data_files(&args));
     let watched = std::sync::Arc::new(std::sync::RwLock::new(files));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -334,7 +363,7 @@ async fn watch_loop(args: DevArgs, sample: Vec<Value>, prev: &mut Vec<Value>) ->
                     Err(e) => println!("  ⚠ reload failed: {e}"),
                 }
                 // The composition may have gained or lost fragments.
-                let (files, new_dirs) = watch_set(&args.config);
+                let (files, new_dirs) = watch_set_with(&args.config, &data_files(&args));
                 if let Ok(mut w) = watched.write() {
                     *w = files;
                 }

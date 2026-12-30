@@ -1213,10 +1213,16 @@ mod tests {
                 continue;
             }
             let from = i.saturating_sub(100);
+            // The nearest marker above the print, with no other match arm
+            // between them: a marker in an earlier arm must not excuse a print
+            // in a JSON arm further down.
+            let marker = (from..=i)
+                .rev()
+                .find(|&j| lines[j].contains("// text-mode only"));
             assert!(
-                lines[from..=i]
-                    .iter()
-                    .any(|l| l.contains("// text-mode only")),
+                marker.is_some_and(|m| lines[m..=i].iter().all(|l| {
+                    !(l.contains("RunOutput::Json =>") || l.trim_end().ends_with("Json => {}"))
+                })),
                 "line {}: `{}` is not in a `// text-mode only` block",
                 i + 1,
                 t

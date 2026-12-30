@@ -289,9 +289,20 @@ pub async fn analyze(store: &dyn RunHistory, inputs: ImpactInputs<'_>) -> CliRes
 
     // 1. The row's sink dataset: the edge this (pipeline, row) last recorded,
     // found among the per-writer entries of the edges.
-    let (edges, own) = locate_own_edge(store, inputs.pipeline, &node.id, depth)
+    let Located {
+        edges,
+        skipped,
+        own,
+    } = locate_own_edge(store, inputs.pipeline, &node.id, depth)
         .await
         .map_err(read)?;
+    if skipped > 0 {
+        notes.push(format!(
+            "{skipped} lineage edge(s) around this dataset could not be read and are left out of \
+             the walk, so datasets downstream of them may be missing; the severity is at least \
+             unknown"
+        ));
+    }
     let Some(own) = own else {
         notes.push(format!(
             "row '{}' of pipeline '{}' has no recorded run in the catalog — no lineage to walk; \
@@ -307,7 +318,11 @@ pub async fn analyze(store: &dyn RunHistory, inputs: ImpactInputs<'_>) -> CliRes
                 None => PlannedFrom::Unknown,
             },
             delta: SchemaDelta::default(),
-            severity: Severity::None,
+            severity: if skipped > 0 {
+                Severity::Unknown
+            } else {
+                Severity::None
+            },
             affected: Vec::new(),
             owners: Vec::new(),
             notes,
@@ -487,11 +502,14 @@ pub async fn analyze(store: &dyn RunHistory, inputs: ImpactInputs<'_>) -> CliRes
         a.contract = first_hit;
     }
 
-    let severity = affected
+    let mut severity = affected
         .iter()
         .map(|a| a.severity)
         .max()
         .unwrap_or(Severity::None);
+    if skipped > 0 {
+        severity = severity.max(Severity::Unknown);
+    }
     let mut owners: Vec<String> = affected
         .iter()
         .flat_map(|a| a.owners.iter().cloned())
@@ -822,19 +840,33 @@ struct OwnEdge {
     evicted: bool,
 }
 
+/// Where the row's own edge was found and the slice to walk from its sink.
+struct Located {
+    /// The edges around the row's own sink, `depth` hops each way.
+    edges: Vec<CatalogLineageEdge>,
+    /// Edges of that slice that could not be read (counted, never silently
+    /// dropped: a missing edge may hide a downstream dataset).
+    skipped: usize,
+    own: Option<OwnEdge>,
+}
+
 /// Find `(pipeline, row)`'s edge and the edges to walk from it. The sink
 /// dataset is looked up through the datasets the pipeline last wrote and only
 /// the edges around it are read (a frontier read, memory bounded by the walked
 /// slice); a row whose sink cannot be found that way falls back to one bounded
-/// scan of every edge.
+/// scan of every edge. The slice that is walked is always re-read rooted at the
+/// row's own sink: the candidate that located the edge may be another sink of
+/// the pipeline, whose slice stops short of the row's downstream chain (R-ops
+/// M2). An evicted writer is attributed only to an edge into a dataset this
+/// pipeline wrote (M4).
 async fn locate_own_edge(
     store: &dyn RunHistory,
     pipeline: &str,
     row: &str,
     depth: u32,
-) -> Result<(Vec<CatalogLineageEdge>, Option<OwnEdge>), crate::serve::history::HistoryError> {
+) -> Result<Located, crate::serve::history::HistoryError> {
     use crate::serve::history::catalog::CatalogListFilter;
-    let candidates: Vec<String> = store
+    let sinks: Vec<String> = store
         .catalog_list_datasets(&CatalogListFilter {
             limit: 1000,
             ..Default::default()
@@ -843,23 +875,51 @@ async fn locate_own_edge(
         .datasets
         .into_iter()
         .filter(|d| d.pipeline == pipeline && d.roles.iter().any(|r| r == "sink"))
-        .take(20)
         .map(|d| d.id)
         .collect();
-    for id in candidates {
-        let edges = store.catalog_lineage_full(Some(&id), depth).await?.edges;
-        if let Some(own) = own_edge_in(&edges, pipeline, row) {
-            return Ok((edges, Some(own)));
+    let known: HashSet<String> = sinks.iter().cloned().collect();
+    for id in sinks.iter().take(20) {
+        let report = store.catalog_lineage_full(Some(id), depth).await?;
+        if let Some(own) = own_edge_in_known(&report.edges, pipeline, row, Some(&known)) {
+            let report = if own.edge.dst_id == *id {
+                report
+            } else {
+                store
+                    .catalog_lineage_full(Some(&own.edge.dst_id), depth)
+                    .await?
+            };
+            return Ok(Located {
+                edges: report.edges,
+                skipped: report.skipped,
+                own: Some(own),
+            });
         }
     }
-    let edges = store.catalog_lineage_full(None, depth).await?.edges;
-    let own = own_edge_in(&edges, pipeline, row);
-    Ok((edges, own))
+    let report = store.catalog_lineage_full(None, depth).await?;
+    let own = own_edge_in_known(&report.edges, pipeline, row, Some(&known));
+    Ok(Located {
+        edges: report.edges,
+        skipped: report.skipped,
+        own,
+    })
 }
 
 /// The row's own edge among `edges`: its writer entry, else (when its entry may
 /// have been evicted) an opaque virtual edge.
+#[cfg(test)]
 fn own_edge_in(edges: &[CatalogLineageEdge], pipeline: &str, row: &str) -> Option<OwnEdge> {
+    own_edge_in_known(edges, pipeline, row, None)
+}
+
+/// [`own_edge_in`] limited, for the eviction fallback, to edges into
+/// `known_sinks` (the datasets the pipeline is recorded as having written);
+/// `None` = no limit.
+fn own_edge_in_known(
+    edges: &[CatalogLineageEdge],
+    pipeline: &str,
+    row: &str,
+    known_sinks: Option<&HashSet<String>>,
+) -> Option<OwnEdge> {
     let virtual_edge = |e: &CatalogLineageEdge, w: &crate::serve::history::catalog::EdgeWriter| {
         let mut edge = e.clone();
         edge.pipeline = w.pipeline.clone();
@@ -884,7 +944,9 @@ fn own_edge_in(edges: &[CatalogLineageEdge], pipeline: &str, row: &str) -> Optio
     }
     edges
         .iter()
-        .find(|e| e.may_have_evicted(pipeline, row))
+        .find(|e| {
+            e.may_have_evicted(pipeline, row) && known_sinks.is_none_or(|k| k.contains(&e.dst_id))
+        })
         .map(|e| OwnEdge {
             edge: CatalogLineageEdge {
                 pipeline: pipeline.to_string(),
@@ -2078,5 +2140,166 @@ mod tests {
         );
         let t = out.iter().find(|d| d.id == "t").unwrap();
         assert!(t.writers.iter().any(|w| w.pipeline.is_empty() && w.opaque));
+    }
+
+    /// M4: an overflowed edge into a dataset the pipeline never wrote does not
+    /// claim a row that has no recorded run; an edge into one it did write does.
+    #[test]
+    fn an_overflowed_edge_is_attributed_only_to_a_pipeline_that_wrote_its_sink() {
+        let mut other = plain_edge("a", "t", "pa", Some(json!({"m": ["x"]})));
+        other.evicted_overflow = true;
+        let mine: HashSet<String> = ["somewhere-else".to_string()].into();
+        assert!(
+            own_edge_in_known(std::slice::from_ref(&other), "ghost", "row-0", Some(&mine))
+                .is_none(),
+            "a row that never ran is 'no recorded run', not an unrelated edge's eviction"
+        );
+        let wrote: HashSet<String> = ["t".to_string()].into();
+        let own = own_edge_in_known(std::slice::from_ref(&other), "ghost", "row-0", Some(&wrote))
+            .expect("it wrote t, so its entry may have been evicted from it");
+        assert!(own.evicted);
+    }
+
+    /// M2: the row's own sink is not the first candidate; the downstream walk
+    /// still reaches the full depth from the row's own sink, not from the
+    /// candidate that located it.
+    #[tokio::test]
+    async fn the_walk_is_rooted_at_the_rows_own_sink() {
+        let store = MemoryHistory::new(std::time::Duration::from_secs(60));
+        let cols = || schema(&[("id", "integer"), ("email", "string")]);
+        let lineage = || Some(json!({ "fields": { "id": ["id"], "email": ["email"] } }));
+        // x -> z -> w -> v, written by other pipelines first.
+        for (pipeline, src, dst) in [
+            ("b", "file:///x.jsonl", "file:///z.jsonl"),
+            ("c", "file:///z.jsonl", "file:///w.jsonl"),
+            ("d", "file:///w.jsonl", "file:///v.jsonl"),
+        ] {
+            store
+                .catalog_record(&update(
+                    pipeline,
+                    "row-0",
+                    src,
+                    cols(),
+                    dst,
+                    cols(),
+                    lineage(),
+                ))
+                .await
+                .unwrap();
+        }
+        // Pipeline a: row-0 writes x, row-1 (recorded last, so tried first)
+        // writes y from the same source.
+        store
+            .catalog_record(&update(
+                "a",
+                "row-0",
+                "file:///s.csv",
+                cols(),
+                "file:///x.jsonl",
+                cols(),
+                lineage(),
+            ))
+            .await
+            .unwrap();
+        store
+            .catalog_record(&update(
+                "a",
+                "row-1",
+                "file:///s.csv",
+                cols(),
+                "file:///y.jsonl",
+                cols(),
+                lineage(),
+            ))
+            .await
+            .unwrap();
+        let n = node("");
+        let planned = schema(&[("id", "integer")]);
+        let r = analyze(
+            &store,
+            ImpactInputs {
+                pipeline: "a",
+                node: &n,
+                planned_schema: Some(&planned),
+                depth: 2,
+            },
+        )
+        .await
+        .unwrap();
+        let uris: Vec<&str> = r.affected.iter().map(|d| d.uri.as_str()).collect();
+        assert!(uris.contains(&"file:///x.jsonl"), "{uris:?}");
+        assert!(uris.contains(&"file:///z.jsonl"), "{uris:?}");
+        assert!(
+            uris.contains(&"file:///w.jsonl"),
+            "two hops downstream of the row's own sink: {uris:?}"
+        );
+        assert!(
+            !uris.contains(&"file:///v.jsonl"),
+            "depth 2 stops at w: {uris:?}"
+        );
+        assert_eq!(r.severity, Severity::Breaking, "{r:?}");
+    }
+
+    /// R554: after a run that sampled only empty objects the sink's recorded
+    /// schema is empty, so a normal plan sees every column as new; once a later
+    /// normal run is recorded, the latest schema is what the analysis compares
+    /// against and the earlier empty run leaves no phantom change.
+    #[tokio::test]
+    async fn an_empty_object_run_is_followed_by_the_latest_schema() {
+        let store = seed().await;
+        let full = || {
+            schema(&[
+                ("id", "integer"),
+                ("email", "string"),
+                ("amount", "integer"),
+            ])
+        };
+        let empty = crate::catalog::model::schema_from_samples(&[json!({}), json!({})]).unwrap();
+        store
+            .catalog_record(&update(
+                "a",
+                "row-0",
+                "file:///in.csv",
+                full(),
+                "file:///a.jsonl",
+                empty,
+                Some(json!({ "fields": {} })),
+            ))
+            .await
+            .unwrap();
+        let n = node("");
+        let planned = full();
+        let inputs = || ImpactInputs {
+            pipeline: "a",
+            node: &n,
+            planned_schema: Some(&planned),
+            depth: 5,
+        };
+        let after_empty = analyze(&store, inputs()).await.unwrap();
+        let mut added = after_empty.delta.added.clone();
+        added.sort();
+        assert_eq!(
+            added,
+            vec!["amount", "email", "id"],
+            "every column is new against the empty recorded schema: {after_empty:?}"
+        );
+        store
+            .catalog_record(&update(
+                "a",
+                "row-0",
+                "file:///in.csv",
+                full(),
+                "file:///a.jsonl",
+                full(),
+                Some(
+                    json!({ "fields": { "id": ["id"], "email": ["email"], "amount": ["amount"] } }),
+                ),
+            ))
+            .await
+            .unwrap();
+        let after_normal = analyze(&store, inputs()).await.unwrap();
+        assert!(after_normal.delta.added.is_empty(), "{after_normal:?}");
+        assert!(after_normal.delta.removed.is_empty(), "{after_normal:?}");
+        assert_eq!(after_normal.severity, Severity::None, "{after_normal:?}");
     }
 }

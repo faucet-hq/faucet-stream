@@ -53,13 +53,11 @@ impl Default for LogBuffer {
 }
 
 struct Ring {
-    lines: VecDeque<String>,
-    /// Lines ever pushed; the newest line's sequence number.
-    next_seq: u64,
+    /// Each line with whether it was teed live (an alternate-screen line the
+    /// operator never saw is `false`, wherever later lines were teed).
+    lines: VecDeque<(String, bool)>,
     /// Tee completed lines to the sink.
     passthrough: bool,
-    /// Sequence number of the last line teed live.
-    streamed_through: u64,
 }
 
 const LOG_BUFFER_CAP: usize = 200;
@@ -70,9 +68,7 @@ impl LogBuffer {
         Self {
             inner: Arc::new(Mutex::new(Ring {
                 lines: VecDeque::new(),
-                next_seq: 0,
                 passthrough: false,
-                streamed_through: 0,
             })),
             sink: Arc::new(Mutex::new(sink)),
         }
@@ -93,15 +89,14 @@ impl LogBuffer {
         if ring.lines.len() == LOG_BUFFER_CAP {
             ring.lines.pop_front();
         }
-        ring.next_seq += 1;
-        if ring.passthrough {
+        let streamed = ring.passthrough;
+        if streamed {
             // Logging must never fail the run: a closed stderr is ignored.
             let mut sink = self.sink.lock().unwrap_or_else(|p| p.into_inner());
             let _ = writeln!(sink, "{line}");
             let _ = sink.flush();
-            ring.streamed_through = ring.next_seq;
         }
-        ring.lines.push_back(line);
+        ring.lines.push_back((line, streamed));
     }
 
     /// Snapshot the buffered lines (oldest first).
@@ -111,7 +106,7 @@ impl LogBuffer {
             .unwrap_or_else(|p| p.into_inner())
             .lines
             .iter()
-            .cloned()
+            .map(|(line, _)| line.clone())
             .collect()
     }
 
@@ -119,13 +114,12 @@ impl LogBuffer {
     /// lines the operator already saw are not printed twice).
     pub fn unstreamed_tail(&self, max: usize) -> Vec<String> {
         let ring = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let len = ring.lines.len() as u64;
-        // Line `i` of the deque has sequence `next_seq - len + 1 + i`.
-        let first_unseen = ring
-            .streamed_through
-            .saturating_sub(ring.next_seq - len)
-            .min(len) as usize;
-        let unseen: Vec<String> = ring.lines.iter().skip(first_unseen).cloned().collect();
+        let unseen: Vec<String> = ring
+            .lines
+            .iter()
+            .filter(|(_, streamed)| !streamed)
+            .map(|(line, _)| line.clone())
+            .collect();
         let start = unseen.len().saturating_sub(max);
         unseen[start..].to_vec()
     }
@@ -333,10 +327,19 @@ impl Drop for RestoreOnDrop {
 
 /// Open the terminal, or say why not. The seam [`drive`] initialises through,
 /// so the failure path is testable.
-fn setup_terminal<T>(init: impl FnOnce() -> std::io::Result<T>) -> Option<T> {
+///
+/// `ratatui::try_init` enables raw mode before it enters the alternate screen,
+/// so a failure part-way leaves the tty in raw mode (Ctrl-C no longer raises
+/// SIGINT, log lines stair-step, the shell stays raw): `restore` always runs on
+/// that path.
+fn setup_terminal<T>(
+    init: impl FnOnce() -> std::io::Result<T>,
+    restore: impl FnOnce(),
+) -> Option<T> {
     match init() {
         Ok(t) => Some(t),
         Err(e) => {
+            restore();
             tracing::warn!(error = %e, "cannot initialise the terminal; running without the dashboard");
             None
         }
@@ -359,7 +362,7 @@ pub async fn drive<T>(
     logs.set_passthrough(false);
     // `ratatui::try_init` enters the alternate screen + raw mode and installs a
     // panic hook that restores the terminal before the default hook runs.
-    let Some(mut terminal) = setup_terminal(ratatui::try_init) else {
+    let Some(mut terminal) = setup_terminal(ratatui::try_init, ratatui::restore) else {
         logs.set_passthrough(true);
         return run.await;
     };
@@ -785,9 +788,47 @@ mod tests {
 
     #[test]
     fn setup_terminal_reports_an_init_failure_as_none() {
-        assert_eq!(setup_terminal(|| Ok::<_, std::io::Error>(7)), Some(7));
-        let none: Option<u8> = setup_terminal(|| Err(std::io::Error::other("no tty")));
+        assert_eq!(
+            setup_terminal(|| Ok::<_, std::io::Error>(7), || {}),
+            Some(7)
+        );
+        let none: Option<u8> = setup_terminal(|| Err(std::io::Error::other("no tty")), || {});
         assert!(none.is_none());
+    }
+
+    /// A failed init (raw mode already on, alternate screen refused) restores
+    /// the terminal; a successful one does not.
+    #[test]
+    fn a_failed_terminal_init_restores_the_terminal() {
+        let restored = std::cell::Cell::new(0);
+        let none: Option<u8> = setup_terminal(
+            || Err(std::io::Error::other("alternate screen refused")),
+            || restored.set(restored.get() + 1),
+        );
+        assert!(none.is_none());
+        assert_eq!(restored.get(), 1);
+        let some = setup_terminal(|| Ok::<_, std::io::Error>(1), || restored.set(99));
+        assert_eq!(some, Some(1));
+        assert_eq!(restored.get(), 1, "no restore after a good init");
+    }
+
+    /// The marker is per line: a dashboard-period line before a teed one is
+    /// still replayed after a failure (the degrade teed a later line).
+    #[test]
+    fn failure_replay_keeps_dashboard_lines_recorded_before_a_teed_line() {
+        let sink = Capture::default();
+        let buffer = LogBuffer::with_sink(Box::new(sink.clone()));
+        buffer.push_line("dash 1");
+        buffer.push_line("dash 2");
+        buffer.set_passthrough(true);
+        buffer.push_line("teed after the degrade");
+        buffer.set_passthrough(false);
+        buffer.push_line("dash 3");
+        assert_eq!(
+            buffer.unstreamed_tail(25),
+            vec!["dash 1", "dash 2", "dash 3"]
+        );
+        assert_eq!(sink.text().lines().count(), 1);
     }
 
     /// A scripted source whose polls fail.

@@ -223,3 +223,45 @@ fn a_failed_one_shot_sample_is_a_failure_exit() {
     let err = finish_one_shot(&Some("quality check aborted".into())).unwrap_err();
     assert!(matches!(err, CliError::PipelineHadFailures { count: 1 }));
 }
+
+/// R-ops L4: the `--sample` fixture and the `.env` beside the config retrigger
+/// a rerun; an unrelated sibling still does not.
+#[test]
+fn the_sample_fixture_and_the_env_file_are_watched() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("faucet.yaml");
+    std::fs::write(&cfg, "version: 1\n").unwrap();
+    let sample = dir.path().join("in.jsonl");
+    std::fs::write(&sample, "{}\n").unwrap();
+    let sibling = dir.path().join("notes.txt");
+    std::fs::write(&sibling, "x").unwrap();
+    let args = DevArgs {
+        config: cfg.clone(),
+        row: None,
+        sample: Some(sample.clone()),
+        live: false,
+        limit: 10,
+        once: false,
+        debounce_ms: 300,
+        profile: None,
+    };
+    let extra = data_files(&args);
+    assert_eq!(extra, vec![sample.clone(), dir.path().join(".env")]);
+    let (files, dirs) = watch_set_with(&cfg, &extra);
+    assert!(touches_watched(&[sample], &files), "the sample reruns");
+    // The env file is watched before it exists: creating it reruns.
+    assert!(touches_watched(&[dir.path().join(".env")], &files));
+    assert!(touches_watched(&[cfg], &files));
+    assert!(
+        !touches_watched(&[sibling], &files),
+        "a sibling nobody reads"
+    );
+    assert_eq!(dirs.len(), 1);
+    // Without a sample only the env file is added.
+    let live = DevArgs {
+        sample: None,
+        live: true,
+        ..args
+    };
+    assert_eq!(data_files(&live), vec![dir.path().join(".env")]);
+}

@@ -1049,6 +1049,21 @@ fn enforce_writer_budget(edge: &mut CatalogLineageEdge, pipeline: &str, row: &st
         }
         crate::serve::metrics::record_edge_writers_evicted("budget", 1);
     }
+    // One writer left can still be over budget: its facet is stored twice (the
+    // entry and the edge's top-level latest-writer copy), so a facet between
+    // half the budget and the budget passes the check above and not this one.
+    if writers_bytes(edge) > EDGE_WRITERS_BUDGET_BYTES
+        && let Some(w) = edge
+            .writers
+            .iter_mut()
+            .find(|w| w.pipeline == pipeline && w.row == row)
+        && w.column_lineage.is_some()
+    {
+        w.column_lineage = None;
+        w.facet_oversize = true;
+        edge.column_lineage = None;
+        crate::serve::metrics::record_edge_writers_evicted("oversize", 1);
+    }
 }
 
 /// Filter, order (`last_seen DESC, id DESC`), and keyset-paginate the dataset
@@ -1547,6 +1562,23 @@ mod tests {
             "the top-level copy goes opaque too"
         );
         assert!(serde_json::to_vec(&e).unwrap().len() < EDGE_WRITERS_BUDGET_BYTES);
+    }
+
+    /// A lone writer whose facet fits the budget once but not twice (the entry
+    /// and the edge's latest-writer copy) is still brought inside it.
+    #[test]
+    fn a_lone_facet_counted_twice_is_kept_inside_the_budget() {
+        let facet = big_facet(4_000);
+        let once = serde_json::to_vec(&facet).unwrap().len();
+        assert!(
+            once < EDGE_WRITERS_BUDGET_BYTES && once * 2 > EDGE_WRITERS_BUDGET_BYTES,
+            "fixture sits between half the budget and the budget: {once}"
+        );
+        let e = fold(None, &update_by("solo", "r", "s1", Some(facet)));
+        assert!(e.writers[0].facet_oversize);
+        assert!(e.writers[0].column_lineage.is_none());
+        assert!(e.column_lineage.is_none());
+        assert!(writers_bytes(&e) <= EDGE_WRITERS_BUDGET_BYTES);
     }
 
     /// More than the name cap evicted: any writer may have been (R3-4).
