@@ -146,6 +146,7 @@ pub fn project_to_schema(
     let mut columns = Vec::with_capacity(table_schema.fields().len());
     for field in table_schema.fields() {
         let exact = schema.index_of(field.name()).ok();
+        let mut ambiguous: Option<String> = None;
         let idx = exact.or_else(|| {
             let hits: Vec<usize> = schema
                 .fields()
@@ -154,8 +155,23 @@ pub fn project_to_schema(
                 .filter(|(_, f)| f.name().eq_ignore_ascii_case(field.name()))
                 .map(|(i, _)| i)
                 .collect();
+            if hits.len() > 1 {
+                ambiguous = Some(
+                    hits.iter()
+                        .map(|i| format!("`{}`", schema.field(*i).name()))
+                        .collect::<Vec<_>>()
+                        .join(" and "),
+                );
+            }
             (hits.len() == 1).then(|| hits[0])
         });
+        if let Some(names) = ambiguous {
+            return Err(FaucetError::Sink(format!(
+                "delta: batch columns {names} both match table column `{}` only by case; \
+                 rename one so the target is unambiguous",
+                field.name()
+            )));
+        }
         match idx {
             Some(i) => {
                 used[i] = true;
@@ -192,6 +208,32 @@ pub fn project_to_schema(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn two_columns_matching_one_field_only_by_case_fail_naming_both() {
+        use deltalake::arrow::array::{Int64Array, RecordBatch};
+        use deltalake::arrow::datatypes::{DataType, Field, Schema};
+        use std::sync::Arc;
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("ID", DataType::Int64, true),
+                Field::new("Id", DataType::Int64, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![2])),
+            ],
+        )
+        .unwrap();
+        let table = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let err = super::project_to_schema(&batch, &table, &mut Default::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`ID`") && err.contains("`Id`") && err.contains("`id`"),
+            "{err}"
+        );
+    }
     #[test]
     fn bridge_errors_are_typed_by_side() {
         assert!(matches!(
