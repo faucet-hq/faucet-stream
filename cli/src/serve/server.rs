@@ -2959,4 +2959,91 @@ mod tests {
             );
         }
     }
+
+    /// A run that outlives the flush grace does not hold shutdown up, and the
+    /// terminal result still queued is written before it ends.
+    #[tokio::test]
+    async fn shutdown_gives_up_on_a_stuck_run_and_writes_the_queued_result() {
+        let (state, double) = stalling_state(true);
+        let stuck = CancellationToken::new();
+        state.registry().register("stuck".into(), stuck.clone());
+        state.registry().mark_running_unqueued();
+        queue_run_finalize(&state, "done");
+        let started = std::time::Instant::now();
+        finish_shutdown(
+            &state,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(state.registry().in_flight(), 1, "the stuck run is left");
+        assert_eq!(double.finalizes.load(Ordering::SeqCst), 1, "result written");
+    }
+
+    /// An inline operation still running past its grace is noted durably for
+    /// the next start, which reports it; one that finishes in time is not.
+    #[tokio::test]
+    async fn an_abandoned_inline_operation_is_noted_for_the_next_start() {
+        let state = crate::serve::test_support::test_state();
+        let guard = state.registry().begin_inline();
+        finish_shutdown(
+            &state,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
+        let noted = state
+            .history()
+            .meta_get(crate::serve::metrics::INLINE_ABANDONED_KEY)
+            .await
+            .unwrap()
+            .expect("the abandonment is recorded");
+        assert!(noted.parse::<i64>().unwrap() > 0, "{noted}");
+        assert_eq!(state.registry().inline_ops(), 1);
+        drop(guard);
+        report_abandoned_inline(&state).await;
+
+        let clean = crate::serve::test_support::test_state();
+        finish_shutdown(
+            &clean,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            None,
+        )
+        .await;
+        assert!(
+            clean
+                .history()
+                .meta_get(crate::serve::metrics::INLINE_ABANDONED_KEY)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A clustered shutdown waits for the claim loop it aborted and releases
+    /// nothing when no claim is held.
+    #[tokio::test]
+    async fn a_clustered_shutdown_waits_for_the_claim_loop() {
+        let (state, _double) = stalling_state(true);
+        let loop_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let started = std::time::Instant::now();
+        finish_shutdown(
+            &state,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+            Some(loop_task),
+        )
+        .await;
+        assert!(started.elapsed() >= Duration::from_millis(40));
+    }
 }
