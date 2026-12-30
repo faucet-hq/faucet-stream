@@ -262,42 +262,62 @@ impl CancelEvents for CrosstermEvents {
     }
 
     fn poll(&mut self) -> InputPoll {
-        use ratatui::crossterm::event::{Event, KeyCode, KeyModifiers};
-        let mut out = InputPoll::default();
-        loop {
-            match ratatui::crossterm::event::poll(std::time::Duration::ZERO) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(_) => {
-                    out.failed = true;
-                    break;
-                }
-            }
-            match ratatui::crossterm::event::read() {
-                Ok(Event::Key(key)) => {
-                    let ctrl_c = key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL);
-                    match key.code {
-                        KeyCode::Char('q') => out.cancel = true,
-                        _ if ctrl_c => out.cancel = true,
-                        KeyCode::Up | KeyCode::Char('k') => out.scroll.push(ScrollCmd::Up),
-                        KeyCode::Down | KeyCode::Char('j') => out.scroll.push(ScrollCmd::Down),
-                        KeyCode::PageUp => out.scroll.push(ScrollCmd::PageUp),
-                        KeyCode::PageDown => out.scroll.push(ScrollCmd::PageDown),
-                        KeyCode::Home => out.scroll.push(ScrollCmd::Home),
-                        KeyCode::End => out.scroll.push(ScrollCmd::End),
-                        _ => {}
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    out.failed = true;
-                    break;
-                }
+        drain_input(
+            || ratatui::crossterm::event::poll(std::time::Duration::ZERO),
+            ratatui::crossterm::event::read,
+        )
+    }
+}
+
+/// Fold one key press into `out`: `q` / `Ctrl-C` cancel, the arrow / vi / page
+/// keys scroll, anything else is ignored.
+fn apply_key(
+    out: &mut InputPoll,
+    code: ratatui::crossterm::event::KeyCode,
+    modifiers: ratatui::crossterm::event::KeyModifiers,
+) {
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+    let ctrl_c = code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL);
+    match code {
+        KeyCode::Char('q') => out.cancel = true,
+        _ if ctrl_c => out.cancel = true,
+        KeyCode::Up | KeyCode::Char('k') => out.scroll.push(ScrollCmd::Up),
+        KeyCode::Down | KeyCode::Char('j') => out.scroll.push(ScrollCmd::Down),
+        KeyCode::PageUp => out.scroll.push(ScrollCmd::PageUp),
+        KeyCode::PageDown => out.scroll.push(ScrollCmd::PageDown),
+        KeyCode::Home => out.scroll.push(ScrollCmd::Home),
+        KeyCode::End => out.scroll.push(ScrollCmd::End),
+        _ => {}
+    }
+}
+
+/// Drain every pending terminal event through `has_event` / `read` (the
+/// crossterm calls, or a script under test).
+fn drain_input(
+    mut has_event: impl FnMut() -> std::io::Result<bool>,
+    mut read: impl FnMut() -> std::io::Result<ratatui::crossterm::event::Event>,
+) -> InputPoll {
+    use ratatui::crossterm::event::Event;
+    let mut out = InputPoll::default();
+    loop {
+        match has_event() {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => {
+                out.failed = true;
+                break;
             }
         }
-        out
+        match read() {
+            Ok(Event::Key(key)) => apply_key(&mut out, key.code, key.modifiers),
+            Ok(_) => {}
+            Err(_) => {
+                out.failed = true;
+                break;
+            }
+        }
     }
+    out
 }
 
 /// Restores the terminal (and re-enables the live log tee) on every exit of
@@ -309,9 +329,13 @@ struct RestoreOnDrop {
 
 impl RestoreOnDrop {
     fn restore(&mut self) {
+        self.restore_with(ratatui::restore);
+    }
+
+    fn restore_with(&mut self, leave: impl FnOnce()) {
         if self.entered {
             self.entered = false;
-            ratatui::restore();
+            leave();
         }
         if let Some(logs) = &self.logs {
             logs.set_passthrough(true);
@@ -1021,5 +1045,161 @@ mod tests {
         assert!(ev.poll().cancel);
         assert!(!ev.poll().cancel);
         let _ = ScrollOnce(false).poll();
+    }
+
+    // ── #1168 coverage: input, restore and the non-tty start ─────────────
+
+    fn key(
+        code: ratatui::crossterm::event::KeyCode,
+        modifiers: ratatui::crossterm::event::KeyModifiers,
+    ) -> ratatui::crossterm::event::Event {
+        ratatui::crossterm::event::Event::Key(ratatui::crossterm::event::KeyEvent::new(
+            code, modifiers,
+        ))
+    }
+
+    #[test]
+    fn keys_map_to_cancel_and_scroll_commands() {
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        let none = KeyModifiers::NONE;
+        let mut out = InputPoll::default();
+        for code in [
+            KeyCode::Up,
+            KeyCode::Char('k'),
+            KeyCode::Down,
+            KeyCode::Char('j'),
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Char('x'),
+        ] {
+            apply_key(&mut out, code, none);
+        }
+        assert_eq!(
+            out.scroll,
+            vec![
+                ScrollCmd::Up,
+                ScrollCmd::Up,
+                ScrollCmd::Down,
+                ScrollCmd::Down,
+                ScrollCmd::PageUp,
+                ScrollCmd::PageDown,
+                ScrollCmd::Home,
+                ScrollCmd::End,
+            ]
+        );
+        assert!(!out.cancel);
+        let mut q = InputPoll::default();
+        apply_key(&mut q, KeyCode::Char('q'), none);
+        assert!(q.cancel);
+        let mut c = InputPoll::default();
+        apply_key(&mut c, KeyCode::Char('c'), none);
+        assert!(!c.cancel, "a bare c does not cancel");
+        apply_key(&mut c, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(c.cancel, "Ctrl-C cancels");
+    }
+
+    #[test]
+    fn draining_input_collects_keys_until_the_queue_is_empty() {
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        let mut script = vec![
+            key(KeyCode::Down, KeyModifiers::NONE),
+            ratatui::crossterm::event::Event::FocusGained,
+            key(KeyCode::Char('q'), KeyModifiers::NONE),
+        ]
+        .into_iter();
+        let remaining = std::cell::Cell::new(3);
+        let out = drain_input(
+            || Ok(remaining.get() > 0),
+            || {
+                remaining.set(remaining.get() - 1);
+                Ok(script.next().unwrap())
+            },
+        );
+        assert_eq!(out.scroll, vec![ScrollCmd::Down]);
+        assert!(out.cancel && !out.failed);
+    }
+
+    #[test]
+    fn a_failing_poll_or_read_marks_the_input_failed() {
+        let polled = drain_input(|| Err(std::io::Error::other("closed")), || unreachable!());
+        assert!(polled.failed && !polled.cancel);
+        let read = drain_input(
+            || Ok(true),
+            || Err(std::io::Error::other("broken terminal")),
+        );
+        assert!(read.failed);
+    }
+
+    #[test]
+    fn restore_leaves_the_screen_once_and_turns_the_tee_back_on() {
+        let sink = Capture::default();
+        let logs = LogBuffer::with_sink(Box::new(sink.clone()));
+        logs.set_passthrough(false);
+        let mut guard = RestoreOnDrop {
+            logs: Some(logs.clone()),
+            entered: true,
+        };
+        let left = std::cell::Cell::new(0);
+        guard.restore_with(|| left.set(left.get() + 1));
+        guard.restore_with(|| left.set(left.get() + 1));
+        assert_eq!(left.get(), 1, "the terminal is left exactly once");
+        logs.push_line("teed again");
+        assert!(sink.text().contains("teed again"), "{}", sink.text());
+        // Dropping a guard that never entered only re-enables the tee.
+        logs.set_passthrough(false);
+        drop(RestoreOnDrop {
+            logs: Some(logs.clone()),
+            entered: false,
+        });
+        logs.push_line("after drop");
+        assert!(sink.text().contains("after drop"), "{}", sink.text());
+    }
+
+    #[tokio::test]
+    async fn drive_returns_the_runs_result_whether_or_not_a_terminal_opens() {
+        let out = drive(
+            async { 5 },
+            "no-tty",
+            recorder_handle(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(out, 5);
+    }
+
+    #[test]
+    fn the_json_subscriber_installs_a_ring() {
+        let buffer = install_tui_tracing_with("info", crate::cli::LogFormat::Json);
+        buffer.push_line("{\"json\":true}");
+        assert!(buffer.snapshot().iter().any(|l| l.contains("json")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scroll_commands_from_the_input_are_applied_by_the_loop() {
+        let mut terminal = test_terminal();
+        let result = drive_loop(
+            &mut terminal,
+            ScrollOnce(false),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+                9
+            },
+            "scrolling",
+            recorder_handle(),
+            CancellationToken::new(),
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(result, 9);
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("faucet run · scrolling"), "{text}");
     }
 }
