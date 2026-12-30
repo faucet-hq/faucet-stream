@@ -176,6 +176,43 @@ mod tests {
         );
     }
 
+    /// A store that lists nothing and refuses every delete: clearing a
+    /// snapshot epoch is best effort and never fails the caller.
+    struct Refusing {
+        deletes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl faucet_core::StateStore for Refusing {
+        async fn get(&self, _k: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
+            Ok(None)
+        }
+        async fn put(&self, _k: &str, _v: &Value) -> Result<(), faucet_core::FaucetError> {
+            Ok(())
+        }
+        async fn delete(&self, _k: &str) -> Result<(), faucet_core::FaucetError> {
+            self.deletes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(faucet_core::FaucetError::State("read-only".into()))
+        }
+        fn supports_list(&self) -> bool {
+            true
+        }
+        async fn list(&self, _p: &str) -> Result<Vec<String>, faucet_core::FaucetError> {
+            Err(faucet_core::FaucetError::State("cannot list".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn clearing_survives_a_store_that_cannot_list_or_delete() {
+        let store = Refusing {
+            deletes: Default::default(),
+        };
+        clear_snapshot_keys(&store, "m", "orders::snapshot", 1).await;
+        // The epoch key and the unversioned key are both attempted.
+        assert_eq!(store.deletes.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn keys_have_expected_shape() {
         assert_eq!(marker_key("orders"), "orders::__replication__");

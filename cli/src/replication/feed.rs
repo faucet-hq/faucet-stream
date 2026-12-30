@@ -1256,6 +1256,25 @@ mod tests {
         assert!(!out.reached_final.contains("b"));
     }
 
+    /// A send waiting on a full queue warns once it has waited long enough and
+    /// reports the table closed when its pipeline goes away meanwhile.
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::disallowed_methods)] // virtual time stands in for a slow destination
+    async fn a_send_waiting_on_a_full_queue_sees_the_pipeline_go_away() {
+        let (tx, rx) = mpsc::channel::<StreamPage>(1);
+        tx.send(page(1, &["a"])).await.unwrap();
+        let progress = Progress::new();
+        let options = DemuxOptions {
+            stalled_send: Duration::from_secs(600),
+            pipeline: "p".into(),
+        };
+        let (refused, ()) = tokio::join!(offer(&tx, &progress, "a", &options), async move {
+            tokio::time::sleep(BLOCKED_WARN_AFTER + Duration::from_secs(2)).await;
+            drop(rx);
+        });
+        assert_eq!(refused.err(), Some(Refused::Closed));
+    }
+
     /// R173 / R3-4: a table that takes nothing while its queue is full is
     /// dropped once the no-progress window passes, and the stream is never
     /// blocked longer than that; the others finish the page first.

@@ -525,6 +525,25 @@ mod tests {
         assert_eq!(group(1000), "1,000");
     }
 
+    #[test]
+    fn a_stalled_table_and_a_moved_destination_are_counted_and_noted() {
+        let mut s = state();
+        {
+            let t = s.tables.get_mut("public.a").unwrap();
+            t.stalls = 2;
+            t.destination_uri_changed = true;
+            t.last_error = Some("slow".into());
+        }
+        let st = multi_status("shop", &s, &BTreeMap::new(), 0, t0());
+        assert_eq!(st.summary.stalled, 1);
+        let text = render_human(&st);
+        let line = text.lines().find(|l| l.contains("public.a")).unwrap();
+        assert!(
+            line.contains("destination uri changed; stalled x2; slow"),
+            "{line}"
+        );
+    }
+
     #[tokio::test]
     async fn read_status_of_a_single_table_mirror() {
         use faucet_core::StateStore as _;
