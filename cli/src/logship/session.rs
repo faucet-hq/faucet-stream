@@ -108,18 +108,18 @@ fn writer_loop(rx: Receiver<Msg>) {
             Ok(Msg::End(run, generation)) => {
                 // An `End` of an older generation belongs to a run that has
                 // since begun again: it must not end the new one.
-                if run_gen
+                // Not `continue`: the periodic flush below must still run.
+                let stale = run_gen
                     .get(&run)
-                    .is_some_and(|current| *current > generation)
-                {
-                    continue;
-                }
-                run_gen.remove(&run);
-                apply_queue_drops(&mut writers, &run_dir);
-                if let Some(d) = run_dir.remove(&run)
-                    && let Some(w) = writers.get_mut(&d)
-                {
-                    w.end(&run);
+                    .is_some_and(|current| *current > generation);
+                if !stale {
+                    run_gen.remove(&run);
+                    apply_queue_drops(&mut writers, &run_dir);
+                    if let Some(d) = run_dir.remove(&run)
+                        && let Some(w) = writers.get_mut(&d)
+                    {
+                        w.end(&run);
+                    }
                 }
             }
             Ok(Msg::Flush(ack)) => {

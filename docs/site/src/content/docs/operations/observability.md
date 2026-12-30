@@ -407,10 +407,10 @@ observability:
   `ExportLogsServiceResponse` is retried until the exporter has seen three in a
   row, then accepted with one warning and
   `faucet_logs_unreadable_ack_accepted_total` (a `2xx` proves the batch was
-  accepted; only the rejected count is unknown), but only when the answer's
-  content type is protobuf, JSON or absent. A `2xx` with any other type
-  (`text/html` from a proxy or captive portal) never reached a collector: it
-  stays a retriable failure counted in `faucet_logs_unreadable_ack_refused_total`.
+  accepted; only the rejected count is unknown), unless the answer is an HTML
+  page. A `2xx` with `text/html` (a proxy, auth gateway or captive portal) never
+  reached a collector: it stays a retriable failure counted in
+  `faucet_logs_unreadable_ack_refused_total`.
   Against a collector whose acknowledgments cannot be verified delivery is
   at-most-once. A decodable or empty
   acknowledgment clears that lesson. It is kept in memory per exporter, so a
@@ -475,7 +475,7 @@ dropped.
 | `faucet_logs_writer_control_timeouts_total` | `op` (`end`/`flush`) | A control message found the log-spool writer queue full until its deadline (a stalled filesystem). A lost run end is retried from a blocking context. |
 | `faucet_logs_spool_end_dropped_total` | — | A deferred run end was dropped because more than 1,024 waited on a stalled writer. |
 | `faucet_logs_unreadable_ack_accepted_total` | — | An OTLP/HTTP acknowledgment that could not be decoded was accepted after the exporter learned its collector answers that way. |
-| `faucet_logs_unreadable_ack_refused_total` | — | An OTLP/HTTP acknowledgment that could not be decoded carried a content type no OTLP response uses (for example `text/html` from a proxy or captive portal); it stays a retriable failure and the spool does not advance. |
+| `faucet_logs_unreadable_ack_refused_total` | — | An OTLP/HTTP acknowledgment that could not be decoded was an HTML page (`text/html`, for example from a proxy or captive portal); it stays a retriable failure and the spool does not advance. |
 | `faucet_serve_run_log_writer_register_failures_total` | — | The run-log writer watermark could not be registered at run start (history slow or down); the run falls back to registering at its first line. |
 | `faucet_serve_run_logs_dropped_total` | `reason` (`queue_full`/`backend_error`/`per_run_cap`/`shutdown`) | Run-log lines lost before the store. `shutdown`: the persistence queue did not drain within the shutdown grace. |
 

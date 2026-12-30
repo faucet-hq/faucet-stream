@@ -200,6 +200,11 @@ fn request_failed(e: faucet_core::FaucetError) -> SendError {
             // never left; anything later may have been acted on.
             let class = if e.is_connect() {
                 Class::Transient
+            } else if e.is_builder() || e.is_redirect() {
+                // Refused locally (a request that cannot be built, a redirect
+                // the policy stops): nothing reached the receiver, and a retry
+                // would fail the same way.
+                Class::Permanent
             } else {
                 Class::Ambiguous
             };

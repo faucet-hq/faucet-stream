@@ -806,6 +806,7 @@ flate2 = { workspace = true }
 # `default` reaches DuckDB and librdkafka through `source` / `sink`, so it is switched off (#1168 R208).
 no-default-features = true
 features = [
+    "observability", "quality", "masking",
     "arrow", "catalog", "cli-dev", "cli-interactive", "cli-progress", "cli-tui", "compression",
     "contract", "delta-azure", "delta-gcs", "delta-s3", "feeds", "file-formats", "google-sa",
     "hub-remote", "mcp", "mimalloc", "mtls", "oauth1", "otel", "policy", "quality-jsonschema",

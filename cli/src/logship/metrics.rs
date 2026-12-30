@@ -70,7 +70,7 @@ pub fn describe() {
     );
     metrics::describe_counter!(
         "faucet_logs_unreadable_ack_refused_total",
-        "OTLP/HTTP export acknowledgments that could not be decoded and carried a content type no OTLP response uses (for example text/html from a proxy); they stay retriable failures."
+        "OTLP/HTTP export acknowledgments that could not be decoded and were an HTML page (text/html, for example from a proxy); they stay retriable failures."
     );
     metrics::describe_counter!(
         "faucet_logs_unreadable_ack_accepted_total",
