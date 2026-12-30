@@ -763,7 +763,7 @@ mod tests {
             &filled
         ));
         assert!(
-            !sdk::install_counter_with(|l| Err(l), &filled),
+            !sdk::install_counter_with(Err, &filled),
             "a filled slot is left alone"
         );
         let layer = held
@@ -800,7 +800,7 @@ mod tests {
     fn a_refused_fill_leaves_the_slot_available() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let filled = AtomicBool::new(false);
-        assert!(!sdk::install_counter_with(|l| Err(l), &filled));
+        assert!(!sdk::install_counter_with(Err, &filled));
         assert!(!filled.load(Ordering::SeqCst));
         assert!(sdk::install_counter_with(|_| Ok(()), &filled));
     }

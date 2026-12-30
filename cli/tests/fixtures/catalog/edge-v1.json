@@ -1,0 +1,1 @@
+{"src_id":"0123456789abcdef","dst_id":"fedcba9876543210","src_uri":"file:///in.csv","dst_uri":"file:///out.csv","pipeline":"orders","row":"default","first_seen":"2026-01-01T00:00:00Z","last_seen":"2026-01-02T00:00:00Z","last_run_id":"run-7","runs":7,"last_records":42,"column_lineage":{"fields":{"id":["id"]}}}

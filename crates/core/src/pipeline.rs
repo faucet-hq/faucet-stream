@@ -8047,6 +8047,72 @@ mod tests {
         assert_eq!(evos[0].relax_nullability, vec!["legacy".to_string()]);
     }
 
+    fn not_null_legacy_sink() -> SchemaSink {
+        SchemaSink::new(
+            json!({"type":"object","properties":{
+                "id":{"type":"integer"},
+                "legacy":{"type":"string"}
+            }}),
+            true,
+        )
+    }
+
+    fn evolve_policy(relax_on_missing: bool) -> crate::drift::SchemaDriftPolicy {
+        crate::drift::SchemaDriftPolicy {
+            on_drift: crate::drift::OnDrift::Evolve,
+            allow_widening: true,
+            on_incompatible: crate::drift::OnIncompatible::Fail,
+            relax_nullability_on_missing: relax_on_missing,
+        }
+    }
+
+    /// A column present in some rows and omitted from others is a widening that
+    /// adds `null`, but a merely omitted field never drops NOT NULL without the
+    /// flag (R551).
+    #[tokio::test]
+    async fn partial_omission_does_not_relax_not_null_without_flag() {
+        let sink = not_null_legacy_sink();
+        let pages = one_page(vec![json!({"id": 1, "legacy": "x"}), json!({"id": 2})]);
+        run_stream(pages, &sink, drift_opts(evolve_policy(false)))
+            .await
+            .unwrap();
+        for evo in sink.evolutions.lock().unwrap().iter() {
+            assert!(
+                evo.relax_nullability.is_empty(),
+                "an omitted field must not relax NOT NULL: {evo:?}"
+            );
+        }
+    }
+
+    /// An explicit `null` cannot be written to a NOT NULL column, so relaxing
+    /// it is what `evolve` promises, flag or not (R551).
+    #[tokio::test]
+    async fn explicit_null_relaxes_not_null() {
+        let sink = not_null_legacy_sink();
+        let pages = one_page(vec![
+            json!({"id": 1, "legacy": "x"}),
+            json!({"id": 2, "legacy": null}),
+        ]);
+        run_stream(pages, &sink, drift_opts(evolve_policy(false)))
+            .await
+            .unwrap();
+        let evos = sink.evolutions.lock().unwrap();
+        assert_eq!(evos.len(), 1, "{evos:?}");
+        assert_eq!(evos[0].relax_nullability, vec!["legacy".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn flag_on_relaxes_for_omission() {
+        let sink = not_null_legacy_sink();
+        let pages = one_page(vec![json!({"id": 1, "legacy": "x"}), json!({"id": 2})]);
+        run_stream(pages, &sink, drift_opts(evolve_policy(true)))
+            .await
+            .unwrap();
+        let evos = sink.evolutions.lock().unwrap();
+        assert_eq!(evos.len(), 1, "{evos:?}");
+        assert_eq!(evos[0].relax_nullability, vec!["legacy".to_string()]);
+    }
+
     /// A sink that has no schema until its first write creates the target.
     struct CreatingSink {
         created: std::sync::atomic::AtomicBool,

@@ -155,8 +155,10 @@ silently and irreversibly weaken the destination. With the default
 `relax_nullability_on_missing: false`, an omitted required column is left
 untouched (a page that genuinely lacks a required value then fails loudly at
 write time). Set `relax_nullability_on_missing: true` only when you deliberately
-want omission to relax the constraint. Relaxation driven by an *observed* null
-value in a present column (a widening) still happens regardless of this flag.
+want omission to relax the constraint. Relaxation driven by an *explicit* `null` in a column the page carries (which
+cannot be written to a `NOT NULL` column at all) still happens regardless of
+this flag; a column that is only *omitted* from some rows of a page never
+relaxes the constraint without it.
 :::
 
 ## Sink support
