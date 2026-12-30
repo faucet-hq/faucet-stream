@@ -1483,19 +1483,51 @@ pub async fn rollback(
         auth,
     };
     let nodes = loaded.nodes.clone();
+    let dry_run = req.dry_run;
+    // Remember the rollback before it starts, so a restart can find and finish
+    // it (#1168 O3). Refused at the cap rather than dropping an older one.
+    if !dry_run {
+        crate::serve::rollback_intents::record(
+            state,
+            &crate::serve::rollback_intents::RollbackIntent {
+                run_id: id.to_string(),
+                invocation_id: inputs.run_id.clone(),
+                row: inputs.row.clone(),
+                tenant: rec.tenant.clone(),
+                requested_by: principal.actor().principal.clone(),
+                requested_at: chrono::Utc::now(),
+                force: req.force,
+            },
+        )
+        .await?;
+    }
+    let audit_action = if req.resume {
+        "run.rollback.resume"
+    } else {
+        "run.rollback"
+    };
     // A rollback undoes the destination and then rewinds the bookmark: it
     // finishes even if the client goes away, so it never stops between them,
     // and its audit record is written with it, whatever the outcome.
     let (audit_state, actor, run_id) = (state.clone(), principal.actor(), id.to_string());
-    let dry_run = req.dry_run;
+    let requester = actor.principal.clone();
     let report = detached(None, async move {
         let _permit = permit;
         let outcome = caught(
             "rollback",
-            super::local::rollback_nodes(&run_as, &nodes, &inputs),
+            crate::rollback::REQUESTER.scope(
+                requester,
+                super::local::rollback_nodes(&run_as, &nodes, &inputs),
+            ),
         )
         .await
         .map_err(cli_to_serve);
+        // Whatever the rollback answered, nothing is left in flight unless it
+        // failed: a failure may have left its marker, which the intent keeps
+        // findable.
+        if !dry_run && outcome.is_ok() {
+            crate::serve::rollback_intents::clear(&audit_state, &run_id).await;
+        }
         match &outcome {
             Ok(report) => {
                 let result = if dry_run {
@@ -1510,7 +1542,7 @@ pub async fn rollback(
                 crate::serve::audit::write(
                     &audit_state,
                     &actor,
-                    "run.rollback",
+                    audit_action,
                     Some(run_id),
                     None,
                     result,
@@ -1521,7 +1553,7 @@ pub async fn rollback(
                 crate::serve::audit::write_detail(
                     &audit_state,
                     &actor,
-                    "run.rollback",
+                    audit_action,
                     Some(run_id),
                     crate::secrets::registry::redact_message(&e.to_string()),
                     "error",

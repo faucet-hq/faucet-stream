@@ -581,6 +581,14 @@ rollback, and stay as they are. Sink hooks: `supports_rollback`, `rollback_run`,
 `faucet verify` reads the destination back with). See the [rollback
 cookbook](https://faucet-hq.github.io/faucet-stream/cookbook/rollback/).
 
+**Idempotent undo (tombstones).** A committed undo leaves one row in
+`_faucet_run_journal` (`table_name = '__faucet_tombstone__'`, `key_json` naming
+the destination) written in the same transaction as the undo: the undo runs in one transaction that also writes the tombstone. A repeat
+of `rollback_run` for the run answers from it (`applied`, note `already undone
+(tombstone)`, the first undo's counts) without touching the destination, so an
+interrupted rollback is finished by retrying it, even though the journal rows or
+the kept previous table are gone. `forget_run` removes it.
+
 Restores are exact: each journaled image is expanded server-side with
 `jsonb_populate_record` into the table's row type, so NUMERIC, timestamps and
 JSON documents come back digit for digit. Generated columns are left to the

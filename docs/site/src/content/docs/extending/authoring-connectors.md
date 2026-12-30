@@ -128,7 +128,10 @@ The groups are `StagingDriver` (overwrite), `CommitTokenDriver`
 (exactly-once: `write_with_token` commits the rows and the token as one unit,
 `last_token` reads it back), `CleanupDriver` (scoped cleanup), `SchemaDriver`
 (the live schema and, if `evolvable`, additive evolution), `RollbackDriver`
-(run rollback) and, with the `arrow` feature, `ColumnarDriver` (write Arrow
+(run rollback; `rollback_run` must be safe to repeat, because an interrupted
+rollback is finished by retrying it: answer a repeat of a committed undo the
+same way, or "nothing found", as the SQL sinks do with a tombstone written in
+the undo's own transaction) and, with the `arrow` feature, `ColumnarDriver` (write Arrow
 batches directly). `DriverSink` serves the plain, reported and per-row write
 paths from `write`, checks every result against the rows offered (a write that
 loses rows fails with `RowsUnaccounted`), and `DriverSink::check_declarations`

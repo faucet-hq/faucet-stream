@@ -2682,6 +2682,27 @@ async fn run_unit(
                                 unit.state_key
                             ))
                         })?;
+                        // Complete an interrupted rollback of this scope
+                        // under the run's own lease, before the bookmark is
+                        // read or a source built (#1168 O3). Not for a shard,
+                        // a limited or a dry run, nor an overwrite group.
+                        if overwrite_member.is_none()
+                            && opts.shard.is_none()
+                            && opts.limit.is_none()
+                            && !opts.dry_run
+                            && !lost.is_cancelled()
+                        {
+                            crate::rollback::resume_at_admission(
+                                node,
+                                Arc::clone(store),
+                                &unit.state_key,
+                                &run_id,
+                                &lost,
+                                &opts.auth,
+                                &opts.pipeline_name,
+                            )
+                            .await?;
+                        }
                         check_rollback_scopes(
                             store.as_ref(),
                             &unit.state_key,

@@ -54,8 +54,12 @@ pub async fn readyz(State(state): State<ServerState>) -> impl IntoResponse {
             .map(|b| (chrono::Utc::now() - b.first_seen).num_seconds().max(0))
             .max(),
     });
+    // Interrupted rollbacks the server knows of (#1168 O3): informational, the
+    // scope they fence is not the server's.
+    let rollbacks_pending = crate::serve::rollback_intents::report(&state).await;
     let body = json!({
         "status": if code == StatusCode::OK { "ready" } else { "not_ready" },
+        "rollbacks_pending": rollbacks_pending,
         "history_ok": history_ok,
         "history": {
             "kind": state.history_kind(),
@@ -212,6 +216,7 @@ mod tests {
         assert_eq!(v["cluster"]["members"][0]["capabilities"][0], "policy_pin");
         assert_eq!(v["cluster"]["members"][0]["clock_offset_ms"], 12);
         assert_eq!(v["pending_finalize"], 0);
+        assert_eq!(v["rollbacks_pending"], 0);
         assert!(v["policy_seed"].is_null());
         assert_eq!(v["status"], "ready");
         assert_eq!(v["history_ok"], true);

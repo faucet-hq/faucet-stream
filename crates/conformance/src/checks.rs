@@ -470,7 +470,8 @@ where
 
 /// **Check 24.** A sink declaring rollback ([`Sink::rollback_run`]) undoes
 /// exactly one run's appended rows: a dry run counts them and changes
-/// nothing, the rollback deletes them, and rows other runs wrote stay. The
+/// nothing, the rollback deletes them, rows other runs wrote stay, and a repeat
+/// of the committed rollback answers applied without error or change. The
 /// destination must have columns `id`, `v` and `run_id_column`;
 /// `remaining_ids` lists the ids it holds.
 pub async fn assert_rollback_truthful<S, F, Fut>(sink: &S, run_id_column: &str, remaining_ids: F)
@@ -540,6 +541,22 @@ where
         ids().await,
         vec![961],
         "[{label}] rollback must delete exactly the run's rows"
+    );
+    // A repeat of a committed undo is a fact, not an error: the interrupted
+    // rollback of a run is finished by retrying it (#1168), so it answers
+    // again, applied, and leaves the destination as one undo left it.
+    let again = sink
+        .rollback_run("conformance-r1", &opts)
+        .await
+        .unwrap_or_else(|e| panic!("[{label}] a repeat of a committed rollback errored: {e}"));
+    assert!(
+        again.applied,
+        "[{label}] a repeat of a committed rollback must report it applied: {again:?}"
+    );
+    assert_eq!(
+        ids().await,
+        vec![961],
+        "[{label}] a repeat of a committed rollback changed rows"
     );
 }
 
@@ -1121,6 +1138,9 @@ mod tests {
     struct Destructive {
         rows: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<i64, Value>>>,
         broken: bool,
+        /// An undo that cannot be repeated: the second one errors.
+        fails_on_repeat: bool,
+        undone: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     }
 
     impl Destructive {
@@ -1161,6 +1181,12 @@ mod tests {
             run_id: &str,
             opts: &faucet_core::rollback::RollbackOptions,
         ) -> Result<faucet_core::rollback::RollbackOutcome, faucet_core::FaucetError> {
+            if self.fails_on_repeat
+                && !opts.dry_run
+                && !self.undone.lock().unwrap().insert(run_id.into())
+            {
+                return Err(faucet_core::FaucetError::Sink("no previous copy".into()));
+            }
             let mut rows = self.rows.lock().unwrap();
             let doomed: Vec<i64> = rows
                 .iter()
@@ -1201,6 +1227,17 @@ mod tests {
     #[tokio::test]
     async fn check24_passes_for_an_append_rollback() {
         let sink = Destructive::default();
+        let s = sink.clone();
+        assert_rollback_truthful(&sink, "_faucet_run_id", || std::future::ready(s.ids())).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "a repeat of a committed rollback errored")]
+    async fn check24_fails_for_a_rollback_that_cannot_be_repeated() {
+        let sink = Destructive {
+            fails_on_repeat: true,
+            ..Default::default()
+        };
         let s = sink.clone();
         assert_rollback_truthful(&sink, "_faucet_run_id", || std::future::ready(s.ids())).await;
     }

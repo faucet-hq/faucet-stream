@@ -916,6 +916,7 @@ async fn lease_upkeep(state: &ServerState) {
         }
         #[cfg(feature = "feeds")]
         state.feeds().lease_tick(state).await;
+        crate::serve::rollback_intents::resume_open(state).await;
     })
     .await;
     crate::serve::runner::retry_pending_finalize(state).await;

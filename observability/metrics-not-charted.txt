@@ -32,3 +32,5 @@ faucet_standalone_schedule_missed_ticks_total: ticks found missed at a standalon
 faucet_standalone_schedule_catchup_runs_total: start-up catch-up decisions and ticks taken by a peer process (#1168); nothing to trend
 faucet_standalone_schedule_state_errors_total: failed cursor writes of a standalone schedule (#1168); the run went on, read the WARN
 faucet_standalone_schedule_exhausted: 1 while a standalone schedule idles because max_runs was already reached (#1168); a steady state, not a fault
+faucet_serve_rollbacks_pending: interrupted rollbacks the server remembers (#1168); alerted on by FaucetServeRollbackPending and shown on /readyz and in the console banner
+faucet_serve_rollback_resumes_total: completions of interrupted rollbacks by a clustered server (done|stale|error, #1168); read with faucet_serve_rollbacks_pending

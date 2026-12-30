@@ -17,7 +17,7 @@ pub mod spec;
 pub mod state;
 
 pub use spec::RollbackSpec;
-pub use state::{RunIndex, RunMarker, UndoProgress};
+pub use state::{RunIndex, RunMarker, UndoProgress, UndoRequest};
 
 use crate::auth_catalog::AuthCatalog;
 use crate::config::PipelineConfig;
@@ -202,6 +202,25 @@ async fn put_index(store: &dyn StateStore, ik: &str, index: &RunIndex) -> CliRes
     Ok(())
 }
 
+tokio::task_local! {
+    /// The principal behind the rollback running in this task (set by the
+    /// serve runtime), recorded in the undo request. A rollback without one is
+    /// the CLI's.
+    pub static REQUESTER: String;
+}
+
+fn current_requester() -> Option<String> {
+    Some(
+        REQUESTER
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| "cli".to_string()),
+    )
+}
+
+/// The most attempts an interrupted undo is completed automatically; past it
+/// the scope stays fenced until a person retries (`faucet rollback --resume`).
+pub const MAX_AUTO_ATTEMPTS: u32 = 5;
+
 /// Inputs to [`rollback`].
 pub struct RollbackInputs {
     pub run_id: String,
@@ -295,6 +314,207 @@ pub(crate) async fn refuse_pending(
         }
     }
     Ok(())
+}
+
+/// The markers under `scope` with an undo in flight, oldest first.
+pub(crate) async fn pending_markers(
+    store: &dyn StateStore,
+    scope: &str,
+) -> CliResult<Vec<RunMarker>> {
+    let index_key = state::index_key(scope);
+    let prefix = faucet_core::StateKey::from_rendered(&index_key).children_prefix();
+    let mut keys: std::collections::BTreeSet<_> = if store.supports_list() {
+        store.list(&prefix).await?.into_iter().collect()
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    let index = read_index(store, &index_key).await?;
+    keys.extend(
+        index
+            .runs
+            .iter()
+            .chain(&index.forget)
+            .map(|id| state::marker_key(scope, id)),
+    );
+    let mut out = Vec::new();
+    for key in keys {
+        let Some(value) = store.get(&key).await? else {
+            continue;
+        };
+        let marker = read_marker(scope, &key, value)?;
+        if marker.undo.is_some() {
+            out.push(marker);
+        }
+    }
+    out.sort_by_key(|m| m.started_at);
+    Ok(out)
+}
+
+/// Why an interrupted rollback of `marker` may not be completed without a
+/// person (`None` = it may): it must belong to this root row's scope, carry
+/// the digest of sink settings that are still the node's, have been asked for
+/// (a recorded request), and not have failed [`MAX_AUTO_ATTEMPTS`] times.
+fn manual_only(node: &ExpandedNode, scope: &str, marker: &RunMarker) -> Option<String> {
+    if !matches!(node.role, NodeRole::Root) {
+        return Some("only a root row completes an interrupted rollback".into());
+    }
+    if marker.row != node.id || marker.state_key != scope {
+        return Some("the marker belongs to another row".into());
+    }
+    if marker.sink_kind != node.sink.kind {
+        return Some("the sink kind changed since the run".into());
+    }
+    let Some(digest) = &marker.sink_digest else {
+        return Some(
+            "the marker was written by an older release; finish it with \
+             `faucet rollback --resume`"
+                .into(),
+        );
+    };
+    if *digest
+        != sink_digest(
+            &node.sink.kind,
+            &marker.sink_uri,
+            &node.sink.config,
+            marker.clock,
+        )
+    {
+        return Some("the sink settings changed since the run".into());
+    }
+    let Some(request) = &marker.undo_request else {
+        return Some("no recorded request to complete".into());
+    };
+    if request.requested_at.is_none() {
+        return Some("no recorded request to complete".into());
+    }
+    if request.attempt >= MAX_AUTO_ATTEMPTS {
+        return Some(format!(
+            "{} attempts failed; retry it with `faucet rollback --resume`",
+            request.attempt
+        ));
+    }
+    None
+}
+
+/// Finish the interrupted rollbacks of `scope`, as the run that holds the
+/// scope's lease (#1168 O3): exactly what was requested (`force` only as
+/// recorded, never added), against the same sink settings, before the run reads
+/// its bookmark. The caller passes the **run's own** lease owner and lost
+/// token, so the checks a rollback makes against its lease hold for the run's.
+/// Stops at the first marker it may not complete, leaving the usual refusal to
+/// name it; an error from a completion is returned.
+pub(crate) async fn resume_under_lease(
+    node: &ExpandedNode,
+    store: Arc<dyn StateStore>,
+    scope: &str,
+    owner: &str,
+    lost: &faucet_core::CancellationToken,
+    auth: &AuthCatalog,
+    pipeline_name: &str,
+) -> CliResult<Vec<RollbackReport>> {
+    let mut reports = Vec::new();
+    for marker in pending_markers(store.as_ref(), scope).await? {
+        if let Some(why) = manual_only(node, scope, &marker) {
+            tracing::warn!(run_id = %marker.run_id, why, "an interrupted rollback is not completed automatically");
+            break;
+        }
+        let inputs = RollbackInputs {
+            run_id: marker.run_id.clone(),
+            row: Some(node.id.clone()),
+            dry_run: false,
+            force: marker.undo_request.as_ref().is_some_and(|r| r.force),
+            pipeline_name: pipeline_name.to_string(),
+            auth: auth.clone(),
+        };
+        tracing::warn!(run_id = %marker.run_id, "completing an interrupted rollback before this run starts");
+        let report = rollback_node_leased(
+            node,
+            Arc::clone(&store),
+            marker,
+            &inputs,
+            Some((owner, lost)),
+        )
+        .await?;
+        if report.blocked() {
+            return Err(CliError::Config(format!(
+                "rollback: completing the interrupted undo of '{}' is blocked ({})",
+                report.run_id,
+                report
+                    .outcome
+                    .note
+                    .as_deref()
+                    .unwrap_or("a later run changed its keys")
+            )));
+        }
+        reports.push(report);
+    }
+    Ok(reports)
+}
+
+/// The admission step of a run: complete an interrupted rollback of the
+/// scope, then fence what is left. The refusal a run gets when completion is
+/// not allowed or fails carries the reason.
+pub(crate) async fn resume_at_admission(
+    node: &ExpandedNode,
+    store: Arc<dyn StateStore>,
+    scope: &str,
+    owner: &str,
+    lost: &faucet_core::CancellationToken,
+    auth: &AuthCatalog,
+    pipeline_name: &str,
+) -> CliResult<()> {
+    match resume_under_lease(
+        node,
+        Arc::clone(&store),
+        scope,
+        owner,
+        lost,
+        auth,
+        pipeline_name,
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) => match refuse_pending(store.as_ref(), scope, None).await {
+            Err(CliError::Config(refusal)) => Err(CliError::Config(format!(
+                "{refusal}; completing it automatically failed: {e}"
+            ))),
+            _ => Err(e),
+        },
+    }
+}
+
+/// `faucet rollback --resume`: finish every interrupted rollback of every root
+/// row (or one `row`). Takes each row's lease like any rollback and finishes it
+/// exactly as recorded.
+pub async fn resume_all(
+    cfg: &PipelineConfig,
+    pipeline_name: &str,
+    row: Option<&str>,
+    auth: &AuthCatalog,
+) -> CliResult<Vec<RollbackReport>> {
+    let nodes = expand(&crate::partition::resolve_runtime(cfg).await?)?;
+    let mut reports = Vec::new();
+    for node in nodes
+        .iter()
+        .filter(|n| matches!(n.role, NodeRole::Root) && row.is_none_or(|r| n.id == r))
+    {
+        let Some(spec) = &node.state else { continue };
+        let store = build_state_store(spec).await?;
+        let scope = crate::executor::build_state_key(pipeline_name, &node.id, None);
+        for marker in pending_markers(store.as_ref(), &scope).await? {
+            let inputs = RollbackInputs {
+                run_id: marker.run_id.clone(),
+                row: Some(node.id.clone()),
+                dry_run: false,
+                force: marker.undo_request.as_ref().is_some_and(|r| r.force),
+                pipeline_name: pipeline_name.to_string(),
+                auth: auth.clone(),
+            };
+            reports.push(rollback_node(node, Arc::clone(&store), marker, &inputs).await?);
+        }
+    }
+    Ok(reports)
 }
 
 async fn read_index(store: &dyn StateStore, key: &str) -> CliResult<RunIndex> {
@@ -534,6 +754,15 @@ async fn rollback_with_sink(
                     rewind: Some(rewind),
                     ..earlier.unwrap_or_default()
                 });
+                // And who asked and with what, so a restart can finish it
+                // exactly as requested (#1168 O3).
+                let prior = marker.undo_request.clone().unwrap_or_default();
+                pending.undo_request = Some(UndoRequest {
+                    requested_by: prior.requested_by.or_else(current_requester),
+                    requested_at: prior.requested_at.or_else(|| Some(Utc::now())),
+                    force: prior.force || force,
+                    attempt: prior.attempt + 1,
+                });
                 store.put(&marker_k, &marker_value(&pending)?).await?;
             }
             check_lease(store.as_ref(), &marker.state_key, lease).await?;
@@ -659,7 +888,13 @@ fn marker_value(marker: &RunMarker) -> CliResult<Value> {
 /// journal or previous table): rewinding state then would re-load rows that
 /// may still be there.
 fn nothing_undone(outcome: &RollbackOutcome) -> bool {
-    outcome.deleted == 0 && outcome.restored == 0 && outcome.note.is_some()
+    // An answer from the undo's tombstone is a finished undo, even with no rows.
+    outcome.deleted == 0
+        && outcome.restored == 0
+        && outcome
+            .note
+            .as_deref()
+            .is_some_and(|n| n != faucet_core::rollback::ALREADY_UNDONE_NOTE)
 }
 
 /// Why a rollback of a run that later runs followed was refused.
@@ -752,6 +987,7 @@ pub fn marker_for(
     sink_uri: String,
     run_id_column: String,
 ) -> RunMarker {
+    let sink_uri_for_digest = sink_uri.clone();
     RunMarker {
         run_id: run_id.to_string(),
         pipeline: pipeline.to_string(),
@@ -767,7 +1003,46 @@ pub fn marker_for(
         bookmark_before: None,
         token_before: None,
         undo: None,
+        undo_request: None,
+        sink_digest: Some(sink_digest(
+            &node.sink.kind,
+            &sink_uri_for_digest,
+            &node.sink.config,
+            clock,
+        )),
     }
+}
+
+/// Digest of the sink settings a rollback depends on: kind, destination, write
+/// mode, key, column mapping, scope. An automatic completion of an interrupted
+/// rollback runs only while the node's settings still hash to the marker's.
+pub fn sink_digest(
+    kind: &str,
+    sink_uri: &str,
+    config: &Value,
+    clock: DateTime<FixedOffset>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut cfg = config.clone();
+    let _ = crate::executor::resolve_now_inplace(&mut cfg, clock);
+    let field = |k: &str| {
+        cfg.get(k)
+            .filter(|v| !v.is_null())
+            .map_or_else(String::new, Value::to_string)
+    };
+    let text = [
+        kind.to_string(),
+        sink_uri.to_string(),
+        field("write_mode"),
+        field("key"),
+        field("column_mapping"),
+        field("scope"),
+    ]
+    .join("\u{0}");
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1154,5 +1429,214 @@ mod tests {
         finish(&store, "p::row", 2).await;
         let idx = RunIndex::decode(store.get("p::row::__rollback__").await.unwrap().as_ref());
         assert_eq!(idx.runs, vec!["i", "j"]);
+    }
+
+    /// A sink that answers every undo from its tombstone.
+    struct Tombstoned;
+
+    #[async_trait::async_trait]
+    impl Sink for Tombstoned {
+        async fn write_batch(&self, _r: &[Value]) -> Result<usize, faucet_core::FaucetError> {
+            Ok(0)
+        }
+        fn config_schema(&self) -> Value {
+            json!({})
+        }
+        fn dataset_uri(&self) -> String {
+            "fake://t".into()
+        }
+        fn supports_rollback(&self) -> bool {
+            true
+        }
+        async fn rollback_run(
+            &self,
+            _run_id: &str,
+            _opts: &RollbackOptions,
+        ) -> Result<RollbackOutcome, faucet_core::FaucetError> {
+            Ok(faucet_core::rollback::already_undone(0, 0))
+        }
+    }
+
+    /// A retry the sink answers from its tombstone is a finished undo, even
+    /// with no rows: the bookmark is rewound and the marker goes (the old
+    /// inference would have called it "nothing was found" and left both).
+    #[tokio::test]
+    async fn a_tombstone_answer_finishes_the_rewind_even_with_no_rows() {
+        let store: Arc<dyn StateStore> = Arc::new(faucet_core::MemoryStateStore::new());
+        store.put("p::row", &json!({"seen": 9})).await.unwrap();
+        let (node, mut marker, inputs) = flaky_case();
+        marker.undo = Some(UndoProgress {
+            rewind: Some(true),
+            ..Default::default()
+        });
+        store
+            .put(
+                &state::marker_key("p::row", "r"),
+                &serde_json::to_value(&marker).unwrap(),
+            )
+            .await
+            .unwrap();
+        let report = rollback_with_sink(&node, store.clone(), marker, &inputs, None, &Tombstoned)
+            .await
+            .unwrap();
+        assert!(report.outcome.applied, "{report:?}");
+        assert!(report.bookmark_rewound);
+        assert_eq!(store.get("p::row").await.unwrap(), Some(json!({"seen": 1})));
+        assert!(
+            store
+                .get(&state::marker_key("p::row", "r"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!nothing_undone(&faucet_core::rollback::already_undone(
+            0, 0
+        )));
+    }
+
+    /// The request behind an undo is kept beside it: who asked, with what, and
+    /// how many tries, so a restart can finish it exactly as requested.
+    #[tokio::test]
+    async fn the_request_behind_an_undo_is_recorded_on_the_marker() {
+        let store: Arc<dyn StateStore> = Arc::new(faucet_core::MemoryStateStore::new());
+        let sink = FlakyUndo {
+            commits: true,
+            undone: Default::default(),
+            fail: 2.into(),
+        };
+        let (node, marker, mut inputs) = flaky_case();
+        inputs.force = true;
+        REQUESTER
+            .scope("alice".to_string(), async {
+                rollback_with_sink(&node, store.clone(), marker, &inputs, None, &sink)
+                    .await
+                    .expect_err("the first attempt fails");
+            })
+            .await;
+        let first = stored_marker(store.as_ref()).await;
+        let req = first.undo_request.clone().expect("a recorded request");
+        assert_eq!(req.requested_by.as_deref(), Some("alice"));
+        assert!(req.requested_at.is_some() && req.force);
+        assert_eq!(req.attempt, 1);
+        // A retry keeps who asked and the original time, and counts.
+        inputs.force = false;
+        let _ = rollback_with_sink(&node, store.clone(), first.clone(), &inputs, None, &sink).await;
+        let second = stored_marker(store.as_ref()).await;
+        let again = second.undo_request.unwrap();
+        assert_eq!(again.requested_by.as_deref(), Some("alice"));
+        assert_eq!(again.requested_at, req.requested_at);
+        assert!(again.force, "a retry never drops a recorded force");
+        assert_eq!(again.attempt, 2);
+        // Without a task-local requester the rollback is the CLI's.
+        assert_eq!(current_requester().as_deref(), Some("cli"));
+    }
+
+    /// Every reason a marker is left to a person.
+    #[test]
+    fn manual_only_names_why_a_marker_is_not_completed_automatically() {
+        let (node, mut marker, _) = flaky_case();
+        marker.state_key = "p::default".into();
+        marker.row = node.id.clone();
+        let scope = "p::default";
+        let request = UndoRequest {
+            requested_by: Some("alice".into()),
+            requested_at: Some(Utc::now()),
+            force: false,
+            attempt: 1,
+        };
+        marker.undo_request = Some(request.clone());
+        assert_eq!(
+            manual_only(&node, scope, &marker),
+            None,
+            "the digest comes from marker_for"
+        );
+
+        let mut m = marker.clone();
+        m.sink_digest = None;
+        assert!(
+            manual_only(&node, scope, &m)
+                .unwrap()
+                .contains("older release")
+        );
+        let mut m = marker.clone();
+        m.sink_digest = Some("0".repeat(64));
+        assert!(
+            manual_only(&node, scope, &m)
+                .unwrap()
+                .contains("sink settings changed")
+        );
+        let mut m = marker.clone();
+        m.undo_request = None;
+        assert!(
+            manual_only(&node, scope, &m)
+                .unwrap()
+                .contains("no recorded request")
+        );
+        let mut m = marker.clone();
+        m.undo_request = Some(UndoRequest {
+            requested_at: None,
+            ..request.clone()
+        });
+        assert!(
+            manual_only(&node, scope, &m)
+                .unwrap()
+                .contains("no recorded request")
+        );
+        let mut m = marker.clone();
+        m.undo_request = Some(UndoRequest {
+            attempt: MAX_AUTO_ATTEMPTS,
+            ..request
+        });
+        assert!(
+            manual_only(&node, scope, &m)
+                .unwrap()
+                .contains("attempts failed")
+        );
+        let mut m = marker.clone();
+        m.row = "other".into();
+        assert!(
+            manual_only(&node, scope, &m)
+                .unwrap()
+                .contains("another row")
+        );
+        let mut m = marker.clone();
+        m.sink_kind = "postgres".into();
+        assert!(manual_only(&node, scope, &m).unwrap().contains("sink kind"));
+        assert!(
+            manual_only(&node, "p::elsewhere", &marker)
+                .unwrap()
+                .contains("another row")
+        );
+        let mut child = node.clone();
+        child.role = NodeRole::Child {
+            parent_id: "x".into(),
+            parent_key: Default::default(),
+        };
+        assert!(
+            manual_only(&child, scope, &marker)
+                .unwrap()
+                .contains("root row")
+        );
+    }
+
+    /// The digest follows what a rollback depends on and nothing else.
+    #[test]
+    fn the_sink_digest_follows_the_rollback_relevant_settings_only() {
+        let clock = Utc::now().fixed_offset();
+        let cfg = json!({"write_mode": "upsert", "key": ["id"], "batch_size": 10});
+        let d = |c: &Value, uri: &str| sink_digest("sqlite", uri, c, clock);
+        let base = d(&cfg, "u");
+        let mut tuned = cfg.clone();
+        tuned["batch_size"] = json!(99);
+        assert_eq!(d(&tuned, "u"), base);
+        let mut other_key = cfg.clone();
+        other_key["key"] = json!(["id", "k"]);
+        assert_ne!(d(&other_key, "u"), base);
+        let mut other_mode = cfg.clone();
+        other_mode["write_mode"] = json!("append");
+        assert_ne!(d(&other_mode, "u"), base);
+        assert_ne!(d(&cfg, "other"), base);
+        assert_ne!(sink_digest("mysql", "u", &cfg, clock), base);
+        assert_eq!(base.len(), 64);
     }
 }

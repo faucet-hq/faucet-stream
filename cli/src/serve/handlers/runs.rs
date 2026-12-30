@@ -544,6 +544,12 @@ pub struct RollbackRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub force: bool,
+    /// Finish an interrupted rollback of this invocation (#1168): the same
+    /// call as a retry, audited as `run.rollback.resume`. A completion adds
+    /// nothing to what was recorded when the rollback began, so `force` here
+    /// is only the original request's.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 /// `POST /v1/runs/{id}/rollback` → 200 with the

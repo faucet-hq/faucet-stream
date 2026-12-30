@@ -285,6 +285,24 @@ groups:
             heartbeats are not delayed; failover and cleanup are. faucet_serve_history_call_timeouts_total counts the
             calls that were cut off.
 
+      - alert: FaucetServeRollbackPending
+        expr: max(faucet_serve_rollbacks_pending) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "an interrupted rollback has not been finished"
+          description: >
+            {{ $value }} rollbacks started through this server were
+            interrupted between the undo and the state rewind. The scope they
+            touch refuses new runs until they finish. The next run of the row
+            finishes one by itself when it can, and a clustered server finishes
+            the ones whose run stored its config; otherwise run
+            `faucet rollback --resume` or repeat
+            POST /v1/runs/{id}/rollback with `resume: true` and the run's
+            config. A refused new rollback (503 rollback_intents_full) means
+            1000 are open.
+
       - alert: FaucetServePendingFinalize
         expr: max(faucet_serve_pending_finalize) > 0
         for: 15m

@@ -893,9 +893,10 @@ faucet rollback pipeline.yaml --run <id> --force     # restore keys a later run 
 
 | Flag | Effect |
 |------|--------|
-| `--run <id>` | The run to undo — the id `faucet run` prints per row (the value of `_faucet_run_id`). Required unless `--list`. |
+| `--run <id>` | The run to undo — the id `faucet run` prints per row (the value of `_faucet_run_id`). Required unless `--list` or `--resume`. |
 | `--row <id>` | The row the run wrote. Default: search every root row's state. |
-| `--list` | List the undoable runs instead. |
+| `--list` | List the undoable runs instead; an interrupted rollback is marked. |
+| `--resume` | Finish every interrupted rollback of the config's root rows (`--row` to pick one), exactly as it was requested. See [Interrupted rollbacks](/faucet-stream/cookbook/rollback/#interrupted-rollbacks). |
 | `--dry-run` | Show what would change without changing anything. |
 | `--force` | Restore keys a later run changed since (otherwise they are conflicts that block the rollback). |
 | `--json` | Emit a machine-readable report. |

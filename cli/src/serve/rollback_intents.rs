@@ -1,0 +1,227 @@
+//! Interrupted rollbacks, as the server remembers them (#1168 O3).
+//!
+//! A rollback undoes the destination and then rewinds the bookmark; the
+//! durable fact that one is in flight is the marker in the pipeline's state
+//! store, and that marker is what fences the scope and what completes the
+//! rollback. These records are only a *discovery aid* for the server: one
+//! `rollback_intent:<run id>` setting per rollback it started, and the list of
+//! open ids under `rollback_intents`, kept in the run history. At start and on
+//! every lease tick a clustered server finishes the open ones whose run's
+//! config it stored; a single server stores no config body (it would put
+//! possibly literal credentials in the history for the life of the intent), so
+//! it only reports them (`/readyz` `rollbacks_pending`, the gauge) and they are
+//! finished through `POST /v1/runs/{id}/rollback` with `resume: true` and the
+//! config, or `faucet rollback --resume`.
+//!
+//! An older replica neither writes nor reads these keys; the marker still
+//! fences the scope there, so they are only an index, never the safety.
+
+use crate::serve::error::ServeError;
+use crate::serve::state::ServerState;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Open intents the server keeps. A rollback past it is refused, never evicting
+/// one that may be the only record of an interrupted undo.
+pub const MAX_OPEN_INTENTS: usize = 1000;
+/// An intent younger than this is never reaped as stale: its rollback may not
+/// have written its marker yet.
+pub const STALE_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
+
+const INDEX_KEY: &str = "rollback_intents";
+
+/// One rollback the server started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackIntent {
+    /// The serve run whose invocation is being undone.
+    pub run_id: String,
+    /// The invocation's own run id (what the marker is keyed by).
+    pub invocation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    pub requested_by: String,
+    pub requested_at: DateTime<Utc>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+fn intent_key(run_id: &str) -> String {
+    format!("rollback_intent:{run_id}")
+}
+
+fn unavailable(e: impl std::fmt::Display) -> ServeError {
+    ServeError::Unavailable(format!("rollback intents: {e}"))
+}
+
+/// The ids of the open intents (empty when the history keeps no settings).
+pub async fn open_ids(state: &ServerState) -> Vec<String> {
+    match state.history().meta_get(INDEX_KEY).await {
+        Ok(Some(text)) => serde_json::from_str(&text).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// The open intents, oldest first.
+pub async fn open(state: &ServerState) -> Vec<RollbackIntent> {
+    let mut out = Vec::new();
+    for id in open_ids(state).await {
+        if let Ok(Some(text)) = state.history().meta_get(&intent_key(&id)).await
+            && let Ok(intent) = serde_json::from_str::<RollbackIntent>(&text)
+        {
+            out.push(intent);
+        }
+    }
+    out.sort_by_key(|i| i.requested_at);
+    out
+}
+
+/// Change the index with a compare-and-set, retrying a lost race.
+async fn update_index(
+    state: &ServerState,
+    f: impl Fn(&mut Vec<String>) -> Result<bool, ServeError>,
+) -> Result<(), ServeError> {
+    for _ in 0..5 {
+        let raw = state
+            .history()
+            .meta_get(INDEX_KEY)
+            .await
+            .map_err(unavailable)?;
+        let mut ids: Vec<String> = raw
+            .as_deref()
+            .and_then(|t| serde_json::from_str(t).ok())
+            .unwrap_or_default();
+        if !f(&mut ids)? {
+            return Ok(());
+        }
+        let next = serde_json::to_string(&ids).map_err(|e| ServeError::Internal(e.to_string()))?;
+        if state
+            .history()
+            .meta_compare_and_set(INDEX_KEY, raw.as_deref(), &next)
+            .await
+            .map_err(unavailable)?
+        {
+            gauge(ids.len());
+            return Ok(());
+        }
+    }
+    Err(unavailable("the index kept changing; retry"))
+}
+
+fn gauge(open: usize) {
+    metrics::gauge!("faucet_serve_rollbacks_pending").set(open as f64);
+}
+
+/// Remember `intent` before its rollback runs. Refused (503) at
+/// [`MAX_OPEN_INTENTS`] when it would be a new one.
+pub async fn record(state: &ServerState, intent: &RollbackIntent) -> Result<(), ServeError> {
+    let text = serde_json::to_string(intent).map_err(|e| ServeError::Internal(e.to_string()))?;
+    state
+        .history()
+        .meta_put(&intent_key(&intent.run_id), &text)
+        .await
+        .map_err(unavailable)?;
+    let id = intent.run_id.clone();
+    let result = update_index(state, |ids| {
+        if ids.contains(&id) {
+            return Ok(false);
+        }
+        if ids.len() >= MAX_OPEN_INTENTS {
+            return Err(ServeError::Unavailable(format!(
+                "rollback_intents_full: {} interrupted rollbacks are open; finish them with \
+                 `faucet rollback --resume` (or POST /v1/runs/{{id}}/rollback with `resume`) \
+                 before starting another",
+                ids.len()
+            )));
+        }
+        ids.push(id.clone());
+        Ok(true)
+    })
+    .await;
+    if result.is_err() {
+        let _ = state
+            .history()
+            .meta_delete(&intent_key(&intent.run_id))
+            .await;
+    }
+    result
+}
+
+/// Forget the intent of `run_id` (its rollback finished, was blocked, or its
+/// marker is gone). Best effort: a failure leaves it for the next reap.
+pub async fn clear(state: &ServerState, run_id: &str) {
+    let id = run_id.to_string();
+    let _ = update_index(state, |ids| {
+        let before = ids.len();
+        ids.retain(|i| *i != id);
+        Ok(ids.len() != before)
+    })
+    .await;
+    let _ = state.history().meta_delete(&intent_key(run_id)).await;
+}
+
+/// Publish the open count (the gauge, and the figure `/readyz` shows).
+pub async fn report(state: &ServerState) -> usize {
+    let n = open_ids(state).await.len();
+    gauge(n);
+    n
+}
+
+/// Finish the open intents a clustered server can finish (#1168 O3): each one
+/// whose run stored its config is completed through the runtime's rollback
+/// with `resume`, as the system, under the run's tenant. A completion that
+/// fails stays open and is tried again at the next tick; one whose marker is
+/// gone (a person finished it) is reaped once it is older than
+/// [`STALE_GRACE`]. A single server only reports.
+pub async fn resume_open(state: &ServerState) {
+    let open = open(state).await;
+    metrics::gauge!("faucet_serve_rollbacks_pending").set(open.len() as f64);
+    if open.is_empty() || !state.cluster().enabled() {
+        return;
+    }
+    for intent in open {
+        let rec = match state.history().get(&intent.run_id).await {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                clear(state, &intent.run_id).await;
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if rec.config_body.is_none() {
+            continue;
+        }
+        let principal = crate::runtime::Principal::new(
+            crate::serve::rbac::AuthContext::system("rollback-resume"),
+            crate::runtime::Origin::Trusted,
+        );
+        let req = crate::serve::handlers::runs::RollbackRequest {
+            invocation_id: Some(intent.invocation_id.clone()),
+            row: intent.row.clone(),
+            resume: true,
+            force: intent.force,
+            ..Default::default()
+        };
+        let outcome = match crate::runtime::server::rollback(state, &principal, &intent.run_id, req)
+            .await
+        {
+            Ok(report) if report.outcome.applied || report.blocked() => "done",
+            Ok(_) => "stale",
+            Err(e) => {
+                tracing::error!(run_id = %intent.run_id, error = %e, "completing an interrupted rollback failed; will retry");
+                "error"
+            }
+        };
+        metrics::counter!("faucet_serve_rollback_resumes_total", "outcome" => outcome).increment(1);
+        // `rollback` clears the intent itself once it finishes or is blocked;
+        // a "not applied" answer for an intent past its grace means no marker
+        // is left to complete.
+        if outcome == "stale" && Utc::now() - intent.requested_at > STALE_GRACE {
+            clear(state, &intent.run_id).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

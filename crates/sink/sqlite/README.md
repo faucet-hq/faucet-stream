@@ -502,6 +502,14 @@ have stored them in (the text, the number it spells, `1` / `0` for `true` /
 `rewind_commit_token`, `readback_source` (the `sqlite` source config
 `faucet verify` reads the destination back with). See the [rollback
 cookbook](https://faucet-hq.github.io/faucet-stream/cookbook/rollback/).
+
+**Idempotent undo (tombstones).** A committed undo leaves one row in
+`_faucet_run_journal` (`table_name = '__faucet_tombstone__'`, `key_json` naming
+the destination) written in the same transaction as the undo: the undo runs in one `BEGIN IMMEDIATE` transaction that also writes the tombstone. A repeat
+of `rollback_run` for the run answers from it (`applied`, note `already undone
+(tombstone)`, the first undo's counts) without touching the destination, so an
+interrupted rollback is finished by retrying it, even though the journal rows or
+the kept previous table are gone. `forget_run` removes it.
 Before-image lookup preserves quoted column names.
 
 SQLite journal keys follow the destination's affinity and unique-key collation.

@@ -150,6 +150,75 @@ impl RollbackOutcome {
     }
 }
 
+/// The reserved journal `table_name` of an undo tombstone (#1168 O3): one row
+/// per `(run, destination)` that a committed undo writes **in the same
+/// transaction** as its changes, so a retry after a failure between the undo
+/// and the state rewind reads a fact ("already undone") instead of inferring it
+/// from finding nothing. Every journal query filters `table_name` by the real
+/// destination, so a tombstone is invisible to them.
+pub const TOMBSTONE_TABLE: &str = "__faucet_tombstone__";
+
+/// The note of an outcome answered from a tombstone. A zero-row undo that
+/// carries it is a finished undo, not "nothing was found".
+pub const ALREADY_UNDONE_NOTE: &str = "already undone (tombstone)";
+
+/// The longest destination name written into a tombstone's `key_json` as is;
+/// a longer one is replaced by its SHA-256 (the key columns are bounded).
+const TOMBSTONE_NAME_LIMIT: usize = 200;
+
+fn tombstone_name(target: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if target.len() > TOMBSTONE_NAME_LIMIT {
+        Sha256::digest(target.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    } else {
+        target.to_string()
+    }
+}
+
+/// The `key_json` of a destination's tombstone: `{"undone":<name>}`, the name
+/// replaced by its SHA-256 hex when longer than 200 characters.
+pub fn tombstone_key(target: &str) -> String {
+    serde_json::json!({ "undone": tombstone_name(target) }).to_string()
+}
+
+/// The `key_json` of the marker a non-transactional undo (MySQL's table swap)
+/// writes **before** its first statement: `{"undoing":<name>}`. A retry that
+/// finds it without the [`tombstone_key`] row decides from the tables where the
+/// swap stopped.
+pub fn tombstone_undoing_key(target: &str) -> String {
+    serde_json::json!({ "undoing": tombstone_name(target) }).to_string()
+}
+
+/// The `before_json` of a tombstone: what the committed undo did.
+pub fn tombstone_image(deleted: u64, restored: u64) -> String {
+    serde_json::json!({ "deleted": deleted, "restored": restored }).to_string()
+}
+
+/// Decode a tombstone image into `(deleted, restored)`; an unreadable one
+/// counts as zero (the tombstone is still a fact that the undo committed).
+pub fn parse_tombstone_image(text: Option<&str>) -> (u64, u64) {
+    let v: serde_json::Value = text
+        .and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or_default();
+    let n = |k: &str| v.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    (n("deleted"), n("restored"))
+}
+
+/// What a committed undo of this run did, answered from its tombstone: the
+/// outcome a repeat of the undo returns without touching the destination.
+pub fn already_undone(deleted: u64, restored: u64) -> RollbackOutcome {
+    RollbackOutcome {
+        deleted,
+        restored,
+        conflicts: 0,
+        applied: true,
+        note: Some(ALREADY_UNDONE_NOTE.to_string()),
+    }
+}
+
 /// The canonical JSON text of a key tuple — the journal's row identity.
 /// Columns are emitted in the configured key order, so the same key always
 /// serialises identically.
@@ -725,5 +794,29 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn tombstones_name_the_destination_and_fit_the_key_columns() {
+        assert_eq!(tombstone_key("t"), r#"{"undone":"t"}"#);
+        assert_eq!(tombstone_undoing_key("t"), r#"{"undoing":"t"}"#);
+        assert_ne!(tombstone_key("a"), tombstone_key("b"));
+        // A long name is replaced by its hash, so the key stays bounded.
+        let long = "x".repeat(250);
+        let k = tombstone_key(&long);
+        assert!(k.len() < 100, "{k}");
+        assert_ne!(k, tombstone_key(&"x".repeat(251)));
+        assert_ne!(tombstone_key(&long), tombstone_undoing_key(&long));
+        assert_eq!(TOMBSTONE_TABLE.len(), 20);
+    }
+
+    #[test]
+    fn a_tombstone_image_round_trips_and_a_damaged_one_counts_zero() {
+        assert_eq!(parse_tombstone_image(Some(&tombstone_image(7, 3))), (7, 3));
+        assert_eq!(parse_tombstone_image(Some("not json")), (0, 0));
+        assert_eq!(parse_tombstone_image(None), (0, 0));
+        let o = already_undone(2, 1);
+        assert!(o.applied && o.note.as_deref() == Some(ALREADY_UNDONE_NOTE));
+        assert_eq!((o.deleted, o.restored, o.conflicts), (2, 1, 0));
     }
 }

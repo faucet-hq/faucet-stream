@@ -1837,15 +1837,22 @@ pub struct RollbackArgs {
     pub config: Option<PathBuf>,
     /// The run to undo — the id `faucet run` prints per row (and the value of
     /// the `_faucet_run_id` column). Required unless `--list`.
-    #[arg(long, required_unless_present = "list")]
+    #[arg(long, required_unless_present_any = ["list", "resume"])]
     pub run: Option<String>,
     /// The row the run wrote. Defaults to searching every root row's state
     /// for the run.
     #[arg(long)]
     pub row: Option<String>,
     /// List the undoable runs instead of undoing one.
-    #[arg(long, conflicts_with_all = ["dry_run", "force"])]
+    #[arg(long, conflicts_with_all = ["dry_run", "force", "resume"])]
     pub list: bool,
+    /// Finish every interrupted rollback of the config's root rows (or of
+    /// `--row`): each is completed exactly as it was requested, `--force`
+    /// only if it was. A run of the row does this by itself before it starts
+    /// when it can; this is for the ones it may not (older markers, changed
+    /// sink settings, failed attempts).
+    #[arg(long, conflicts_with_all = ["run", "dry_run", "force"])]
+    pub resume: bool,
     /// Show what would change without changing anything.
     #[arg(long)]
     pub dry_run: bool,

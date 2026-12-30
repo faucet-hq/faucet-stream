@@ -535,6 +535,14 @@ watermark. Sink hooks: `supports_rollback`, `rollback_run`, `forget_run`,
 `faucet verify` reads the destination back with). See the [rollback
 cookbook](https://faucet-hq.github.io/faucet-stream/cookbook/rollback/).
 
+**Idempotent undo (tombstones).** A committed undo leaves one row in
+`_faucet_run_journal` (`table_name = '__faucet_tombstone__'`, `key_json` naming
+the destination) written in the same transaction as the undo: append and upsert undo write the tombstone inside their transaction; the overwrite swap is bracketed by an `undoing` row committed first and an `undone` row after (InnoDB tables required). A repeat
+of `rollback_run` for the run answers from it (`applied`, note `already undone
+(tombstone)`, the first undo's counts) without touching the destination, so an
+interrupted rollback is finished by retrying it, even though the journal rows or
+the kept previous table are gone. `forget_run` removes it.
+
 The journal table is created on its own connection before the write
 transaction begins (MySQL commits an open transaction on any `CREATE TABLE`),
 so a journaled page stays one transaction. Before-images keep binary columns as
