@@ -10,6 +10,14 @@ It exposes:
   `assume_role` / `web_identity`). Its `Debug` impl never prints key material.
 - `build_client` — assembles an `aws_sdk_sqs::Client` from an optional region,
   an optional endpoint URL (LocalStack / VPC endpoints), and a `SqsCredentials`.
+- `build_client_for_sink` — the same client with the AWS SDK's own retry layer
+  turned **off**, for the write path. `SendMessageBatch` is not idempotent on a
+  standard queue: the SDK would resend a timed-out, reset or 5xx request inside
+  `.send()`, duplicating messages SQS already accepted. The sink classifies each
+  outcome itself (refused / not applied / unknown) and resends only what
+  provably did not take effect. This also removes the SDK's clock-skew and
+  expired-credential retry, which the sink handles through the expiry codes. The
+  source keeps `build_client`.
 
 Both connector crates re-export these, so end users import from
 `faucet-source-sqs` / `faucet-sink-sqs` directly and never depend on this crate

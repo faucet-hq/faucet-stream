@@ -34,6 +34,7 @@ yaml_serde.workspace = true
 testcontainers = "0.27"
 testcontainers-modules = { version = "0.15", features = ["localstack"] }
 wiremock = "0.6"
+metrics-util.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

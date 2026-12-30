@@ -44,8 +44,13 @@ fn failure(id: &str, sender_fault: bool) -> Value {
     json!({"Id": id, "SenderFault": sender_fault, "Code": "InternalError", "Message": "try later"})
 }
 
+/// With `fifo_batch: true` a transient per-entry failure resends only the
+/// failed message: the later message SQS already accepted is never reopened or
+/// sent again (#1168 R127). (This replaces
+/// `a_fifo_retry_resends_the_failed_message_and_the_rest_of_its_group`, which
+/// asserted that the accepted later message was resent: the defect.)
 #[tokio::test]
-async fn a_fifo_retry_resends_the_failed_message_and_the_rest_of_its_group() {
+async fn batched_fifo_does_not_resend_an_accepted_entry() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(header("x-amz-target", TARGET))
@@ -55,12 +60,12 @@ async fn a_fifo_retry_resends_the_failed_message_and_the_rest_of_its_group() {
         .await;
     Mock::given(method("POST"))
         .and(header("x-amz-target", TARGET))
-        .respond_with(reply(&["0", "1"], json!([])))
+        .respond_with(reply(&["0"], json!([])))
         .mount(&server)
         .await;
-    let sink = SqsSink::new(config(&server.uri(), "orders.fifo", 10))
-        .await
-        .unwrap();
+    let mut cfg = config(&server.uri(), "orders.fifo", 10);
+    cfg.fifo_batch = true;
+    let sink = SqsSink::new(cfg).await.unwrap();
 
     let out = sink
         .write_batch_partial(&[json!({"n": 1}), json!({"n": 2})])
@@ -70,11 +75,9 @@ async fn a_fifo_retry_resends_the_failed_message_and_the_rest_of_its_group() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
     let resent: Value = serde_json::from_slice(&requests[1].body).unwrap();
-    assert_eq!(
-        resent["Entries"].as_array().unwrap().len(),
-        2,
-        "the later message of the group is resent behind the failed one"
-    );
+    let entries = resent["Entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "only the failed message is resent");
+    assert_eq!(entries[0]["Id"], "0");
 }
 
 #[tokio::test]
@@ -135,7 +138,7 @@ async fn a_refused_request_fails_its_messages_without_retrying() {
 
     let out = sink.write_batch_partial(&[json!({"n": 1})]).await.unwrap();
     let err = out[0].as_ref().unwrap_err().to_string();
-    assert!(err.contains("failed after 1 attempt(s)"), "{err}");
+    assert!(err.contains("refused"), "{err}");
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
@@ -230,10 +233,10 @@ async fn check_fails_a_fifo_queue_without_a_deduplication_source() {
     assert_eq!(report.failed_count(), 0, "{report:?}");
 }
 
-/// A request refused with a retriable error code is sent again after the
-/// backoff, and the page lands on the retry.
+/// A request the service declined with a throttling code (it did not act) is
+/// sent again after the backoff, and the page lands on the retry.
 #[tokio::test]
-async fn a_retriable_request_failure_is_retried_after_the_backoff() {
+async fn a_throttled_batch_is_resent() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(header("x-amz-target", TARGET))
@@ -241,8 +244,8 @@ async fn a_retriable_request_failure_is_retried_after_the_backoff() {
             ResponseTemplate::new(400)
                 .insert_header("content-type", "application/x-amz-json-1.0")
                 .set_body_json(json!({
-                    "__type": "com.amazonaws.sqs#InternalError",
-                    "message": "try later"
+                    "__type": "com.amazonaws.sqs#RequestThrottled",
+                    "message": "slow down"
                 })),
         )
         .up_to_n_times(1)

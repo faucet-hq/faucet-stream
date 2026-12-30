@@ -80,7 +80,9 @@ pub(crate) fn classify_put_error(
         return PutClass::NotApplied;
     }
     match kind {
-        FailureKind::Dispatch { connect_phase: true } => PutClass::NotApplied,
+        FailureKind::Dispatch {
+            connect_phase: true,
+        } => PutClass::NotApplied,
         FailureKind::Dispatch { .. }
         | FailureKind::Timeout
         | FailureKind::Response
@@ -212,22 +214,45 @@ mod tests {
         use FailureKind::*;
         // Throttling and expiry codes are resent whatever the status.
         for code in [
-    "RequestThrottled",
-    "ThrottlingException",
-    "Throttling",
-    "KmsThrottled",
-            "ExpiredTokenException", "RequestExpired", "RequestTimeTooSkewed"] {
-            assert_eq!(class(Some(400), Some(code), Service), PutClass::NotApplied, "{code}");
-            assert_eq!(class(Some(503), Some(code), Service), PutClass::NotApplied, "{code}");
+            "RequestThrottled",
+            "ThrottlingException",
+            "Throttling",
+            "KmsThrottled",
+            "ExpiredTokenException",
+            "RequestExpired",
+            "RequestTimeTooSkewed",
+        ] {
+            assert_eq!(
+                class(Some(400), Some(code), Service),
+                PutClass::NotApplied,
+                "{code}"
+            );
+            assert_eq!(
+                class(Some(503), Some(code), Service),
+                PutClass::NotApplied,
+                "{code}"
+            );
         }
         assert_eq!(class(Some(429), None, Service), PutClass::NotApplied);
         // A connect-phase dispatch failure is resent; any other is unknown.
         assert_eq!(
-            class(None, None, Dispatch { connect_phase: true }),
+            class(
+                None,
+                None,
+                Dispatch {
+                    connect_phase: true
+                }
+            ),
             PutClass::NotApplied
         );
         assert_eq!(
-            class(None, None, Dispatch { connect_phase: false }),
+            class(
+                None,
+                None,
+                Dispatch {
+                    connect_phase: false
+                }
+            ),
             PutClass::Unknown
         );
         assert_eq!(class(None, None, Timeout), PutClass::Unknown);
@@ -235,7 +260,11 @@ mod tests {
         assert_eq!(class(None, None, Unrecognised), PutClass::Unknown);
         // Every 5xx without a throttling code is unknown.
         for status in [500u16, 502, 503, 504] {
-            assert_eq!(class(Some(status), None, Service), PutClass::Unknown, "{status}");
+            assert_eq!(
+                class(Some(status), None, Service),
+                PutClass::Unknown,
+                "{status}"
+            );
             assert_eq!(
                 class(Some(status), Some("InternalFailure"), Service),
                 PutClass::Unknown
@@ -248,7 +277,11 @@ mod tests {
             (403, "AccessDeniedException"),
             (400, "KMSAccessDeniedException"),
         ] {
-            assert_eq!(class(Some(status), Some(code), Service), PutClass::Refused, "{code}");
+            assert_eq!(
+                class(Some(status), Some(code), Service),
+                PutClass::Refused,
+                "{code}"
+            );
         }
         assert_eq!(class(None, None, Construction), PutClass::Refused);
     }

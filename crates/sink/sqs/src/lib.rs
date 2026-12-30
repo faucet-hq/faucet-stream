@@ -10,11 +10,14 @@
 //! FIFO `message_group_id` / `message_deduplication_id`, and DLQ-routable
 //! per-record outcomes.
 //!
-//! Delivery is **at-least-once**: an ambiguous whole-request failure that is
-//! retried can double-write messages that actually landed. On a FIFO queue set
-//! `message_deduplication_id_field` (or enable content-based dedup on the
-//! queue) so replays within the 5-minute dedup window converge.
+//! Delivery is **at-least-once** at the run level (a replayed page can
+//! double-write), but a request whose outcome is unknown (a timeout, a reset
+//! after the body was written, any 5xx) is **never resent inside the run**. On
+//! a FIFO queue set `message_deduplication_id_field` (or enable content-based
+//! dedup on the queue) so a replayed page within the 5-minute dedup window
+//! converges.
 
+mod classify;
 mod config;
 mod sink;
 
@@ -22,7 +25,7 @@ pub use config::{MAX_BATCH_BYTES, MAX_ENTRIES_PER_REQUEST, MAX_MESSAGE_BYTES, Sq
 pub use sink::SqsSink;
 
 // Shared connection types, re-exported so users need only this crate.
-pub use faucet_common_sqs::{SqsCredentials, build_client};
+pub use faucet_common_sqs::{SqsCredentials, build_client, build_client_for_sink};
 
 /// The connector's static descriptor (RFC 0013): its capabilities, answered from config alone.
 pub const DESCRIPTOR: faucet_core::ConnectorDescriptor =

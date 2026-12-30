@@ -132,6 +132,35 @@ pub async fn build_client(
     endpoint_url: Option<&str>,
     credentials: &SqsCredentials,
 ) -> Result<aws_sdk_sqs::Client, FaucetError> {
+    build_client_with(region, endpoint_url, credentials, true).await
+}
+
+/// [`build_client`] for a **write** path: the SDK's own retry layer is turned
+/// off (`RetryConfig::disabled()`).
+///
+/// `SendMessageBatch` is not idempotent on a standard queue. The SDK resends a
+/// timed-out, reset or 5xx request inside `.send()` before faucet sees an
+/// error, so a request SQS already applied is written twice and the sink cannot
+/// tell. With the SDK layer off the sink classifies each outcome itself and
+/// resends only what provably did not take effect. The source keeps
+/// [`build_client`]: receives are safe to retry.
+///
+/// Disabling the SDK retries also removes its clock-skew and expired-credential
+/// retry; the sink handles the expiry error codes itself.
+pub async fn build_client_for_sink(
+    region: Option<&str>,
+    endpoint_url: Option<&str>,
+    credentials: &SqsCredentials,
+) -> Result<aws_sdk_sqs::Client, FaucetError> {
+    build_client_with(region, endpoint_url, credentials, false).await
+}
+
+async fn build_client_with(
+    region: Option<&str>,
+    endpoint_url: Option<&str>,
+    credentials: &SqsCredentials,
+    sdk_retries: bool,
+) -> Result<aws_sdk_sqs::Client, FaucetError> {
     check_host_identity(region, credentials)?;
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
     if let Some(region) = region {
@@ -174,6 +203,9 @@ pub async fn build_client(
     }
     let sdk_config = loader.load().await;
     let mut sqs_config = aws_sdk_sqs::config::Builder::from(&sdk_config);
+    if !sdk_retries {
+        sqs_config = sqs_config.retry_config(aws_sdk_sqs::config::retry::RetryConfig::disabled());
+    }
     if let Some(endpoint) = endpoint_url {
         sqs_config = sqs_config.endpoint_url(endpoint);
     }
