@@ -976,7 +976,7 @@ async fn a_token_method_name_is_checked_when_resolved() {
     let config = GrpcStreamConfig::new(
         &server.endpoint,
         "faucet.test.echo.EchoService",
-        "${m}",
+        "{m}",
         common::descriptor_set_path(),
     );
     let stream = GrpcStream::new(config).expect("a token name is not checked at construction");

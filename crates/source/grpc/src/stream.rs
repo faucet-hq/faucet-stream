@@ -58,8 +58,8 @@ impl GrpcStream {
         // A method whose cardinality disagrees with `rpc_kind` would silently
         // read one message (unary mode on a stream) or fail late; refuse it
         // while the config loads. A name with a matrix token is checked when
-        // it is resolved (R513).
-        if !config.service_name.contains("${") && !config.method_name.contains("${") {
+        // it is resolved (R513); context tokens are `{name}`.
+        if !config.service_name.contains('{') && !config.method_name.contains('{') {
             check_rpc_kind(
                 &pool,
                 config.rpc_kind,
