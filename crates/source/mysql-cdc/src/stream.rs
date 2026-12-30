@@ -239,7 +239,7 @@ impl Source for MysqlCdcSource {
     }
 
     fn dataset_uri(&self) -> String {
-        let base = faucet_core::redact_uri_credentials(&self.config.connection_url);
+        let base = faucet_core::redact_uri_credentials_identity(&self.config.connection_url);
         if self.config.include_tables.is_empty() {
             base
         } else {

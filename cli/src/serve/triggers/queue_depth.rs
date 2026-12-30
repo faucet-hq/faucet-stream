@@ -128,7 +128,11 @@ impl Watcher for QueueDepthWatcher {
         // outcome is unknown (the history failed after the submission) leaves
         // the crossing pending: the next poll re-fires it under the same key,
         // which replays a run that did start.
-        if matches!(outcome, FireOutcome::Error(_)) {
+        // A refusal before any run key was claimed is definite: retract it so
+        // the watcher backs off like any other uncommitted fire.
+        let definite =
+            matches!(&outcome, FireOutcome::Error(m) if m.starts_with("submission refused"));
+        if matches!(outcome, FireOutcome::Error(_)) && !definite {
             return uncommitted_result(outcome);
         }
         if let Err(e) = history.trigger_edge_retract(&self.name, edge).await {

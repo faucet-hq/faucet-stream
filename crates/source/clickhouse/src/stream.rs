@@ -651,7 +651,7 @@ impl Source for ClickHouseSource {
     fn dataset_uri(&self) -> String {
         format!(
             "{}?query={}",
-            faucet_core::redact_uri_credentials(&self.base_url),
+            faucet_core::redact_uri_credentials_identity(&self.base_url),
             self.config.query
         )
     }

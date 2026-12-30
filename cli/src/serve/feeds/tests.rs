@@ -826,3 +826,12 @@ async fn forgetting_a_delete_proof_survives_an_unreachable_history() {
     );
     service::forget_delete_proof(&state, &delete_change("c1", "executed")).await;
 }
+
+#[test]
+fn a_skip_retry_is_recognised_across_principal_spellings() {
+    use super::service::same_principal;
+    assert!(same_principal("alice", "alice"));
+    assert!(same_principal("acme:alice", "alice"));
+    assert!(same_principal("acme::alice", "acme:alice"));
+    assert!(!same_principal("acme:alice", "acme:bob"));
+}

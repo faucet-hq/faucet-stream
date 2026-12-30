@@ -744,7 +744,7 @@ impl faucet_core::Source for FileSource {
 
     fn dataset_uri(&self) -> String {
         if self.http.is_some() {
-            return faucet_core::util::redact_uri_credentials(&self.config.path);
+            return faucet_core::util::redact_uri_credentials_identity(&self.config.path);
         }
         let p = std::path::Path::new(&self.config.path);
         let abs = if p.is_absolute() {

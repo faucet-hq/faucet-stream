@@ -327,6 +327,22 @@ macro_rules! migrate {
                     return Err(e);
                 }
             }
+            if found < 12 {
+                // A crossing that was disarmed before confirmations were
+                // stored had its run submitted: settle it, or the first poll
+                // after the upgrade fires it again (#1168, CORE-R19).
+                $crate::serve::history::sql::retrying_locks("settling queue crossings", || async {
+                    sqlx::query(
+                        "UPDATE faucet_serve_trigger_edges SET confirmed = ordinal \
+                         WHERE armed = '0' AND confirmed IS NULL",
+                    )
+                    .execute($pool)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| ctx("settling queue crossings", e))
+                })
+                .await?;
+            }
             if found < 2 {
                 // Keyset batches: only a small page of bodies is in memory at
                 // once (#1168, R440).
@@ -412,12 +428,16 @@ macro_rules! migrate {
             let mut after = String::new();
             let mut indexed = 0usize;
             loop {
-                let (n, last) = $crate::serve::history::sql::label_batch!(
-                    $pool,
-                    $begin_write,
-                    &after,
-                    $crate::serve::history::sql::LABEL_BATCH
-                )?;
+                let (n, last) =
+                    $crate::serve::history::sql::retrying_locks("indexing run labels", || async {
+                        $crate::serve::history::sql::label_batch!(
+                            $pool,
+                            $begin_write,
+                            &after,
+                            $crate::serve::history::sql::LABEL_BATCH
+                        )
+                    })
+                    .await?;
                 if n == 0 {
                     break;
                 }
@@ -458,6 +478,7 @@ macro_rules! migrate {
                 .bind(version.to_string())
                 .execute($pool)
                 .await
+                .map(|_| ())
                 .map_err(|e| ctx("stamping the run-history schema version", e))?;
             }
             Ok::<(), $crate::serve::history::HistoryError>(())
@@ -652,6 +673,32 @@ pub async fn lock_backoff(attempt: u32) {
     };
     #[allow(clippy::disallowed_methods)] // a bounded retry pause outside any backend call context
     tokio::time::sleep(Duration::from_millis(base_ms + jitter)).await;
+}
+
+/// Run a migration step, retrying it when the database says it could not take
+/// a row or table lock within the migration's short `lock_timeout` (a busy
+/// peer holding a run row): the same bounded retries as [`run_ddl`], so a
+/// peer's transaction cannot abort startup (#1168, R441).
+pub async fn retrying_locks<T, F, Fut>(what: &str, mut step: F) -> Result<T, HistoryError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, HistoryError>>,
+{
+    let attempts = ddl_lock_attempts().max(1);
+    for attempt in 1..=attempts {
+        match step().await {
+            Err(e) if attempt < attempts && e.to_string().contains("lock timeout") => {
+                tracing::warn!(
+                    attempt,
+                    what,
+                    "run history: migration step waiting for a lock"
+                );
+                lock_backoff(attempt).await;
+            }
+            other => return other,
+        }
+    }
+    unreachable!("the loop returns on its last attempt")
 }
 
 /// What a failed migration attempt does next.

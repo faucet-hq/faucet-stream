@@ -155,6 +155,16 @@ pub fn read_google_credentials_file(
 ) -> Result<String, FaucetError> {
     use std::io::Read;
     let policy = caller_policy();
+    // Stat before opening: opening a FIFO or device by name can block.
+    if let Ok(meta) = std::fs::metadata(path)
+        && !meta.is_file()
+    {
+        return Err(refused(
+            connector,
+            field,
+            "the key file is not a regular file",
+        ));
+    }
     let file = crate::path_guard::open_within(path, policy.as_deref())
         .map_err(|e| refused(connector, field, format!("reading the key file: {e}")))?;
     let meta = file

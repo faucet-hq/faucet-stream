@@ -1261,6 +1261,7 @@ macro_rules! impl_feed_store {
                 .await
                 .map_err(Self::be)?;
                 let need = i64::try_from(bytes).unwrap_or(i64::MAX);
+                let read = rows.len() as u64;
                 let mut sum: i64 = 0;
                 for row in rows {
                     let size: i64 = row.try_get(0).map_err(Self::be)?;
@@ -1268,6 +1269,12 @@ macro_rules! impl_feed_store {
                     if sum >= need {
                         return Ok(Some(true));
                     }
+                }
+                // The read stopped at `max_rows` without reaching the
+                // threshold: more events follow that it did not count, so the
+                // answer is unknown, never "no".
+                if read >= max_rows.max(1) {
+                    return Ok(None);
                 }
                 Ok(Some(false))
             }

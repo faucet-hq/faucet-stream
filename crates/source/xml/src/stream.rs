@@ -1011,7 +1011,7 @@ impl SourceDriver for XmlDriver {
     fn dataset_uri(&self) -> String {
         format!(
             "{}{}",
-            faucet_core::redact_uri_credentials(&self.config.base_url),
+            faucet_core::redact_uri_credentials_identity(&self.config.base_url),
             self.config.path
         )
     }

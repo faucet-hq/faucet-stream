@@ -290,10 +290,10 @@ impl DeliveryStatus {
                 self.seen_epoch = Some(epoch);
                 true
             }
+            // Never observed (a status written before epochs were noted): the
+            // epoch is unknown history, not a move, so adopt it and keep the
+            // state (a stalled delivery stays stalled across an upgrade).
             None => {
-                if epoch > 0 {
-                    self.reset();
-                }
                 self.seen_epoch = Some(epoch);
                 true
             }
@@ -867,11 +867,11 @@ mod tests {
         let mut s = DeliveryStatus::default();
         s.finish(&claim("a", 1, 3), &Outcome::Failed("x".into()), 10, 3, now);
         assert_eq!(s.consecutive_failures, 1);
-        assert!(s.observe_epoch(1), "a move happened before we looked");
-        assert_eq!((s.consecutive_failures, s.seen_epoch), (0, Some(1)));
+        assert!(s.observe_epoch(1), "adopted without resetting");
+        assert_eq!((s.consecutive_failures, s.seen_epoch), (1, Some(1)));
         assert!(!s.observe_epoch(1), "nothing new");
         s.finish(&claim("b", 1, 3), &Outcome::Failed("y".into()), 10, 3, now);
-        assert!(s.observe_epoch(2), "a later move resets again");
+        assert!(s.observe_epoch(2), "a later move resets");
         assert_eq!(s.consecutive_failures, 0);
         // A never-moved delivery is just noted.
         let mut fresh = DeliveryStatus {
@@ -880,5 +880,12 @@ mod tests {
         };
         assert!(fresh.observe_epoch(0));
         assert_eq!(fresh.consecutive_failures, 2, "epoch 0 is not a move");
+        // Nor is the first epoch noted after an upgrade, whatever it is.
+        let mut old = DeliveryStatus {
+            health: Health::Stalled,
+            ..Default::default()
+        };
+        old.observe_epoch(7);
+        assert_eq!(old.health, Health::Stalled);
     }
 }

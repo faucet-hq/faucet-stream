@@ -1265,8 +1265,8 @@ pub async fn bound_seq_at_and_heads(backend: &dyn Backend) {
         assert_eq!(reaches(4, 20, 100).await, Some(true), "one oversized event");
         assert_eq!(
             reaches(1, 31, 3).await,
-            Some(false),
-            "only the first rows count"
+            None,
+            "a read cut by the cap cannot say no"
         );
         assert_eq!(reaches(1, 30, 3).await, Some(true));
         assert_eq!(reaches(6, 1, 100).await, Some(false), "nothing at the end");

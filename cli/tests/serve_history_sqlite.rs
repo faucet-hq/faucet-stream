@@ -3687,5 +3687,8 @@ async fn a_rooted_lineage_read_reports_unreadable_neighbours_and_ignores_the_res
     assert!(report.edges.is_empty());
     assert_eq!(report.skipped, 1, "only the edge next to the root was read");
     let elsewhere = s.catalog_lineage_report(Some("z"), 3).await.unwrap();
-    assert_eq!(elsewhere.skipped, 0, "an unrelated unreadable edge is not read");
+    assert_eq!(
+        elsewhere.skipped, 0,
+        "an unrelated unreadable edge is not read"
+    );
 }

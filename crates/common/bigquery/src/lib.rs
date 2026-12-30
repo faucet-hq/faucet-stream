@@ -89,9 +89,16 @@ fn check_credentials(creds: &BigQueryCredentials) -> Result<(), FaucetError> {
         BigQueryCredentials::ServiceAccountKey { json } => {
             faucet_core::resolve::check_google_credentials("bigquery", "auth", json)
         }
-        // The key file is read, once and checked, where the client is built
+        // Refused at config load / submit as before; the key is then read
+        // once, and checked again on the text, where the client is built
         // (`read_key_file`), never by the SDK from the path again.
-        BigQueryCredentials::ServiceAccountKeyPath { .. } => Ok(()),
+        BigQueryCredentials::ServiceAccountKeyPath { path } => {
+            faucet_core::resolve::check_google_credentials_file(
+                "bigquery",
+                "auth",
+                std::path::Path::new(path),
+            )
+        }
         BigQueryCredentials::ApplicationDefault => Ok(()),
     }
 }

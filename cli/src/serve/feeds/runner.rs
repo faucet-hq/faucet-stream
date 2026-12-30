@@ -580,15 +580,13 @@ async fn claim_step(
         // many size rows as the count threshold would flush on (#1168,
         // CORE-R23). An unknown answer claims.
         let max_rows = w.delivery.flush.max_events.min(100_000);
+        // The byte limit that applies to this delivery: a tenant's lower
+        // limit counts, as it does for the batch.
+        let (_, effective_bytes) = effective_batch(&w.delivery, w.tenant_limits.as_ref());
+        let threshold = w.delivery.flush.max_bytes.bytes().min(effective_bytes);
         let reached = w
             .store
-            .reaches_bytes(
-                &calls,
-                &w.feed.uid,
-                cursor,
-                w.delivery.flush.max_bytes.bytes(),
-                max_rows,
-            )
+            .reaches_bytes(&calls, &w.feed.uid, cursor, threshold, max_rows)
             .await
             .ok()?;
         if reached == Some(false) {

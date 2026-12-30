@@ -3204,6 +3204,14 @@ async fn settle_bookmark(state: &ServerState, t: &Target) -> Result<(), ServeErr
     committed
 }
 
+/// Whether two spellings name one principal: equal, or equal once a tenant
+/// qualifier (`tenant:name` / `tenant::name`) is dropped from either, so a
+/// retry by the same caller is recognised however the store recorded it.
+pub(crate) fn same_principal(a: &str, b: &str) -> bool {
+    let bare = |s: &str| s.rsplit([':']).next().unwrap_or(s).to_string();
+    a == b || bare(a) == bare(b)
+}
+
 /// Move a delivery forward past events that will not be delivered, leaving
 /// a gap that names them. `to` is the next event to read; default: one
 /// event past the position.
@@ -3239,10 +3247,11 @@ pub async fn skip(
                     .gaps(&store_calls(), &t.feed.uid, Some(&t.dref.uid))
                     .await
                     .map_err(store_error)?;
-                if gaps
-                    .iter()
-                    .any(|g| g.from.get() == f && g.to.get() == wanted && g.by == actor.principal)
-                {
+                if gaps.iter().any(|g| {
+                    g.from.get() == f
+                        && g.to.get() == wanted
+                        && same_principal(&g.by, &actor.principal)
+                }) {
                     return Ok(Moved {
                         from: f,
                         to: wanted,
