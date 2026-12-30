@@ -2035,3 +2035,235 @@ async fn topology_destination_static_follows_the_config() {
             .unwrap();
     assert!(!dated.destination_static());
 }
+
+// ── #1168 R168, R306, R307, R308: topology lineage ───────────────────────────
+
+#[cfg(feature = "lineage")]
+fn lineage_events(path: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("one RunEvent per line"))
+        .collect()
+}
+
+/// R168 + R307: a node failed by `profiling.on_drift: fail` ends its lineage
+/// run with FAIL (it was COMPLETE), and the terminal event keeps START's
+/// nominal start and carries a nominal end.
+#[tokio::test]
+#[cfg(feature = "lineage")]
+async fn profile_drift_failure_ends_the_lineage_run_with_fail_and_keeps_the_nominal_start() {
+    let dir = TempDir::new().unwrap();
+    let csv = dir.path().join("orders.csv");
+    let out = dir.path().join("o.jsonl");
+    let state = dir.path().join("state");
+    let events = dir.path().join("lineage.jsonl");
+    let config = |on_drift: &str| {
+        parse(&format!(
+            r#"version: 1
+name: topo_lin
+profiling: {{ min_history: 2, window: 5, on_drift: {on_drift} }}
+lineage:
+  namespace: ns
+  transport: {{ type: file, config: {{ path: {ev} }} }}
+pipeline:
+  sources:
+    o: {{ type: csv, config: {{ path: {csv} }} }}
+  sinks:
+    out: {{ type: jsonl, config: {{ path: {out}, append: false }} }}
+  state: {{ type: file, config: {{ path: {state} }} }}
+  nodes:
+    s: {{ kind: source, ref: o }}
+    w: {{ kind: sink, ref: out }}
+  edges:
+    - {{ from: s, to: w }}
+"#,
+            csv = csv.display(),
+            out = out.display(),
+            state = state.display(),
+            ev = events.display(),
+        ))
+    };
+    let auth = build_auth_catalog(None).unwrap();
+    for _ in 0..2 {
+        write(
+            &csv,
+            "order_id,country_code,amount\n1,US,10\n2,US,5\n3,IN,7\n4,DE,3\n",
+        );
+        let s = faucet_cli::topology::run_topology(
+            &config("warn"),
+            &auth,
+            faucet_cli::topology::TopologyRunOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!s.had_failures(), "{s:?}");
+    }
+    let before = lineage_events(&events).len();
+    write(
+        &csv,
+        "order_id,country_code,amount\n1,BR,10\n2,BR,5\n3,BR,7\n4,BR,3\n",
+    );
+    let s = faucet_cli::topology::run_topology(
+        &config("fail"),
+        &auth,
+        faucet_cli::topology::TopologyRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(s.had_failures(), "{s:?}");
+    let evs: Vec<_> = lineage_events(&events).split_off(before);
+    let kinds: Vec<&str> = evs
+        .iter()
+        .map(|e| e["eventType"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["START", "FAIL"], "{evs:?}");
+    let fail = &evs[1];
+    let message = fail["run"]["facets"]["errorMessage"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("Profile drift"), "{fail}");
+    let nominal = |e: &serde_json::Value| e["run"]["facets"]["nominalTime"].clone();
+    assert_eq!(
+        nominal(&evs[0])["nominalStartTime"],
+        nominal(fail)["nominalStartTime"],
+        "the terminal event keeps START's nominal start"
+    );
+    let start = chrono::DateTime::parse_from_rfc3339(
+        nominal(&evs[0])["nominalStartTime"].as_str().unwrap(),
+    )
+    .unwrap();
+    let end =
+        chrono::DateTime::parse_from_rfc3339(nominal(fail)["nominalEndTime"].as_str().unwrap())
+            .unwrap();
+    assert!(end >= start);
+}
+
+/// R306: a run the lease refuses emits no lineage at all.
+#[tokio::test]
+#[cfg(feature = "lineage")]
+async fn a_refused_lease_emits_no_lineage_start() {
+    use faucet_core::StateStore;
+    let dir = TempDir::new().unwrap();
+    let csv = orders_csv(dir.path());
+    let out = dir.path().join("out.jsonl");
+    let state = dir.path().join("state");
+    let events = dir.path().join("lineage.jsonl");
+    let cfg = parse(&format!(
+        r#"version: 1
+name: linear
+lineage:
+  namespace: ns
+  transport: {{ type: file, config: {{ path: {ev} }} }}
+pipeline:
+  state: {{ type: file, config: {{ path: {state} }} }}
+  sources:
+    o: {{ type: csv, config: {{ path: {csv} }} }}
+  sinks:
+    out: {{ type: jsonl, config: {{ path: {out} }} }}
+  nodes:
+    s: {{ kind: source, ref: o }}
+    w: {{ kind: sink, ref: out }}
+  edges:
+    - {{ from: s, to: w }}
+"#,
+        ev = events.display(),
+        state = state.display(),
+        csv = csv.display(),
+        out = out.display(),
+    ));
+    let store: std::sync::Arc<dyn StateStore> =
+        std::sync::Arc::new(faucet_core::FileStateStore::new(&state));
+    let _held = faucet_cli::pipeline_state::lease::acquire(store, "linear::w", "someone-else")
+        .await
+        .unwrap();
+    let auth = build_auth_catalog(None).unwrap();
+    let err = faucet_cli::topology::run_topology(
+        &cfg,
+        &auth,
+        faucet_cli::topology::TopologyRunOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, faucet_cli::error::CliError::LeaseHeld(_)),
+        "{err}"
+    );
+    assert!(
+        lineage_events(&events).is_empty(),
+        "no START, ABORT or FAIL for a run that was never admitted"
+    );
+}
+
+/// R308 (+ R307): `emit_on.running` sends a RUNNING heartbeat per sink node in
+/// topology mode, with no `outputStatistics` (the graph has no live counter).
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(all(feature = "lineage", feature = "source-rest"))]
+async fn a_topology_sends_a_statistics_free_running_heartbeat() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"data": [{"id": 1}, {"id": 2}]}))
+                .set_delay(std::time::Duration::from_millis(3200)),
+        )
+        .mount(&server)
+        .await;
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("out.jsonl");
+    let events = dir.path().join("lineage.jsonl");
+    let cfg = parse(&format!(
+        r#"version: 1
+name: beat
+lineage:
+  namespace: ns
+  heartbeat_interval: 1
+  emit_on: {{ start: true, running: true, complete: true }}
+  transport: {{ type: file, config: {{ path: {ev} }} }}
+pipeline:
+  sources:
+    o:
+      type: rest
+      config:
+        base_url: "{url}"
+        path: /items
+        records_path: "$.data[*]"
+        pagination: {{ type: None }}
+  sinks:
+    out: {{ type: jsonl, config: {{ path: {out} }} }}
+  nodes:
+    s: {{ kind: source, ref: o }}
+    w: {{ kind: sink, ref: out }}
+  edges:
+    - {{ from: s, to: w }}
+"#,
+        url = server.uri(),
+        ev = events.display(),
+        out = out.display(),
+    ));
+    let auth = build_auth_catalog(None).unwrap();
+    let s = faucet_cli::topology::run_topology(
+        &cfg,
+        &auth,
+        faucet_cli::topology::TopologyRunOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(!s.had_failures(), "{s:?}");
+    let evs = lineage_events(&events);
+    let running: Vec<_> = evs.iter().filter(|e| e["eventType"] == "RUNNING").collect();
+    assert!(!running.is_empty(), "{evs:?}");
+    for r in &running {
+        assert_eq!(r["job"]["name"], "beat.w");
+        assert!(r["outputs"][0].get("outputFacets").is_none(), "{r}");
+    }
+    let kinds: Vec<&str> = evs
+        .iter()
+        .map(|e| e["eventType"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.first(), Some(&"START"));
+    assert_eq!(kinds.last(), Some(&"COMPLETE"));
+}

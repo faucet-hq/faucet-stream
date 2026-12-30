@@ -66,7 +66,12 @@ async fn test(args: NotifyTestArgs) -> CliResult<()> {
 
 /// Fail when no rule took the event or any delivery failed.
 fn test_verdict(kind: &str, outcomes: &[DeliveryOutcome]) -> CliResult<()> {
-    if !outcomes.iter().any(|o| o.action == "trigger") {
+    // A PagerDuty rule answers a `run_success` with a `resolve`, never a
+    // `trigger`: both count as a delivery (#1168 R506).
+    if !outcomes
+        .iter()
+        .any(|o| o.action == "trigger" || o.action == "resolve")
+    {
         return Err(CliError::Config(format!(
             "no notification rule delivered a `{kind}` event — check the rules' `on:`, \
              `min_severity` and `dlq_threshold`"

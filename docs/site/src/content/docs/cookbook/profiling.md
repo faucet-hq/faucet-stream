@@ -160,6 +160,7 @@ it.
 | `faucet_profile_runs_total` | `pipeline`, `row`, `outcome` | `stable` \| `drifted` \| `warming` |
 | `faucet_profile_columns` | `pipeline`, `row` | columns profiled in the latest run |
 | `faucet_profile_baseline_runs` | `pipeline`, `row` | runs currently in the baseline |
+| `faucet_profile_state_conflicts_total` | `pipeline`, `row` | lost compare-and-puts while folding a run into the baseline (retried up to 8 times); a reset can no longer be undone by a racing run on a store with compare-and-put |
 
 The shipped Prometheus rules include a `FaucetProfileDrift` alert on the
 counter.

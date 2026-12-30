@@ -168,6 +168,22 @@ pub struct ContractHit {
     pub fields: Vec<String>,
 }
 
+/// A writer of an affected dataset whose edge carried an affected column (or
+/// whose edge is opaque), with the columns it carries and its own contract
+/// check (R319).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AffectedWriter {
+    pub pipeline: String,
+    pub row: String,
+    /// The affected columns this writer's edge carries (empty when opaque).
+    pub columns: Vec<AffectedColumn>,
+    /// This writer's edge has no usable column lineage (opaque, or its facet
+    /// was evicted from the edge).
+    pub opaque: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract: Option<ContractHit>,
+}
+
 /// One declared consumer, with its own severity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AffectedConsumer {
@@ -200,6 +216,10 @@ pub struct AffectedDataset {
     pub contract: Option<ContractHit>,
     pub owners: Vec<String>,
     pub consumers: Vec<AffectedConsumer>,
+    /// Every writer whose edge into this dataset carried an affected column
+    /// (R319). `pipeline` / `row` above are the first of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writers: Vec<AffectedWriter>,
 }
 
 /// Where the planned schema came from.
@@ -264,16 +284,26 @@ pub async fn analyze(store: &dyn RunHistory, inputs: ImpactInputs<'_>) -> CliRes
         CliError::Config(format!("catalog read failed: {e}"))
     };
     let depth = inputs.depth.clamp(1, MAX_DEPTH);
-    let edges = store.catalog_lineage(None, depth).await.map_err(read)?;
     let node = inputs.node;
     let mut notes = Vec::new();
 
-    // 1. The row's sink dataset: the edge this (pipeline, row) last recorded.
-    let own_edge = edges
-        .iter()
-        .find(|e| e.pipeline == inputs.pipeline && e.row == node.id)
-        .cloned();
-    let Some(own_edge) = own_edge else {
+    // 1. The row's sink dataset: the edge this (pipeline, row) last recorded,
+    // found among the per-writer entries of the edges.
+    let Located {
+        edges,
+        skipped,
+        own,
+    } = locate_own_edge(store, inputs.pipeline, &node.id, depth)
+        .await
+        .map_err(read)?;
+    if skipped > 0 {
+        notes.push(format!(
+            "{skipped} lineage edge(s) around this dataset could not be read and are left out of \
+             the walk, so datasets downstream of them may be missing; the severity is at least \
+             unknown"
+        ));
+    }
+    let Some(own) = own else {
         notes.push(format!(
             "row '{}' of pipeline '{}' has no recorded run in the catalog — no lineage to walk; \
              run it once (with a `catalog:` block) and plan again",
@@ -288,12 +318,25 @@ pub async fn analyze(store: &dyn RunHistory, inputs: ImpactInputs<'_>) -> CliRes
                 None => PlannedFrom::Unknown,
             },
             delta: SchemaDelta::default(),
-            severity: Severity::None,
+            severity: if skipped > 0 {
+                Severity::Unknown
+            } else {
+                Severity::None
+            },
             affected: Vec::new(),
             owners: Vec::new(),
             notes,
         });
     };
+    let own_evicted = own.evicted;
+    if own_evicted {
+        notes.push(
+            "this edge keeps facets only for the most recent writers; this row's facet was \
+             evicted, so its effect is reported as unknown"
+                .to_string(),
+        );
+    }
+    let own_edge = own.edge;
     let sink = store
         .catalog_get_dataset(&own_edge.dst_id)
         .await
@@ -354,13 +397,30 @@ pub async fn analyze(store: &dyn RunHistory, inputs: ImpactInputs<'_>) -> CliRes
         (Some(cur), Some(plan)) => schema_delta(cur, plan, &ops),
         _ => SchemaDelta::default(),
     };
-    let unknown_delta = planned.is_none() || current.is_none();
+    let unknown_delta = planned.is_none() || current.is_none() || own_evicted;
 
     // 3. Downstream walk.
     let datasets = load_datasets(store, &edges, &own_edge.dst_id).await?;
-    let mut affected = walk_downstream(&own_edge, &edges, &datasets, &delta, unknown_delta, depth);
+    let (mut affected, truncated) = walk(
+        &own_edge,
+        &edges,
+        &datasets,
+        &delta,
+        unknown_delta,
+        depth,
+        visit_cap(&edges, depth),
+    );
+    if truncated {
+        notes.push(
+            "the downstream walk was truncated at its visit cap; the datasets left unvisited \
+             are reported as unknown"
+                .to_string(),
+        );
+    }
 
-    // 4. Contract escalation, per affected dataset's writing pipeline.
+    // 4. Contract escalation, per contributing writer of each affected
+    // dataset: every writer's own last config snapshot is checked against the
+    // columns that writer carries.
     let mut snapshots: HashMap<String, Option<crate::serve::history::catalog::ConfigSnapshot>> =
         HashMap::new();
     for a in affected.iter_mut() {
@@ -368,70 +428,88 @@ pub async fn analyze(store: &dyn RunHistory, inputs: ImpactInputs<'_>) -> CliRes
             // The changed row's own contract is what `plan` already checks.
             continue;
         }
-        let snap = match snapshots.get(&a.pipeline) {
-            Some(s) => s.clone(),
-            None => {
-                let s = store
-                    .catalog_last_config_snapshot(&a.pipeline)
-                    .await
-                    .map_err(read)?;
-                snapshots.insert(a.pipeline.clone(), s.clone());
-                s
+        let mut first_hit: Option<ContractHit> = None;
+        let mut escalate = false;
+        for w in a.writers.iter_mut() {
+            if w.pipeline.is_empty() {
+                continue;
             }
-        };
-        let Some(contract) = snap
-            .as_ref()
-            .and_then(|s| s.rows.get(&a.row))
-            .and_then(|r| r.contract.as_ref())
-        else {
-            continue;
-        };
-        let declared: Vec<String> = contract
-            .get("fields")
-            .and_then(Value::as_array)
-            .map(|f| {
-                f.iter()
-                    .filter_map(|x| x.get("name").and_then(Value::as_str))
-                    .map(String::from)
+            let snap = match snapshots.get(&w.pipeline) {
+                Some(s) => s.clone(),
+                None => {
+                    let s = store
+                        .catalog_last_config_snapshot(&w.pipeline)
+                        .await
+                        .map_err(read)?;
+                    snapshots.insert(w.pipeline.clone(), s.clone());
+                    s
+                }
+            };
+            let Some(contract) = snap
+                .as_ref()
+                .and_then(|s| s.rows.get(&w.row))
+                .and_then(|r| r.contract.as_ref())
+            else {
+                continue;
+            };
+            let declared: Vec<String> = contract
+                .get("fields")
+                .and_then(Value::as_array)
+                .map(|f| {
+                    f.iter()
+                        .filter_map(|x| x.get("name").and_then(Value::as_str))
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let version = contract
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            let hit: Vec<String> = if w.opaque || a.opaque {
+                // Every declared field may be affected; the contract is named
+                // so a reviewer knows a promise sits on this path.
+                declared.clone()
+            } else {
+                w.columns
+                    .iter()
+                    .filter(|c| c.change.severity() == Severity::Breaking)
+                    .map(|c| c.column.clone())
+                    .filter(|c| declared.contains(c))
                     .collect()
-            })
-            .unwrap_or_default();
-        let version = contract
-            .get("version")
-            .and_then(Value::as_str)
-            .unwrap_or("?")
-            .to_string();
-        let hit: Vec<String> = if a.opaque {
-            // Every declared field may be affected; the contract is named so a
-            // reviewer knows a promise sits on this path.
-            declared.clone()
-        } else {
-            a.columns
-                .iter()
-                .filter(|c| c.change.severity() == Severity::Breaking)
-                .map(|c| c.column.clone())
-                .filter(|c| declared.contains(c))
-                .collect()
-        };
-        if hit.is_empty() {
-            continue;
+            };
+            if hit.is_empty() {
+                continue;
+            }
+            if !w.opaque && !a.opaque {
+                escalate = true;
+            }
+            let h = ContractHit {
+                pipeline: w.pipeline.clone(),
+                row: w.row.clone(),
+                version,
+                fields: hit,
+            };
+            if first_hit.is_none() {
+                first_hit = Some(h.clone());
+            }
+            w.contract = Some(h);
         }
-        if !a.opaque {
+        if escalate {
             a.severity = Severity::Breaking;
         }
-        a.contract = Some(ContractHit {
-            pipeline: a.pipeline.clone(),
-            row: a.row.clone(),
-            version,
-            fields: hit,
-        });
+        a.contract = first_hit;
     }
 
-    let severity = affected
+    let mut severity = affected
         .iter()
         .map(|a| a.severity)
         .max()
         .unwrap_or(Severity::None);
+    if skipped > 0 {
+        severity = severity.max(Severity::Unknown);
+    }
     let mut owners: Vec<String> = affected
         .iter()
         .flat_map(|a| a.owners.iter().cloned())
@@ -622,9 +700,9 @@ pub fn schema_delta(current: &Value, planned: &Value, ops: &[ColumnOp]) -> Schem
     }
 }
 
-/// The recorded column-lineage facet of an edge as `out → ins`.
-fn edge_fields(edge: &CatalogLineageEdge) -> Option<BTreeMap<String, Vec<String>>> {
-    let fields = edge.column_lineage.as_ref()?.get("fields")?.as_object()?;
+/// A recorded column-lineage facet as `out → ins`.
+fn facet_fields(facet: &Value) -> Option<BTreeMap<String, Vec<String>>> {
+    let fields = facet.get("fields")?.as_object()?;
     Some(
         fields
             .iter()
@@ -684,8 +762,238 @@ fn affected_consumers(
         .collect()
 }
 
-/// BFS downstream from the changed row's sink, carrying the affected column
-/// set across each edge's column lineage.
+/// One writer's view of an edge: what a single `(pipeline, row)` contributes
+/// between two datasets.
+struct WriterEdge<'a> {
+    src: &'a str,
+    dst: &'a str,
+    dst_uri: &'a str,
+    pipeline: String,
+    row: String,
+    /// The writer's column-lineage facet; `None` makes its effect opaque.
+    facet: Option<&'a Value>,
+}
+
+/// Per-writer virtual edges (R231 / R319). A writer whose entry was evicted
+/// from its edge appears opaque; an edge that overflowed its eviction list
+/// adds an anonymous opaque writer, since any writer may be missing.
+fn writer_edges(edges: &[CatalogLineageEdge]) -> Vec<WriterEdge<'_>> {
+    let mut out = Vec::new();
+    for e in edges {
+        let present = e.per_writer();
+        for w in &present {
+            out.push(WriterEdge {
+                src: &e.src_id,
+                dst: &e.dst_id,
+                dst_uri: &e.dst_uri,
+                pipeline: w.pipeline.clone(),
+                row: w.row.clone(),
+                facet: facet_of(e, &w.pipeline, &w.row),
+            });
+        }
+        for ev in &e.evicted_writers {
+            if present
+                .iter()
+                .any(|w| w.pipeline == ev.pipeline && w.row == ev.row)
+            {
+                continue;
+            }
+            out.push(WriterEdge {
+                src: &e.src_id,
+                dst: &e.dst_id,
+                dst_uri: &e.dst_uri,
+                pipeline: ev.pipeline.clone(),
+                row: ev.row.clone(),
+                facet: None,
+            });
+        }
+        if e.evicted_overflow {
+            out.push(WriterEdge {
+                src: &e.src_id,
+                dst: &e.dst_id,
+                dst_uri: &e.dst_uri,
+                pipeline: String::new(),
+                row: String::new(),
+                facet: None,
+            });
+        }
+    }
+    out
+}
+
+/// The facet of `(pipeline, row)` on `e`, borrowed from the edge.
+fn facet_of<'a>(e: &'a CatalogLineageEdge, pipeline: &str, row: &str) -> Option<&'a Value> {
+    if e.writers.is_empty() {
+        return e.column_lineage.as_ref();
+    }
+    e.writers
+        .iter()
+        .find(|w| w.pipeline == pipeline && w.row == row)
+        .and_then(|w| w.column_lineage.as_ref())
+}
+
+/// What the located own edge says.
+struct OwnEdge {
+    /// A virtual edge carrying the row's own writer fields.
+    edge: CatalogLineageEdge,
+    /// The row's entry was evicted from the edge: its effect is unknown.
+    evicted: bool,
+}
+
+/// Where the row's own edge was found and the slice to walk from its sink.
+struct Located {
+    /// The edges around the row's own sink, `depth` hops each way.
+    edges: Vec<CatalogLineageEdge>,
+    /// Edges of that slice that could not be read (counted, never silently
+    /// dropped: a missing edge may hide a downstream dataset).
+    skipped: usize,
+    own: Option<OwnEdge>,
+}
+
+/// Find `(pipeline, row)`'s edge and the edges to walk from it. The sink
+/// dataset is looked up through the datasets the pipeline last wrote and only
+/// the edges around it are read (a frontier read, memory bounded by the walked
+/// slice); a row whose sink cannot be found that way falls back to one bounded
+/// scan of every edge. The slice that is walked is always re-read rooted at the
+/// row's own sink: the candidate that located the edge may be another sink of
+/// the pipeline, whose slice stops short of the row's downstream chain (R-ops
+/// M2). An evicted writer is attributed only to an edge into a dataset this
+/// pipeline wrote (M4).
+async fn locate_own_edge(
+    store: &dyn RunHistory,
+    pipeline: &str,
+    row: &str,
+    depth: u32,
+) -> Result<Located, crate::serve::history::HistoryError> {
+    use crate::serve::history::catalog::CatalogListFilter;
+    let sinks: Vec<String> = store
+        .catalog_list_datasets(&CatalogListFilter {
+            limit: 1000,
+            ..Default::default()
+        })
+        .await?
+        .datasets
+        .into_iter()
+        .filter(|d| d.pipeline == pipeline && d.roles.iter().any(|r| r == "sink"))
+        .map(|d| d.id)
+        .collect();
+    let known: HashSet<String> = sinks.iter().cloned().collect();
+    for id in sinks.iter().take(20) {
+        let report = store.catalog_lineage_full(Some(id), depth).await?;
+        if let Some(own) = own_edge_in_known(&report.edges, pipeline, row, Some(&known)) {
+            let report = if own.edge.dst_id == *id {
+                report
+            } else {
+                store
+                    .catalog_lineage_full(Some(&own.edge.dst_id), depth)
+                    .await?
+            };
+            return Ok(Located {
+                edges: report.edges,
+                skipped: report.skipped,
+                own: Some(own),
+            });
+        }
+    }
+    let report = store.catalog_lineage_full(None, depth).await?;
+    let own = own_edge_in_known(&report.edges, pipeline, row, Some(&known));
+    Ok(Located {
+        edges: report.edges,
+        skipped: report.skipped,
+        own,
+    })
+}
+
+/// The row's own edge among `edges`: its writer entry, else (when its entry may
+/// have been evicted) an opaque virtual edge.
+#[cfg(test)]
+fn own_edge_in(edges: &[CatalogLineageEdge], pipeline: &str, row: &str) -> Option<OwnEdge> {
+    own_edge_in_known(edges, pipeline, row, None)
+}
+
+/// [`own_edge_in`] limited, for the eviction fallback, to edges into
+/// `known_sinks` (the datasets the pipeline is recorded as having written);
+/// `None` = no limit.
+fn own_edge_in_known(
+    edges: &[CatalogLineageEdge],
+    pipeline: &str,
+    row: &str,
+    known_sinks: Option<&HashSet<String>>,
+) -> Option<OwnEdge> {
+    let virtual_edge = |e: &CatalogLineageEdge, w: &crate::serve::history::catalog::EdgeWriter| {
+        let mut edge = e.clone();
+        edge.pipeline = w.pipeline.clone();
+        edge.row = w.row.clone();
+        edge.last_run_id = w.last_run_id.clone();
+        edge.last_seen = w.last_seen;
+        edge.last_records = w.last_records;
+        edge.column_lineage = w.column_lineage.clone();
+        edge
+    };
+    for e in edges {
+        if let Some(w) = e
+            .per_writer()
+            .into_iter()
+            .find(|w| w.pipeline == pipeline && w.row == row)
+        {
+            return Some(OwnEdge {
+                edge: virtual_edge(e, &w),
+                evicted: false,
+            });
+        }
+    }
+    edges
+        .iter()
+        .find(|e| {
+            // An edge that names this row among its evicted writers is direct
+            // evidence it wrote there. Only the overflow case, where the names
+            // were not kept, is limited to datasets the pipeline is recorded
+            // as having written (M4): the dataset's own `pipeline` is its last
+            // writer, which an eviction makes another pipeline.
+            let named = e
+                .evicted_writers
+                .iter()
+                .any(|w| w.pipeline == pipeline && w.row == row);
+            named
+                || (e.may_have_evicted(pipeline, row)
+                    && known_sinks.is_none_or(|k| k.contains(&e.dst_id)))
+        })
+        .map(|e| OwnEdge {
+            edge: CatalogLineageEdge {
+                pipeline: pipeline.to_string(),
+                row: row.to_string(),
+                column_lineage: None,
+                ..e.clone()
+            },
+            evicted: true,
+        })
+}
+
+/// One writer's contribution to a downstream dataset.
+struct Contribution {
+    pipeline: String,
+    row: String,
+    columns: Vec<AffectedColumn>,
+    opaque: bool,
+}
+
+/// What a dataset has accumulated so far during the walk.
+struct Reached {
+    depth: u32,
+    uri: String,
+    columns: Vec<AffectedColumn>,
+    opaque: bool,
+    writers: Vec<Contribution>,
+}
+
+/// The most dataset visits a walk makes: every edge once per hop plus the
+/// datasets, capped so a cyclic or enormous graph cannot run away.
+fn visit_cap(edges: &[CatalogLineageEdge], depth: u32) -> usize {
+    (edges.len().saturating_mul(depth as usize) + edges.len() + 1).min(100_000)
+}
+
+/// [`walk`] without the truncation flag.
+#[cfg(test)]
 fn walk_downstream(
     own_edge: &CatalogLineageEdge,
     edges: &[CatalogLineageEdge],
@@ -694,6 +1002,34 @@ fn walk_downstream(
     unknown_delta: bool,
     depth: u32,
 ) -> Vec<AffectedDataset> {
+    walk(
+        own_edge,
+        edges,
+        datasets,
+        delta,
+        unknown_delta,
+        depth,
+        visit_cap(edges, depth),
+    )
+    .0
+}
+
+/// Walk downstream from the changed row's sink, carrying the affected column
+/// set across each writer's column lineage. A dataset keeps what every path
+/// has delivered so far and is visited again whenever a later path adds a
+/// column, a read, or opacity it did not have, so a longer path is never
+/// ignored (R318); its depth is the shortest path. The root is never revisited
+/// (a cycle cannot add columns to the changed row's own dataset). The result
+/// says whether the visit cap cut the walk short.
+fn walk(
+    own_edge: &CatalogLineageEdge,
+    edges: &[CatalogLineageEdge],
+    datasets: &HashMap<String, CatalogDataset>,
+    delta: &SchemaDelta,
+    unknown_delta: bool,
+    depth: u32,
+    cap: usize,
+) -> (Vec<AffectedDataset>, bool) {
     // Depth 0: the sink itself.
     let root_changes = delta.changes();
     let root_columns: Vec<AffectedColumn> = root_changes
@@ -728,85 +1064,166 @@ fn walk_downstream(
         consumers: root_ds
             .map(|d| affected_consumers(&d.consumers, &root_columns, unknown_delta))
             .unwrap_or_default(),
+        writers: Vec::new(),
     }];
 
-    // (dataset id, affected columns at that dataset, opaque so far)
-    let mut frontier: Vec<(String, Vec<AffectedColumn>, bool)> =
-        vec![(own_edge.dst_id.clone(), root_columns, unknown_delta)];
-    // A dataset is resolved only once every inbound edge of its hop has been
-    // weighed: one reached first by an edge reading unchanged columns is
-    // still affected through another edge carrying a changed one.
-    let mut resolved: HashSet<String> = HashSet::from([own_edge.dst_id.clone()]);
-    for hop in 1..=depth {
-        let mut reached: std::collections::BTreeMap<
-            String,
-            (Vec<AffectedColumn>, bool, &CatalogLineageEdge),
-        > = Default::default();
-        for (id, cols, opaque_so_far) in &frontier {
-            for e in edges
-                .iter()
-                .filter(|e| &e.src_id == id && !resolved.contains(&e.dst_id))
+    let root = own_edge.dst_id.as_str();
+    let vedges = writer_edges(edges);
+    let mut reached: BTreeMap<String, Reached> = BTreeMap::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut queued: HashSet<String> = HashSet::new();
+    queue.push_back(root.to_string());
+    queued.insert(root.to_string());
+    let mut visits = 0usize;
+    let mut truncated = false;
+    while let Some(id) = queue.pop_front() {
+        queued.remove(&id);
+        visits += 1;
+        if visits > cap {
+            truncated = true;
+            // This dataset was reached but never expanded: unknown from here on.
+            if let Some(r) = reached.get_mut(&id) {
+                r.opaque = true;
+            }
+            break;
+        }
+        let (cols, opaque_so_far, here) = if id == root {
+            (root_columns.clone(), unknown_delta, 0)
+        } else {
+            match reached.get(&id) {
+                Some(r) => (r.columns.clone(), r.opaque, r.depth),
+                None => continue,
+            }
+        };
+        if here >= depth {
+            continue;
+        }
+        for e in vedges.iter().filter(|e| e.src == id) {
+            // A cycle back to the changed row's own dataset adds nothing to it.
+            if e.dst == root {
+                continue;
+            }
+            let (acols, opaque) = edge_effect(e.facet, &cols, opaque_so_far);
+            if acols.is_empty() && !opaque {
+                // Nothing this writer reads changes.
+                continue;
+            }
+            let entry = reached.entry(e.dst.to_string()).or_insert_with(|| Reached {
+                depth: here + 1,
+                uri: e.dst_uri.to_string(),
+                columns: Vec::new(),
+                opaque: false,
+                writers: Vec::new(),
+            });
+            let mut changed = false;
+            if here + 1 < entry.depth {
+                entry.depth = here + 1;
+                changed = true;
+            }
+            changed |= merge_columns(&mut entry.columns, acols.clone());
+            if opaque && !entry.opaque {
+                entry.opaque = true;
+                changed = true;
+            }
+            match entry
+                .writers
+                .iter_mut()
+                .find(|w| w.pipeline == e.pipeline && w.row == e.row)
             {
-                let (affected_cols, opaque) = edge_effect(e, cols, *opaque_so_far);
-                let entry = reached
-                    .entry(e.dst_id.clone())
-                    .or_insert_with(|| (Vec::new(), false, e));
-                entry.1 |= opaque;
-                merge_columns(&mut entry.0, affected_cols);
+                Some(w) => {
+                    changed |= merge_columns(&mut w.columns, acols);
+                    if opaque && !w.opaque {
+                        w.opaque = true;
+                        changed = true;
+                    }
+                }
+                None => {
+                    entry.writers.push(Contribution {
+                        pipeline: e.pipeline.clone(),
+                        row: e.row.clone(),
+                        columns: acols,
+                        opaque,
+                    });
+                    changed = true;
+                }
+            }
+            if changed && queued.insert(e.dst.to_string()) {
+                queue.push_back(e.dst.to_string());
             }
         }
-        let mut next = Vec::new();
-        for (dst, (affected_cols, opaque, e)) in reached {
-            let severity = if opaque {
+    }
+    if truncated {
+        // Whatever was still waiting is reported unknown, never silently
+        // complete.
+        for id in &queue {
+            if let Some(r) = reached.get_mut(id) {
+                r.opaque = true;
+            }
+        }
+    }
+    let mut downstream: Vec<AffectedDataset> = reached
+        .into_iter()
+        .map(|(dst, mut r)| {
+            r.writers
+                .sort_by(|a, b| (&a.pipeline, &a.row).cmp(&(&b.pipeline, &b.row)));
+            let severity = if r.opaque {
                 Severity::Unknown
             } else {
-                affected_cols
+                r.columns
                     .iter()
                     .map(|c| c.change.severity())
                     .max()
                     .unwrap_or(Severity::None)
             };
-            if severity == Severity::None {
-                // Nothing it reads changes at this hop; a longer path may
-                // still reach it.
-                continue;
-            }
-            resolved.insert(dst.clone());
             let ds = datasets.get(&dst);
-            out.push(AffectedDataset {
-                id: dst.clone(),
-                uri: e.dst_uri.clone(),
-                pipeline: e.pipeline.clone(),
-                row: e.row.clone(),
-                depth: hop,
+            let (pipeline, row) = r
+                .writers
+                .first()
+                .map(|w| (w.pipeline.clone(), w.row.clone()))
+                .unwrap_or_default();
+            AffectedDataset {
+                id: dst,
+                uri: r.uri,
+                pipeline,
+                row,
+                depth: r.depth,
                 severity,
-                opaque,
-                columns: affected_cols.clone(),
+                opaque: r.opaque,
+                columns: r.columns.clone(),
                 contract: None,
                 owners: ds.map(|d| d.owners.clone()).unwrap_or_default(),
                 consumers: ds
-                    .map(|d| affected_consumers(&d.consumers, &affected_cols, opaque))
+                    .map(|d| affected_consumers(&d.consumers, &r.columns, r.opaque))
                     .unwrap_or_default(),
-            });
-            next.push((dst, affected_cols, opaque));
-        }
-        if next.is_empty() {
-            break;
-        }
-        frontier = next;
-    }
-    out
+                writers: r
+                    .writers
+                    .into_iter()
+                    .map(|w| AffectedWriter {
+                        pipeline: w.pipeline,
+                        row: w.row,
+                        columns: w.columns,
+                        opaque: w.opaque,
+                        contract: None,
+                    })
+                    .collect(),
+            }
+        })
+        .filter(|a| a.severity != Severity::None)
+        .collect();
+    downstream.sort_by(|a, b| (a.depth, &a.id).cmp(&(b.depth, &b.id)));
+    out.extend(downstream);
+    (out, truncated)
 }
 
-/// What one lineage edge carries downstream: the destination columns that
-/// read a changed (non-additive) upstream column, or opaque when the edge has
+/// What one writer's edge carries downstream: the destination columns that
+/// read a changed (non-additive) upstream column, or opaque when the writer has
 /// no column lineage.
 fn edge_effect(
-    e: &CatalogLineageEdge,
+    facet: Option<&Value>,
     cols: &[AffectedColumn],
     opaque_so_far: bool,
 ) -> (Vec<AffectedColumn>, bool) {
-    match edge_fields(e) {
+    match facet.and_then(facet_fields) {
         Some(fields) if !opaque_so_far => {
             let mut acc: Vec<AffectedColumn> = Vec::new();
             for (out_col, ins) in &fields {
@@ -831,23 +1248,30 @@ fn edge_effect(
 }
 
 /// Fold `more` into `into`: one entry per column, the worse change, the
-/// union of what it reads.
-fn merge_columns(into: &mut Vec<AffectedColumn>, more: Vec<AffectedColumn>) {
+/// union of what it reads. Returns whether `into` changed.
+fn merge_columns(into: &mut Vec<AffectedColumn>, more: Vec<AffectedColumn>) -> bool {
+    let mut changed = false;
     for c in more {
         match into.iter_mut().find(|x| x.column == c.column) {
             Some(x) => {
                 if c.change.severity() > x.change.severity() {
                     x.change = c.change.clone();
+                    changed = true;
                 }
                 for r in c.reads {
                     if !x.reads.contains(&r) {
                         x.reads.push(r);
+                        changed = true;
                     }
                 }
             }
-            None => into.push(c),
+            None => {
+                into.push(c);
+                changed = true;
+            }
         }
     }
+    changed
 }
 
 /// Human rendering for `faucet plan --impact`.
@@ -919,7 +1343,22 @@ pub fn render_human(r: &ImpactReport) -> String {
                 ));
             }
         }
-        if let Some(c) = &a.contract {
+        if a.writers.len() > 1 {
+            for w in &a.writers {
+                out.push_str(&format!(
+                    "      via {} / {}{}\n",
+                    w.pipeline,
+                    w.row,
+                    if w.opaque { " (opaque)" } else { "" }
+                ));
+            }
+        }
+        for c in a
+            .writers
+            .iter()
+            .filter_map(|w| w.contract.as_ref())
+            .chain(a.contract.as_ref().filter(|_| a.writers.is_empty()))
+        {
             out.push_str(&format!(
                 "      contract v{} of {} / {} declares: {}\n",
                 c.version,
@@ -1121,6 +1560,7 @@ mod tests {
             runs: 1,
             last_records: 1,
             column_lineage: Some(json!({ "fields": fields })),
+            ..Default::default()
         };
         let own = edge("s", "a", json!({ "id": ["id"], "email": ["email"] }));
         let edges = vec![
@@ -1464,6 +1904,7 @@ mod tests {
                 contract: None,
                 owners: vec![],
                 consumers: vec![],
+                writers: vec![],
             }],
             owners: vec![],
             notes: vec![],
@@ -1494,5 +1935,699 @@ mod tests {
             "null|string"
         );
         assert_eq!(type_string(&json!({})), "unknown");
+    }
+
+    use crate::serve::history::catalog::{EdgeWriter, EvictedWriter};
+
+    fn plain_edge(
+        src: &str,
+        dst: &str,
+        pipeline: &str,
+        fields: Option<Value>,
+    ) -> CatalogLineageEdge {
+        CatalogLineageEdge {
+            src_id: src.into(),
+            dst_id: dst.into(),
+            src_uri: format!("file:///{src}"),
+            dst_uri: format!("file:///{dst}"),
+            pipeline: pipeline.into(),
+            row: "row-0".into(),
+            last_run_id: "r".into(),
+            runs: 1,
+            last_records: 1,
+            column_lineage: fields.map(|f| json!({ "fields": f })),
+            ..Default::default()
+        }
+    }
+
+    fn removed(cols: &[&str]) -> SchemaDelta {
+        SchemaDelta {
+            removed: cols.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// A longer path that carries a different changed column still reaches a
+    /// dataset a shorter one touched first; its depth stays the shortest (R318).
+    #[test]
+    fn a_longer_path_adds_columns_to_an_already_reached_dataset() {
+        let own = plain_edge("s", "a", "w", Some(json!({"x": ["x"], "y": ["y"]})));
+        let edges = vec![
+            own.clone(),
+            // Direct, depth 1: T.cx reads x.
+            plain_edge("a", "t", "direct", Some(json!({"cx": ["x"]}))),
+            // Longer, depth 2: A -> M (my reads y) -> T (cy reads my).
+            plain_edge("a", "m", "mid", Some(json!({"my": ["y"]}))),
+            plain_edge("m", "t", "long", Some(json!({"cy": ["my"]}))),
+            // A dataset reading only the longer path's column.
+            plain_edge("t", "z", "tail", Some(json!({"zy": ["cy"]}))),
+        ];
+        let out = walk_downstream(
+            &own,
+            &edges,
+            &HashMap::new(),
+            &removed(&["x", "y"]),
+            false,
+            5,
+        );
+        let t = out.iter().find(|d| d.id == "t").expect("t reached");
+        assert_eq!(t.depth, 1, "the shortest path");
+        let cols: Vec<&str> = t.columns.iter().map(|c| c.column.as_str()).collect();
+        assert!(cols.contains(&"cx") && cols.contains(&"cy"), "{cols:?}");
+        assert!(
+            out.iter().any(|d| d.id == "z"),
+            "z reads only the longer path's column: {out:?}"
+        );
+    }
+
+    /// A cycle terminates and never adds columns to the changed row's own
+    /// dataset (R318, N5).
+    #[test]
+    fn a_cycle_terminates_and_leaves_the_root_alone() {
+        let own = plain_edge("s", "a", "w", Some(json!({"x": ["x"]})));
+        let edges = vec![
+            own.clone(),
+            plain_edge("a", "b", "p", Some(json!({"x": ["x"]}))),
+            plain_edge("b", "a", "q", Some(json!({"x": ["x"]}))),
+        ];
+        let out = walk_downstream(&own, &edges, &HashMap::new(), &removed(&["x"]), false, 8);
+        let root = out.iter().find(|d| d.id == "a").unwrap();
+        assert_eq!(root.depth, 0);
+        assert_eq!(
+            root.columns.len(),
+            1,
+            "the root's columns are the plan delta only"
+        );
+        assert_eq!(out.iter().filter(|d| d.id == "b").count(), 1);
+    }
+
+    #[test]
+    fn the_visit_cap_stops_the_walk_and_marks_the_rest_unknown() {
+        let own = plain_edge("s", "a", "w", Some(json!({"x": ["x"]})));
+        let edges = vec![
+            own.clone(),
+            plain_edge("a", "b", "p", Some(json!({"x": ["x"]}))),
+            plain_edge("b", "c", "p", Some(json!({"x": ["x"]}))),
+            plain_edge("c", "d", "p", Some(json!({"x": ["x"]}))),
+        ];
+        let (out, truncated) = walk(&own, &edges, &HashMap::new(), &removed(&["x"]), false, 8, 2);
+        assert!(truncated);
+        assert!(
+            out.iter().any(|d| d.opaque && d.depth > 0),
+            "datasets left unvisited are unknown: {out:?}"
+        );
+        let (_, truncated) = walk(
+            &own,
+            &edges,
+            &HashMap::new(),
+            &removed(&["x"]),
+            false,
+            8,
+            100,
+        );
+        assert!(!truncated);
+    }
+
+    fn writer(pipeline: &str, facet: Option<Value>) -> EdgeWriter {
+        EdgeWriter {
+            pipeline: pipeline.into(),
+            row: "row-0".into(),
+            last_run_id: format!("run-{pipeline}"),
+            runs: 1,
+            column_lineage: facet.map(|f| json!({ "fields": f })),
+            ..Default::default()
+        }
+    }
+
+    /// Two writers into one dataset in one hop: only the second reads the
+    /// changed column, so only it is named (R319).
+    #[test]
+    fn attribution_follows_the_writer_that_carries_the_change() {
+        let own = plain_edge("s", "a", "w", Some(json!({"email": ["email"]})));
+        let mut shared = plain_edge("a", "t", "unaffected", Some(json!({"id": ["id"]})));
+        shared.writers = vec![
+            writer("unaffected", Some(json!({"id": ["id"]}))),
+            writer("affected", Some(json!({"mail": ["email"]}))),
+        ];
+        let out = walk_downstream(
+            &own,
+            &[own.clone(), shared],
+            &HashMap::new(),
+            &removed(&["email"]),
+            false,
+            5,
+        );
+        let t = out.iter().find(|d| d.id == "t").unwrap();
+        assert_eq!((t.pipeline.as_str(), t.row.as_str()), ("affected", "row-0"));
+        assert_eq!(t.writers.len(), 1, "{:?}", t.writers);
+        assert_eq!(t.writers[0].columns[0].column, "mail");
+    }
+
+    #[test]
+    fn every_contributing_writer_is_listed() {
+        let own = plain_edge("s", "a", "w", Some(json!({"email": ["email"]})));
+        let mut shared = plain_edge("a", "t", "pa", Some(json!({"m1": ["email"]})));
+        shared.writers = vec![
+            writer("pa", Some(json!({"m1": ["email"]}))),
+            writer("pb", Some(json!({"m2": ["email"]}))),
+        ];
+        let out = walk_downstream(
+            &own,
+            &[own.clone(), shared],
+            &HashMap::new(),
+            &removed(&["email"]),
+            false,
+            5,
+        );
+        let t = out.iter().find(|d| d.id == "t").unwrap();
+        let names: Vec<&str> = t.writers.iter().map(|w| w.pipeline.as_str()).collect();
+        assert_eq!(names, vec!["pa", "pb"]);
+        assert_eq!(t.pipeline, "pa", "the first contributor, in sorted order");
+    }
+
+    /// An evicted writer is opaque, never "no recorded run" (R2-1, R319).
+    #[test]
+    fn an_evicted_writer_is_listed_opaque() {
+        let own = plain_edge("s", "a", "w", Some(json!({"email": ["email"]})));
+        let mut shared = plain_edge("a", "t", "pa", Some(json!({"m1": ["unrelated"]})));
+        shared.writers = vec![writer("pa", Some(json!({"m1": ["unrelated"]})))];
+        shared.evicted_writers = vec![EvictedWriter {
+            pipeline: "gone".into(),
+            row: "row-0".into(),
+        }];
+        let out = walk_downstream(
+            &own,
+            &[own.clone(), shared.clone()],
+            &HashMap::new(),
+            &removed(&["email"]),
+            false,
+            5,
+        );
+        let t = out.iter().find(|d| d.id == "t").unwrap();
+        assert_eq!(t.severity, Severity::Unknown);
+        let gone = t.writers.iter().find(|w| w.pipeline == "gone").unwrap();
+        assert!(gone.opaque && gone.columns.is_empty());
+        // The row itself, when evicted, is found with an opaque effect.
+        let own_evicted = own_edge_in(&[shared], "gone", "row-0").unwrap();
+        assert!(own_evicted.evicted);
+        assert!(own_edge_in(std::slice::from_ref(&own), "nobody", "row-0").is_none());
+    }
+
+    #[test]
+    fn an_edge_that_overflowed_its_eviction_list_makes_any_row_unknown() {
+        let mut e = plain_edge("a", "t", "pa", Some(json!({"m": ["x"]})));
+        e.writers = vec![writer("pa", Some(json!({"m": ["x"]})))];
+        e.evicted_overflow = true;
+        let own = own_edge_in(&[e.clone()], "stranger", "row-0").unwrap();
+        assert!(own.evicted);
+        let own_root = plain_edge("s", "a", "w", Some(json!({"x": ["x"]})));
+        let out = walk_downstream(
+            &own_root,
+            &[own_root.clone(), e],
+            &HashMap::new(),
+            &removed(&["x"]),
+            false,
+            5,
+        );
+        let t = out.iter().find(|d| d.id == "t").unwrap();
+        assert!(t.writers.iter().any(|w| w.pipeline.is_empty() && w.opaque));
+    }
+
+    /// M4: an overflowed edge into a dataset the pipeline never wrote does not
+    /// claim a row that has no recorded run; an edge into one it did write does.
+    #[test]
+    fn an_overflowed_edge_is_attributed_only_to_a_pipeline_that_wrote_its_sink() {
+        let mut other = plain_edge("a", "t", "pa", Some(json!({"m": ["x"]})));
+        other.evicted_overflow = true;
+        let mine: HashSet<String> = ["somewhere-else".to_string()].into();
+        assert!(
+            own_edge_in_known(std::slice::from_ref(&other), "ghost", "row-0", Some(&mine))
+                .is_none(),
+            "a row that never ran is 'no recorded run', not an unrelated edge's eviction"
+        );
+        let wrote: HashSet<String> = ["t".to_string()].into();
+        let own = own_edge_in_known(std::slice::from_ref(&other), "ghost", "row-0", Some(&wrote))
+            .expect("it wrote t, so its entry may have been evicted from it");
+        assert!(own.evicted);
+    }
+
+    /// M2: the row's own sink is not the first candidate; the downstream walk
+    /// still reaches the full depth from the row's own sink, not from the
+    /// candidate that located it.
+    #[tokio::test]
+    async fn the_walk_is_rooted_at_the_rows_own_sink() {
+        let store = MemoryHistory::new(std::time::Duration::from_secs(60));
+        let cols = || schema(&[("id", "integer"), ("email", "string")]);
+        let lineage = || Some(json!({ "fields": { "id": ["id"], "email": ["email"] } }));
+        // x -> z -> w -> v, written by other pipelines first.
+        for (pipeline, src, dst) in [
+            ("b", "file:///x.jsonl", "file:///z.jsonl"),
+            ("c", "file:///z.jsonl", "file:///w.jsonl"),
+            ("d", "file:///w.jsonl", "file:///v.jsonl"),
+        ] {
+            store
+                .catalog_record(&update(
+                    pipeline,
+                    "row-0",
+                    src,
+                    cols(),
+                    dst,
+                    cols(),
+                    lineage(),
+                ))
+                .await
+                .unwrap();
+        }
+        // Pipeline a: row-0 writes x, row-1 (recorded last, so tried first)
+        // writes y from the same source.
+        store
+            .catalog_record(&update(
+                "a",
+                "row-0",
+                "file:///s.csv",
+                cols(),
+                "file:///x.jsonl",
+                cols(),
+                lineage(),
+            ))
+            .await
+            .unwrap();
+        store
+            .catalog_record(&update(
+                "a",
+                "row-1",
+                "file:///s.csv",
+                cols(),
+                "file:///y.jsonl",
+                cols(),
+                lineage(),
+            ))
+            .await
+            .unwrap();
+        let n = node("");
+        // A retyped column: a sample that merely lacks a column is not a
+        // removal (see `sample_delta`), so the change that flows is a retype.
+        let planned = schema(&[("id", "string"), ("email", "string")]);
+        let r = analyze(
+            &store,
+            ImpactInputs {
+                pipeline: "a",
+                node: &n,
+                planned_schema: Some(&planned),
+                depth: 2,
+            },
+        )
+        .await
+        .unwrap();
+        let uris: Vec<&str> = r.affected.iter().map(|d| d.uri.as_str()).collect();
+        assert!(uris.contains(&"file:///x.jsonl"), "{uris:?}");
+        assert!(uris.contains(&"file:///z.jsonl"), "{uris:?}");
+        assert!(
+            uris.contains(&"file:///w.jsonl"),
+            "two hops downstream of the row's own sink: {uris:?}"
+        );
+        assert!(
+            !uris.contains(&"file:///v.jsonl"),
+            "depth 2 stops at w: {uris:?}"
+        );
+        assert_eq!(r.severity, Severity::Breaking, "{r:?}");
+    }
+
+    /// R554: after a run that sampled only empty objects the sink's recorded
+    /// schema is empty, so a normal plan sees every column as new; once a later
+    /// normal run is recorded, the latest schema is what the analysis compares
+    /// against and the earlier empty run leaves no phantom change.
+    #[tokio::test]
+    async fn an_empty_object_run_is_followed_by_the_latest_schema() {
+        let store = seed().await;
+        let full = || {
+            schema(&[
+                ("id", "integer"),
+                ("email", "string"),
+                ("amount", "integer"),
+            ])
+        };
+        let empty = crate::catalog::model::schema_from_samples(&[json!({}), json!({})]).unwrap();
+        store
+            .catalog_record(&update(
+                "a",
+                "row-0",
+                "file:///in.csv",
+                full(),
+                "file:///a.jsonl",
+                empty,
+                Some(json!({ "fields": {} })),
+            ))
+            .await
+            .unwrap();
+        let n = node("");
+        let planned = full();
+        let inputs = || ImpactInputs {
+            pipeline: "a",
+            node: &n,
+            planned_schema: Some(&planned),
+            depth: 5,
+        };
+        let after_empty = analyze(&store, inputs()).await.unwrap();
+        let mut added = after_empty.delta.added.clone();
+        added.sort();
+        assert_eq!(
+            added,
+            vec!["amount", "email", "id"],
+            "every column is new against the empty recorded schema: {after_empty:?}"
+        );
+        store
+            .catalog_record(&update(
+                "a",
+                "row-0",
+                "file:///in.csv",
+                full(),
+                "file:///a.jsonl",
+                full(),
+                Some(
+                    json!({ "fields": { "id": ["id"], "email": ["email"], "amount": ["amount"] } }),
+                ),
+            ))
+            .await
+            .unwrap();
+        let after_normal = analyze(&store, inputs()).await.unwrap();
+        assert!(after_normal.delta.added.is_empty(), "{after_normal:?}");
+        assert!(after_normal.delta.removed.is_empty(), "{after_normal:?}");
+        assert_eq!(after_normal.severity, Severity::None, "{after_normal:?}");
+    }
+
+    // ── #1168 coverage ────────────────────────────────────────────────────
+
+    /// A revisited dataset merges the columns and opacity a later path adds
+    /// into the writer it already lists, instead of listing the writer twice.
+    #[test]
+    fn a_revisited_dataset_merges_into_the_writer_it_already_lists() {
+        let own = plain_edge("s", "a", "w", Some(json!({"x": ["x"], "y": ["y"]})));
+        let edges = vec![
+            own.clone(),
+            plain_edge("a", "t", "direct", Some(json!({"cx": ["x"]}))),
+            plain_edge("a", "m", "mid", Some(json!({"my": ["y"]}))),
+            plain_edge("m", "t", "long", Some(json!({"cy": ["my"]}))),
+            // One writer reading both of t's columns: contributes on t's
+            // first visit and again when the longer path adds `cy`.
+            plain_edge("t", "z", "tail", Some(json!({"zx": ["cx"], "zy": ["cy"]}))),
+        ];
+        let out = walk_downstream(
+            &own,
+            &edges,
+            &HashMap::new(),
+            &removed(&["x", "y"]),
+            false,
+            5,
+        );
+        let z = out.iter().find(|d| d.id == "z").expect("z reached");
+        assert_eq!(z.writers.len(), 1, "{:?}", z.writers);
+        let cols: Vec<&str> = z.writers[0]
+            .columns
+            .iter()
+            .map(|c| c.column.as_str())
+            .collect();
+        assert_eq!(cols, vec!["zx", "zy"]);
+    }
+
+    /// A writer first seen with column lineage turns opaque when a later path
+    /// reaches its source opaquely.
+    #[test]
+    fn a_later_opaque_path_makes_an_already_listed_writer_opaque() {
+        let own = plain_edge("s", "a", "w", Some(json!({"x": ["x"]})));
+        let edges = vec![
+            own.clone(),
+            plain_edge("a", "t", "direct", Some(json!({"cx": ["x"]}))),
+            plain_edge("a", "m", "mid", Some(json!({"mx": ["x"]}))),
+            // No facet: everything past `m -> t` is unknown.
+            plain_edge("m", "t", "blind", None),
+            plain_edge("t", "z", "tail", Some(json!({"zx": ["cx"]}))),
+        ];
+        let out = walk_downstream(&own, &edges, &HashMap::new(), &removed(&["x"]), false, 5);
+        let z = out.iter().find(|d| d.id == "z").expect("z reached");
+        assert!(z.opaque, "{z:?}");
+        assert_eq!(z.writers.len(), 1);
+        assert!(z.writers[0].opaque, "the listed writer is now opaque");
+        assert_eq!(z.severity, Severity::Unknown);
+    }
+
+    #[test]
+    fn the_depth_bound_stops_the_walk() {
+        let own = plain_edge("s", "a", "w", Some(json!({"x": ["x"]})));
+        let edges = vec![
+            own.clone(),
+            plain_edge("a", "b", "p", Some(json!({"x": ["x"]}))),
+            plain_edge("b", "c", "p", Some(json!({"x": ["x"]}))),
+        ];
+        let out = walk_downstream(&own, &edges, &HashMap::new(), &removed(&["x"]), false, 1);
+        assert!(out.iter().any(|d| d.id == "b"));
+        assert!(out.iter().all(|d| d.id != "c"), "{out:?}");
+    }
+
+    /// An evicted-writer entry for a writer that is still listed adds no
+    /// second, opaque virtual edge.
+    #[test]
+    fn an_evicted_entry_for_a_listed_writer_is_not_doubled() {
+        let mut e = plain_edge("a", "t", "pa", Some(json!({"m": ["x"]})));
+        e.writers = vec![writer("pa", Some(json!({"m": ["x"]})))];
+        e.evicted_writers = vec![EvictedWriter {
+            pipeline: "pa".into(),
+            row: "row-0".into(),
+        }];
+        let virtual_edges = writer_edges(std::slice::from_ref(&e));
+        assert_eq!(virtual_edges.len(), 1);
+        assert!(virtual_edges[0].facet.is_some());
+    }
+
+    #[test]
+    fn merging_columns_keeps_the_worse_change_and_unions_the_reads() {
+        let col = |change: ColumnChange, reads: &[&str]| AffectedColumn {
+            column: "c".into(),
+            change,
+            reads: reads.iter().map(|r| r.to_string()).collect(),
+        };
+        let mut into = vec![col(ColumnChange::Added, &["a"])];
+        assert!(merge_columns(
+            &mut into,
+            vec![col(ColumnChange::Removed, &["a", "b"])]
+        ));
+        assert_eq!(into[0].change, ColumnChange::Removed);
+        assert_eq!(into[0].reads, vec!["a", "b"]);
+        // Nothing new: unchanged.
+        assert!(!merge_columns(
+            &mut into,
+            vec![col(ColumnChange::Added, &["b"])]
+        ));
+    }
+
+    #[test]
+    fn render_lists_each_writer_of_a_shared_dataset_and_marks_opaque_ones() {
+        let own = plain_edge("s", "a", "w", Some(json!({"email": ["email"]})));
+        let mut shared = plain_edge("a", "t", "pa", Some(json!({"m1": ["email"]})));
+        shared.writers = vec![
+            writer("pa", Some(json!({"m1": ["email"]}))),
+            writer("pb", Some(json!({"m2": ["email"]}))),
+        ];
+        shared.evicted_writers = vec![EvictedWriter {
+            pipeline: "gone".into(),
+            row: "row-0".into(),
+        }];
+        let affected = walk_downstream(
+            &own,
+            &[own.clone(), shared],
+            &HashMap::new(),
+            &removed(&["email"]),
+            false,
+            5,
+        );
+        let report = ImpactReport {
+            pipeline: "w".into(),
+            row: "row-0".into(),
+            dataset: None,
+            planned_from: PlannedFrom::Lineage,
+            delta: removed(&["email"]),
+            severity: Severity::Breaking,
+            affected,
+            owners: vec![],
+            notes: vec![],
+        };
+        let text = render_human(&report);
+        assert!(text.contains("via pa / row-0\n"), "{text}");
+        assert!(text.contains("via pb / row-0\n"), "{text}");
+        assert!(text.contains("via gone / row-0 (opaque)\n"), "{text}");
+    }
+
+    /// A row whose own writer entry was evicted from its edge is reported
+    /// unknown, with a note saying why.
+    #[tokio::test]
+    async fn a_row_evicted_from_its_edge_is_reported_unknown_with_a_note() {
+        let store = MemoryHistory::new(std::time::Duration::from_secs(60));
+        let big = |pad: usize| Some(json!({ "fields": { "id": ["id"] }, "pad": "p".repeat(pad) }));
+        let cols = || schema(&[("id", "integer")]);
+        for pipeline in ["a", "other"] {
+            store
+                .catalog_record(&update(
+                    pipeline,
+                    "row-0",
+                    "file:///in.csv",
+                    cols(),
+                    "file:///a.jsonl",
+                    cols(),
+                    big(150 * 1024),
+                ))
+                .await
+                .unwrap();
+        }
+        let n = node("");
+        let r = analyze(
+            &store,
+            ImpactInputs {
+                pipeline: "a",
+                node: &n,
+                planned_schema: None,
+                depth: 5,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.contains("keeps facets only for the most recent writers")),
+            "{:?}",
+            r.notes
+        );
+        assert_eq!(r.severity, Severity::Unknown, "{r:?}");
+    }
+
+    fn contract_snapshot(pipeline: &str, row: &str, fields: &[&str]) -> ConfigSnapshot {
+        let mut rows = std::collections::BTreeMap::new();
+        let conn = || crate::serve::history::catalog::ConnectorSnapshot {
+            kind: "jsonl".into(),
+            config: json!({}),
+        };
+        rows.insert(
+            row.to_string(),
+            RowSnapshot {
+                source: conn(),
+                sink: conn(),
+                transforms: vec![],
+                state_key: None,
+                delivery_guarantee: "x".into(),
+                on_error: "stop".into(),
+                dlq: false,
+                contract: Some(json!({
+                    "version": "3",
+                    "fields": fields.iter().map(|f| json!({"name": f, "type": "string"})).collect::<Vec<_>>()
+                })),
+            },
+        );
+        ConfigSnapshot {
+            pipeline: pipeline.into(),
+            recorded_at: Utc::now(),
+            faucet_version: "t".into(),
+            rows,
+        }
+    }
+
+    /// A contract whose declared fields the change does not touch is not
+    /// named; one on an opaque path names every declared field without
+    /// escalating the severity.
+    #[tokio::test]
+    async fn contracts_on_unaffected_or_opaque_paths_are_judged_separately() {
+        let store = seed().await;
+        // B declares only `id` (not touched by the email retype); C sits on
+        // an opaque path and declares `blob`.
+        store
+            .catalog_record_config_snapshot(&contract_snapshot("b", "row-0", &["id"]))
+            .await
+            .unwrap();
+        store
+            .catalog_record_config_snapshot(&contract_snapshot("c", "row-0", &["blob"]))
+            .await
+            .unwrap();
+        let n = node("");
+        let planned = schema(&[
+            ("id", "integer"),
+            ("email", "integer"),
+            ("amount", "integer"),
+        ]);
+        let r = analyze(
+            &store,
+            ImpactInputs {
+                pipeline: "a",
+                node: &n,
+                planned_schema: Some(&planned),
+                depth: 5,
+            },
+        )
+        .await
+        .unwrap();
+        let b = r
+            .affected
+            .iter()
+            .find(|a| a.uri.ends_with("b.jsonl"))
+            .unwrap();
+        assert!(b.contract.is_none(), "{b:?}");
+        let c = r
+            .affected
+            .iter()
+            .find(|a| a.uri.ends_with("c.jsonl"))
+            .unwrap();
+        let hit = c
+            .contract
+            .as_ref()
+            .expect("the opaque path names the contract");
+        assert_eq!(hit.fields, vec!["blob"]);
+        assert_eq!(
+            c.severity,
+            Severity::Unknown,
+            "an opaque path never escalates"
+        );
+    }
+
+    /// Two datasets written by one pipeline read its config snapshot once.
+    #[tokio::test]
+    async fn one_pipelines_snapshot_serves_every_dataset_it_writes() {
+        let store = seed().await;
+        store
+            .catalog_record(&update(
+                "c",
+                "row-1",
+                "file:///b.jsonl",
+                schema(&[("id", "integer"), ("contact", "string")]),
+                "file:///d.jsonl",
+                schema(&[("d1", "string")]),
+                Some(json!({ "fields": { "d1": ["contact"] } })),
+            ))
+            .await
+            .unwrap();
+        store
+            .catalog_record_config_snapshot(&contract_snapshot("c", "row-1", &["d1"]))
+            .await
+            .unwrap();
+        let n = node("");
+        let planned = schema(&[
+            ("id", "integer"),
+            ("email", "integer"),
+            ("amount", "integer"),
+        ]);
+        let r = analyze(
+            &store,
+            ImpactInputs {
+                pipeline: "a",
+                node: &n,
+                planned_schema: Some(&planned),
+                depth: 5,
+            },
+        )
+        .await
+        .unwrap();
+        let d = r
+            .affected
+            .iter()
+            .find(|a| a.uri.ends_with("d.jsonl"))
+            .unwrap();
+        assert_eq!(d.contract.as_ref().unwrap().fields, vec!["d1"]);
     }
 }

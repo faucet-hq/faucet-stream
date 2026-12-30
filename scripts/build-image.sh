@@ -54,10 +54,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# A lean build that names no Oracle connector skips the client download.
+# A lean build that names no Oracle connector skips the client download. EXTRAS
+# can compile one in too (source-oracle, sink-oracle-…), so it counts.
 oracle=auto
 if [ -z "${FEATURES}" ] && { [ -n "${SOURCES}" ] || [ -n "${SINKS}" ]; }; then
-  case ",${SOURCES},${SINKS}," in *oracle*) ;; *) oracle=false ;; esac
+  case ",${SOURCES},${SINKS},${EXTRAS}," in *oracle*) ;; *) oracle=false ;; esac
 fi
 args=(--build-arg "SOURCES=${SOURCES}" --build-arg "SINKS=${SINKS}" --build-arg "ORACLE_CLIENT=${oracle}")
 [ -n "${FEATURES}" ] && args+=(--build-arg "FEATURES=${FEATURES}")

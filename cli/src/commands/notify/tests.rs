@@ -155,3 +155,33 @@ fn synth_feed_events_name_the_feed_and_the_delivery() {
             .contains("feed_near_full, feed_stalled")
     );
 }
+
+fn outcome(action: &'static str, error: Option<&str>) -> DeliveryOutcome {
+    DeliveryOutcome {
+        rule: "pd".into(),
+        channel: "pagerduty",
+        action,
+        error: error.map(str::to_string),
+    }
+}
+
+#[test]
+fn a_pagerduty_only_success_test_counts_its_resolve_as_delivered() {
+    assert!(test_verdict("run_success", &[outcome("resolve", None)]).is_ok());
+    assert!(test_verdict("run_failure", &[outcome("trigger", None)]).is_ok());
+}
+
+#[test]
+fn a_coalesced_only_test_is_not_a_delivery() {
+    let err = test_verdict("run_success", &[outcome("coalesced", None)]).unwrap_err();
+    assert!(
+        err.to_string().contains("no notification rule delivered"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_failed_resolve_is_a_failed_delivery() {
+    let err = test_verdict("run_success", &[outcome("resolve", Some("HTTP 500"))]).unwrap_err();
+    assert!(err.to_string().contains("delivery failed"), "{err}");
+}

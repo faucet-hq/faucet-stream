@@ -290,6 +290,12 @@ async fn an_unreachable_backend_degrades_runs_refuses_the_registry_fences_and_re
         "the registry is never served from the empty in-memory store"
     );
     assert_eq!(status("/readyz").await, 503);
+    // The catalog and usage readers refuse rather than show the empty
+    // in-memory fallback as "nothing recorded" (#1168 R193).
+    #[cfg(feature = "catalog")]
+    for path in ["/v1/catalog/datasets", "/v1/catalog/lineage", "/v1/usage"] {
+        assert_eq!(status(path).await, 503, "{path}");
+    }
     // Nor is the policy in force.
     #[cfg(feature = "policy")]
     {
@@ -343,6 +349,14 @@ async fn an_unreachable_backend_degrades_runs_refuses_the_registry_fences_and_re
         "the recovery probe leaves degraded mode"
     );
     assert_eq!(status("/v1/templates").await, 200);
+    #[cfg(feature = "catalog")]
+    for path in ["/v1/catalog/datasets", "/v1/catalog/lineage", "/v1/usage"] {
+        assert_eq!(
+            status(path).await,
+            200,
+            "{path} serves again once recovered"
+        );
+    }
 }
 
 /// #1043: a `--policy` file never stands in for a policy store that cannot

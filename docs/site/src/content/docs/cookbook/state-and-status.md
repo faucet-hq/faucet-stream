@@ -57,9 +57,12 @@ What each row reports:
   history, and, when the config has a [`catalog:`](/faucet-stream/cookbook/catalog/) store, the run
   records `faucet serve` wrote there (`source` in `--json` says which).
 - **bookmark and its age**, and **where the next run resumes**: the bookmark,
-  or `full snapshot` when there is none. In topology mode a graph resumes only
+  or `full snapshot` when there is none; `unknown (state could not be read)`
+  (and health `unknown`, exit 1) when the bookmark or run-outcome record
+  cannot be read. In topology mode a graph resumes only
   when it has one source node and every sink node's bookmark agrees — the
-  screen says `full replay` otherwise.
+  screen says `full replay` otherwise, and it is the same whichever `--row`
+  you select.
 - **exactly-once** — the envelope's committed sequence. `--probe` also reads
   the sink's committed watermark (read-only) and reports `Agree`,
   `SinkAhead` (a crash landed between the sink commit and the state write; the

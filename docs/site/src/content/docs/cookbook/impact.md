@@ -80,6 +80,15 @@ dataset and everything past it `unknown`, never a false `none`. An edge keeps
 only its latest run's column lineage: once a pipeline's chain turns opaque,
 its earlier field map is dropped rather than trusted.
 
+**Shared datasets**: an edge keeps one entry per writing `(pipeline, row)`, so
+a dataset several pipelines write is attributed to the writer whose edge
+carries the affected column (the report's `writers` lists every contributor
+with the columns it carries), and each contributor's own contract is checked.
+An edge keeps facets for at most 256 KiB of writers; a writer evicted from
+that budget is reported `unknown` rather than as having no recorded run. A
+dataset reached by a longer path that carries a different changed column is
+reported with the columns of every path, at its shortest depth.
+
 **Contracts**: when a downstream pipeline's last recorded config declares a
 [data contract](/faucet-stream/cookbook/contracts/) over an affected column, the dataset
 escalates to `breaking` and the report names the contract version and

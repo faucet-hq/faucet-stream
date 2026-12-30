@@ -154,7 +154,7 @@ pub struct TransformSnapshot {
 }
 
 /// One catalogued dataset — the list element and the head of the detail view.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogDataset {
     /// Stable id: 16 hex chars of sha256(uri). Used in URLs and edge keys.
     pub id: String,
@@ -271,7 +271,7 @@ pub fn apply_annotation(ds: &mut CatalogDataset, ann: &CatalogAnnotation) {
 
 /// One schema-timeline entry. Appended only when the observed schema's content
 /// hash differs from the previous entry, so the timeline stays compact.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogSchemaVersion {
     pub dataset_id: String,
     /// 1-based, monotonically increasing per dataset.
@@ -295,7 +295,14 @@ pub struct CatalogStatsPoint {
 }
 
 /// One source→sink lineage edge, keyed by `(src_id, dst_id)`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// The top-level `pipeline` / `row` / `last_run_id` / `last_seen` /
+/// `last_records` / `column_lineage` always describe the **most recent
+/// writer** and `runs` the total, so every reader that predates `writers`
+/// keeps working. `writers` additionally keeps one entry per `(pipeline, row)`
+/// that traversed the edge, so a dataset shared by several pipelines does not
+/// lose all but the last writer's impact history (R231).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CatalogLineageEdge {
     pub src_id: String,
     pub dst_id: String,
@@ -313,6 +320,105 @@ pub struct CatalogLineageEdge {
     /// Column-lineage facet from the most recent run (`None` when opaque).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column_lineage: Option<Value>,
+    /// Every writer of this edge, bounded by [`EDGE_WRITERS_BUDGET_BYTES`]
+    /// (writers past the budget are evicted, see `evicted_writers`). Empty on
+    /// an edge written by a release that predates the list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writers: Vec<EdgeWriter>,
+    /// Names of writers dropped to stay inside the byte budget (newest last,
+    /// at most [`EDGE_EVICTED_CAP`]). Impact analysis treats such a writer as
+    /// "unknown", never as "no recorded run".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evicted_writers: Vec<EvictedWriter>,
+    /// Writers evicted over the edge's life.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub writers_evicted: u64,
+    /// More than [`EDGE_EVICTED_CAP`] names were evicted: any writer may have
+    /// been, so a writer not listed is `unknown` rather than absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evicted_overflow: bool,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+/// One writer of a lineage edge.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EdgeWriter {
+    pub pipeline: String,
+    pub row: String,
+    pub last_run_id: String,
+    pub last_seen: DateTime<Utc>,
+    /// Runs of this writer. Approximate (`approx`) when the entry was seeded
+    /// from an edge written before the list existed.
+    pub runs: u64,
+    pub last_records: u64,
+    /// `runs` is a lower bound: the entry was seeded from the edge's top-level
+    /// fields, whose run count is the edge's total.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approx: bool,
+    /// This writer's column-lineage facet (`None` when opaque, or stripped from
+    /// an external view).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_lineage: Option<Value>,
+    /// The facet alone exceeded the budget and was replaced by "opaque".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub facet_oversize: bool,
+}
+
+/// The name of a writer evicted from an edge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvictedWriter {
+    pub pipeline: String,
+    pub row: String,
+}
+
+/// Byte budget for an edge's `writers` (plus the top-level facet copy).
+pub const EDGE_WRITERS_BUDGET_BYTES: usize = 256 * 1024;
+/// Most evicted writer names an edge remembers.
+pub const EDGE_EVICTED_CAP: usize = 256;
+
+impl CatalogLineageEdge {
+    /// One virtual edge per writer: the entries of `writers`, or one built from
+    /// the top-level fields when the list is empty (an edge from before it).
+    pub fn per_writer(&self) -> Vec<EdgeWriter> {
+        if !self.writers.is_empty() {
+            return self.writers.clone();
+        }
+        vec![EdgeWriter {
+            pipeline: self.pipeline.clone(),
+            row: self.row.clone(),
+            last_run_id: self.last_run_id.clone(),
+            last_seen: self.last_seen,
+            runs: self.runs,
+            last_records: self.last_records,
+            approx: false,
+            column_lineage: self.column_lineage.clone(),
+            facet_oversize: false,
+        }]
+    }
+
+    /// Whether `(pipeline, row)` may have written this edge but lost its entry
+    /// to eviction.
+    pub fn may_have_evicted(&self, pipeline: &str, row: &str) -> bool {
+        self.evicted_overflow
+            || self
+                .evicted_writers
+                .iter()
+                .any(|w| w.pipeline == pipeline && w.row == row)
+    }
+
+    /// The edge as external surfaces (HTTP, CLI, console) see it: the writers
+    /// without their column-lineage facets, so a bounded body never grows an
+    /// unbounded response. Only impact analysis reads the facets.
+    pub fn externally_visible(mut self) -> Self {
+        for w in &mut self.writers {
+            w.column_lineage = None;
+            w.facet_oversize = false;
+        }
+        self
+    }
 }
 
 /// Filter + keyset pagination for the dataset list.
@@ -509,6 +615,51 @@ pub fn schema_hash(schema: &Value) -> String {
     hex_prefix(&digest, 16)
 }
 
+/// A schema in its canonical shape for comparison: an array node whose element
+/// type is unknown has no `items` (R553). Schema-aware: it recurses into the
+/// *values* of `properties` and into `items`, never treating the `properties`
+/// map itself as a schema node, so a column literally named `items` of unknown
+/// type keeps its entry.
+pub fn canonicalise(schema: &Value) -> Value {
+    let Value::Object(node) = schema else {
+        return schema.clone();
+    };
+    let is_array = match node.get("type") {
+        Some(Value::String(t)) => t == "array",
+        Some(Value::Array(ts)) => ts.iter().any(|t| t == "array"),
+        _ => false,
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in node {
+        match k.as_str() {
+            "items" if is_array && v.as_object().is_some_and(|o| o.is_empty()) => {}
+            "items" => {
+                out.insert(k.clone(), canonicalise(v));
+            }
+            "properties" => {
+                let props = match v {
+                    Value::Object(m) => Value::Object(
+                        m.iter()
+                            .map(|(name, sub)| (name.clone(), canonicalise(sub)))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                };
+                out.insert(k.clone(), props);
+            }
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// [`schema_hash`] of the canonical form: what a new version is compared by.
+pub fn canonical_schema_hash(schema: &Value) -> String {
+    schema_hash(&canonicalise(schema))
+}
+
 pub(crate) fn hex_prefix(bytes: &[u8], chars: usize) -> String {
     let mut out = String::with_capacity(chars);
     for b in bytes {
@@ -593,25 +744,7 @@ pub fn apply_observation(
     let id = dataset_id(&obs.uri);
     let mut ds = match existing {
         Some(prev) => prev.clone(),
-        None => CatalogDataset {
-            id: id.clone(),
-            uri: display_uri(&obs.uri),
-            kind: obs.kind.clone(),
-            roles: Vec::new(),
-            first_seen: now,
-            last_seen: now,
-            last_success: now,
-            last_run_id: run_id.to_string(),
-            pipeline: pipeline.to_string(),
-            last_records: 0,
-            total_records: 0,
-            runs: 0,
-            schema_versions: 0,
-            current_schema: None,
-            current_schema_hash: None,
-            owners: Vec::new(),
-            consumers: Vec::new(),
-        },
+        None => skeleton(obs, run_id, pipeline, now),
     };
     let role = obs.role.as_str().to_string();
     if !ds.roles.contains(&role) {
@@ -632,14 +765,29 @@ pub fn apply_observation(
 
     let new_version = match &obs.schema {
         Some(schema) => {
-            let hash = schema_hash(schema);
-            if ds.current_schema_hash.as_deref() == Some(hash.as_str()) {
+            // Both sides are compared in canonical form, the stored schema
+            // re-hashed rather than its stored hash read, so a schema stored by
+            // an earlier release (`items: {}`) does not mint a version just
+            // because the inference shape changed (R553).
+            let hash = canonical_schema_hash(schema);
+            let stored = ds
+                .current_schema
+                .as_ref()
+                .map(canonical_schema_hash)
+                .or_else(|| ds.current_schema_hash.clone());
+            if stored.as_deref() == Some(hash.as_str()) {
                 None
             } else {
                 let diff = ds.current_schema.as_ref().map(|prev| {
                     diff_to_value(&faucet_core::drift::diff_schema(prev, schema, true))
                 });
                 let diff = diff.filter(|d| !diff_is_empty(d));
+                if ds.current_schema.is_some() && diff.is_none() {
+                    // A new version that changes nothing a reader can see: a
+                    // mixed-version upgrade window (an older release hashes the
+                    // same schema differently), made visible (S4).
+                    crate::serve::metrics::record_catalog_schema_version("no_diff");
+                }
                 ds.schema_versions += 1;
                 ds.current_schema = Some(schema.clone());
                 ds.current_schema_hash = Some(hash.clone());
@@ -657,6 +805,60 @@ pub fn apply_observation(
         None => None,
     };
     (ds, new_version)
+}
+
+/// A dataset with nothing recorded yet: what a first observation starts from.
+/// The SQL backends insert it inside the observation's transaction (never
+/// visible outside it) so concurrent first observers serialise on its row;
+/// [`apply_observation`] on it equals [`apply_observation`] on `None`.
+pub fn skeleton(
+    obs: &DatasetObservation,
+    run_id: &str,
+    pipeline: &str,
+    now: DateTime<Utc>,
+) -> CatalogDataset {
+    CatalogDataset {
+        id: dataset_id(&obs.uri),
+        uri: display_uri(&obs.uri),
+        kind: obs.kind.clone(),
+        roles: Vec::new(),
+        first_seen: now,
+        last_seen: now,
+        last_success: now,
+        last_run_id: run_id.to_string(),
+        pipeline: pipeline.to_string(),
+        last_records: 0,
+        total_records: 0,
+        runs: 0,
+        schema_versions: 0,
+        current_schema: None,
+        current_schema_hash: None,
+        owners: Vec::new(),
+        consumers: Vec::new(),
+    }
+}
+
+/// The latest schema-timeline entry of `ds`, rebuilt from the dataset's own
+/// current schema: what repairs a gap the older two-step write could leave
+/// (the dataset body committed, its timeline row not). `None` when the dataset
+/// has no schema yet. The diff is not recoverable and stays absent; earlier
+/// versions lost their schema when a newer one superseded them and cannot be
+/// rebuilt.
+pub fn heal_version(ds: &CatalogDataset) -> Option<CatalogSchemaVersion> {
+    if ds.schema_versions == 0 {
+        return None;
+    }
+    let schema = ds.current_schema.clone()?;
+    let hash = ds.current_schema_hash.clone()?;
+    Some(CatalogSchemaVersion {
+        dataset_id: ds.id.clone(),
+        version: ds.schema_versions,
+        recorded_at: ds.last_seen,
+        run_id: ds.last_run_id.clone(),
+        schema,
+        schema_hash: hash,
+        diff: None,
+    })
 }
 
 /// Fold one run's traversal into the (possibly absent) existing lineage edge.
@@ -680,8 +882,12 @@ pub fn apply_edge(
             runs: 0,
             last_records: 0,
             column_lineage: None,
+            ..Default::default()
         },
     };
+    if existing.is_some() {
+        reconcile_writers(&mut edge);
+    }
     edge.src_uri = display_uri(&source.uri);
     edge.dst_uri = display_uri(&update.sink.uri);
     edge.pipeline = update.pipeline.clone();
@@ -703,7 +909,161 @@ pub fn apply_edge(
     // edge, and impact analysis must read "unknown", never the stale map
     // (#789 SERVE-40).
     edge.column_lineage = update.column_lineage.clone();
+
+    // This writer's own entry.
+    let idx = match edge
+        .writers
+        .iter()
+        .position(|w| w.pipeline == update.pipeline && w.row == update.row)
+    {
+        Some(i) => i,
+        None => {
+            edge.writers.push(EdgeWriter {
+                pipeline: update.pipeline.clone(),
+                row: update.row.clone(),
+                ..Default::default()
+            });
+            edge.writers.len() - 1
+        }
+    };
+    {
+        let w = &mut edge.writers[idx];
+        w.runs = w.runs.saturating_add(1);
+        w.last_run_id = update.run_id.clone();
+        w.last_seen = update.recorded_at;
+        w.last_records = edge.last_records;
+        w.column_lineage = update.column_lineage.clone();
+        w.facet_oversize = false;
+    }
+    edge.evicted_writers
+        .retain(|e| !(e.pipeline == update.pipeline && e.row == update.row));
+    enforce_writer_budget(&mut edge, &update.pipeline, &update.row);
     edge
+}
+
+/// Make `writers` agree with the top-level fields before a new run is folded
+/// in (S2). An older release rewrites the top-level writer without touching
+/// `writers`; without this the list would lose every other writer on the next
+/// new-release observation. The top-level writer is seeded (or its entry
+/// refreshed) when the list is empty, holds no entry for it, or the top-level
+/// `last_run_id` is unknown to every entry.
+fn reconcile_writers(edge: &mut CatalogLineageEdge) {
+    let top_entry = edge
+        .writers
+        .iter()
+        .position(|w| w.pipeline == edge.pipeline && w.row == edge.row);
+    let run_known = edge
+        .writers
+        .iter()
+        .any(|w| w.last_run_id == edge.last_run_id);
+    if !edge.writers.is_empty() && top_entry.is_some() && run_known {
+        return;
+    }
+    match top_entry {
+        Some(i) => {
+            let w = &mut edge.writers[i];
+            w.last_run_id = edge.last_run_id.clone();
+            w.last_seen = edge.last_seen;
+            w.last_records = edge.last_records;
+            w.column_lineage = edge.column_lineage.clone();
+            w.approx = true;
+        }
+        None => edge.writers.push(EdgeWriter {
+            pipeline: edge.pipeline.clone(),
+            row: edge.row.clone(),
+            last_run_id: edge.last_run_id.clone(),
+            last_seen: edge.last_seen,
+            // The top-level `runs` is the edge total, not this writer's count.
+            runs: 1,
+            last_records: edge.last_records,
+            approx: true,
+            column_lineage: edge.column_lineage.clone(),
+            facet_oversize: false,
+        }),
+    }
+}
+
+fn json_len(v: &Value) -> usize {
+    serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)
+}
+
+fn facet_len(w: &EdgeWriter) -> usize {
+    w.column_lineage.as_ref().map_or(0, json_len)
+}
+
+fn writers_bytes(edge: &CatalogLineageEdge) -> usize {
+    serde_json::to_vec(&edge.writers)
+        .map(|b| b.len())
+        .unwrap_or(0)
+        + edge.column_lineage.as_ref().map_or(0, json_len)
+}
+
+/// Keep an edge's writers inside [`EDGE_WRITERS_BUDGET_BYTES`] (the top-level
+/// facet copy counts too). A single writer whose facet alone is over budget is
+/// stored opaque. Otherwise writers are evicted until the edge fits: writers
+/// without a facet first, then the largest facet, then the least recently
+/// seen; the writer just updated is never evicted. Evicted names are kept.
+fn enforce_writer_budget(edge: &mut CatalogLineageEdge, pipeline: &str, row: &str) {
+    if let Some(w) = edge
+        .writers
+        .iter_mut()
+        .find(|w| w.pipeline == pipeline && w.row == row)
+        && facet_len(w) > EDGE_WRITERS_BUDGET_BYTES
+    {
+        w.column_lineage = None;
+        w.facet_oversize = true;
+        edge.column_lineage = None;
+        crate::serve::metrics::record_edge_writers_evicted("oversize", 1);
+    }
+    while writers_bytes(edge) > EDGE_WRITERS_BUDGET_BYTES && edge.writers.len() > 1 {
+        let Some(victim) = edge
+            .writers
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !(w.pipeline == pipeline && w.row == row))
+            .min_by(|(_, a), (_, b)| {
+                (
+                    a.column_lineage.is_some(),
+                    std::cmp::Reverse(facet_len(a)),
+                    a.last_seen,
+                )
+                    .cmp(&(
+                        b.column_lineage.is_some(),
+                        std::cmp::Reverse(facet_len(b)),
+                        b.last_seen,
+                    ))
+            })
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        let gone = edge.writers.remove(victim);
+        edge.writers_evicted = edge.writers_evicted.saturating_add(1);
+        edge.evicted_writers.push(EvictedWriter {
+            pipeline: gone.pipeline,
+            row: gone.row,
+        });
+        if edge.evicted_writers.len() > EDGE_EVICTED_CAP {
+            edge.evicted_writers.remove(0);
+            edge.evicted_overflow = true;
+        }
+        crate::serve::metrics::record_edge_writers_evicted("budget", 1);
+    }
+    // One writer left can still be over budget: its facet is stored twice (the
+    // entry and the edge's top-level latest-writer copy), so a facet between
+    // half the budget and the budget passes the check above and not this one.
+    if writers_bytes(edge) > EDGE_WRITERS_BUDGET_BYTES
+        && let Some(w) = edge
+            .writers
+            .iter_mut()
+            .find(|w| w.pipeline == pipeline && w.row == row)
+        && w.column_lineage.is_some()
+    {
+        w.column_lineage = None;
+        w.facet_oversize = true;
+        edge.column_lineage = None;
+        crate::serve::metrics::record_edge_writers_evicted("oversize", 1);
+    }
 }
 
 /// Filter, order (`last_seen DESC, id DESC`), and keyset-paginate the dataset
@@ -842,6 +1202,49 @@ mod tests {
 
     fn schema_b() -> Value {
         json!({"type": "object", "properties": {"id": {"type": "integer"}, "name": {"type": "string"}, "email": {"type": "string"}}})
+    }
+
+    /// R169: observing a zero-version skeleton equals observing nothing, so
+    /// the creating transaction's own skeleton changes no result.
+    #[test]
+    fn observing_a_skeleton_equals_observing_nothing() {
+        let now = chrono::Utc::now();
+        let o = obs("csv://a", DatasetRole::Sink, Some(schema_a()), 5);
+        let sk = skeleton(&o, "r1", "p", now);
+        assert_eq!(sk.schema_versions, 0);
+        assert_eq!(sk.runs, 0);
+        assert_eq!(
+            apply_observation(Some(&sk), &o, "r1", "p", "row", now),
+            apply_observation(None, &o, "r1", "p", "row", now)
+        );
+        // It is a valid dataset body.
+        let round: CatalogDataset =
+            serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
+        assert_eq!(round, sk);
+    }
+
+    /// R169: the heal rebuilds only the latest version, from the dataset's own
+    /// schema, and only when there is one.
+    #[test]
+    fn heal_version_rebuilds_the_latest_entry_from_the_dataset() {
+        let now = chrono::Utc::now();
+        let o = obs("csv://a", DatasetRole::Sink, Some(schema_a()), 5);
+        let (ds, _) = apply_observation(None, &o, "r1", "p", "row", now);
+        let v = heal_version(&ds).expect("a dataset with a schema heals");
+        assert_eq!(v.version, 1);
+        assert_eq!(v.dataset_id, ds.id);
+        assert_eq!(v.schema, schema_a());
+        assert_eq!(
+            Some(v.schema_hash.as_str()),
+            ds.current_schema_hash.as_deref()
+        );
+        assert_eq!(v.recorded_at, ds.last_seen);
+        assert_eq!(v.run_id, "r1");
+        assert!(v.diff.is_none());
+        // Nothing to heal without a schema or a version.
+        let none = obs("csv://b", DatasetRole::Sink, None, 1);
+        let (bare, _) = apply_observation(None, &none, "r1", "p", "row", now);
+        assert!(heal_version(&bare).is_none());
     }
 
     #[test]
@@ -1005,6 +1408,284 @@ mod tests {
         assert_eq!(e2.last_records, 9);
         assert_eq!(e2.last_run_id, "r2");
         assert!(e2.column_lineage.is_none(), "an opaque run drops the facet");
+    }
+
+    fn update_by(pipeline: &str, row: &str, run: &str, facet: Option<Value>) -> CatalogUpdate {
+        let mut u = update("a://1", "b://2", 5);
+        u.pipeline = pipeline.into();
+        u.row = row.into();
+        u.run_id = run.into();
+        u.column_lineage = facet;
+        u
+    }
+
+    fn fold(existing: Option<&CatalogLineageEdge>, u: &CatalogUpdate) -> CatalogLineageEdge {
+        apply_edge(existing, u, &u.sources[0])
+    }
+
+    /// Two pipelines writing one edge both stay in `writers`; the top-level
+    /// fields are the latest writer and `runs` the total (R231).
+    #[test]
+    fn two_writers_of_one_edge_are_both_kept() {
+        let a = update_by("pa", "r", "ra1", Some(json!({"fields": {"x": ["x"]}})));
+        let b = update_by("pb", "r", "rb1", Some(json!({"fields": {"y": ["y"]}})));
+        let e = fold(None, &a);
+        let e = fold(Some(&e), &b);
+        let e = fold(Some(&e), &update_by("pa", "r", "ra2", None));
+        assert_eq!(e.runs, 3);
+        assert_eq!((e.pipeline.as_str(), e.last_run_id.as_str()), ("pa", "ra2"));
+        let by = |p: &str| e.writers.iter().find(|w| w.pipeline == p).unwrap();
+        assert_eq!(by("pa").runs, 2);
+        assert_eq!(by("pb").runs, 1);
+        assert!(
+            by("pb").column_lineage.is_some(),
+            "B's facet survives A's runs"
+        );
+        assert!(
+            by("pa").column_lineage.is_none(),
+            "A's latest run was opaque"
+        );
+    }
+
+    /// A body written by the previous release has no `writers`: it loads, and
+    /// the next observation seeds the top-level writer approximately (R231,
+    /// R2-5).
+    #[test]
+    fn a_legacy_edge_body_loads_and_is_seeded() {
+        let legacy: CatalogLineageEdge =
+            serde_json::from_str(include_str!("../../../tests/fixtures/catalog/edge-v1.json"))
+                .unwrap();
+        assert!(legacy.writers.is_empty());
+        assert_eq!(
+            legacy.per_writer().len(),
+            1,
+            "falls back to the top-level writer"
+        );
+        let e = fold(Some(&legacy), &update_by("other", "r", "run-8", None));
+        assert_eq!(e.writers.len(), 2);
+        let seeded = e.writers.iter().find(|w| w.pipeline == "orders").unwrap();
+        assert_eq!(
+            seeded.runs, 1,
+            "the top-level run count is the edge's, not this writer's"
+        );
+        assert!(seeded.approx);
+        assert_eq!(seeded.last_run_id, "run-7");
+        assert!(
+            seeded.column_lineage.is_some(),
+            "the top-level facet seeds it"
+        );
+    }
+
+    /// New -> old (writes the top-level fields, drops `writers`) -> new: the
+    /// old release's writer is re-seeded from the top level (S2).
+    #[test]
+    fn a_write_by_an_older_release_in_between_is_reconciled() {
+        let e1 = fold(None, &update_by("pa", "r", "ra1", None));
+        let e1 = fold(Some(&e1), &update_by("pb", "r", "rb1", None));
+        // An older release folds a run of pb: top-level moves, `writers` is dropped.
+        let mut old = e1.clone();
+        old.writers.clear();
+        old.runs += 1;
+        old.last_run_id = "rb2-old".into();
+        let e3 = fold(Some(&old), &update_by("pb", "r", "rb3", None));
+        let pb = e3.writers.iter().find(|w| w.pipeline == "pb").unwrap();
+        assert_eq!(pb.last_run_id, "rb3");
+        assert!(pb.approx, "its count was rebuilt from the top level");
+        assert_eq!(e3.runs, 4);
+    }
+
+    #[test]
+    fn a_writers_body_is_read_by_an_older_release_shape() {
+        // The old struct had no `deny_unknown_fields`: the new body parses as
+        // a plain object with the old keys present.
+        let e = fold(None, &update_by("pa", "r", "ra1", None));
+        let v = serde_json::to_value(&e).unwrap();
+        for key in [
+            "src_id",
+            "dst_id",
+            "pipeline",
+            "row",
+            "runs",
+            "last_records",
+        ] {
+            assert!(v.get(key).is_some(), "{key}");
+        }
+    }
+
+    fn big_facet(columns: usize) -> Value {
+        let fields: serde_json::Map<String, Value> = (0..columns)
+            .map(|i| (format!("column_{i}"), json!([format!("source_column_{i}")])))
+            .collect();
+        json!({ "fields": fields })
+    }
+
+    /// Many writers with large facets stay inside the byte budget; facet-less
+    /// writers go first and evicted names are kept (R231, R2-1).
+    #[test]
+    fn writers_stay_inside_the_byte_budget_and_evicted_names_are_kept() {
+        let mut e = fold(None, &update_by("plain", "r", "p1", None));
+        for i in 0..40 {
+            let u = update_by(
+                &format!("big{i}"),
+                "r",
+                &format!("b{i}"),
+                Some(big_facet(500)),
+            );
+            e = fold(Some(&e), &u);
+        }
+        let bytes = serde_json::to_vec(&e.writers).unwrap().len();
+        assert!(bytes <= EDGE_WRITERS_BUDGET_BYTES, "{bytes}");
+        assert!(e.writers_evicted > 0);
+        assert!(
+            e.evicted_writers.iter().any(|w| w.pipeline == "plain"),
+            "the facet-less writer is evicted first: {:?}",
+            e.evicted_writers
+        );
+        assert!(
+            e.writers.iter().any(|w| w.pipeline == "big39"),
+            "the writer just updated is never evicted"
+        );
+        assert!(e.may_have_evicted("plain", "r"));
+        assert!(!e.may_have_evicted("big39", "r"));
+    }
+
+    /// A single facet over the budget is stored opaque (R3-3).
+    #[test]
+    fn an_oversize_facet_is_stored_opaque() {
+        let u = update_by("huge", "r", "h1", Some(big_facet(20_000)));
+        let e = fold(None, &u);
+        let w = &e.writers[0];
+        assert!(w.column_lineage.is_none());
+        assert!(w.facet_oversize);
+        assert!(
+            e.column_lineage.is_none(),
+            "the top-level copy goes opaque too"
+        );
+        assert!(serde_json::to_vec(&e).unwrap().len() < EDGE_WRITERS_BUDGET_BYTES);
+    }
+
+    /// A lone writer whose facet fits the budget once but not twice (the entry
+    /// and the edge's latest-writer copy) is still brought inside it.
+    #[test]
+    fn a_lone_facet_counted_twice_is_kept_inside_the_budget() {
+        let facet = big_facet(4_000);
+        let once = serde_json::to_vec(&facet).unwrap().len();
+        assert!(
+            once < EDGE_WRITERS_BUDGET_BYTES && once * 2 > EDGE_WRITERS_BUDGET_BYTES,
+            "fixture sits between half the budget and the budget: {once}"
+        );
+        let e = fold(None, &update_by("solo", "r", "s1", Some(facet)));
+        assert!(e.writers[0].facet_oversize);
+        assert!(e.writers[0].column_lineage.is_none());
+        assert!(e.column_lineage.is_none());
+        assert!(writers_bytes(&e) <= EDGE_WRITERS_BUDGET_BYTES);
+    }
+
+    /// More than the name cap evicted: any writer may have been (R3-4).
+    #[test]
+    fn evicted_name_overflow_is_flagged() {
+        let mut e = fold(None, &update_by("w0", "r", "x0", Some(big_facet(600))));
+        for i in 1..320 {
+            e = fold(
+                Some(&e),
+                &update_by(
+                    &format!("w{i}"),
+                    "r",
+                    &format!("x{i}"),
+                    Some(big_facet(600)),
+                ),
+            );
+        }
+        assert!(e.evicted_writers.len() <= EDGE_EVICTED_CAP);
+        assert!(e.evicted_overflow);
+        assert!(
+            e.may_have_evicted("never-seen", "r"),
+            "overflow: any writer may be gone"
+        );
+    }
+
+    /// External views never carry a writer's facet (R2-3); `approx` stays (R3-6).
+    #[test]
+    fn the_external_view_strips_writer_facets() {
+        let a = update_by("pa", "r", "ra1", Some(json!({"fields": {"x": ["x"]}})));
+        let mut e = fold(None, &a);
+        e.writers[0].approx = true;
+        let ext = e.clone().externally_visible();
+        let v = serde_json::to_value(&ext).unwrap();
+        assert!(v["writers"][0].get("column_lineage").is_none(), "{v}");
+        assert_eq!(v["writers"][0]["approx"], json!(true));
+        assert_eq!(v["writers"][0]["pipeline"], json!("pa"));
+        assert!(
+            e.writers[0].column_lineage.is_some(),
+            "the full copy is untouched"
+        );
+    }
+
+    #[test]
+    fn canonical_schema_drops_unknown_array_items_but_not_a_column_named_items() {
+        let old = json!({"type":"object","properties":{"tags":{"type":"array","items":{}}}});
+        let new = json!({"type":"object","properties":{"tags":{"type":"array"}}});
+        assert_eq!(canonical_schema_hash(&old), canonical_schema_hash(&new));
+        // A column literally named `items` of unknown type is a column.
+        let with_col = json!({"type":"object","properties":{"items":{}}});
+        let without = json!({"type":"object","properties":{}});
+        assert_ne!(
+            canonical_schema_hash(&with_col),
+            canonical_schema_hash(&without)
+        );
+        // An array with a known element type keeps it.
+        let known = json!({"type":"array","items":{"type":"integer"}});
+        assert_eq!(canonicalise(&known), known);
+        // A nullable array is still an array node.
+        let nullable = json!({"type":["array","null"],"items":{}});
+        assert_eq!(canonicalise(&nullable), json!({"type":["array","null"]}));
+    }
+
+    /// A schema stored with `items: {}` by the previous release does not mint
+    /// a version when the same shape is observed without it (R553).
+    #[test]
+    fn an_old_shaped_stored_schema_does_not_mint_a_version() {
+        let stored: CatalogDataset = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/catalog/dataset-items-empty.json"
+        ))
+        .unwrap();
+        let new_shape =
+            json!({"type":"object","properties":{"id":{"type":"integer"},"tags":{"type":"array"}}});
+        let o = obs(
+            "file:///events.jsonl",
+            DatasetRole::Sink,
+            Some(new_shape),
+            4,
+        );
+        let (ds, version) =
+            apply_observation(Some(&stored), &o, "run-4", "events", "default", Utc::now());
+        assert!(version.is_none(), "canonical-equal: no new version");
+        assert_eq!(ds.schema_versions, 1);
+        assert_eq!(
+            ds.current_schema, stored.current_schema,
+            "the first-seen text is kept"
+        );
+        // A real change still versions, with a diff.
+        let changed = json!({"type":"object","properties":{"id":{"type":"integer"},"tags":{"type":"array"},"extra":{"type":"string"}}});
+        let o = obs("file:///events.jsonl", DatasetRole::Sink, Some(changed), 4);
+        let (ds, version) =
+            apply_observation(Some(&stored), &o, "run-5", "events", "default", Utc::now());
+        assert_eq!(ds.schema_versions, 2);
+        assert!(version.unwrap().diff.is_some());
+    }
+
+    /// A run that sampled only empty objects versions the empty schema with
+    /// every column removed (R554).
+    #[test]
+    fn an_empty_object_observation_records_everything_removed() {
+        let before = obs("x://1", DatasetRole::Sink, Some(schema_a()), 3);
+        let (ds, _) = apply_observation(None, &before, "r1", "p", "default", Utc::now());
+        let empty = json!({"type": "object", "properties": {}});
+        let o = obs("x://1", DatasetRole::Sink, Some(empty), 3);
+        let (ds2, version) = apply_observation(Some(&ds), &o, "r2", "p", "default", Utc::now());
+        assert_eq!(ds2.schema_versions, 2);
+        let diff = version.unwrap().diff.unwrap();
+        assert_eq!(diff["removed"].as_array().unwrap().len(), 2, "{diff}");
     }
 
     fn ds(id_uri: &str, kind: &str, last_seen: DateTime<Utc>) -> CatalogDataset {

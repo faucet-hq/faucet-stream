@@ -399,6 +399,40 @@ observability:
   collector down, throttling, a credential problem — is retried and nothing is
   dropped.
 
+### Hardening notes
+
+- **Acknowledgments.** An OTLP/HTTP `2xx` whose body cannot be read is always
+  retried (delivery unproven). An empty body is a full success, a JSON body
+  is read for `partialSuccess.rejectedLogRecords`, and a body that is not an
+  `ExportLogsServiceResponse` is retried until the exporter has seen three in a
+  row, then accepted with one warning and
+  `faucet_logs_unreadable_ack_accepted_total` (a `2xx` proves the batch was
+  accepted; only the rejected count is unknown), unless the answer is an HTML
+  page. A `2xx` with `text/html` (a proxy, auth gateway or captive portal) never
+  reached a collector: it stays a retriable failure counted in
+  `faucet_logs_unreadable_ack_refused_total`.
+  Against a collector whose acknowledgments cannot be verified delivery is
+  at-most-once. A decodable or empty
+  acknowledgment clears that lesson. It is kept in memory per exporter, so a
+  restart (or another instance) may re-send up to three batches.
+- **Run end and flush are bounded.** `faucet run` / `faucet schedule` never wait
+  on a stalled spool writer past `flush_timeout_secs`; a run end the queue had
+  no room for is retried and tagged with the run's writer generation, so a late
+  end cannot close a run that began again.
+- **`faucet serve` shutdown order.** The shipper stops by its cancel token (its
+  in-flight pass finishes and releases its lease; after 5 s it is aborted), then
+  the run-log persistence queue is flushed within its 10 s grace (what the
+  grace cannot persist is counted as `reason="shutdown"`), then one last
+  bounded ship pass runs, then any delivery lease a cut pass left held is
+  released (3 s). A hard kill still relies on the lease TTL. The Helm chart's
+  `terminationGracePeriodSeconds` covers these 8 extra seconds (168 by default).
+- **A run registers its log writer when it starts**, so a peer instance that
+  ships a newer line of a clustered run cannot skip an older line still queued
+  here.
+- **Metrics-only OTLP counts export errors.** With `export: [metrics]` (no
+  traces) `faucet_otel_export_failures_total{signal="metrics"}` now moves on
+  real export failures.
+
 ### Was a run's log shipped?
 
 `GET /v1/runs/{id}` carries `log_export`:
@@ -438,6 +472,12 @@ dropped.
 | `faucet_logs_dropped_lines_total` | `reason` (`max_age`/`max_bytes`/`max_lines`/`queue_full`/`rejected`/`position_lost`) | Lines dropped before delivery. `position_lost` (`faucet serve` only): the stored delivery position or a line's stored sequence was unreadable, so the lines were passed over or deleted; they may or may not have been delivered. |
 | `faucet_logs_export_errors_total` | — | Failed export attempts (also `faucet_otel_export_failures_total{signal="logs"}`). |
 | `faucet_logs_local_write_failures_total` | — | Lines that could not be written to the local buffer. |
+| `faucet_logs_writer_control_timeouts_total` | `op` (`end`/`flush`) | A control message found the log-spool writer queue full until its deadline (a stalled filesystem). A lost run end is retried from a blocking context. |
+| `faucet_logs_spool_end_dropped_total` | — | A deferred run end was dropped because more than 1,024 waited on a stalled writer. |
+| `faucet_logs_unreadable_ack_accepted_total` | — | An OTLP/HTTP acknowledgment that could not be decoded was accepted after the exporter learned its collector answers that way. |
+| `faucet_logs_unreadable_ack_refused_total` | — | An OTLP/HTTP acknowledgment that could not be decoded was an HTML page (`text/html`, for example from a proxy or captive portal); it stays a retriable failure and the spool does not advance. |
+| `faucet_serve_run_log_writer_register_failures_total` | — | The run-log writer watermark could not be registered at run start (history slow or down); the run falls back to registering at its first line. |
+| `faucet_serve_run_logs_dropped_total` | `reason` (`queue_full`/`backend_error`/`per_run_cap`/`shutdown`) | Run-log lines lost before the store. `shutdown`: the persistence queue did not drain within the shutdown grace. |
 
 `observability/prometheus/alerts.yml` has `FaucetLogsUndelivered` (oldest
 undelivered line > 15 min) and `FaucetLogsDropped`. Receiving-end recipes —

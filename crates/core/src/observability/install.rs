@@ -267,6 +267,17 @@ pub fn install_observability(cfg: &ObservabilityConfig) -> Result<InstallReport,
                 .then_some(crate::observability::otel::OtelErrorCountLayer);
             #[cfg(not(feature = "otel"))]
             let otel_error_layer: Option<tracing_subscriber::layer::Identity> = None;
+            // A host that owns its subscriber (the CLI) registered a slot: put
+            // the counter there rather than in a second registry that could
+            // never become global (#1168 R304).
+            #[cfg(feature = "otel")]
+            let otel_error_layer = if otel_error_layer.is_some()
+                && crate::observability::otel::install_export_error_counter()
+            {
+                None
+            } else {
+                otel_error_layer
+            };
 
             let reg = tracing_subscriber::registry()
                 .with(make_filter())

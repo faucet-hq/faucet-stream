@@ -19,7 +19,10 @@ pub async fn run(args: StateArgs) -> CliResult<()> {
     match args.command {
         StateCommand::Show(a) => {
             let (cfg, target, _) = load(a.config.as_deref(), &a.load).await?;
-            let stores = Stores::build(&target, None).await?;
+            // `--row` reads only that row's store; an unrelated row's backend
+            // being down must not fail it.
+            let only = a.row.as_deref().map(|r| [r]);
+            let stores = Stores::build_for(&target, only.as_ref().map(|r| &r[..])).await?;
             let report = ops::show(&target, &stores, a.row.as_deref(), Utc::now()).await?;
             let _ = cfg;
             emit(a.load.json, &report, || render_show(&report))
@@ -42,7 +45,7 @@ pub async fn run(args: StateArgs) -> CliResult<()> {
                 skip_watermark_check: a.skip_watermark_check,
                 legacy_format: a.legacy_format,
             };
-            guard_history(&cfg, &target, a.mutate.force).await?;
+            guard_history(&cfg, &target, &a.mutate).await?;
             let plan = ops::set(&target, &stores, &auth, &req, Utc::now()).await?;
             if !proceed(&a.mutate, a.load.json, &plan, || render_set(&plan))? {
                 return Ok(());
@@ -65,7 +68,7 @@ pub async fn run(args: StateArgs) -> CliResult<()> {
                 rewind_token: a.rewind_token,
                 legacy_format: a.legacy_format,
             };
-            guard_history(&cfg, &target, a.mutate.force).await?;
+            guard_history(&cfg, &target, &a.mutate).await?;
             let plan = ops::reset(&target, &stores, &auth, &req, Utc::now()).await?;
             if plan.changes.is_empty() {
                 return emit(a.load.json, &plan, || {
@@ -123,7 +126,7 @@ pub async fn run(args: StateArgs) -> CliResult<()> {
                 force: a.mutate.force,
                 dry_run: true,
             };
-            guard_history(&cfg, &target, a.mutate.force).await?;
+            guard_history(&cfg, &target, &a.mutate).await?;
             let plan = ops::import(&target, &stores, &req, Utc::now()).await?;
             if !proceed(&a.mutate, a.load.json, &plan, || render_import(&plan))? {
                 return Ok(());
@@ -193,20 +196,38 @@ pub async fn load(
 }
 
 /// Refuse while a run-history store (a config's `catalog:` store) reports a
-/// run of this pipeline in flight.
+/// run of this pipeline in flight, and **fail closed** when that history cannot
+/// be read: an unreachable store would otherwise report "no run in flight" from
+/// its empty in-memory fallback. `--force` does not bypass it; the explicit
+/// `--ignore-unreadable-history` does (R3-1).
 async fn guard_history(
     cfg: &PipelineConfig,
     target: &PipelineTarget,
-    force: bool,
+    m: &StateMutateArgs,
 ) -> CliResult<()> {
     #[cfg(feature = "catalog")]
     if let Some(spec) = &cfg.catalog {
         let handle = crate::catalog::connect_from_spec(spec).await?;
-        let (_, active) = crate::status::history::read(handle.store.as_ref(), &target.pipeline)
-            .await
-            .map_err(|e| CliError::Internal(format!("reading run history: {e}")))?;
-        if let Some(run) = active.first() {
-            if !force {
+        let before = handle.store.store_generation();
+        let read = crate::status::history::read(handle.store.as_ref(), &target.pipeline).await;
+        let unreadable = match &read {
+            Err(e) => Some(format!(
+                "reading run history failed: {}",
+                crate::secrets::registry::redact(e)
+            )),
+            Ok(_) if handle.store.degraded() || handle.store.store_generation() != before => {
+                Some(format!(
+                    "the catalog store `{}` is unreachable; its run history cannot be read",
+                    crate::secrets::registry::redact(&spec.url)
+                ))
+            }
+            Ok(_) => None,
+        };
+        history_gate(unreadable.as_deref(), m.ignore_unreadable_history)?;
+        if let (Ok((_, active)), None) = (&read, &unreadable)
+            && let Some(run) = active.first()
+        {
+            if !m.force {
                 return Err(CliError::StateBusy(format!(
                     "run {run} of pipeline '{}' is in flight according to the catalog store — \
                      wait for it (or pass --force if it is gone)",
@@ -216,8 +237,28 @@ async fn guard_history(
             eprintln!("warning: run {run} is in flight; proceeding because --force was given");
         }
     }
-    let _ = (cfg, target, force);
+    let _ = (cfg, target, m);
     Ok(())
+}
+
+/// The fail-closed decision for an unreadable run history.
+#[cfg(feature = "catalog")]
+fn history_gate(unreadable: Option<&str>, ignore: bool) -> CliResult<()> {
+    let Some(why) = unreadable else {
+        return Ok(());
+    };
+    if ignore {
+        tracing::warn!(
+            "{why}; proceeding because --ignore-unreadable-history was given: a run of this \
+             pipeline may be in flight and its state could be overwritten"
+        );
+        return Ok(());
+    }
+    Err(CliError::HistoryUnavailable(format!(
+        "{why}; refusing to change state because a run of this pipeline may be in flight \
+         (--force does not bypass this; pass --ignore-unreadable-history to proceed anyway, \
+         the state-store lease check still applies)"
+    )))
 }
 
 /// Show the plan, then decide whether to apply it.
@@ -237,13 +278,38 @@ fn proceed<T: serde::Serialize>(
     if m.yes {
         return Ok(true);
     }
-    emit(json, plan, human)?;
+    preview_for_confirmation(
+        json,
+        plan,
+        human,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )?;
     let stdin = std::io::stdin();
     confirm_with(
         &mut stdin.lock(),
         &mut std::io::stderr(),
         std::io::stdin().is_terminal(),
     )
+}
+
+/// Show the plan a confirmation prompt asks about. Under `--json` it goes to
+/// `err`, next to the prompt, so `out` carries exactly one document: the
+/// result (R198).
+fn preview_for_confirmation<T: serde::Serialize>(
+    json: bool,
+    plan: &T,
+    human: impl FnOnce() -> String,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> CliResult<()> {
+    if json {
+        let text = to_pretty(plan)? + "\n";
+        write!(err, "{}", crate::secrets::registry::redact(&text))?;
+    } else {
+        write!(out, "{}", crate::secrets::registry::redact(&human()))?;
+    }
+    Ok(())
 }
 
 /// Ask on a terminal; refuse without one.
@@ -505,6 +571,41 @@ mod tests {
         assert!(confirm_with(&mut &b"YES\n"[..], &mut out, true).unwrap());
         assert!(!confirm_with(&mut &b"n\n"[..], &mut out, true).unwrap());
         assert!(String::from_utf8(out).unwrap().contains("aborted"));
+    }
+
+    /// Under `--json` the confirmation preview goes to the error stream and
+    /// stdout stays empty until the result (R198).
+    #[test]
+    fn the_json_preview_goes_to_stderr() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        preview_for_confirmation(
+            true,
+            &json!({"row": "a"}),
+            || "human".into(),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert!(out.is_empty());
+        let parsed: serde_json::Value = serde_json::from_slice(&err).unwrap();
+        assert_eq!(parsed["row"], "a");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        preview_for_confirmation(false, &json!({}), || "human\n".into(), &mut out, &mut err)
+            .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "human\n");
+        assert!(err.is_empty());
+    }
+
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn an_unreadable_history_fails_closed_and_names_the_flag() {
+        let err = history_gate(Some("the catalog store is unreachable"), false).unwrap_err();
+        assert!(matches!(err, CliError::HistoryUnavailable(_)));
+        let text = err.to_string();
+        assert!(text.contains("--ignore-unreadable-history"), "{text}");
+        assert!(text.contains("--force does not bypass"), "{text}");
+        assert!(history_gate(Some("unreachable"), true).is_ok());
+        assert!(history_gate(None, false).is_ok());
     }
 
     fn entry(key: &str, value: serde_json::Value) -> KeyEntry {

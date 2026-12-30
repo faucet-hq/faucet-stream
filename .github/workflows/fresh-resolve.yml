@@ -53,6 +53,39 @@ jobs:
         if: steps.resolve.outcome == 'success'
         continue-on-error: true
         run: cargo check --workspace --all-features
+      # What a published binary resolves (#1168 R205). The workspace `[patch]`
+      # swaps `chrono-tz` for a vendored fork, but a patch applies only at the
+      # root of a build, so `cargo install faucet-cli` gets the registry's
+      # (older tzdata, RUSTSEC-2026-0555; blocked upstream). A scratch crate
+      # outside the workspace depends on faucet-cli by path, so its resolution
+      # is the registry's; only a leaked patch or a newer registry release
+      # opens an issue (scripts/tz-resolve-report.py).
+      - name: Resolve chrono-tz as a published binary does
+        id: tz
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          # Any early exit (a failed resolve, a missing tool) still writes a
+          # status, so the issue step below never sees an empty one.
+          status=error
+          trap 'echo "status=$status" >> "$GITHUB_OUTPUT"' EXIT
+          scratch="$RUNNER_TEMP/tz-scratch"
+          mkdir -p "$scratch/src"
+          : > "$scratch/src/lib.rs"
+          printf '%s\n' \
+            '[package]' \
+            'name = "tz-scratch"' \
+            'version = "1.0.0"' \
+            'edition = "2024"' \
+            '[dependencies]' \
+            "faucet-cli = { path = \"$GITHUB_WORKSPACE/cli\", default-features = false, features = [\"file-formats\"] }" \
+            > "$scratch/Cargo.toml"
+          cargo generate-lockfile --manifest-path "$scratch/Cargo.toml"
+          cargo tree -i chrono-tz --manifest-path "$scratch/Cargo.toml" > "$scratch/tree.txt" 2>&1 || true
+          status=0
+          python3 scripts/tz-resolve-report.py --tree "$scratch/tree.txt" \
+            --vendored-manifest vendor/chrono-tz/Cargo.toml \
+            --tzdata-file supply-chain/tzdata-version | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
       - name: Upload the resolved lockfile
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -75,6 +108,21 @@ jobs:
             gh issue comment "$existing" --body "$body"
           else
             gh issue create --title "$title" --label bug --label tier-1 --body "$body"
+          fi
+      - name: Open an issue when the registry chrono-tz changed or the check broke
+        if: steps.tz.outcome == 'failure' || steps.tz.outputs.status == 'error' || steps.tz.outputs.status == '2' || steps.tz.outputs.status == '10' || steps.tz.outputs.status == '11' || steps.tz.outputs.status == '12'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          STATUS: ${{ steps.tz.outputs.status }}
+        run: |
+          title="Published-binary chrono-tz resolution changed"
+          body="The fresh-resolve job's published-binary check reported status ${STATUS} (error or 2: the check itself broke, for example the scratch resolve failed or the tree was unreadable; 10: the workspace patch leaked into the scratch build, so the check is broken; 11: the registry has a chrono-tz newer than the vendored fork; 12: chrono-tz is no longer in the graph): ${RUN_URL}"
+          existing=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --label enhancement --label tier-2 --body "$body"
           fi
       - name: Fail when the fresh resolve is broken
         if: steps.resolve.outcome == 'failure' || steps.check.outcome == 'failure'

@@ -56,16 +56,20 @@ pub async fn evaluate_post_run(
     now_unix: i64,
 ) -> Vec<SlaViolation> {
     let key = sla_state_key(base_state_key);
-    let (history, raw, store) = match store {
+    // `history_readable` is false only when a configured store failed to read:
+    // history-based checks (staleness, volume) are skipped then, but the
+    // stateless row floor still runs (R166).
+    let (history, raw, store, history_readable) = match store {
         // No state store: only the stateless floor check can run (the expand
         // gate guarantees staleness/volume checks come with a `state:` block;
         // this is the defensive path).
-        None => (SlaState::default(), None, None),
+        None => (SlaState::default(), None, None, true),
         Some(s) => match s.get(&key).await {
             Ok(v) => (
                 v.clone().map(SlaState::from_value).unwrap_or_default(),
                 v,
                 Some(s),
+                true,
             ),
             Err(e) => {
                 tracing::warn!(
@@ -73,23 +77,34 @@ pub async fn evaluate_post_run(
                     row,
                     key,
                     error = %e,
-                    "reading SLA state failed — skipping SLA evaluation for this run"
+                    "reading SLA state failed: history unreadable, only the row floor was checked and the baseline was not updated"
                 );
-                return Vec::new();
+                // Never write from a missing read.
+                (SlaState::default(), None, None, false)
             }
         },
     };
 
     let violations = match outcome {
         RunOutcome::Success { rows } => {
-            let mut violations = eval::evaluate_success(spec, &history, rows);
+            let mut violations = if history_readable {
+                eval::evaluate_success(spec, &history, rows)
+            } else {
+                // Only the stateless floor: an empty history has no volume
+                // baseline and no last success.
+                eval::evaluate_success(spec, &SlaState::default(), rows)
+            };
             violations.extend(eval::evaluate_late_success(spec, &history, now_unix));
             if let Some(s) = store {
                 match record_success_cas(s.as_ref(), &key, raw, rows, now_unix, spec.window()).await
                 {
                     Ok(updated) => {
                         metrics::set_baseline_runs(pipeline, row, updated.volumes.len());
-                        metrics::set_last_success(pipeline, row, now_unix);
+                        metrics::set_last_success(
+                            pipeline,
+                            row,
+                            updated.last_success_unix.unwrap_or(now_unix),
+                        );
                     }
                     Err(e) => tracing::warn!(
                         pipeline,
@@ -102,7 +117,9 @@ pub async fn evaluate_post_run(
             }
             violations
         }
-        RunOutcome::Failure => eval::evaluate_failure(spec, &history, now_unix),
+        RunOutcome::Failure if history_readable => eval::evaluate_failure(spec, &history, now_unix),
+        // Staleness needs the history: nothing is checkable.
+        RunOutcome::Failure => Vec::new(),
     };
 
     for v in &violations {
@@ -200,6 +217,7 @@ pub async fn doctor_probes(
         probes.push(match history.last_success_unix {
             None => Probe::skip("staleness", "no successful run recorded yet"),
             Some(last) => {
+                let last = state::effective_last_success(last, now_unix);
                 let since = now_unix.saturating_sub(last).max(0) as u64;
                 if since > max_secs {
                     Probe::fail_hint(
@@ -318,6 +336,123 @@ mod tests {
         let state = SlaState::from_value(raw);
         assert_eq!(state.volumes, vec![7, 9]);
         assert_eq!(state.last_success_unix, Some(100));
+    }
+
+    #[tokio::test]
+    async fn a_conflict_with_a_newer_success_keeps_the_newer_timestamp() {
+        let store: Arc<dyn StateStore> = Arc::new(RacingStore {
+            inner: MemoryStateStore::new(),
+            raced: Default::default(),
+        });
+        // The racing writer stores t=50; this (delayed) fold carries t=40.
+        evaluate_post_run(
+            &full_spec(),
+            Some(&store),
+            "p::r",
+            "p",
+            "r",
+            RunOutcome::Success { rows: 9 },
+            40,
+        )
+        .await;
+        let raw = store.get(&sla_state_key("p::r")).await.unwrap().unwrap();
+        let state = SlaState::from_value(raw);
+        assert_eq!(state.last_success_unix, Some(50));
+        assert_eq!(state.volumes, vec![7, 9]);
+    }
+
+    /// A store whose reads fail; any write is recorded as a test failure.
+    struct UnreadableStore {
+        inner: MemoryStateStore,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[faucet_core::async_trait]
+    impl StateStore for UnreadableStore {
+        async fn get(
+            &self,
+            _key: &str,
+        ) -> Result<Option<serde_json::Value>, faucet_core::FaucetError> {
+            Err(faucet_core::FaucetError::State("backend down".into()))
+        }
+        async fn put(
+            &self,
+            key: &str,
+            value: &serde_json::Value,
+        ) -> Result<(), faucet_core::FaucetError> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), faucet_core::FaucetError> {
+            self.inner.delete(key).await
+        }
+        async fn compare_and_put(
+            &self,
+            key: &str,
+            expected: Option<&serde_json::Value>,
+            value: &serde_json::Value,
+        ) -> Result<bool, faucet_core::FaucetError> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.compare_and_put(key, expected, value).await
+        }
+    }
+
+    #[tokio::test]
+    async fn read_error_still_reports_row_floor() {
+        let unreadable = Arc::new(UnreadableStore {
+            inner: MemoryStateStore::new(),
+            writes: Default::default(),
+        });
+        let store: Arc<dyn StateStore> = unreadable.clone();
+        let v = evaluate_post_run(
+            &full_spec(),
+            Some(&store),
+            "p::r",
+            "p",
+            "r",
+            RunOutcome::Success { rows: 1 },
+            100,
+        )
+        .await;
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].kind(), "min_rows");
+        assert_eq!(
+            unreadable.writes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a read error must never be followed by a write"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_error_skips_staleness_and_volume() {
+        let store: Arc<dyn StateStore> = Arc::new(UnreadableStore {
+            inner: MemoryStateStore::new(),
+            writes: Default::default(),
+        });
+        let ok = evaluate_post_run(
+            &full_spec(),
+            Some(&store),
+            "p::r",
+            "p",
+            "r",
+            RunOutcome::Success { rows: 1_000_000 },
+            10_000_000,
+        )
+        .await;
+        assert!(ok.is_empty(), "{ok:?}");
+        let failed = evaluate_post_run(
+            &full_spec(),
+            Some(&store),
+            "p::r",
+            "p",
+            "r",
+            RunOutcome::Failure,
+            10_000_000,
+        )
+        .await;
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     #[tokio::test]

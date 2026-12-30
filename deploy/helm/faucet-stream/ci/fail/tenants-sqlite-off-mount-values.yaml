@@ -1,0 +1,10 @@
+# expect-error: A sqlite serve.history.url must name a file under serve.persistence.mountPath
+serve:
+  history:
+    url: "sqlite:/tmp/h.db"
+  persistence:
+    enabled: true
+  tenants:
+    enabled: true
+    vaultKey:
+      existingSecret: faucet-vault

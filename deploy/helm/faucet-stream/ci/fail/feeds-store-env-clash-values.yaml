@@ -1,0 +1,10 @@
+# expect-error: FAUCET_FEED_STORE_A_B
+serve:
+  feeds:
+    enabled: true
+    existingConfigMap: my-feeds
+    stores:
+      - name: a-b
+        existingSecret: feed-a
+      - name: a_b
+        existingSecret: feed-b

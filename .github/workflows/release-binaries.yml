@@ -464,40 +464,23 @@ jobs:
             case "$asset" in *.sigstore.json) continue ;; esac
             cp "$BUNDLE" "$asset.sigstore.json"
           done
+      # Hand edit (#1168 R209, R382): the asset upload and the "latest" flip are
+      # scripts with tests (scripts/upload-release-assets.sh, flip-release.sh).
+      # release-plz creates the release as an ordinary stable release that is
+      # NOT marked latest (`git_release_latest = false` in release-plz.toml), so
+      # `/releases/latest` keeps naming the previous release until its installer
+      # and archives are uploaded here; only the highest stable faucet-cli
+      # release is then marked latest. A flip that failed is recoverable with
+      # release-latest.yml (see RELEASING.md).
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPLACE_ASSETS: ${{ inputs.replace_assets && 'true' || 'false' }}
-          PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
+          ANNOUNCEMENT_IS_PRERELEASE: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && 'true' || 'false' }}"
           RELEASE_COMMIT: "${{ github.sha }}"
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
-          upload_assets() {
-            # An asset already on the release is kept when its bytes match and
-            # refused otherwise, unless REPLACE_ASSETS is true.
-            local existing new=() differ=0 f name
-            existing="$(gh release view "${TAG}" --json assets --jq '.assets[].name')"
-            mkdir -p "$RUNNER_TEMP/existing"
-            for f in "$@"; do
-              name="$(basename "$f")"
-              if ! grep -qxF -- "$name" <<<"$existing"; then
-                new+=("$f")
-              elif [ "$REPLACE_ASSETS" = "true" ]; then
-                gh release upload "${TAG}" "$f" --clobber
-              else
-                rm -f "$RUNNER_TEMP/existing/$name"
-                gh release download "${TAG}" --pattern "$name" --dir "$RUNNER_TEMP/existing"
-                if cmp -s "$f" "$RUNNER_TEMP/existing/$name"; then
-                  echo "already uploaded: $name"
-                else
-                  echo "::error::${TAG} already has a different $name; dispatch with replace_assets=true to replace it"
-                  differ=1
-                fi
-              fi
-            done
-            if [ "${#new[@]}" -gt 0 ]; then gh release upload "${TAG}" "${new[@]}"; fi
-            return "$differ"
-          }
+          set -euo pipefail
           # If we're editing a release in place, we need to upload things ahead of time.
           # release-plz creates the GitHub release for this tag (create-release = false
           # in dist-workspace.toml); tolerate the small window where the tag exists but
@@ -507,9 +490,8 @@ jobs:
             echo "release for ${TAG} not visible yet (attempt $i); waiting 30s"
             sleep 30
           done
-          upload_assets artifacts/*
-
-          gh release edit "${TAG}" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --draft=false
+          scripts/upload-release-assets.sh artifacts/*
+          scripts/flip-release.sh "$TAG" --prerelease "$ANNOUNCEMENT_IS_PRERELEASE" --target "$RELEASE_COMMIT"
 
   # SLSA level 3 provenance for every release asset, attached as
   # faucet-cli.intoto.jsonl (verify with `slsa-verifier verify-artifact`).
@@ -565,35 +547,9 @@ jobs:
           REPLACE_ASSETS: ${{ inputs.replace_assets && 'true' || 'false' }}
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
-          upload_assets() {
-            # An asset already on the release is kept when its bytes match and
-            # refused otherwise, unless REPLACE_ASSETS is true.
-            local existing new=() differ=0 f name
-            existing="$(gh release view "${TAG}" --json assets --jq '.assets[].name')"
-            mkdir -p "$RUNNER_TEMP/existing"
-            for f in "$@"; do
-              name="$(basename "$f")"
-              if ! grep -qxF -- "$name" <<<"$existing"; then
-                new+=("$f")
-              elif [ "$REPLACE_ASSETS" = "true" ]; then
-                gh release upload "${TAG}" "$f" --clobber
-              else
-                rm -f "$RUNNER_TEMP/existing/$name"
-                gh release download "${TAG}" --pattern "$name" --dir "$RUNNER_TEMP/existing"
-                if cmp -s "$f" "$RUNNER_TEMP/existing/$name"; then
-                  echo "already uploaded: $name"
-                else
-                  echo "::error::${TAG} already has a different $name; dispatch with replace_assets=true to replace it"
-                  differ=1
-                fi
-              fi
-            done
-            if [ "${#new[@]}" -gt 0 ]; then gh release upload "${TAG}" "${new[@]}"; fi
-            return "$differ"
-          }
           cargo build -p faucet-cli --no-default-features --features full
           ./target/debug/faucet conformance --export --require-all > connectors.json
-          upload_assets connectors.json
+          scripts/upload-release-assets.sh connectors.json
       # notify-site fires minutes after the release burst, long before this
       # job finishes, so that rebuild still reads the previous feed. Rebuild
       # the site again now that the feed is attached.
@@ -639,25 +595,34 @@ jobs:
           merge-multiple: true
       # This is extra complex because you can make your Formula name not match your app name
       # so we need to find releases with a *.rb file, and publish with that filename.
+      # The publish script lives in this repository, not in the tap.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          path: faucet-stream-src
+          persist-credentials: false
       - name: Commit formula files
         run: |
+          set -euo pipefail
           git config --global user.name "${GITHUB_USER}"
           git config --global user.email "${GITHUB_EMAIL}"
 
+          files=()
           for release in $(echo "$PLAN" | jq --compact-output '.releases[] | select([.artifacts[] | endswith(".rb")] | any)'); do
             filename=$(echo "$release" | jq '.artifacts[] | select(endswith(".rb"))' --raw-output)
-            name=$(echo "$filename" | sed "s/\.rb$//")
-            version=$(echo "$release" | jq .app_version --raw-output)
 
             export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
             brew update
             # We avoid reformatting user-provided data such as the app description and homepage.
             brew style --except-cops FormulaAudit/Homepage,FormulaAudit/Desc,FormulaAuditStrict --fix "Formula/${filename}" || true
-
-            git add "Formula/${filename}"
-            git commit -m "${name} ${version}"
+            files+=("${filename}")
           done
-          git push
+          if [ "${#files[@]}" -eq 0 ]; then echo "no formula in this release"; exit 0; fi
+          # Hand edit (#1168 R187, R383): the new formula is compared with the
+          # tap's fetched tip, so a re-run (unchanged) or an older release
+          # (downgrade) makes no commit and never moves the tap backwards;
+          # a rejected push is retried from the fetched tip.
+          faucet-stream-src/scripts/publish-formulas.sh "${files[@]}"
 
   announce:
     permissions:

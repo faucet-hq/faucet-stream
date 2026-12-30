@@ -9,7 +9,9 @@ homepage = "https://faucet-hq.github.io/faucet-stream/"
 
 description = "Config-driven CLI runner for faucet-stream pipelines (YAML / JSON, Meltano-style)"
 readme = "README.md"
-exclude = ["tests/fixtures/**"]
+# Only key material is kept out of the package (scripts/packaged-keys.py); the
+# other fixtures are included by `include_str!` in the crate's tests (#1168 R386).
+exclude = ["tests/fixtures/*.pem"]
 keywords = ["pipeline", "etl", "cli", "meltano", "faucet"]
 categories = ["command-line-utilities"]
 
@@ -801,7 +803,10 @@ flate2 = { workspace = true }
 
 [package.metadata.docs.rs]
 # Every feature but bundled DuckDB, librdkafka and Oracle (docs.rs OOM, #794); see scripts/full-feature-coverage.py.
+# `default` reaches DuckDB and librdkafka through `source` / `sink`, so it is switched off (#1168 R208).
+no-default-features = true
 features = [
+    "observability", "quality", "masking",
     "arrow", "catalog", "cli-dev", "cli-interactive", "cli-progress", "cli-tui", "compression",
     "contract", "delta-azure", "delta-gcs", "delta-s3", "feeds", "file-formats", "google-sa",
     "hub-remote", "mcp", "mimalloc", "mtls", "oauth1", "otel", "policy", "quality-jsonschema",

@@ -322,6 +322,14 @@ impl NotificationSpec {
                 header("signature_header", &c.signature_header)?;
                 for (k, v) in &c.headers {
                     header("headers", k)?;
+                    if super::channels::is_delivery_id_header(k) {
+                        tracing::warn!(
+                            rule = %self.name,
+                            header = %k,
+                            "notifications: faucet sends its own `{k}` header with every delivery \
+                             (one id per delivery, reused by retries); the configured value is replaced"
+                        );
+                    }
                     if reqwest::header::HeaderValue::from_str(v).is_err() {
                         return Err(CliError::Config(format!(
                             "notifications rule `{}`: the value of header `{k}` is not a valid \

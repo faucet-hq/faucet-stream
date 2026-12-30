@@ -212,6 +212,87 @@ async fn collector_down_then_logs_ship_delivers_each_line_once_over_http() {
     assert_eq!(seqs(&col.records()).len(), s.len());
 }
 
+/// R298: a 2xx whose body is no OTLP acknowledgment (an HTML page from a
+/// gateway) delivers nothing: every `logs ship` pass fails and the cursor stays
+/// put; once the collector answers properly, each line ships exactly once.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn an_undecodable_two_hundred_never_advances_the_cursor() {
+    install_subscriber();
+    let (col, ep, server) = start_http().await;
+    col.set_down(true);
+    let dir = tempfile::tempdir().unwrap();
+    let spool = dir.path().join("spool");
+    let cfg = write_config(dir.path(), &ep, "http", &spool, "");
+    faucet(&["run", cfg.to_str().unwrap()]).await.unwrap();
+    col.set_down(false);
+    let sp = Spool::open(&spool).unwrap();
+    let id = sp.run_ids().remove(0);
+    let last_seq = sp.read_meta(&id).unwrap().last_seq;
+    assert!(last_seq > 0);
+
+    let garbage = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/v1/logs"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string("<html>sign in</html>"),
+        )
+        .with_priority(1)
+        .mount_as_scoped(&server)
+        .await;
+    for pass in 1..=3 {
+        let err = faucet(&[
+            "logs",
+            "ship",
+            "--spool",
+            spool.to_str().unwrap(),
+            "--endpoint",
+            &ep,
+            "--protocol",
+            "http",
+            "--timeout-secs",
+            "2",
+        ])
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, faucet_cli::CliError::LogsUndelivered { runs: 1 }),
+            "pass {pass}: {err:?}"
+        );
+        assert_eq!(col.request_count(), 0, "pass {pass}: nothing was delivered");
+        let view = faucet_cli::logship::spool::run_view(&sp, &id).unwrap();
+        assert!(
+            view.pending_lines > 0,
+            "pass {pass}: the cursor did not move"
+        );
+    }
+    // The collector now answers properly. A fresh collector on its own server
+    // stands in for it, so nothing depends on unmounting the HTML mock.
+    drop(garbage);
+    let (good, good_ep, _good_server) = start_http().await;
+    faucet(&[
+        "logs",
+        "ship",
+        "--spool",
+        spool.to_str().unwrap(),
+        "--endpoint",
+        &good_ep,
+        "--protocol",
+        "http",
+    ])
+    .await
+    .unwrap();
+    assert_eq!(col.request_count(), 0, "the first collector got nothing");
+    let s = seqs(&good.records());
+    assert_eq!(s.len() as u64, last_seq, "every line delivered");
+    assert_eq!(
+        s.iter().copied().collect::<BTreeSet<_>>().len(),
+        s.len(),
+        "exactly once"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 async fn schedule_ticks_are_runs_and_recover_after_an_outage() {

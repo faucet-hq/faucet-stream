@@ -1,0 +1,12 @@
+# #1168 R313: a SQLite url under the data mount is durable (tenants accept it).
+# expect: name: FAUCET_VAULT_KEY
+# expect-not: WARNING: serve.history.url names a SQLite file outside
+serve:
+  history:
+    url: "sqlite:///var/lib/faucet/other.db"
+  persistence:
+    enabled: true
+  tenants:
+    enabled: true
+    vaultKey:
+      existingSecret: faucet-vault

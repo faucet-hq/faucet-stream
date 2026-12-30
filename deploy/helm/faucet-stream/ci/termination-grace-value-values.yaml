@@ -1,4 +1,4 @@
-# The chart values are passed as flags: 90 + 20 + 70 = 180 <= 200.
+# The chart values are passed as flags: 90 + 20 + 78 = 188 <= 200.
 # expect: terminationGracePeriodSeconds: 200
 # expect-count: 1 --shutdown-grace-secs=90
 # expect-count: 1 --shutdown-inline-grace-secs=20

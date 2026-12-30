@@ -1,0 +1,12 @@
+# #1168 R134: an external sync file cannot be read at render time and is
+# budgeted as 10 origins: ceil((300+1200+60)/10) = 156.
+# expect: startupProbe:
+# expect-count: 1 failureThreshold: 156
+serve:
+  history:
+    backend: sqlite
+  persistence:
+    enabled: true
+  templatesSync:
+    enabled: true
+    existingConfigMap: my-sync

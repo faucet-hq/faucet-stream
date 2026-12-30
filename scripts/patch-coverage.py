@@ -14,6 +14,12 @@ Usage:
 
 Exits non-zero when coverage of added/modified lines is below `--min`, printing
 the uncovered lines so the failure is actionable rather than just a number.
+
+Changed files that the report does not mention at all (not instrumented, or the
+shard that runs them produced nothing) are listed in an informational block so
+the gap is visible in the log. It never fails the run: type-only and re-export
+files are legitimately absent. A shard whose report is missing or empty is
+caught by scripts/coverage-inventory.py instead (#1168 R179).
 """
 
 from __future__ import annotations
@@ -100,6 +106,18 @@ def compress(nums: list[int]) -> str:
     return ",".join(out)
 
 
+def report_absent(absent: list[str]) -> None:
+    """Informational only: changed files with no record in the coverage report."""
+    if not absent:
+        return
+    print(
+        f"patch-coverage: {len(absent)} changed file(s) have no record in the "
+        "coverage report (not instrumented, or never built); they are not counted:"
+    )
+    for rel in absent:
+        print(f"  {rel}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--lcov", default="lcov.info")
@@ -128,12 +146,14 @@ def main() -> int:
     total = 0
     hit = 0
     misses: list[str] = []
+    absent: list[str] = []
     for rel, lines in sorted(changed_lines(args.base).items()):
         if IGNORE.search(rel):
             continue
         table = lookup(rel)
         if table is None:
             # Not instrumented at all (e.g. a file excluded from the build).
+            absent.append(rel)
             continue
         for ln in sorted(lines):
             if ln not in table:
@@ -143,6 +163,8 @@ def main() -> int:
                 hit += 1
             else:
                 misses.append(f"{rel}:{ln}")
+
+    report_absent(absent)
 
     if total == 0:
         print("patch-coverage: no instrumented changed lines; nothing to check")

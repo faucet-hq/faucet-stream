@@ -719,7 +719,7 @@ fn numbered_parts(glob: &str, location: &str) -> Result<Vec<PathBuf>, FaucetErro
         .collect();
     if files.is_empty() {
         return Err(FaucetError::Config(format!(
-            "DLQ location '{location}' matched no files (expected a .jsonl file, a directory of \
+            "DLQ location '{location}' {NO_FILES} (expected a .jsonl file, a directory of \
              .jsonl / .ndjson files (optionally .gz / .zst), or a glob)"
         )));
     }
@@ -759,6 +759,27 @@ fn rolled_over_glob(path: &str) -> Option<String> {
         None => format!("{name}-*"),
     };
     Some(p.with_file_name(rolled).to_string_lossy().into_owned())
+}
+
+/// The wording of the error for a location that resolves to no files.
+const NO_FILES: &str = "matched no files";
+
+/// Whether `e` is [`expand_location`]'s "the location holds no files" answer
+/// (nothing written yet), as opposed to an unreadable listing (R196).
+pub(crate) fn is_no_files(e: &FaucetError) -> bool {
+    matches!(e, FaucetError::Config(m) if m.contains(NO_FILES))
+}
+
+/// How many entries of a glob location the listing could not read (permission
+/// denied on a directory, say). `expand_location` skips them; `faucet status`
+/// reports the count so a partly unreadable DLQ is not shown as complete.
+pub(crate) fn count_unreadable_glob_entries(location: &str) -> usize {
+    if location.contains("{part}") || !location.contains(['*', '?', '[']) {
+        return 0;
+    }
+    glob::glob(location)
+        .map(|g| g.filter(Result::is_err).count())
+        .unwrap_or(0)
 }
 
 fn expand_plain(location: &str) -> Result<Vec<PathBuf>, FaucetError> {

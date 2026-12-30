@@ -27,6 +27,11 @@ const CHANNEL_CAPACITY: usize = 256;
 /// How many trailing stderr lines to retain for the failure message.
 const STDERR_TAIL_LINES: usize = 20;
 
+/// How long an exited tap's stderr reader may take to read what the tap wrote
+/// before it exited, so a failure message carries the tap's last lines. Bounded:
+/// a grandchild that inherited stderr can keep the pipe open.
+const STDERR_DRAIN: Duration = Duration::from_secs(1);
+
 /// Grace period between SIGTERM and SIGKILL on a controlled shutdown.
 const SIGTERM_GRACE: Duration = Duration::from_secs(5);
 
@@ -67,7 +72,7 @@ pub struct TapProcess {
     // Temp files kept alive for the process lifetime; deleted on drop.
     _temp_files: Vec<tempfile::NamedTempFile>,
     _reader: JoinHandle<()>,
-    _stderr: JoinHandle<()>,
+    stderr_task: Option<JoinHandle<()>>,
 }
 
 impl TapProcess {
@@ -261,7 +266,7 @@ impl TapProcess {
             stderr_tail,
             _temp_files: temp_files,
             _reader: policy_reader,
-            _stderr: stderr_task,
+            stderr_task: Some(stderr_task),
         })
     }
 
@@ -277,6 +282,16 @@ impl TapProcess {
                 Some(line) => Recv::Line(line),
                 None => Recv::Eof,
             },
+        }
+    }
+
+    /// Let the stderr reader take what the exited tap wrote (up to
+    /// [`STDERR_DRAIN`]). The exit can be seen before the reader has read the
+    /// pipe, and the failure message would then miss the tap's last lines.
+    async fn drain_stderr(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            // A reader still running at the bound is detached, not aborted.
+            let _ = tokio::time::timeout(STDERR_DRAIN, task).await;
         }
     }
 
@@ -296,6 +311,9 @@ impl TapProcess {
     /// on the normal EOF path or the idle-timeout path.
     pub async fn shutdown_and_check(&mut self) -> Result<(), FaucetError> {
         let status = self.terminate().await;
+        if !matches!(&status, Ok(s) if s.success()) {
+            self.drain_stderr().await;
+        }
         match status {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => Err(FaucetError::Source(format!(
@@ -318,11 +336,14 @@ impl TapProcess {
     pub async fn finish_after_eof(&mut self, timeout: Duration) -> Result<(), FaucetError> {
         match tokio::time::timeout(timeout, self.child.wait()).await {
             Ok(Ok(status)) if status.success() => Ok(()),
-            Ok(Ok(status)) => Err(FaucetError::Source(format!(
-                "tap exited with status {}; last stderr:\n{}",
-                status,
-                self.stderr_tail()
-            ))),
+            Ok(Ok(status)) => {
+                self.drain_stderr().await;
+                Err(FaucetError::Source(format!(
+                    "tap exited with status {}; last stderr:\n{}",
+                    status,
+                    self.stderr_tail()
+                )))
+            }
             Ok(Err(e)) => Err(FaucetError::Source(format!(
                 "failed to reap tap: {e}; last stderr:\n{}",
                 self.stderr_tail()

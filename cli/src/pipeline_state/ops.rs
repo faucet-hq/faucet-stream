@@ -71,6 +71,34 @@ impl Stores {
         Ok(out)
     }
 
+    /// Build only the stores `rows` use, for a read that reaches no other row
+    /// (`faucet state show --row`): an unrelated row's unreachable store no
+    /// longer fails it (R197). A construction error names its row. With
+    /// `rows == None` this is the strict [`build`](Self::build), pipeline-level
+    /// store and all; with a subset the pipeline-level store is not built and
+    /// is not substituted by the first row's store, so the result must only be
+    /// used for per-row reads.
+    pub async fn build_for(target: &PipelineTarget, rows: Option<&[&str]>) -> CliResult<Self> {
+        let Some(rows) = rows else {
+            return Self::build(target, None).await;
+        };
+        let mut out = Self {
+            specs: Vec::new(),
+            stores: Vec::new(),
+            rows: BTreeMap::new(),
+            pipeline: None,
+        };
+        for r in target.rows.iter().filter(|r| rows.contains(&r.id.as_str())) {
+            if let Some(spec) = &r.state {
+                let i = out.index_for(spec).await.map_err(|e| {
+                    CliError::Config(format!("state store for row '{}': {e}", r.id))
+                })?;
+                out.rows.insert(r.id.clone(), i);
+            }
+        }
+        Ok(out)
+    }
+
     async fn index_for(&mut self, spec: &StateStoreSpec) -> CliResult<usize> {
         if let Some(i) = self
             .specs
@@ -1372,6 +1400,23 @@ matrix:
 
     fn now() -> DateTime<Utc> {
         Utc::now()
+    }
+
+    /// A partial build never substitutes the first row's store for the
+    /// pipeline-level one; the full build does (R197).
+    #[tokio::test]
+    async fn build_for_a_subset_leaves_the_pipeline_store_unset() {
+        let t = target("");
+        let partial = Stores::build_for(&t, Some(&["a"])).await.unwrap();
+        assert!(partial.pipeline.is_none());
+        assert!(partial.for_row("a").is_some());
+        assert!(
+            partial.for_row("kid").is_none(),
+            "an unrequested row is not built"
+        );
+        let full = Stores::build_for(&t, None).await.unwrap();
+        assert!(full.pipeline.is_some());
+        assert!(full.for_row("kid").is_some());
     }
 
     #[tokio::test]

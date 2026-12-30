@@ -1,0 +1,14 @@
+# #1168 R310: a TTL is allowed with a hook (the Job re-runs on every upgrade anyway).
+# expect: ttlSecondsAfterFinished: 600
+# expect: helm.sh/hook: post-install,post-upgrade
+job:
+  enabled: true
+  ttlSecondsAfterFinished: 600
+  helmHook: post-install,post-upgrade
+pipelineConfig:
+  create: true
+  content: |
+    version: 1
+    pipeline:
+      source: { type: rest, config: { base_url: https://example.com, path: /items } }
+      sink: { type: stdout, config: {} }

@@ -2,8 +2,8 @@
 //!
 //! - `faucet_notifications_sent_total{channel,event,outcome}` — deliveries
 //!   attempted; `outcome` ∈ `ok` | `error`.
-//! - `faucet_notifications_dropped_total{channel,reason}` — events not
-//!   delivered; `reason` ∈ `coalesced` | `channel_error` | `queue_full` |
+//! - `faucet_notifications_dropped_total{channel,reason}` — events (always
+//!   counted in events, never batches) not delivered; `reason` ∈ `coalesced` | `channel_error` | `queue_full` |
 //!   `deadline` (the last two with `channel="*"`: the background queue was
 //!   full, or a batch ran past its delivery deadline).
 //! - `faucet_notifications_pending` — notification batches queued or being
@@ -28,7 +28,7 @@ fn describe() {
         );
         describe_counter!(
             "faucet_notifications_dropped_total",
-            "Notifications dropped before/at delivery, by channel/reason"
+            "Notification events dropped before/at delivery (counted in events), by channel/reason"
         );
         describe_histogram!(
             "faucet_notification_dispatch_duration_seconds",
@@ -55,13 +55,18 @@ pub fn record_sent(channel: &'static str, event: &'static str, ok: bool) {
 
 /// Record a dropped notification.
 pub fn record_dropped(channel: &'static str, reason: &'static str) {
+    record_dropped_n(channel, reason, 1);
+}
+
+/// Record `n` dropped notification events.
+pub fn record_dropped_n(channel: &'static str, reason: &'static str, n: usize) {
     describe();
     counter!(
         "faucet_notifications_dropped_total",
         "channel" => channel,
         "reason" => reason,
     )
-    .increment(1);
+    .increment(n as u64);
 }
 
 /// Set the number of notification batches pending in the background queue.

@@ -7,6 +7,8 @@
 //! - `faucet_profile_runs_total{pipeline,row,outcome}` — counter;
 //!   `outcome` ∈ `stable` | `drifted` | `warming` (baseline not yet deep
 //!   enough to compare).
+//! - `faucet_profile_state_conflicts_total{pipeline,row}` — counter; lost
+//!   compare-and-puts while folding a run into the baseline.
 //! - `faucet_profile_columns{pipeline,row}` — gauge; columns profiled in the
 //!   latest run.
 //! - `faucet_profile_baseline_runs{pipeline,row}` — gauge; runs currently in
@@ -26,6 +28,10 @@ fn describe() {
         describe_counter!(
             "faucet_profile_runs_total",
             "Profiled runs by outcome (stable | drifted | warming)"
+        );
+        describe_counter!(
+            "faucet_profile_state_conflicts_total",
+            "Compare-and-put conflicts while folding a run into the profiling baseline"
         );
         describe_gauge!(
             "faucet_profile_columns",
@@ -47,6 +53,17 @@ pub fn record_drift(pipeline: &str, row: &str, column: &str, metric: &'static st
         "row" => row.to_owned(),
         "column" => column.to_owned(),
         "metric" => metric,
+    )
+    .increment(1);
+}
+
+/// Count one lost compare-and-put on the profiling baseline (a hot key).
+pub fn record_state_conflict(pipeline: &str, row: &str) {
+    describe();
+    counter!(
+        "faucet_profile_state_conflicts_total",
+        "pipeline" => pipeline.to_owned(),
+        "row" => row.to_owned(),
     )
     .increment(1);
 }

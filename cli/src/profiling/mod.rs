@@ -105,11 +105,14 @@ pub async fn evaluate_post_run(
     now: DateTime<Utc>,
 ) -> ProfileOutcome {
     let key = profiling_state_key(base_state_key);
-    let (mut history, store) = match store {
-        None => (ProfileHistory::default(), None),
+    let (history, raw, store) = match store {
+        None => (ProfileHistory::default(), None, None),
         Some(s) => match s.get(&key).await {
             Ok(v) => (
-                v.map(ProfileHistory::from_value).unwrap_or_default(),
+                v.clone()
+                    .map(ProfileHistory::from_value)
+                    .unwrap_or_default(),
+                v,
                 Some(s),
             ),
             Err(e) => {
@@ -157,18 +160,29 @@ pub async fn evaluate_post_run(
              (`faucet profiling reset` accepts a planned change)"
         );
     }
+    let mut history = history;
     if let Some(s) = store.filter(|_| !rejected) {
-        history.record(
-            ProfileRecord {
-                run_id: run_id.to_string(),
-                recorded_at: now,
-                profile: profile.clone(),
-                drift: drift.clone(),
-            },
+        let rec = ProfileRecord {
+            run_id: run_id.to_string(),
+            recorded_at: now,
+            profile: profile.clone(),
+            drift: drift.clone(),
+        };
+        match record_cas(
+            s.as_ref(),
+            &key,
+            raw,
+            rec,
             spec.window as usize,
-        );
-        match s.put(&key, &history.to_value()).await {
-            Ok(()) => persisted = true,
+            pipeline,
+            row,
+        )
+        .await
+        {
+            Ok(updated) => {
+                persisted = true;
+                history = updated;
+            }
             Err(e) => tracing::warn!(
                 pipeline,
                 row,
@@ -193,6 +207,95 @@ pub async fn evaluate_post_run(
         history.runs.len(),
     );
     outcome
+}
+
+/// Attempts at a compare-and-put / compare-and-delete before giving up.
+const CAS_ATTEMPTS: usize = 8;
+
+/// Fold one run into the stored history with compare-and-put (R167): on a
+/// conflict (another run of the row, or `faucet profiling reset`) re-read and
+/// fold into the fresh value, so neither a concurrent sample is dropped nor a
+/// reset undone by a stale baseline written back. The drift evaluated earlier
+/// stays as reported: it was a true comparison against the baseline it saw.
+async fn record_cas(
+    store: &dyn StateStore,
+    key: &str,
+    mut current: Option<serde_json::Value>,
+    rec: ProfileRecord,
+    window: usize,
+    pipeline: &str,
+    row: &str,
+) -> Result<ProfileHistory, FaucetError> {
+    for _ in 0..CAS_ATTEMPTS {
+        let mut next = current
+            .clone()
+            .map(ProfileHistory::from_value)
+            .unwrap_or_default();
+        next.record(rec.clone(), window);
+        if store
+            .compare_and_put(key, current.as_ref(), &next.to_value())
+            .await?
+        {
+            return Ok(next);
+        }
+        metrics::record_state_conflict(pipeline, row);
+        current = store.get(key).await?;
+    }
+    Err(FaucetError::State(format!(
+        "profiling state for `{key}` kept changing under {CAS_ATTEMPTS} concurrent updates"
+    )))
+}
+
+/// Drop the whole history (or one column of it) with compare-and-swap so a
+/// racing writer cannot restore what the reset removed. Returns the run count
+/// before the reset and, for a column reset, the runs that held the column.
+async fn reset_cas(
+    store: &dyn StateStore,
+    key: &str,
+    column: Option<&str>,
+) -> CliResult<(usize, Option<usize>)> {
+    for _ in 0..CAS_ATTEMPTS {
+        let raw = store.get(key).await?;
+        let mut history = raw
+            .clone()
+            .map(ProfileHistory::from_value)
+            .unwrap_or_default();
+        let runs = history.runs.len();
+        match column {
+            Some(c) => {
+                let n = history.reset_column(c);
+                if raw.is_none() {
+                    return Ok((runs, Some(n)));
+                }
+                if store
+                    .compare_and_put(key, raw.as_ref(), &history.to_value())
+                    .await?
+                {
+                    return Ok((runs, Some(n)));
+                }
+            }
+            None => {
+                let Some(raw) = raw else {
+                    return Ok((runs, None));
+                };
+                // `compare_and_delete` defaults to an error: only stores that
+                // implement it atomically are asked.
+                let done = if store.supports_compare_and_delete() {
+                    store.compare_and_delete(key, &raw).await?
+                } else {
+                    store.delete(key).await?;
+                    true
+                };
+                if done {
+                    return Ok((runs, None));
+                }
+            }
+        }
+    }
+    Err(CliError::Config(format!(
+        "profiling state for `{key}` kept changing under {CAS_ATTEMPTS} concurrent updates; \
+         the reset was not applied, run it again"
+    )))
 }
 
 /// A root row's profiling history, as read by `faucet profiling show`.
@@ -279,25 +382,7 @@ pub async fn reset(
     let mut out = Vec::new();
     for (node, store, key) in roots(cfg, pipeline_name, row).await? {
         let skey = profiling_state_key(&key);
-        let mut history = store
-            .get(&skey)
-            .await?
-            .map(ProfileHistory::from_value)
-            .unwrap_or_default();
-        let runs = history.runs.len();
-        let column_runs = match column {
-            Some(c) => {
-                let n = history.reset_column(c);
-                store.put(&skey, &history.to_value()).await?;
-                Some(n)
-            }
-            None => {
-                if runs > 0 {
-                    store.delete(&skey).await?;
-                }
-                None
-            }
-        };
+        let (runs, column_runs) = reset_cas(store.as_ref(), &skey, column).await?;
         out.push(ResetOutcome {
             row: node.id,
             runs,
@@ -363,6 +448,214 @@ mod tests {
                 .map(|i| json!({"a": ((i * 31 + seed) % 50) as f64, "c": if i % 2 == 0 { "x" } else { "y" }}))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// A store with a scripted action run once, just before the first
+    /// compare-and-put / compare-and-delete reaches the inner store.
+    struct Scripted {
+        inner: MemoryStateStore,
+        before_write: std::sync::Mutex<Option<Value>>,
+        always_conflict: bool,
+        plain_deletes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Scripted {
+        fn new() -> Self {
+            Self {
+                inner: MemoryStateStore::new(),
+                before_write: std::sync::Mutex::new(None),
+                always_conflict: false,
+                plain_deletes: Default::default(),
+            }
+        }
+    }
+
+    #[faucet_core::async_trait]
+    impl StateStore for Scripted {
+        async fn get(&self, key: &str) -> Result<Option<Value>, FaucetError> {
+            self.inner.get(key).await
+        }
+        async fn put(&self, key: &str, value: &Value) -> Result<(), FaucetError> {
+            self.inner.put(key, value).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), FaucetError> {
+            self.plain_deletes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.delete(key).await
+        }
+        async fn compare_and_put(
+            &self,
+            key: &str,
+            expected: Option<&Value>,
+            value: &Value,
+        ) -> Result<bool, FaucetError> {
+            if self.always_conflict {
+                return Ok(false);
+            }
+            let scripted = self.before_write.lock().unwrap().take();
+            if let Some(v) = scripted {
+                if v.is_null() {
+                    self.inner.delete(key).await?;
+                } else {
+                    self.inner.put(key, &v).await?;
+                }
+            }
+            self.inner.compare_and_put(key, expected, value).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_between_read_and_write_is_not_undone() {
+        let scripted = Arc::new(Scripted::new());
+        let store: Arc<dyn StateStore> = scripted.clone();
+        let spec = ProfilingSpec::default();
+        let key = profiling_state_key("p::r");
+        // Seed a baseline, then have the reset land between read and write.
+        evaluate_post_run(
+            &spec,
+            Some(&store),
+            "p::r",
+            "p",
+            "r",
+            "old",
+            stable(1),
+            Utc::now(),
+        )
+        .await;
+        *scripted.before_write.lock().unwrap() = Some(Value::Null);
+        let o = evaluate_post_run(
+            &spec,
+            Some(&store),
+            "p::r",
+            "p",
+            "r",
+            "new",
+            stable(2),
+            Utc::now(),
+        )
+        .await;
+        assert!(o.persisted);
+        let history = ProfileHistory::from_value(store.get(&key).await.unwrap().unwrap());
+        let ids: Vec<&str> = history.runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["new"], "the reset baseline is not restored");
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_writers_both_land() {
+        let scripted = Arc::new(Scripted::new());
+        let store: Arc<dyn StateStore> = scripted.clone();
+        let spec = ProfilingSpec::default();
+        let key = profiling_state_key("p::r");
+        // A second writer stores its run between our read and our write.
+        let mut other = ProfileHistory::default();
+        other.record(
+            ProfileRecord {
+                run_id: "other".into(),
+                recorded_at: Utc::now(),
+                profile: stable(3),
+                drift: vec![],
+            },
+            20,
+        );
+        *scripted.before_write.lock().unwrap() = Some(other.to_value());
+        evaluate_post_run(
+            &spec,
+            Some(&store),
+            "p::r",
+            "p",
+            "r",
+            "mine",
+            stable(4),
+            Utc::now(),
+        )
+        .await;
+        let history = ProfileHistory::from_value(store.get(&key).await.unwrap().unwrap());
+        let ids: Vec<&str> = history.runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["other", "mine"]);
+    }
+
+    #[tokio::test]
+    async fn exhausted_compare_and_put_leaves_state_untouched() {
+        let mut inner = Scripted::new();
+        inner.always_conflict = true;
+        let scripted = Arc::new(inner);
+        let store: Arc<dyn StateStore> = scripted.clone();
+        let o = evaluate_post_run(
+            &ProfilingSpec::default(),
+            Some(&store),
+            "p::r",
+            "p",
+            "r",
+            "run",
+            stable(1),
+            Utc::now(),
+        )
+        .await;
+        assert!(!o.persisted);
+        assert!(
+            store
+                .get(&profiling_state_key("p::r"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_uses_plain_delete_on_a_store_without_compare_and_delete() {
+        let scripted = Arc::new(Scripted::new());
+        let store: Arc<dyn StateStore> = scripted.clone();
+        let key = profiling_state_key("p::r");
+        store.put(&key, &json!({"runs": []})).await.unwrap();
+        let (runs, col) = reset_cas(store.as_ref(), &key, None).await.unwrap();
+        assert_eq!((runs, col), (0, None));
+        assert_eq!(
+            scripted
+                .plain_deletes
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(store.get(&key).await.unwrap().is_none());
+    }
+
+    /// Resetting nothing is not an error: a missing history reports zero runs
+    /// whether one column or the whole history was asked for, and a column
+    /// reset of a stored history keeps the runs and reports what it cleared.
+    #[tokio::test]
+    async fn resetting_a_missing_history_reports_zero_runs() {
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new());
+        let key = profiling_state_key("p::none");
+        assert_eq!(
+            reset_cas(store.as_ref(), &key, Some("a")).await.unwrap(),
+            (0, Some(0))
+        );
+        assert_eq!(
+            reset_cas(store.as_ref(), &key, None).await.unwrap(),
+            (0, None)
+        );
+        store.put(&key, &json!({"runs": []})).await.unwrap();
+        assert_eq!(
+            reset_cas(store.as_ref(), &key, Some("a")).await.unwrap(),
+            (0, Some(0))
+        );
+        assert!(
+            store.get(&key).await.unwrap().is_some(),
+            "the history stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_column_reset_that_cannot_win_returns_an_error() {
+        let mut inner = Scripted::new();
+        inner.always_conflict = true;
+        let store: Arc<dyn StateStore> = Arc::new(inner);
+        let key = profiling_state_key("p::r");
+        store.put(&key, &json!({"runs": []})).await.unwrap();
+        let err = reset_cas(store.as_ref(), &key, Some("a"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("kept changing"), "{err}");
     }
 
     #[tokio::test]

@@ -88,7 +88,8 @@ Without mise, install the pinned version with the release's installer script:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/faucet-hq/faucet-stream/releases/download/faucet-cli-v1.13.3/faucet-cli-installer.sh | sh
+  https://github.com/faucet-hq/faucet-stream/releases/download/faucet-cli-v1.13.3/faucet-cli-installer.sh \
+  -o faucet-cli-installer.sh && sh faucet-cli-installer.sh
 ```
 
 ### Containers

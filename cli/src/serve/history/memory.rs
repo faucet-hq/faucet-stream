@@ -988,6 +988,10 @@ impl RunHistory for MemoryHistory {
                 .then_with(|| a.src_id.cmp(&b.src_id))
                 .then_with(|| a.dst_id.cmp(&b.dst_id))
         });
+        let all: Vec<CatalogLineageEdge> = all
+            .into_iter()
+            .map(CatalogLineageEdge::externally_visible)
+            .collect();
         let (downstream, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|e| e.src_id == id);
         let upstream = rest.into_iter().filter(|e| e.dst_id == id).collect();
         let profile = catalog::profile_view(
@@ -1051,6 +1055,28 @@ impl RunHistory for MemoryHistory {
         root: Option<&str>,
         depth: u32,
     ) -> Result<Vec<CatalogLineageEdge>, HistoryError> {
+        Ok(self.catalog_lineage_report(root, depth).await?.edges)
+    }
+
+    async fn catalog_lineage_report(
+        &self,
+        root: Option<&str>,
+        depth: u32,
+    ) -> Result<catalog::LineageReport, HistoryError> {
+        let mut report = self.catalog_lineage_full(root, depth).await?;
+        report.edges = report
+            .edges
+            .into_iter()
+            .map(CatalogLineageEdge::externally_visible)
+            .collect();
+        Ok(report)
+    }
+
+    async fn catalog_lineage_full(
+        &self,
+        root: Option<&str>,
+        depth: u32,
+    ) -> Result<catalog::LineageReport, HistoryError> {
         let cat = self
             .catalog
             .lock()
@@ -1062,7 +1088,10 @@ impl RunHistory for MemoryHistory {
                 .cmp(&a.last_seen)
                 .then_with(|| (&a.src_id, &a.dst_id).cmp(&(&b.src_id, &b.dst_id)))
         });
-        Ok(catalog::lineage_slice(edges, root, depth))
+        Ok(catalog::LineageReport {
+            edges: catalog::lineage_slice(edges, root, depth),
+            skipped: 0,
+        })
     }
 
     async fn catalog_purge(
@@ -2468,6 +2497,46 @@ fn version_results(
 
 #[cfg(test)]
 mod tests {
+    /// #1168 R169: the memory backend updates the dataset and its schema
+    /// timeline under one lock, so they can never disagree.
+    #[tokio::test]
+    async fn a_catalog_record_updates_the_dataset_and_its_timeline_together() {
+        use super::MemoryHistory;
+        use crate::serve::history::RunHistory;
+        use crate::serve::history::catalog::{
+            CatalogUpdate, DatasetObservation, DatasetRole, dataset_id,
+        };
+        use std::time::Duration;
+        let h = MemoryHistory::new(Duration::from_secs(60));
+        let obs = |uri: &str, role, schema| DatasetObservation {
+            uri: uri.into(),
+            kind: "csv".into(),
+            role,
+            schema,
+            records: 1,
+        };
+        let schema =
+            serde_json::json!({"type": "object", "properties": {"id": {"type": "integer"}}});
+        h.catalog_record(&CatalogUpdate {
+            run_id: "r".into(),
+            pipeline: "p".into(),
+            row: "default".into(),
+            recorded_at: chrono::Utc::now(),
+            sources: vec![obs("csv://src", DatasetRole::Source, None)],
+            sink: obs("csv://sink", DatasetRole::Sink, Some(schema)),
+            column_lineage: None,
+        })
+        .await
+        .unwrap();
+        let d = h
+            .catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.dataset.schema_versions as usize, d.schema_timeline.len());
+        assert_eq!(d.schema_timeline[0].version, 1);
+    }
+
     #[tokio::test]
     async fn settings_are_deleted_and_budgets_of_purged_runs_dropped() {
         use super::MemoryHistory;

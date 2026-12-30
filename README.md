@@ -387,7 +387,7 @@ For detailed comparisons that are honest about where each tool wins, see
 
 ```bash
 brew install faucet-hq/faucet-stream/faucet-cli                  # macOS / Linux
-curl -LsSf https://github.com/faucet-hq/faucet-stream/releases/latest/download/faucet-cli-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/faucet-hq/faucet-stream/releases/latest/download/faucet-cli-installer.sh -o faucet-cli-installer.sh && sh faucet-cli-installer.sh
 cargo install faucet-cli                                        # from source
 cargo add faucet-stream                                         # as a library
 cargo add faucet-registry --features source-postgres,sink-jsonl # connectors by `type:` name, for embedders

@@ -1,5 +1,5 @@
-# The grace flag in extraArgs raises the floor: 120 + 30 + 70 = 220.
-# expect-error: Raise it to at least 220
+# The grace flag in extraArgs raises the floor: 120 + 30 + 78 = 228.
+# expect-error: Raise it to at least 228
 serve:
   enabled: true
   history:

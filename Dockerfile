@@ -31,9 +31,17 @@
 #   3. otherwise               -> EXTRAS + source-<each SOURCES> + sink-<each SINKS>.
 #
 # ORACLE_CLIENT=auto (default) installs Oracle Instant Client exactly when the
-# binary has an Oracle connector compiled in, and downloads it only when the
-# selected features can contain one (`full` or a name with `oracle`); `true` /
-# `false` force it.
+# binary has an Oracle connector compiled in: the builder records that from the
+# binary's own `faucet list` (has-oracle-connector) and the client stage reads
+# it, so EXTRAS, FEATURES, SOURCES/SINKS and `full` all give the same answer
+# without a second guess at the feature list. On amd64 and arm64 a build whose
+# binary has an Oracle connector but whose client could not be fetched fails;
+# `false` skips the client (the connector is then built but cannot connect),
+# `true` forces it.
+#
+# This Dockerfile builds from the repository: its context is a checkout of the
+# source tree (`COPY . .`), not the deploy bundle, which carries a copy of this
+# file for reference only.
 
 # Base images are pinned by digest (the tag stays for readability); Dependabot
 # keeps the digests current. Change the Rust version by editing the builder's
@@ -41,8 +49,7 @@
 ARG ORACLE_CLIENT=auto
 
 # --- feature selection knobs (see header) ---
-# Declared before the first stage so the oracle-client stage resolves the same
-# feature set as the builder.
+# Declared before the first stage so every stage sees the same values.
 # Comma-separated *short* connector names, e.g. SOURCES="rest,postgres,s3".
 ARG SOURCES=""
 ARG SINKS=""
@@ -119,33 +126,24 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Oracle Instant Client (Basic Light), which the Oracle connectors load at run
 # time through ODPI-C. Downloaded once per architecture, checksum-pinned, and
 # pruned to the four libraries ODPI-C loads (~40 MiB compressed). Skipped with
-# ORACLE_CLIENT=false, and under `auto` when the selected features cannot
-# contain an Oracle connector (so a lean build never downloads it); the runtime
-# stage then installs it when the binary has an Oracle connector. Instant
-# Client is redistributable under the Oracle Free Use Terms and Conditions
-# license.
+# ORACLE_CLIENT=false, and under `auto` unless the builder found an Oracle
+# connector in the binary it built (has-oracle-connector, from `faucet list`),
+# so the decision follows what was compiled, not a guess at the feature names
+# (#1168 R471). Instant Client is redistributable under the Oracle Free Use
+# Terms and Conditions license.
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS oracle-client
 ARG TARGETARCH
 ARG ORACLE_CLIENT
-ARG SOURCES
-ARG SINKS
-ARG DEFAULT_FEATURES
-ARG FEATURES
 ARG ORACLE_CLIENT_VERSION=23.26.2.0.0
 ARG ORACLE_CLIENT_DIR=2326200
 ARG ORACLE_CLIENT_SHA256_AMD64=c5e97765e633ad02597b8274c35efe5c10bd249a3285e34ee58fa7b318243225
 ARG ORACLE_CLIENT_SHA256_ARM64=1de02a6d7a56cbbd5f6a4f6ddfc5b66340dc0cbf42b1e2ea80975f35c4c2ccd0
-RUN set -eu; \
+RUN --mount=type=bind,from=builder,source=/usr/local/share/faucet,target=/mnt/faucet-meta \
+    set -eu; \
     mkdir -p /opt/oracle/instantclient; \
     if [ "${ORACLE_CLIENT}" = "false" ]; then exit 0; fi; \
-    if [ "${ORACLE_CLIENT}" != "true" ]; then \
-        if [ -n "${FEATURES}" ]; then feats="${FEATURES}"; \
-        elif [ -z "${SOURCES}" ] && [ -z "${SINKS}" ]; then feats="${DEFAULT_FEATURES}"; \
-        else feats="${SOURCES},${SINKS}"; fi; \
-        case ",${feats}," in \
-            *,full,*|*oracle*) ;; \
-            *) echo "==> no Oracle connector selected; skipping Oracle Instant Client"; exit 0 ;; \
-        esac; \
+    if [ "${ORACLE_CLIENT}" != "true" ] && [ ! -f /mnt/faucet-meta/has-oracle-connector ]; then \
+        echo "==> no Oracle connector in the binary; skipping Oracle Instant Client"; exit 0; \
     fi; \
     case "${TARGETARCH}" in \
         amd64) arch=x64;   sum="${ORACLE_CLIENT_SHA256_AMD64}" ;; \
@@ -181,7 +179,11 @@ LABEL org.opencontainers.image.title="faucet-stream" \
 # librdkafka/DuckDB are statically linked by their -sys crates, so no extra pkg.
 # The Oracle client (plus the libaio it needs) goes in when the binary has an
 # Oracle connector (ORACLE_CLIENT=auto) or when ORACLE_CLIENT=true.
+# Every command is its own statement under `set -eu`: a failed `apt-get` in an
+# `&&` list does not stop the shell, so the layer used to succeed without its
+# packages (#1168 R182).
 ARG ORACLE_CLIENT
+ARG TARGETARCH
 RUN --mount=type=bind,from=oracle-client,source=/opt/oracle/instantclient,target=/mnt/instantclient \
     --mount=type=bind,from=builder,source=/usr/local/share/faucet,target=/mnt/faucet-meta \
     set -eu; \
@@ -190,24 +192,30 @@ RUN --mount=type=bind,from=oracle-client,source=/opt/oracle/instantclient,target
     case "${ORACLE_CLIENT}" in \
         true) oracle=true ;; \
         false) ;; \
-        auto|"") [ -f /mnt/faucet-meta/has-oracle-connector ] && oracle=true ;; \
+        auto|"") if [ -f /mnt/faucet-meta/has-oracle-connector ]; then oracle=true; fi ;; \
         *) echo "ORACLE_CLIENT must be auto, true or false, got '${ORACLE_CLIENT}'" >&2; exit 1 ;; \
     esac; \
     if [ "${oracle}" = true ] && [ ! -e /mnt/instantclient/libclntsh.so ]; then \
-        echo "warning: the binary has an Oracle connector but no Oracle Instant Client was fetched" >&2; \
+        case "${TARGETARCH}" in \
+            amd64|arm64) \
+                echo "error: the binary has an Oracle connector but no Oracle Instant Client was fetched for ${TARGETARCH}; set ORACLE_CLIENT=false to build without it" >&2; \
+                exit 1 ;; \
+        esac; \
+        echo "warning: the binary has an Oracle connector but there is no Oracle Instant Client for '${TARGETARCH}'" >&2; \
         oracle=false; \
     fi; \
     if [ "${oracle}" = true ]; then pkgs="${pkgs} libaio1"; fi; \
-    apt-get update && apt-get install -y --no-install-recommends ${pkgs} \
-    && rm -rf /var/lib/apt/lists/*; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ${pkgs}; \
+    rm -rf /var/lib/apt/lists/*; \
     if [ "${oracle}" = true ]; then \
         mkdir -p /opt/oracle/instantclient; \
         cp -a /mnt/instantclient/. /opt/oracle/instantclient/; \
         echo /opt/oracle/instantclient > /etc/ld.so.conf.d/oracle-instantclient.conf; \
         ldconfig; \
     fi; \
-    groupadd --system --gid 65532 faucet \
-    && useradd --system --uid 65532 --gid faucet \
+    groupadd --system --gid 65532 faucet; \
+    useradd --system --uid 65532 --gid faucet \
         --home-dir /var/lib/faucet --create-home --shell /usr/sbin/nologin faucet
 
 COPY --from=builder /usr/local/bin/faucet /usr/local/bin/faucet
@@ -225,9 +233,12 @@ VOLUME ["/var/lib/faucet"]
 EXPOSE 8080
 
 # Probes /healthz when the container runs `faucet serve`; any other command
-# (a one-shot `run`) reports healthy, since it serves nothing.
+# (a one-shot `run`) reports healthy, since it serves nothing. The script reads
+# PID 1's arguments (the subcommand, and `--listen` over FAUCET_SERVE_LISTEN),
+# see scripts/docker-healthcheck.sh (#1168 R470).
+COPY --chmod=0755 scripts/docker-healthcheck.sh /usr/local/bin/faucet-healthcheck
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD ["bash", "-c", "tr '\\0' ' ' </proc/1/cmdline | grep -qw serve || exit 0; port=${FAUCET_SERVE_LISTEN##*:}; exec 3<>/dev/tcp/127.0.0.1/${port:-8080} && printf 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+    CMD ["faucet-healthcheck"]
 
 ENTRYPOINT ["faucet"]
 # Default: the HTTP control plane, which refuses to start without auth — pass

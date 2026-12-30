@@ -13,7 +13,7 @@
 //! a per-attempt timeout and a small retry; a channel outage is logged, counted
 //! (`faucet_notifications_dropped_total`), and swallowed.
 
-use super::channels;
+use super::channels::{self, Class, SendError};
 use super::event::NotifyEvent;
 use super::metrics;
 use super::render::PdAction;
@@ -30,17 +30,63 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS: u32 = 2;
 /// Fixed backoff between delivery attempts.
 const RETRY_BACKOFF: Duration = Duration::from_millis(250);
+/// The coalesce map is pruned of expired entries once it holds this many.
+const DEDUPE_PRUNE_AT: usize = 1024;
 
 /// A compiled, ready-to-fire set of notification rules.
 pub struct Notifier {
     rules: Vec<NotificationSpec>,
     client: faucet_core::http::Client,
     timeout: Duration,
-    /// (rule.name + dedupe_key) → last leading-edge send instant.
-    dedupe: Mutex<HashMap<String, Instant>>,
+    /// (rule.name + dedupe_key) → last leading-edge send instant and the
+    /// rule's window (so pruning needs no global window).
+    dedupe: Mutex<HashMap<String, (Instant, Duration)>>,
     /// (rule.name + incident_key) → the PagerDuty `dedup_key`s triggered for
     /// that (pipeline, row) and not yet resolved.
     incidents: Mutex<HashMap<String, HashSet<String>>>,
+}
+
+/// The coalesce decision for one (rule, event).
+enum Coalesce<'a> {
+    /// An identical event fired within the rule's window: drop this one.
+    Coalesced,
+    /// Deliver it. Holds the window reservation, when the rule has one.
+    Open(Option<Reservation<'a>>),
+}
+
+/// A leading-edge coalesce reservation. It is kept only when its delivery
+/// succeeded ([`Self::commit`]); an error, a panic or a dropped future (a
+/// batch deadline) releases it, so an identical later event is not suppressed
+/// by a delivery that never happened (#1168 R499).
+struct Reservation<'a> {
+    notifier: &'a Notifier,
+    key: String,
+    at: Instant,
+    committed: bool,
+}
+
+impl Reservation<'_> {
+    /// Keep the reservation: the delivery succeeded. Idempotent.
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut map = self
+            .notifier
+            .dedupe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Only our own entry: a newer successful reservation stays.
+        if map.get(&self.key).is_some_and(|(at, _)| *at == self.at) {
+            map.remove(&self.key);
+        }
+    }
 }
 
 impl Notifier {
@@ -48,6 +94,19 @@ impl Notifier {
     /// when the list is empty (no overhead / no client). Validates the rules
     /// fail-fast (duplicate names, empty channel fields).
     pub fn from_specs(specs: &[NotificationSpec]) -> CliResult<Option<Arc<Notifier>>> {
+        Self::build(specs, DEFAULT_TIMEOUT)
+    }
+
+    /// [`Self::from_specs`] with a chosen per-attempt timeout (tests).
+    #[cfg(test)]
+    pub fn with_timeout(
+        specs: &[NotificationSpec],
+        timeout: Duration,
+    ) -> CliResult<Option<Arc<Notifier>>> {
+        Self::build(specs, timeout)
+    }
+
+    fn build(specs: &[NotificationSpec], timeout: Duration) -> CliResult<Option<Arc<Notifier>>> {
         if specs.is_empty() {
             return Ok(None);
         }
@@ -55,13 +114,13 @@ impl Notifier {
         let client = faucet_core::http::Client::builder()
             // A generous ceiling; the per-attempt `timeout` below is the real
             // bound. Never let a hung notifier wedge the process on drop.
-            .timeout(DEFAULT_TIMEOUT * MAX_ATTEMPTS + Duration::from_secs(5))
+            .timeout(timeout * MAX_ATTEMPTS + Duration::from_secs(5))
             .build()
             .map_err(|e| crate::error::CliError::Internal(format!("notify http client: {e}")))?;
         Ok(Some(Arc::new(Notifier {
             rules: specs.to_vec(),
             client,
-            timeout: DEFAULT_TIMEOUT,
+            timeout,
             dedupe: Mutex::new(HashMap::new()),
             incidents: Mutex::new(HashMap::new()),
         })))
@@ -76,50 +135,75 @@ impl Notifier {
     /// coalesced drops). Still infallible: a failed delivery is an outcome.
     pub async fn emit_report(&self, event: NotifyEvent) -> Vec<DeliveryOutcome> {
         let mut out = Vec::new();
-        // 1) PagerDuty auto-resolve: a success closes any incident a failure
-        //    opened on the same (pipeline, row) — including one opened by
-        //    another process (one-shot runs, serve), so the resolve does not
-        //    depend on this notifier having seen the failure.
-        if event.closes_incident() {
-            out.extend(self.resolve(&event).await);
-        }
-
-        // 2) Normal delivery. Rules are delivered concurrently, so one slow
-        //    channel costs its own bounded attempts once, not once per rule.
-        let mut due = Vec::new();
+        // Coalescing is decided synchronously, before anything is sent.
+        let mut due: Vec<(&NotificationSpec, Option<Reservation<'_>>)> = Vec::new();
         for rule in &self.rules {
             if !rule_matches(rule, &event) {
                 continue;
             }
             let channel = rule.channel.kind();
             // PagerDuty is incident-oriented: a `run_success` is expressed as a
-            // `resolve` (step 1), never as a `trigger`.
+            // `resolve`, never as a `trigger`.
             if matches!(rule.channel, ChannelSpec::Pagerduty(_)) && event.closes_incident() {
                 continue;
             }
-            if self.coalesce(rule, &event) {
-                metrics::record_dropped(channel, "coalesced");
-                tracing::debug!(rule = %rule.name, kind = event.kind.as_str(), "notification coalesced");
-                out.push(DeliveryOutcome::new(rule, "coalesced", None));
-                continue;
+            match self.coalesce(rule, &event) {
+                Coalesce::Coalesced => {
+                    metrics::record_dropped(channel, "coalesced");
+                    tracing::debug!(rule = %rule.name, kind = event.kind.as_str(), "notification coalesced");
+                    out.push(DeliveryOutcome::new(rule, "coalesced", None));
+                }
+                Coalesce::Open(reservation) => due.push((rule, reservation)),
             }
-            due.push(rule);
         }
-        let results =
-            futures::future::join_all(due.iter().map(|rule| self.deliver(rule, &event))).await;
-        for (rule, res) in due.into_iter().zip(results) {
+
+        // A success closes any incident a failure opened on the same (pipeline,
+        // row) — including one opened by another process (one-shot runs,
+        // serve), so the resolve does not depend on this notifier having seen
+        // the failure. It runs concurrently with the channel deliveries, so a
+        // slow PagerDuty cannot delay Slack or a webhook (#1168 R502). Outcomes
+        // keep the resolve-first order.
+        let deliveries = futures::future::join_all(due.iter_mut().map(|(rule, reservation)| {
+            let event = &event;
+            let rule: &NotificationSpec = rule;
+            async move {
+                // One id per (event, rule) delivery, reused by every attempt.
+                let id = uuid::Uuid::new_v4().to_string();
+                let res = self.deliver(rule, event, &id).await;
+                if res.is_ok()
+                    && let Some(r) = reservation.as_mut()
+                {
+                    r.commit();
+                }
+                res
+            }
+        }));
+        let (resolved, results) = if event.closes_incident() {
+            futures::future::join(self.resolve(&event), deliveries).await
+        } else {
+            (Vec::new(), deliveries.await)
+        };
+        out.splice(0..0, resolved);
+        // `due` still holds the reservations; a failed delivery already left
+        // its own uncommitted, which drops (releases) with `due`.
+        for ((rule, _), res) in due.iter().zip(results) {
             out.push(DeliveryOutcome::new(rule, "trigger", res.err()));
         }
         out
     }
 
     /// Deliver a single (rule, event) as a trigger, then record incident state.
-    async fn deliver(&self, rule: &NotificationSpec, event: &NotifyEvent) -> Result<(), String> {
+    async fn deliver(
+        &self,
+        rule: &NotificationSpec,
+        event: &NotifyEvent,
+        id: &str,
+    ) -> Result<(), String> {
         let channel = rule.channel.kind();
         let start = Instant::now();
         let pd_key = event.pagerduty_key();
         let res = self
-            .send_with_retry(rule, event, PdAction::Trigger, &pd_key)
+            .send_with_retry(rule, event, PdAction::Trigger, &pd_key, id)
             .await;
         metrics::record_duration(channel, start.elapsed().as_secs_f64());
         match &res {
@@ -135,12 +219,9 @@ impl Notifier {
                 }
             }
             Err(e) => {
-                // The leading-edge delivery failed: roll back the coalesce
-                // timestamp so a retry of an identical event within the window
-                // is NOT silently dropped — otherwise the operator gets zero
-                // notifications about an ongoing outage until the window elapses
-                // (audit #321 L4).
-                self.uncoalesce(rule, event);
+                // The caller's reservation is not committed, so the coalesce
+                // timestamp rolls back: a retry of an identical event within
+                // the window is NOT silently dropped (audit #321 L4).
                 metrics::record_sent(channel, event.kind.as_str(), false);
                 metrics::record_dropped(channel, "channel_error");
                 tracing::warn!(rule = %rule.name, channel, error = %e, "notification delivery failed");
@@ -182,7 +263,11 @@ impl Notifier {
             open
         };
         let sends = open.iter().map(|(idx, key)| {
-            self.send_with_retry(&self.rules[*idx], event, PdAction::Resolve, key)
+            let id = uuid::Uuid::new_v4().to_string();
+            async move {
+                self.send_with_retry(&self.rules[*idx], event, PdAction::Resolve, key, &id)
+                    .await
+            }
         });
         let results = futures::future::join_all(sends).await;
         let mut out = Vec::new();
@@ -198,10 +283,17 @@ impl Notifier {
                             inc.remove(&id);
                         }
                     }
+                    drop(inc);
+                    // The incident is closed: a new failure must open a new
+                    // one, so the coalesce entries of the kinds this resolve
+                    // closed go (#1168 R498). A failed resolve keeps them (the
+                    // incident is still open).
+                    self.release_coalesced(rule, event, &key);
                     metrics::record_sent(rule.channel.kind(), "resolve", true);
                 }
                 Err(e) => {
                     metrics::record_sent(rule.channel.kind(), "resolve", false);
+                    metrics::record_dropped(rule.channel.kind(), "channel_error");
                     tracing::warn!(rule = %rule.name, error = %e, "notification resolve failed");
                 }
             }
@@ -210,29 +302,69 @@ impl Notifier {
         out
     }
 
-    /// Bounded-retry, per-attempt-timeout delivery of one message.
+    /// Drop the coalesce entries of `rule` for every incident-closing kind
+    /// whose PagerDuty key is `key`.
+    fn release_coalesced(&self, rule: &NotificationSpec, event: &NotifyEvent, key: &str) {
+        if rule.dedupe_window_secs.filter(|w| *w > 0).is_none() {
+            return;
+        }
+        let mut map = self.dedupe.lock().unwrap_or_else(|e| e.into_inner());
+        for kind in SUCCESS_CLOSES {
+            let closed = NotifyEvent {
+                kind,
+                ..event.clone()
+            };
+            if closed.pagerduty_key() == key {
+                map.remove(&format!("{}::{}", rule.name, closed.dedupe_key()));
+            }
+        }
+    }
+
+    /// Bounded-retry, per-attempt-timeout delivery of one message, classified
+    /// by what a failure says about trying again (#1168 R501):
+    /// a permanent refusal stops at once, a throttled answer waits its stated
+    /// time, a transient or ambiguous failure retries after a short backoff.
+    /// An ambiguous send is retried too — a duplicate is cheaper than a loss —
+    /// and carries the same delivery `id` so a receiver can dedupe it.
     async fn send_with_retry(
         &self,
         rule: &NotificationSpec,
         event: &NotifyEvent,
         action: PdAction,
         dedup_key: &str,
+        id: &str,
     ) -> Result<(), String> {
         let calls = faucet_core::CallContext::new().with_timeout(self.timeout);
-        let mut last = String::from("no attempt made");
+        let mut last = SendError::new(Class::Transient, "no attempt made");
         for attempt in 0..MAX_ATTEMPTS {
-            if attempt > 0 {
-                // No cancel token or deadline: the wait always completes.
-                let _ = calls.wait(RETRY_BACKOFF).await;
-            }
-            let fut = self.dispatch_once(rule, event, action, dedup_key);
-            match calls.call_once("notify", async { Ok(fut.await) }).await {
+            let fut = self.dispatch_once(rule, event, action, dedup_key, id);
+            last = match calls.call_once("notify", async { Ok(fut.await) }).await {
                 Ok(Ok(())) => return Ok(()),
-                Ok(Err(e)) => last = e,
-                Err(_) => last = format!("timed out after {:?}", self.timeout),
+                Ok(Err(e)) => e,
+                // The per-attempt timeout: the request may have been acted on.
+                Err(_) => SendError::new(
+                    Class::Ambiguous,
+                    format!("timed out after {:?}", self.timeout),
+                ),
+            };
+            if attempt + 1 == MAX_ATTEMPTS || last.class == Class::Permanent {
+                break;
             }
+            let wait = match last.class {
+                Class::Throttled(w) => w,
+                _ => RETRY_BACKOFF,
+            };
+            // No cancel token or deadline: the wait always completes.
+            let _ = calls.wait(wait).await;
         }
-        Err(last)
+        if last.class == Class::Ambiguous {
+            Err(format!(
+                "delivery unconfirmed after {MAX_ATTEMPTS} attempts: {}",
+                last.message
+            ))
+        } else {
+            Err(last.message)
+        }
     }
 
     /// One HTTP request to the rule's channel.
@@ -242,45 +374,56 @@ impl Notifier {
         event: &NotifyEvent,
         action: PdAction,
         dedup_key: &str,
-    ) -> Result<(), String> {
+        id: &str,
+    ) -> Result<(), SendError> {
         match &rule.channel {
-            ChannelSpec::Slack(c) => channels::send_slack(&self.client, c, event).await,
-            ChannelSpec::Webhook(c) => channels::send_webhook(&self.client, c, event).await,
+            ChannelSpec::Slack(c) => {
+                channels::send_slack_classified(&self.client, c, event, Some(id)).await
+            }
+            ChannelSpec::Webhook(c) => {
+                channels::send_webhook_classified(&self.client, c, event, Some(id)).await
+            }
             ChannelSpec::Pagerduty(c) => {
-                channels::send_pagerduty(&self.client, c, event, action, dedup_key).await
+                channels::send_pagerduty_classified(
+                    &self.client,
+                    c,
+                    event,
+                    action,
+                    dedup_key,
+                    Some(id),
+                )
+                .await
             }
         }
     }
 
-    /// Leading-edge coalesce decision. Returns `true` when the event should be
-    /// dropped (an identical one fired within the rule's window). Records the
-    /// send instant when it does NOT coalesce.
-    fn coalesce(&self, rule: &NotificationSpec, event: &NotifyEvent) -> bool {
+    /// Leading-edge coalesce decision: [`Coalesce::Coalesced`] when an
+    /// identical event fired within the rule's window; otherwise the event is
+    /// delivered and, with a window, holds a [`Reservation`] on it.
+    fn coalesce(&self, rule: &NotificationSpec, event: &NotifyEvent) -> Coalesce<'_> {
         let Some(window) = rule.dedupe_window_secs.filter(|w| *w > 0) else {
-            return false;
+            return Coalesce::Open(None);
         };
+        let window = Duration::from_secs(window);
         let key = format!("{}::{}", rule.name, event.dedupe_key());
         let now = Instant::now();
-        let mut map = self.dedupe.lock().unwrap();
-        if let Some(last) = map.get(&key)
-            && now.duration_since(*last) < Duration::from_secs(window)
+        let mut map = self.dedupe.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((last, _)) = map.get(&key)
+            && now.duration_since(*last) < window
         {
-            return true;
+            return Coalesce::Coalesced;
         }
-        map.insert(key, now);
-        false
-    }
-
-    /// Remove the coalesce timestamp recorded by [`Self::coalesce`] for this
-    /// (rule, event). Called when the leading-edge delivery fails so the next
-    /// identical event re-attempts delivery instead of being coalesced away
-    /// (audit #321 L4).
-    fn uncoalesce(&self, rule: &NotificationSpec, event: &NotifyEvent) {
-        if rule.dedupe_window_secs.filter(|w| *w > 0).is_none() {
-            return;
+        if map.len() >= DEDUPE_PRUNE_AT {
+            map.retain(|_, (at, w)| now.duration_since(*at) < *w);
         }
-        let key = format!("{}::{}", rule.name, event.dedupe_key());
-        self.dedupe.lock().unwrap().remove(&key);
+        map.insert(key.clone(), (now, window));
+        drop(map);
+        Coalesce::Open(Some(Reservation {
+            notifier: self,
+            key,
+            at: now,
+            committed: false,
+        }))
     }
 
     /// Test-only view of open incidents.
@@ -487,9 +630,12 @@ mod tests {
         r.dedupe_window_secs = Some(3600);
         let n = Notifier::from_specs(&[r.clone()]).unwrap().unwrap();
         let e = NotifyEvent::run_failure("p", "", "s", "m");
-        // first: not coalesced (records instant); second: coalesced
-        assert!(!n.coalesce(&r, &e));
-        assert!(n.coalesce(&r, &e));
+        // first: not coalesced (reserves the window); second: coalesced
+        let Coalesce::Open(Some(mut first)) = n.coalesce(&r, &e) else {
+            panic!("the leading edge is not coalesced");
+        };
+        first.commit();
+        assert!(matches!(n.coalesce(&r, &e), Coalesce::Coalesced));
     }
 
     #[test]
@@ -499,28 +645,72 @@ mod tests {
             .unwrap()
             .unwrap();
         let e = NotifyEvent::run_failure("p", "", "s", "m");
-        assert!(!n.coalesce(&r, &e));
-        assert!(!n.coalesce(&r, &e));
+        assert!(matches!(n.coalesce(&r, &e), Coalesce::Open(None)));
+        assert!(matches!(n.coalesce(&r, &e), Coalesce::Open(None)));
     }
 
     #[test]
-    fn uncoalesce_lets_the_next_event_retry_after_failure() {
+    fn a_released_reservation_lets_the_next_event_retry_after_failure() {
         // #321 L4: a leading-edge failure rolls the coalesce timestamp back, so
         // the next identical event is delivered rather than silently coalesced.
         let mut r = rule("a", vec![], slack());
         r.dedupe_window_secs = Some(3600);
         let n = Notifier::from_specs(&[r.clone()]).unwrap().unwrap();
         let e = NotifyEvent::run_failure("p", "", "s", "m");
-        assert!(!n.coalesce(&r, &e), "leading edge records the instant");
-        // Simulate the delivery having failed:
-        n.uncoalesce(&r, &e);
+        // Simulate the delivery having failed (or its future being dropped):
+        // the uncommitted reservation drops.
+        let first = n.coalesce(&r, &e);
+        assert!(matches!(first, Coalesce::Open(Some(_))));
+        drop(first);
         // The next identical event must NOT be coalesced (retry allowed).
-        assert!(
-            !n.coalesce(&r, &e),
-            "after rollback the next event retries instead of being dropped"
-        );
-        // And a subsequent one (whose leading edge succeeded) does coalesce.
-        assert!(n.coalesce(&r, &e));
+        let Coalesce::Open(Some(mut second)) = n.coalesce(&r, &e) else {
+            panic!("after a release the next event retries instead of being dropped");
+        };
+        // And one whose leading edge succeeded does coalesce the next.
+        second.commit();
+        assert!(matches!(n.coalesce(&r, &e), Coalesce::Coalesced));
+    }
+
+    /// R499: releasing a reservation must not delete a newer one.
+    #[test]
+    fn releasing_a_reservation_keeps_a_newer_successful_one() {
+        let mut r = rule("a", vec![], slack());
+        r.dedupe_window_secs = Some(3600);
+        let n = Notifier::from_specs(&[r.clone()]).unwrap().unwrap();
+        let e = NotifyEvent::run_failure("p", "", "s", "m");
+        let Coalesce::Open(Some(stale)) = n.coalesce(&r, &e) else {
+            panic!()
+        };
+        // A newer reservation replaced the entry (as a concurrent identical
+        // event after a window expiry would).
+        let key = format!("{}::{}", r.name, e.dedupe_key());
+        let newer = Instant::now() + Duration::from_millis(5);
+        n.dedupe
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (newer, Duration::from_secs(3600)));
+        drop(stale);
+        assert_eq!(n.dedupe.lock().unwrap().get(&key).map(|v| v.0), Some(newer));
+    }
+
+    #[test]
+    fn the_coalesce_map_prunes_expired_entries_on_insert() {
+        let mut r = rule("a", vec![], slack());
+        r.dedupe_window_secs = Some(3600);
+        let n = Notifier::from_specs(&[r.clone()]).unwrap().unwrap();
+        {
+            let mut map = n.dedupe.lock().unwrap();
+            let old = Instant::now() - Duration::from_secs(10);
+            for i in 0..DEDUPE_PRUNE_AT {
+                map.insert(format!("k{i}"), (old, Duration::from_secs(1)));
+            }
+        }
+        let e = NotifyEvent::run_failure("p", "", "s", "m");
+        let Coalesce::Open(Some(mut res)) = n.coalesce(&r, &e) else {
+            panic!()
+        };
+        res.commit();
+        assert_eq!(n.dedupe.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -655,13 +845,19 @@ mod tests {
         r.dedupe_window_secs = Some(3600);
         let n = Notifier::from_specs(&[r.clone()]).unwrap().unwrap();
         let e = NotifyEvent::run_failure("p", "", "s", "m");
-        assert!(!n.coalesce(&r, &e));
+        let Coalesce::Open(Some(mut held)) = n.coalesce(&r, &e) else {
+            panic!()
+        };
+        held.commit();
         let out = n.emit_report(e.clone()).await;
         assert_eq!(out[0].action, "coalesced");
-        n.uncoalesce(&r, &e);
-        let out = n.emit_report(e).await;
+        n.dedupe.lock().unwrap().clear();
+        let out = n.emit_report(e.clone()).await;
         assert_eq!(out[0].action, "trigger");
         assert!(out[0].error.is_some(), "{out:?}");
+        // The failed delivery released its reservation: the next event retries.
+        let out = n.emit_report(e).await;
+        assert_eq!(out[0].action, "trigger", "{out:?}");
     }
 
     #[test]
@@ -805,5 +1001,388 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    // ── #1168 R498-R502 ──────────────────────────────────────────────────
+
+    use wiremock::matchers::{body_partial_json, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn pd_to(server: &MockServer) -> ChannelSpec {
+        ChannelSpec::Pagerduty(PagerdutyConfig {
+            routing_key: "rk".into(),
+            source: None,
+            endpoint: Some(format!("{}/enqueue", server.uri())),
+        })
+    }
+
+    fn hook_to(server: &MockServer) -> ChannelSpec {
+        ChannelSpec::Webhook(
+            serde_json::from_value(serde_json::json!({"url": format!("{}/hook", server.uri())}))
+                .unwrap(),
+        )
+    }
+
+    async fn actions(server: &MockServer) -> Vec<String> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["event_action"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// R498: after a successful resolve a new failure inside the coalescing
+    /// window opens a new incident.
+    #[tokio::test]
+    async fn a_resolved_incident_can_reopen_inside_the_coalescing_window() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+        let mut r = rule(
+            "pd",
+            vec![EventKind::RunFailure, EventKind::RunSuccess],
+            pd_to(&server),
+        );
+        r.dedupe_window_secs = Some(300);
+        let n = Notifier::from_specs(&[r]).unwrap().unwrap();
+        n.emit(NotifyEvent::run_failure("p", "r1", "sink", "boom"))
+            .await;
+        n.emit(NotifyEvent::run_success("p", "r1", 1)).await;
+        n.emit(NotifyEvent::run_failure("p", "r1", "sink", "boom"))
+            .await;
+        assert_eq!(actions(&server).await, ["trigger", "resolve", "trigger"]);
+    }
+
+    /// R498: a failed resolve leaves the incident open, so the repeat trigger
+    /// stays coalesced.
+    #[tokio::test]
+    async fn a_failed_resolve_keeps_the_coalesce_entry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({"event_action": "trigger"}),
+            ))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({"event_action": "resolve"}),
+            ))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let mut r = rule(
+            "pd",
+            vec![EventKind::RunFailure, EventKind::RunSuccess],
+            pd_to(&server),
+        );
+        r.dedupe_window_secs = Some(300);
+        let n = Notifier::from_specs(&[r]).unwrap().unwrap();
+        n.emit(NotifyEvent::run_failure("p", "r1", "sink", "boom"))
+            .await;
+        n.emit(NotifyEvent::run_success("p", "r1", 1)).await;
+        let out = n
+            .emit_report(NotifyEvent::run_failure("p", "r1", "sink", "boom"))
+            .await;
+        assert_eq!(out[0].action, "coalesced", "{out:?}");
+        let acts = actions(&server).await;
+        assert_eq!(
+            acts.iter().filter(|a| *a == "trigger").count(),
+            1,
+            "{acts:?}"
+        );
+    }
+
+    /// R498: a Slack rule with the same window still coalesces after a success.
+    #[tokio::test]
+    async fn a_slack_rule_still_coalesces_after_a_success() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let mut r = rule(
+            "hook",
+            vec![EventKind::RunFailure, EventKind::RunSuccess],
+            hook_to(&server),
+        );
+        r.dedupe_window_secs = Some(300);
+        let n = Notifier::from_specs(&[r]).unwrap().unwrap();
+        n.emit(NotifyEvent::run_failure("p", "r1", "sink", "boom"))
+            .await;
+        n.emit(NotifyEvent::run_success("p", "r1", 1)).await;
+        let out = n
+            .emit_report(NotifyEvent::run_failure("p", "r1", "sink", "boom"))
+            .await;
+        assert_eq!(out[0].action, "coalesced", "{out:?}");
+    }
+
+    /// R502: a slow PagerDuty resolve does not delay an independent channel,
+    /// and the outcomes keep the resolve first.
+    #[tokio::test]
+    async fn a_slow_resolve_does_not_delay_other_channels() {
+        let pd = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(202).set_delay(Duration::from_secs(3)))
+            .mount(&pd)
+            .await;
+        let slack = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&slack)
+            .await;
+        let n = Notifier::from_specs(&[
+            rule("pd", vec![EventKind::RunFailure], pd_to(&pd)),
+            rule("hook", vec![EventKind::RunSuccess], hook_to(&slack)),
+        ])
+        .unwrap()
+        .unwrap();
+        let started = Instant::now();
+        let n2 = n.clone();
+        let task =
+            tokio::spawn(
+                async move { n2.emit_report(NotifyEvent::run_success("p", "r1", 1)).await },
+            );
+        loop {
+            if !slack.received_requests().await.unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "slack waited for pd"
+            );
+            faucet_core::CallContext::new()
+                .wait(Duration::from_millis(20))
+                .await
+                .unwrap();
+        }
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        let out = task.await.unwrap();
+        assert_eq!(out[0].action, "resolve", "{out:?}");
+        assert!(out.iter().any(|o| o.action == "trigger"), "{out:?}");
+    }
+
+    async fn counting_responses(
+        server: &MockServer,
+        first: ResponseTemplate,
+        then: ResponseTemplate,
+    ) {
+        Mock::given(method("POST"))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(then)
+            .with_priority(2)
+            .mount(server)
+            .await;
+    }
+
+    async fn one_failure(server: &MockServer) -> (Vec<DeliveryOutcome>, Duration) {
+        let n = Notifier::from_specs(&[rule("hook", vec![], hook_to(server))])
+            .unwrap()
+            .unwrap();
+        let started = Instant::now();
+        let out = n
+            .emit_report(NotifyEvent::run_failure("p", "r1", "sink", "boom"))
+            .await;
+        (out, started.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_429_with_retry_after_waits_the_stated_time() {
+        let server = MockServer::start().await;
+        counting_responses(
+            &server,
+            ResponseTemplate::new(429).insert_header("Retry-After", "1"),
+            ResponseTemplate::new(200),
+        )
+        .await;
+        let (out, took) = one_failure(&server).await;
+        assert!(out[0].error.is_none(), "{out:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_bare_429_and_a_garbage_retry_after_are_still_retried_after_a_second() {
+        for header in [None, Some("soon")] {
+            let server = MockServer::start().await;
+            let mut first = ResponseTemplate::new(429);
+            if let Some(h) = header {
+                first = first.insert_header("Retry-After", h);
+            }
+            counting_responses(&server, first, ResponseTemplate::new(200)).await;
+            let (out, took) = one_failure(&server).await;
+            assert!(out[0].error.is_none(), "{header:?} {out:?}");
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            assert!(took >= Duration::from_millis(900), "{header:?} {took:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_permanent_rejection_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad payload"))
+            .mount(&server)
+            .await;
+        let (out, _) = one_failure(&server).await;
+        let err = out[0].error.as_deref().unwrap();
+        assert!(err.starts_with("HTTP 400"), "{err}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_server_error_is_retried_once() {
+        for status in [500, 502, 504, 408] {
+            let server = MockServer::start().await;
+            counting_responses(
+                &server,
+                ResponseTemplate::new(status),
+                ResponseTemplate::new(200),
+            )
+            .await;
+            let (out, _) = one_failure(&server).await;
+            assert!(out[0].error.is_none(), "{status} {out:?}");
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                2,
+                "{status}"
+            );
+        }
+    }
+
+    /// An attempt that times out may have been acted on: it is retried, and the
+    /// final outcome says the delivery is unconfirmed.
+    #[tokio::test]
+    async fn a_per_attempt_timeout_is_retried_and_reported_unconfirmed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+            .mount(&server)
+            .await;
+        let slack = ChannelSpec::Slack(SlackConfig {
+            webhook_url: format!("{}/slack", server.uri()),
+            channel: None,
+            username: None,
+        });
+        for (name, channel) in [
+            ("slack", slack),
+            ("hook", hook_to(&server)),
+            ("pd", pd_to(&server)),
+        ] {
+            server.reset().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(3)))
+                .mount(&server)
+                .await;
+            let n =
+                Notifier::with_timeout(&[rule(name, vec![], channel)], Duration::from_millis(150))
+                    .unwrap()
+                    .unwrap();
+            let out = n
+                .emit_report(NotifyEvent::run_failure("p", "r1", "sink", "boom"))
+                .await;
+            let err = out[0].error.as_deref().unwrap();
+            assert!(
+                err.contains("unconfirmed after 2 attempts"),
+                "{name}: {err}"
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), 2, "{name}");
+        }
+    }
+
+    fn header_values(req: &wiremock::Request, name: &str) -> Vec<String> {
+        req.headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Both attempts of one delivery carry the same id; two events get
+    /// different ids; the id is a header, never a body key; an operator header
+    /// of that name is replaced by the minted value.
+    #[tokio::test]
+    async fn a_delivery_carries_one_stable_id_in_headers_only() {
+        let server = MockServer::start().await;
+        counting_responses(
+            &server,
+            ResponseTemplate::new(500),
+            ResponseTemplate::new(200),
+        )
+        .await;
+        let mut wh: WebhookConfig =
+            serde_json::from_value(serde_json::json!({"url": format!("{}/hook", server.uri())}))
+                .unwrap();
+        wh.headers
+            .insert("idempotency-key".into(), "operator".into());
+        let n = Notifier::from_specs(&[rule("hook", vec![], ChannelSpec::Webhook(wh))])
+            .unwrap()
+            .unwrap();
+        n.emit(NotifyEvent::run_failure("p", "r1", "sink", "boom"))
+            .await;
+        n.emit(NotifyEvent::run_failure("p", "r2", "sink", "boom"))
+            .await;
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 3, "first event retried once, second sent once");
+        let id = |r: &wiremock::Request| header_values(r, "idempotency-key");
+        assert_eq!(id(&reqs[0]).len(), 1, "one Idempotency-Key on the wire");
+        assert_ne!(id(&reqs[0])[0], "operator");
+        assert_eq!(id(&reqs[0]), id(&reqs[1]));
+        assert_eq!(header_values(&reqs[0], "x-faucet-event-id"), id(&reqs[0]));
+        assert_ne!(id(&reqs[2]), id(&reqs[0]));
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert!(body.get("event_id").is_none(), "{body}");
+    }
+
+    /// R505: a failed resolve also counts as a `channel_error` drop.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_resolve_counts_a_channel_error_drop() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = ::metrics::set_default_local_recorder(&recorder);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let n = Notifier::from_specs(&[rule("pd", vec![EventKind::RunFailure], pd_to(&server))])
+            .unwrap()
+            .unwrap();
+        n.emit(NotifyEvent::run_success("p", "r1", 1)).await;
+        let dropped: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(k, ..)| k.key().name() == "faucet_notifications_dropped_total")
+            .filter(|(k, ..)| {
+                k.key()
+                    .labels()
+                    .any(|l| l.key() == "channel" && l.value() == "pagerduty")
+                    && k.key()
+                        .labels()
+                        .any(|l| l.key() == "reason" && l.value() == "channel_error")
+            })
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Counter(c) => c,
+                _ => 0,
+            })
+            .sum();
+        assert!(dropped >= 1, "{dropped}");
     }
 }

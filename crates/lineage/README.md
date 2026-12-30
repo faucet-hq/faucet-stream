@@ -93,7 +93,9 @@ faucet-lineage emits standard OpenLineage `RunEvent`s. The pipeline's lifecycle 
 
 Two facets are always present when they apply: `FAIL` and `ABORT` events carry the `errorMessage` run facet (the run's error, with resolved secrets redacted), and `RUNNING` / `COMPLETE` / `ABORT` / `FAIL` events carry the `outputStatistics` output facet with the records written so far (`rowCount`).
 
-A heartbeat started with `LineageEmitter::spawn_heartbeat` stops when its `HeartbeatGuard` is dropped, so a run whose future is dropped (timeout, cancellation, panic) stops emitting `RUNNING` events.
+A heartbeat started with `LineageEmitter::spawn_heartbeat` stops when its `HeartbeatGuard` is dropped, so a run whose future is dropped (timeout, cancellation, panic) stops emitting `RUNNING` events. Its counter closure returns `None` when it has no count, and that beat carries no `outputStatistics` (a count that is not known is not reported as 0). `LineageEmitter::spawn_heartbeat_liveness` is a heartbeat that only proves the run is alive, for a run with no live counter (a topology).
+
+Events are sent through `Transport::send_keyed(run_id, body)`, whose default calls `send`; the Kafka transport overrides it so one run's events share a partition (and limits the producer to one in-flight request per connection).
 
 ## Configuration reference
 

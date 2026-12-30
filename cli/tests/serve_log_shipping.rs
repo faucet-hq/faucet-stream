@@ -1196,3 +1196,301 @@ async fn lines_with_an_unreadable_sequence_are_dropped_and_the_rest_ship() {
     assert_eq!(h.log_ship_row("mix").await.unwrap().unwrap().dropped, 1);
     assert_eq!(ex.maintain(&h).await.unwrap().dropped_position_lost, 0);
 }
+
+/// #1168 R303: a shipping pass cut between claim and release (the shutdown
+/// flush's timeout drops the future) leaves no lease behind: the exit path
+/// releases it, and a peer ships the run at once instead of waiting out the TTL.
+#[tokio::test]
+async fn a_cut_shipping_pass_releases_its_lease_at_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cut.db");
+    let a = sqlite(&db, "instance-a", Duration::from_secs(300)).await;
+    let b = sqlite(&db, "instance-b", Duration::from_secs(300)).await;
+    record_run(&a, "run", "orders", None).await;
+    a.record_run_logs("run", &lines_at(Duration::from_secs(10), 3, "line"))
+        .await
+        .unwrap();
+    // A collector that answers far too slowly for the flush grace.
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(20)))
+        .mount(&server)
+        .await;
+    let mut cfg = export_config(Some(otel(&server.uri(), faucet_core::OtelProtocol::Http)));
+    cfg.lease_ttl = Duration::from_secs(300);
+    let ex = LogExport::from_config(&cfg);
+    faucet_cli::serve::log_export::final_flush(&ex, &a, Duration::from_millis(400)).await;
+    assert!(ex.held_runs().is_empty(), "{:?}", ex.held_runs());
+    let row = a.log_ship_row("run").await.unwrap().unwrap();
+    assert!(row.owner.is_none(), "the lease was released: {row:?}");
+    assert!(
+        b.log_ship_claim("run", Duration::from_secs(300))
+            .await
+            .unwrap(),
+        "a peer claims the run without waiting for the TTL"
+    );
+}
+
+/// A normal pass leaves nothing held.
+#[tokio::test]
+async fn a_normal_pass_leaves_no_lease_held() {
+    let h = MemoryHistory::new(Duration::from_secs(60));
+    record_run(&h, "run", "orders", None).await;
+    h.record_run_logs("run", &lines_at(Duration::from_secs(10), 2, "line"))
+        .await
+        .unwrap();
+    let (_col, ep) = start_grpc().await;
+    let ex = LogExport::from_config(&export_config(Some(otel(
+        &ep,
+        faucet_core::OtelProtocol::Grpc,
+    ))));
+    assert_eq!(ex.ship_once(&h).await.unwrap().shipped, 2);
+    assert!(ex.held_runs().is_empty());
+}
+
+/// #1168 R299: two instances log one run; A registers its writer when the run
+/// opens and holds its writer back; B persists and ships a newer line. B's pass
+/// does not advance past A's registered floor, and once A's older line is
+/// stored it is exported exactly once, in order.
+#[tokio::test]
+async fn a_run_opened_on_one_instance_holds_delivery_back_before_its_first_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("open.db");
+    let a = std::sync::Arc::new(sqlite(&db, "instance-a", Duration::from_secs(30)).await);
+    let b = sqlite(&db, "instance-b", Duration::from_secs(30)).await;
+    let (col, ep) = start_grpc().await;
+    let ex = LogExport::from_config(&export_config(Some(otel(
+        &ep,
+        faucet_core::OtelProtocol::Grpc,
+    ))));
+    let hub = faucet_cli::serve::logs::LogHub::new();
+    hub.enable_persistence(a.clone(), 100);
+    hub.open_run("run").await;
+    let mark = b
+        .log_ship_writer_floor("run", Duration::from_secs(30))
+        .await
+        .unwrap()
+        .expect("A registered before logging");
+    // Keys after A's registered mark: A may still write the older one, B has
+    // already stored the newer one.
+    let a_older = mark + (50 << 12);
+    let b_newer = mark + (100 << 12);
+    b.record_run_logs("run", &[line(b_newer, "b-newer")])
+        .await
+        .unwrap();
+    assert_eq!(
+        b.log_ship_writer_floor("run", Duration::from_secs(30))
+            .await
+            .unwrap(),
+        Some(mark),
+        "A's mark, not B's newer line, is the floor"
+    );
+    assert_eq!(
+        ex.ship_with(&b, Duration::ZERO).await.unwrap().shipped,
+        0,
+        "B's newer line stays behind A's registered floor"
+    );
+    // A's older line is stored late; A is done.
+    a.record_run_logs("run", &[line(a_older, "a-older")])
+        .await
+        .unwrap();
+    a.log_ship_writer_done("run").await.unwrap();
+    assert_eq!(ex.ship_with(&b, Duration::ZERO).await.unwrap().shipped, 2);
+    let bodies: Vec<String> = col.records().iter().map(|r| r.body.clone()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert!(
+        bodies[0].contains("a-older") && bodies[1].contains("b-newer"),
+        "{bodies:?}"
+    );
+    hub.shutdown_persistence(Duration::from_secs(5)).await;
+}
+
+/// A history that answers the delivery-lease calls from a real in-memory
+/// store, except where told to fail or stall.
+struct ShipFaults {
+    inner: MemoryHistory,
+    claim: ClaimMode,
+    row_fails: bool,
+    release_fails: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ClaimMode {
+    Pass,
+    Fail,
+    Stall,
+}
+
+#[async_trait::async_trait]
+impl RunHistory for ShipFaults {
+    async fn claim_idempotency(
+        &self,
+        k: &str,
+        f: &str,
+        r: &str,
+        w: Duration,
+    ) -> Result<faucet_cli::serve::history::Claim, faucet_cli::serve::history::HistoryError> {
+        self.inner.claim_idempotency(k, f, r, w).await
+    }
+    async fn upsert(
+        &self,
+        rec: &RunRecord,
+    ) -> Result<(), faucet_cli::serve::history::HistoryError> {
+        self.inner.upsert(rec).await
+    }
+    async fn get(
+        &self,
+        id: &str,
+    ) -> Result<Option<RunRecord>, faucet_cli::serve::history::HistoryError> {
+        self.inner.get(id).await
+    }
+    async fn list(
+        &self,
+        f: &faucet_cli::serve::history::ListFilter,
+    ) -> Result<faucet_cli::serve::history::ListPage, faucet_cli::serve::history::HistoryError>
+    {
+        self.inner.list(f).await
+    }
+    async fn delete(
+        &self,
+        id: &str,
+    ) -> Result<faucet_cli::serve::history::DeleteOutcome, faucet_cli::serve::history::HistoryError>
+    {
+        self.inner.delete(id).await
+    }
+    async fn purge_expired(
+        &self,
+        d: Duration,
+    ) -> Result<usize, faucet_cli::serve::history::HistoryError> {
+        self.inner.purge_expired(d).await
+    }
+    async fn recover_orphans(&self) -> Result<usize, faucet_cli::serve::history::HistoryError> {
+        Ok(0)
+    }
+    fn degraded(&self) -> bool {
+        false
+    }
+    async fn log_ship_rows(
+        &self,
+        pending_only: bool,
+    ) -> Result<Vec<faucet_cli::serve::history::LogShipRow>, faucet_cli::serve::history::HistoryError>
+    {
+        self.inner.log_ship_rows(pending_only).await
+    }
+    async fn log_ship_row(
+        &self,
+        run_id: &str,
+    ) -> Result<
+        Option<faucet_cli::serve::history::LogShipRow>,
+        faucet_cli::serve::history::HistoryError,
+    > {
+        if self.row_fails {
+            return Err(faucet_cli::serve::history::HistoryError::Backend(
+                "row read failed".into(),
+            ));
+        }
+        self.inner.log_ship_row(run_id).await
+    }
+    async fn log_ship_claim(
+        &self,
+        run_id: &str,
+        ttl: Duration,
+    ) -> Result<bool, faucet_cli::serve::history::HistoryError> {
+        match self.claim {
+            ClaimMode::Pass => self.inner.log_ship_claim(run_id, ttl).await,
+            ClaimMode::Fail => Err(faucet_cli::serve::history::HistoryError::Backend(
+                "claim failed".into(),
+            )),
+            ClaimMode::Stall => {
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+    }
+    async fn log_ship_release(
+        &self,
+        run_id: &str,
+    ) -> Result<(), faucet_cli::serve::history::HistoryError> {
+        if self.release_fails {
+            return Err(faucet_cli::serve::history::HistoryError::Backend(
+                "release failed".into(),
+            ));
+        }
+        self.inner.log_ship_release(run_id).await
+    }
+}
+
+async fn faulty(claim: ClaimMode, row_fails: bool, release_fails: bool) -> ShipFaults {
+    let inner = MemoryHistory::new(Duration::from_secs(60));
+    record_run(&inner, "run", "orders", None).await;
+    inner
+        .record_run_logs("run", &lines_at(Duration::from_secs(10), 2, "line"))
+        .await
+        .unwrap();
+    ShipFaults {
+        inner,
+        claim,
+        row_fails,
+        release_fails,
+    }
+}
+
+/// A failing lease claim or delivery-row read ends the pass with that error
+/// and leaves nothing held.
+#[tokio::test]
+async fn a_failed_claim_or_row_read_ends_the_pass_and_holds_nothing() {
+    let (_col, ep) = start_grpc().await;
+    let cfg = export_config(Some(otel(&ep, faucet_core::OtelProtocol::Grpc)));
+    let ex = LogExport::from_config(&cfg);
+
+    let claim_fails = faulty(ClaimMode::Fail, false, false).await;
+    let err = ex.ship_once(&claim_fails).await.unwrap_err();
+    assert!(err.to_string().contains("claim failed"), "{err}");
+    assert!(ex.held_runs().is_empty(), "{:?}", ex.held_runs());
+
+    let row_fails = faulty(ClaimMode::Pass, true, false).await;
+    let err = ex.ship_once(&row_fails).await.unwrap_err();
+    assert!(err.to_string().contains("row read failed"), "{err}");
+    assert!(ex.held_runs().is_empty(), "{:?}", ex.held_runs());
+}
+
+/// A pass cut while its claim is in flight leaves a hold; the shutdown flush
+/// releases it, and a failing release is logged, not fatal.
+#[tokio::test]
+async fn the_shutdown_flush_releases_a_hold_a_cut_pass_left_even_when_release_fails() {
+    let (_col, ep) = start_grpc().await;
+    let cfg = export_config(Some(otel(&ep, faucet_core::OtelProtocol::Grpc)));
+    let ex = LogExport::from_config(&cfg);
+    let h = faulty(ClaimMode::Stall, false, true).await;
+    faucet_cli::serve::log_export::final_flush(&ex, &h, Duration::from_millis(300)).await;
+    assert!(
+        ex.held_runs().is_empty(),
+        "the hold is dropped from the books: {:?}",
+        ex.held_runs()
+    );
+}
+
+/// Two passes over one run overlap (the shipper beside the shutdown flush):
+/// the lease is re-entrant, each pass drops only its own hold, and nothing is
+/// left held.
+#[tokio::test]
+async fn overlapping_passes_each_drop_only_their_own_hold() {
+    let h = MemoryHistory::new(Duration::from_secs(60));
+    record_run(&h, "run", "orders", None).await;
+    h.record_run_logs("run", &lines_at(Duration::from_secs(10), 2, "line"))
+        .await
+        .unwrap();
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_millis(400)))
+        .mount(&server)
+        .await;
+    let ex = LogExport::from_config(&export_config(Some(otel(
+        &server.uri(),
+        faucet_core::OtelProtocol::Http,
+    ))));
+    let (a, b) = tokio::join!(ex.ship_once(&h), ex.ship_once(&h));
+    a.unwrap();
+    b.unwrap();
+    assert!(ex.held_runs().is_empty(), "{:?}", ex.held_runs());
+}

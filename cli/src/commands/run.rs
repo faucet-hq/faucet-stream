@@ -124,7 +124,7 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
             "hub: composed pairing"
         );
         for w in &composition.warnings {
-            eprintln!("warning: {w}");
+            crate::commands::emit_diagnostic("warning", w, &[]);
         }
         // Heap-pin the secret-resolving load so the hub branch adds no stack
         // to the run future.
@@ -296,7 +296,7 @@ pub(crate) async fn execute(
             let report = crate::policy::evaluate_topology(spec, &cfg)?;
             crate::policy::record_metrics(&pipeline_name, &report);
             if report.violated() {
-                eprint!("{}", crate::policy::render_human(&report));
+                crate::commands::emit_block("error", &crate::policy::render_human(&report));
                 return Err(report.error());
             }
         }
@@ -336,6 +336,7 @@ pub(crate) async fn execute(
             &summary,
             args.output,
             log_export,
+            stop.token().is_cancelled(),
         );
         return stop.finish(outcome);
     }
@@ -393,7 +394,7 @@ pub(crate) async fn execute(
         let report = crate::policy::evaluate_nodes(spec, &nodes, &Default::default())?;
         crate::policy::record_metrics(&pipeline_name, &report);
         if report.violated() {
-            eprint!("{}", crate::policy::render_human(&report));
+            crate::commands::emit_block("error", &crate::policy::render_human(&report));
             return Err(report.error());
         }
     }
@@ -563,6 +564,7 @@ pub(crate) async fn execute(
             }
         }
         RunOutput::Text => {
+            // text-mode only: the JSON-log arm above carries these as events.
             eprintln!(
                 "{}: {} invocation{}, {} ok, {} failed, wrote {} record{}",
                 pipeline_name,
@@ -636,7 +638,13 @@ pub(crate) async fn execute(
             }
         }
         RunOutput::Json => {
-            let mut doc = summary_document(&pipeline_name, started_at, finished_at, &summary);
+            let mut doc = summary_document_with(
+                &pipeline_name,
+                started_at,
+                finished_at,
+                &summary,
+                stop.token().is_cancelled(),
+            );
             doc.log_export = log_export.clone();
             let rendered = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string());
             // Belt-and-suspenders: scrub any resolved secret that reached an
@@ -655,6 +663,7 @@ pub(crate) async fn execute(
         && crate::cli::log_format() == crate::cli::LogFormat::Text
         && let Some(bytes) = peak_rss
     {
+        // text-mode only
         eprintln!(
             "  peak process RSS {} (whole process; exact for a one-shot run)",
             crate::memstat::fmt_mb(bytes)
@@ -844,11 +853,25 @@ pub(crate) fn summary_rows(summary: &RunSummary) -> Vec<RunRowSummary> {
 }
 
 /// Build the top-level `--output json` document from a run summary.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn summary_document(
     pipeline: &str,
     started_at: DateTime<Utc>,
     finished_at: DateTime<Utc>,
     summary: &RunSummary,
+) -> RunSummaryDocument {
+    summary_document_with(pipeline, started_at, finished_at, summary, false)
+}
+
+/// [`summary_document`] for a run that may have been cancelled: `cancelled`
+/// wins over `failed` and `ok`, so the document says what the exit code (130)
+/// says (R202). Row-level statuses are untouched.
+pub(crate) fn summary_document_with(
+    pipeline: &str,
+    started_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+    summary: &RunSummary,
+    cancelled: bool,
 ) -> RunSummaryDocument {
     let rows = summary_rows(summary);
     let failed = rows.iter().filter(|r| r.status == "failed").count();
@@ -865,7 +888,13 @@ pub(crate) fn summary_document(
         pipeline: pipeline.to_string(),
         started_at,
         finished_at,
-        status: if failed > 0 { "failed" } else { "ok" },
+        status: if cancelled {
+            "cancelled"
+        } else if failed > 0 {
+            "failed"
+        } else {
+            "ok"
+        },
         totals,
         rows,
         log_export: None,
@@ -881,6 +910,7 @@ fn finish_topology_run(
     summary: &RunSummary,
     output: RunOutput,
     log_export: Option<crate::logship::LogExportView>,
+    cancelled: bool,
 ) -> CliResult<()> {
     let total_written: usize = summary.invocations.iter().map(|i| i.records_written).sum();
     let failed = summary.failure_count();
@@ -901,6 +931,7 @@ fn finish_topology_run(
         // stderr consumer (#634).
         RunOutput::Text if crate::cli::log_format() == crate::cli::LogFormat::Json => {}
         // Human status → stderr; stdout stays clean for the sink / json|ndjson (#424).
+        // text-mode only (the JSON arm above is empty).
         RunOutput::Text => eprintln!(
             "{}: {} sink node{}, {} ok, {} failed, wrote {} record{}",
             pipeline_name,
@@ -916,7 +947,8 @@ fn finish_topology_run(
             if total_written == 1 { "" } else { "s" }
         ),
         RunOutput::Json => {
-            let mut doc = summary_document(pipeline_name, started_at, finished_at, summary);
+            let mut doc =
+                summary_document_with(pipeline_name, started_at, finished_at, summary, cancelled);
             doc.log_export = log_export.clone();
             let rendered = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string());
             print_line(&crate::secrets::registry::redact(&rendered));
@@ -933,6 +965,7 @@ fn finish_topology_run(
         && crate::cli::log_format() == crate::cli::LogFormat::Text
         && let Some(v) = &log_export
     {
+        // text-mode only
         eprintln!("  {}", v.summary_line());
     }
 
@@ -1135,6 +1168,66 @@ mod tests {
         // Serializes cleanly.
         let json = serde_json::to_string(&doc).unwrap();
         assert!(json.contains("\"pipeline\":\"demo\""), "{json}");
+    }
+
+    /// A cancelled run's JSON document says `cancelled`, whatever its rows did,
+    /// matching exit 130 (R202).
+    #[test]
+    fn a_cancelled_run_reports_cancelled_status() {
+        let summary = RunSummary {
+            invocations: vec![outcome("a", 3, None), outcome("b", 0, Some("boom"))],
+        };
+        let now = Utc::now();
+        let doc = summary_document_with("demo", now, now, &summary, true);
+        assert_eq!(doc.status, "cancelled");
+        // Row-level statuses are untouched.
+        assert_eq!(doc.rows[0].status, "ok");
+        assert_eq!(doc.rows[1].status, "failed");
+        let ok = RunSummary {
+            invocations: vec![outcome("a", 3, None)],
+        };
+        assert_eq!(
+            summary_document_with("demo", now, now, &ok, true).status,
+            "cancelled"
+        );
+        assert_eq!(
+            summary_document_with("demo", now, now, &ok, false).status,
+            "ok"
+        );
+    }
+
+    /// Every direct stderr print in this file's non-test code sits in a block
+    /// marked `// text-mode only`, so `--log-format json` never gets a plain
+    /// text line (R203). Diagnostics go through `commands::emit_diagnostic`.
+    #[test]
+    fn every_eprintln_is_in_a_text_mode_block() {
+        let source = include_str!("run.rs");
+        let code = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("non-test section");
+        let lines: Vec<&str> = code.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim_start();
+            if t.starts_with("//") || !(t.contains("eprintln!(") || t.contains("eprint!(")) {
+                continue;
+            }
+            let from = i.saturating_sub(100);
+            // The nearest marker above the print, with no other match arm
+            // between them: a marker in an earlier arm must not excuse a print
+            // in a JSON arm further down.
+            let marker = (from..=i)
+                .rev()
+                .find(|&j| lines[j].contains("// text-mode only"));
+            assert!(
+                marker.is_some_and(|m| lines[m..=i].iter().all(|l| {
+                    !(l.contains("RunOutput::Json =>") || l.trim_end().ends_with("Json => {}"))
+                })),
+                "line {}: `{}` is not in a `// text-mode only` block",
+                i + 1,
+                t
+            );
+        }
     }
 
     /// #862 L-037: a row skipped under a failed parent is reported as

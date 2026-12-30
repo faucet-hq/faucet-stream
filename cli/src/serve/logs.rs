@@ -56,6 +56,11 @@ enum PersistMsg {
         line: String,
         attrs: std::collections::BTreeMap<String, String>,
     },
+    /// A run began on this instance: the writer starts tracking it (and keeps
+    /// its registered watermark advancing) before the first line (#1168 R299).
+    Open {
+        run_id: String,
+    },
     End {
         run_id: String,
     },
@@ -151,6 +156,9 @@ pub struct LogHub {
     /// Lines per run the full persistence queue turned away, not yet counted
     /// on the run's delivery row (the writer folds them in).
     queue_dropped: Arc<DashMap<String, u64>>,
+    /// The history the writer persists to, set with persistence; used to
+    /// register a run's writer watermark when the run opens.
+    history: Arc<OnceLock<Arc<dyn RunHistory>>>,
 }
 
 impl LogHub {
@@ -180,6 +188,7 @@ impl LogHub {
         if self.persist.set(tx).is_err() {
             return; // already enabled
         }
+        let _ = self.history.set(Arc::clone(&history));
         let handle = tokio::spawn(persist_writer(
             rx,
             history,
@@ -196,14 +205,64 @@ impl LogHub {
         let Some(tx) = self.persist.get() else {
             return;
         };
-        if tx.send(PersistMsg::Shutdown).await.is_err() {
-            return;
-        }
+        // One deadline covers the send and the wait for the writer: a full
+        // queue behind a stalled store must not hold shutdown past its grace
+        // (#1168 R302).
+        let until = tokio::time::Instant::now() + grace;
         let handle = self.writer.lock().expect("log writer lock poisoned").take();
-        if let Some(h) = handle
-            && tokio::time::timeout(grace, h).await.is_err()
+        match tokio::time::timeout_at(until, tx.send(PersistMsg::Shutdown)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return,
+            Err(_) => {
+                let queued = tx.max_capacity().saturating_sub(tx.capacity()) as u64;
+                metrics::counter!("faucet_serve_run_logs_dropped_total", "reason" => "shutdown")
+                    .increment(queued);
+                tracing::warn!(
+                    queued,
+                    "the run-log persistence queue did not drain at shutdown; dropping its tail"
+                );
+                if let Some(h) = handle {
+                    h.abort();
+                }
+                return;
+            }
+        }
+        if let Some(mut h) = handle
+            && tokio::time::timeout_at(until, &mut h).await.is_err()
         {
             tracing::warn!("persisting the last run-log lines timed out at shutdown");
+            h.abort();
+        }
+    }
+
+    /// Register this instance's writer watermark for `run_id` before the run
+    /// can log anything, so a peer that exports a newer line of the same run
+    /// cannot advance past a line still queued here (#1168 R299). Every line
+    /// captured after this returns has a later key than the mark. A no-op
+    /// unless persistence is on; a failed registration is counted and logged
+    /// and the run proceeds (the writer registers at its first line instead).
+    pub async fn open_run(&self, run_id: &str) {
+        let (Some(tx), Some(history)) = (self.persist.get(), self.history.get()) else {
+            return;
+        };
+        let through =
+            ((chrono::Utc::now().timestamp_micros().max(0) as u64) << 12).saturating_sub(1);
+        let registered = tokio::time::timeout(
+            Duration::from_secs(2),
+            history.log_ship_writer_mark(run_id, through),
+        )
+        .await;
+        if !matches!(registered, Ok(Ok(()))) {
+            tracing::warn!(run_id, "registering the run-log writer at run start failed");
+            metrics::counter!("faucet_serve_run_log_writer_register_failures_total").increment(1);
+        }
+        // Lossless like `End`: the writer keeps the mark advancing while the
+        // run is quiet, and closes it at `End`.
+        let open = PersistMsg::Open {
+            run_id: run_id.to_string(),
+        };
+        if let Err(mpsc::error::TrySendError::Full(open)) = tx.try_send(open) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(open)).await;
         }
     }
 
@@ -469,6 +528,9 @@ async fn persist_writer(
                     flush(&history, &run_id, st).await;
                 }
             }
+            PersistMsg::Open { run_id } => {
+                runs.entry(run_id).or_default();
+            }
             PersistMsg::End { run_id } => {
                 if let Some(mut st) = runs.remove(&run_id) {
                     close(&history, &run_id, &mut st).await;
@@ -687,6 +749,10 @@ mod tests {
     #[derive(Default)]
     struct DropCounter {
         fail_inserts: bool,
+        /// `record_run_logs` never returns (a stalled store).
+        stall_inserts: bool,
+        /// `log_ship_writer_mark` fails.
+        fail_marks: bool,
         dropped: std::sync::Mutex<HashMap<String, u64>>,
         marks: std::sync::Mutex<Vec<(String, u64)>>,
     }
@@ -745,6 +811,9 @@ mod tests {
             _run_id: &str,
             _lines: &[RunLogLine],
         ) -> Result<(), crate::serve::history::HistoryError> {
+            if self.stall_inserts {
+                std::future::pending::<()>().await;
+            }
             if self.fail_inserts {
                 return Err(crate::serve::history::HistoryError::Backend("down".into()));
             }
@@ -768,6 +837,9 @@ mod tests {
             run_id: &str,
             through: u64,
         ) -> Result<(), crate::serve::history::HistoryError> {
+            if self.fail_marks {
+                return Err(crate::serve::history::HistoryError::Backend("down".into()));
+            }
             self.marks.lock().unwrap().push((run_id.into(), through));
             Ok(())
         }
@@ -1107,6 +1179,194 @@ mod tests {
         assert!(
             x_lines.iter().all(|l| !l.line.contains("from run y")),
             "run y's line leaked into run x's log"
+        );
+    }
+
+    // ── #1168 R299, R302 ─────────────────────────────────────────────────
+
+    /// R299: the writer is registered before the run logs anything, and a
+    /// line captured afterwards sits above the registered mark.
+    #[tokio::test]
+    async fn open_run_registers_the_writer_before_any_line() {
+        let history = Arc::new(crate::serve::history::memory::MemoryHistory::new(
+            std::time::Duration::from_secs(60),
+        ));
+        let hub = LogHub::new();
+        hub.enable_persistence(history.clone(), 100);
+        let stale = std::time::Duration::from_secs(60);
+        hub.open_run("r1").await;
+        let mark = history
+            .log_ship_writer_floor("r1", stale)
+            .await
+            .unwrap()
+            .expect("registered before any line was captured");
+        hub.capture("r1", "INFO", "t".into(), "after open".into());
+        assert!(persist_seq(0) > mark, "a later line is above the mark");
+        // A later, lower mark cannot lower the floor (the mark is a max).
+        history
+            .log_ship_writer_mark("r1", mark - 1000)
+            .await
+            .unwrap();
+        assert!(
+            history
+                .log_ship_writer_floor("r1", stale)
+                .await
+                .unwrap()
+                .unwrap()
+                >= mark
+        );
+        hub.finish("r1");
+        for _ in 0..50 {
+            if history
+                .log_ship_writer_floor("r1", stale)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            history.log_ship_writer_floor("r1", stale).await.unwrap(),
+            None
+        );
+        hub.shutdown_persistence(std::time::Duration::from_secs(5))
+            .await;
+    }
+
+    /// R299: the writer keeps an opened-but-quiet run's mark advancing and
+    /// closes it at the end, though the run never logged.
+    #[tokio::test]
+    async fn an_opened_run_that_never_logs_is_closed_at_its_end() {
+        let history = Arc::new(crate::serve::history::memory::MemoryHistory::new(
+            std::time::Duration::from_secs(60),
+        ));
+        let hub = LogHub::new();
+        hub.enable_persistence(history.clone(), 100);
+        let stale = std::time::Duration::from_secs(60);
+        hub.open_run("quiet").await;
+        let first = history
+            .log_ship_writer_floor("quiet", stale)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut moved = false;
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if history
+                .log_ship_writer_floor("quiet", stale)
+                .await
+                .unwrap()
+                .unwrap()
+                > first
+            {
+                moved = true;
+                break;
+            }
+        }
+        assert!(
+            moved,
+            "the open run's mark keeps advancing while it is quiet"
+        );
+        hub.finish("quiet");
+        hub.shutdown_persistence(std::time::Duration::from_secs(5))
+            .await;
+        assert_eq!(
+            history.log_ship_writer_floor("quiet", stale).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn open_run_without_persistence_does_nothing() {
+        LogHub::new().open_run("r").await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_registration_is_counted_and_the_run_proceeds() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = ::metrics::set_default_local_recorder(&recorder);
+        let history = Arc::new(DropCounter {
+            fail_marks: true,
+            ..Default::default()
+        });
+        let hub = LogHub::new();
+        hub.enable_persistence(history, 100);
+        hub.open_run("r1").await;
+        let failures: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(k, ..)| {
+                k.key().name() == "faucet_serve_run_log_writer_register_failures_total"
+            })
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Counter(c) => c,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(failures, 1);
+        hub.shutdown_persistence(std::time::Duration::from_secs(5))
+            .await;
+    }
+
+    /// R302: a full queue with nothing draining cannot hold shutdown past its
+    /// grace, and the lost tail is counted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_does_not_wait_on_a_full_queue() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _local = ::metrics::set_default_local_recorder(&recorder);
+        let hub = LogHub::new();
+        let (tx, _rx) = mpsc::channel(2);
+        assert!(hub.persist.set(tx).is_ok());
+        hub.capture("r1", "INFO", "t".into(), "a".into());
+        hub.capture("r1", "INFO", "t".into(), "b".into());
+        let started = std::time::Instant::now();
+        hub.shutdown_persistence(std::time::Duration::from_millis(200))
+            .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        let dropped: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(k, ..)| {
+                k.key().name() == "faucet_serve_run_logs_dropped_total"
+                    && k.key().labels().any(|l| l.value() == "shutdown")
+            })
+            .map(|(_, _, _, v)| match v {
+                DebugValue::Counter(c) => c,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(dropped, 2);
+    }
+
+    /// R302: a writer stuck in a stalled store is abandoned at the grace.
+    #[tokio::test]
+    async fn shutdown_gives_up_on_a_stalled_writer() {
+        let history = Arc::new(DropCounter {
+            stall_inserts: true,
+            ..Default::default()
+        });
+        let hub = LogHub::new();
+        hub.enable_persistence(history, 100);
+        hub.capture("r1", "INFO", "t".into(), "a".into());
+        let started = std::time::Instant::now();
+        hub.shutdown_persistence(std::time::Duration::from_millis(300))
+            .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(700),
+            "{:?}",
+            started.elapsed()
         );
     }
 }

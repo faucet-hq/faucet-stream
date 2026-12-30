@@ -366,6 +366,20 @@ async fn admit_loaded(
 pub const HISTORY_UNAVAILABLE: &str = "history unavailable: the run history is unreachable, so \
      this server admits no new work until it recovers; retry later";
 
+/// Refuse a catalog or usage read while the run history is unreachable: the
+/// in-memory fallback it would be served from is empty, and an empty answer is
+/// not "nothing recorded" (#1168 R193, the same rule the CLI readers follow).
+pub fn refuse_degraded_read(state: &ServerState) -> Result<(), ServeError> {
+    if state.history().degraded() {
+        return Err(ServeError::Unavailable(
+            "history unavailable: the catalog store is unreachable, so this read would show the \
+             empty in-memory fallback; retry later"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse new work that writes while the run history is unreachable, or
 /// before the `--policy` file has seeded the policy store (#1050): nothing is
 /// admitted that the server could not record or check.
@@ -1237,6 +1251,11 @@ pub async fn plan(
     principal: &Principal,
     req: crate::serve::handlers::plan::PlanRequest,
 ) -> Result<Value, ServeError> {
+    if req.impact {
+        // An empty fallback catalog would answer "no recorded run": a wrong
+        // "no impact" in a change-safety call.
+        refuse_degraded_read(state)?;
+    }
     let loaded = load(
         state,
         principal,

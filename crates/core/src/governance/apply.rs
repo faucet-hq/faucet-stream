@@ -530,6 +530,13 @@ async fn apply_drift_policy<Si: Sink + ?Sized>(
             Ok((kept, None))
         }
         OnDrift::Evolve => {
+            // A widening that only adds `null` relaxes NOT NULL when the page
+            // holds an explicit `null` for the column (it cannot be written
+            // otherwise), or when `relax_nullability_on_missing` opts in. A
+            // column merely omitted from some rows never does: a partial page
+            // would otherwise irreversibly weaken the destination (R551).
+            let explicit_nulls =
+                explicit_null_columns(&records, &crate::drift::destination_columns(dest), matching);
             let evolution = crate::drift::SchemaEvolution {
                 additions: diff.additions.clone(),
                 widenings: diff
@@ -560,6 +567,10 @@ async fn apply_drift_policy<Si: Sink + ?Sized>(
                                     .as_ref()
                                     .map(|f| crate::drift::adds_null(f, &c.to))
                                     .unwrap_or(false)
+                            })
+                            .filter(|c| {
+                                policy.relax_nullability_on_missing
+                                    || explicit_nulls.contains(&c.name)
                             })
                             .map(|c| c.name.clone()),
                     )
@@ -697,6 +708,29 @@ pub(crate) fn quarantine_drift_rows(
         *page_indices = Some(kept_indices);
     }
     (kept, envelopes)
+}
+
+/// The destination columns (in the destination's spelling, per the sink's
+/// matching rule) that some record carries an explicit `null` for.
+fn explicit_null_columns(
+    records: &[Value],
+    columns: &[String],
+    matching: crate::columns::ColumnMatching,
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    for record in records {
+        let Value::Object(map) = record else {
+            continue;
+        };
+        for (field, value) in map {
+            if value.is_null()
+                && let Some(column) = crate::columns::column_for_field(field, columns, matching)
+            {
+                out.insert(column.to_string());
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -961,5 +995,21 @@ mod tests {
         .await;
         assert!(kept.is_empty(), "a page without the required EMAIL");
         assert_eq!(env.len(), 1);
+    }
+
+    #[test]
+    fn explicit_null_columns_skip_non_objects_and_resolve_case() {
+        let records = vec![
+            json!("not an object"),
+            json!({"Email": null, "name": "x", "other": null}),
+            json!(7),
+        ];
+        let columns = vec!["email".to_string(), "name".to_string()];
+        let got = explicit_null_columns(
+            &records,
+            &columns,
+            crate::columns::ColumnMatching::CaseInsensitive,
+        );
+        assert_eq!(got, ["email".to_string()].into_iter().collect());
     }
 }

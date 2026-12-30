@@ -1,5 +1,5 @@
-# The chart value raises the floor too: 120 + 30 + 70 = 220.
-# expect-error: serve.terminationGracePeriodSeconds is 160 but a stop can take 220 s
+# The chart value raises the floor too: 120 + 30 + 78 = 228.
+# expect-error: serve.terminationGracePeriodSeconds is 160 but a stop can take 228 s
 serve:
   enabled: true
   history:

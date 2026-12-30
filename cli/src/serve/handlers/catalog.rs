@@ -36,6 +36,7 @@ pub async fn list_datasets(
     State(state): State<ServerState>,
     Query(query): Query<DatasetsQuery>,
 ) -> Result<Json<CatalogDatasetPage>, ServeError> {
+    crate::runtime::server::refuse_degraded_read(&state)?;
     let filter = CatalogListFilter {
         kind: query.kind,
         q: query.q,
@@ -55,6 +56,7 @@ pub async fn get_dataset(
     State(state): State<ServerState>,
     Path(id): Path<String>,
 ) -> Result<Json<CatalogDatasetDetail>, ServeError> {
+    crate::runtime::server::refuse_degraded_read(&state)?;
     let detail = state
         .history()
         .catalog_get_dataset(&id)
@@ -98,6 +100,7 @@ pub async fn annotate_dataset(
     Path(id): Path<String>,
     Json(req): Json<AnnotateRequest>,
 ) -> Result<Json<CatalogDatasetDetail>, ServeError> {
+    crate::runtime::server::refuse_degraded_read(&state)?;
     let now = chrono::Utc::now();
     let mut names = std::collections::HashSet::new();
     for c in &req.consumers {
@@ -184,6 +187,7 @@ pub async fn lineage(
     State(state): State<ServerState>,
     Query(query): Query<LineageQuery>,
 ) -> Result<Json<LineageResponse>, ServeError> {
+    crate::runtime::server::refuse_degraded_read(&state)?;
     let depth = query
         .depth
         .unwrap_or(LINEAGE_DEFAULT_DEPTH)

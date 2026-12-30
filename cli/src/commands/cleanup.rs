@@ -107,7 +107,7 @@ async fn connect(args: &CleanupArgs) -> CliResult<(Arc<dyn RunHistory>, u32, Opt
             sample_records: crate::catalog::DEFAULT_SAMPLE_RECORDS,
             datasets: Vec::new(),
         };
-        let handle = crate::catalog::connect_from_spec(&spec).await?;
+        let handle = crate::catalog::connect_for_read(&spec).await?;
         return Ok((
             handle.store,
             args.retention_days.unwrap_or(DEFAULT_RETENTION_DAYS),
@@ -133,7 +133,7 @@ async fn connect(args: &CleanupArgs) -> CliResult<(Arc<dyn RunHistory>, u32, Opt
                 .to_string(),
         )
     })?;
-    let handle = crate::catalog::connect_from_spec(spec).await?;
+    let handle = crate::catalog::connect_for_read(spec).await?;
     // Precedence: the flag, then the config's own window, then the default —
     // so `faucet cleanup` and the serve sweeper agree about a given config.
     let retention_days = args

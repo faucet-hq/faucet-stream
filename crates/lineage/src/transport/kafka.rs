@@ -20,6 +20,10 @@ impl KafkaTransport {
     pub fn new(brokers: &str, topic: String) -> Result<Self, FaucetError> {
         let producer: FutureProducer = ClientConfig::new()
             .set("bootstrap.servers", brokers)
+            // One request in flight per connection: a retried send cannot
+            // overtake a later event of the same run (lineage volume makes the
+            // throughput cost nil).
+            .set("max.in.flight", "1")
             .set(
                 "message.timeout.ms",
                 DELIVERY_TIMEOUT.as_millis().to_string(),
@@ -34,6 +38,18 @@ impl KafkaTransport {
 impl Transport for KafkaTransport {
     async fn send(&self, event_json: Vec<u8>) -> Result<(), FaucetError> {
         let record: FutureRecord<'_, (), [u8]> = FutureRecord::to(&self.topic).payload(&event_json);
+        self.producer
+            .send(record, DELIVERY_TIMEOUT)
+            .await
+            .map_err(|(e, _)| FaucetError::Custom(Box::new(e)))?;
+        Ok(())
+    }
+
+    /// Keyed by the run id, so every event of a run lands on one partition and
+    /// a consumer reads START before the terminal event.
+    async fn send_keyed(&self, key: &str, event_json: Vec<u8>) -> Result<(), FaucetError> {
+        let record: FutureRecord<'_, str, [u8]> =
+            FutureRecord::to(&self.topic).key(key).payload(&event_json);
         self.producer
             .send(record, DELIVERY_TIMEOUT)
             .await

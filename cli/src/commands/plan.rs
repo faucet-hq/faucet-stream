@@ -626,10 +626,14 @@ pub async fn run(args: PlanArgs) -> CliResult<()> {
                     .into(),
             )
         })?;
-        Some(crate::catalog::connect_from_spec(spec).await?)
+        Some(crate::catalog::connect_for_read(spec).await?)
     } else {
         None
     };
+    #[cfg(feature = "catalog")]
+    let impact_generation = impact_handle
+        .as_ref()
+        .map_or(0, |h| h.store.store_generation());
     #[cfg(not(feature = "catalog"))]
     if args.impact {
         return Err(CliError::Config(
@@ -657,6 +661,19 @@ pub async fn run(args: PlanArgs) -> CliResult<()> {
         live,
     )
     .await?;
+    // The impact walk makes several catalog calls: a store that tripped to its
+    // in-memory fallback meanwhile answered some of them from an empty catalog.
+    #[cfg(feature = "catalog")]
+    if let Some(h) = &impact_handle {
+        crate::catalog::ensure_readable(h.store.as_ref(), None)?;
+        if h.store.store_generation() != impact_generation {
+            return Err(CliError::HistoryUnavailable(
+                "the catalog store switched to its in-memory fallback while the impact walk ran; \
+                 re-run once it is reachable"
+                    .into(),
+            ));
+        }
+    }
 
     if args.json {
         let out =
@@ -848,12 +865,13 @@ async fn run_diff(args: PlanArgs) -> CliResult<()> {
         &nodes,
         chrono::Utc::now(),
     );
-    let handle = crate::catalog::connect_from_spec(spec).await?;
+    let handle = crate::catalog::connect_for_read(spec).await?;
     let mut previous = handle
         .store
         .catalog_last_config_snapshot(&pipeline)
         .await
         .map_err(|e| CliError::Config(format!("catalog read failed: {e}")))?;
+    crate::catalog::ensure_readable(handle.store.as_ref(), Some(&spec.url))?;
     if let Some(id) = args.row.as_deref() {
         select_diff_row(previous.as_mut(), &mut current, id)?;
     }

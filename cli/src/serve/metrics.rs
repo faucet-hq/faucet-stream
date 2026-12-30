@@ -76,6 +76,18 @@ pub fn record_unparseable_values(table: &'static str, column: &'static str, n: u
     .increment(n);
 }
 
+/// Writers dropped from a catalog lineage edge to keep its body bounded
+/// (`reason`: `budget` | `oversize`, R231).
+pub fn record_edge_writers_evicted(reason: &'static str, n: u64) {
+    metrics::counter!("faucet_catalog_edge_writers_evicted_total", "reason" => reason).increment(n);
+}
+
+/// A catalog schema version was recorded (`kind`: `no_diff` when the new
+/// version's recomputed diff is empty, R553).
+pub fn record_catalog_schema_version(kind: &'static str) {
+    metrics::counter!("faucet_catalog_schema_versions_total", "kind" => kind).increment(1);
+}
+
 /// Count an idempotency-key replay hit.
 pub fn record_idempotency_hit() {
     metrics::counter!("faucet_serve_idempotency_hits_total").increment(1);

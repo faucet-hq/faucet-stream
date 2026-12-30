@@ -1,0 +1,14 @@
+# #1168 R310: or with an explicit acknowledgement, and NOTES say so.
+# expect: ttlSecondsAfterFinished: 600
+# expect: Note: job.ttlSecondsAfterFinished=600 deletes the finished Job
+job:
+  enabled: true
+  ttlSecondsAfterFinished: 600
+  acceptRerunAfterTtl: true
+pipelineConfig:
+  create: true
+  content: |
+    version: 1
+    pipeline:
+      source: { type: rest, config: { base_url: https://example.com, path: /items } }
+      sink: { type: stdout, config: {} }

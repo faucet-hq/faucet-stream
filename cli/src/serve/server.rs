@@ -1878,7 +1878,7 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     // Run-log retention + log shipping (#806): delivery-aware retention and
     // the OTLP shipper when `--otel-config` exports logs, time-based
     // retention otherwise.
-    let log_shipper = tokio::spawn(crate::serve::log_export::run_loop(
+    let mut log_shipper = tokio::spawn(crate::serve::log_export::run_loop(
         state.log_export().clone(),
         state.history(),
         shutdown.clone(),
@@ -2075,7 +2075,20 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     )
     .await;
     maintenance.abort();
-    log_shipper.abort();
+    // The shipper stops by its cancel token (the loop checks it between
+    // passes), so an in-flight pass completes its lease release; one stuck on
+    // a hung collector is aborted after the bound and `final_flush` releases
+    // whatever it held (#1168 R303).
+    shutdown.cancel();
+    if tokio::time::timeout(
+        crate::serve::log_export::SHIPPER_STOP_GRACE,
+        &mut log_shipper,
+    )
+    .await
+    .is_err()
+    {
+        log_shipper.abort();
+    }
     if let Some(worker) = callback_worker {
         worker.abort();
     }

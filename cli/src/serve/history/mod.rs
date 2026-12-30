@@ -2218,6 +2218,19 @@ pub trait RunHistory: Send + Sync {
         })
     }
 
+    /// [`catalog_lineage_report`](Self::catalog_lineage_report) with every
+    /// writer's column-lineage facet, which the external views strip: the read
+    /// impact analysis needs. The default is the report itself (a backend with
+    /// no per-writer facets has nothing to strip), so implementors outside the
+    /// memory and SQL backends keep compiling.
+    async fn catalog_lineage_full(
+        &self,
+        root: Option<&str>,
+        depth: u32,
+    ) -> Result<catalog::LineageReport, HistoryError> {
+        self.catalog_lineage_report(root, depth).await
+    }
+
     /// List catalogued datasets, filtered + keyset-paginated
     /// (`last_seen DESC, id DESC`). Default: empty.
     async fn catalog_list_datasets(

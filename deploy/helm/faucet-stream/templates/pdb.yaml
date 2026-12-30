@@ -6,8 +6,10 @@ metadata:
   labels:
     {{- include "faucet-stream.labels" . | nindent 4 }}
 spec:
-  {{- if .Values.serve.podDisruptionBudget.maxUnavailable }}
-  maxUnavailable: {{ .Values.serve.podDisruptionBudget.maxUnavailable }}
+  {{- /* #1168 R473: nil and "" are unset; a numeric 0 is a value that blocks every voluntary eviction. */}}
+  {{- $mu := .Values.serve.podDisruptionBudget.maxUnavailable }}
+  {{- if not (or (kindIs "invalid" $mu) (eq (toString $mu) "")) }}
+  maxUnavailable: {{ $mu }}
   {{- else }}
   minAvailable: {{ .Values.serve.podDisruptionBudget.minAvailable }}
   {{- end }}

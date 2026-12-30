@@ -1,0 +1,14 @@
+# #1168 R311: a chart-owned pipeline file is checksummed into the Job and
+# CronJob pod templates, so editing it renames the Job and re-runs it.
+# expect-count: 2 checksum/pipeline-config:
+job:
+  enabled: true
+cronjob:
+  enabled: true
+pipelineConfig:
+  create: true
+  content: |
+    version: 1
+    pipeline:
+      source: { type: rest, config: { base_url: https://example.com, path: /items } }
+      sink: { type: stdout, config: {} }

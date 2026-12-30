@@ -210,3 +210,100 @@ fn the_json_export_drops_the_policy_projection() {
     assert!(!out.contains("policy_projection"), "{out}");
     assert!(out.contains("\"r1\""), "{out}");
 }
+
+fn seeded(name: &str, row: &str, id: &str, age_secs: i64) -> RunRecord {
+    let mut r = record(id, RunStatus::Completed, 1, Some(1.0));
+    r.name = Some(name.to_string());
+    r.invocations[0].row_id = row.to_string();
+    r.submitted_at =
+        Utc.with_ymd_and_hms(2026, 7, 1, 12, 0, 0).unwrap() - chrono::Duration::seconds(age_secs);
+    r
+}
+
+async fn store_with(runs: Vec<RunRecord>) -> crate::serve::history::memory::MemoryHistory {
+    use crate::serve::history::RunHistory;
+    let store =
+        crate::serve::history::memory::MemoryHistory::new(std::time::Duration::from_secs(3600));
+    for r in runs {
+        store.upsert(&r).await.unwrap();
+    }
+    store
+}
+
+/// Two matching runs sit behind 450 newer runs of another row: paging finds
+/// both instead of stopping at the first over-fetched page (R191).
+#[tokio::test]
+async fn row_filter_pages_past_newer_runs_of_other_rows() {
+    let mut runs: Vec<RunRecord> = (0..450)
+        .map(|i| seeded("demo", "other", &format!("noise-{i}"), i))
+        .collect();
+    runs.push(seeded("demo", "eu", "old-1", 10_000));
+    runs.push(seeded("demo", "eu", "old-2", 10_001));
+    let store = store_with(runs).await;
+    let (found, scan) = collect_runs(&store, Some("demo"), Some("eu"), 5, vec![])
+        .await
+        .unwrap();
+    let ids: Vec<&str> = found.iter().map(|r| r.run_id.as_str()).collect();
+    assert_eq!(ids, vec!["old-1", "old-2"]);
+    assert!(scan.complete);
+    assert_eq!(scan.scanned, 452);
+}
+
+/// A bounded scan reports that older runs were not searched (R191).
+#[tokio::test]
+async fn a_bounded_scan_says_it_did_not_finish() {
+    let runs: Vec<RunRecord> = (0..450)
+        .map(|i| seeded("demo", "other", &format!("noise-{i}"), i))
+        .collect();
+    let store = store_with(runs).await;
+    let (found, scan) = collect_runs_bounded(&store, Some("demo"), Some("eu"), 5, vec![], 2)
+        .await
+        .unwrap();
+    assert!(found.is_empty());
+    assert!(!scan.complete);
+    assert_eq!(scan.scanned, 400);
+}
+
+/// The pipeline is the run's `pipeline` label, else its name (R192).
+#[tokio::test]
+async fn pipeline_identity_is_the_label_then_the_name() {
+    let mut by_label = seeded("a-display-name", "us", "by-label", 1);
+    by_label
+        .labels
+        .insert(crate::serve::runner::LABEL_PIPELINE.into(), "demo".into());
+    let by_name = seeded("demo", "us", "by-name", 2);
+    // Named like the pipeline, but labelled as another: not this pipeline's.
+    let mut other = seeded("demo", "us", "other-label", 3);
+    other.labels.insert(
+        crate::serve::runner::LABEL_PIPELINE.into(),
+        "elsewhere".into(),
+    );
+    let mut unnamed = seeded("x", "us", "unnamed", 4);
+    unnamed.name = None;
+    let store = store_with(vec![by_label, by_name, other, unnamed]).await;
+    let (found, _) = collect_runs(&store, Some("demo"), None, 10, vec![])
+        .await
+        .unwrap();
+    let mut ids: Vec<&str> = found.iter().map(|r| r.run_id.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, vec!["by-label", "by-name"]);
+    // An unnamed config keeps the no-filter behaviour.
+    let (all, _) = collect_runs(&store, None, None, 10, vec![]).await.unwrap();
+    assert_eq!(all.len(), 4);
+}
+
+/// A page that already fills the limit stops the scan with more runs left
+/// unsearched, and says so.
+#[tokio::test]
+async fn a_full_page_stops_the_scan_before_the_end() {
+    let runs: Vec<RunRecord> = (0..5)
+        .map(|i| seeded("demo", "us", &format!("run-{i}"), i))
+        .collect();
+    let store = store_with(runs).await;
+    let (found, scan) = collect_runs_bounded(&store, None, None, 2, vec![], 10)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 2);
+    assert!(!scan.complete, "older runs were not searched");
+    assert_eq!(scan.scanned, 2);
+}

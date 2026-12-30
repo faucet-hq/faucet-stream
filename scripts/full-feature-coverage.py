@@ -10,7 +10,10 @@ means "most". The umbrella `faucet-stream` crate's `full` gets the same check,
 minus `default` and the per-transform `transform-*` features, which are subsets
 of `transforms`. Each manifest's docs.rs `features` list must reach every
 feature except the native-heavy `DOCS_RS_EXCLUDED` ones (and aggregates that
-pull them in), so the docs.rs build stays inside its memory limit (#794).
+pull them in), so the docs.rs build stays inside its memory limit (#794). docs.rs
+also enables the crate's `default` feature unless the metadata sets
+`no-default-features = true`, so `default` counts as reached too: a manifest
+whose default graph reaches an excluded feature must set it (#1168 R208).
 The umbrella crate's `## Feature flags` table (its docs.rs landing page) must
 name every feature of its manifest except `default`.
 
@@ -82,6 +85,9 @@ def docs_rs_gaps(features, docs):
     reached = set()
     for name in docs.get("features", []):
         reached |= reachable(features, name)
+    if not docs.get("no-default-features"):
+        # docs.rs builds the default feature set unless told not to.
+        reached |= reachable(features, "default")
     tainted = {
         name for name in features if reachable(features, name) & DOCS_RS_EXCLUDED
     }
@@ -132,6 +138,8 @@ def main():
             failed = True
             print(f"{path}: [package.metadata.docs.rs] enables: {', '.join(docs_heavy)}")
             print("  These overran the docs.rs sandbox (#794); list features individually.")
+            if "default" in docs_heavy:
+                print("  `default` reaches them: set `no-default-features = true` in [package.metadata.docs.rs].")
         gaps = missing(features, exemptions)
         if gaps:
             failed = True

@@ -36,6 +36,33 @@ class FeatureTable(unittest.TestCase):
         self.assertEqual(ffc.undocumented(features, self.LIB), ["sink-gcs"])
 
 
+class DocsRsDefaultGraph(unittest.TestCase):
+    """#1168 R208: docs.rs also builds `default` unless told not to."""
+
+    FEATURES = {
+        "default": ["source", "serve"],
+        "source": ["source-kafka", "source-rest"],
+        "source-kafka": [],
+        "source-rest": [],
+        "serve": [],
+        "full": ["default"],
+    }
+
+    def test_a_default_that_reaches_an_excluded_feature_is_flagged(self):
+        missing, heavy = ffc.docs_rs_gaps(self.FEATURES, {"features": ["source-rest", "serve"]})
+        self.assertEqual(missing, [])
+        self.assertIn("default", heavy)
+        self.assertIn("source-kafka", heavy)
+
+    def test_no_default_features_makes_the_list_the_whole_build(self):
+        docs = {"features": ["source-rest", "serve"], "no-default-features": True}
+        self.assertEqual(ffc.docs_rs_gaps(self.FEATURES, docs), ([], []))
+
+    def test_a_clean_default_needs_no_switch(self):
+        features = {"default": ["source-rest"], "source-rest": [], "serve": [], "full": ["default"]}
+        self.assertEqual(ffc.docs_rs_gaps(features, {"features": ["serve"]}), ([], []))
+
+
 class Missing(unittest.TestCase):
     def test_a_feature_reached_through_an_aggregate_is_covered(self):
         features = {

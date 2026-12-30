@@ -315,6 +315,20 @@ pub struct UsageReport {
     pub currency_totals: Vec<CurrencyTotal>,
 }
 
+impl UsageReport {
+    /// Record the time window the listing was filtered by (R233): the report
+    /// echoes it so a heading or an API consumer never has to guess.
+    pub fn with_window(
+        mut self,
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+    ) -> Self {
+        self.since = since;
+        self.until = until;
+        self
+    }
+}
+
 /// The cost of the records priced in one currency.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CurrencyTotal {
@@ -719,5 +733,18 @@ mod tests {
             "deletes are free but still reported: {e:?}"
         );
         assert!(e.lines.iter().all(|l| l.amount == 0.0), "{e:?}");
+    }
+
+    #[test]
+    fn with_window_echoes_the_applied_window() {
+        let since: DateTime<Utc> = "2026-09-02T00:00:00Z".parse().unwrap();
+        let rep = aggregate(&[], GroupBy::Pipeline, "USD");
+        assert_eq!((rep.since, rep.until), (None, None));
+        let rep = rep.with_window(Some(since), None);
+        assert_eq!(rep.since, Some(since));
+        assert_eq!(rep.until, None);
+        let json = serde_json::to_value(&rep).unwrap();
+        assert_eq!(json["since"], "2026-09-02T00:00:00Z");
+        assert!(json.get("until").is_none());
     }
 }

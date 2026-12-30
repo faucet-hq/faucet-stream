@@ -57,20 +57,41 @@ would hold every replica on one node). Files a pipeline writes there stay on
 the pod that ran it and go with that pod. For a shared data dir set
 serve.persistence.accessModes=[ReadWriteMany] or serve.persistence.existingClaim.
 {{- end }}
-{{- if include "faucet-stream.serveSingleWithVolume" . }}
+{{- if include "faucet-stream.serveSingleNonCluster" . }}
 {{- if eq (include "faucet-stream.serveStrategy" . | fromYaml).type "Recreate" }}
 
-Upgrades: one replica with a volume, so the Deployment uses the Recreate
-strategy: the old pod stops before the new one starts (a short outage), and
-a run in flight at that moment is marked failed. For no downtime, use
-serve.history.backend=postgres without a volume, or run two replicas.
+Upgrades: one replica {{ if include "faucet-stream.serveDataClaim" . }}with a volume{{ else }}without --cluster{{ end }}, so the Deployment uses the Recreate
+strategy: the old pod stops before the new one starts (a gap with no pod, as long
+as its shutdown plus the new pod's startup), and a run in flight at that moment
+is marked failed. The alternative is two servers at once on one history, each
+with its own run records and idempotency keys. For no downtime, run two or
+more replicas with serve.cluster.enabled and a Postgres history.
 {{- else }}
 
-WARNING: serve.strategy overrides Recreate for a single replica with a volume.
-On a ReadWriteOnce disk an upgrade can hang (the new pod cannot attach the
-volume while the old pod holds it), and two servers briefly share one SQLite
-history file.
+WARNING: serve.strategy overrides Recreate for a single replica without --cluster.
+During an upgrade two servers briefly run on one history{{ if include "faucet-stream.serveDataClaim" . }}, and on a
+ReadWriteOnce disk the new pod may hang (it cannot attach the volume while the
+old pod holds it) or share the SQLite history file{{ end }}.
 {{- end }}
+{{- end }}
+{{- if and (eq (include "faucet-stream.historyBackend" $) "sqlite") .Values.serve.history.url (not (include "faucet-stream.historyOnMount" .)) }}
+
+WARNING: serve.history.url names a SQLite file outside serve.persistence.mountPath
+({{ .Values.serve.persistence.mountPath }}), so the run history sits on ephemeral storage and is lost
+when the pod is replaced. Put it under the data volume.
+{{- end }}
+{{- if and .Values.pipelineConfig.existingConfigMap (kindIs "invalid" .Values.pipelineConfig.serveDefault) }}
+
+Note: pipelineConfig.existingConfigMap is mounted but not passed to serve as
+--default-config. Set pipelineConfig.serveDefault=true to do that (the ConfigMap
+must then hold the key {{ .Values.pipelineConfig.fileName }}), or false to silence this note.
+{{- end }}
+{{- if not .Values.serve.tenants.enabled }}
+
+Note: serve.tenants.enabled=false does not switch tenant management off. The
+setting only supplies the tenant vault key and its checks; the tenant routes are
+part of the image's full feature set and are governed by RBAC (TenantAdmin is
+admin only). To confine access use serve.auth roles.
 {{- end }}
 {{- if .Values.serve.ui.enabled }}
 
@@ -96,7 +117,7 @@ serve.persistence) or postgres to keep them.
 {{- end }}
 {{- if .Values.serve.feeds.listen.enabled }}
 
-Feed ingest has its own listener: Service {{ include "faucet-stream.fullname" . }}-feeds, port {{ .Values.serve.feeds.listen.service.port }}.
+Feed ingest has its own listener: Service {{ include "faucet-stream.childName" (dict "root" . "suffix" "feeds" "max" 63) }}, port {{ .Values.serve.feeds.listen.service.port }}.
 Senders POST to /v1/feeds/<name>/events there with a feed token or a
 signature; the control API's port serves no ingest route.
 {{- end }}
@@ -112,12 +133,29 @@ start_at: beginning re-fires for objects it already loaded).
 ── Scheduled pipeline (CronJob) ───────────────────────────────────────
 Schedule: {{ .Values.cronjob.schedule }}{{ with .Values.cronjob.timeZone }} ({{ . }}){{ end }}
 Trigger one now:
-  kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ include "faucet-stream.fullname" . }}-cron manual-$(date +%s)
+  kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ include "faucet-stream.childName" (dict "root" . "suffix" "cron" "max" 52) }} manual-$(date +%s)
+{{- if .Values.pipelineConfig.existingConfigMap }}
+
+Note: the chart cannot read pipelineConfig.existingConfigMap. When you edit it,
+change cronjob.podAnnotations (for example a checksum of your own) so the pods
+run with the new content.
+{{- end }}
 {{- end }}
 
 {{ if .Values.job.enabled -}}
 ── One-shot pipeline (Job) ────────────────────────────────────────────
   kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/component=run -f
+{{- if and (not (kindIs "invalid" .Values.job.ttlSecondsAfterFinished)) (ne (toString .Values.job.ttlSecondsAfterFinished) "") .Values.job.acceptRerunAfterTtl (not .Values.job.helmHook) }}
+
+Note: job.ttlSecondsAfterFinished={{ .Values.job.ttlSecondsAfterFinished }} deletes the finished Job, so the next helm
+upgrade after that creates it again and runs the pipeline again.
+{{- end }}
+{{- if .Values.pipelineConfig.existingConfigMap }}
+
+Note: the chart cannot read pipelineConfig.existingConfigMap. When you edit it,
+change job.podAnnotations (for example a checksum of your own) so the pods
+run with the new content.
+{{- end }}
 {{- end }}
 
 Docs: https://faucet-hq.github.io/faucet-stream/  •  chart README: deploy/helm/faucet-stream/README.md

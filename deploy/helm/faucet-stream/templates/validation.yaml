@@ -44,15 +44,38 @@
 {{- end -}}
 {{- /* #1168 R407: a stop waits for its drain, the cooperative flush (30 s), the
        inline rollback / verify / replay operations, the terminal writes the
-       history refused (15 s) and the log persist and ship (20 s), plus 5 s:
-       grace + inline + 70 (60 + 30 + 70 = 160 by default). A shorter period
+       history refused (15 s), the log persist and ship (20 s) and the stop of the
+       log shipper with the release of its delivery leases (8 s), plus 5 s:
+       grace + inline + 78 (60 + 30 + 78 = 168 by default). A shorter period
        kills the pod mid-rollback. The grace flags come from the chart values
        or serve.extraArgs. */ -}}
 {{- $grace := int (include "faucet-stream.graceArg" (list "--shutdown-grace-secs" .Values.serve.shutdownGraceSecs 60 .Values.serve.extraArgs)) -}}
 {{- $inline := int (include "faucet-stream.graceArg" (list "--shutdown-inline-grace-secs" .Values.serve.shutdownInlineGraceSecs 30 .Values.serve.extraArgs)) -}}
-{{- $floor := add $grace $inline 70 -}}
+{{- $floor := add $grace $inline 78 -}}
 {{- if and .Values.serve.enabled (lt (int .Values.serve.terminationGracePeriodSeconds) $floor) -}}
-{{- fail (printf "serve.terminationGracePeriodSeconds is %v but a stop can take %d s: %d s run drain (--shutdown-grace-secs) + 30 s flush of cancelled runs + %d s rollback / verify / replay operations (--shutdown-inline-grace-secs) + 15 s terminal writes + 20 s log persist and ship + 5 s margin. Raise it to at least %d, or lower the grace flags (serve.shutdownGraceSecs / serve.shutdownInlineGraceSecs)." .Values.serve.terminationGracePeriodSeconds $floor $grace $inline $floor) -}}
+{{- fail (printf "serve.terminationGracePeriodSeconds is %v but a stop can take %d s: %d s run drain (--shutdown-grace-secs) + 30 s flush of cancelled runs + %d s rollback / verify / replay operations (--shutdown-inline-grace-secs) + 15 s terminal writes + 20 s log persist and ship + 8 s log shipper stop and lease release + 5 s margin. Raise it to at least %d, or lower the grace flags (serve.shutdownGraceSecs / serve.shutdownInlineGraceSecs)." .Values.serve.terminationGracePeriodSeconds $floor $grace $inline $floor) -}}
+{{- end -}}
+{{- /* #1168 R134: the startup probe must outlast the server's own startup. An
+       explicit failureThreshold is checked against the inline-content budget; an
+       external templatesSync file cannot be read, so it is not checked. */ -}}
+{{- with .Values.serve.startupProbe -}}
+{{- if and $.Values.serve.enabled .failureThreshold -}}
+{{- $period := int (default 10 .periodSeconds) -}}
+{{- $budget := int (include "faucet-stream.startupBudgetSecs" $) -}}
+{{- if and (not (or $.Values.serve.templatesSync.existingConfigMap $.Values.serve.templatesSync.existingSecret)) (lt (mul (int .failureThreshold) $period) $budget) -}}
+{{- fail (printf "serve.startupProbe.failureThreshold is %v with periodSeconds %d, which allows %d s, but the server can spend up to %d s before its listener opens (300 s history connect and migrations + 120 s per serve.templatesSync origin + 60 s margin). Raise it to at least %d, or leave it null to have the chart compute it." .failureThreshold $period (mul (int .failureThreshold) $period) $budget (div (add $budget (sub $period 1)) $period)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* #1168 R310: a TTL deletes the finished Job; the next helm upgrade then finds
+       no such object and creates it again, running the pipeline again. */ -}}
+{{- $ttl := .Values.job.ttlSecondsAfterFinished -}}
+{{- if and .Values.job.enabled (not (or (kindIs "invalid" $ttl) (eq (toString $ttl) ""))) (not .Values.job.helmHook) (not .Values.job.acceptRerunAfterTtl) -}}
+{{- fail "job.ttlSecondsAfterFinished deletes the finished Job, and the next helm upgrade creates it again and runs the pipeline again (append sinks duplicate rows). Remove the TTL, set job.helmHook, or set job.acceptRerunAfterTtl=true." -}}
+{{- end -}}
+{{- /* #1168 R314: the flag would stop the server at rollout if the file is missing. */ -}}
+{{- if and (eq (toString .Values.pipelineConfig.serveDefault) "true") (not .Values.pipelineConfig.create) (not .Values.pipelineConfig.existingConfigMap) -}}
+{{- fail "pipelineConfig.serveDefault=true needs pipelineConfig.create=true or pipelineConfig.existingConfigMap: there is no pipeline file to pass as --default-config." -}}
 {{- end -}}
 {{- if and .Values.serve.enabled (lt (int .Values.serve.localOutputs.retentionDays) 0) -}}
 {{- fail (printf "serve.localOutputs.retentionDays must be 0 (never expire) or a positive number of days (got %v)." .Values.serve.localOutputs.retentionDays) -}}
@@ -107,7 +130,7 @@
 {{- end -}}
 {{- if .Values.serve.tenants.enabled -}}
 {{- if not (include "faucet-stream.durableHistory" .) -}}
-{{- fail "serve.tenants.enabled=true requires a persistent history backend: tenants, their sealed connections and state ledgers live in the run history, so with memory (or sqlite on an emptyDir) every restart deletes them. Set serve.history.backend to postgres, or sqlite with serve.persistence.enabled (or serve.persistence.existingClaim)." -}}
+{{- fail "serve.tenants.enabled=true requires a persistent history backend: tenants, their sealed connections and state ledgers live in the run history, so with memory (or sqlite on an emptyDir) every restart deletes them. Set serve.history.backend to postgres, or sqlite with serve.persistence.enabled (or serve.persistence.existingClaim). A sqlite serve.history.url must name a file under serve.persistence.mountPath (the data volume): a file elsewhere sits on ephemeral storage." -}}
 {{- end -}}
 {{- if not (and .Values.serve.tenants.vaultKey.existingSecret .Values.serve.tenants.vaultKey.existingSecretKey) -}}
 {{- fail "serve.tenants.enabled=true requires serve.tenants.vaultKey.existingSecret (and existingSecretKey): the server refuses to store or open tenant connections without a vault key. Create one with: kubectl create secret generic faucet-vault --from-literal=FAUCET_VAULT_KEY=$(openssl rand -base64 48)" -}}
@@ -130,9 +153,10 @@
        (serve/feeds/stores.rs `check_config`, serve/config.rs `FeedSettings`). */ -}}
 {{- $feeds := .Values.serve.feeds -}}
 {{- if and $feeds.enabled (not (include "faucet-stream.durableHistory" .)) -}}
-{{- fail "serve.feeds.enabled=true requires a run history that survives a restart: feed definitions live in the run history and the default feed store (feeds.db) sits beside it, so with memory the server refuses to start with a feeds file, and with sqlite on an emptyDir every restart loses the events senders were told are stored. Set serve.history.backend to postgres, or keep sqlite with serve.persistence.enabled (or serve.persistence.existingClaim)." -}}
+{{- fail "serve.feeds.enabled=true requires a run history that survives a restart: feed definitions live in the run history and the default feed store (feeds.db) sits beside it, so with memory the server refuses to start with a feeds file, and with sqlite on an emptyDir every restart loses the events senders were told are stored. Set serve.history.backend to postgres, or keep sqlite with serve.persistence.enabled (or serve.persistence.existingClaim), with any sqlite serve.history.url under serve.persistence.mountPath." -}}
 {{- end -}}
 {{- $storeNames := dict -}}
+{{- $storeEnvs := dict -}}
 {{- range $i, $s := $feeds.stores -}}
 {{- if not (and (kindIs "map" $s) $s.name) -}}
 {{- fail (printf "serve.feeds.stores[%d] needs a name." $i) -}}
@@ -147,6 +171,13 @@
 {{- fail (printf "serve.feeds.stores: store %q is defined twice." (toString $s.name)) -}}
 {{- end -}}
 {{- $_ := set $storeNames (toString $s.name) true -}}
+{{- /* #1168 R316: the Secret variable is derived from the name, so two names that
+       differ only by `-` / `_` would read one variable. */ -}}
+{{- $envName := include "faucet-stream.feedStoreEnv" $s.name -}}
+{{- if hasKey $storeEnvs $envName -}}
+{{- fail (printf "serve.feeds.stores: %q and %q both read the variable %s (a store's variable is FAUCET_FEED_STORE_<NAME> with `-` turned into `_`); rename one." (index $storeEnvs $envName) (toString $s.name) $envName) -}}
+{{- end -}}
+{{- $_ := set $storeEnvs $envName (toString $s.name) -}}
 {{- if and $s.url $s.existingSecret -}}
 {{- fail (printf "serve.feeds.stores[%d] (%s): set url or existingSecret, not both." $i $s.name) -}}
 {{- end -}}
@@ -161,6 +192,10 @@
 {{- end -}}
 {{- if and $s.url (or $.Values.serve.cluster.enabled $multi) -}}
 {{- fail (printf "serve.feeds.stores[%d] (%s) is a SQLite file, which only one server may use; with serve.cluster.enabled or several replicas a feed store must be PostgreSQL (existingSecret holding a postgres:// URL)." $i $s.name) -}}
+{{- end -}}
+{{- /* #1168 R313: a feed store file must sit on the data volume, or the events senders were told are stored go with the pod. */ -}}
+{{- if and $feeds.enabled $s.url (or (not (include "faucet-stream.sqliteOnMount" (dict "url" $s.url "mountPath" $.Values.serve.persistence.mountPath))) (not (include "faucet-stream.serveDataClaim" $))) -}}
+{{- fail (printf "serve.feeds.stores[%d] (%s): the SQLite file %q must be under the data volume %s, backed by serve.persistence.enabled or serve.persistence.existingClaim; anywhere else it sits on ephemeral storage and its events are lost when the pod is replaced." $i $s.name (toString $s.url) $.Values.serve.persistence.mountPath) -}}
 {{- end -}}
 {{- end -}}
 {{- range list (list "maxRequestBytes" $feeds.maxRequestBytes) (list "requestTimeoutSecs" $feeds.requestTimeoutSecs) (list "maxConcurrentRequests" $feeds.maxConcurrentRequests) -}}
@@ -184,8 +219,8 @@
 {{- fail "serve.connectProviders.enabled=true requires serve.tenants.enabled=true: a hosted OAuth connect stores the grant as a tenant connection sealed with the vault key." -}}
 {{- end -}}
 {{- range .Values.serve.approvals.require -}}
-{{- if not (has . (list "run" "template_register" "template-register" "template_launch" "template-launch" "schedule" "feed")) -}}
-{{- fail (printf "serve.approvals.require: unknown change kind %q (expected run, template_register, template_launch, schedule or feed)." .) -}}
+{{- if not (has . (list "run" "template_register" "template-register" "template_launch" "template-launch" "template_delete" "template-delete" "template_deprecate" "template-deprecate" "schedule" "feed")) -}}
+{{- fail (printf "serve.approvals.require: unknown change kind %q (expected run, template_register, template_launch, template_delete, template_deprecate, schedule or feed)." .) -}}
 {{- end -}}
 {{- if and $.Values.serve.templatesSync.enabled (hasPrefix "template" .) -}}
 {{- fail (printf "serve.approvals.require=%s cannot be combined with serve.templatesSync.enabled: template sync registers and launches templates on its own schedule, which would bypass the approval (faucet serve refuses to start). Drop one of the two." .) -}}

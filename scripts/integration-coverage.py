@@ -77,7 +77,9 @@ def test_module_lines(source: str) -> set[int]:
     while i < len(lines):
         if TEST_ATTR.match(lines[i]):
             j = i + 1
-            while j < len(lines) and not lines[j].strip():
+            while j < len(lines) and (
+                not lines[j].strip() or re.match(r"^\s*#\[", lines[j])
+            ):
                 j += 1
             if j < len(lines) and re.match(r"^\s*(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{", lines[j]):
                 end = _block_end(lines, j)
@@ -178,7 +180,11 @@ def evaluate(
         lines = set(lines) - test_lines(rel)
         itable = _lookup(integration, rel) or {}
         utable = _lookup(unit, rel) if unit is not None else None
-        known = itable if itable else (utable or {})
+        # A line is executable when either report instruments it; only the
+        # integration report decides whether it was hit. Taking the unit map
+        # only for a file with no integration record dropped unit-only changed
+        # lines from the denominator and raised the ratio (#1168 R183).
+        known = {**(utable or {}), **itable}
         instrumented = sorted(ln for ln in lines if ln in known)
         if not instrumented:
             continue

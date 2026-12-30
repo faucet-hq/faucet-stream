@@ -1560,38 +1560,13 @@ pub async fn run_topology(
             );
         }
     }
-    // Lineage START, one per sink node — a topology's analogue of an invocation.
-    // Built before the run so a crash still leaves a START on record.
+    // The lineage emitter is built before the run; the START events go out once
+    // the run is admitted (below), so a refused run leaves no START.
     #[cfg(feature = "lineage")]
     let lineage = crate::lineage_glue::build_emitter(cfg.lineage.as_ref())
         .map_err(|e| CliError::Config(format!("lineage: {e}")))?;
     #[cfg(feature = "lineage")]
     let reaching_for_lineage = reaching_sources(cfg);
-    #[cfg(feature = "lineage")]
-    if !run.is_preview()
-        && let (Some(em), Some(lc)) = (lineage.as_ref(), cfg.lineage.as_ref())
-    {
-        for (node_id, _) in cfg
-            .pipeline
-            .nodes
-            .iter()
-            .filter(|(_, n)| matches!(n, NodeSpec::Sink { .. }))
-        {
-            if let Some(ctx) = lineage_ctx(
-                cfg,
-                &pipeline_name,
-                &run_id,
-                node_id,
-                &identities,
-                &reaching_for_lineage,
-                lc,
-                0,
-                None,
-            ) {
-                em.emit(faucet_lineage::EventType::Start, &ctx).await;
-            }
-        }
-    }
 
     let state_store = opts.state_store.clone();
     // Run lease + run-outcome marker per sink node (#732 / #735), like a
@@ -1649,6 +1624,46 @@ pub async fn run_topology(
             markers.push((id, base, m));
         }
     }
+    // Lineage START, one per sink node — a topology's analogue of an invocation —
+    // and a liveness heartbeat when `emit_on.running` is set. Emitted only once
+    // the run holds its lease: a run a lease refused is not a run (#1168 R306).
+    // START and the terminal event share one nominal start (R307).
+    #[cfg(feature = "lineage")]
+    let lineage_started_at = chrono::Utc::now();
+    #[cfg(feature = "lineage")]
+    let mut lineage_heartbeats: Vec<faucet_lineage::HeartbeatGuard> = Vec::new();
+    #[cfg(feature = "lineage")]
+    if !run.is_preview()
+        && let (Some(em), Some(lc)) = (lineage.as_ref(), cfg.lineage.as_ref())
+    {
+        for (node_id, _) in cfg
+            .pipeline
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n, NodeSpec::Sink { .. }))
+        {
+            if let Some(ctx) = lineage_ctx(
+                cfg,
+                &pipeline_name,
+                &run_id,
+                node_id,
+                &identities,
+                &reaching_for_lineage,
+                lc,
+                0,
+                None,
+            ) {
+                let ctx = lineage_stamped(ctx, lineage_started_at, None);
+                em.emit(faucet_lineage::EventType::Start, &ctx).await;
+                // A topology has no live per-node record counter, so the beat
+                // proves liveness and carries no statistics.
+                if lc.emit_on.running {
+                    lineage_heartbeats
+                        .push(em.spawn_heartbeat_liveness(lc.heartbeat_interval, ctx));
+                }
+            }
+        }
+    }
     let started = std::time::Instant::now();
     // A sink node that loses its lease stops the graph (#862 M-012).
     let lease_watches: Vec<_> = markers
@@ -1671,6 +1686,8 @@ pub async fn run_topology(
     .await;
     budgets.unpad(&mut reported);
     drop(lease_watches);
+    #[cfg(feature = "lineage")]
+    drop(lineage_heartbeats);
     let cancelled = run.cancel.as_ref().is_some_and(|c| c.is_cancelled());
 
     // Post-run verdicts that fail a sink node after it wrote: a run budget's
@@ -1740,6 +1757,7 @@ pub async fn run_topology(
                 records,
                 None,
             ) {
+                let ctx = lineage_stamped(ctx, lineage_started_at, Some(chrono::Utc::now()));
                 em.emit(faucet_lineage::EventType::Abort, &ctx).await;
             }
         }
@@ -1763,6 +1781,8 @@ pub async fn run_topology(
                 run_id: &run_id,
                 #[cfg(feature = "lineage")]
                 lineage: lineage.as_ref(),
+                #[cfg(feature = "lineage")]
+                lineage_started_at,
             },
         )
         .await
@@ -1971,6 +1991,20 @@ fn lineage_ctx(
     })
 }
 
+/// `ctx` with the run's nominal start (the one its START carried) and, for an
+/// ABORT or terminal event, its finish time (#1168 R307). `lineage_ctx` stamps
+/// "now" on every call, which would move a terminal event's nominal start.
+#[cfg(feature = "lineage")]
+fn lineage_stamped(
+    mut ctx: faucet_lineage::RunLifecycle,
+    started_at: DateTime<chrono::Utc>,
+    finished_at: Option<DateTime<chrono::Utc>>,
+) -> faucet_lineage::RunLifecycle {
+    ctx.started_at = started_at;
+    ctx.finished_at = finished_at;
+    ctx
+}
+
 /// The connector kind(s) feeding a sink node, for its `_faucet_source` metadata
 /// column: the one kind, or every distinct kind joined with `+` when a merge or
 /// join feeds it.
@@ -2044,6 +2078,9 @@ struct PostRun<'a> {
     run_id: &'a str,
     #[cfg(feature = "lineage")]
     lineage: Option<&'a std::sync::Arc<faucet_lineage::LineageEmitter>>,
+    /// The nominal start the run's START events carried.
+    #[cfg(feature = "lineage")]
+    lineage_started_at: DateTime<chrono::Utc>,
 }
 
 /// Returns the `(sink node id, message)` of every node a
@@ -2060,6 +2097,8 @@ async fn post_run_observability(cfg: &PipelineConfig, ctx: PostRun<'_>) -> Vec<(
         run_id,
         #[cfg(feature = "lineage")]
         lineage,
+        #[cfg(feature = "lineage")]
+        lineage_started_at,
     } = ctx;
     // Only the catalog / lineage passes below read these; a build without
     // them still receives the full context.
@@ -2210,9 +2249,16 @@ async fn post_run_observability(cfg: &PipelineConfig, ctx: PostRun<'_>) -> Vec<(
         let _ = &profile_outcome;
 
         // ── OpenLineage terminal event (#459) ────────────────────────────────
+        // A node failed by `profiling.on_drift: fail` is a failed run here too,
+        // as it is for notifications and the catalog (#1168 R168).
         #[cfg(feature = "lineage")]
-        if let (Some(em), Some(lc)) = (lineage, cfg.lineage.as_ref())
-            && let Some(ctx) = lineage_ctx(
+        if let (Some(em), Some(lc)) = (lineage, cfg.lineage.as_ref()) {
+            let profile_failure = profile_failures
+                .iter()
+                .find(|(id, _)| id == row)
+                .map(|(_, m)| m.clone());
+            let error = node.error.clone().or(profile_failure);
+            if let Some(ctx) = lineage_ctx(
                 cfg,
                 pipeline_name,
                 run_id,
@@ -2221,14 +2267,16 @@ async fn post_run_observability(cfg: &PipelineConfig, ctx: PostRun<'_>) -> Vec<(
                 reaching,
                 lc,
                 node.records as u64,
-                node.error.clone(),
-            )
-        {
-            let ev = match node.error {
-                None => faucet_lineage::EventType::Complete,
-                Some(_) => faucet_lineage::EventType::Fail,
-            };
-            em.emit(ev, &ctx).await;
+                error.clone(),
+            ) {
+                let ctx = lineage_stamped(ctx, lineage_started_at, Some(chrono::Utc::now()));
+                let ev = if error.is_none() {
+                    faucet_lineage::EventType::Complete
+                } else {
+                    faucet_lineage::EventType::Fail
+                };
+                em.emit(ev, &ctx).await;
+            }
         }
 
         // ── Data Movement Catalog (#279 / #459) ──────────────────────────────
@@ -2795,6 +2843,46 @@ pipeline:
         assert_eq!(ctx.output.name, "file:///tmp/o.jsonl");
         assert_eq!(ctx.records, 7);
         assert!(ctx.column_lineage.is_none());
+    }
+
+    /// R307: the stamped context carries the run's nominal start and finish.
+    #[cfg(feature = "lineage")]
+    #[test]
+    fn lineage_stamped_carries_the_nominal_start_and_finish() {
+        let (identities, reaching) = {
+            let mut identities = NodeIdentities::new();
+            identities.insert(
+                "s".into(),
+                NodeIdentity {
+                    kind: "csv".into(),
+                    dataset_uri: "file:///in.csv".into(),
+                    config: Value::Null,
+                },
+            );
+            identities.insert(
+                "w".into(),
+                NodeIdentity {
+                    kind: "jsonl".into(),
+                    dataset_uri: "file:///out.jsonl".into(),
+                    config: Value::Null,
+                },
+            );
+            let mut reaching = std::collections::HashMap::new();
+            reaching.insert("w".to_string(), vec!["s".to_string()]);
+            (identities, reaching)
+        };
+        let c = cfg(LINEAR);
+        let lc = lineage_cfg();
+        let ctx = lineage_ctx(&c, "p", "run-1", "w", &identities, &reaching, &lc, 3, None)
+            .expect("context");
+        let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .to_utc();
+        let end = start + chrono::Duration::seconds(7);
+        let stamped = lineage_stamped(ctx, start, Some(end));
+        assert_eq!(stamped.started_at, start);
+        assert_eq!(stamped.finished_at, Some(end));
+        assert_eq!(stamped.records, 3, "everything else is untouched");
     }
 
     /// An input whose identity was never recorded is dropped, not rendered as an

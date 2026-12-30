@@ -521,12 +521,56 @@ mod sdk {
         TRACE_SLOT.set(Box::new(slot)).is_ok()
     }
 
+    /// Whether the slot holds a layer (a trace layer, or the counter alone).
+    static SLOT_FILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     /// Hand `layer` to the registered slot; gives it back when there is none
     /// or the slot refused it.
     pub(crate) fn fill_trace_slot(layer: TraceLayer) -> Result<(), TraceLayer> {
         match TRACE_SLOT.get() {
-            Some(slot) => slot(layer),
+            Some(slot) => {
+                let res = slot(layer);
+                if res.is_ok() {
+                    SLOT_FILLED.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                res
+            }
             None => Err(layer),
+        }
+    }
+
+    /// Put the OTLP export-error counter alone in `fill` (a metrics-only
+    /// configuration has no trace layer to carry it), once: `false` when
+    /// `filled` already says the slot holds a layer or `fill` refuses.
+    pub(crate) fn install_counter_with(
+        fill: impl FnOnce(TraceLayer) -> Result<(), TraceLayer>,
+        filled: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        if filled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        if fill(Box::new(super::layer::OtelErrorCountLayer)).is_ok() {
+            true
+        } else {
+            filled.store(false, Ordering::SeqCst);
+            false
+        }
+    }
+
+    /// Install the export-error counter into the trace-layer slot when a
+    /// metrics-only (or logs-only) OTLP configuration has no trace layer, so
+    /// `faucet_otel_export_failures_total{signal="metrics"}` still moves on
+    /// export errors. Returns `false` when there is no slot (a host that owns
+    /// its subscriber installs `OtelErrorCountLayer` itself) or the slot
+    /// already holds a layer: a real trace layer already contains the counter.
+    pub fn install_export_error_counter() -> bool {
+        match TRACE_SLOT.get() {
+            Some(slot) => install_counter_with(slot, &SLOT_FILLED),
+            None => false,
         }
     }
 
@@ -545,7 +589,8 @@ mod sdk {
 #[cfg(feature = "otel")]
 pub use sdk::{
     OtelError, OtelGuard, OtelRecorder, TraceLayer, build_meter_provider, build_trace_provider,
-    install_propagator, register_trace_layer_slot, set_guard, shutdown_otel,
+    install_export_error_counter, install_propagator, register_trace_layer_slot, set_guard,
+    shutdown_otel,
 };
 #[cfg(feature = "otel")]
 pub(crate) use sdk::{fill_trace_slot, keep_meter_provider, tracer_installed};
@@ -694,6 +739,70 @@ mod tests {
             found,
             "OtelErrorCountLayer must increment faucet_otel_export_failures_total{{signal=metrics}}"
         );
+    }
+
+    /// R304: a metrics-only configuration puts the counter alone in the slot,
+    /// once; an export error then reaches the counter.
+    #[cfg(feature = "otel")]
+    #[test]
+    fn the_counter_alone_fills_an_empty_slot_once() {
+        use crate::observability::decorator::source_tests::{LOCK, snapshotter};
+        use metrics_util::debugging::DebugValue;
+        use std::sync::atomic::AtomicBool;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = snapshotter();
+        let filled = AtomicBool::new(false);
+        let held = std::sync::Mutex::new(None);
+        assert!(sdk::install_counter_with(
+            |l| {
+                *held.lock().unwrap() = Some(l);
+                Ok(())
+            },
+            &filled
+        ));
+        assert!(
+            !sdk::install_counter_with(Err, &filled),
+            "a filled slot is left alone"
+        );
+        let layer = held
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the slot got the counter");
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(
+                target: "opentelemetry_sdk::metrics::periodic_reader",
+                "simulated export failure"
+            );
+        });
+        let found = snap.snapshot().into_vec().into_iter().any(
+            |(key, _u, _d, v): (metrics_util::CompositeKey, _, _, _)| {
+                key.key().name() == "faucet_otel_export_failures_total"
+                    && key
+                        .key()
+                        .labels()
+                        .any(|l: &metrics::Label| l.key() == "signal" && l.value() == "metrics")
+                    && matches!(v, DebugValue::Counter(c) if c >= 1)
+            },
+        );
+        assert!(
+            found,
+            "the counter-only layer counts a metrics export error"
+        );
+    }
+
+    /// A refused fill leaves the slot free for a later attempt.
+    #[cfg(feature = "otel")]
+    #[test]
+    fn a_refused_fill_leaves_the_slot_available() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let filled = AtomicBool::new(false);
+        assert!(!sdk::install_counter_with(Err, &filled));
+        assert!(!filled.load(Ordering::SeqCst));
+        assert!(sdk::install_counter_with(|_| Ok(()), &filled));
     }
 
     #[cfg(feature = "otel")]

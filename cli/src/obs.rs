@@ -164,6 +164,34 @@ impl Drop for FlushOnExit {
 #[allow(unsafe_code)] // tests set process environment variables
 mod tests {
     use super::*;
+
+    /// #1168 R305: a command that installs observability must hold a
+    /// `flush_on_exit` guard, or an error return skips the OTLP flush.
+    #[test]
+    fn every_command_that_installs_observability_holds_a_flush_guard() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            if src.contains("obs::install(") || src.contains("obs::install_for(") {
+                checked += 1;
+                assert!(
+                    src.contains("obs::flush_on_exit()"),
+                    "{} installs observability without `obs::flush_on_exit()`",
+                    path.display()
+                );
+            }
+        }
+        assert!(
+            checked >= 7,
+            "found only {checked} commands installing observability"
+        );
+    }
+
     use std::sync::Mutex;
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 

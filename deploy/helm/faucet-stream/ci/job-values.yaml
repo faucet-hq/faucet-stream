@@ -1,3 +1,5 @@
+# expect-not: ttlSecondsAfterFinished
+# expect-not: workingDir:
 # #903: the Job's name carries a hash of its pod template, so an upgrade that
 # changes the Job replaces it instead of patching an immutable template.
 # expect: name: t-faucet-stream-run-

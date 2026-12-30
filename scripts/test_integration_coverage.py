@@ -89,6 +89,16 @@ class TestModuleLinesTests(unittest.TestCase):
         ])
         self.assertEqual(ic.test_module_lines(src), {5, 6, 7, 8, 9, 11, 12, 13})
 
+    def test_attributes_after_cfg_test_do_not_hide_the_module(self):
+        src = "\n".join([
+            "#[cfg(test)]",                       # 1
+            "#[allow(clippy::disallowed_methods)] // reason",  # 2
+            "mod tests {",                        # 3
+            "    fn t() {}",                      # 4
+            "}",                                  # 5
+        ])
+        self.assertEqual(ic.test_module_lines(src), {1, 2, 3, 4, 5})
+
     def test_cfg_test_on_a_function_is_not_a_module(self):
         self.assertEqual(ic.test_module_lines("#[cfg(test)]\nfn helper() {}\n"), set())
 
@@ -167,6 +177,17 @@ class EvaluateTests(unittest.TestCase):
         changed = {"crates/source/y/src/stream.rs": {3, 4}}
         rows = ic.evaluate(changed, {}, {"crates/source/y/src/stream.rs": {3: 1, 4: 1}})
         self.assertEqual((rows[0]["changed"], rows[0]["integration"]), (2, 0))
+
+    def test_unit_only_executable_lines_stay_in_the_denominator(self):
+        # Line 10 is in the integration report, line 20 only in the unit report.
+        changed = {"crates/sink/x/src/sink.rs": {10, 20}}
+        integ = {"crates/sink/x/src/sink.rs": {10: 4}}
+        unit = {"crates/sink/x/src/sink.rs": {10: 1, 20: 1}}
+        rows = ic.evaluate(changed, integ, unit)
+        self.assertEqual((rows[0]["changed"], rows[0]["integration"]), (2, 1))
+        self.assertEqual(rows[0]["missed"], [20])
+        passed, pct, _ = ic.verdict(rows, 60.0)
+        self.assertEqual((passed, pct), (False, 50.0))
 
     def test_uninstrumented_changes_produce_no_row(self):
         self.assertEqual(ic.evaluate({"crates/sink/x/src/sink.rs": {1}}, {}, None), [])

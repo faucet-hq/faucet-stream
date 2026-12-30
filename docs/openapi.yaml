@@ -5017,6 +5017,19 @@ components:
                     contact: { type: string, nullable: true }
                     severity: { type: string, enum: [none, additive, unknown, breaking] }
                     columns: { type: array, items: { type: string } }
+              writers:
+                type: array
+                description: >
+                  Every writer whose edge into this dataset carried an affected column (or is
+                  opaque), with its own contract check. `pipeline` / `row` above are the first.
+                items:
+                  type: object
+                  properties:
+                    pipeline: { type: string }
+                    row: { type: string }
+                    columns: { type: array, items: { type: object } }
+                    opaque: { type: boolean }
+                    contract: { type: object, nullable: true }
         owners: { type: array, items: { type: string }, description: Every owner of an affected dataset. }
         notes: { type: array, items: { type: string } }
       example:
@@ -5076,6 +5089,37 @@ components:
         runs: { type: integer }
         last_records: { type: integer }
         column_lineage: { type: object, nullable: true, description: "Column-lineage facet from the most recent run ({fields: {out: [in, …]}})." }
+        writers:
+          type: array
+          description: >
+            Every `(pipeline, row)` that traversed this edge, bounded to 256 KiB of
+            writer entries per edge (writers past it are evicted, see
+            `evicted_writers`). The top-level `pipeline`, `row`, `last_run_id`,
+            `last_seen`, `last_records` and `column_lineage` describe the most recent
+            writer and `runs` the total. A writer's own column-lineage facet is never
+            returned here.
+          items:
+            type: object
+            required: [pipeline, row, last_run_id, last_seen, runs, last_records]
+            properties:
+              pipeline: { type: string }
+              row: { type: string }
+              last_run_id: { type: string }
+              last_seen: { type: string, format: date-time }
+              runs: { type: integer }
+              last_records: { type: integer }
+              approx: { type: boolean, description: "`runs` is a lower bound (the entry was seeded from an edge written by an earlier release)." }
+        evicted_writers:
+          type: array
+          description: Names of writers dropped from `writers` to stay inside the budget (at most 256).
+          items:
+            type: object
+            required: [pipeline, row]
+            properties:
+              pipeline: { type: string }
+              row: { type: string }
+        writers_evicted: { type: integer, description: "Writers evicted over the edge's life." }
+        evicted_overflow: { type: boolean, description: "More than 256 writers were evicted: any writer may be missing from `writers`." }
       example:
         src_id: orders_to_warehouse
         dst_id: orders_to_warehouse

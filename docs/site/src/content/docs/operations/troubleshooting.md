@@ -36,7 +36,8 @@ you're looking at an old version, check the latest release.
 
 The Kafka crates build `librdkafka`, which needs `cmake` and a C toolchain. Make
 sure those are installed in your build environment (CI installs
-`libsasl2-dev libssl-dev libcurl4-openssl-dev cmake build-essential`).
+`libsasl2-dev libssl-dev libcurl4-openssl-dev cmake build-essential`; the
+installation page lists the Fedora and macOS equivalents).
 
 ## Postgres CDC retains a lot of WAL
 

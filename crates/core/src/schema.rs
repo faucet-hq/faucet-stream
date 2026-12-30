@@ -67,15 +67,12 @@ fn infer_value_schema(v: &Value) -> Value {
         }
         Value::String(_) => json!({"type": "string"}),
         Value::Array(arr) => {
-            let items = if arr.is_empty() {
-                json!({})
-            } else {
-                arr.iter()
-                    .map(infer_value_schema)
-                    .reduce(merge_schemas)
-                    .unwrap_or_else(|| json!({}))
-            };
-            json!({"type": "array", "items": items})
+            let items = arr
+                .iter()
+                .map(infer_value_schema)
+                .reduce(merge_schemas)
+                .unwrap_or_else(|| json!({}));
+            array_schema(items)
         }
         Value::Object(map) => {
             let props: Map<String, Value> = map
@@ -84,6 +81,18 @@ fn infer_value_schema(v: &Value) -> Value {
                 .collect();
             json!({"type": "object", "properties": Value::Object(props)})
         }
+    }
+}
+
+/// The one shape of an array schema: `items` is present only when the element
+/// type is known. An empty array (or an array of unknowns) is `{"type":"array"}`,
+/// the same shape [`merge_schemas`] produces, so one empty array and several
+/// hash alike (R553).
+fn array_schema(items: Value) -> Value {
+    if is_unknown_schema(&items) {
+        json!({"type": "array"})
+    } else {
+        json!({"type": "array", "items": items})
     }
 }
 
@@ -114,12 +123,22 @@ fn merge_schemas(a: Value, b: Value) -> Value {
 
     let has_object = types.iter().any(|t| t == "object");
     let has_array = types.iter().any(|t| t == "array");
+    // Which sides are objects: a side that is `null` / `string` is not an
+    // object *missing* keys, so it must not make the other side's properties
+    // nullable (R552).
+    let a_obj = collect_types(&a).contains("object");
+    let b_obj = collect_types(&b).contains("object");
 
     let mut result = Map::new();
     result.insert("type".to_string(), make_type_value(types));
 
     if has_object {
-        let props = merge_properties(extract_properties(&a), extract_properties(&b));
+        let props = match (a_obj, b_obj) {
+            (true, true) => merge_properties(extract_properties(&a), extract_properties(&b)),
+            (true, false) => extract_properties(&a),
+            (false, true) => extract_properties(&b),
+            (false, false) => Map::new(),
+        };
         result.insert("properties".to_string(), Value::Object(props));
     }
 
@@ -397,12 +416,9 @@ mod tests {
             "got {types}"
         );
         assert_eq!(merged["items"]["type"], "integer", "array items dropped");
-        // `k` is present only on the object variant → nullable in the union.
-        let k_type = &merged["properties"]["k"]["type"];
-        assert!(
-            k_type == &json!(["null", "string"]) || k_type == &json!(["string", "null"]),
-            "got {k_type}"
-        );
+        // R552: the array variant is not an object missing `k`, so `k` keeps
+        // the type it has on the only object variant (it was nullable before).
+        assert_eq!(merged["properties"]["k"]["type"], "string");
     }
 
     #[test]
@@ -414,5 +430,44 @@ mod tests {
         let merged = merge_schemas(a, b);
         assert_eq!(merged["type"], "array");
         assert!(merged.get("items").is_none(), "got {merged}");
+    }
+
+    /// A nullable object alternative does not make the object's properties
+    /// nullable: `null` is not an object missing keys (R552).
+    #[test]
+    fn a_null_alternative_leaves_nested_properties_required() {
+        let s = infer_schema(&[json!({"details": {"code": "x"}}), json!({"details": null})]);
+        let details = &s["properties"]["details"];
+        assert_eq!(details["type"], json!(["null", "object"]));
+        assert_eq!(details["properties"]["code"]["type"], json!("string"));
+    }
+
+    #[test]
+    fn two_objects_still_make_disjoint_keys_nullable() {
+        let s = infer_schema(&[json!({"d": {"a": 1}}), json!({"d": {"b": 2}})]);
+        let d = &s["properties"]["d"]["properties"];
+        assert_eq!(d["a"]["type"], json!(["integer", "null"]));
+        assert_eq!(d["b"]["type"], json!(["integer", "null"]));
+    }
+
+    #[test]
+    fn a_string_or_object_union_keeps_the_object_properties_verbatim() {
+        let s = infer_schema(&[json!({"v": "text"}), json!({"v": {"k": 1}})]);
+        let v = &s["properties"]["v"];
+        assert_eq!(v["type"], json!(["object", "string"]));
+        assert_eq!(v["properties"]["k"]["type"], json!("integer"));
+    }
+
+    /// One empty array and several infer the same schema, with no `items`
+    /// (R553).
+    #[test]
+    fn empty_arrays_have_one_inferred_shape() {
+        let one = infer_schema(&[json!({"a": []})]);
+        let two = infer_schema(&[json!({"a": []}), json!({"a": []})]);
+        assert_eq!(one, two);
+        assert_eq!(one["properties"]["a"], json!({"type": "array"}));
+        // A known element type is still recorded.
+        let known = infer_schema(&[json!({"a": [1]})]);
+        assert_eq!(known["properties"]["a"]["items"]["type"], json!("integer"));
     }
 }

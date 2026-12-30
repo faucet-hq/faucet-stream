@@ -1971,6 +1971,12 @@ pub struct StateMutateArgs {
     /// An active state-store lease still blocks writes.
     #[arg(long)]
     pub force: bool,
+    /// Proceed although the catalog run history cannot be read (an unreachable
+    /// store). `--force` does not imply this: it means "the run is gone", which
+    /// an unreadable history cannot confirm. The state-store lease check still
+    /// applies.
+    #[arg(long)]
+    pub ignore_unreadable_history: bool,
 }
 
 /// `faucet state` arguments.

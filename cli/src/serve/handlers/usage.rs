@@ -47,6 +47,7 @@ pub async fn list_usage(
     Extension(actor): Extension<AuthContext>,
     Query(q): Query<UsageQuery>,
 ) -> Result<Json<UsageResponse>, ServeError> {
+    crate::runtime::server::refuse_degraded_read(&state)?;
     let by = match q.by.as_deref() {
         None => GroupBy::Pipeline,
         Some(s) => GroupBy::parse(s).ok_or_else(|| {
@@ -79,6 +80,7 @@ pub async fn list_usage(
         .map_err(ServeError::from)?;
     let mut report = aggregate(&records, by, &report_currency(&records));
     report.truncated = crate::usage::listing_truncated(records.len(), filter.limit);
+    let report = report.with_window(filter.since, filter.until);
     Ok(Json(UsageResponse {
         report,
         records: q.include_records.then_some(records),

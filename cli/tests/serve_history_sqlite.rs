@@ -2683,6 +2683,144 @@ async fn concurrent_catalog_records_keep_every_annotation() {
     );
 }
 
+/// Sixteen concurrent observations of one edge each count: the edge is read,
+/// merged and written under the sink dataset's lock (R232). Two pipelines
+/// writing it both keep a writer entry, the facet-less external view never
+/// leaks a writer's column lineage, and the full read keeps it (R231).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_catalog_records_do_not_lose_edge_counts_or_writers() {
+    use faucet_cli::serve::history::catalog::{CatalogUpdate, DatasetObservation, DatasetRole};
+    let dir = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(store(&dir, "edge-race.db").await);
+    fn obs(uri: &str, role: DatasetRole) -> DatasetObservation {
+        DatasetObservation {
+            uri: uri.into(),
+            kind: "csv".into(),
+            role,
+            schema: None,
+            records: 1,
+        }
+    }
+    fn update(pipeline: &str, run: String) -> CatalogUpdate {
+        CatalogUpdate {
+            run_id: run,
+            pipeline: pipeline.into(),
+            row: "default".into(),
+            recorded_at: Utc::now(),
+            sources: vec![obs("csv://src", DatasetRole::Source)],
+            sink: obs("csv://dst", DatasetRole::Sink),
+            column_lineage: Some(serde_json::json!({"fields": {"x": ["x"]}})),
+        }
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..16 {
+        let s = s.clone();
+        let pipeline = if i % 2 == 0 { "pa" } else { "pb" };
+        tasks.spawn(async move {
+            s.catalog_record(&update(pipeline, format!("r{i}")))
+                .await
+                .unwrap();
+        });
+    }
+    while let Some(r) = tasks.join_next().await {
+        r.unwrap();
+    }
+    let edges = s.catalog_lineage(None, 5).await.unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].runs, 16, "no concurrent increment is lost");
+    let runs_of = |p: &str| {
+        edges[0]
+            .writers
+            .iter()
+            .find(|w| w.pipeline == p)
+            .unwrap()
+            .runs
+    };
+    assert_eq!((runs_of("pa"), runs_of("pb")), (8, 8));
+    let public = serde_json::to_value(&edges[0]).unwrap();
+    assert!(
+        public["writers"][0].get("column_lineage").is_none(),
+        "{public}"
+    );
+    let full = s.catalog_lineage_full(None, 5).await.unwrap();
+    assert!(
+        full.edges[0]
+            .writers
+            .iter()
+            .all(|w| w.column_lineage.is_some())
+    );
+}
+
+/// R231: a rooted `catalog_lineage_full` loads only the edges that touch the
+/// walked slice (memory bounded by the slice, not the store): with many
+/// unrelated edges recorded, a one-hop read around `b` returns the two edges
+/// touching it and nothing else, and two hops reach one edge further.
+#[tokio::test]
+async fn a_rooted_full_lineage_read_loads_only_the_walked_slice() {
+    use faucet_cli::serve::history::catalog::{
+        CatalogUpdate, DatasetObservation, DatasetRole, dataset_id,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "frontier.db").await;
+    let obs = |uri: String, role| DatasetObservation {
+        uri,
+        kind: "csv".into(),
+        role,
+        schema: None,
+        records: 1,
+    };
+    let edge = |from: &str, to: &str, run: &str| CatalogUpdate {
+        run_id: run.into(),
+        pipeline: format!("p-{to}"),
+        row: "default".into(),
+        recorded_at: Utc::now(),
+        sources: vec![obs(format!("csv://{from}"), DatasetRole::Source)],
+        sink: obs(format!("csv://{to}"), DatasetRole::Sink),
+        column_lineage: None,
+    };
+    // a -> b -> c -> d, plus 40 unrelated pairs.
+    for (i, (f, t)) in [("a", "b"), ("b", "c"), ("c", "d")].iter().enumerate() {
+        s.catalog_record(&edge(f, t, &format!("chain-{i}")))
+            .await
+            .unwrap();
+    }
+    for i in 0..40 {
+        s.catalog_record(&edge(&format!("x{i}"), &format!("y{i}"), &format!("u{i}")))
+            .await
+            .unwrap();
+    }
+    let all = s.catalog_lineage_full(None, 5).await.unwrap();
+    assert_eq!(all.edges.len(), 43, "the unrooted read is the whole graph");
+    let one = s
+        .catalog_lineage_full(Some(&dataset_id("csv://b")), 1)
+        .await
+        .unwrap();
+    let mut pairs: Vec<(String, String)> = one
+        .edges
+        .iter()
+        .map(|e| (e.src_uri.clone(), e.dst_uri.clone()))
+        .collect();
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        vec![
+            ("csv://a".to_string(), "csv://b".to_string()),
+            ("csv://b".to_string(), "csv://c".to_string()),
+        ],
+        "one hop around b"
+    );
+    assert_eq!(one.skipped, 0);
+    let two = s
+        .catalog_lineage_full(Some(&dataset_id("csv://b")), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        two.edges.len(),
+        3,
+        "two hops add c -> d, still no unrelated edge"
+    );
+}
+
 #[cfg(feature = "templates")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn launches_and_channels_never_point_at_a_missing_version() {
@@ -3804,4 +3942,514 @@ async fn a_migration_step_retries_only_a_lock_timeout_by_code() {
     .unwrap_err();
     assert!(err.to_string().contains("syntax error"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+// ── #1168 R169: the schema-version row commits with its dataset ──────────────
+
+mod catalog_timeline {
+    use super::*;
+    use faucet_cli::serve::history::catalog::{
+        CatalogUpdate, DatasetObservation, DatasetRole, dataset_id,
+    };
+    use sqlx::Connection as _;
+
+    fn update(run: &str, schema: serde_json::Value) -> CatalogUpdate {
+        let obs = |uri: &str, role, schema| DatasetObservation {
+            uri: uri.into(),
+            kind: "csv".into(),
+            role,
+            schema,
+            records: 3,
+        };
+        CatalogUpdate {
+            run_id: run.into(),
+            pipeline: "p".into(),
+            row: "default".into(),
+            recorded_at: Utc::now(),
+            sources: vec![obs("csv://src", DatasetRole::Source, None)],
+            sink: obs("csv://sink", DatasetRole::Sink, Some(schema)),
+            column_lineage: None,
+        }
+    }
+
+    fn schema_a() -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {"id": {"type": "integer"}}})
+    }
+
+    async fn sql(path: &std::path::Path, statement: &str) -> u64 {
+        let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        sqlx::query(statement)
+            .execute(&mut conn)
+            .await
+            .unwrap()
+            .rows_affected()
+    }
+
+    async fn timeline(s: &SqliteHistory) -> Vec<(u32, String)> {
+        s.catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .map(|d| {
+                d.schema_timeline
+                    .iter()
+                    .map(|v| (v.version, v.schema_hash.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A failing timeline insert rolls the whole observation back (no dataset
+    /// pointing at a missing version); once it works, the next run records
+    /// version 1.
+    #[tokio::test]
+    async fn a_failed_timeline_insert_rolls_the_dataset_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "timeline.db").await;
+        let db = dir.path().join("timeline.db");
+        sql(
+            &db,
+            "CREATE TRIGGER fail_sv BEFORE INSERT ON faucet_catalog_schema_versions \
+             BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )
+        .await;
+        assert!(s.catalog_record(&update("r1", schema_a())).await.is_err());
+        assert!(
+            s.catalog_get_dataset(&dataset_id("csv://sink"))
+                .await
+                .unwrap()
+                .is_none(),
+            "the dataset (and its skeleton) rolled back with the failed insert"
+        );
+        sql(&db, "DROP TRIGGER fail_sv").await;
+        s.catalog_record(&update("r2", schema_a())).await.unwrap();
+        let detail = s
+            .catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.dataset.schema_versions, 1);
+        assert_eq!(detail.dataset.runs, 1, "a first observation counts once");
+        assert_eq!(timeline(&s).await.len(), 1);
+    }
+
+    /// A dataset left pointing at a version the old two-step write never
+    /// stored gets its latest timeline row back on the next observation.
+    #[tokio::test]
+    async fn the_latest_missing_version_is_healed() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "heal.db").await;
+        let db = dir.path().join("heal.db");
+        s.catalog_record(&update("r1", schema_a())).await.unwrap();
+        let before = timeline(&s).await;
+        assert_eq!(before.len(), 1);
+        assert_eq!(
+            sql(&db, "DELETE FROM faucet_catalog_schema_versions").await,
+            1
+        );
+        assert!(timeline(&s).await.is_empty(), "the damage is in place");
+        s.catalog_record(&update("r2", schema_a())).await.unwrap();
+        assert_eq!(timeline(&s).await, before, "version 1 is restored");
+        // A second observation changes nothing.
+        s.catalog_record(&update("r3", schema_a())).await.unwrap();
+        assert_eq!(timeline(&s).await, before);
+    }
+
+    /// A timeline row that disagrees with its dataset's own schema hash is
+    /// replaced by the dataset's.
+    #[tokio::test]
+    async fn a_timeline_row_with_another_hash_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "mismatch.db").await;
+        let db = dir.path().join("mismatch.db");
+        s.catalog_record(&update("r1", schema_a())).await.unwrap();
+        let good = timeline(&s).await;
+        let hash = good[0].1.clone();
+        sql(
+            &db,
+            &format!(
+                "UPDATE faucet_catalog_schema_versions \
+                 SET body = REPLACE(body, '{hash}', 'not-the-datasets-hash')"
+            ),
+        )
+        .await;
+        assert_eq!(timeline(&s).await[0].1, "not-the-datasets-hash");
+        s.catalog_record(&update("r2", schema_a())).await.unwrap();
+        assert_eq!(timeline(&s).await, good);
+    }
+
+    /// R553: a schema stored with the previous release's `items: {}` for an
+    /// empty array and the same schema without it hash equal, so upgrading mints
+    /// no spurious version.
+    #[tokio::test]
+    async fn an_old_shape_empty_array_does_not_mint_a_version_after_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "r553.db").await;
+        let old = serde_json::json!({
+            "type": "object",
+            "properties": {"id": {"type": "integer"}, "tags": {"type": "array", "items": {}}}
+        });
+        let new = serde_json::json!({
+            "type": "object",
+            "properties": {"id": {"type": "integer"}, "tags": {"type": "array"}}
+        });
+        s.catalog_record(&update("r1", old)).await.unwrap();
+        s.catalog_record(&update("r2", new)).await.unwrap();
+        assert_eq!(
+            timeline(&s).await.len(),
+            1,
+            "same canonical schema, one version"
+        );
+        // A column genuinely named `items` of unknown type is a real column: gaining
+        // it is a change.
+        let with_items = serde_json::json!({
+            "type": "object",
+            "properties": {"id": {"type": "integer"}, "tags": {"type": "array"}, "items": {}}
+        });
+        s.catalog_record(&update("r3", with_items)).await.unwrap();
+        assert_eq!(timeline(&s).await.len(), 2);
+    }
+
+    /// R554: a run that sampled only empty objects records the empty schema as a
+    /// real version (every column went away); the next normal run records the
+    /// columns coming back.
+    #[tokio::test]
+    async fn an_all_empty_object_sample_records_the_dropped_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "r554.db").await;
+        s.catalog_record(&update("r1", schema_a())).await.unwrap();
+        let empty =
+            faucet_core::schema::infer_schema(&[serde_json::json!({}), serde_json::json!({})]);
+        s.catalog_record(&update("r2", empty)).await.unwrap();
+        s.catalog_record(&update("r3", schema_a())).await.unwrap();
+        let detail = s
+            .catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .unwrap();
+        let versions: Vec<u32> = detail.schema_timeline.iter().map(|v| v.version).collect();
+        assert_eq!(versions, [1, 2, 3]);
+        assert!(
+            detail.schema_timeline[1].diff.is_some(),
+            "the dropped columns are listed"
+        );
+    }
+
+    /// An undecodable stored timeline row is damage to replace, never a reason
+    /// to fail every later observation of the dataset.
+    #[tokio::test]
+    async fn an_unreadable_timeline_row_is_replaced_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "unreadable.db").await;
+        let db = dir.path().join("unreadable.db");
+        s.catalog_record(&update("r1", schema_a())).await.unwrap();
+        let good = timeline(&s).await;
+        sql(
+            &db,
+            "UPDATE faucet_catalog_schema_versions SET body = '{not json'",
+        )
+        .await;
+        s.catalog_record(&update("r2", schema_a())).await.unwrap();
+        assert_eq!(timeline(&s).await, good, "the row was rewritten");
+        let d = s
+            .catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.dataset.runs, 2, "the observation itself was recorded");
+    }
+
+    /// The steady state reads the timeline row and writes nothing: with every
+    /// insert and update on the table forbidden, observing an unchanged schema
+    /// still succeeds.
+    #[tokio::test]
+    async fn an_intact_timeline_is_not_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "steady.db").await;
+        let db = dir.path().join("steady.db");
+        s.catalog_record(&update("r1", schema_a())).await.unwrap();
+        for event in ["INSERT", "UPDATE"] {
+            sql(
+                &db,
+                &format!(
+                    "CREATE TRIGGER no_{event} BEFORE {event} ON faucet_catalog_schema_versions \
+                     BEGIN SELECT RAISE(ABORT, 'no writes'); END"
+                ),
+            )
+            .await;
+        }
+        s.catalog_record(&update("r2", schema_a())).await.unwrap();
+        s.catalog_record(&update("r3", schema_a())).await.unwrap();
+        assert_eq!(timeline(&s).await.len(), 1);
+    }
+
+    /// Nothing prunes the timeline (run retention included), so a heal never
+    /// recreates a pruned row on every observation: the only statements that
+    /// delete from it are the dataset-delete cascades.
+    #[tokio::test]
+    async fn nothing_prunes_the_schema_timeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "noprune.db").await;
+        s.catalog_record(&update("r1", schema_a())).await.unwrap();
+        let before = timeline(&s).await;
+        s.purge_expired(Duration::ZERO).await.unwrap();
+        s.purge_run_logs(Duration::ZERO).await.unwrap();
+        assert_eq!(timeline(&s).await, before);
+        let sql_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/serve/history/sql.rs"),
+        )
+        .unwrap();
+        let deletes: Vec<&str> = sql_src
+            .lines()
+            .filter(|l| l.contains("DELETE FROM faucet_catalog_schema_versions"))
+            .collect();
+        assert_eq!(
+            deletes.len(),
+            2,
+            "one dataset-delete cascade per dialect: {deletes:?}"
+        );
+        assert!(
+            deletes.iter().all(|l| l.contains("WHERE dataset_id=")),
+            "{deletes:?}"
+        );
+    }
+
+    /// The heal runs through the fallback wrapper the server always uses.
+    #[tokio::test]
+    async fn the_heal_works_through_the_fallback_wrapper() {
+        use faucet_cli::serve::history::fallback::FallbackHistory;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("wrapped.db");
+        let wrapped = FallbackHistory::healthy(
+            Box::new(store(&dir, "wrapped.db").await),
+            Duration::from_secs(60),
+            "sqlite",
+        );
+        wrapped
+            .catalog_record(&update("r1", schema_a()))
+            .await
+            .unwrap();
+        sql(&db, "DELETE FROM faucet_catalog_schema_versions").await;
+        wrapped
+            .catalog_record(&update("r2", schema_a()))
+            .await
+            .unwrap();
+        let d = wrapped
+            .catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.schema_timeline.len(), 1, "version 1 is back");
+    }
+
+    /// A history degraded to memory keeps the dataset and its timeline in step
+    /// too (no heal is needed there: one lock covers both).
+    #[tokio::test]
+    async fn a_degraded_history_keeps_the_timeline_in_step() {
+        use faucet_cli::serve::history::fallback::FallbackHistory;
+        let h = FallbackHistory::degraded_at_startup(Duration::from_secs(60), "sqlite");
+        h.catalog_record(&update("r1", schema_a())).await.unwrap();
+        let b = serde_json::json!({
+            "type": "object",
+            "properties": {"id": {"type": "integer"}, "name": {"type": "string"}}
+        });
+        h.catalog_record(&update("r2", b)).await.unwrap();
+        h.catalog_record(&update(
+            "r3",
+            serde_json::json!({
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "name": {"type": "string"}}
+            }),
+        ))
+        .await
+        .unwrap();
+        let d = h
+            .catalog_get_dataset(&dataset_id("csv://sink"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.dataset.schema_versions as usize, d.schema_timeline.len());
+        assert_eq!(d.schema_timeline.len(), 2);
+    }
+
+    /// A changed schema adds version 2 beside version 1, in one write.
+    #[tokio::test]
+    async fn a_changed_schema_appends_the_next_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(&dir, "next.db").await;
+        s.catalog_record(&update("r1", schema_a())).await.unwrap();
+        let b = serde_json::json!({
+            "type": "object",
+            "properties": {"id": {"type": "integer"}, "name": {"type": "string"}}
+        });
+        s.catalog_record(&update("r2", b)).await.unwrap();
+        let versions: Vec<u32> = timeline(&s).await.iter().map(|v| v.0).collect();
+        assert_eq!(versions, [1, 2]);
+    }
+}
+
+fn catalog_obs(
+    uri: &str,
+    role: faucet_cli::serve::history::catalog::DatasetRole,
+    schema: Option<serde_json::Value>,
+) -> faucet_cli::serve::history::catalog::DatasetObservation {
+    faucet_cli::serve::history::catalog::DatasetObservation {
+        uri: uri.into(),
+        kind: "csv".into(),
+        role,
+        schema,
+        records: 1,
+    }
+}
+
+fn catalog_update(
+    pipeline: &str,
+    run: &str,
+    sink_schema: Option<serde_json::Value>,
+    facet: Option<serde_json::Value>,
+) -> faucet_cli::serve::history::catalog::CatalogUpdate {
+    use faucet_cli::serve::history::catalog::{CatalogUpdate, DatasetRole};
+    CatalogUpdate {
+        run_id: run.into(),
+        pipeline: pipeline.into(),
+        row: "default".into(),
+        recorded_at: Utc::now(),
+        sources: vec![catalog_obs("csv://src", DatasetRole::Source, None)],
+        sink: catalog_obs("csv://dst", DatasetRole::Sink, sink_schema),
+        column_lineage: facet,
+    }
+}
+
+fn big_facet(bytes: usize) -> serde_json::Value {
+    serde_json::json!({"fields": {"x": ["x"]}, "pad": "p".repeat(bytes)})
+}
+
+/// R231: two writers whose facets together pass the edge budget evict the
+/// older writer (named, counted); a facet over the budget on its own is stored
+/// opaque and flagged.
+#[tokio::test]
+async fn an_edge_over_its_writer_budget_evicts_or_stores_the_facet_opaque() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "edge-budget.db").await;
+    s.catalog_record(&catalog_update(
+        "pa",
+        "r1",
+        None,
+        Some(big_facet(150 * 1024)),
+    ))
+    .await
+    .unwrap();
+    s.catalog_record(&catalog_update(
+        "pb",
+        "r2",
+        None,
+        Some(big_facet(150 * 1024)),
+    ))
+    .await
+    .unwrap();
+    let full = s.catalog_lineage_full(None, 5).await.unwrap();
+    assert_eq!(full.edges.len(), 1);
+    let edge = &full.edges[0];
+    assert_eq!(edge.writers_evicted, 1, "{edge:?}");
+    assert_eq!(edge.writers.len(), 1);
+    assert_eq!(
+        edge.writers[0].pipeline, "pb",
+        "the writer just updated stays"
+    );
+    assert_eq!(edge.evicted_writers.len(), 1);
+    assert_eq!(edge.evicted_writers[0].pipeline, "pa");
+
+    s.catalog_record(&catalog_update(
+        "pc",
+        "r3",
+        None,
+        Some(big_facet(300 * 1024)),
+    ))
+    .await
+    .unwrap();
+    let full = s.catalog_lineage_full(None, 5).await.unwrap();
+    let w = full.edges[0]
+        .writers
+        .iter()
+        .find(|w| w.pipeline == "pc")
+        .expect("the writer just updated is kept");
+    assert!(w.facet_oversize, "{w:?}");
+    assert!(w.column_lineage.is_none());
+}
+
+/// R553: a re-recorded schema that hashes differently but diffs to nothing
+/// mints a version (the stored hash moves) without a visible diff.
+#[tokio::test]
+async fn a_schema_that_changes_only_its_hash_mints_a_version_with_no_diff() {
+    use faucet_cli::serve::history::catalog::dataset_id;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "no-diff.db").await;
+    let first = serde_json::json!({"type": "object", "properties": {"a": {"type": "integer"}}});
+    let second = serde_json::json!({
+        "type": "object", "title": "same columns", "properties": {"a": {"type": "integer"}}
+    });
+    s.catalog_record(&catalog_update("p", "r1", Some(first), None))
+        .await
+        .unwrap();
+    s.catalog_record(&catalog_update("p", "r2", Some(second), None))
+        .await
+        .unwrap();
+    let ds = s
+        .catalog_get_dataset(&dataset_id("csv://dst"))
+        .await
+        .unwrap()
+        .expect("dataset recorded");
+    assert_eq!(ds.dataset.schema_versions, 2);
+    assert!(
+        ds.schema_timeline.iter().all(|v| v.diff.is_none()),
+        "no version carries a diff: {:?}",
+        ds.schema_timeline
+    );
+}
+
+/// A backend that implements none of the catalog reads answers the full
+/// lineage read through the trait defaults: an empty report.
+#[tokio::test]
+async fn the_default_full_lineage_read_is_the_default_report() {
+    use faucet_cli::serve::history::{
+        Claim, DeleteOutcome, HistoryError, ListFilter, ListPage, RunHistory,
+    };
+    struct Bare;
+    #[async_trait::async_trait]
+    impl RunHistory for Bare {
+        async fn claim_idempotency(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Duration,
+        ) -> Result<Claim, HistoryError> {
+            unreachable!()
+        }
+        async fn upsert(&self, _: &RunRecord) -> Result<(), HistoryError> {
+            unreachable!()
+        }
+        async fn get(&self, _: &str) -> Result<Option<RunRecord>, HistoryError> {
+            unreachable!()
+        }
+        async fn list(&self, _: &ListFilter) -> Result<ListPage, HistoryError> {
+            unreachable!()
+        }
+        async fn delete(&self, _: &str) -> Result<DeleteOutcome, HistoryError> {
+            unreachable!()
+        }
+        async fn purge_expired(&self, _: Duration) -> Result<usize, HistoryError> {
+            unreachable!()
+        }
+        async fn recover_orphans(&self) -> Result<usize, HistoryError> {
+            unreachable!()
+        }
+        fn degraded(&self) -> bool {
+            false
+        }
+    }
+    let report = Bare.catalog_lineage_full(None, 3).await.unwrap();
+    assert!(report.edges.is_empty());
+    assert_eq!(report.skipped, 0);
 }
