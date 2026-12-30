@@ -42,49 +42,87 @@ pub fn diff_records(prev: &[Value], curr: &[Value]) -> RecordDiff {
 /// `extends:` targets (string or list) and `!include <path>` tags. Relative
 /// paths resolve against `dir`. Pure over `(dir, text)`.
 pub fn referenced_paths(dir: &Path, text: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut in_extends_list = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        // `!include <path>` anywhere on a line.
-        if let Some(idx) = trimmed.find("!include") {
-            let rest = trimmed[idx + "!include".len()..]
-                .trim()
-                .trim_matches(['"', '\'']);
-            if !rest.is_empty() {
-                out.push(dir.join(rest));
-            }
-        }
-        // `extends: <path>` or an `extends:` list.
-        if let Some(rest) = trimmed.strip_prefix("extends:") {
-            in_extends_list = false;
-            let rest = rest.trim().trim_matches(['"', '\'']);
-            if rest.is_empty() {
-                in_extends_list = true;
-            } else if !rest.starts_with('[') {
-                out.push(dir.join(rest));
-            } else {
-                for item in rest.trim_matches(['[', ']']).split(',') {
-                    let p = item.trim().trim_matches(['"', '\'']);
-                    if !p.is_empty() {
-                        out.push(dir.join(p));
-                    }
-                }
-            }
-            continue;
-        }
-        if in_extends_list {
-            if let Some(item) = trimmed.strip_prefix('-') {
-                let p = item.trim().trim_matches(['"', '\'']);
-                if !p.is_empty() {
-                    out.push(dir.join(p));
-                }
-            } else if !trimmed.is_empty() {
-                in_extends_list = false;
-            }
-        }
+    crate::compose::scan_references(text)
+        .into_iter()
+        .map(|rel| dir.join(rel))
+        .collect()
+}
+
+/// Whether a filesystem event can mean the watched content changed (R188).
+/// Create / modify / remove / rename and a write-close count; open, read,
+/// execute and read-close do not (inotify reports them when the rerun itself
+/// reads the config, which would retrigger forever). `Any` / `Other` fail open
+/// so a backend that reports coarsely never misses a save.
+pub fn is_change(kind: &notify_fs::EventKind) -> bool {
+    use notify_fs::EventKind;
+    use notify_fs::event::{AccessKind, AccessMode};
+    match kind {
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => true,
+        EventKind::Any | EventKind::Other => true,
+        EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
+        EventKind::Access(_) => false,
     }
-    out
+}
+
+/// A path in the form used to compare watched files with event paths:
+/// canonical when the file exists, else the canonical parent plus the file
+/// name (an atomic save may briefly remove the target), else as given; folded
+/// to lower case on case-insensitive platforms.
+pub fn norm_path(p: &Path) -> PathBuf {
+    let canon = p.canonicalize().ok().or_else(|| {
+        let parent = p.parent()?.canonicalize().ok()?;
+        Some(parent.join(p.file_name()?))
+    });
+    fold_case(canon.unwrap_or_else(|| p.to_path_buf()))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn fold_case(p: PathBuf) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().to_lowercase())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn fold_case(p: PathBuf) -> PathBuf {
+    p
+}
+
+/// Whether an event touching `paths` concerns a watched file. An event with no
+/// paths fails open.
+pub fn touches_watched(paths: &[PathBuf], watched: &std::collections::HashSet<PathBuf>) -> bool {
+    paths.is_empty() || paths.iter().any(|p| watched.contains(&norm_path(p)))
+}
+
+/// Directories to start and stop watching when the watch set changes (R199).
+pub fn diff_dirs(old: &BTreeSet<PathBuf>, new: &BTreeSet<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    (
+        new.difference(old).cloned().collect(),
+        old.difference(new).cloned().collect(),
+    )
+}
+
+/// The files and directories to watch for `config`: its composition closure.
+fn watch_set(config: &Path) -> (std::collections::HashSet<PathBuf>, BTreeSet<PathBuf>) {
+    let mut files = std::collections::HashSet::new();
+    let mut dirs = BTreeSet::new();
+    for f in crate::compose::dependencies(config) {
+        let dir = f
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        dirs.insert(dir);
+        files.insert(norm_path(&f));
+    }
+    (files, dirs)
+}
+
+/// The one-shot / non-interactive ending: a sample run that errored is a
+/// failure exit (R189); watch mode keeps showing errors and loops.
+pub fn finish_one_shot(err: &Option<String>) -> CliResult<()> {
+    match err {
+        Some(_) => Err(CliError::PipelineHadFailures { count: 1 }),
+        None => Ok(()),
+    }
 }
 
 /// Leading-edge debounce: fire only if at least `min_gap` has elapsed since the
@@ -228,7 +266,7 @@ pub async fn run(args: DevArgs) -> CliResult<()> {
     // Non-interactive or --once: single shot.
     if args.once || !std::io::stdin().is_terminal() {
         println!("(single run — not watching: pass a TTY and omit --once to watch)");
-        return Ok(());
+        return finish_one_shot(&err);
     }
 
     watch_loop(args, sample, &mut prev).await
@@ -238,26 +276,23 @@ pub async fn run(args: DevArgs) -> CliResult<()> {
 async fn watch_loop(args: DevArgs, sample: Vec<Value>, prev: &mut Vec<Value>) -> CliResult<()> {
     use notify_fs::{RecursiveMode, Watcher};
 
-    // Watch the config file's directory plus the directories of any referenced
-    // (`extends:` / `!include`) fragments, so editing an include re-triggers.
-    let cfg_dir = args
-        .config
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let text = std::fs::read_to_string(&args.config).unwrap_or_default();
-    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    dirs.insert(cfg_dir.clone());
-    for p in referenced_paths(&cfg_dir, &text) {
-        if let Some(d) = p.parent() {
-            dirs.insert(d.to_path_buf());
-        }
-    }
+    // Watch the directories of the config and of every file its composition
+    // reads (nested `extends:` / `!include`), recomputed after each reload so
+    // a newly added fragment is watched too.
+    let (files, mut dirs) = watch_set(&args.config);
+    let watched = std::sync::Arc::new(std::sync::RwLock::new(files));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let cb_watched = watched.clone();
     let mut watcher =
         notify_fs::recommended_watcher(move |res: notify_fs::Result<notify_fs::Event>| {
-            if res.is_ok() {
+            if let Ok(ev) = res
+                && is_change(&ev.kind)
+                && cb_watched
+                    .read()
+                    .map(|w| touches_watched(&ev.paths, &w))
+                    .unwrap_or(true)
+            {
                 let _ = tx.send(());
             }
         })
@@ -297,6 +332,24 @@ async fn watch_loop(args: DevArgs, sample: Vec<Value>, prev: &mut Vec<Value>) ->
                         *prev = curr;
                     }
                     Err(e) => println!("  ⚠ reload failed: {e}"),
+                }
+                // The composition may have gained or lost fragments.
+                let (files, new_dirs) = watch_set(&args.config);
+                if let Ok(mut w) = watched.write() {
+                    *w = files;
+                }
+                let (add, remove) = diff_dirs(&dirs, &new_dirs);
+                for d in add {
+                    match watcher.watch(&d, RecursiveMode::NonRecursive) {
+                        Ok(()) => {
+                            dirs.insert(d);
+                        }
+                        Err(e) => println!("  ⚠ failed to watch {}: {e}", d.display()),
+                    }
+                }
+                for d in remove {
+                    let _ = watcher.unwatch(&d);
+                    dirs.remove(&d);
                 }
             }
         }

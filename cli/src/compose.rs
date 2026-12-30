@@ -48,6 +48,138 @@ fn resolve_rel(dir: &Path, rel: &str) -> PathBuf {
     }
 }
 
+/// Every file the composition of `entry` can read: the entry itself, each
+/// `extends:` target and each `!include` fragment, transitively (R199). A
+/// fragment resolves against the directory of the file that references it;
+/// absolute paths are honoured. The walk is breadth-first with a visited set
+/// (cycles terminate), capped at `MAX_COMPOSE_DEPTH`, and tolerant: a missing
+/// file stays in the set (creating it must trigger a reload) and an
+/// unparseable one falls back to a line scan of its text.
+pub fn dependencies(entry: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![entry.to_path_buf()];
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    seen.insert(cycle_key(entry));
+    let mut frontier: Vec<PathBuf> = vec![entry.to_path_buf()];
+    for _ in 0..=MAX_COMPOSE_DEPTH {
+        let mut next = Vec::new();
+        for file in &frontier {
+            let dir = file.parent().unwrap_or_else(|| Path::new("."));
+            for rel in file_references(file) {
+                let target = resolve_rel(dir, &rel);
+                if seen.insert(cycle_key(&target)) {
+                    out.push(target.clone());
+                    next.push(target);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    out
+}
+
+/// The `extends` / `!include` paths one file names, as written.
+fn file_references(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let parsed: Option<Vec<String>> = match format_of(path) {
+        Ok(Format::Yaml) => crate::yaml::from_str::<crate::yaml::Value>(&text)
+            .ok()
+            .map(|doc| {
+                let mut refs = Vec::new();
+                match doc.get("extends") {
+                    Some(crate::yaml::Value::String(s)) => refs.push(s.clone()),
+                    Some(crate::yaml::Value::Sequence(seq)) => {
+                        refs.extend(seq.iter().filter_map(|v| v.as_str().map(str::to_owned)))
+                    }
+                    _ => {}
+                }
+                collect_includes(&doc, &mut refs);
+                refs
+            }),
+        Ok(Format::Json) => {
+            crate::json_document::parse(&text)
+                .ok()
+                .map(|doc| match doc.get("extends") {
+                    Some(JsonValue::String(s)) => vec![s.clone()],
+                    Some(JsonValue::Array(a)) => a
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect(),
+                    _ => Vec::new(),
+                })
+        }
+        Err(_) => None,
+    };
+    parsed.unwrap_or_else(|| scan_references(&text))
+}
+
+fn collect_includes(yv: &crate::yaml::Value, out: &mut Vec<String>) {
+    use crate::yaml::Value as Y;
+    match yv {
+        Y::Tagged(t) => {
+            if t.tag == "include"
+                && let Y::String(rel) = &t.value
+            {
+                out.push(rel.clone());
+            }
+        }
+        Y::Mapping(m) => m.values().for_each(|v| collect_includes(v, out)),
+        Y::Sequence(s) => s.iter().for_each(|v| collect_includes(v, out)),
+        _ => {}
+    }
+}
+
+/// Line scan for `extends:` targets (string, flow list or block list) and
+/// `!include <path>` tags, as written. The fallback for text that does not
+/// parse, and what `faucet dev`'s shallow path extraction is built on.
+pub(crate) fn scan_references(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_extends_list = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(idx) = trimmed.find("!include") {
+            let rest = trimmed[idx + "!include".len()..]
+                .trim()
+                .trim_matches(['"', '\'']);
+            if !rest.is_empty() {
+                out.push(rest.to_owned());
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("extends:") {
+            in_extends_list = false;
+            let rest = rest.trim().trim_matches(['"', '\'']);
+            if rest.is_empty() {
+                in_extends_list = true;
+            } else if !rest.starts_with('[') {
+                out.push(rest.to_owned());
+            } else {
+                for item in rest.trim_matches(['[', ']']).split(',') {
+                    let p = item.trim().trim_matches(['"', '\'']);
+                    if !p.is_empty() {
+                        out.push(p.to_owned());
+                    }
+                }
+            }
+            continue;
+        }
+        if in_extends_list {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                let p = item.trim().trim_matches(['"', '\'']);
+                if !p.is_empty() {
+                    out.push(p.to_owned());
+                }
+            } else if !trimmed.is_empty() {
+                in_extends_list = false;
+            }
+        }
+    }
+    out
+}
+
 /// Canonicalize for cycle detection; fall back to the raw path if the file
 /// cannot be canonicalized (callers verify existence before recursing).
 fn cycle_key(path: &Path) -> PathBuf {
@@ -385,6 +517,45 @@ mod tests {
         let mut f = std::fs::File::create(&p).unwrap();
         f.write_all(body.as_bytes()).unwrap();
         p
+    }
+
+    #[test]
+    fn dependencies_follow_nested_extends_includes_cycles_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        write(dir.path(), "frag.yaml", "path: a.csv\n");
+        // A nested fragment is resolved against its own directory.
+        write(
+            &dir.path().join("sub"),
+            "mid.yaml",
+            "extends: ../top.yaml\nsource: !include ../frag.yaml\nother: !include absent.yaml\n",
+        );
+        write(dir.path(), "top.yaml", "extends: sub/mid.yaml\n");
+        let entry = write(dir.path(), "entry.yaml", "extends:\n  - sub/mid.yaml\n");
+        let deps = dependencies(&entry);
+        let names: Vec<String> = deps
+            .iter()
+            .map(|p| p.strip_prefix(dir.path()).unwrap().display().to_string())
+            .collect();
+        assert_eq!(names[0], "entry.yaml");
+        for want in ["sub/mid.yaml", "top.yaml", "frag.yaml", "sub/absent.yaml"] {
+            assert!(names.iter().any(|n| n == want), "{want} in {names:?}");
+        }
+        // The cycle (mid -> top -> mid) terminates with each file listed once.
+        assert_eq!(names.iter().filter(|n| *n == "sub/mid.yaml").count(), 1);
+    }
+
+    #[test]
+    fn dependencies_fall_back_to_a_line_scan_when_a_file_does_not_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "base.yaml",
+            "x: [unclosed\nextends: deeper.yaml\n",
+        );
+        let entry = write(dir.path(), "entry.yaml", "extends: base.yaml\n");
+        let deps = dependencies(&entry);
+        assert!(deps.iter().any(|p| p.ends_with("deeper.yaml")), "{deps:?}");
     }
 
     #[test]

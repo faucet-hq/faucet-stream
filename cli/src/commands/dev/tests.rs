@@ -118,3 +118,108 @@ async fn run_once_produces_output_offline() {
     assert_eq!(out.len(), 1);
     assert!(err.is_none());
 }
+
+#[test]
+fn is_change_truth_table() {
+    use notify_fs::EventKind;
+    use notify_fs::event::{
+        AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind, RenameMode,
+    };
+    for kind in [
+        EventKind::Access(AccessKind::Open(AccessMode::Any)),
+        EventKind::Access(AccessKind::Read),
+        EventKind::Access(AccessKind::Close(AccessMode::Read)),
+        EventKind::Access(AccessKind::Open(AccessMode::Read)),
+    ] {
+        assert!(!is_change(&kind), "{kind:?} must not retrigger");
+    }
+    for kind in [
+        EventKind::Access(AccessKind::Close(AccessMode::Write)),
+        EventKind::Create(CreateKind::File),
+        EventKind::Modify(ModifyKind::Data(notify_fs::event::DataChange::Any)),
+        EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+        EventKind::Remove(RemoveKind::File),
+        EventKind::Any,
+        EventKind::Other,
+    ] {
+        assert!(is_change(&kind), "{kind:?} must trigger");
+    }
+}
+
+#[test]
+fn event_for_unrelated_sibling_file_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("faucet.yaml");
+    std::fs::write(&cfg, "version: 1\n").unwrap();
+    let sibling = dir.path().join("notes.txt");
+    std::fs::write(&sibling, "x").unwrap();
+    let (files, _) = watch_set(&cfg);
+    assert!(!touches_watched(&[sibling], &files));
+    assert!(touches_watched(&[cfg], &files));
+    // An event that names no path fails open.
+    assert!(touches_watched(&[], &files));
+}
+
+#[test]
+fn atomic_save_rename_onto_watched_file_triggers() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("faucet.yaml");
+    std::fs::write(&cfg, "version: 1\n").unwrap();
+    let (files, _) = watch_set(&cfg);
+    // The editor writes a temp file and renames it onto the config: the event
+    // carries the temp path and the target path.
+    let tmp = dir.path().join(".faucet.yaml.swp");
+    std::fs::write(&tmp, "version: 1\n").unwrap();
+    std::fs::rename(&tmp, &cfg).unwrap();
+    assert!(touches_watched(&[tmp, cfg], &files));
+}
+
+#[cfg(unix)]
+#[test]
+fn event_matches_through_a_symlinked_config_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let cfg = real.join("faucet.yaml");
+    std::fs::write(&cfg, "version: 1\n").unwrap();
+    let (files, _) = watch_set(&cfg);
+    assert!(touches_watched(&[link.join("faucet.yaml")], &files));
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn event_matches_on_case_insensitive_fs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("faucet.yaml");
+    std::fs::write(&cfg, "version: 1\n").unwrap();
+    let (files, _) = watch_set(&cfg);
+    assert!(touches_watched(&[dir.path().join("FAUCET.yaml")], &files));
+}
+
+#[test]
+fn normalised_paths_match_for_a_file_removed_mid_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("faucet.yaml");
+    std::fs::write(&cfg, "x").unwrap();
+    let before = norm_path(&cfg);
+    std::fs::remove_file(&cfg).unwrap();
+    assert_eq!(norm_path(&cfg), before);
+}
+
+#[test]
+fn diff_dirs_reports_adds_and_removes() {
+    let old: BTreeSet<PathBuf> = ["/a", "/b"].iter().map(PathBuf::from).collect();
+    let new: BTreeSet<PathBuf> = ["/b", "/c"].iter().map(PathBuf::from).collect();
+    let (add, remove) = diff_dirs(&old, &new);
+    assert_eq!(add, vec![PathBuf::from("/c")]);
+    assert_eq!(remove, vec![PathBuf::from("/a")]);
+}
+
+#[test]
+fn a_failed_one_shot_sample_is_a_failure_exit() {
+    assert!(finish_one_shot(&None).is_ok());
+    let err = finish_one_shot(&Some("quality check aborted".into())).unwrap_err();
+    assert!(matches!(err, CliError::PipelineHadFailures { count: 1 }));
+}
