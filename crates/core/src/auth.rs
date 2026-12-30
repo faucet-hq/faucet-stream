@@ -364,6 +364,46 @@ where
     }
 }
 
+/// [`send_with_reauth`] with the provider calls inside the run's call scope
+/// (#1168 R512): the credential lookup and the `invalidate` after a rejection
+/// are bounded by the run's deadline and cancel token in `calls`, so a hung
+/// token endpoint ends with the run's `Timeout` / `Cancelled` instead of
+/// outliving it. They carry no per-attempt timeout (a slow token endpoint is
+/// not a failed one), no retry (the provider owns its own) and are not
+/// metered as a round trip of the connector.
+pub async fn send_with_reauth_in<T, F, Fut>(
+    calls: &crate::CallContext,
+    provider: Option<&SharedAuthProvider>,
+    mut send: F,
+) -> Result<T, FaucetError>
+where
+    F: FnMut(Option<Credential>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, FaucetError>>,
+{
+    let Some(provider) = provider else {
+        return send(None).await;
+    };
+    let auth_scope = calls
+        .clone()
+        .with_roundtrip_metering(false)
+        .without_timeout();
+    let sent = auth_scope.call_once("auth", provider.credential()).await?;
+    match send(Some(sent.clone())).await {
+        Err(e) if rejects_credential(&e, provider.as_ref()) => {
+            let name = provider.provider_name();
+            tracing::warn!(
+                provider = name,
+                "the server rejected the shared credential; re-authenticating and retrying once"
+            );
+            let fresh = auth_scope
+                .call_once("auth", provider.invalidate(&sent))
+                .await?;
+            send(Some(fresh)).await
+        }
+        other => other,
+    }
+}
+
 /// A `{ ref: <name> }` pointer to a named provider in the top-level `auth:`
 /// catalog. The only permitted key is `ref`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -795,5 +835,66 @@ mod tests {
                 .unwrap(),
             Credential::Bearer("x".into())
         );
+    }
+
+    #[tokio::test]
+    async fn send_with_reauth_in_refreshes_inside_the_call_scope() {
+        let provider: SharedAuthProvider = Arc::new(RotatingProvider::default());
+        let calls = crate::CallContext::new();
+        let out = send_with_reauth_in(&calls, Some(&provider), |cred| {
+            let ok = cred == Some(Credential::Bearer("t1".into()));
+            async move { if ok { Ok("data") } else { Err(rejected(401)) } }
+        })
+        .await
+        .unwrap();
+        assert_eq!(out, "data");
+        let none = send_with_reauth_in(&calls, None, |cred| async move {
+            Ok::<_, FaucetError>(cred.is_none())
+        })
+        .await
+        .unwrap();
+        assert!(none);
+    }
+
+    #[derive(Debug)]
+    struct HungProvider;
+    #[async_trait::async_trait]
+    impl AuthProvider for HungProvider {
+        async fn credential(&self) -> Result<Credential, FaucetError> {
+            std::future::pending().await
+        }
+        async fn invalidate(&self, _stale: &Credential) -> Result<Credential, FaucetError> {
+            std::future::pending().await
+        }
+        fn provider_name(&self) -> &'static str {
+            "hung"
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_provider_is_ended_by_the_run_deadline() {
+        let provider: SharedAuthProvider = Arc::new(HungProvider);
+        let calls = crate::CallContext::new()
+            .with_deadline(tokio::time::Instant::now() + std::time::Duration::from_millis(50));
+        let err = send_with_reauth_in(&calls, Some(&provider), |_| async {
+            Ok::<_, FaucetError>(())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FaucetError::Timeout { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_hung_provider_is_ended_by_cancel() {
+        let provider: SharedAuthProvider = Arc::new(HungProvider);
+        let token = tokio_util::sync::CancellationToken::new();
+        let calls = crate::CallContext::new().with_cancel(token.clone());
+        token.cancel();
+        let err = send_with_reauth_in(&calls, Some(&provider), |_| async {
+            Ok::<_, FaucetError>(())
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, FaucetError::Cancelled { .. }), "{err:?}");
     }
 }

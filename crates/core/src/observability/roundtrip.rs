@@ -244,6 +244,16 @@ impl RoundtripRecorder {
         }
     }
 
+    /// Count a page-number paging pass that stopped because a page repeated
+    /// the one before it (a clamp-to-last-page echo, or a server that ignores
+    /// the page parameter). Emits `faucet_source_page_echo_stops_total` with
+    /// the paging `style` as a label (a closed, connector-defined set).
+    pub fn page_echo_stop(&self, style: &'static str) {
+        let mut labels = self.base.clone();
+        labels.push(Label::new("style", SharedString::const_str(style)));
+        counter!("faucet_source_page_echo_stops_total", labels).increment(1);
+    }
+
     /// Count one round trip and record how long it took.
     pub fn record_timed(&self, op: &'static str, elapsed: Duration) {
         let labels = self.labels_for(op);
@@ -378,6 +388,10 @@ pub fn describe_roundtrip_metrics() {
     metrics::describe_counter!(
         "faucet_source_replication_key_missing_total",
         "Records an incremental source received without its replication key (kept, dropped or failed per on_missing_key)"
+    );
+    metrics::describe_counter!(
+        "faucet_source_page_echo_stops_total",
+        "Paging passes a source ended because a page repeated the previous one (a clamped last page, or a server ignoring the page parameter), by paging style"
     );
     metrics::describe_counter!(
         "faucet_source_retries_total",
