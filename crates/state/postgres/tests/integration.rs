@@ -313,6 +313,11 @@ async fn guarded_deletes_and_broken_tables_surface_as_state_errors() {
         .execute(&pool)
         .await
         .unwrap();
+    // A fresh pool: the first one holds a prepared SELECT of the old column
+    // type, which Postgres refuses to re-plan ("cached plan must not change
+    // result type") before the decode is ever reached.
+    let pool = sqlx::PgPool::connect(&url).await.expect("second pool");
+    let store = PostgresStateStore::from_pool(pool.clone(), "broken_state").expect("from_pool");
     let err = store.get("k").await.unwrap_err().to_string();
     assert!(
         err.contains("failed to decode JSONB column for key 'k'"),

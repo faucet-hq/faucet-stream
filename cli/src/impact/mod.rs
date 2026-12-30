@@ -2214,7 +2214,9 @@ mod tests {
             .await
             .unwrap();
         let n = node("");
-        let planned = schema(&[("id", "integer")]);
+        // A retyped column: a sample that merely lacks a column is not a
+        // removal (see `sample_delta`), so the change that flows is a retype.
+        let planned = schema(&[("id", "string"), ("email", "string")]);
         let r = analyze(
             &store,
             ImpactInputs {

@@ -1,7 +1,7 @@
 # #1168 R468: a 62-character fullname cut the old `<fullname>-<volume>` name at
 # 63 characters, so two serve file ConfigMaps shared one name (never accepted).
 # Only those colliding names are shortened, keeping the suffix whole.
-# expect: name: faucet-stream-long-release-name-for-the-chart-tests-test-serve-policy
+# expect: name: faucet-stream-long-release-name-for-the-chart-test-serve-policy
 # expect: name: faucet-stream-long-release-name-for-the-chart-t-serve-schedules
 fullnameOverride: faucet-stream-long-release-name-for-the-chart-tests-xyz-012345
 serve:

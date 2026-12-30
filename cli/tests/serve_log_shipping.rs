@@ -1258,35 +1258,44 @@ async fn a_run_opened_on_one_instance_holds_delivery_back_before_its_first_line(
     let db = dir.path().join("open.db");
     let a = std::sync::Arc::new(sqlite(&db, "instance-a", Duration::from_secs(30)).await);
     let b = sqlite(&db, "instance-b", Duration::from_secs(30)).await;
-    let hub = faucet_cli::serve::logs::LogHub::new();
-    hub.enable_persistence(a.clone(), 100);
-    hub.open_run("run").await;
-    // B logged a newer line of the same run, already stored.
-    b.record_run_logs("run", &lines_at(Duration::from_secs(8), 1, "b-newer"))
-        .await
-        .unwrap();
     let (col, ep) = start_grpc().await;
     let ex = LogExport::from_config(&export_config(Some(otel(
         &ep,
         faucet_core::OtelProtocol::Grpc,
     ))));
-    let floor = b
+    let hub = faucet_cli::serve::logs::LogHub::new();
+    hub.enable_persistence(a.clone(), 100);
+    hub.open_run("run").await;
+    let mark = b
         .log_ship_writer_floor("run", Duration::from_secs(30))
         .await
         .unwrap()
         .expect("A registered before logging");
-    assert!(floor < seq_at(chrono::Utc::now() - chrono::Duration::seconds(8)));
+    // Keys after A's registered mark: A may still write the older one, B has
+    // already stored the newer one.
+    let a_older = mark + (50 << 12);
+    let b_newer = mark + (100 << 12);
+    b.record_run_logs("run", &[line(b_newer, "b-newer")])
+        .await
+        .unwrap();
     assert_eq!(
-        ex.ship_once(&b).await.unwrap().shipped,
+        b.log_ship_writer_floor("run", Duration::from_secs(30))
+            .await
+            .unwrap(),
+        Some(mark),
+        "A's mark, not B's newer line, is the floor"
+    );
+    assert_eq!(
+        ex.ship_with(&b, Duration::ZERO).await.unwrap().shipped,
         0,
         "B's newer line stays behind A's registered floor"
     );
     // A's older line is stored late; A is done.
-    a.record_run_logs("run", &lines_at(Duration::from_secs(9), 1, "a-older"))
+    a.record_run_logs("run", &[line(a_older, "a-older")])
         .await
         .unwrap();
     a.log_ship_writer_done("run").await.unwrap();
-    assert_eq!(ex.ship_once(&b).await.unwrap().shipped, 2);
+    assert_eq!(ex.ship_with(&b, Duration::ZERO).await.unwrap().shipped, 2);
     let bodies: Vec<String> = col.records().iter().map(|r| r.body.clone()).collect();
     assert_eq!(bodies.len(), 2, "{bodies:?}");
     assert!(

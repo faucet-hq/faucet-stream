@@ -416,12 +416,9 @@ mod tests {
             "got {types}"
         );
         assert_eq!(merged["items"]["type"], "integer", "array items dropped");
-        // `k` is present only on the object variant → nullable in the union.
-        let k_type = &merged["properties"]["k"]["type"];
-        assert!(
-            k_type == &json!(["null", "string"]) || k_type == &json!(["string", "null"]),
-            "got {k_type}"
-        );
+        // R552: the array variant is not an object missing `k`, so `k` keeps
+        // the type it has on the only object variant (it was nullable before).
+        assert_eq!(merged["properties"]["k"]["type"], "string");
     }
 
     #[test]

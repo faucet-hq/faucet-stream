@@ -267,20 +267,29 @@ async fn an_undecodable_two_hundred_never_advances_the_cursor() {
             "pass {pass}: the cursor did not move"
         );
     }
+    // Dropping a scoped mock unmounts it on a background task; ship again
+    // until that has taken effect (a pass against the still-mounted garbage
+    // fails and moves nothing, so retrying is safe).
     drop(garbage);
-
-    faucet(&[
-        "logs",
-        "ship",
-        "--spool",
-        spool.to_str().unwrap(),
-        "--endpoint",
-        &ep,
-        "--protocol",
-        "http",
-    ])
-    .await
-    .unwrap();
+    let mut shipped = Err(faucet_cli::CliError::LogsUndelivered { runs: 1 });
+    for _ in 0..50 {
+        shipped = faucet(&[
+            "logs",
+            "ship",
+            "--spool",
+            spool.to_str().unwrap(),
+            "--endpoint",
+            &ep,
+            "--protocol",
+            "http",
+        ])
+        .await;
+        if shipped.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    shipped.unwrap();
     let s = seqs(&col.records());
     assert_eq!(s.len() as u64, last_seq, "every line delivered");
     assert_eq!(

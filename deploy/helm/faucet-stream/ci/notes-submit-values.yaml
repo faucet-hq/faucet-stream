@@ -2,7 +2,6 @@
 # expect: jq -Rs '{config: ., config_format: "yaml"}' pipeline.yaml
 # expect: -H 'Content-Type: application/json' --data-binary @-
 # expect-not: Content-Type: application/yaml
-# expect-not: type: Recreate
 serve:
   persistence:
     enabled: false

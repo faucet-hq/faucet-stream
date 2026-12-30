@@ -462,7 +462,12 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.class, Class::Transient);
         assert!(err.message.starts_with("HTTP 500"), "{}", err.message);
-        assert!(err.message.chars().count() <= 220, "{}", err.message.len());
+        // "HTTP 500 Internal Server Error: " plus the 200-char excerpt.
+        assert!(
+            err.message.chars().count() <= 32 + 200,
+            "{}",
+            err.message.len()
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
