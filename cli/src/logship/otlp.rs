@@ -1136,9 +1136,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// After the learning bound an undecodable 2xx is accepted only when its
-    /// content type is an OTLP one or absent; an HTML page from a gateway
-    /// stays a retriable failure forever.
+    /// After the learning bound an undecodable 2xx is accepted unless it is an
+    /// HTML page: one from a gateway or captive portal stays a retriable
+    /// failure forever.
     #[tokio::test]
     async fn an_html_acknowledgment_is_never_accepted() {
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1152,7 +1152,7 @@ pub(crate) mod tests {
             assert!(!e.payload_rejected, "attempt {n}");
             assert_eq!(e.message, "OTLP HTTP export acknowledgment undecodable");
             if n > UNDECODABLE_ACKS_BEFORE_ACCEPT as usize {
-                assert!(e.detail.contains("not an OTLP response"), "{}", e.detail);
+                assert!(e.detail.contains("an HTML page"), "{}", e.detail);
             }
         }
     }

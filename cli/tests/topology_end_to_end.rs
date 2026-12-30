@@ -2187,7 +2187,7 @@ pipeline:
     .await
     .unwrap_err();
     assert!(
-        matches!(err, faucet_cli::error::CliError::StateBusy(_)),
+        matches!(err, faucet_cli::error::CliError::LeaseHeld(_)),
         "{err}"
     );
     assert!(

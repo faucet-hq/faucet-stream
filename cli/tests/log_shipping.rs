@@ -267,30 +267,24 @@ async fn an_undecodable_two_hundred_never_advances_the_cursor() {
             "pass {pass}: the cursor did not move"
         );
     }
-    // Dropping a scoped mock unmounts it on a background task; ship again
-    // until that has taken effect (a pass against the still-mounted garbage
-    // fails and moves nothing, so retrying is safe).
+    // The collector now answers properly. A fresh collector on its own server
+    // stands in for it, so nothing depends on unmounting the HTML mock.
     drop(garbage);
-    let mut shipped = Err(faucet_cli::CliError::LogsUndelivered { runs: 1 });
-    for _ in 0..50 {
-        shipped = faucet(&[
-            "logs",
-            "ship",
-            "--spool",
-            spool.to_str().unwrap(),
-            "--endpoint",
-            &ep,
-            "--protocol",
-            "http",
-        ])
-        .await;
-        if shipped.is_ok() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    shipped.unwrap();
-    let s = seqs(&col.records());
+    let (good, good_ep, _good_server) = start_http().await;
+    faucet(&[
+        "logs",
+        "ship",
+        "--spool",
+        spool.to_str().unwrap(),
+        "--endpoint",
+        &good_ep,
+        "--protocol",
+        "http",
+    ])
+    .await
+    .unwrap();
+    assert_eq!(col.request_count(), 0, "the first collector got nothing");
+    let s = seqs(&good.records());
     assert_eq!(s.len() as u64, last_seq, "every line delivered");
     assert_eq!(
         s.iter().copied().collect::<BTreeSet<_>>().len(),

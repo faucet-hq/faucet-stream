@@ -945,7 +945,18 @@ fn own_edge_in_known(
     edges
         .iter()
         .find(|e| {
-            e.may_have_evicted(pipeline, row) && known_sinks.is_none_or(|k| k.contains(&e.dst_id))
+            // An edge that names this row among its evicted writers is direct
+            // evidence it wrote there. Only the overflow case, where the names
+            // were not kept, is limited to datasets the pipeline is recorded
+            // as having written (M4): the dataset's own `pipeline` is its last
+            // writer, which an eviction makes another pipeline.
+            let named = e
+                .evicted_writers
+                .iter()
+                .any(|w| w.pipeline == pipeline && w.row == row);
+            named
+                || (e.may_have_evicted(pipeline, row)
+                    && known_sinks.is_none_or(|k| k.contains(&e.dst_id)))
         })
         .map(|e| OwnEdge {
             edge: CatalogLineageEdge {

@@ -58,9 +58,15 @@ async fn readers_refuse_an_unreachable_catalog_store() {
     let cfg = config(dir.path());
     let c = cfg.to_str().unwrap();
     assert_refused("history", run(&["history", c]).await);
-    assert_refused("usage", run(&["usage", c]).await);
-    assert_refused("catalog datasets", run(&["catalog", "datasets", c]).await);
-    assert_refused("catalog lineage", run(&["catalog", "lineage", c]).await);
+    assert_refused("usage", run(&["usage", "--config", c]).await);
+    assert_refused(
+        "catalog datasets",
+        run(&["catalog", "datasets", "--config", c]).await,
+    );
+    assert_refused(
+        "catalog lineage",
+        run(&["catalog", "lineage", "--config", c]).await,
+    );
     assert_refused("plan --diff", run(&["plan", c, "--diff"]).await);
 }
 
