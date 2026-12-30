@@ -2903,7 +2903,7 @@ impl BigQueryDriver {
         // exactly-once path a deterministic request_id additionally suppresses
         // duplicate jobs from a retried HTTP request within BigQuery's window.
         if let Some((scope, tok)) = token {
-            req.request_id = Some(idempotent::build_request_id(scope, tok));
+            req.request_id = Some(idempotent::build_request_id(&self.token_key(scope), tok));
         }
         req.query_parameters = Some(params);
         self.run_transaction(calls, req, "bigquery upsert write")
@@ -3255,7 +3255,7 @@ impl BigQueryDriver {
         let mut req = QueryRequest::new(sql);
         req.use_legacy_sql = false;
         req.parameter_mode = Some("NAMED".to_string());
-        req.request_id = Some(idempotent::build_request_id(scope, token));
+        req.request_id = Some(idempotent::build_request_id(&self.token_key(scope), token));
         req.query_parameters = Some(vec![
             Self::string_param("payload", &payload),
             Self::string_param("scope", &self.token_key(scope)),

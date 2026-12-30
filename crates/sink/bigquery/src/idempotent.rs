@@ -1410,6 +1410,17 @@ RAISE USING MESSAGE = 'faucet-eo-watermark-ahead';\nEND IF"
     }
 
     #[test]
+    fn request_id_differs_per_destination() {
+        // The id is built from the destination-qualified watermark key, so two
+        // destinations sharing a scope and sequence never dedupe each other's job.
+        let key = |d: &str| faucet_core::idempotency::token_store_scope("pipe::row1", Some(d));
+        assert_ne!(
+            build_request_id(&key("bigquery://p/d/t1"), "00000000000000000007"),
+            build_request_id(&key("bigquery://p/d/t2"), "00000000000000000007")
+        );
+    }
+
+    #[test]
     fn create_if_missing_rewrites_only_create_or_replace() {
         assert_eq!(
             create_if_missing("CREATE OR REPLACE TABLE `p.d.t` (a INT64)"),
