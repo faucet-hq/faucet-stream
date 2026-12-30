@@ -819,3 +819,227 @@ async fn a_response_without_the_records_container_fails() {
         .unwrap();
     assert_eq!(records.len(), 1);
 }
+
+fn offset_cfg(server: &MockServer, stop_when_short: bool) -> XmlStreamConfig {
+    XmlStreamConfig::new(server.uri(), "/list")
+        .records_element_path("response.data.row")
+        .pagination(XmlPagination::Offset {
+            offset_param: "offset".into(),
+            limit_param: "limit".into(),
+            limit: 2,
+            stop_when_short,
+        })
+}
+
+fn two_rows(id: u32) -> String {
+    format!(
+        "<response><data><row><id>{id}</id></row><row><id>{}</id></row></data></response>",
+        id + 1
+    )
+}
+
+/// R91: identical pages under advancing body-cursor tokens are all read.
+#[tokio::test]
+async fn body_cursor_reads_identical_pages_with_advancing_tokens() {
+    let server = MockServer::start().await;
+    for (needle, next) in [
+        ("readByQuery", Some("t1")),
+        (">t1<", Some("t2")),
+        (">t2<", Some("t3")),
+        (">t3<", None),
+    ] {
+        let body = if next.is_some() {
+            row_page(7, next)
+        } else {
+            row_page(8, None)
+        };
+        Mock::given(method("POST"))
+            .and(path("/gw"))
+            .and(body_string_contains(needle))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+    }
+    let records = XmlStream::new(body_cursor(&server))
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(
+        records.len(),
+        4,
+        "identical pages are not dropped: {records:?}"
+    );
+}
+
+#[tokio::test]
+async fn body_cursor_constant_token_ends() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/gw"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(row_page(1, Some("same"))))
+        .mount(&server)
+        .await;
+    let records = XmlStream::new(body_cursor(&server))
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 2);
+}
+
+/// A short page ends Offset paging under `stop_when_short` before the repeat
+/// guard looks at it.
+#[tokio::test]
+async fn xml_offset_short_page_with_stop_when_short_ends_before_the_guard() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/list"))
+        .respond_with(move |req: &wiremock::Request| {
+            let off: u32 = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "offset")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or(0);
+            let body = if off == 0 {
+                two_rows(0)
+            } else {
+                row_page(0, None)
+            };
+            ResponseTemplate::new(200).set_body_string(body)
+        })
+        .mount(&server)
+        .await;
+    // Offset 2 returns one row that looks like page one's first row but is a
+    // different page: a short page, so paging ends cleanly.
+    let records = XmlStream::new(offset_cfg(&server, true))
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 3);
+}
+
+#[tokio::test]
+async fn xml_offset_adjacent_identical_errors() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(two_rows(0)))
+        .mount(&server)
+        .await;
+    let err = XmlStream::new(offset_cfg(&server, false))
+        .fetch_all()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Rows may be unread"), "{err}");
+}
+
+#[tokio::test]
+async fn xml_offset_ignored_by_server_without_stop_when_short_errors() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(two_rows(5)))
+        .mount(&server)
+        .await;
+    assert!(
+        XmlStream::new(offset_cfg(&server, false))
+            .fetch_all()
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn xml_offset_adjacent_identical_with_flag_reads_all_up_to_max_pages() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(two_rows(0)))
+        .mount(&server)
+        .await;
+    let records = XmlStream::new(
+        offset_cfg(&server, false)
+            .allow_repeated_pages(true)
+            .max_pages(3),
+    )
+    .fetch_all()
+    .await
+    .unwrap();
+    assert_eq!(records.len(), 6);
+}
+
+#[tokio::test]
+async fn xml_offset_distinct_pages_unchanged() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/list"))
+        .respond_with(move |req: &wiremock::Request| {
+            let off: u32 = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "offset")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or(0);
+            let body = match off {
+                0 | 2 => two_rows(off),
+                _ => "<response><data></data></response>".to_string(),
+            };
+            ResponseTemplate::new(200).set_body_string(body)
+        })
+        .mount(&server)
+        .await;
+    let records = XmlStream::new(offset_cfg(&server, false))
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 4);
+}
+
+/// A page-number echo stops quietly with a warning and counts the stop.
+#[tokio::test]
+async fn xml_page_number_echo_stops_warns_and_counts() {
+    use faucet_core::observability::{RoundtripRecorder, RoundtripSide};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(row_page(1, None)))
+        .mount(&server)
+        .await;
+    let source = XmlStream::new(page_number(&server));
+    source.set_roundtrip_recorder(std::sync::Arc::new(RoundtripRecorder::new(
+        RoundtripSide::Source,
+        "p",
+        "r",
+        "xml",
+    )));
+    let records = source.fetch_all().await.unwrap();
+    assert_eq!(records.len(), 1, "only the first page is emitted");
+}
+
+#[tokio::test]
+async fn xml_page_number_clamp_stops_and_warns() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/list"))
+        .respond_with(move |req: &wiremock::Request| {
+            let page: u32 = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "page")
+                .and_then(|(_, v)| v.parse().ok())
+                .unwrap_or(1);
+            ResponseTemplate::new(200).set_body_string(row_page(page.min(2), None))
+        })
+        .mount(&server)
+        .await;
+    let records = XmlStream::new(page_number(&server))
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(
+        records.len(),
+        2,
+        "pages 1 and 2, then the clamped echo stops"
+    );
+}

@@ -549,36 +549,17 @@ impl XmlDriver {
                 let xml_text = self.execute_request(calls, &params, context, next).await?;
                 let records = self.page_records(&xml_text, &mut fault_logged).await?;
                 let record_count = records.len();
+                // A body cursor's token guards decide whether paging goes on, and
+                // a fresh token is direct evidence of continuation, so identical
+                // pages under advancing tokens are all read (#1168 R91). Only
+                // page-number and offset paging fingerprint pages.
                 let fingerprint = match self.config.pagination {
-                    Some(_) => page_fingerprint(&records),
-                    None => 0,
+                    Some(XmlPagination::PageNumber { .. } | XmlPagination::Offset { .. }) => {
+                        page_fingerprint(&records)
+                    }
+                    _ => 0,
                 };
                 pages_fetched += 1;
-
-                // Loop guard: a server that ignores the page/offset parameter
-                // (or clamps to the last page) returns the same non-empty page
-                // forever (#146 H4/H5); stop before emitting the duplicate
-                // (#321 M4).
-                if record_count > 0 && prev_fingerprint == Some(fingerprint) {
-                    tracing::warn!(
-                        "XML pagination returned an identical page; stopping to avoid an infinite loop"
-                    );
-                    break;
-                }
-                prev_fingerprint = Some(fingerprint);
-                if record_count > 0
-                    && !seen_fingerprints.insert(fingerprint)
-                    && !self.config.allow_repeated_pages
-                {
-                    Err::<(), _>(FaucetError::Source(
-                        "xml: pagination returned a page identical to an earlier, non-adjacent \
-                         page; the server is cycling pages (or two pages carry identical \
-                         records), so rows may be unread. Check the paging parameters; if \
-                         pages can legitimately repeat, set `allow_repeated_pages: true` \
-                         together with `max_pages`"
-                            .into(),
-                    ))?;
-                }
 
                 // Advance pagination. Without a total, only an empty page ends
                 // page/offset paging: a short page may just be the server
@@ -611,6 +592,62 @@ impl XmlDriver {
                     }
                     None => false,
                 };
+
+                // Loop guards for page-number and offset paging: a server that
+                // ignores the parameter, or clamps it to the last page, returns
+                // the same non-empty page forever (#146 H4/H5, #321 M4).
+                let page_style = match &self.config.pagination {
+                    Some(XmlPagination::PageNumber { .. }) => Some(false),
+                    Some(XmlPagination::Offset { .. }) => Some(true),
+                    _ => None,
+                };
+                if let Some(is_offset) = page_style {
+                    let adjacent = record_count > 0 && prev_fingerprint == Some(fingerprint);
+                    prev_fingerprint = Some(fingerprint);
+                    if adjacent && !is_offset {
+                        // A clamp-to-last-page echo is a legitimate end of a
+                        // page-number feed, but a server ignoring the page
+                        // parameter looks the same: stop, and make the stop
+                        // visible (there is no bookmark to withhold).
+                        tracing::warn!(
+                            "XML page-number pagination returned a page identical to the previous one; \
+                             stopping (a clamped last page, or a server that ignores the page \
+                             parameter)"
+                        );
+                        if let Some(r) = calls.recorder() {
+                            r.page_echo_stop("page_number");
+                        }
+                        break;
+                    }
+                    if adjacent && more && !self.config.allow_repeated_pages {
+                        Err::<(), _>(FaucetError::Source(
+                            "xml: Offset pagination returned a page identical to the previous page; \
+                             the server may ignore the offset parameter or clamp it to its last page \
+                             (all rows may already have been read), or two pages carry identical \
+                             records. Rows may be unread. XML has no total or row-count path, so \
+                             there is no non-duplicating remedy: set `stop_when_short` if pages are \
+                             always full except the last, or drop pagination. \
+                             `allow_repeated_pages: true` (needs `max_pages`) pages past repeats: it \
+                             accepts duplicate rows, and a clamping server is read up to `max_pages` \
+                             times, duplicating its last page"
+                                .into(),
+                        ))?;
+                    }
+                    if record_count > 0
+                        && !seen_fingerprints.insert(fingerprint)
+                        && !adjacent
+                        && !self.config.allow_repeated_pages
+                    {
+                        Err::<(), _>(FaucetError::Source(
+                            "xml: pagination returned a page identical to an earlier, non-adjacent \
+                             page; the server is cycling pages (or two pages carry identical \
+                             records), so rows may be unread. Check the paging parameters; if \
+                             pages can legitimately repeat, set `allow_repeated_pages: true` \
+                             together with `max_pages`"
+                                .into(),
+                        ))?;
+                    }
+                }
                 yield records;
                 if cycled {
                     Err::<(), _>(FaucetError::Source(

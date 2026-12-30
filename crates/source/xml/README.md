@@ -87,7 +87,7 @@ faucet run pipeline.yaml
 |-------|------|---------|-------------|
 | `pagination` | `XmlPagination` | *(unset)* | Pagination strategy — see [Pagination](#pagination). When unset, exactly one request is made. |
 | `max_pages` | int | *(unset)* | Hard cap on pages fetched, across either pagination style. |
-| `allow_repeated_pages` | bool | `false` | Keep paging when a page holds the same records as an earlier, non-adjacent page, instead of failing the run — for feeds whose pages can legitimately repeat. Requires `max_pages` (refused at load otherwise). A page identical to the one just before it still ends paging; a body cursor repeating an earlier one always fails. |
+| `allow_repeated_pages` | bool | `false` | Page past repeated pages instead of failing the run — for feeds whose pages can legitimately repeat. Requires `max_pages` (refused at load otherwise). For `Offset` it covers an adjacent identical page and an earlier, non-adjacent one, and accepts duplicate rows (a clamping server is read up to `max_pages` times); it does not change the `PageNumber` adjacent echo, and a body cursor repeating an earlier one always fails. |
 | `allow_missing_records_path` | bool | `false` | Accept a response without the records' container as an empty page, for an API that omits it on an empty result. By default such a response fails the run. |
 
 ### Batching
@@ -304,11 +304,22 @@ pipeline:
 | `Offset` | `offset_param`, `limit_param`, `limit`, `stop_when_short` *(optional)* | A page returns zero records, or a loop is detected. The offset advances by the records received, so a server that clamps `limit` is still read in full. `stop_when_short: true` also stops on a page shorter than `limit`, for a server that never clamps but rejects an offset past the end. |
 | `BodyCursor` | `next_token_path`, `next_body` | The continuation token is absent/empty, or is the token just used. A token equal to an **earlier** one fails the run (the pages behind the loop were never read). |
 
-A page identical to the **previous** page ends paging (the server re-returned
-its last page). A page identical to an **earlier**, non-adjacent page fails the
-run, since the server is cycling or two pages carry identical records and rows
-may be unread; set `allow_repeated_pages: true` with `max_pages` for a feed
-whose pages can legitimately repeat.
+Repeated pages. For `Offset` paging a page identical to the **previous** page
+fails the run: the server may ignore the offset or clamp it to its last page
+(every row may already have been read), or two pages carry identical records, so
+rows may be unread. XML has no total or row-count path, so there is no
+non-duplicating remedy: set `stop_when_short` if pages are always full except
+the last, or drop pagination. A short page that `stop_when_short` ends is never
+treated as a repeat. For `PageNumber` paging a repeat of the previous page ends
+paging with a warning and a `faucet_source_page_echo_stops_total` count (a
+clamp-to-last-page echo is a legitimate end, but a server that ignores the page
+parameter looks identical, and XML has no bookmark to withhold, so that run ends
+green after page one). A page identical to an **earlier**, non-adjacent page
+fails the run in both styles. `allow_repeated_pages: true` (with `max_pages`)
+pages past repeats for `Offset`: it accepts duplicate rows, and a clamping server
+is read up to `max_pages` times, duplicating its last page; it does not change
+the `PageNumber` adjacent echo. `BodyCursor` paging does not fingerprint pages at
+all: identical pages under advancing tokens are all read.
 
 `max_pages` caps the total number of pages for all styles. With no `pagination` block, exactly one request is made. Every style — including `BodyCursor` and a `decode:` pipeline — emits each HTTP response's records as it arrives, so memory stays bounded by one response plus `batch_size`.
 
