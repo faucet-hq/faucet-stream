@@ -2016,3 +2016,78 @@ async fn a_failed_poll_is_tallied_once_in_the_trigger_list() {
         .unwrap();
     assert_eq!(row.errors_total, 1, "{row:?}");
 }
+
+/// #1168 CORE-R21: the version-2 key is adopted only after several polls in a
+/// row and then recorded for good, and a version-2 fire also claims its
+/// original key, so a peer deriving original keys cannot fire the event again.
+#[cfg(feature = "triggers-object-store")]
+#[tokio::test]
+async fn object_keys_move_to_version_two_once_and_claim_the_original_key() {
+    use faucet_cli::serve::history::Claim;
+    use faucet_cli::serve::triggers::object_arrival::ObjectArrivalWatcher;
+    use faucet_cli::serve::triggers::spec::{ArrivalMode, StartAt};
+    use faucet_cli::serve::triggers::watcher::Watcher;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as OPath;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("in.csv");
+    std::fs::write(&csv, "a\n1\n").unwrap();
+    let out = dir.path().join("out.jsonl");
+    let inline = inline_pipeline(csv.to_str().unwrap(), out.to_str().unwrap());
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(&format!(
+        "version: 1\ntriggers:\n  - name: drop\n    type: object_arrival\n    store: {{ type: s3, bucket: b }}\n    config: {}\n",
+        serde_json::to_string(&inline).unwrap()
+    ))
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = build_state(&compiled);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut w = ObjectArrivalWatcher::new(
+        Arc::new(compiled.triggers[0].clone()),
+        store.clone(),
+        "b".into(),
+        None,
+        ArrivalMode::PerObject,
+        Duration::from_secs(30),
+        StartAt::Beginning,
+        chrono::Utc::now(),
+    );
+    // Polls 1 and 2 are still on the original keys; poll 3 ratchets.
+    for i in 0..3 {
+        store
+            .put(&OPath::from(format!("in/{i}.json")), b"{}".to_vec().into())
+            .await
+            .unwrap();
+        assert!(w.poll(&state).await.unwrap());
+        let ratcheted = state.history().meta_get("trigger_keyv:drop").await.unwrap();
+        assert_eq!(ratcheted.is_some(), i == 2, "poll {i}");
+    }
+    wait_for_runs(&state, 3).await;
+    // The v2 fire left a marker on the original key of its object.
+    let page = state
+        .history()
+        .list(&ListFilter {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let v2 = page
+        .runs
+        .iter()
+        .filter_map(|r| r.idempotency_key.clone())
+        .find(|k| k.matches(':').count() >= 4 && k.ends_with(|c: char| c != 'Z'))
+        .expect("a version-2 key (it ends with the ETag)");
+    let legacy = v2.rsplit_once(':').unwrap().0.to_string();
+    let claim = state
+        .history()
+        .claim_idempotency(&legacy, "someone-else", "run-x", Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(
+        !matches!(claim, Claim::Fresh),
+        "the original key is taken: {claim:?}"
+    );
+}

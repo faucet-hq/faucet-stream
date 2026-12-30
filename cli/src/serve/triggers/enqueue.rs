@@ -395,6 +395,40 @@ async fn fire_one(
         Some(t) => format!("{key}:{t}"),
         None => key,
     };
+    // A version-2 event also claims its version-1 key: a peer still deriving
+    // the original keys that fires the same event finds it taken, and an event
+    // a peer already fired under its original key is not fired again (#1168,
+    // CORE-R21).
+    if let Some(legacy) = context::legacy_key(compiled.name(), event) {
+        let primary = idem(context::idempotency_key(compiled.name(), event));
+        let legacy = idem(legacy);
+        use crate::serve::history::Claim;
+        match state
+            .history()
+            .claim_idempotency(
+                &legacy,
+                &format!("v2-marker:{primary}"),
+                &format!("trigmarker:{primary}"),
+                state.idempotency_retention(),
+            )
+            .await
+        {
+            Ok(Claim::Fresh | Claim::InDoubt(_) | Claim::RunRemoved(_)) => {}
+            Ok(Claim::Replay(id)) if id.starts_with("trigmarker:") => {}
+            Ok(Claim::Replay(_) | Claim::Conflict) => {
+                tracing::info!(
+                    trigger = compiled.name(),
+                    "an event already fired under its original key"
+                );
+                metrics::coalesced(compiled.name());
+                return FireOutcome::Coalesced;
+            }
+            Err(e) => {
+                count_error(state, compiled, kind);
+                return FireOutcome::Error(format!("recording the original key: {e}"));
+            }
+        }
+    }
     let result = match (&compiled.spec.config, &compiled.spec.template) {
         (Some(config), _) => {
             let sub = match resolve_config(config, event, compiled.name(), fired_at).await {

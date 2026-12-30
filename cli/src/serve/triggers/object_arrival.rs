@@ -228,7 +228,13 @@ pub struct ObjectArrivalWatcher {
     pager: Option<Arc<dyn PaginatedListStore>>,
     /// `max_objects_per_poll`; `None` = the mode's default.
     max_objects: Option<u64>,
+    /// Consecutive polls every live member advertised `trigger_keys_v2`.
+    v2_observations: u32,
 }
+
+/// Polls in a row every member must advertise the version-2 key capability
+/// before it is adopted (and recorded for good).
+const KEY_V2_OBSERVATIONS: u32 = 3;
 
 /// Default most new objects one `per_object` poll holds: the oldest fire, the
 /// rest wait for later polls (#1168, CORE-R22).
@@ -406,7 +412,35 @@ impl ObjectArrivalWatcher {
             page_timeout: super::watcher::default_poll_timeout(poll),
             pager: None,
             max_objects: None,
+            v2_observations: 0,
         }
+    }
+
+    /// The key shape new events use. Once every live member has advertised
+    /// the capability for [`KEY_V2_OBSERVATIONS`] polls in a row, the decision
+    /// is stored for the trigger (a ratchet shared by every replica, read at
+    /// each poll), so a later capability flap cannot move events back to the
+    /// original keys; until then the original keys are used (#1168, CORE-R21).
+    async fn key_version(&mut self, state: &ServerState) -> u8 {
+        let history = state.history();
+        let key = format!("trigger_keyv:{}", self.name);
+        if matches!(history.meta_get(&key).await, Ok(Some(v)) if v == "2") {
+            return 2;
+        }
+        match crate::runtime::server::members_have(
+            state,
+            crate::serve::history::CAP_TRIGGER_KEYS_V2,
+        )
+        .await
+        {
+            Ok(true) => self.v2_observations += 1,
+            _ => self.v2_observations = 0,
+        }
+        if self.v2_observations >= KEY_V2_OBSERVATIONS && history.meta_put(&key, "2").await.is_ok()
+        {
+            return 2;
+        }
+        1
     }
 
     /// Bound the new objects one poll holds (`max_objects_per_poll`).
@@ -728,15 +762,7 @@ impl Watcher for ObjectArrivalWatcher {
         let fired_at = chrono::Utc::now().to_rfc3339();
         // The key shape every live member understands; a mixed cluster keeps
         // the original one until the rollout is done (#1168, CORE-R21).
-        let key_v = match crate::runtime::server::members_have(
-            state,
-            crate::serve::history::CAP_TRIGGER_KEYS_V2,
-        )
-        .await
-        {
-            Ok(true) => 2,
-            _ => 1,
-        };
+        let key_v = self.key_version(state).await;
         let mut fired = false;
         // A fire a retry cannot fix (a config that does not load for this
         // object) is skipped past and reported, so one bad object cannot

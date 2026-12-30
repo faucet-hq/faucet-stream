@@ -756,6 +756,25 @@ pub fn idempotency_key(name: &str, event: &TriggerEvent) -> String {
     }
 }
 
+/// The version-1 key of an event built with a version-2 key, claimed beside it
+/// so a peer still deriving version-1 keys cannot fire the same event a second
+/// time (#1168, CORE-R21). `None` for events keyed the original way.
+pub fn legacy_key(name: &str, event: &TriggerEvent) -> Option<String> {
+    match event {
+        TriggerEvent::Object {
+            bucket,
+            key,
+            last_modified,
+            key_v,
+            ..
+        } if *key_v >= 2 => Some(format!("trig:{name}:{bucket}:{key}:{last_modified}")),
+        TriggerEvent::ObjectBatch {
+            watermark, key_v, ..
+        } if *key_v >= 2 => Some(format!("trig:{name}:{watermark}")),
+        _ => None,
+    }
+}
+
 /// Auto labels attached to the enqueued run (low-cardinality by construction).
 pub fn labels(name: &str, event: &TriggerEvent) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
@@ -1216,6 +1235,16 @@ mod tests {
             idempotency_key("t", &batch("x", 2)),
             idempotency_key("t", &batch("y", 2))
         );
+        // A version-2 event also names its version-1 key; version 1 names none.
+        assert_eq!(
+            legacy_key("t", &batch("x", 2)).as_deref(),
+            Some("trig:t:2026-06-12T10:00:00Z")
+        );
+        assert_eq!(
+            legacy_key("t", &object(Some("a"), 2)).as_deref(),
+            Some("trig:t:b:k:2026-06-12T10:00:00Z")
+        );
+        assert!(legacy_key("t", &object(Some("a"), 1)).is_none());
     }
 
     #[test]
