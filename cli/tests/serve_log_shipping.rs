@@ -757,12 +757,23 @@ async fn serve_ships_a_runs_logs_and_reports_it_on_the_run() {
     // A finished run that captured logs but has neither a live buffer nor local
     // lines opens its SSE stream with the log-service link. (A queued run, or
     // one that never captured a line, has nothing to have aged out: #1168 R414,
-    // so the run is terminal and has a recorded drop.)
+    // so the run is terminal and has a delivery row.)
     record_run(&h, "aged-1", "old", None).await;
     let mut aged = h.get("aged-1").await.unwrap().unwrap();
     aged.status = faucet_cli::serve::history::RunStatus::Completed;
     h.upsert(&aged).await.unwrap();
-    h.log_ship_add_dropped("aged-1", 1).await.unwrap();
+    // Capturing logs leaves a delivery row; the local lines then age out.
+    h.record_run_logs("aged-1", &lines_at(Duration::from_secs(10), 2, "x"))
+        .await
+        .unwrap();
+    assert!(
+        h.log_ship_claim("aged-1", Duration::from_secs(5))
+            .await
+            .unwrap()
+    );
+    h.delete_run_logs_through("aged-1", u64::MAX - 1)
+        .await
+        .unwrap();
     let sse = client
         .get(format!("{base}/v1/runs/aged-1/logs"))
         .send()
