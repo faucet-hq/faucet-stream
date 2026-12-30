@@ -43,7 +43,7 @@ is flattened in alongside these fields:
 | `declare_queue`     | `bool`                  | `true`            | declare the queue before consuming (idempotent); `false` requires it to exist |
 | `queue_durable`     | `bool`                  | `true`            | durability of a declared queue (must match an existing queue) |
 | `bindings`          | `[{exchange, routing_key, exchange_kind?}]` | `[]` | exchange → queue bindings declared before consuming; `exchange_kind` (`direct`/`fanout`/`topic`/`headers`) also declares the exchange |
-| `prefetch`          | `Option<u16>`           | `batch_size`      | QoS window (`0` = unlimited). Under `on_sink_confirm` it must be `0` or ≥ `batch_size` |
+| `prefetch`          | `Option<u16>`           | `batch_size`      | QoS window (`0` = unlimited). Under `on_sink_confirm` it must be `0` or ≥ `batch_size`. A buffered `fetch_all` holds every delivery un-acked until the read succeeds, so it is bounded by `prefetch` (see below) |
 | `ack_mode`          | `on_sink_confirm`/`auto`| `on_sink_confirm` | see above |
 | `value_format`      | `json`/`string`/`bytes` | `json`            | body decoding (`bytes` → base64) |
 | `on_decode_error`   | `fail`/`skip`           | `fail`            | `skip` rejects the message without requeue (→ the queue's dead-letter exchange, if any) |
@@ -113,3 +113,20 @@ change those semantics.
 ## License
 
 Licensed under either of Apache-2.0 or MIT at your option.
+
+## Buffered reads and closing (#1168)
+
+- **`fetch_all` defers its ack.** Under `ack_mode: on_sink_confirm` a buffered
+  read acknowledges nothing until the whole read has succeeded, so an error on a
+  later page returns the error with every delivery still unacknowledged (the
+  broker requeues them) instead of losing the pages acked before it. Holding
+  deliveries un-acked is bounded by `prefetch`: a read that reaches it while
+  messages are still ready on the queue (checked with a passive declare on a
+  separate channel) fails with a typed error ("stalled at N unacknowledged
+  messages") instead of ending short; a read that holds exactly `prefetch`
+  messages with an empty queue succeeds. Library callers buffering more than
+  `prefetch` messages (default `batch_size`, 1000) must raise it or use
+  `stream_pages`, which acks page by page as before.
+- **Closing is bounded.** After a successful run the channel and connection
+  close under a 5 s bound and the run's call context; a close that fails, hangs
+  or is cancelled is only logged (the run is already complete and acknowledged).

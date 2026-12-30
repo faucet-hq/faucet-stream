@@ -208,43 +208,14 @@ enum Polled {
     Failed(FaucetError),
 }
 
-#[async_trait]
-impl Source for RabbitMqSource {
-    fn set_call_context(&self, ctx: faucet_core::CallContext) {
-        self.calls.install(ctx);
-    }
-
-    fn set_roundtrip_recorder(
-        &self,
-        recorder: std::sync::Arc<faucet_core::observability::RoundtripRecorder>,
-    ) {
-        self.calls.install_recorder(recorder);
-    }
-
-    async fn fetch_with_context(
-        &self,
-        context: &HashMap<String, Value>,
-    ) -> Result<Vec<Value>, FaucetError> {
-        let mut pages = self.stream_pages(context, self.config.batch_size);
-        let mut out = Vec::new();
-        while let Some(page) = pages.next().await {
-            out.extend(page?.records);
-        }
-        Ok(out)
-    }
-
-    /// Stream messages page-by-page. The trait-level `batch_size` is ignored in
-    /// favour of the config field.
-    ///
-    /// Under `on_sink_confirm` every page carries a small bookmark
-    /// (`{"queue", "consumed"}`) so the pipeline flushes the sink before asking
-    /// for the next page — that flush is what makes the deferred ack safe. The
-    /// bookmark is informational: the broker, not faucet, tracks the queue
-    /// position, so the source is not resumable from it.
-    fn stream_pages<'a>(
+impl RabbitMqSource {
+    /// The drain loop behind both the streaming and the buffered read.
+    /// `buffered = false` acks each page after it is written (the streaming
+    /// contract); `buffered = true` holds every delivery un-acked and acks once
+    /// at the end of a successful read.
+    fn pages<'a>(
         &'a self,
-        _context: &'a HashMap<String, Value>,
-        _batch_size: usize,
+        buffered: bool,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
         let cfg = &self.config;
         let batch_size = cfg.batch_size;
@@ -258,6 +229,9 @@ impl Source for RabbitMqSource {
         let idle = cfg.idle_timeout_secs.map(Duration::from_secs);
         let poll_fallback = Duration::from_millis(500);
         let deferred = cfg.ack_mode == AckMode::OnSinkConfirm;
+        // A buffered read under deferred acks acks nothing until it succeeds.
+        let defer_all = buffered && deferred;
+        let prefetch = cfg.effective_prefetch();
 
         Box::pin(async_stream::try_stream! {
             let calls = self.calls.get();
@@ -267,10 +241,12 @@ impl Source for RabbitMqSource {
             let mut acks = AckTracker::default();
             let mut buffer: Vec<Value> = Vec::with_capacity(cap);
             let mut total = 0usize;
+            // Deliveries a buffered read holds un-acked.
+            let mut held = 0usize;
             let mut last_at = Instant::now();
 
             loop {
-                if let Some(tag) = acks.take_durable() {
+                if !defer_all && let Some(tag) = acks.take_durable() {
                     calls.call_once("ack", ack(&channel, tag)).await?;
                     last_at = Instant::now();
                 }
@@ -304,6 +280,7 @@ impl Source for RabbitMqSource {
                                 buffer.push(build_record(payload, &meta, cfg.include_metadata));
                                 if deferred {
                                     acks.record(delivery.delivery_tag);
+                                    held += 1;
                                 }
                             }
                             Err(e) => match cfg.on_decode_error {
@@ -342,6 +319,27 @@ impl Source for RabbitMqSource {
                     )))?,
                     Polled::Failed(e) => Err(e)?,
                     Polled::Idle => {
+                        // At `prefetch` held deliveries the broker sends no more
+                        // until some are acked, which looks exactly like a drained
+                        // queue. Only a queue with nothing ready proves the read
+                        // complete; checked on a separate channel so a failed
+                        // passive declare cannot close the delivery channel and
+                        // drop the held deliveries (#1168 R216).
+                        if defer_all && cap_reached(held, prefetch) {
+                            let ready = calls
+                                .call_once("query", queue_depth(&conn, &cfg.queue))
+                                .await?;
+                            if ready == 0 {
+                                stop = true;
+                            } else {
+                                Err(FaucetError::Source(format!(
+                                    "rabbitmq: a buffered read stalled at {prefetch} unacknowledged \
+                                     messages (prefetch) with {ready} still on queue '{}'; raise \
+                                     prefetch or use stream_pages",
+                                    cfg.queue
+                                )))?;
+                            }
+                        }
                         if idle_expired(deadline) {
                             stop = true;
                         }
@@ -374,14 +372,58 @@ impl Source for RabbitMqSource {
                     calls.call_once("ack", ack(&channel, tag)).await?;
                 }
             }
-            if let Err(e) = channel.close(200, "faucet run complete".into()).await {
-                tracing::debug!(error = %e, "rabbitmq source: channel close failed");
-            }
-            if let Err(e) = conn.close(200, "faucet run complete".into()).await {
-                tracing::debug!(error = %e, "rabbitmq source: connection close failed");
-            }
+            // Everything is acked: a close that hangs must not hang the run.
+            close_quietly(&calls, channel, conn).await;
             tracing::info!(messages = total, queue = %cfg.queue, "rabbitmq source: stream complete");
         })
+    }
+}
+
+#[async_trait]
+impl Source for RabbitMqSource {
+    fn set_call_context(&self, ctx: faucet_core::CallContext) {
+        self.calls.install(ctx);
+    }
+
+    fn set_roundtrip_recorder(
+        &self,
+        recorder: std::sync::Arc<faucet_core::observability::RoundtripRecorder>,
+    ) {
+        self.calls.install_recorder(recorder);
+    }
+
+    async fn fetch_with_context(
+        &self,
+        context: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>, FaucetError> {
+        let _ = context;
+        // A buffered read defers its ack to the end: a later error leaves every
+        // delivery unacknowledged (the broker requeues them) instead of losing
+        // the pages acked before it. Holding deliveries un-acked is bounded by
+        // `prefetch`; a read that reaches it with messages still on the queue
+        // fails with a typed error (#1168 R216).
+        let mut pages = self.pages(true);
+        let mut out = Vec::new();
+        while let Some(page) = pages.next().await {
+            out.extend(page?.records);
+        }
+        Ok(out)
+    }
+
+    /// Stream messages page-by-page. The trait-level `batch_size` is ignored in
+    /// favour of the config field.
+    ///
+    /// Under `on_sink_confirm` every page carries a small bookmark
+    /// (`{"queue", "consumed"}`) so the pipeline flushes the sink before asking
+    /// for the next page — that flush is what makes the deferred ack safe. The
+    /// bookmark is informational: the broker, not faucet, tracks the queue
+    /// position, so the source is not resumable from it.
+    fn stream_pages<'a>(
+        &'a self,
+        _context: &'a HashMap<String, Value>,
+        _batch_size: usize,
+    ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
+        self.pages(false)
     }
 
     fn config_schema(&self) -> Value {
@@ -470,6 +512,75 @@ impl Source for RabbitMqSource {
         let _ = conn.close(200, "faucet check complete".into()).await;
         Ok(report)
     }
+}
+
+/// Time allowed to close the channel and connection of a finished run.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Close the channel and connection after a completed, fully acked run, under
+/// the call context and a short bound. A failed, timed-out or cancelled close is
+/// only logged: the run is already complete, and dropping the socket makes the
+/// broker release the connection (#1168 R218).
+async fn close_quietly(
+    calls: &faucet_core::CallContext,
+    channel: lapin::Channel,
+    conn: lapin::Connection,
+) {
+    bounded_close(calls, CLOSE_TIMEOUT, async {
+        channel
+            .close(200, "faucet run complete".into())
+            .await
+            .map_err(|e| FaucetError::Source(format!("channel close: {e}")))?;
+        conn.close(200, "faucet run complete".into())
+            .await
+            .map_err(|e| FaucetError::Source(format!("connection close: {e}")))
+    })
+    .await;
+}
+
+/// Run `close` as a short, unmetered `close` call; any failure is logged.
+async fn bounded_close(
+    calls: &faucet_core::CallContext,
+    timeout: Duration,
+    close: impl std::future::Future<Output = Result<(), FaucetError>>,
+) {
+    if let Err(e) = calls
+        .clone()
+        .with_timeout(timeout)
+        .with_roundtrip_metering(false)
+        .call_once("close", close)
+        .await
+    {
+        tracing::debug!(error = %e, "rabbitmq source: closing the connection did not complete");
+    }
+}
+
+/// Messages ready on `queue`, read with a passive declare on a short-lived
+/// channel of its own.
+async fn queue_depth(conn: &lapin::Connection, queue: &str) -> Result<u32, FaucetError> {
+    let channel = conn
+        .create_channel()
+        .await
+        .map_err(|e| amqp_error("open channel", e))?;
+    let declared = channel
+        .queue_declare(
+            queue.into(),
+            QueueDeclareOptions {
+                passive: true,
+                ..QueueDeclareOptions::default()
+            },
+            FieldTable::default(),
+        )
+        .await
+        .map_err(|e| amqp_error(&format!("check queue '{queue}'"), e))?;
+    let _ = channel.close(200, "depth checked".into()).await;
+    Ok(declared.message_count())
+}
+
+/// Whether `held` un-acked deliveries sit at the channel's `prefetch`
+/// (`0` = unlimited). Pure.
+fn cap_reached(held: usize, prefetch: u16) -> bool {
+    prefetch != 0 && held >= usize::from(prefetch)
 }
 
 fn page_bookmark(deferred: bool, queue: &str, consumed: usize) -> Option<Value> {
@@ -704,5 +815,49 @@ mod tests {
         };
         let report = s.check(&ctx).await.unwrap();
         assert_eq!(report.failed_count(), 1);
+    }
+
+    #[test]
+    fn the_prefetch_cap_is_reached_only_when_one_is_set() {
+        assert!(cap_reached(10, 10));
+        assert!(cap_reached(11, 10));
+        assert!(!cap_reached(9, 10));
+        assert!(!cap_reached(1_000_000, 0), "0 is unlimited");
+    }
+
+    /// #1168 R218: a close that never completes is bounded; a failed close is
+    /// only logged.
+    #[tokio::test]
+    async fn close_quietly_is_bounded() {
+        let calls = faucet_core::CallContext::new();
+        let started = Instant::now();
+        bounded_close(
+            &calls,
+            Duration::from_millis(100),
+            std::future::pending::<Result<(), FaucetError>>(),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the close was abandoned"
+        );
+        bounded_close(&calls, Duration::from_secs(5), async {
+            Err(FaucetError::Source("close failed".into()))
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_context_skips_the_close() {
+        let cancel = faucet_core::CancellationToken::new();
+        cancel.cancel();
+        let calls = faucet_core::CallContext::new().with_cancel(cancel);
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        bounded_close(&calls, Duration::from_secs(5), async {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
