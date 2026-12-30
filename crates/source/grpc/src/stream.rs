@@ -8,7 +8,9 @@ use faucet_core::{AuthSpec, Credential, FaucetError, SharedAuthProvider, StreamP
 use futures_core::Stream;
 use prost::Message;
 use prost::bytes::Bytes;
-use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor, SerializeOptions};
+use prost_reflect::{
+    DescriptorPool, DynamicMessage, MessageDescriptor, ReflectMessage as _, SerializeOptions,
+};
 use serde_json::Value;
 use std::pin::Pin;
 use std::time::Duration;
@@ -26,6 +28,9 @@ pub struct GrpcStream {
     /// Backend-call context (#880): connects, calls, every streamed message
     /// and every reconnect backoff run through it.
     calls: faucet_core::CallSlot,
+    /// The run's cancel token, taken by the next server-streaming read so a
+    /// cancel flushes the buffered tail (R94).
+    cancel: std::sync::Mutex<Option<faucet_core::CancellationToken>>,
 }
 
 impl GrpcStream {
@@ -50,11 +55,25 @@ impl GrpcStream {
         let pool = DescriptorPool::decode(Bytes::from(descriptor_bytes))
             .map_err(|e| FaucetError::Config(format!("failed to parse FileDescriptorSet: {e}")))?;
 
+        // A method whose cardinality disagrees with `rpc_kind` would silently
+        // read one message (unary mode on a stream) or fail late; refuse it
+        // while the config loads. A name with a matrix token is checked when
+        // it is resolved (R513).
+        if !config.service_name.contains("${") && !config.method_name.contains("${") {
+            check_rpc_kind(
+                &pool,
+                config.rpc_kind,
+                &config.service_name,
+                &config.method_name,
+            )?;
+        }
+
         Ok(Self {
             config,
             pool,
             auth_provider: None,
             calls: faucet_core::CallSlot::new(faucet_core::CallContext::new().without_timeout()),
+            cancel: std::sync::Mutex::new(None),
         })
     }
 
@@ -107,6 +126,7 @@ impl GrpcStream {
                     output_desc,
                     request_bytes,
                     usize::MAX,
+                    faucet_core::CancellationToken::new(),
                 );
                 let mut all = Vec::new();
                 while let Some(page) = std::future::poll_fn(|cx| pages.as_mut().poll_next(cx)).await
@@ -231,6 +251,7 @@ impl GrpcStream {
         output_desc: MessageDescriptor,
         request_bytes: Vec<u8>,
         page_chunk: usize,
+        cancel: faucet_core::CancellationToken,
     ) -> Pin<Box<dyn Stream<Item = Result<StreamPage, FaucetError>> + Send + 'a>> {
         let max_messages = self.config.max_messages.unwrap_or(usize::MAX);
         let records_path = self.config.records_path.as_deref();
@@ -239,12 +260,19 @@ impl GrpcStream {
             let mut emitted: usize = 0;
             let mut attempt: u32 = 0;
             let mut reauthed = false;
+            // When the oldest buffered record arrived (R517): the flush timer
+            // measures its age, not the silence since the last message.
+            let mut buffered_at: Option<std::time::Instant> = None;
             let calls = self.calls.get();
+            // Once `set_cancel` took the token the run's own token is not in
+            // the call context, so every await below is raced against it (R94).
+            let auth_calls = calls.clone().with_roundtrip_metering(false).without_timeout();
             let reads = calls.clone().with_roundtrip_metering(false);
             loop {
                 let failure = 'attempt: {
-                    let opened = calls
-                        .call_once("open", async {
+                    let Some(opened) = cancellable(
+                        &cancel,
+                        calls.call_once("open", async {
                             Ok(self
                                 .open_server_stream(
                                     &endpoint,
@@ -253,8 +281,13 @@ impl GrpcStream {
                                     request_bytes.clone(),
                                 )
                                 .await)
-                        })
-                        .await;
+                        }),
+                    )
+                    .await
+                    else {
+                        tracing::info!("gRPC server-streaming: run cancelled before the stream opened");
+                        return;
+                    };
                     let (mut streaming, sent) = match opened {
                         Ok(Ok(opened)) => opened,
                         Ok(Err(failure)) => break 'attempt *failure,
@@ -275,17 +308,35 @@ impl GrpcStream {
                             .config
                             .idle_timeout
                             .map(|t| t.saturating_sub(last_message.elapsed()));
-                        let wait = next_wait(idle_left, !buffer.is_empty());
-                        let Some(next) =
-                            with_timeout(wait, streaming.message().within_ctx(&reads, "read")).await
+                        let wait = next_wait(idle_left, buffered_at.map(|t| t.elapsed()));
+                        let (limit, flush_wait) = match wait {
+                            Wait::Idle(left) => (left, false),
+                            Wait::Flush(d) => (Some(d), true),
+                        };
+                        let Some(timed) = cancellable(
+                            &cancel,
+                            with_timeout(limit, streaming.message().within_ctx(&reads, "read")),
+                        )
+                        .await
                         else {
-                            if wait == idle_left {
+                            tracing::info!(
+                                messages = emitted,
+                                "gRPC server-streaming: run cancelled, flushing buffered messages"
+                            );
+                            if !buffer.is_empty() {
+                                yield StreamPage { records: std::mem::take(&mut buffer), bookmark: Some(received(emitted)) };
+                            }
+                            return;
+                        };
+                        let Some(next) = timed else {
+                            if !flush_wait {
                                 break 'attempt Failure::Idle(FaucetError::Source(format!(
                                     "gRPC server-streaming received no message for {}s",
                                     secs(self.config.idle_timeout)
                                 )));
                             }
                             yield StreamPage { records: std::mem::take(&mut buffer), bookmark: Some(received(emitted)) };
+                            buffered_at = None;
                             continue;
                         };
                         let next = match next {
@@ -306,12 +357,37 @@ impl GrpcStream {
                                 emitted += 1;
                                 attempt = 0;
                                 reauthed = false;
+                                if buffered_at.is_none() && !buffer.is_empty() {
+                                    buffered_at = Some(std::time::Instant::now());
+                                }
                                 while buffer.len() >= page_chunk {
                                     let page: Vec<Value> = buffer.drain(..page_chunk).collect();
                                     yield StreamPage { records: page, bookmark: Some(received(emitted)) };
                                 }
+                                // A partial drain keeps the burst's first
+                                // arrival time: the remainder is no older than
+                                // that, so it flushes no later than five
+                                // seconds after it.
+                                if buffer.is_empty() {
+                                    buffered_at = None;
+                                } else if buffered_at.is_some_and(|t| t.elapsed() >= BUFFER_FLUSH_AFTER) {
+                                    yield StreamPage { records: std::mem::take(&mut buffer), bookmark: Some(received(emitted)) };
+                                    buffered_at = None;
+                                }
                             }
                             Ok(None) => {
+                                if position < skip {
+                                    // The replay ended before reaching what was
+                                    // already delivered: it does not match the
+                                    // earlier stream, so messages may have been
+                                    // missed. Retrying would loop.
+                                    break 'attempt Failure::Fatal(FaucetError::Source(format!(
+                                        "gRPC reconnect replay ended after {position} message(s), \
+                                         before the {skip} already delivered; the server's replay \
+                                         does not match the earlier stream, so messages may have \
+                                         been missed"
+                                    )));
+                                }
                                 if !buffer.is_empty() {
                                     yield StreamPage { records: std::mem::take(&mut buffer), bookmark: Some(received(emitted)) };
                                 }
@@ -324,9 +400,13 @@ impl GrpcStream {
                         }
                     }
                 };
-                if !matches!(failure, Failure::Fatal(_)) && !buffer.is_empty() {
+                // Every kind of failure delivers the records already decoded
+                // before it ends the stream (R514): they were read intact, and
+                // the error that follows says why the feed stopped.
+                if !buffer.is_empty() {
                     yield StreamPage { records: std::mem::take(&mut buffer), bookmark: Some(received(emitted)) };
                 }
+                buffered_at = None;
                 match failure {
                     Failure::Idle(error) => {
                         if self.config.terminate_on_error {
@@ -338,13 +418,28 @@ impl GrpcStream {
                             "gRPC server-streaming idle; reconnecting (not counted against \
                              reconnect_max_attempts)"
                         );
-                        calls.wait(self.config.reconnect_initial_backoff).await?;
+                        match cancellable(&cancel, calls.wait(self.config.reconnect_initial_backoff)).await {
+                            Some(waited) => waited?,
+                            None => return,
+                        }
                     }
                     Failure::Unauthenticated { error, sent } => {
                         if !reauthed
                             && let (Some(provider), Some(cred)) = (&self.auth_provider, sent)
                         {
-                            provider.invalidate(&cred).await?;
+                            // Bounded by the run's deadline and cancel, with
+                            // no per-attempt timeout (R512, R94).
+                            let invalidated = cancellable(
+                                &cancel,
+                                auth_calls.call_once("auth", async {
+                                    provider.invalidate(&cred).await.map(|_| ())
+                                }),
+                            )
+                            .await;
+                            match invalidated {
+                                Some(done) => done?,
+                                None => return,
+                            }
                             reauthed = true;
                             continue;
                         }
@@ -380,7 +475,10 @@ impl GrpcStream {
                             error = %error,
                             "gRPC server-streaming transient error, reconnecting"
                         );
-                        calls.wait(backoff).await?;
+                        match cancellable(&cancel, calls.wait(backoff)).await {
+                            Some(waited) => waited?,
+                            None => return,
+                        }
                     }
                 }
             }
@@ -409,6 +507,7 @@ impl GrpcStream {
                 ))
             })?;
 
+        check_method_kind(&method, self.config.rpc_kind)?;
         let input_desc = method.input();
         let request_msg = DynamicMessage::deserialize(input_desc, request)
             .map_err(|e| FaucetError::Config(format!("failed to build request message: {e}")))?;
@@ -587,6 +686,21 @@ impl faucet_core::Source for GrpcStream {
         self.calls.install(ctx);
     }
 
+    /// A server-streaming read drains on cancel: it stops at the cancel,
+    /// delivers the records it has decoded and ends, so the pipeline writes
+    /// them before the run stops (R94). A unary call has no live buffer, so it
+    /// keeps the pipeline's own cancel handling.
+    fn set_cancel(&self, cancel: faucet_core::CancellationToken) -> bool {
+        if self.config.rpc_kind != RpcKind::ServerStreaming {
+            return false;
+        }
+        *self
+            .cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel);
+        true
+    }
+
     fn set_roundtrip_recorder(
         &self,
         recorder: std::sync::Arc<faucet_core::observability::RoundtripRecorder>,
@@ -663,7 +777,21 @@ impl GrpcStream {
         };
         match self.resolve_call(context) {
             Ok((endpoint, path, output_desc, request_bytes)) => {
-                self.server_stream_resolved(endpoint, path, output_desc, request_bytes, page_chunk)
+                // Taken so a later read never inherits this run's token.
+                let cancel = self
+                    .cancel
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .unwrap_or_default();
+                self.server_stream_resolved(
+                    endpoint,
+                    path,
+                    output_desc,
+                    request_bytes,
+                    page_chunk,
+                    cancel,
+                )
             }
             Err(e) => Box::pin(async_stream::stream! { yield Err(e); }),
         }
@@ -814,7 +942,70 @@ fn serialize_and_extract(
         .map_err(|e| {
             FaucetError::Transform(format!("failed to serialize gRPC response to JSON: {e}"))
         })?;
+    let mut json_value = json_value;
+    non_finite_to_null(&mut json_value, &msg.descriptor());
     faucet_core::util::extract_records_owned(json_value, records_path)
+}
+
+/// The JSON spellings of a non-finite `float` / `double`.
+fn is_non_finite_text(s: &str) -> bool {
+    matches!(s, "NaN" | "Infinity" | "-Infinity")
+}
+
+/// Turn a non-finite `float` / `double` into a counted `null` (R516).
+/// Protobuf's JSON mapping spells them as the strings `"NaN"`, `"Infinity"`
+/// and `"-Infinity"`; because the descriptor says the field is a float, a
+/// string there can only be that rendering, while a real string field that
+/// holds the text `NaN` is left alone. Walks singular, repeated and map
+/// fields and nested messages. Fields inside a `google.protobuf.Any` are not
+/// descriptor-walked and keep the string form.
+fn non_finite_to_null(value: &mut Value, desc: &MessageDescriptor) {
+    let Value::Object(map) = value else { return };
+    for field in desc.fields() {
+        if let Some(v) = map.get_mut(field.json_name()) {
+            scrub_field(v, &field);
+        }
+    }
+}
+
+fn scrub_field(v: &mut Value, field: &prost_reflect::FieldDescriptor) {
+    use prost_reflect::Kind;
+    if field.is_map() {
+        if let (Value::Object(entries), Kind::Message(entry)) = (v, field.kind()) {
+            let kind = entry.map_entry_value_field().kind();
+            for value in entries.values_mut() {
+                scrub_value(value, &kind);
+            }
+        }
+    } else if field.is_list() {
+        if let Value::Array(items) = v {
+            let kind = field.kind();
+            for item in items {
+                scrub_value(item, &kind);
+            }
+        }
+    } else {
+        scrub_value(v, &field.kind());
+    }
+}
+
+fn scrub_value(v: &mut Value, kind: &prost_reflect::Kind) {
+    use prost_reflect::Kind;
+    let null_if_non_finite = |v: &mut Value| {
+        if matches!(v, Value::String(s) if is_non_finite_text(s)) {
+            *v = Value::Null;
+            faucet_core::fidelity::record_non_finite();
+        }
+    };
+    match kind {
+        Kind::Float | Kind::Double => null_if_non_finite(v),
+        Kind::Message(m) => match m.full_name() {
+            "google.protobuf.FloatValue" | "google.protobuf.DoubleValue" => null_if_non_finite(v),
+            "google.protobuf.Any" => {}
+            _ => non_finite_to_null(v, m),
+        },
+        _ => {}
+    }
 }
 
 /// Reconnect delay after `attempt` consecutive transient failures: the
@@ -894,14 +1085,85 @@ fn is_transient(code: tonic::Code) -> bool {
 /// sent on its own.
 const BUFFER_FLUSH_AFTER: Duration = Duration::from_secs(5);
 
-/// How long to wait for the next message: the rest of `idle_timeout`, cut to
-/// [`BUFFER_FLUSH_AFTER`] while records are buffered.
-fn next_wait(idle_left: Option<Duration>, buffered: bool) -> Option<Duration> {
-    match (idle_left, buffered) {
-        (Some(left), true) => Some(left.min(BUFFER_FLUSH_AFTER)),
-        (None, true) => Some(BUFFER_FLUSH_AFTER),
-        (left, false) => left,
+/// What the next read waits for.
+#[derive(Debug, PartialEq)]
+enum Wait {
+    /// The rest of `idle_timeout` (`None` = no idle limit): expiry is an idle
+    /// failure.
+    Idle(Option<Duration>),
+    /// The time left until the oldest buffered record has waited
+    /// [`BUFFER_FLUSH_AFTER`]: expiry flushes the partial page.
+    Flush(Duration),
+}
+
+/// How long to wait for the next message. While records are buffered the
+/// flush timer is the AGE of the oldest one, so a steady trickle cannot keep a
+/// partial page back; an idle limit that comes first still wins (R517).
+fn next_wait(idle_left: Option<Duration>, buffered_age: Option<Duration>) -> Wait {
+    match buffered_age {
+        Some(age) => {
+            let flush = BUFFER_FLUSH_AFTER.saturating_sub(age);
+            match idle_left {
+                Some(left) if left <= flush => Wait::Idle(Some(left)),
+                _ => Wait::Flush(flush),
+            }
+        }
+        None => Wait::Idle(idle_left),
     }
+}
+
+/// Run `fut` unless `cancel` fires first (`None` = cancelled).
+async fn cancellable<F: std::future::Future>(
+    cancel: &faucet_core::CancellationToken,
+    fut: F,
+) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        out = fut => Some(out),
+    }
+}
+
+/// Refuse a method whose cardinality disagrees with `rpc_kind`, or that
+/// streams from the client (never supported).
+fn check_method_kind(
+    method: &prost_reflect::MethodDescriptor,
+    rpc_kind: RpcKind,
+) -> Result<(), FaucetError> {
+    let name = format!("{}/{}", method.parent_service().full_name(), method.name());
+    if method.is_client_streaming() {
+        return Err(FaucetError::Config(format!(
+            "grpc: method '{name}' streams from the client; client-streaming and bidirectional \
+             methods are not supported"
+        )));
+    }
+    match (method.is_server_streaming(), rpc_kind) {
+        (true, RpcKind::Unary) => Err(FaucetError::Config(format!(
+            "grpc: method '{name}' is server-streaming; set rpc_kind: server_streaming (unary \
+             mode would read only its first message)"
+        ))),
+        (false, RpcKind::ServerStreaming) => Err(FaucetError::Config(format!(
+            "grpc: method '{name}' is unary; set rpc_kind: unary"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// [`check_method_kind`] by name; a service or method the descriptor set does
+/// not hold is reported where the call is prepared.
+fn check_rpc_kind(
+    pool: &DescriptorPool,
+    rpc_kind: RpcKind,
+    service_name: &str,
+    method_name: &str,
+) -> Result<(), FaucetError> {
+    let Some(service) = pool.get_service_by_name(service_name) else {
+        return Ok(());
+    };
+    let Some(method) = service.methods().find(|m| m.name() == method_name) else {
+        return Ok(());
+    };
+    check_method_kind(&method, rpc_kind)
 }
 
 async fn with_timeout<F: std::future::Future>(
@@ -1274,11 +1536,31 @@ mod tests {
     #[test]
     fn the_wait_is_cut_to_the_flush_interval_only_while_records_are_buffered() {
         let d = Duration::from_secs;
-        assert_eq!(next_wait(Some(d(300)), false), Some(d(300)));
-        assert_eq!(next_wait(Some(d(300)), true), Some(BUFFER_FLUSH_AFTER));
-        assert_eq!(next_wait(Some(d(1)), true), Some(d(1)));
-        assert_eq!(next_wait(None, true), Some(BUFFER_FLUSH_AFTER));
-        assert_eq!(next_wait(None, false), None);
+        assert_eq!(next_wait(Some(d(300)), None), Wait::Idle(Some(d(300))));
+        assert_eq!(
+            next_wait(Some(d(300)), Some(Duration::ZERO)),
+            Wait::Flush(BUFFER_FLUSH_AFTER)
+        );
+        assert_eq!(
+            next_wait(Some(d(1)), Some(Duration::ZERO)),
+            Wait::Idle(Some(d(1)))
+        );
+        assert_eq!(
+            next_wait(None, Some(Duration::ZERO)),
+            Wait::Flush(BUFFER_FLUSH_AFTER)
+        );
+        assert_eq!(next_wait(None, None), Wait::Idle(None));
+    }
+
+    #[test]
+    fn next_wait_uses_the_age_of_the_oldest_record() {
+        let d = Duration::from_secs;
+        // Three seconds old: two seconds left, however recently a message came.
+        assert_eq!(next_wait(None, Some(d(3))), Wait::Flush(d(2)));
+        // Already older than the interval: flush now, no busy wait.
+        assert_eq!(next_wait(None, Some(d(9))), Wait::Flush(Duration::ZERO));
+        // An idle limit that coincides with the flush time reads as idle.
+        assert_eq!(next_wait(Some(d(2)), Some(d(3))), Wait::Idle(Some(d(2))));
     }
 
     #[test]

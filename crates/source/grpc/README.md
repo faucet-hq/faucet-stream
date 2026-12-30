@@ -13,7 +13,7 @@ Reach for it when you need to pull data out of an internal gRPC API — a list/g
 
 - **Dynamic protobuf, zero codegen** — point the source at a `FileDescriptorSet` (`.bin`) produced by `protoc`; it resolves the service/method, maps your JSON `request` onto the protobuf message, and decodes responses back to JSON. No `.proto` compilation into your binary.
 - **Two RPC kinds** — `unary` (one request → one response) and `server_streaming` (one request → a stream of responses). Server-streaming is consumed message-by-message and emitted as records arrive.
-- **Native streaming for server-streaming RPCs** — `stream_pages` yields a `StreamPage` each time `batch_size` messages accumulate (or after 5 s quiet with records buffered), bounding **both** source-side and sink-side memory for unbounded feeds; each page carries a flush-only bookmark, so the sink is flushed page by page.
+- **Native streaming for server-streaming RPCs** — `stream_pages` yields a `StreamPage` each time `batch_size` messages accumulate (or once the oldest buffered record has waited 5 s), bounding **both** source-side and sink-side memory for unbounded feeds; each page carries a flush-only bookmark, so the sink is flushed page by page.
 - **Resilient reconnect** — server-streaming reconnects on transient errors (dropped connections, stalls, `UNAVAILABLE`-class statuses) with exponential backoff (`reconnect_initial_backoff` → `reconnect_max_backoff`) and a finite attempt budget; permanent failures (auth, permissions, decode, bad `records_path`) fail the run at once. Delivery across a reconnect is at-least-once unless you opt into replay-prefix skipping.
 - **Timeouts** — `connect_timeout`, a unary / stream-start `timeout`, and a server-streaming `idle_timeout` between messages, so a stalled peer fails or reconnects instead of hanging.
 - **JSONPath record extraction** — `records_path` (e.g. `$.users[*]`) pulls a repeated field out of each response message; unset returns the whole response as a single record.
@@ -101,7 +101,7 @@ faucet run pipeline.yaml
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `rpc_kind` | enum | `unary` | `unary` (one request → one response) or `server_streaming` (one request → stream of responses). |
+| `rpc_kind` | enum | `unary` | `unary` (one request → one response) or `server_streaming` (one request → stream of responses). It must match the method's cardinality: a server-streaming method in `unary` mode (which would read only its first message), a unary method in `server_streaming` mode and any client-streaming method are refused with a `Config` error — when the source is built for a literal method name, and when a matrix-substituted name is resolved. |
 | `max_messages` | int | *(unset)* | Server-streaming only. Cap on streamed messages to consume before terminating. Unset = consume until the server closes the stream. |
 | `terminate_on_error` | bool | `false` | Server-streaming only. `true` propagates a transient stream error on first failure; `false` reconnects with backoff. |
 | `reconnect_initial_backoff` | int (seconds) | `1` | Server-streaming only. Initial reconnect backoff; doubles each failure up to `reconnect_max_backoff`. Must be `> 0`. |
@@ -261,13 +261,13 @@ A unary RPC returns one response containing all records. `stream_pages` falls ba
 
 ### Server-streaming RPCs
 
-When `rpc_kind: server_streaming`, the source calls `tonic::client::Grpc::server_streaming` and consumes the response stream message-by-message. Each streamed `DynamicMessage` is decoded via `prost-reflect`, converted to JSON, and (if `records_path` is set) flattened per message. `stream_pages` flushes a page every `batch_size` records, bounding **both** source-side and sink-side memory — the right mode for unbounded feeds. `batch_size = 0` drains the whole stream into a single page (good for short streams). Every page carries the flush-only bookmark `{"received": n}` (messages received so far), so the pipeline flushes the sink after each page and, with a `state:` block, stores that value; a quiet stream still cuts a partial page after 5 s, so it flushes at most every 5 s. A sink that commits on every flush (Iceberg, Delta, the file family) then makes one commit per page: raise `batch_size` for those and expect small commits on a trickle feed.
+When `rpc_kind: server_streaming`, the source calls `tonic::client::Grpc::server_streaming` and consumes the response stream message-by-message. Each streamed `DynamicMessage` is decoded via `prost-reflect`, converted to JSON, and (if `records_path` is set) flattened per message. `stream_pages` flushes a page every `batch_size` records, bounding **both** source-side and sink-side memory — the right mode for unbounded feeds. `batch_size = 0` drains the whole stream into a single page (good for short streams). Every page carries the flush-only bookmark `{"received": n}` (messages received so far), so the pipeline flushes the sink after each page and, with a `state:` block, stores that value; a partial page is cut once its oldest record has waited 5 s (a steady trickle cannot hold it back), so it flushes at most every 5 s. A sink that commits on every flush (Iceberg, Delta, the file family) then makes one commit per page: raise `batch_size` for those and expect small commits on a trickle feed.
 
 #### Reconnect on transient errors
 
 Transient stream errors trigger a reconnect with exponential backoff from `reconnect_initial_backoff`, doubling up to `reconnect_max_backoff`; after `reconnect_max_attempts` consecutive failures (10 by default) the error is surfaced. Transient means a failed connect, a stream start slower than `timeout`, or a status of `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `ABORTED`, `UNKNOWN` or `INTERNAL` (dropped connections surface as the last two). Every other status, an auth or metadata error, a protobuf decode error (`DATA_LOSS`), an oversized message (`OUT_OF_RANGE`) and a `records_path` error fail the run at once. Set `terminate_on_error: true` to fail on the first transient error too.
 
-No message within `idle_timeout` also reopens the stream, but a quiet feed is not a failure: those reconnects are not counted against `reconnect_max_attempts`. Records that have not filled a page are sent after 5 seconds without a new message, and before any reconnect, so a sparse feed never holds them back. With `reconnect_replay_from_start: false` (the default), a server that re-streams from the start on every call delivers a duplicate burst after each idle reconnect — raise `idle_timeout` (or set it to `null`) for such feeds, or set `reconnect_replay_from_start: true`.
+No message within `idle_timeout` also reopens the stream, but a quiet feed is not a failure: those reconnects are not counted against `reconnect_max_attempts`. Records that have not filled a page are sent once the oldest has waited 5 seconds, and before any reconnect or error, so a sparse feed never holds them back. With `reconnect_replay_from_start: false` (the default), a server that re-streams from the start on every call delivers a duplicate burst after each idle reconnect — raise `idle_timeout` (or set it to `null`) for such feeds, or set `reconnect_replay_from_start: true`.
 
 `UNAUTHENTICATED` with a shared `auth: { ref }` provider invalidates the rejected token and reopens the call once with a fresh one (unary calls too); a second rejection fails the run.
 
@@ -393,6 +393,20 @@ This crate has no optional features of its own. Enable it in the CLI/umbrella vi
 The crate exports `DESCRIPTOR` (RFC 0013). It declares no optional source capabilities: no exactly-once replay, discovery, sharding, columnar or native path. `faucet list --json` prints the declaration.
 
 ## Timeouts, cancellation and retries
+
+A server-streaming read **drains on cancel** (`set_cancel`): it stops at the
+cancel, delivers the records it has already decoded and ends, so the pipeline
+writes them before the run stops. Every wait (stream open, message read,
+reconnect backoff, idle wait, credential refresh) is raced against the cancel. A
+unary call has no live buffer and keeps the pipeline's own cancel handling. The
+records decoded before any failure, fatal or not, are delivered before the
+error. With `reconnect_replay_from_start: true`, a replay that ends before
+reaching the messages already delivered is an error (the server's replay does not
+match the earlier stream), not a clean end.
+
+A `float` / `double` that is `NaN` or infinite arrives as `null`, counted in the
+run summary (`non_finite`), not as protobuf's JSON string; inside a
+`google.protobuf.Any` it stays a string.
 
 Connects, unary calls, every streamed message and every reconnect backoff run
 through the pipeline's `CallContext` (#880): the run's cancel token stops a
