@@ -622,3 +622,7 @@ helm uninstall faucet
 The history PVC (`serve.persistence`) and a generated auth-token Secret carry
 `helm.sh/resource-policy: keep` and survive uninstall — delete them manually if
 you want a clean slate.
+
+## Upgrade notes
+
+- **`serve.terminationGracePeriodSeconds` floor (#1168).** `faucet serve` now waits for in-flight rollback, verify-repair and DLQ-replay operations at shutdown (`--shutdown-inline-grace-secs`, default 30 s), so the default period is **160** (was 130). The chart refuses a period below the sum of the shutdown windows plus 70 s (`serve.shutdownGraceSecs` + `serve.shutdownInlineGraceSecs` + 70, or the same flags in `serve.extraArgs`) and prints the arithmetic. A values file that pins `130` or lower fails to render on `helm upgrade` until you raise it to at least 160 or lower the windows.

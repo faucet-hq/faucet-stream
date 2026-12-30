@@ -42,13 +42,17 @@
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- /* #1168 R407: a stop waits for its drain (60 s), the cooperative flush
-       (30 s), the inline rollback / verify / replay operations (30 s), the
-       terminal writes the history refused (15 s) and the log persist and ship
-       (20 s): 60+30+30+15+10+10+5 = 160. A shorter period kills the pod
-       mid-rollback. */ -}}
-{{- if and .Values.serve.enabled (lt (int .Values.serve.terminationGracePeriodSeconds) 160) -}}
-{{- fail (printf "serve.terminationGracePeriodSeconds must be at least 160 (got %v): a stop waits 60 s for runs to drain, 30 s to flush cancelled runs, 30 s for rollback / verify / replay operations, 15 s for terminal writes and 20 s for logs, plus 5 s of margin. If you raised --shutdown-inline-grace-secs, raise this by the same amount." (.Values.serve.terminationGracePeriodSeconds)) -}}
+{{- /* #1168 R407: a stop waits for its drain, the cooperative flush (30 s), the
+       inline rollback / verify / replay operations, the terminal writes the
+       history refused (15 s) and the log persist and ship (20 s), plus 5 s:
+       grace + inline + 70 (60 + 30 + 70 = 160 by default). A shorter period
+       kills the pod mid-rollback. The grace flags come from the chart values
+       or serve.extraArgs. */ -}}
+{{- $grace := int (include "faucet-stream.graceArg" (list "--shutdown-grace-secs" .Values.serve.shutdownGraceSecs 60 .Values.serve.extraArgs)) -}}
+{{- $inline := int (include "faucet-stream.graceArg" (list "--shutdown-inline-grace-secs" .Values.serve.shutdownInlineGraceSecs 30 .Values.serve.extraArgs)) -}}
+{{- $floor := add $grace $inline 70 -}}
+{{- if and .Values.serve.enabled (lt (int .Values.serve.terminationGracePeriodSeconds) $floor) -}}
+{{- fail (printf "serve.terminationGracePeriodSeconds is %v but a stop can take %d s: %d s run drain (--shutdown-grace-secs) + 30 s flush of cancelled runs + %d s rollback / verify / replay operations (--shutdown-inline-grace-secs) + 15 s terminal writes + 20 s log persist and ship + 5 s margin. Raise it to at least %d, or lower the grace flags (serve.shutdownGraceSecs / serve.shutdownInlineGraceSecs)." .Values.serve.terminationGracePeriodSeconds $floor $grace $inline $floor) -}}
 {{- end -}}
 {{- if and .Values.serve.enabled (lt (int .Values.serve.localOutputs.retentionDays) 0) -}}
 {{- fail (printf "serve.localOutputs.retentionDays must be 0 (never expire) or a positive number of days (got %v)." .Values.serve.localOutputs.retentionDays) -}}

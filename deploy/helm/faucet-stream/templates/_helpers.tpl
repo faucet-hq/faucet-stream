@@ -375,6 +375,35 @@ sqlite
 {{- end -}}
 
 {{/*
+The seconds a shutdown flag ends up with: the chart value, overridden by the
+flag in serve.extraArgs (`--flag=N` or `--flag N`), else the server default.
+Call with (list "--flag" value default extraArgs).
+*/}}
+{{- define "faucet-stream.graceArg" -}}
+{{- $flag := index . 0 -}}
+{{- $out := int (index . 2) -}}
+{{- if index . 1 -}}{{- $out = int (index . 1) -}}{{- end -}}
+{{- $args := index . 3 | default list -}}
+{{- range $i, $a := $args -}}
+{{- $s := toString $a -}}
+{{- if hasPrefix (printf "%s=" $flag) $s -}}
+{{- $out = int (trimPrefix (printf "%s=" $flag) $s) -}}
+{{- else if and (eq $s $flag) (lt (add1 $i) (len $args)) -}}
+{{- $out = int (index $args (add1 $i)) -}}
+{{- end -}}
+{{- end -}}
+{{- $out -}}
+{{- end -}}
+
+{{/* "true" when serve.extraArgs already carries --flag, so the chart does not pass it twice. */}}
+{{- define "faucet-stream.hasArg" -}}
+{{- $flag := index . 0 -}}
+{{- range (index . 1 | default list) -}}
+{{- if or (eq (toString .) $flag) (hasPrefix (printf "%s=" $flag) (toString .)) -}}true{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The backend an inline serve.history.url names, read with the server's own
 --history grammar: "postgres", "sqlite" or "memory"; empty when there is no
 inline url or it is not one the server accepts. The process picks its backend
