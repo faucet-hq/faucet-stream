@@ -262,3 +262,52 @@ async fn json_column_mode_reports_no_schema() {
     let sink = MssqlSink::new(s).await.expect("sink");
     assert!(sink.current_schema().await.expect("schema").is_none());
 }
+
+// R64: a column both widened and relaxed keeps the widened type (the relax pass
+// used to re-state the pre-evolution BIGINT, undoing the widening).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_widened_and_relaxed_column_keeps_the_widened_type() {
+    let _serial = SERIAL.lock().await;
+    let (_c, port) = start_mssql().await;
+    let cfg = conn_cfg(port);
+    let pool = build_pool(&cfg, 4).await.expect("pool");
+    exec(
+        &pool,
+        "CREATE TABLE dbo.w (id INT NOT NULL, n BIGINT NOT NULL); \
+         INSERT INTO dbo.w VALUES (1, 9007199254740993)",
+    )
+    .await;
+    let sink = MssqlSink::new(sink_cfg(&cfg, "dbo.w")).await.expect("sink");
+    let evolution = SchemaEvolution {
+        additions: vec![],
+        widenings: vec![ColumnChange {
+            name: "n".into(),
+            from: Some(json!({"type": "integer"})),
+            to: json!({"type": ["number", "null"]}),
+        }],
+        relax_nullability: vec!["n".into()],
+    };
+    sink.evolve_schema(&evolution).await.expect("evolve");
+    let mut conn = pool.get().await.expect("checkout");
+    let rows = conn
+        .query(
+            "SELECT TYPE_NAME(system_type_id) AS t, is_nullable, \
+             (SELECT CAST(n AS NVARCHAR(40)) FROM dbo.w) AS v \
+             FROM sys.columns WHERE object_id = OBJECT_ID('dbo.w') AND name = 'n'",
+            &[],
+        )
+        .await
+        .expect("columns")
+        .into_first_result()
+        .await
+        .expect("columns");
+    assert_eq!(rows[0].get::<&str, _>("t"), Some("decimal"));
+    assert_eq!(rows[0].get::<bool, _>("is_nullable"), Some(true));
+    assert!(
+        rows[0]
+            .get::<&str, _>("v")
+            .unwrap()
+            .starts_with("9007199254740993"),
+        "the old value is exact"
+    );
+}

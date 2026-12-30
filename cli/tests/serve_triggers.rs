@@ -27,6 +27,7 @@ fn test_config() -> ServeConfig {
         cors_origins: vec![],
         body_limit_bytes: 1_048_576,
         shutdown_grace: Duration::from_secs(5),
+        shutdown_inline_grace: Duration::from_secs(30),
         retain_terminal_runs: Duration::from_secs(60),
         idempotency_retention: Duration::from_secs(60),
         log_retention: Duration::from_secs(0),
@@ -293,6 +294,8 @@ pipeline:
         key: "incoming/2026/10/06/data:part-1.jsonl".into(),
         size: 10,
         last_modified: "2026-10-06T00:00:00Z".into(),
+        etag: None,
+        key_v: 1,
     };
     let text = resolve_config_text(
         &PipelineRef::Path(s3_load.display().to_string()),
@@ -445,6 +448,71 @@ async fn object_arrival_cursor_survives_a_restart() {
         !third.poll(&state).await.unwrap(),
         "a fired object is not fired again"
     );
+}
+
+/// #1168 CORE-R22 / CORE-R21: a backlog larger than `max_objects_per_poll`
+/// fires over successive polls, oldest first and never more than the cap at a
+/// time, and every object fires once (distinct keys by ETag).
+#[cfg(feature = "triggers-object-store")]
+#[tokio::test]
+async fn object_arrival_drains_a_backlog_in_bounded_polls() {
+    use faucet_cli::serve::triggers::object_arrival::ObjectArrivalWatcher;
+    use faucet_cli::serve::triggers::spec::{ArrivalMode, StartAt};
+    use faucet_cli::serve::triggers::watcher::Watcher;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as OPath;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("in.csv");
+    std::fs::write(&csv, "a\n1\n").unwrap();
+    let out = dir.path().join("out.jsonl");
+    let inline = inline_pipeline(csv.to_str().unwrap(), out.to_str().unwrap());
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(&format!(
+        "version: 1\ntriggers:\n  - name: drop\n    type: object_arrival\n    max_objects_per_poll: 2\n    store: {{ type: s3, bucket: b }}\n    config: {}\n",
+        serde_json::to_string(&inline).unwrap()
+    ))
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = build_state(&compiled);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for i in 0..5 {
+        store
+            .put(
+                &OPath::from(format!("incoming/{i}.json")),
+                format!("{{\"n\":{i}}}").into_bytes().into(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut w = ObjectArrivalWatcher::new(
+        Arc::new(compiled.triggers[0].clone()),
+        store.clone(),
+        "b".into(),
+        None,
+        ArrivalMode::PerObject,
+        Duration::from_secs(30),
+        StartAt::Beginning,
+        chrono::Utc::now(),
+    )
+    .with_max_objects(Some(2));
+    for expected in [2usize, 4, 5] {
+        assert!(
+            w.poll(&state).await.unwrap(),
+            "a poll fires the next objects"
+        );
+        wait_for_runs(&state, expected).await;
+    }
+    assert!(!w.poll(&state).await.unwrap(), "the backlog is drained");
+    let page = state
+        .history()
+        .list(&ListFilter {
+            limit: 1_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.runs.len(), 5, "each object fired exactly once");
 }
 
 /// An object store whose listing yields one entry per `delay`, or never
@@ -850,6 +918,77 @@ async fn queue_depth_fires_once_on_rising_edge() {
     }
 }
 
+/// #1168 CORE-R19: a crossing that was submitted is settled in the shared
+/// edge, so a restarted watcher (a new instance over the same history) with
+/// the queue still above the threshold does not fire it again, and the next
+/// real crossing still fires.
+#[cfg(any(feature = "triggers-redis", feature = "triggers-kafka"))]
+#[tokio::test]
+async fn a_submitted_crossing_is_not_fired_again_after_a_restart() {
+    use async_trait::async_trait;
+    use faucet_cli::serve::triggers::queue_depth::{DepthProbe, QueueDepthWatcher};
+    use faucet_cli::serve::triggers::watcher::Watcher;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Scripted(Arc<AtomicU64>, Vec<u64>);
+    #[async_trait]
+    impl DepthProbe for Scripted {
+        async fn depth(&self) -> Result<u64, String> {
+            let i = self.0.fetch_add(1, Ordering::SeqCst) as usize;
+            Ok(*self.1.get(i).unwrap_or(&self.1[self.1.len() - 1]))
+        }
+        fn queue_label(&self) -> String {
+            "jobs".into()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("in.csv");
+    std::fs::write(&csv, "a\n1\n").unwrap();
+    let out = dir.path().join("out.jsonl");
+    let inline = inline_pipeline(csv.to_str().unwrap(), out.to_str().unwrap());
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(&format!(
+        "version: 1\ntriggers:\n  - name: drain\n    type: queue_depth\n    threshold: 5\n    queue: {{ type: redis, url: \"redis://x\", key: jobs }}\n    config: {}\n",
+        serde_json::to_string(&inline).unwrap()
+    ))
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = build_state(&compiled);
+    let watcher = |readings: Vec<u64>| {
+        QueueDepthWatcher::new(
+            Arc::new(compiled.triggers[0].clone()),
+            Box::new(Scripted(Arc::new(AtomicU64::new(0)), readings)),
+            5,
+            Duration::from_secs(30),
+        )
+    };
+    let mut first = watcher(vec![9]);
+    assert!(first.poll(&state).await.unwrap(), "the crossing fires");
+    assert_eq!(
+        state.history().trigger_edge_pending("drain").await.unwrap(),
+        None,
+        "the crossing is settled in the shared edge"
+    );
+    // A restart: a new watcher over the same history, queue still deep.
+    let mut restarted = watcher(vec![9, 9, 0, 9]);
+    assert!(!restarted.poll(&state).await.unwrap(), "no second fire");
+    assert!(!restarted.poll(&state).await.unwrap());
+    assert!(!restarted.poll(&state).await.unwrap(), "drained: re-arm");
+    assert!(
+        restarted.poll(&state).await.unwrap(),
+        "the next real crossing fires"
+    );
+    wait_for_runs(&state, 2).await;
+    let page = state
+        .history()
+        .list(&ListFilter {
+            limit: 1_000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.runs.len(), 2, "one run per crossing, not per watcher");
+}
+
 /// A queue_depth fire whose config cannot be built (here an unknown trigger
 /// token) runs nothing and reports a poll error, so the watcher backs off
 /// instead of reporting healthy.
@@ -1075,6 +1214,7 @@ async fn spawn_serve_with_triggers(
         cors_origin: vec![],
         body_limit_bytes: 1_048_576,
         shutdown_grace_secs: 5,
+        shutdown_inline_grace_secs: 30,
         retain_terminal_runs_secs: 604_800,
         idempotency_retention_secs: 86_400,
         log_retention_secs: 604_800,
@@ -1875,4 +2015,79 @@ async fn a_failed_poll_is_tallied_once_in_the_trigger_list() {
         .find(|t| t.name == "hook")
         .unwrap();
     assert_eq!(row.errors_total, 1, "{row:?}");
+}
+
+/// #1168 CORE-R21: the version-2 key is adopted only after several polls in a
+/// row and then recorded for good, and a version-2 fire also claims its
+/// original key, so a peer deriving original keys cannot fire the event again.
+#[cfg(feature = "triggers-object-store")]
+#[tokio::test]
+async fn object_keys_move_to_version_two_once_and_claim_the_original_key() {
+    use faucet_cli::serve::history::Claim;
+    use faucet_cli::serve::triggers::object_arrival::ObjectArrivalWatcher;
+    use faucet_cli::serve::triggers::spec::{ArrivalMode, StartAt};
+    use faucet_cli::serve::triggers::watcher::Watcher;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as OPath;
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("in.csv");
+    std::fs::write(&csv, "a\n1\n").unwrap();
+    let out = dir.path().join("out.jsonl");
+    let inline = inline_pipeline(csv.to_str().unwrap(), out.to_str().unwrap());
+    let file: faucet_cli::serve::triggers::spec::TriggersFile = faucet_cli::yaml::from_str(&format!(
+        "version: 1\ntriggers:\n  - name: drop\n    type: object_arrival\n    store: {{ type: s3, bucket: b }}\n    config: {}\n",
+        serde_json::to_string(&inline).unwrap()
+    ))
+    .unwrap();
+    let compiled = CompiledTriggers::compile(file).unwrap();
+    let state = build_state(&compiled);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut w = ObjectArrivalWatcher::new(
+        Arc::new(compiled.triggers[0].clone()),
+        store.clone(),
+        "b".into(),
+        None,
+        ArrivalMode::PerObject,
+        Duration::from_secs(30),
+        StartAt::Beginning,
+        chrono::Utc::now(),
+    );
+    // Polls 1 and 2 are still on the original keys; poll 3 ratchets.
+    for i in 0..3 {
+        store
+            .put(&OPath::from(format!("in/{i}.json")), b"{}".to_vec().into())
+            .await
+            .unwrap();
+        assert!(w.poll(&state).await.unwrap());
+        let ratcheted = state.history().meta_get("trigger_keyv:drop").await.unwrap();
+        assert_eq!(ratcheted.is_some(), i == 2, "poll {i}");
+    }
+    wait_for_runs(&state, 3).await;
+    // The v2 fire left a marker on the original key of its object.
+    let page = state
+        .history()
+        .list(&ListFilter {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let v2 = page
+        .runs
+        .iter()
+        .filter_map(|r| r.idempotency_key.clone())
+        .find(|k| k.matches(':').count() >= 4 && k.ends_with(|c: char| c != 'Z'))
+        .expect("a version-2 key (it ends with the ETag)");
+    let legacy = v2.rsplit_once(':').unwrap().0.to_string();
+    let claim = state
+        .history()
+        .claim_idempotency(&legacy, "someone-else", "run-x", Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(
+        !matches!(claim, Claim::Fresh),
+        "the original key is taken: {claim:?}"
+    );
 }

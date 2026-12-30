@@ -34,6 +34,7 @@ async fn fresh_sink() -> (TempDir, String, SqliteSink) {
     pool.close().await;
 
     let cfg = SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         database_url: url.clone(),
         table_name: "t".to_string(),
         column_mapping: SqliteColumnMapping::AutoMap,
@@ -62,6 +63,7 @@ async fn conformance_call_deadline() {
     // hung backend (#880): the write waits on the lock (busy_timeout 60 s).
     let (_dir, url, first) = fresh_sink().await;
     let second = SqliteSink::new(SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         database_url: url.clone(),
         table_name: "t".to_string(),
         column_mapping: SqliteColumnMapping::AutoMap,
@@ -203,6 +205,7 @@ async fn conformance_declared_capabilities() {
     .await;
 
     let overwrite = SqliteSink::new(SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         database_url: url.clone(),
         table_name: "t".to_string(),
         column_mapping: SqliteColumnMapping::AutoMap,

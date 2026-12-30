@@ -106,6 +106,8 @@ pub(crate) struct RedshiftDriver {
     /// `COPY` wants millions of rows per load; one `COPY` per 1000-row page
     /// produced many small commits, small unsorted blocks, and VACUUM
     /// pressure.
+    /// Set once a statement's outcome is unknown (see `commit_or_restore`).
+    poisoned: std::sync::OnceLock<String>,
     pending: tokio::sync::Mutex<faucet_core::PageAccumulator>,
     config: RedshiftSinkConfig,
     backend: Backend,
@@ -203,7 +205,10 @@ impl RedshiftDriver {
                 total += self
                     .insert_chunk(calls, chunk)
                     .await
-                    .map_err(|e| (done, e))?;
+                    // Statements acknowledged inside the chunk before the
+                    // failure are not lost to the caller: `landed` counts the
+                    // chunk's rows they cover.
+                    .map_err(|(landed, e)| (done + landed, e))?;
                 done += chunk.len();
             }
         }
@@ -216,6 +221,25 @@ impl RedshiftDriver {
         Ok(())
     }
 
+    /// Record that an earlier statement's outcome is unknown (once per sink).
+    fn poison(&self, e: &FaucetError) {
+        if self.poisoned.set(e.to_string()).is_ok() {
+            tracing::warn!(error = %e, "redshift: a statement's outcome is unknown; its rows were not retried so they cannot be duplicated");
+            faucet_core::io::record_unknown_outcome("redshift");
+        }
+    }
+
+    /// Fail fast after an unknown outcome (the accumulator path only).
+    fn check_poison(&self) -> Result<(), FaucetError> {
+        match self.poisoned.get() {
+            Some(e) => Err(FaucetError::Sink(format!(
+                "redshift: an earlier statement's outcome is unknown ({e}); its rows were not \
+                 retried so they cannot be duplicated; check the destination"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Commit a group the accumulator handed out; on failure put back the
     /// uncommitted rows of earlier pages (`rows[..keep_end]`), so a retried
     /// write or `flush` commits them instead of dropping them (SQL-04).
@@ -226,6 +250,14 @@ impl RedshiftDriver {
         keep_end: usize,
     ) -> Result<(), FaucetError> {
         if let Err((done, e)) = self.commit_group(calls, &rows).await {
+            // A failure that may have been applied must not put its rows back:
+            // the unwind flush would commit them a second time. They are left
+            // to the next run (the bookmark never advanced) and the sink
+            // refuses further accumulator writes.
+            if redshift_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
+                self.poison(&e);
+                return Err(e);
+            }
             if done < keep_end {
                 let mut rows = rows;
                 rows.truncate(keep_end);
@@ -414,6 +446,7 @@ impl RedshiftDriver {
             declared: faucet_core::DeclaredSlot::new(),
             known_columns: tokio::sync::Mutex::new(None),
             typed_columns: tokio::sync::Mutex::new(None),
+            poisoned: std::sync::OnceLock::new(),
             pending: tokio::sync::Mutex::new(faucet_core::PageAccumulator::bounded(
                 config.commit_rows,
                 config.commit_bytes,
@@ -651,15 +684,19 @@ impl RedshiftDriver {
 
     /// Load one chunk via multi-row `INSERT`, sub-chunked to respect the bind
     /// parameter cap.
+    /// On failure also says how many leading rows of `records` the statements
+    /// already acknowledged cover (records dropped by design before the failing
+    /// statement count as covered); a statement whose acknowledgement was lost
+    /// is not counted.
     async fn insert_chunk(
         &self,
         calls: &CallSlot,
         records: &[Value],
-    ) -> Result<usize, FaucetError> {
+    ) -> Result<usize, (usize, FaucetError)> {
         if records.is_empty() {
             return Ok(0);
         }
-        let typed = self.table_columns(calls).await?;
+        let typed = self.table_columns(calls).await.map_err(|e| (0, e))?;
         let records = &*utc_wall_times(records, &typed);
         let table_columns: Vec<String> = typed.iter().map(|(n, _)| n.clone()).collect();
         let present: Vec<String> = columns_present(records, &table_columns)
@@ -682,12 +719,15 @@ impl RedshiftDriver {
         if present.is_empty() {
             // Reporting the chunk as written would advance the bookmark past
             // rows that never landed (SQL-19).
-            return Err(FaucetError::Sink(format!(
-                "redshift: no field of the {} record(s) matches a column of {} (columns: {})",
-                records.len(),
-                self.table_ref(),
-                table_columns.join(", ")
-            )));
+            return Err((
+                0,
+                FaucetError::Sink(format!(
+                    "redshift: no field of the {} record(s) matches a column of {} (columns: {})",
+                    records.len(),
+                    self.table_ref(),
+                    table_columns.join(", ")
+                )),
+            ));
         }
 
         // Drop records that share *no* column with the table. `present` is the
@@ -695,10 +735,15 @@ impl RedshiftDriver {
         // emit an all-NULL row rather than the data the caller sent — the DuckDB
         // and SQLite sinks skip it, and so do we (#466 L1). A record with at
         // least one matching column is still inserted (missing columns → NULL).
-        let insertable: Vec<&Value> = records
+        let positions: Vec<usize> = records
             .iter()
-            .filter(|r| crate::copy::shares_a_column(r, &present))
+            .enumerate()
+            .filter(|(_, r)| crate::copy::shares_a_column(r, &present))
+            .map(|(i, _)| i)
             .collect();
+        let insertable: Vec<&Value> = positions.iter().map(|&i| &records[i]).collect();
+        // Leading records of `records` covered once `n` insertable rows landed.
+        let covered = |n: usize| if n == 0 { 0 } else { positions[n - 1] + 1 };
         let skipped = records.len() - insertable.len();
         if skipped > 0 {
             tracing::warn!(
@@ -723,11 +768,12 @@ impl RedshiftDriver {
 
         if let Backend::DataApi(api) = &self.backend {
             for sub in insertable.chunks(max_rows) {
-                for (statement, rows) in data_api_inserts(&self.table_ref(), &present, &casts, sub)?
+                for (statement, rows) in data_api_inserts(&self.table_ref(), &present, &casts, sub)
+                    .map_err(|e| (covered(total), e))?
                 {
                     Box::pin(api.execute(&calls.get(), Effect::Write, &statement))
                         .await
-                        .map_err(|e| prefixed(e, "redshift: INSERT failed"))?;
+                        .map_err(|e| (covered(total), prefixed(e, "redshift: INSERT failed")))?;
                     total += rows;
                 }
             }
@@ -736,19 +782,22 @@ impl RedshiftDriver {
         let Backend::Wire(pool) = &self.backend else {
             return Ok(total);
         };
-        let pool = pool.get(&calls.get()).await?;
+        let pool = pool.get(&calls.get()).await.map_err(|e| (0, e))?;
         for sub in insertable.chunks(max_rows) {
             let sql = insert_statement(&self.table_ref(), &present, &casts, sub.len());
             let mut q = sqlx::query(&sql);
             for record in sub {
                 let obj = record.as_object().ok_or_else(|| {
-                    FaucetError::Sink("redshift: insert requires JSON object records".into())
+                    (
+                        covered(total),
+                        FaucetError::Sink("redshift: insert requires JSON object records".into()),
+                    )
                 })?;
                 for (col, cast) in present.iter().zip(&casts) {
                     let value = crate::copy::field(obj, col);
                     q = match (cast, value) {
                         (Some(_), Some(Value::Number(n))) => q.bind(n.to_string()),
-                        _ => bind_json(q, value, col)?,
+                        _ => bind_json(q, value, col).map_err(|e| (covered(total), e))?,
                     };
                 }
             }
@@ -757,7 +806,8 @@ impl RedshiftDriver {
                     .await
                     .map_err(|e| FaucetError::Sink(format!("redshift: INSERT failed: {e}")))
             })
-            .await?;
+            .await
+            .map_err(|e| (covered(total), e))?;
             total += sub.len();
         }
         Ok(total)
@@ -1042,6 +1092,7 @@ impl RedshiftDriver {
     /// advances — records left in the accumulator after a "successful" run
     /// would be data loss with a green exit code.
     async fn flush_pending(&self, calls: &CallSlot) -> Result<(), FaucetError> {
+        self.check_poison()?;
         let group = {
             let mut open = self.pending.lock().await;
             open.finish()
@@ -1089,8 +1140,13 @@ impl RedshiftDriver {
         }
         match self.commit_group(calls, &loadable).await {
             Ok(()) => Ok(outcomes),
-            Err((0, e)) if loadable.len() == records.len() => Err(e),
             Err((done, e)) => {
+                if redshift_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
+                    self.poison(&e);
+                }
+                if done == 0 && loadable.len() == records.len() {
+                    return Err(e);
+                }
                 let message = e.to_string();
                 for &i in &at[done..] {
                     outcomes[i] = Err(FaucetError::Sink(format!(
@@ -1125,6 +1181,7 @@ impl RedshiftDriver {
         if records.is_empty() {
             return Ok(faucet_core::WriteReport::accepted(0));
         }
+        self.check_poison()?;
         self.ensure_table_ready(calls, records).await?;
         self.ensure_columns(calls, records).await?;
         // A record sharing no column with the table would load as an all-NULL
@@ -1315,3 +1372,53 @@ impl SinkDriver for RedshiftDriver {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether a failed Redshift statement may have been applied: one the server
+/// answered with an error (a failed Data API statement, a wire `Database`
+/// error) is rolled back and definitive; a lost answer, poll failure, timeout
+/// or cancel is not. Pure.
+pub(crate) fn redshift_fate(e: &FaucetError) -> faucet_core::io::OutcomeFate {
+    use faucet_core::io::OutcomeFate;
+    match e {
+        FaucetError::Sink(m)
+            if m.contains("statement failed:")
+                || m.contains("error returned from database")
+                // Refusals raised before any statement was sent.
+                || m.contains("has no columns or does not exist")
+                || m.starts_with("redshift: no field of the")
+                || m.starts_with("redshift: insert requires") =>
+        {
+            OutcomeFate::NotApplied
+        }
+        other => faucet_core::io::fate_of_http(other),
+    }
+}
+
+#[cfg(test)]
+mod fate_tests {
+    use super::*;
+
+    #[test]
+    fn redshift_failures_have_a_fate() {
+        use faucet_core::io::OutcomeFate::{NotApplied, Unknown};
+        let sink = |m: &str| FaucetError::Sink(m.into());
+        assert_eq!(
+            redshift_fate(&sink("redshift data api: statement failed: boom")),
+            NotApplied
+        );
+        assert_eq!(
+            redshift_fate(&sink(
+                "redshift: INSERT failed: error returned from database: x"
+            )),
+            NotApplied
+        );
+        assert_eq!(
+            redshift_fate(&sink("redshift: INSERT failed: connection reset")),
+            Unknown
+        );
+        assert_eq!(
+            redshift_fate(&sink("redshift data api: polling failed")),
+            Unknown
+        );
+    }
+}

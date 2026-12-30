@@ -106,9 +106,12 @@ pub trait SqlDialect: Send + Sync {
     /// How a record field is compared with a column name.
     fn column_matching(&self) -> ColumnMatching;
 
-    #[doc(hidden)]
-    fn preserves_key_types(&self) -> bool {
-        false
+    /// How the database compares key text, as a fold at least as coarse as its
+    /// equality: planners use it to keep keys that may be equal out of one
+    /// statement. Default: binary (identical text only), so non-ASCII keys
+    /// never split a page; case-insensitive dialects override it.
+    fn key_text_fold(&self) -> faucet_core::write_mode::TextFold {
+        faucet_core::write_mode::text_fold_exact
     }
 
     /// The column type a created or added column of base type `t` gets.
@@ -280,6 +283,13 @@ pub trait SqlDialect: Send + Sync {
         ))
     }
 
+    /// Options appended to every `CREATE TABLE` the dialect emits (MySQL pins
+    /// `ENGINE=InnoDB`, R62, so a server default of MyISAM cannot create a
+    /// non-transactional table under a transactional guarantee). Default: none.
+    fn table_options(&self) -> &'static str {
+        ""
+    }
+
     /// `CREATE TABLE IF NOT EXISTS` for a table inferred from a page, with a
     /// primary key over `key` when it is non-empty.
     fn create_table_sql(
@@ -297,9 +307,10 @@ pub trait SqlDialect: Send + Sync {
             defs.push(format!("PRIMARY KEY ({})", self.column_list(key)?));
         }
         Ok(format!(
-            "CREATE TABLE IF NOT EXISTS {} ({})",
+            "CREATE TABLE IF NOT EXISTS {} ({}){}",
             target.reference,
-            defs.join(", ")
+            defs.join(", "),
+            self.table_options()
         ))
     }
 
@@ -319,9 +330,10 @@ pub trait SqlDialect: Send + Sync {
         column: &str,
     ) -> Result<String, FaucetError> {
         Ok(format!(
-            "CREATE TABLE IF NOT EXISTS {} ({})",
+            "CREATE TABLE IF NOT EXISTS {} ({}){}",
             target.reference,
-            self.json_table_columns(column)?
+            self.json_table_columns(column)?,
+            self.table_options()
         ))
     }
 
@@ -525,6 +537,15 @@ pub trait SqlDialect: Send + Sync {
         }
     }
 
+    /// Insert one scope's commit token, or raise a lower one: a single
+    /// advance-only statement (binds: scope, token), so adopting a legacy
+    /// token can never move a watermark backward, however it races another
+    /// writer. A dialect that adopts legacy tokens must override this; the
+    /// default is the plain upsert.
+    fn commit_token_adopt_sql(&self) -> String {
+        self.commit_token_upsert_sql()
+    }
+
     /// Read one scope's commit token (binds: scope).
     fn commit_token_select_sql(&self) -> String {
         let (t, s, k) = self.commit_token_names();
@@ -605,6 +626,14 @@ mod tests {
     }
 
     #[test]
+    fn the_default_adopt_statement_is_the_plain_upsert() {
+        assert_eq!(
+            Ansi.commit_token_adopt_sql(),
+            Ansi.commit_token_upsert_sql()
+        );
+    }
+
+    #[test]
     fn provided_builders_have_a_generic_shape() {
         let d = Ansi;
         let t = TableTarget::new("t", "\"t\"");
@@ -640,5 +669,30 @@ mod tests {
             d.no_matching_column_message(0, &[], &[], "t")
                 .starts_with("ansi: record 0")
         );
+    }
+}
+
+/// Lower-case, trailing-space-insensitive, accent-insensitive text: NFKD with
+/// the combining marks removed. At least as coarse as the default collations of
+/// MySQL (`utf8mb4_0900_ai_ci`) and SQL Server (`*_CI_AS` and `*_CI_AI`).
+pub fn accent_insensitive_fold(s: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    s.trim_end_matches(' ')
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::accent_insensitive_fold as fold;
+
+    #[test]
+    fn the_fold_equates_case_accents_and_trailing_spaces() {
+        assert_eq!(fold("José "), "jose");
+        assert_eq!(fold("ZOË"), "zoe");
+        assert_eq!(fold("ｊose"), "jose", "NFKD folds width variants");
+        assert_ne!(fold("Jose"), fold("Zoë"));
     }
 }

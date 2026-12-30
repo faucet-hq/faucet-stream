@@ -143,26 +143,22 @@ fn sftp_type_bits_distinguish_untyped_from_known_special_files() {
 }
 
 #[tokio::test]
-async fn sftp_directory_selection_refuses_an_entry_still_untyped_after_stat() {
+async fn sftp_directory_selection_reads_an_entry_still_untyped_after_stat_as_a_file() {
     for permissions in [None, Some(0o644)] {
         let entries = vec![
             listed_entry("b.jsonl", Some(0o100644)),
             listed_entry("a.jsonl", permissions),
         ];
         let mut attempts = Vec::new();
-        let result = select_directory_files(entries, |path: String| {
+        let files = select_directory_files(entries, |path: String| {
             attempts.push(path.to_owned());
             std::future::ready(Ok(entry_metadata(permissions)))
         })
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(attempts, ["/data/a.jsonl"]);
-        assert!(matches!(
-            result,
-            Err(FaucetError::Source(message))
-                if message.contains("/data/a.jsonl")
-                    && message.contains("file type unavailable after STAT")
-        ));
+        assert_eq!(files, ["/data/a.jsonl", "/data/b.jsonl"]);
     }
 }
 

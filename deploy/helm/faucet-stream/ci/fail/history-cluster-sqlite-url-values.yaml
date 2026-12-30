@@ -1,0 +1,7 @@
+# expect-error: a clustered or multi-replica serve needs serve.history.url to be a postgres://
+serve:
+  replicaCount: 2
+  cluster:
+    enabled: true
+  history:
+    url: sqlite:/data/history.db

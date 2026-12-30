@@ -94,6 +94,12 @@ pub struct ExpandedNode {
     /// Whether the policy owner trusts this node's sink `attributes`
     /// ([`crate::config::AttributeTrust`]); `true` outside `faucet serve`.
     pub sink_attested: bool,
+    /// The sink destination is static: its resolved config holds no run-time
+    /// token (`${now.*}`, `${backfill.*}`, parent fields) and the config declares
+    /// no `params:`. Decides whether a legacy exactly-once watermark one page
+    /// ahead of the state store is adopted (R321). Conservatively `false` when
+    /// unsure.
+    pub sink_destination_static: bool,
     /// The same for the DLQ's `attributes`.
     pub dlq_attested: bool,
     /// Compiled schema-drift policy spec (pipeline-level; same for every node).
@@ -826,6 +832,7 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
             out.push(ExpandedNode {
                 opt_outs: Vec::new(),
                 sink_attested: true,
+                sink_destination_static: false,
                 dlq_attested: true,
                 id: ids[i].clone(),
                 row_index: i,
@@ -1713,6 +1720,7 @@ pub fn expand(cfg: &PipelineConfig) -> CliResult<Vec<ExpandedNode>> {
         let base = ExpandedNode {
             opt_outs: Vec::new(),
             sink_attested,
+            sink_destination_static: sink_destination_is_static(&merged_sink, cfg),
             dlq_attested,
             id: ids[i].clone(),
             row_index: i,
@@ -6407,5 +6415,132 @@ matrix:
             "attribute_not_exists(pk)",
         ))
         .expect("clock and vars tokens stay allowed");
+    }
+}
+
+/// Whether a row's sink destination can differ between runs without the config
+/// text saying so: a surviving `${...}` token in the resolved sink config
+/// (`${now.*}`, `${backfill.*}`, a parent field, `${partition.*}`,
+/// `${tenant.*}`) or a `params:` block (values are bound before parsing, so a
+/// param can move the destination without leaving a trace). `env`, `file`,
+/// secret and `vars` references are resolved at load and count as constants.
+pub fn sink_destination_is_static(
+    sink: &crate::config::ConnectorSpec,
+    cfg: &PipelineConfig,
+) -> bool {
+    !params_move_destination(cfg) && !sink.config.to_string().contains("${")
+}
+
+/// The `vars:` key a template materialization sets when a param moves the sink
+/// destination. Materialization binds the params and drops the `params:` block,
+/// so without this trace a `${param.table}` destination would look constant.
+pub const PARAM_DESTINATION_MARK: &str = "__faucet_param_destination";
+
+/// Whether params can move this config's destination: it still declares
+/// `params:`, or a template materialization recorded that a param reached the
+/// sink config ([`PARAM_DESTINATION_MARK`]).
+pub fn params_move_destination(cfg: &PipelineConfig) -> bool {
+    !cfg.params.is_empty()
+        || cfg
+            .vars
+            .as_ref()
+            .is_some_and(|v| v.contains_key(PARAM_DESTINATION_MARK))
+}
+
+/// Whether the (pre-bind) document lets a param reach a sink config: a
+/// `${param.*}` token inside any sink section, or a `${vars.*}` reference there
+/// while `vars:` itself holds a param token. Conservative: a false positive only
+/// makes a destination non-static (a legacy watermark is then refused instead of
+/// adopted, never skipped).
+pub fn document_params_reach_sink(doc: &serde_json::Value) -> bool {
+    fn sections<'a>(doc: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+        if let Some(p) = doc.get("pipeline") {
+            for k in ["sink", "sinks", "nodes", "dlq"] {
+                if let Some(v) = p.get(k) {
+                    out.push(v);
+                }
+            }
+        }
+        if let Some(rows) = doc.get("matrix").and_then(|m| m.as_array()) {
+            out.extend(rows.iter());
+        }
+    }
+    let mut sinks = Vec::new();
+    sections(doc, &mut sinks);
+    let text: Vec<String> = sinks.iter().map(|v| v.to_string()).collect();
+    if text.iter().any(|t| t.contains("${param.")) {
+        return true;
+    }
+    let vars_use_params = doc
+        .get("vars")
+        .is_some_and(|v| v.to_string().contains("${param."));
+    vars_use_params && text.iter().any(|t| t.contains("${vars."))
+}
+
+#[cfg(test)]
+mod destination_static_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_param_in_a_sink_section_moves_the_destination() {
+        let doc = json!({
+            "params": {"table": {"type": "string"}},
+            "pipeline": {
+                "source": {"type": "csv", "config": {}},
+                "sink": {"type": "postgres", "config": {"table": "${param.table}"}}
+            }
+        });
+        assert!(document_params_reach_sink(&doc));
+        // A param only in the source does not.
+        let doc = json!({
+            "pipeline": {
+                "source": {"type": "csv", "config": {"path": "${param.p}"}},
+                "sink": {"type": "postgres", "config": {"table": "t"}}
+            }
+        });
+        assert!(!document_params_reach_sink(&doc));
+        // Through vars.
+        let doc = json!({
+            "vars": {"t": "${param.table}"},
+            "pipeline": {"sink": {"type": "postgres", "config": {"table": "${vars.t}"}}}
+        });
+        assert!(document_params_reach_sink(&doc));
+    }
+
+    #[test]
+    fn a_param_in_a_matrix_row_moves_the_destination() {
+        let doc = json!({
+            "vars": {"t": "${param.table}"},
+            "pipeline": {"sink": {"type": "postgres", "config": {}}},
+            "matrix": [{"id": "a", "sink": {"config": {"table": "${vars.t}"}}}]
+        });
+        assert!(document_params_reach_sink(&doc));
+        let doc = json!({
+            "pipeline": {"sink": {"type": "postgres", "config": {}}},
+            "matrix": [{"id": "a", "sink": {"config": {"table": "t"}}}]
+        });
+        assert!(!document_params_reach_sink(&doc));
+    }
+
+    #[test]
+    fn a_materialized_template_keeps_the_trace_of_a_param_destination() {
+        let yaml = |vars: &str| {
+            format!(
+                "version: 1\nname: p\n{vars}pipeline:\n  source: {{type: csv, config: {{path: in.csv}}}}\n  sink: {{type: postgres, config: {{connection_url: 'postgresql://x', table: t}}}}\n"
+            )
+        };
+        let plain = PipelineConfig::from_text(&yaml(""), std::path::Path::new("t.yaml")).unwrap();
+        let plain_sink = plain.pipeline.sink.clone().unwrap();
+        assert!(sink_destination_is_static(&plain_sink, &plain));
+        // After materialization the params block is gone; the mark remains.
+        let marked = PipelineConfig::from_text(
+            &yaml(&format!("vars: {{{PARAM_DESTINATION_MARK}: true}}\n")),
+            std::path::Path::new("t.yaml"),
+        )
+        .unwrap();
+        let sink = marked.pipeline.sink.clone().unwrap();
+        assert!(params_move_destination(&marked));
+        assert!(!sink_destination_is_static(&sink, &marked));
     }
 }

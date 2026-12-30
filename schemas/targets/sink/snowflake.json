@@ -6,7 +6,8 @@
   "properties": {
     "account": {
       "description": "Snowflake account identifier (e.g. `\"xy12345.us-east-1\"`).",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "connection"
     },
     "warehouse": {
       "description": "Warehouse to use for the session.",
@@ -16,15 +17,18 @@
     "database": {
       "description": "Database name.",
       "type": "string",
-      "x-faucet-format": "name"
+      "x-faucet-format": "name",
+      "x-faucet-destination": "object"
     },
     "schema": {
       "description": "Schema name.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "table": {
       "description": "Target table name.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "role": {
       "description": "Optional role to assume for the session; without it Snowflake uses the\nuser's default role.",

@@ -451,14 +451,21 @@ impl RemoteBackend {
         format!("{}{}/", self.base, self.template.commit_ledger_dir_name())
     }
 
-    /// Download `key` into a private scratch file and read it as text.
+    /// List the direct children of the swap prefix `prefix` as names.
     async fn list_staged(&self, prefix: &str) -> Result<Vec<String>, FaucetError> {
         let mut names = Vec::new();
         for key in self.client.list(prefix).await? {
             match key.strip_prefix(prefix) {
                 Some("") => {}
                 Some(name) if !name.contains('/') => names.push(name.to_owned()),
-                _ => {
+                // Something else under the swap prefix (a console-made
+                // "folder" with children) is not staged output: leave it, so
+                // an operator's stray object never blocks recovery.
+                Some(_) => tracing::warn!(
+                    key = %self.client.describe(&key),
+                    "remote file sink: ignoring a nested object in the overwrite swap area"
+                ),
+                None => {
                     return Err(FaucetError::Sink(
                         "remote file sink: invalid entry in overwrite swap area".into(),
                     ));
@@ -1298,6 +1305,20 @@ pub(crate) mod tests {
         for w in workers {
             w.join().unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_nested_object_in_the_swap_area_is_not_staged_output() {
+        let mem = Arc::new(Mem::default());
+        let b = RemoteBackend::new(mem.clone(), "b/", &template("x"), None).unwrap();
+        let swap = b.swap_prefix().to_owned();
+        {
+            let mut o = mem.objects.lock().unwrap();
+            o.insert(format!("{swap}part-1"), b"x".to_vec());
+            o.insert(format!("{swap}folder/child"), b"y".to_vec());
+            o.insert(swap.clone(), Vec::new());
+        }
+        assert_eq!(b.list(Area::Swap).await.unwrap(), ["part-1"]);
     }
 
     #[tokio::test]

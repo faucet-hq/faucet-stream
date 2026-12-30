@@ -19,6 +19,34 @@ Reach for it when you want to land events, CDC streams, or query results into a 
 - **Dead-letter queue** — surfaces per-row `insertErrors` so only the rows BigQuery actually rejected are routed to the DLQ; committed rows are never duplicated.
 - **Client built once** — the authenticated BigQuery client is constructed (and credentials validated) in `new()` and reused for every write.
 
+## Typed payload fidelity (nested fields, absent STRUCTs, explicit nulls)
+
+- Nested keys are renamed to their STRUCT field's spelling at every level
+  (repeated STRUCTs included; JSON columns are untouched), unknown nested names
+  fail the page with dotted paths (`addr.zip`, `items[].n`), and two keys that
+  differ only in case under one STRUCT fail instead of being merged.
+- An absent or `null` non-repeated STRUCT is SQL `NULL` (not a struct of NULL
+  children). A repeated field cannot hold a `null` element (BigQuery arrays hold
+  none): the page fails before the query, naming the element.
+- On a matched upsert row, presence is computed in Rust (a reserved
+  `__faucet_p` field in the payload lists the non-key columns the record
+  holds, explicit `null` included), so an explicit `null` clears the column and
+  an absent key keeps it. A target column named `__faucet_p` is refused.
+  GoogleSQL semantics of these statements (`IF(.., NULL, STRUCT(..))`,
+  `JSON_QUERY` on a STRING element, `IN UNNEST(JSON_VALUE_ARRAY(..))`) are
+  pinned by unit tests of the generated text only; they were not run against a
+  live BigQuery project.
+
+## Request size
+
+An `insertAll` request is cut at 8 MiB of estimated payload (BigQuery rejects over
+10 MB), in addition to `batch_size` (`0` still means no row-count limit). A single
+row that alone exceeds the limit can never be sent: `write_batch_partial` fails it
+on its own (DLQ-routable) and `write_batch` refuses the page naming the row, before
+any request. The limit is a constant that mirrors the service's own.
+
+With `batch_size: 0` a big page is now sent as several requests. If a later request fails after earlier ones were accepted, `write_batch` fails the page and the retry re-sends the accepted chunks: rows carry no `insertId` unless `insert_id_field` is set, so BigQuery's best-effort dedup only applies with it (set it for key-bearing data). `write_batch_partial` (DLQ) reports the settled chunks truthfully and does not have this window.
+
 ## Installation
 
 ```bash
@@ -631,3 +659,19 @@ page (CDC, Kafka, Kinesis) makes the first flush commit the run's load job, and
 later appends then stream through `tabledata.insertAll` (see
 [Streaming & batching](#streaming--batching)), so all but the first page of such
 a run is billed at the streaming-insert rate and reported as `bytes_streamed`.
+
+## Keyed pages with weakly equal keys
+
+A keyed page whose keys may be equal to BigQuery (`7` and `"7"`, `true` and
+`"true"`, two spellings of a timestamp) is applied as ordered runs inside one
+multi-statement transaction; with `delivery: exactly_once` the watermark guard
+comes first and the token `MERGE` last, so the whole page and its token commit
+together.
+
+## Exactly-once watermark key
+
+Under `delivery: exactly_once` the sink stores its commit token under the pipeline scope **qualified by the destination**: the sink's `dataset_uri()` text, with credentials redacted (so rotating a password changes nothing). Two destinations that share a pipeline scope therefore never share a watermark.
+
+- **Changing the destination text starts a new key.** Editing the host, database, schema or table spelling in the sink config makes the next run look under a new key. With no earlier row it resumes from the state store's position; a page the sink had committed but the state store had not yet recorded can then be written once more (a duplicate, never a skipped page).
+- **A watermark from an earlier release** (stored under the bare scope) is read once on resume and is never deleted. At or below the state store's position it is ignored. Exactly one page ahead of it (the crash window), it is copied into the qualified key when the sink destination is static, and refused when the destination contains run-time tokens or `params:`. More than one page ahead it is refused whatever the destination, with a message naming both positions: restore the state store, or remove the legacy token row. A run is never resumed silently past pages this sink did not write.
+- `faucet state reset --rewind-token` and run rollback clear the legacy row together with the qualified one.

@@ -153,6 +153,51 @@ Step by step:
    - If `attempt_count < --cluster-max-attempts` → requeued back to `pending`.
    - If `attempt_count >= --cluster-max-attempts` → marked `failed` (poisoned).
 
+### Claims, fencing and recovery
+
+Every claim of a run or a shard carries its own random token, stored with the
+row. Everything an execution writes about the row (its start, its terminal
+result, handing it back) must present that token, so an earlier attempt of a
+run that was requeued and claimed again — even by the same replica — can
+neither start, finish nor release the later claim; it is cancelled as soon as
+the later claim registers, and counted in `faucet_serve_stale_attempts_total`.
+
+- **A run starts only after its start is recorded.** The start is written with
+  the claim's token before anything reaches a sink. If the history refuses it
+  (retried for at most a third of the lease TTL, 10 s at most) the run is
+  handed back to `pending`, not run and not failed, and counted in
+  `faucet_serve_run_start_refused_total`.
+- **A claim whose response was lost is released.** If the history commits a
+  claim but the answer never reaches the replica, the row would read `running`
+  under a renewed lease for good. Every claim-loop tick releases the claims
+  the replica holds but runs nothing for, back to `pending` without spending an
+  attempt (`faucet_serve_claims_recovered_total`).
+- **A claim that never started is not a poison run.** Only claims whose start
+  was recorded count toward `--cluster-max-attempts`.
+- **Claimed work holds an execution slot from the claim.** Runs and shards
+  draw on the same `--max-concurrent-runs` slots, taken before anything is
+  claimed, and a claim whose config cannot be re-loaded within five minutes
+  (a secrets or history outage) is handed back (`faucet_serve_claim_reload_timeouts_total`),
+  so a backlog never grows past capacity.
+- **Shutdown writes held results.** A run that finished but whose terminal
+  record the history refused is retried from the lease loop; a graceful stop
+  keeps renewing the lease and retries for up to 15 s
+  (`faucet_serve_finalize_drain_total`). Results still refused after that are
+  logged with their run ids and left to failover: the run is re-run by a peer
+  once the lease lapses. There is no durable outbox, so a crash, or a history
+  down longer than the drain, between the sink write and the terminal write
+  keeps the at-least-once contract described below. Set
+  `terminationGracePeriodSeconds` above the sum of the shutdown grace (60 s),
+  the cooperative flush (30 s), the rollback / verify / replay operations that
+  run inside a request (`--shutdown-inline-grace-secs`, 30 s), this drain
+  (15 s) and the log flush (20 s); the chart defaults to 160 and refuses less.
+- **A sharded run whose record this binary cannot read.** If every shard has
+  finished but the parent's record was written by a newer release, the sweep
+  skips it (it never rewrites a record it cannot read) and reports it:
+  `faucet_serve_sweep_blocked`, `sweep_blocked` on `/readyz`, and the
+  `FaucetServeSweepBlocked` alert. Finish the rolling upgrade and a member that
+  can read it finalizes it.
+
 ## Cross-instance cancel
 
 `POST /v1/runs/{id}/cancel` works correctly regardless of which instance receives

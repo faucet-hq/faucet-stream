@@ -1136,8 +1136,33 @@ fn ensure_durable_root(root: &Path) -> Result<(), FaucetError> {
                 root.display()
             ))
         })?;
-        for parent in root.ancestors().skip(1) {
-            sync_dir_blocking(parent)?;
+        sync_root_ancestors(&root, |dir| std::fs::File::open(dir)?.sync_all())?;
+    }
+    Ok(())
+}
+
+/// Fsync the state root's parent (where creating the root made an entry) and,
+/// best effort, the directories above it. An ancestor this process may
+/// traverse but not open (a mode 0711 home, a hardened image) or a filesystem
+/// refusing a directory fsync must not make the state store unusable.
+#[cfg(any(unix, test))]
+fn sync_root_ancestors(
+    root: &Path,
+    mut sync: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), FaucetError> {
+    for (index, parent) in root.ancestors().skip(1).enumerate() {
+        if let Err(e) = sync(parent) {
+            let tolerated = index >= 1
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+                );
+            if !tolerated {
+                return Err(FaucetError::State(format!(
+                    "failed to fsync state dir {}: {e}",
+                    parent.display()
+                )));
+            }
         }
     }
     Ok(())
@@ -1358,6 +1383,42 @@ impl FileStateStore {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
+    #[test]
+    fn unreadable_distant_ancestors_do_not_block_the_state_root() {
+        let root = std::path::Path::new("/a/b/c/state");
+        let denied = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        // Only the root's parent is required.
+        let mut seen = Vec::new();
+        sync_root_ancestors(root, |dir| {
+            seen.push(dir.to_path_buf());
+            if dir == Path::new("/a/b/c") {
+                Ok(())
+            } else {
+                denied(dir)
+            }
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 4, "every ancestor is still tried: {seen:?}");
+        let err = sync_root_ancestors(root, |dir| {
+            if dir == Path::new("/a/b/c") {
+                denied(dir)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("/a/b/c"), "{err}");
+        let err = sync_root_ancestors(root, |dir| {
+            if dir == Path::new("/a/b") {
+                Err(std::io::Error::other("disk"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("disk"), "{err}");
+    }
+
     use super::*;
 
     #[test]

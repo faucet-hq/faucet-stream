@@ -708,3 +708,19 @@ async fn every_page_flushes_the_sink_and_a_stored_bookmark_is_not_resumed() {
         assert!(stored.to_string().contains("received"), "{stored}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dataset_uri_names_the_endpoint_service_and_method_without_credentials() {
+    let server = common::start_server().await;
+    let endpoint = server.endpoint.replacen("://", "://user:s3cret@", 1);
+    let config = GrpcStreamConfig::new(
+        &endpoint,
+        "faucet.test.echo.EchoService",
+        "List",
+        common::descriptor_set_path(),
+    );
+    let stream = GrpcStream::new(config).unwrap();
+    let uri = stream.dataset_uri();
+    assert!(!uri.contains("s3cret") && !uri.contains("user:"), "{uri}");
+    assert!(uri.ends_with("/faucet.test.echo.EchoService/List"), "{uri}");
+}

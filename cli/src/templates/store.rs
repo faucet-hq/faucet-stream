@@ -1718,6 +1718,16 @@ async fn materialize_pair_selected(
     for pointer in caller_dlqs {
         bound.fields.insert(pointer, "overlay");
     }
+    // The destinations are known only now that the params are bound: two
+    // streams a template composed apart can bind to one table (#1168 R240).
+    if let Ok(bound_doc) = serde_json::from_str::<Value>(&body)
+        && let Some(why) = crate::destination::bound_template_collision(&bound_doc)
+    {
+        return Err(CliError::Config(format!(
+            "template '{}' v{} with sink '{}': {why}",
+            src_rec.id, src_rec.version, sink_rec.id
+        )));
+    }
     Ok(MaterializedConfig {
         template_id: src_rec.id.clone(),
         version: src_rec.version,
@@ -1811,7 +1821,25 @@ fn bind_document_for_run(
     } else {
         carried.clone()
     };
+    // Binding removes every trace of a param in the sink config. Record that one
+    // reached it, so the destination is not mistaken for a constant later (a
+    // legacy exactly-once watermark of another destination must not be adopted).
+    let params_reach_sink = crate::expand::document_params_reach_sink(&doc);
     let bound = params::bind_document_traced(&mut doc, supplied, BindMode::Strict, &carried)?;
+    if params_reach_sink && let Some(map) = doc.as_object_mut() {
+        let vars = map
+            .entry("vars")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if !vars.is_object() {
+            *vars = Value::Object(Default::default());
+        }
+        if let Some(vars) = vars.as_object_mut() {
+            vars.insert(
+                crate::expand::PARAM_DESTINATION_MARK.to_string(),
+                Value::Bool(true),
+            );
+        }
+    }
     // Drop the declaration block: materialization is the moment params cease to
     // exist. Leaving it would make any later load re-run the bind pass with no
     // supplied values and reject the config for a "missing" required param —
@@ -2944,6 +2972,71 @@ tests:
                 .starts_with("this sink template requires faucet >=999"),
             "{err}"
         );
+    }
+
+    /// Two streams whose per-stream text differs but whose destination does
+    /// not (the index is constant in the sink template; only a tuning key
+    /// follows the stream) are refused once the params bind (#1168 R240).
+    #[tokio::test]
+    async fn streams_bound_to_one_destination_are_refused_at_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store();
+        let src = register(&s, req(&source_template(dir.path())))
+            .await
+            .unwrap();
+        let es = |index: &str, per_stream: &str| {
+            format!(
+                "kind: sink-template
+name: es-out
+description: Elasticsearch
+sink:
+  type: elasticsearch
+  config:
+    base_url: https://search.acme.example
+    auth: {{ type: none }}
+{index}per_stream:
+{per_stream}
+"
+            )
+        };
+        let shared = register(
+            &s,
+            req(&es("    index: shared\n", "  id_field: \"${stream}_id\"")),
+        )
+        .await
+        .unwrap();
+        let err = materialize_pair(
+            &s,
+            (&src.id, src.version),
+            (&shared.id, shared.version),
+            &SuppliedParams::new(),
+            &BTreeMap::new(),
+            Materialize::Local,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("write the same destination"), "{err}");
+        assert!(err.contains("orders") && err.contains("customers"), "{err}");
+        assert!(err.contains("index"), "{err}");
+        assert!(
+            !err.contains("search.acme.example"),
+            "no value is printed: {err}"
+        );
+
+        let own = register(&s, req(&es("", "  index: \"${stream}\"")))
+            .await
+            .unwrap();
+        materialize_pair(
+            &s,
+            (&src.id, src.version),
+            (&own.id, own.version),
+            &SuppliedParams::new(),
+            &BTreeMap::new(),
+            Materialize::Local,
+        )
+        .await
+        .expect("each stream has its own index");
     }
 
     #[tokio::test]

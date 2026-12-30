@@ -22,6 +22,7 @@ base64.workspace = true
 async-stream = { workspace = true }
 futures.workspace = true
 tokio = { workspace = true, features = ["time"] }
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 faucet-conformance = { workspace = true, features = ["containers"] }

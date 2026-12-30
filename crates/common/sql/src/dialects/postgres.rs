@@ -297,6 +297,13 @@ impl SqlDialect for Postgres {
         )
     }
 
+    fn commit_token_adopt_sql(&self) -> String {
+        let (t, s, k) = self.commit_token_names();
+        format!(
+            "INSERT INTO {t} ({s}, {k}) VALUES ($1, $2) ON CONFLICT ({s}) DO UPDATE SET {k} = EXCLUDED.{k}, updated_at = now() WHERE {t}.{k} < EXCLUDED.{k}"
+        )
+    }
+
     fn journal_sql(&self) -> Option<JournalSql> {
         Some(JournalSql {
             quote,

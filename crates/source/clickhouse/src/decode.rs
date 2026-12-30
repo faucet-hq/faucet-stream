@@ -162,6 +162,26 @@ impl CompactDecoder {
         }
     }
 
+    /// The response ended: it must have carried the column header (names and
+    /// types). ClickHouse sends both lines even for an empty result, so a body
+    /// that stops before them was cut short (a dropped connection, a proxy
+    /// error page) and must not read as "no rows".
+    pub(crate) fn finish(self) -> Result<(), FaucetError> {
+        match self.state {
+            State::Rows(..) => Ok(()),
+            State::Names => Err(FaucetError::Source(
+                "ClickHouse: the response ended before the column header (an empty or truncated \
+                 body)"
+                    .into(),
+            )),
+            State::Types(_) => Err(FaucetError::Source(
+                "ClickHouse: the response ended after the column names, before the types (a \
+                 truncated body)"
+                    .into(),
+            )),
+        }
+    }
+
     /// Decode a whole buffered response body.
     pub(crate) fn decode_all(body: &str) -> Result<Vec<Value>, FaucetError> {
         let mut decoder = Self::default();
@@ -171,6 +191,7 @@ impl CompactDecoder {
                 rows.push(row);
             }
         }
+        decoder.finish()?;
         Ok(rows)
     }
 }
@@ -194,6 +215,20 @@ mod tests {
         );
     }
     use serde_json::json;
+
+    /// R228: the header (names and types) must arrive, even for no rows.
+    #[test]
+    fn a_body_that_ends_before_the_header_is_an_error() {
+        for body in ["", "[\"a\"]", "\n\n"] {
+            let e = CompactDecoder::decode_all(body).unwrap_err().to_string();
+            assert!(e.contains("ended"), "{body:?}: {e}");
+        }
+        assert!(
+            CompactDecoder::decode_all("[\"a\"]\n[\"Int32\"]")
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     fn decode(lines: &[&str]) -> Result<Vec<Value>, FaucetError> {
         CompactDecoder::decode_all(&lines.join("\n"))

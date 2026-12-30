@@ -7,11 +7,13 @@
     "connection_url": {
       "description": "MySQL connection URL (e.g. `mysql://user:pass@host/db`).",
       "type": "string",
-      "x-faucet-resource": "url"
+      "x-faucet-resource": "url",
+      "x-faucet-destination": "connection"
     },
     "table_name": {
       "description": "Target table name.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "column_mapping": {
       "description": "How to map JSON records to columns. Defaults to a single JSON column.",
@@ -28,6 +30,11 @@
       "format": "uint",
       "minimum": 0,
       "default": 1000
+    },
+    "allow_suppressed_inserts": {
+      "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.\nAny shortfall between the rows offered and the rows written then counts\nas skipped, whatever its cause.",
+      "type": "boolean",
+      "default": false
     },
     "max_connections": {
       "description": "Maximum number of connections in the pool. Defaults to 5.\n\nBounded on purpose: a finite pool keeps a wide fan-out from exhausting\nthe server's own connection limit. There is no \"unlimited\" setting.",

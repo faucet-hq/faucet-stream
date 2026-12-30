@@ -303,3 +303,10 @@ carries the run's counter there with `NonFiniteCounter::current()` and
 `fidelity::propagate`, so its non-finite values are counted on the right run.
 Then add the corpus to the connector's tests — see
 [Authoring connectors](/faucet-stream/extending/authoring-connectors/#values-the-fidelity-model).
+
+## DuckDB nested types
+
+Types Arrow cannot carry exactly (`UHUGEINT`, `BIT`, `BIGNUM`, `TIMETZ`, and a
+`HUGEINT` inside a container) are cast to `VARCHAR` wherever they appear —
+including inside `STRUCT`, `LIST`, `MAP`, `UNION` and array children — so their
+values arrive as exact text.

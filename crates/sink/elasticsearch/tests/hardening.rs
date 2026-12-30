@@ -4,6 +4,9 @@
 //! request timeouts.
 
 #![allow(deprecated)] // the tests drive the 1.x lifecycle hooks directly (RFC 0014)
+#[path = "support/mod.rs"]
+mod support;
+
 use faucet_core::{SeenKeys, Sink, WriteMode, WriteSpec};
 use faucet_sink_elasticsearch::{ElasticsearchSink, ElasticsearchSinkConfig};
 use serde_json::{Value, json};
@@ -254,7 +257,7 @@ async fn upserts_are_chunked_by_batch_size() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/_bulk"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"errors": false})))
+        .respond_with(support::BulkOk)
         .mount(&server)
         .await;
     let mut cfg = ElasticsearchSinkConfig::new(server.uri(), "idx").with_batch_size(2);
@@ -284,7 +287,7 @@ async fn a_hung_request_times_out() {
         .and(path("/_bulk"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!({"errors": false}))
+                .set_body_json(json!({"errors": false, "items": [{"index": {"status": 201}}]}))
                 .set_delay(std::time::Duration::from_secs(30)),
         )
         .mount(&server)

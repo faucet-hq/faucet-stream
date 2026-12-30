@@ -141,13 +141,21 @@ pub(crate) fn request_canon(req: &WriteRequest, keys: &[String]) -> Option<Strin
     req.delete_request().map(|d| key_canon(d.key(), keys))
 }
 
-fn is_delete_marked(rec: &Value, spec: &WriteSpec) -> bool {
+/// Whether the record's marker field holds one of the delete values. A plain
+/// record carries the marker as a JSON string only (a map `{"S": "x"}` is data,
+/// not a marker); a typed record carries it as exactly `{"S": "<value>"}`.
+fn is_delete_marked(rec: &Value, spec: &WriteSpec, format: ValueFormat) -> bool {
     let Some(dm) = &spec.delete_marker else {
         return false;
     };
-    rec.get(&dm.field)
-        .and_then(|v| v.as_str().or_else(|| v.get("S").and_then(Value::as_str)))
-        .is_some_and(|s| dm.values.iter().any(|m| m == s))
+    let marker = match (rec.get(&dm.field), format) {
+        (Some(Value::String(s)), ValueFormat::Plain) => Some(s.as_str()),
+        (Some(Value::Object(o)), ValueFormat::Typed) if o.len() == 1 => {
+            o.get("S").and_then(Value::as_str)
+        }
+        _ => None,
+    };
+    marker.is_some_and(|s| dm.values.iter().any(|m| m == s))
 }
 
 /// A typed key value (`{"S": "a"}`) as the table's declared key type.
@@ -181,17 +189,20 @@ fn row_error(mode: WriteMode, msg: String) -> FaucetError {
 /// [`plan_as`] for plain-JSON records.
 #[cfg(test)]
 pub(crate) fn plan(records: &[Value], spec: &WriteSpec, keys: &[KeyAttribute]) -> Planned {
-    plan_as(records, spec, keys, ValueFormat::Plain)
+    plan_as(records, spec, keys, ValueFormat::Plain, false)
 }
 
 /// Plan a page. `keys` is the table's key schema (partition key first); key
 /// attributes are written as the table's declared type. `format` says how the
-/// records carry attribute values.
+/// records carry attribute values. With `ordered` (a conditional write) rows
+/// are not coalesced: each condition is evaluated against the state the
+/// previous row of its key left, so every row keeps its own op in page order.
 pub(crate) fn plan_as(
     records: &[Value],
     spec: &WriteSpec,
     keys: &[KeyAttribute],
     format: ValueFormat,
+    ordered: bool,
 ) -> Planned {
     let names: Vec<String> = keys.iter().map(|k| k.name.clone()).collect();
     let mode = spec.write_mode;
@@ -232,7 +243,7 @@ pub(crate) fn plan_as(
         }
         let is_delete = match mode {
             WriteMode::Delete => true,
-            WriteMode::Upsert => is_delete_marked(rec, spec),
+            WriteMode::Upsert => is_delete_marked(rec, spec, format),
             _ => false,
         };
         let kind = if is_delete {
@@ -265,14 +276,14 @@ pub(crate) fn plan_as(
         let canon = match &kind {
             OpKind::Put(item) | OpKind::Delete(item) => key_canon(item, &names),
         };
-        match slots.get(&canon) {
+        match slots.get(&canon).filter(|_| !ordered) {
             Some(&slot) => {
                 let op = &mut planned.ops[slot];
                 op.kind = kind;
                 op.rows.push(i);
             }
             None => {
-                slots.insert(canon.clone(), planned.ops.len());
+                slots.entry(canon.clone()).or_insert(planned.ops.len());
                 planned.ops.push(Op {
                     rows: vec![i],
                     kind,
@@ -588,7 +599,13 @@ mod tests {
             "big": {"N": "12345678901234567890.123456789"},
             "nested": {"M": {"bs": {"BS": ["Ag=="]}}}
         })];
-        let p = plan_as(&rows, &WriteSpec::default(), &keys(), ValueFormat::Typed);
+        let p = plan_as(
+            &rows,
+            &WriteSpec::default(),
+            &keys(),
+            ValueFormat::Typed,
+            false,
+        );
         assert!(p.failures.is_empty(), "{:?}", p.failures);
         let OpKind::Put(item) = &p.ops[0].kind else {
             panic!("expected a put")
@@ -635,6 +652,7 @@ mod tests {
                 &WriteSpec::default(),
                 &keys(),
                 ValueFormat::Typed,
+                false,
             );
             let err = p.failures[&0].to_string();
             assert!(err.contains(want), "{row}: {err}");
@@ -654,7 +672,7 @@ mod tests {
             json!({"pk": {"S": "b"}, "sk": {"N": "2"}, "op": {"S": "u"}, "v": {"BOOL": true}}),
             json!({"pk": {"S": "c"}, "sk": {"N": "3"}, "op": "d"}),
         ];
-        let p = plan_as(&rows, &s, &keys(), ValueFormat::Typed);
+        let p = plan_as(&rows, &s, &keys(), ValueFormat::Typed, false);
         assert!(p.failures.is_empty(), "{:?}", p.failures);
         assert!(matches!(p.ops[0].kind, OpKind::Delete(_)));
         let OpKind::Put(item) = &p.ops[1].kind else {
@@ -662,16 +680,78 @@ mod tests {
         };
         assert!(!item.contains_key("op"));
         assert_eq!(item["v"], AttributeValue::Bool(true));
-        assert!(matches!(p.ops[2].kind, OpKind::Delete(_)));
+        // A typed record carries its marker as `{"S": "d"}`; a bare string is
+        // not the marker, so the row is an upsert (the marker field is stripped).
+        assert!(matches!(p.ops[2].kind, OpKind::Put(_)));
         let d = plan_as(
             &[json!({"pk": {"S": "a"}, "sk": {"N": "9"}})],
             &spec(WriteMode::Delete),
             &keys(),
             ValueFormat::Typed,
+            false,
         );
         let OpKind::Delete(key) = &d.ops[0].kind else {
             panic!("expected a delete")
         };
         assert_eq!(key["sk"], AttributeValue::N("9".into()));
+    }
+
+    #[test]
+    fn a_plain_map_is_not_a_delete_marker() {
+        let mut s = spec(WriteMode::Upsert);
+        s.delete_marker = Some(DeleteMarker {
+            field: "op".into(),
+            values: vec!["x".into()],
+        });
+        let rows = vec![
+            json!({"pk": "a", "sk": 1, "op": {"S": "x"}}),
+            json!({"pk": "b", "sk": 2, "op": "x"}),
+        ];
+        let plain_keys = vec![
+            faucet_common_dynamodb::KeyAttribute {
+                name: "pk".into(),
+                scalar: ScalarType::String,
+                role: faucet_common_dynamodb::KeyRole::Hash,
+            },
+            faucet_common_dynamodb::KeyAttribute {
+                name: "sk".into(),
+                scalar: ScalarType::Number,
+                role: faucet_common_dynamodb::KeyRole::Range,
+            },
+        ];
+        let p = plan_as(&rows, &s, &plain_keys, ValueFormat::Plain, false);
+        assert!(p.failures.is_empty(), "{:?}", p.failures);
+        let OpKind::Put(_) = &p.ops[0].kind else {
+            panic!("a map holding S is not a marker: expected a put")
+        };
+        assert!(matches!(p.ops[1].kind, OpKind::Delete(_)));
+    }
+
+    #[test]
+    fn conditional_pages_keep_every_row_in_order() {
+        let rows = vec![
+            json!({"pk": {"S": "a"}, "sk": {"N": "1"}, "v": {"N": "1"}}),
+            json!({"pk": {"S": "a"}, "sk": {"N": "1"}, "v": {"N": "2"}}),
+        ];
+        let merged = plan_as(
+            &rows,
+            &WriteSpec::default(),
+            &keys(),
+            ValueFormat::Typed,
+            false,
+        );
+        assert_eq!(merged.ops.len(), 1);
+        assert_eq!(merged.ops[0].rows, vec![0, 1]);
+        let kept = plan_as(
+            &rows,
+            &WriteSpec::default(),
+            &keys(),
+            ValueFormat::Typed,
+            true,
+        );
+        assert_eq!(kept.ops.len(), 2);
+        assert_eq!(kept.ops[0].rows, vec![0]);
+        assert_eq!(kept.ops[1].rows, vec![1]);
+        assert_eq!(kept.ops[0].canon, kept.ops[1].canon);
     }
 }

@@ -160,7 +160,9 @@ async fn append_rollback_deletes_only_the_runs_rows() {
         .rollback_run("r1", &opts(RollbackMode::Append))
         .await
         .unwrap();
-    assert!(again.note.unwrap().contains("no rows"));
+    // A repeat of a committed undo is answered from its tombstone.
+    assert!(again.applied, "{again:?}");
+    assert!(again.note.unwrap().contains("already undone"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -305,16 +307,18 @@ async fn upsert_rollback_restores_before_images_and_guards_later_runs() {
     assert_eq!(r.get::<String, _>("s"), "1.50");
     assert!(r.get::<String, _>("j").starts_with("2026-01-01"));
     pool.close().await;
+    // The run's before-images are gone; what remains is its undo tombstone.
     assert_eq!(
         scalar(&url, "SELECT count(*) FROM _faucet_run_journal").await,
-        0
+        1
     );
 
     // forget_run drops a run's journal.
     sink.write_batch(&[user(5, "x", "r1")]).await.unwrap();
     assert_eq!(
         scalar(&url, "SELECT count(*) FROM _faucet_run_journal").await,
-        1
+        2,
+        "the new before-image and the earlier undo's tombstone"
     );
     sink.forget_run("r1").await.unwrap();
     assert_eq!(
@@ -409,24 +413,34 @@ async fn overwrite_rollback_renames_the_previous_table_back() {
         ]
     );
     assert!(!table_exists(&url, "users__faucet_prev").await);
-    let err = sink
+    // The undo committed, so a repeat is answered from its tombstone (it
+    // used to fail: "no previous copy").
+    let again = sink
         .rollback_run("r1", &opts(RollbackMode::Overwrite))
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("no previous copy"), "{err}");
+        .unwrap();
+    assert!(
+        again.applied
+            && again
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("already undone")),
+        "{again:?}"
+    );
 
-    overwrite_run(&url, "r1", true, &[user(5, "r1-row", "r1")]).await;
+    // A new run id: r1 was undone above, and its tombstone answers repeats.
+    overwrite_run(&url, "r4", true, &[user(5, "r4-row", "r4")]).await;
     overwrite_run(&url, "r2", true, &[user(6, "r2-row", "r2")]).await;
     let out = sink
-        .rollback_run("r1", &opts(RollbackMode::Overwrite))
+        .rollback_run("r4", &opts(RollbackMode::Overwrite))
         .await
         .unwrap();
     assert_eq!((out.conflicts, out.applied), (1, false), "{out:?}");
     let mut force = opts(RollbackMode::Overwrite);
     force.force = true;
-    let out = sink.rollback_run("r1", &force).await.unwrap();
+    let out = sink.rollback_run("r4", &force).await.unwrap();
     assert!(out.applied);
-    assert_eq!(rows(&url).await[0].1, "r1-row");
+    assert_eq!(rows(&url).await[0].1, "r4-row");
     overwrite_run(&url, "r3", false, &[user(7, "x", "r3")]).await;
     assert!(!table_exists(&url, "users__faucet_prev").await);
 }

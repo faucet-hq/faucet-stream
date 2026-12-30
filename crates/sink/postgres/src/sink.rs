@@ -489,13 +489,14 @@ pub(crate) async fn referencing_foreign_keys(
 /// so a non-deferrable or restricting key whose table holds references is
 /// refused too — the `DELETE` would fail at the swap, after the whole load
 /// (#862 M-041).
-pub(crate) fn clear_statements(
+/// Refuse a foreign key whose delete action rewrites the child table (CASCADE,
+/// SET NULL, SET DEFAULT): any delete from the target, windowed or not, would
+/// change that table. RESTRICT / NO ACTION keys are not refused here: a
+/// windowed delete of rows no child references is fine.
+pub(crate) fn refuse_rewriting_references(
     target: &str,
     referencing: &[ReferencingKey],
-) -> Result<Vec<String>, FaucetError> {
-    if referencing.is_empty() {
-        return Ok(vec![format!("TRUNCATE TABLE {target}")]);
-    }
+) -> Result<(), FaucetError> {
     if let Some(k) = referencing
         .iter()
         .find(|k| matches!(k.on_delete, 'c' | 'n' | 'd'))
@@ -507,6 +508,17 @@ pub(crate) fn clear_statements(
             k.name, k.child
         )));
     }
+    Ok(())
+}
+
+pub(crate) fn clear_statements(
+    target: &str,
+    referencing: &[ReferencingKey],
+) -> Result<Vec<String>, FaucetError> {
+    if referencing.is_empty() {
+        return Ok(vec![format!("TRUNCATE TABLE {target}")]);
+    }
+    refuse_rewriting_references(target, referencing)?;
     if let Some(k) = referencing
         .iter()
         .find(|k| k.has_references && (k.on_delete == 'r' || !k.deferrable))
@@ -701,7 +713,11 @@ impl SqlExecutor for PgExec<'_> {
                     pg_bind_text_with(value, udt, binary)
                         .map_err(|e| FaucetError::Sink(format!("key column {}: {e}", p.column)))?
                 }
-                StatementKind::CleanupDelete => pg_bind_text(value, udt),
+                StatementKind::CleanupDelete => {
+                    pg_bind_text_with(value, udt, binary).map_err(|e| {
+                        FaucetError::Sink(format!("cleanup: scope column {}: {e}", p.column))
+                    })?
+                }
                 _ => p.value.as_str().map(str::to_string),
             });
         }
@@ -726,10 +742,14 @@ impl SqlExecutor for PgExec<'_> {
     async fn fetch_text(&mut self, stmt: &Statement<'_>) -> Result<Vec<String>, FaucetError> {
         let mut q = sqlx::query_scalar::<_, String>(&stmt.sql);
         for p in &stmt.params {
-            q = q.bind(pg_bind_text(
-                Some(p.value.as_ref()),
-                p.sql_type.unwrap_or("text"),
-            ));
+            q = q.bind(
+                pg_bind_text_with(
+                    Some(p.value.as_ref()),
+                    p.sql_type.unwrap_or("text"),
+                    self.sink.config.binary_encoding,
+                )
+                .map_err(|e| FaucetError::Sink(format!("cleanup: key column {}: {e}", p.column)))?,
+            );
         }
         q.fetch_all(&mut *self.conn)
             .await
@@ -841,7 +861,10 @@ impl PostgresSink {
             .await
             .map_err(|e| FaucetError::Sink(format!("PostgreSQL connection failed: {e}")))?;
 
-        let engine = SqlSinkEngine::new(Postgres, config.write.clone());
+        let engine = SqlSinkEngine::new(Postgres, config.write.clone()).with_options(
+            faucet_common_sql::EngineOptions::new()
+                .allow_suppressed_inserts(config.allow_suppressed_inserts),
+        );
         let mut layout = SqlLayout::new(config.table_name.clone())
             .create_table(config.create_table)
             .batch_size(config.batch_size);
@@ -1051,10 +1074,29 @@ impl PostgresDriver {
                 )));
             }
         }
-        copy_in
+        let copied = copy_in
             .finish()
             .await
             .map_err(|e| FaucetError::Sink(format!("PostgreSQL COPY failed: {e}")))?;
+        // A BEFORE INSERT trigger returning NULL drops a row with a successful
+        // COPY; the page must not commit then (R63).
+        if copied < payload.rows as u64 && self.config.allow_suppressed_inserts {
+            tracing::warn!(
+                copied,
+                sent = payload.rows,
+                "COPY accepted fewer rows than sent"
+            );
+            metrics::counter!("faucet_sql_suppressed_rows_total", "connector" => "postgres")
+                .increment(payload.rows as u64 - copied);
+            return Ok(copied as usize);
+        }
+        if copied < payload.rows as u64 {
+            return Err(FaucetError::Sink(faucet_common_sql::suppressed_message(
+                "postgres",
+                copied,
+                payload.rows as u64,
+            )));
+        }
         Ok(payload.rows)
     }
 
@@ -1074,11 +1116,23 @@ impl PostgresDriver {
             "INSERT INTO {table_ref} ({}) SELECT * FROM unnest($1::jsonb[])",
             quote_ident(column)
         );
-        sqlx::query(&query)
+        let done = sqlx::query(&query)
             .bind(records)
             .execute(&mut *conn)
             .await
             .map_err(|e| FaucetError::Sink(format!("PostgreSQL insert failed: {e}")))?;
+        if done.rows_affected() < records.len() as u64 && self.config.allow_suppressed_inserts {
+            metrics::counter!("faucet_sql_suppressed_rows_total", "connector" => "postgres")
+                .increment(records.len() as u64 - done.rows_affected());
+            return Ok(done.rows_affected() as usize);
+        }
+        if done.rows_affected() < records.len() as u64 {
+            return Err(FaucetError::Sink(faucet_common_sql::suppressed_message(
+                "postgres",
+                done.rows_affected(),
+                records.len() as u64,
+            )));
+        }
         Ok(records.len())
     }
 
@@ -1337,7 +1391,13 @@ impl SqlDriver for PostgresDriver {
         let target = qualified_table_ref(self.config.schema.as_deref(), &self.config.table_name);
         let mut conn = self.acquire().await?;
         let referencing = referencing_foreign_keys(&mut conn, &target).await?;
-        clear_statements(&target, &referencing)?;
+        if self.config.scope.is_some() {
+            // A window deletes only its own rows: RESTRICT / NO ACTION keys are
+            // fine; only keys that rewrite the child are refused.
+            refuse_rewriting_references(&target, &referencing)?;
+        } else {
+            clear_statements(&target, &referencing)?;
+        }
         sqlx::query(&format!(
             "CREATE TABLE {staging} (LIKE {target} INCLUDING DEFAULTS INCLUDING GENERATED)"
         ))
@@ -1391,6 +1451,25 @@ impl SqlDriver for PostgresDriver {
             .begin()
             .await
             .map_err(|e| FaucetError::Sink(format!("postgres overwrite: begin swap: {e}")))?;
+        // `ADD FOREIGN KEY` needs this lock on the referenced table, so it
+        // queues behind the swap instead of landing between the reference
+        // check below and the DELETE (R57). Bounded so a long reader cannot
+        // hold the swap forever.
+        let wait_ms = self.config.write_timeout_secs.saturating_mul(1000);
+        if wait_ms > 0 {
+            sqlx::query(&format!("SET LOCAL lock_timeout = {wait_ms}"))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| FaucetError::Sink(format!("postgres overwrite: lock timeout: {e}")))?;
+        }
+        sqlx::query(&format!("LOCK TABLE {target} IN SHARE ROW EXCLUSIVE MODE"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                FaucetError::Sink(format!(
+                    "postgres overwrite: could not lock {target} for the swap: {e}"
+                ))
+            })?;
         // A scope replaces only the matching rows, and only in-scope staged
         // rows may land: a row outside the window would duplicate one the
         // delete never touched (#789 SQL-51).
@@ -1413,6 +1492,12 @@ impl SqlDriver for PostgresDriver {
                          scope ({pred}); nothing was replaced. Filter the source to the window"
                     )));
                 }
+                // The windowed delete cascades through a foreign key as the
+                // full clear would: refuse the same references (R57).
+                refuse_rewriting_references(
+                    &target,
+                    &referencing_foreign_keys(&mut tx, &target).await?,
+                )?;
                 vec![format!("DELETE FROM {target} WHERE {pred}")]
             }
             None => clear_statements(&target, &referencing_foreign_keys(&mut tx, &target).await?)?,
@@ -1664,7 +1749,21 @@ impl RollbackDriver for PostgresDriver {
                 bounded(
                     self.config.write_timeout_secs,
                     "rewind_commit_token",
-                    self.rewind_commit_token_impl(scope, token),
+                    async {
+                        self.rewind_commit_token_impl(
+                            &faucet_core::idempotency::token_store_scope(
+                                scope,
+                                Some(&faucet_common_sql::SqlDriver::dataset_uri(self)),
+                            ),
+                            token,
+                        )
+                        .await?;
+                        // An explicit rewind also removes the legacy (unqualified)
+                        // row: left at its old value it would refuse the next run
+                        // (state seq below it) or, for a downgraded release, anchor
+                        // the position the operator just rewound.
+                        self.rewind_commit_token_impl(scope, None).await
+                    },
                 ),
             )
             .await

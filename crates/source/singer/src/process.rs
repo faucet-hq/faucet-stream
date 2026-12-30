@@ -175,12 +175,13 @@ impl TapProcess {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stdout);
                 loop {
-                    match faucet_common_singer::read_capped_utf8_line(&mut reader, max_line).await {
-                        Ok(faucet_common_singer::CappedLine::TooLong) => {
+                    match faucet_common_singer::read_capped_singer_line(&mut reader, max_line).await
+                    {
+                        Ok(faucet_common_singer::SingerLine::TooLong) => {
                             let _ = tx.send(Line::Overlong(max_line)).await;
                             break;
                         }
-                        Ok(faucet_common_singer::CappedLine::Line(line)) => {
+                        Ok(faucet_common_singer::SingerLine::Line(line)) => {
                             let parsed = faucet_core::fidelity::propagate(&non_finite, || {
                                 parse_tap_line(&line)
                             });
@@ -201,9 +202,20 @@ impl TapProcess {
                                 break; // consumer gone
                             }
                         }
-                        Ok(faucet_common_singer::CappedLine::Eof) => break,
-                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                            if tx.send(Line::Malformed(e.to_string())).await.is_err() {
+                        Ok(faucet_common_singer::SingerLine::Eof) => break,
+                        // A JSON-looking line that is not UTF-8 was a message
+                        // faucet cannot read: stop before a later STATE
+                        // checkpoints past it (R242). Other bytes are noise.
+                        Ok(faucet_common_singer::SingerLine::NotUtf8 { json_like, reason }) => {
+                            let item = if json_like {
+                                Line::Broken {
+                                    message_type: None,
+                                    reason,
+                                }
+                            } else {
+                                Line::Malformed(reason)
+                            };
+                            if tx.send(item).await.is_err() {
                                 break;
                             }
                         }
@@ -295,6 +307,35 @@ impl TapProcess {
                 "failed to reap tap: {e}; last stderr:\n{}",
                 self.stderr_tail()
             ))),
+        }
+    }
+
+    /// After the tap closed its stdout: wait up to `timeout` for it to exit on
+    /// its own (it may still be cleaning up — it is not signalled), then check
+    /// its status. A tap still running at the deadline is terminated and the
+    /// run fails; this never reports success for a tap that had to be killed
+    /// (R246).
+    pub async fn finish_after_eof(&mut self, timeout: Duration) -> Result<(), FaucetError> {
+        match tokio::time::timeout(timeout, self.child.wait()).await {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(status)) => Err(FaucetError::Source(format!(
+                "tap exited with status {}; last stderr:\n{}",
+                status,
+                self.stderr_tail()
+            ))),
+            Ok(Err(e)) => Err(FaucetError::Source(format!(
+                "failed to reap tap: {e}; last stderr:\n{}",
+                self.stderr_tail()
+            ))),
+            Err(_) => {
+                let tail = self.stderr_tail();
+                self.shutdown().await;
+                Err(FaucetError::Source(format!(
+                    "tap did not exit within {}s after closing stdout (exit_timeout_secs); \
+                     last stderr:\n{tail}",
+                    timeout.as_secs()
+                )))
+            }
         }
     }
 
@@ -393,5 +434,52 @@ mod tests {
             .err()
             .expect("spawn fails");
         assert!(err.to_string().contains("failed to spawn tap"), "{err}");
+    }
+
+    #[cfg(unix)]
+    fn script_tap(dir: &std::path::Path, body: &str) -> SingerSourceConfig {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("tap-script.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        SingerSourceConfig::new(path.to_string_lossy(), "s")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finish_after_eof_reports_a_failed_exit_with_the_stderr_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script_tap(dir.path(), "echo boom-from-tap >&2\nexit 3");
+        let mut tap = TapProcess::spawn(&cfg, None).unwrap();
+        let err = tap
+            .finish_after_eof(Duration::from_secs(10))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tap exited with status"), "{err}");
+        assert!(err.contains("boom-from-tap"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finish_after_eof_accepts_a_clean_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script_tap(dir.path(), "exit 0");
+        let mut tap = TapProcess::spawn(&cfg, None).unwrap();
+        tap.finish_after_eof(Duration::from_secs(10)).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finish_after_eof_fails_a_tap_that_outlives_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = script_tap(dir.path(), "exec sleep 30");
+        let mut tap = TapProcess::spawn(&cfg, None).unwrap();
+        let err = tap
+            .finish_after_eof(Duration::from_millis(200))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did not exit within"), "{err}");
     }
 }

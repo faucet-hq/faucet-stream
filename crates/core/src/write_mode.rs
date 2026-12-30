@@ -418,11 +418,13 @@ fn plan_writes_by<'a>(
 /// destination's collation (`"Bob"` / `"bob"`), that order deletes the row the
 /// page re-inserted. Rows with no usable key are left out — the caller reports
 /// them from its own [`plan_writes`] over the page.
+///
+/// Identity for de-duplication is typed and JSON-exact (`7`, `7.0` and `"7"`
+/// are three keys); a run is also cut wherever a row's key is *weakly* equal
+/// ([`weak_key_identity`]) to an earlier, typed-different key of the same run,
+/// so keys the database may treat as one never share a statement.
 pub fn plan_writes_ordered(page: &[Value], spec: &WriteSpec) -> Vec<WritePlan> {
-    plan_writes_ordered_borrowed(page, spec)
-        .into_iter()
-        .map(WritePlanRef::into_owned)
-        .collect()
+    plan_writes_typed_ordered(page, spec)
 }
 
 /// [`plan_writes_ordered`] without copying a run the plan would only repeat
@@ -431,19 +433,314 @@ pub fn plan_writes_ordered_borrowed<'a>(
     page: &'a [Value],
     spec: &WriteSpec,
 ) -> Vec<WritePlanRef<'a>> {
-    plan_ordered_by(page, spec, canonical)
+    plan_writes_typed_ordered_borrowed(page, spec)
+}
+
+/// Owned twin of [`plan_writes_typed_ordered_borrowed`].
+pub fn plan_writes_typed_ordered(page: &[Value], spec: &WriteSpec) -> Vec<WritePlan> {
+    plan_writes_typed_ordered_with(page, spec, text_fold_ascii_ci)
+}
+
+/// [`plan_writes_typed_ordered`] with the text fold of the destination's key
+/// equality: [`text_fold_exact`] for a binary collation (nothing but identical
+/// text collides, so non-ASCII keys never split a page), or a fold at least as
+/// coarse as a case/accent-insensitive collation.
+pub fn plan_writes_typed_ordered_with(
+    page: &[Value],
+    spec: &WriteSpec,
+    fold: TextFold,
+) -> Vec<WritePlan> {
+    plan_writes_typed_ordered_borrowed_with(page, spec, fold)
+        .into_iter()
+        .map(WritePlanRef::into_owned)
+        .collect()
+}
+
+/// The plans of a keyed page for a destination that applies one plan as upserts
+/// then deletes: a single [`plan_writes`] plan when no two keys may be equal to
+/// the database (order between the operations is then immaterial, and one
+/// statement per kind is cheapest), else the ordered runs of
+/// [`plan_writes_typed_ordered_with`].
+pub fn plan_writes_runs_with(page: &[Value], spec: &WriteSpec, fold: TextFold) -> Vec<WritePlan> {
+    if page_has_colliding_keys_with(page, spec, fold) {
+        plan_writes_typed_ordered_with(page, spec, fold)
+    } else {
+        let mut plan = plan_writes(page, spec);
+        plan.failed.clear();
+        vec![plan]
+    }
+}
+
+/// [`plan_writes_runs_with`] under the ASCII case/trailing-space fold.
+pub fn plan_writes_runs(page: &[Value], spec: &WriteSpec) -> Vec<WritePlan> {
+    plan_writes_runs_with(page, spec, text_fold_ascii_ci)
+}
+
+/// How a destination compares key text: maps text to a form that is equal for
+/// every pair the database treats as equal (it may also equate more).
+pub type TextFold = fn(&str) -> String;
+
+/// Binary comparison: text is equal only when identical.
+pub fn text_fold_exact(s: &str) -> String {
+    s.to_owned()
+}
+
+/// ASCII case and trailing-space insensitive comparison.
+pub fn text_fold_ascii_ci(s: &str) -> String {
+    s.trim_end_matches(' ').to_ascii_lowercase()
 }
 
 /// Plan consecutive keyed operations without merging distinct JSON storage
-/// types. The backend resolves any additional key equivalence during writes.
+/// types, cutting a new run where keys may be equal to the database.
 #[doc(hidden)]
 pub fn plan_writes_typed_ordered_borrowed<'a>(
     page: &'a [Value],
     spec: &WriteSpec,
 ) -> Vec<WritePlanRef<'a>> {
-    plan_ordered_by(page, spec, |key| {
-        let values: Vec<&Value> = key.0.iter().map(|(_, value)| value).collect();
-        serde_json::to_string(&values).expect("JSON key serializes")
+    plan_writes_typed_ordered_borrowed_with(page, spec, text_fold_ascii_ci)
+}
+
+/// [`plan_writes_typed_ordered_borrowed`] with an explicit [`TextFold`].
+pub fn plan_writes_typed_ordered_borrowed_with<'a>(
+    page: &'a [Value],
+    spec: &WriteSpec,
+    fold: TextFold,
+) -> Vec<WritePlanRef<'a>> {
+    plan_ordered_by(page, spec, typed_identity, fold)
+}
+
+fn typed_identity(key: &KeyTuple) -> String {
+    let values: Vec<&Value> = key.0.iter().map(|(_, value)| value).collect();
+    serde_json::to_string(&values).expect("JSON key serializes")
+}
+
+/// A superset of any database's key equality, used only to decide which keys
+/// must not share one statement. Per component: numbers and numeric strings
+/// fold to one canonical decimal text (`"01"`, `1`, `1.0`), booleans to
+/// `1`/`0`, ASCII strings are lower-cased with trailing spaces trimmed, and
+/// every non-ASCII string maps to one shared token (accent-insensitive
+/// collations). Two identities are returned: the exact fold and a fold through
+/// `f64`, so integers that a DOUBLE key column cannot tell apart also collide.
+/// Two keys are weakly equal when they share either.
+pub fn weak_key_identity(key: &KeyTuple) -> Vec<String> {
+    weak_key_identity_with(key, text_fold_ascii_ci)
+}
+
+/// [`weak_key_identity`] under the destination's text fold.
+pub fn weak_key_identity_with(key: &KeyTuple, fold: TextFold) -> Vec<String> {
+    let mut exact = Vec::with_capacity(key.0.len());
+    let mut approx = Vec::with_capacity(key.0.len());
+    for (_, v) in &key.0 {
+        let (e, a) = weak_component(v, fold);
+        exact.push(e);
+        approx.push(a);
+    }
+    vec![
+        serde_json::to_string(&exact).expect("strings serialize"),
+        format!(
+            "~{}",
+            serde_json::to_string(&approx).expect("strings serialize")
+        ),
+    ]
+}
+
+/// Keys seen so far in one statement group, to find a key the database may
+/// treat as equal to an earlier, typed-different one.
+#[derive(Default)]
+struct Collisions {
+    /// weak identity -> typed identity of the key that first claimed it
+    weak: HashMap<String, String>,
+}
+
+impl Collisions {
+    fn collides(&self, typed: &str, identities: &[String]) -> bool {
+        identities
+            .iter()
+            .any(|w| self.weak.get(w).is_some_and(|t| t != typed))
+    }
+
+    fn insert(&mut self, typed: &str, identities: Vec<String>) {
+        for w in identities {
+            self.weak.entry(w).or_insert_with(|| typed.to_owned());
+        }
+    }
+
+    fn clear(&mut self) {
+        self.weak.clear();
+    }
+}
+
+/// Whether any two keys of a keyed page differ in JSON type or spelling yet
+/// may be equal to the database ([`weak_key_identity`]). When none do, the
+/// order of a page's upserts and deletes is immaterial and one plan per kind
+/// is exact.
+pub fn page_has_colliding_keys(page: &[Value], spec: &WriteSpec) -> bool {
+    page_has_colliding_keys_with(page, spec, text_fold_ascii_ci)
+}
+
+/// [`page_has_colliding_keys`] under the destination's text fold.
+pub fn page_has_colliding_keys_with(page: &[Value], spec: &WriteSpec, fold: TextFold) -> bool {
+    let mut seen = Collisions::default();
+    for rec in page {
+        let Ok(key) = extract_key(rec, &spec.key) else {
+            continue;
+        };
+        let typed = typed_identity(&key);
+        let identities = weak_key_identity_with(&key, fold);
+        if seen.collides(&typed, &identities) {
+            return true;
+        }
+        seen.insert(&typed, identities);
+    }
+    false
+}
+
+fn weak_component(v: &Value, fold: TextFold) -> (String, String) {
+    let text = match v {
+        Value::Bool(b) => return (u8::from(*b).to_string(), u8::from(*b).to_string()),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        other => {
+            let t = crate::util::canonical_json(other);
+            return (t.clone(), t);
+        }
+    };
+    let trimmed = text.trim();
+    if let Some(dec) = decimal_text(trimmed) {
+        let approx = dec
+            .parse::<f64>()
+            .map(|f| format!("{f:e}"))
+            .unwrap_or_else(|_| dec.clone());
+        return (dec, approx);
+    }
+    // Values a typed column of any dialect compares by meaning, not by text:
+    // booleans, timestamps/dates and UUIDs.
+    let lower = trimmed.to_ascii_lowercase();
+    let boolean = match lower.as_str() {
+        "true" | "t" | "yes" | "y" | "on" => Some("1"),
+        "false" | "f" | "no" | "n" | "off" => Some("0"),
+        _ => None,
+    };
+    if let Some(b) = boolean {
+        return (b.to_owned(), b.to_owned());
+    }
+    if let Some(t) = temporal_text(trimmed) {
+        return (t.clone(), t);
+    }
+    if let Some(u) = uuid_text(&lower) {
+        return (u.clone(), u);
+    }
+    let t = fold(&text);
+    (t.clone(), t)
+}
+
+/// `YYYY-MM-DD[( |T)HH:MM[:SS[.f]]][Z|+00:00]` as `YYYY-MM-DD HH:MM:SS[.f]`
+/// (a date is midnight; a zero offset is UTC). A non-zero offset is left
+/// alone: it cannot be folded without a calendar.
+fn temporal_text(t: &str) -> Option<String> {
+    let b = t.as_bytes();
+    let digits = |r: std::ops::Range<usize>| {
+        b.get(r.clone())
+            .is_some_and(|d| d.iter().all(u8::is_ascii_digit))
+    };
+    if b.len() < 10
+        || !digits(0..4)
+        || b[4] != b'-'
+        || !digits(5..7)
+        || b[7] != b'-'
+        || !digits(8..10)
+    {
+        return None;
+    }
+    let date = &t[..10];
+    let mut rest = &t[10..];
+    if rest.is_empty() {
+        return Some(format!("{date} 00:00:00"));
+    }
+    rest = rest.strip_prefix([' ', 'T']).filter(|r| !r.is_empty())?;
+    let zero_offset = ["Z", "z", "+00:00", "+0000", "+00"];
+    let mut time = rest;
+    for z in zero_offset {
+        if let Some(t) = time.strip_suffix(z) {
+            time = t;
+            break;
+        }
+    }
+    let tb = time.as_bytes();
+    let ok = |r: std::ops::Range<usize>| {
+        tb.get(r.clone())
+            .is_some_and(|d| d.iter().all(u8::is_ascii_digit))
+    };
+    if tb.len() < 5 || !ok(0..2) || tb[2] != b':' || !ok(3..5) {
+        return None;
+    }
+    let (secs, frac) = match tb.len() {
+        5 => ("00", ""),
+        8 if tb[5] == b':' && ok(6..8) => (&time[6..8], ""),
+        n if n > 9
+            && tb[5] == b':'
+            && ok(6..8)
+            && tb[8] == b'.'
+            && tb[9..].iter().all(u8::is_ascii_digit) =>
+        {
+            (&time[6..8], &time[9..])
+        }
+        _ => return None,
+    };
+    let frac = frac.trim_end_matches('0');
+    let frac = if frac.is_empty() {
+        String::new()
+    } else {
+        format!(".{frac}")
+    };
+    Some(format!(
+        "{date} {}:{}:{secs}{frac}",
+        &time[0..2],
+        &time[3..5]
+    ))
+}
+
+/// 32 hex digits, with or without dashes and braces, lower-cased.
+fn uuid_text(lower: &str) -> Option<String> {
+    let t = lower.trim_matches(['{', '}']);
+    let hex: String = t.chars().filter(|c| *c != '-').collect();
+    (hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()) && t.len() <= 38).then_some(hex)
+}
+
+/// `text` as canonical decimal text when it is a plain decimal or float
+/// literal (`+01.50` -> `1.5`, `1e3` -> `1e3`), else `None`.
+fn decimal_text(text: &str) -> Option<String> {
+    let (sign, rest) = match text.as_bytes().first()? {
+        b'-' => ("-", &text[1..]),
+        b'+' => ("", &text[1..]),
+        _ => ("", text),
+    };
+    let (mantissa, exp) = match rest.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (rest, None),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if (int.is_empty() && frac.is_empty()) || !digits(int) || !digits(frac) {
+        return None;
+    }
+    if let Some(e) = exp {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        if e.is_empty() || !digits(e) {
+            return None;
+        }
+        // Exponent forms are compared through the f64 identity only.
+        return Some(format!("{sign}{}e", rest.to_ascii_lowercase()));
+    }
+    let int = int.trim_start_matches('0');
+    let frac = frac.trim_end_matches('0');
+    let int = if int.is_empty() { "0" } else { int };
+    let negative = sign == "-" && !(int == "0" && frac.is_empty());
+    let sign = if negative { "-" } else { "" };
+    Some(if frac.is_empty() {
+        format!("{sign}{int}")
+    } else {
+        format!("{sign}{int}.{frac}")
     })
 }
 
@@ -451,33 +748,40 @@ fn plan_ordered_by<'a>(
     page: &'a [Value],
     spec: &WriteSpec,
     identity: impl Fn(&KeyTuple) -> String,
+    fold: TextFold,
 ) -> Vec<WritePlanRef<'a>> {
     let mut plans = Vec::new();
     let mut run_start: Option<usize> = None;
     let mut run_is_delete = false;
+    let mut seen = Collisions::default();
     let flush = |start: usize, end: usize, plans: &mut Vec<WritePlanRef<'a>>| {
         let mut plan = plan_writes_by(&page[start..end], spec, &identity);
         plan.failed.clear();
         plans.push(plan);
     };
     for (i, rec) in page.iter().enumerate() {
-        if key_error(rec, &spec.key).is_some() {
+        let Ok(key) = extract_key(rec, &spec.key) else {
             continue;
-        }
+        };
         let is_delete = match spec.write_mode {
             WriteMode::Delete => true,
             WriteMode::Upsert => is_delete_marked(rec, spec.delete_marker.as_ref()),
             WriteMode::Append | WriteMode::Overwrite => false,
         };
+        let typed = identity(&key);
+        let identities = weak_key_identity_with(&key, fold);
+        let collides = seen.collides(&typed, &identities);
         match run_start {
-            Some(start) if is_delete != run_is_delete => {
+            Some(start) if is_delete != run_is_delete || collides => {
                 flush(start, i, &mut plans);
                 run_start = Some(i);
+                seen.clear();
             }
             Some(_) => {}
             None => run_start = Some(i),
         }
         run_is_delete = is_delete;
+        seen.insert(&typed, identities);
     }
     if let Some(start) = run_start {
         flush(start, page.len(), &mut plans);
@@ -1436,5 +1740,179 @@ mod tests {
         };
         let plan = plan_writes(&[json!({"id": 1}), json!({"id": 1})], &spec);
         assert_eq!(plan.deletes.len(), 1);
+    }
+
+    fn key_of(v: Value) -> KeyTuple {
+        KeyTuple(vec![("id".into(), v)])
+    }
+
+    fn weakly_equal(a: Value, b: Value) -> bool {
+        let (a, b) = (weak_key_identity(&key_of(a)), weak_key_identity(&key_of(b)));
+        a.iter().any(|x| b.contains(x))
+    }
+
+    #[test]
+    fn weak_identity_folds_what_a_database_may_treat_as_equal() {
+        assert!(weakly_equal(json!("01"), json!(1)));
+        assert!(weakly_equal(json!(1.0), json!(1)));
+        assert!(weakly_equal(json!("1.0"), json!(1)));
+        assert!(weakly_equal(json!(true), json!(1)));
+        assert!(weakly_equal(json!("ABC"), json!("abc ")));
+        // non-ASCII text is compared as written unless the dialect folds it
+        assert!(!weakly_equal(json!("é"), json!("É")));
+        // typed columns compare by meaning, not text
+        assert!(weakly_equal(json!(true), json!("true")));
+        assert!(weakly_equal(json!(false), json!("F")));
+        assert!(weakly_equal(
+            json!("2020-01-01"),
+            json!("2020-01-01 00:00:00")
+        ));
+        assert!(weakly_equal(
+            json!("2020-01-01T10:00:00Z"),
+            json!("2020-01-01 10:00:00.000")
+        ));
+        assert!(!weakly_equal(
+            json!("2020-01-01T10:00:00"),
+            json!("2020-01-01T10:00:01")
+        ));
+        assert!(weakly_equal(
+            json!("{6F9619FF-8B86-D011-B42D-00C04FC964FF}"),
+            json!("6f9619ff8b86d011b42d00c04fc964ff")
+        ));
+        // integers a DOUBLE column cannot tell apart
+        assert!(weakly_equal(
+            json!(9_007_199_254_740_993_i64),
+            json!(9_007_199_254_740_992_i64)
+        ));
+        assert!(!weakly_equal(json!("a"), json!("b")));
+        assert!(!weakly_equal(json!(1), json!(2)));
+        assert!(!weakly_equal(json!("-0"), json!("-1")));
+    }
+
+    #[test]
+    fn ordered_planning_cuts_a_run_on_weak_but_not_typed_equality() {
+        let spec = upsert_spec(&["id"]);
+        let page = vec![
+            json!({"id": 1, "v": 1}),
+            json!({"id": 1.0, "v": 2}),
+            json!({"id": "1", "v": 3}),
+            json!({"id": 2, "v": 4}),
+        ];
+        let plans = plan_writes_typed_ordered(&page, &spec);
+        let seen: Vec<Vec<i64>> = plans
+            .iter()
+            .map(|p| p.upserts.iter().map(|r| r["v"].as_i64().unwrap()).collect())
+            .collect();
+        assert_eq!(seen, vec![vec![1], vec![2], vec![3, 4]]);
+    }
+
+    #[test]
+    fn ordered_planning_still_dedups_typed_equal_repeats_and_keeps_deletes_in_order() {
+        let spec = WriteSpec {
+            write_mode: WriteMode::Upsert,
+            key: vec!["id".into()],
+            delete_marker: Some(DeleteMarker {
+                field: "op".into(),
+                values: vec!["d".into()],
+            }),
+            ..WriteSpec::default()
+        };
+        let page = vec![
+            json!({"id": 7, "v": 1}),
+            json!({"id": 7, "v": 2}),
+            json!({"id": "01", "op": "d"}),
+            json!({"id": 1, "v": 9}),
+        ];
+        let plans = plan_writes_typed_ordered(&page, &spec);
+        assert_eq!(plans.len(), 3);
+        assert_eq!(plans[0].upserts.len(), 1);
+        assert_eq!(plans[0].upserts[0]["v"], 2);
+        assert_eq!(plans[1].deletes.len(), 1);
+        assert_eq!(plans[2].upserts[0]["v"], 9);
+    }
+
+    #[test]
+    fn many_distinct_non_ascii_keys_stay_in_one_run_and_exact_dialects_never_split() {
+        let spec = upsert_spec(&["id"]);
+        let page: Vec<Value> = (0..1000)
+            .map(|i| json!({"id": format!("é{i}"), "v": i}))
+            .collect();
+        assert_eq!(plan_writes_typed_ordered(&page, &spec).len(), 1);
+        assert!(!page_has_colliding_keys(&page, &spec));
+        // case variants collide under the ASCII fold but not under binary equality
+        let ci = vec![json!({"id": "abc"}), json!({"id": "ABC"})];
+        assert_eq!(plan_writes_typed_ordered(&ci, &spec).len(), 2);
+        assert_eq!(
+            plan_writes_typed_ordered_with(&ci, &spec, text_fold_exact).len(),
+            1
+        );
+        // a fold coarser than ASCII (accents) splits exactly the colliding pair
+        fn strip_e(s: &str) -> String {
+            s.replace('é', "e")
+        }
+        let accent = vec![
+            json!({"id": "José"}),
+            json!({"id": "Jose"}),
+            json!({"id": "Zoë"}),
+        ];
+        assert_eq!(
+            plan_writes_typed_ordered_with(&accent, &spec, strip_e).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn case_variants_of_a_key_never_share_a_run() {
+        let spec = upsert_spec(&["id"]);
+        let page = vec![
+            json!({"id": "abc", "v": 1}),
+            json!({"id": "ABC", "v": 2, "extra": 1}),
+            json!({"id": "Abc", "v": 3}),
+        ];
+        assert_eq!(plan_writes_typed_ordered(&page, &spec).len(), 3);
+    }
+
+    #[test]
+    fn plan_writes_runs_splits_case_variants() {
+        let spec = upsert_spec(&["id"]);
+        let page = vec![
+            json!({"id": "abc", "v": 1}),
+            json!({"id": "ABC", "v": 2, "extra": 1}),
+        ];
+        assert_eq!(plan_writes_runs(&page, &spec).len(), 2);
+    }
+
+    #[test]
+    fn temporal_text_rejects_malformed_times() {
+        assert_eq!(
+            temporal_text("2020-01-01 10:00:00"),
+            Some("2020-01-01 10:00:00".into())
+        );
+        assert_eq!(
+            temporal_text("2020-01-01 10:00"),
+            Some("2020-01-01 10:00:00".into())
+        );
+        assert_eq!(temporal_text("2020-01-01 1a:00"), None);
+        assert_eq!(temporal_text("2020-01-01 10:00:0"), None);
+        assert_eq!(temporal_text("2020-01-01 10:00:00x"), None);
+        assert_eq!(temporal_text("2020-01-01 10:00:00.1x"), None);
+        assert_eq!(
+            temporal_text("2020-01-01 10:00:00.50"),
+            Some("2020-01-01 10:00:00.5".into())
+        );
+    }
+
+    #[test]
+    fn decimal_text_handles_signs_and_exponents() {
+        assert_eq!(decimal_text("+01.50"), Some("1.5".into()));
+        assert_eq!(decimal_text("-0.0"), Some("0".into()));
+        assert_eq!(decimal_text("-2"), Some("-2".into()));
+        assert_eq!(decimal_text("1E3"), Some("1e3e".into()));
+        assert_eq!(decimal_text("1e"), None);
+        assert_eq!(decimal_text("1e+"), None);
+        assert_eq!(decimal_text("1ex"), None);
+        assert_eq!(decimal_text("."), None);
+        assert_eq!(decimal_text("1a"), None);
+        assert_eq!(decimal_text(""), None);
     }
 }

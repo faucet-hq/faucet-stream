@@ -47,6 +47,14 @@
       "default": 3600,
       "x-faucet-unit": "seconds"
     },
+    "metadata_timeout_secs": {
+      "description": "Longest a planning or metadata query (catalog discovery, primary keys,\nshard bounds, range digests) may take, in seconds (default 300; `0` =\nno limit). These legitimately scan, so they are not bound by\n`read_timeout_secs`; the describe and charset probes are.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0,
+      "default": 300,
+      "x-faucet-unit": "seconds"
+    },
     "json_big_numbers": {
       "description": "What to do with a number inside a JSON column that a 64-bit float\ncannot represent exactly (more than about 17 significant digits, or\nbeyond the `u64` / `i64` range): `fail` (default) fails the read with\nan error naming the column, `string` emits the number as a JSON string\nholding its exact digits (with one warning per column).",
       "$ref": "#/$defs/JsonBigNumbers",

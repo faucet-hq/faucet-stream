@@ -235,9 +235,16 @@ function renderSysBanner() {
   const el = document.getElementById("sys-banner");
   if (!el) return;
   const me = whoami();
+  const admin = me && me.role === "admin";
   const memory = ready && ready.history && ready.history.persistent === false;
-  el.hidden = !(memory && me && me.role === "admin");
-  el.innerHTML = el.hidden ? "" : v(alert("History is in memory: runs, audit and settings are lost on restart.", html`This server was started with <code>--history memory</code>. Start it without that flag to keep its history in <code>~/.faucet/history.db</code> (or <code>$FAUCET_DATA_DIR</code>), or pass <code>--history sqlite:PATH</code> or a <code>postgres://</code> URL.`, "warn"));
+  // Interrupted rollbacks the server remembers (#1168): the scope they fence is
+  // the pipeline's, so this is information with the way out, not an error.
+  const pending = ready && Number(ready.rollbacks_pending) > 0 ? Number(ready.rollbacks_pending) : 0;
+  const parts = [];
+  if (memory && admin) parts.push(v(alert("History is in memory: runs, audit and settings are lost on restart.", html`This server was started with <code>--history memory</code>. Start it without that flag to keep its history in <code>~/.faucet/history.db</code> (or <code>$FAUCET_DATA_DIR</code>), or pass <code>--history sqlite:PATH</code> or a <code>postgres://</code> URL.`, "warn")));
+  if (pending && admin) parts.push(v(alert(`${pending} interrupted rollback${pending === 1 ? "" : "s"} still to finish.`, html`The next run of the row finishes it, and a clustered server finishes it from the run's stored config. Otherwise run <code>faucet rollback --resume</code>, or repeat <code>POST /v1/runs/{id}/rollback</code> with <code>resume: true</code> and the run's config.`, "warn")));
+  el.hidden = parts.length === 0;
+  el.innerHTML = parts.join("");
 }
 
 function wireTop() {

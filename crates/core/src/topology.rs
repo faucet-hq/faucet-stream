@@ -472,9 +472,26 @@ enum NodeOutcome {
 pub struct Topology {
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    /// The sink destinations are static (see [`Self::with_destination_static`]).
+    destination_static: bool,
 }
 
 impl Topology {
+    /// Declare every sink destination static: no run-time tokens or params, so a
+    /// legacy watermark one page ahead of the state store can only be that
+    /// destination's own crash-window page (adopted). Default `false`: such a
+    /// watermark stops the run instead.
+    pub fn with_destination_static(mut self, is_static: bool) -> Self {
+        self.destination_static = is_static;
+        self
+    }
+
+    /// Whether the sink destinations were declared static
+    /// ([`with_destination_static`](Self::with_destination_static)).
+    pub fn destination_static(&self) -> bool {
+        self.destination_static
+    }
+
     /// Start building a topology.
     pub fn builder() -> TopologyBuilder {
         TopologyBuilder::default()
@@ -834,7 +851,11 @@ impl Topology {
             return (TopologyRun::default(), Some(e));
         }
         let facts = GraphFacts::of(&self.nodes, &self.edges);
-        let Topology { nodes, edges } = self;
+        let Topology {
+            nodes,
+            edges,
+            destination_static,
+        } = self;
 
         let order: Vec<(String, &'static str)> = nodes
             .iter()
@@ -898,6 +919,7 @@ impl Topology {
             source_count,
             governance.delivery,
             only_source.as_deref(),
+            destination_static,
         )
         .await
         {
@@ -1120,11 +1142,18 @@ impl Topology {
             .iter()
             .filter_map(|(id, _)| by_id.remove(id))
             .collect();
+        // A node task does not inherit the caller's task-locals: carry the
+        // run's lease-loss token into each, so a node whose run lost its lease
+        // is refused new writes and checkpoints like a linear pipeline is.
+        let lease_loss = crate::pipeline::current_lease_loss();
         let handles: Vec<tokio::task::JoinHandle<Result<NodeOutcome, FaucetError>>> = futs
             .into_iter()
             .map(|f| {
                 tokio::spawn(tracing::Instrument::in_current_span(
-                    crate::http::inherit_reference_policy(f),
+                    crate::pipeline::with_lease_loss(
+                        lease_loss.clone(),
+                        crate::http::inherit_reference_policy(f),
+                    ),
                 ))
             })
             .collect();
@@ -1759,7 +1788,7 @@ async fn compute_start_bookmark(
 ) -> Result<Option<Value>, FaucetError> {
     let sinks: Vec<(String, Option<&dyn Sink>)> =
         sink_ids.iter().map(|id| (id.clone(), None)).collect();
-    compute_resume(opts, &sinks, source_count, delivery, source)
+    compute_resume(opts, &sinks, source_count, delivery, source, false)
         .await
         .map(|p| p.start)
 }
@@ -1794,6 +1823,7 @@ async fn compute_resume(
     source_count: usize,
     delivery: crate::idempotency::DeliveryMode,
     source: Option<&dyn Source>,
+    destination_static: bool,
 ) -> Result<ResumePlan, FaucetError> {
     let Some(store) = opts.state_store.as_ref() else {
         return Ok(ResumePlan::default());
@@ -1842,6 +1872,14 @@ async fn compute_resume(
             .unwrap_or((None, 0));
         let key = crate::state_key::StateKey::invocation(opts.pipeline_name.as_str(), id.as_str())
             .render();
+        // A legacy (unqualified) watermark is adopted, ignored or refused first.
+        if let (Some(sink), Some(src)) = (sink, source)
+            && sink.supports_idempotent_writes()
+            && src.replay_guarantee() == crate::idempotency::ReplayGuarantee::Deterministic
+        {
+            crate::idempotency::adopt_legacy_watermark(*sink, &key, seq, destination_static)
+                .await?;
+        }
         if let (Some(sink), Some(src)) = (sink, source)
             && sink.supports_idempotent_writes()
             && src.replay_guarantee() == crate::idempotency::ReplayGuarantee::Deterministic
@@ -2769,6 +2807,7 @@ impl TopologyBuilder {
         let t = Topology {
             nodes: self.nodes,
             edges: self.edges,
+            destination_static: false,
         };
         t.validate()?;
         Ok(t)
@@ -3006,6 +3045,7 @@ mod tests {
         let err = Topology {
             nodes: vec![],
             edges: vec![],
+            destination_static: false,
         }
         .validate()
         .unwrap_err();
@@ -5463,6 +5503,7 @@ mod graph_safety_tests {
         let (run, err) = Topology {
             nodes: Vec::new(),
             edges: Vec::new(),
+            destination_static: false,
         }
         .run_attributed(TopologyOptions::new("p"), TopologyGovernance::new())
         .await;

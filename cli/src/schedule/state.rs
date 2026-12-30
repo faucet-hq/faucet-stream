@@ -112,6 +112,18 @@ impl SchedulerState {
         dropped
     }
 
+    /// Successful runs counted so far (seeded from the durable cursor when
+    /// `schedule.catch_up` is on, so `max_runs` counts across restarts).
+    pub fn successful_runs(&self) -> u64 {
+        self.successful_runs
+    }
+
+    /// Replace the successful-run count (the cursor's, at start or after a
+    /// reload reset it).
+    pub fn set_successful_runs(&mut self, n: u64) {
+        self.successful_runs = n;
+    }
+
     pub fn consecutive_failures(&self) -> u64 {
         self.consecutive_failures
     }
@@ -368,5 +380,14 @@ mod tests {
             s.on_run_finished(RunOutcome::Failure),
             AfterRun::ExitFailure { consecutive: 3 }
         );
+    }
+
+    #[test]
+    fn successful_runs_can_be_seeded() {
+        let mut s = state("cron: \"* * * * *\"\ntimezone: UTC\n");
+        assert_eq!(s.successful_runs(), 0);
+        s.set_successful_runs(7);
+        assert_eq!(s.successful_runs(), 7);
+        assert_eq!(s.consecutive_failures(), 0);
     }
 }

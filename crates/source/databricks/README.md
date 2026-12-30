@@ -43,6 +43,16 @@ the Delta Lake connectors ([`faucet-source-delta`](https://crates.io/crates/fauc
   per-cell JSON decode on the row path. See
   [Arrow columnar (Parquet) mode](#arrow-columnar-parquet-mode).
 
+## Completeness checks
+
+A result that the server truncated (`manifest.truncated`), that ends short of
+the manifest's `total_row_count` / `total_chunk_count`, whose chunk reports a row
+count it did not deliver, whose chunk indices skip or repeat, or whose
+continuation link repeats, fails the read. A row narrower or wider than the
+column list is refused instead of padded with nulls. Totals the server does not
+send are simply not checked. For incremental reads the error stops the run
+before the final bookmark page.
+
 ## Configuration
 
 | Field | Type | Default | Notes |

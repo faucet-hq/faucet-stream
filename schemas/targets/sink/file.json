@@ -7,7 +7,8 @@
     "path": {
       "description": "The file to write, as a template. `{part}` is replaced by the rollover\npart number (`00001`, `00002`, …); with a rollover cap and no `{part}`,\n`-{part}` is inserted before the extension. A path ending in `/` is a\ndirectory: files are named `part-{part}` plus the format's extension,\nso `format` must be set. `${now.*}` tokens are resolved by the CLI\nbefore the sink sees the path.",
       "type": "string",
-      "x-faucet-resource": "path"
+      "x-faucet-resource": "path",
+      "x-faucet-destination": "object"
     },
     "format": {
       "description": "File format: `auto` (default) resolves from the path's extension,\nlooking through a compression suffix (`.csv.gz` is CSV). ORC is\nread-only and refused.",

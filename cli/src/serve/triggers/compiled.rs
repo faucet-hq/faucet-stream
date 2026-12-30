@@ -140,9 +140,16 @@ impl CompiledTriggers {
                 TriggerKind::ObjectArrival {
                     poll_interval_secs,
                     poll_timeout_secs,
+                    max_objects_per_poll,
                     store,
                     ..
                 } => {
+                    if *max_objects_per_poll == Some(0) {
+                        return Err(format!(
+                            "triggers: '{}' max_objects_per_poll must be >= 1",
+                            t.name
+                        ));
+                    }
                     if *poll_interval_secs == 0 {
                         return Err(format!(
                             "triggers: '{}' poll_interval_secs must be >= 1",
@@ -307,6 +314,14 @@ mod tests {
 
     fn compile_err(yaml: &str) -> String {
         CompiledTriggers::compile(file(yaml)).unwrap_err()
+    }
+
+    #[test]
+    fn an_object_arrival_cap_of_zero_is_refused() {
+        let err = compile_err(
+            "version: 1\ntriggers:\n  - name: t\n    type: object_arrival\n    max_objects_per_poll: 0\n    store: { type: s3, bucket: b }\n    config: ./x.yaml\n",
+        );
+        assert!(err.contains("max_objects_per_poll must be >= 1"), "{err}");
     }
 
     #[test]

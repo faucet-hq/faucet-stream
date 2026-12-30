@@ -233,7 +233,11 @@ fn validate_incremental(
             "postgres: incremental replication requires a non-null `initial_value`".into(),
         ));
     }
-    if faucet_core::replication::cursor::strict_comparison(query, BOOKMARK_TOKEN) {
+    if faucet_core::replication::cursor::strict_comparison_in(
+        query,
+        BOOKMARK_TOKEN,
+        faucet_core::util::sql_scan::Lex::Postgres,
+    ) {
         return Err(FaucetError::Config(format!(
             "postgres: compare `{BOOKMARK_TOKEN}` with `>=`, not `>`: the source re-reads the \
              bookmark value and drops the rows it already emitted, and a strict comparison \

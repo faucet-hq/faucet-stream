@@ -124,7 +124,13 @@ impl MssqlSource {
     /// (they bind by name, not by position in the text).
     fn shard_wrap(&self, query: String) -> String {
         match &*self.applied_shard.lock().expect("shard mutex poisoned") {
-            Some(bounds) => bounds.wrap(&query, bracket_quote),
+            Some(bounds) => bounds.wrap(
+                &faucet_core::util::sql_scan::terminate_for_subquery(
+                    &query,
+                    faucet_core::util::sql_scan::Lex::Mssql,
+                ),
+                bracket_quote,
+            ),
             None => query,
         }
     }
@@ -286,9 +292,20 @@ struct IncrementalCtx {
     start: CursorBookmark,
 }
 
+/// Lower-case, trailing-space-insensitive, accent-insensitive text: at least as
+/// coarse as the default collations' equality (R156).
+fn accent_fold(s: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    s.trim_end_matches(' ')
+        .nfkd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 impl IncrementalCtx {
     fn tracker(&self) -> CursorTracker {
-        CursorTracker::new(self.column.clone(), self.start.clone())
+        CursorTracker::new(self.column.clone(), self.start.clone()).with_accent_fold(accent_fold)
     }
 }
 
@@ -355,9 +372,17 @@ fn build_query_and_params(
                 .unwrap_or_else(|| CursorBookmark::initial(initial_value.clone()));
             // Bind the cursor where the user wrote `@bookmark` too (e.g. in
             // a CTE); the outer `>=` filter always applies.
-            if query.contains(BOOKMARK_TOKEN) {
-                let idx = values.len() + 1;
-                query = query.replace(BOOKMARK_TOKEN, &format!("@P{idx}"));
+            // Only where it is code (not in a literal, comment or a longer
+            // variable such as `@bookmark_old`, R157).
+            let idx = values.len() + 1;
+            let (bound, n) = faucet_core::util::sql_scan::replace_code_token(
+                &query,
+                BOOKMARK_TOKEN,
+                faucet_core::util::sql_scan::Lex::Mssql,
+                |_| format!("@P{idx}"),
+            );
+            if n > 0 {
+                query = bound;
                 values.push(start.value.clone());
             }
             Some(IncrementalCtx {
@@ -368,6 +393,27 @@ fn build_query_and_params(
     };
 
     (query, values, incremental)
+}
+
+fn more_than_one_result_set() -> FaucetError {
+    FaucetError::Source(
+        "mssql query returned more than one result set; faucet reads exactly one — merge them \
+         with UNION ALL or select the one you need"
+            .into(),
+    )
+}
+
+/// The only result set of a buffered read: a later set is tolerated when it
+/// is empty (a procedure's trailing status set) and refused when it holds rows.
+fn single_result_set(mut sets: Vec<Vec<tiberius::Row>>) -> Result<Vec<tiberius::Row>, FaucetError> {
+    if sets.iter().skip(1).any(|s| !s.is_empty()) {
+        return Err(more_than_one_result_set());
+    }
+    Ok(if sets.is_empty() {
+        Vec::new()
+    } else {
+        sets.swap_remove(0)
+    })
 }
 
 /// Owned bind parameter, so the borrowed `&dyn ToSql` slice handed to
@@ -625,6 +671,9 @@ impl Source for MssqlSource {
                 // only the first; a row read is not a round trip of its own.
                 let steps = self.calls.get().with_roundtrip_metering(false);
                 let idle = self.config.statement_timeout_secs;
+                // Result sets seen so far; a second one that yields a row is
+                // refused (the buffered path refuses it too, R158).
+                let mut sets_seen = 0usize;
                 loop {
                     let (next, cut) = self
                         .bounded(&steps, "query", next_row(&mut stream, None), || {
@@ -641,8 +690,20 @@ impl Source for MssqlSource {
                             break 'read Some(e);
                         }
                     };
-                    let QueryItem::Row(row) = item else { continue };
+                    let row = match item {
+                        QueryItem::Row(row) => row,
+                        QueryItem::Metadata(_) => {
+                            sets_seen += 1;
+                            continue;
+                        }
+                    };
+                    if sets_seen > 1 {
+                        Err(more_than_one_result_set())?;
+                    }
                     let record = row_to_json(&row)?;
+                    if let Some(t) = tracker.as_mut() {
+                        t.resolve_column(&record)?;
+                    }
                     if tracker.as_mut().is_none_or(|t| t.admit(&record)) {
                         buffer.push(record);
                     }
@@ -1091,9 +1152,10 @@ impl MssqlSource {
                 conn.query(&query, &refs)
                     .await
                     .map_err(|e| FaucetError::Source(format!("MSSQL query failed: {e}")))?
-                    .into_first_result()
+                    .into_results()
                     .await
                     .map_err(|e| FaucetError::Source(format!("MSSQL result read failed: {e}")))
+                    .and_then(single_result_set)
             };
             {
                 let (out, cut) = self
@@ -1122,6 +1184,17 @@ mod tests {
     use super::*;
     use faucet_core::shard::plan_pk_shards;
     use serde_json::json;
+
+    #[test]
+    fn a_lone_empty_result_set_reads_as_no_rows() {
+        assert!(single_result_set(vec![Vec::new()]).unwrap().is_empty());
+        assert!(single_result_set(Vec::new()).unwrap().is_empty());
+        assert!(
+            single_result_set(vec![Vec::new(), Vec::new()])
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn single_precision_type_names() {
@@ -1221,6 +1294,27 @@ mod tests {
                 start: CursorBookmark::initial(json!("1970-01-01"))
             })
         );
+    }
+
+    #[test]
+    fn a_bookmark_token_in_a_literal_or_a_longer_variable_is_not_bound() {
+        // R157
+        let cfg = MssqlSourceConfig {
+            query: "SELECT '@bookmark' AS lit, @bookmark_old AS old FROM t WHERE ts >= @bookmark"
+                .into(),
+            replication: MssqlReplication::Incremental {
+                column: "ts".into(),
+                initial_value: json!(1),
+            },
+            ..full_cfg()
+        };
+        let (q, v, _) = build_query_and_params(&cfg, &HashMap::new(), None);
+        assert!(
+            q.contains("'@bookmark'") && q.contains("@bookmark_old"),
+            "{q}"
+        );
+        assert!(q.contains("ts >= @P1"), "{q}");
+        assert_eq!(v, vec![json!(1)]);
     }
 
     #[test]

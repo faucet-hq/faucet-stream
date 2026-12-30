@@ -93,12 +93,13 @@ pub async fn build_client(conn: &PubsubConnection) -> Result<Client, FaucetError
                     .map_err(|e| auth_err("application default", e))?
             }
             PubsubCredentials::ServiceAccountJsonFile { path } => {
-                faucet_core::resolve::check_google_credentials_file(
+                // Read once, checked on the text the client is built from.
+                let key = faucet_core::resolve::read_google_credentials_file(
                     "pubsub",
                     "credentials",
                     std::path::Path::new(path),
                 )?;
-                let cf = CredentialsFile::new_from_file(path.clone())
+                let cf = CredentialsFile::new_from_str(&key)
                     .await
                     .map_err(|e| auth_err("service-account file", e))?;
                 config

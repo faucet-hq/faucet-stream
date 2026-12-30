@@ -128,8 +128,10 @@ async fn an_xlsx_part_with_a_trailing_blank_row_is_never_published() {
     }
 }
 
+/// C5: when moving the overwritten files into place stops half-way, the
+/// next run finishes the move instead of discarding the rest.
 #[tokio::test]
-async fn a_partial_overwrite_preserves_its_evidence_on_begin() {
+async fn an_interrupted_overwrite_is_finished_by_the_next_run() {
     let dir = tempfile::tempdir().unwrap();
     for n in 1..=3 {
         std::fs::write(dir.path().join(format!("o-0000{n}.jsonl")), "{\"old\":1}\n").unwrap();
@@ -151,19 +153,10 @@ async fn a_partial_overwrite_preserves_its_evidence_on_begin() {
     assert!(sink(cfg.clone()).commit_overwrite().await.is_err());
     std::fs::remove_dir_all(&blocker).unwrap();
 
-    let area = dir.path().join(".faucet-overwrite-o-_part_.jsonl");
-    let marker = area.join(".faucet-commit");
-    let before = std::fs::read(&marker).unwrap();
-    let error = sink(cfg.clone()).begin_overwrite().await.unwrap_err();
-    assert!(matches!(error, faucet_core::FaucetError::Sink(e) if e.contains("does not match")));
-    assert_eq!(std::fs::read(marker).unwrap(), before);
-    assert_eq!(lines(&area.join("o-00002.jsonl")), rows(1, 1));
+    sink(cfg.clone()).begin_overwrite().await.unwrap();
     assert_eq!(lines(&dir.path().join("o-00001.jsonl")), rows(0, 1));
-    assert!(!dir.path().join("o-00002.jsonl").exists());
-    assert_eq!(
-        lines(&dir.path().join("o-00003.jsonl")),
-        vec![json!({"old":1})]
-    );
+    assert_eq!(lines(&dir.path().join("o-00002.jsonl")), rows(1, 1));
+    assert!(!dir.path().join("o-00003.jsonl").exists());
 }
 
 /// Under the CLI every overwrite run stages in an area of its own, so the
@@ -223,6 +216,12 @@ async fn another_runs_interrupted_overwrite_is_finished_by_the_next_run() {
             .collect();
         let mut kept = kept;
         kept.sort();
+        // The lease lock's epoch file (`lock-<epoch>`, kept as the counter the
+        // next holder reads) sits beside the fence, ledger and receipt: a
+        // fenced writer shares that lock with lease-only clients of the output.
+        let locks = kept.iter().filter(|n| n.starts_with("lock-")).count();
+        assert_eq!(locks, 1, "{kept:?}");
+        kept.retain(|n| !n.starts_with("lock-"));
         assert_eq!(kept, [".execution-fence", "last", "overwrite-receipt"]);
         assert_eq!(std::fs::read_to_string(ledger.join("last")).unwrap(), "7");
         let receipt: faucet_core::Value = faucet_core::serde_json::from_slice(
@@ -242,8 +241,10 @@ async fn another_runs_interrupted_overwrite_is_finished_by_the_next_run() {
     }
 }
 
+/// C5: an abort after the move started finishes it rather than leaving the
+/// destination half old, half new.
 #[tokio::test]
-async fn abort_refuses_a_partial_overwrite_and_preserves_staging() {
+async fn an_abort_after_the_move_started_finishes_it() {
     let dir = tempfile::tempdir().unwrap();
     for n in 1..=3 {
         std::fs::write(dir.path().join(format!("o-0000{n}.jsonl")), "{\"old\":1}\n").unwrap();
@@ -264,18 +265,9 @@ async fn abort_refuses_a_partial_overwrite_and_preserves_staging() {
     assert!(sink(cfg.clone()).commit_overwrite().await.is_err());
     std::fs::remove_dir_all(&blocker).unwrap();
 
-    let area = dir.path().join(".faucet-overwrite-o-_part_.jsonl");
-    let marker = area.join(".faucet-commit");
-    let before = std::fs::read(&marker).unwrap();
-    let error = sink(cfg.clone()).abort_overwrite().await.unwrap_err();
-    assert!(matches!(error, faucet_core::FaucetError::Sink(e) if e.contains("does not match")));
-    assert_eq!(std::fs::read(marker).unwrap(), before);
-    assert_eq!(lines(&area.join("o-00002.jsonl")), rows(1, 1));
-    assert!(!dir.path().join("o-00002.jsonl").exists());
-    assert_eq!(
-        lines(&dir.path().join("o-00003.jsonl")),
-        vec![json!({"old":1})]
-    );
+    sink(cfg.clone()).abort_overwrite().await.unwrap();
+    assert_eq!(lines(&dir.path().join("o-00002.jsonl")), rows(1, 1));
+    assert!(!dir.path().join("o-00003.jsonl").exists());
 }
 
 /// H2: a write stuck in storage I/O (here: reading a FIFO nobody writes)

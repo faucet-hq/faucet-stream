@@ -124,8 +124,55 @@ pub fn walk(snapshots: &[SnapshotInfo], from: i64, to: i64) -> Lineage {
     Lineage::Appends(appends)
 }
 
+/// One entry of the table's snapshot log: the snapshot that became current
+/// at `timestamp_ms` (a commit, a rollback or a branch reset alike).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogEntry {
+    /// Snapshot that became current.
+    pub snapshot_id: i64,
+    /// When it became current (epoch ms).
+    pub timestamp_ms: i64,
+}
+
+/// The snapshot that was current at `target_ms`, from the table's snapshot log
+/// (what Spark and Trino do): the newest log entry at or before it. Unlike a
+/// walk of the current snapshot's ancestry this sees a rollback: after a
+/// rollback the abandoned snapshot is no ancestor of the current one, but it
+/// was the table at that instant. A snapshot the log names that is no longer in
+/// the table metadata has been expired and is an error naming it, never a
+/// silent older answer. With an empty log (a table that recorded none) the
+/// ancestry of `current` is used. `Ok(None)` when nothing was current yet.
+pub fn resolve_as_of_log(
+    snapshots: &[SnapshotInfo],
+    log: &[LogEntry],
+    current: Option<i64>,
+    target_ms: i64,
+) -> Result<Option<i64>, FaucetError> {
+    if log.is_empty() {
+        return Ok(resolve_as_of(snapshots, current, target_ms));
+    }
+    let mut best: Option<LogEntry> = None;
+    for e in log {
+        if e.timestamp_ms <= target_ms && best.is_none_or(|b| e.timestamp_ms >= b.timestamp_ms) {
+            best = Some(*e);
+        }
+    }
+    let Some(entry) = best else {
+        return Ok(None);
+    };
+    if find(snapshots, entry.snapshot_id).is_none() {
+        return Err(FaucetError::Source(format!(
+            "iceberg: snapshot {} was current at {target_ms} ms (logged at {} ms) but has been \
+             expired from the table metadata, so that instant cannot be read",
+            entry.snapshot_id, entry.timestamp_ms
+        )));
+    }
+    Ok(Some(entry.snapshot_id))
+}
+
 /// The snapshot that was current at `target_ms`: the newest ancestor of
-/// `current` committed at or before it.
+/// `current` committed at or before it. Used only when the table has no
+/// snapshot log; see [`resolve_as_of_log`].
 pub fn resolve_as_of(
     snapshots: &[SnapshotInfo],
     current: Option<i64>,
@@ -196,10 +243,23 @@ pub struct PlanOptions {
     pub as_of_ms: Option<i64>,
 }
 
-/// Decide what a run reads.
+/// Decide what a run reads, resolving `as_of_timestamp` through the ancestry of
+/// the current snapshot. Prefer [`plan_with_log`], which uses the snapshot log.
 pub fn plan(
     opts: &PlanOptions,
     snapshots: &[SnapshotInfo],
+    current: Option<i64>,
+    bookmark: Option<i64>,
+) -> Result<Vec<Step>, FaucetError> {
+    plan_with_log(opts, snapshots, &[], current, bookmark)
+}
+
+/// [`plan`] with the table's snapshot log, so a time-travel instant resolves to
+/// the snapshot that was current then even across rollbacks.
+pub fn plan_with_log(
+    opts: &PlanOptions,
+    snapshots: &[SnapshotInfo],
+    log: &[LogEntry],
     current: Option<i64>,
     bookmark: Option<i64>,
 ) -> Result<Vec<Step>, FaucetError> {
@@ -214,12 +274,14 @@ pub fn plan(
                 }
                 Some(id)
             }
-            (None, Some(ms)) => Some(resolve_as_of(snapshots, current, ms).ok_or_else(|| {
-                FaucetError::Source(format!(
-                    "iceberg: no snapshot was current at or before {ms} ms since the epoch \
-                     (older snapshots may have been expired)"
-                ))
-            })?),
+            (None, Some(ms)) => Some(resolve_as_of_log(snapshots, log, current, ms)?.ok_or_else(
+                || {
+                    FaucetError::Source(format!(
+                        "iceberg: no snapshot was current at or before {ms} ms since the epoch \
+                         (older snapshots may have been expired)"
+                    ))
+                },
+            )?),
             (None, None) => current,
         };
         return Ok(target
@@ -365,6 +427,60 @@ mod tests {
         assert_eq!(resolve_as_of(&l, Some(6), 99), None);
         assert_eq!(resolve_as_of(&l, None, 1000), None);
         assert_eq!(resolve_as_of(&l, Some(77), 1000), None);
+    }
+
+    fn log(entries: &[(i64, i64)]) -> Vec<LogEntry> {
+        entries
+            .iter()
+            .map(|&(snapshot_id, timestamp_ms)| LogEntry {
+                snapshot_id,
+                timestamp_ms,
+            })
+            .collect()
+    }
+
+    fn snap(id: i64, ts: i64) -> SnapshotInfo {
+        SnapshotInfo {
+            id,
+            parent: None,
+            timestamp_ms: ts,
+            operation: SnapshotOp::Append,
+        }
+    }
+
+    /// R86: the snapshot log, not the current ancestry, says what was current.
+    #[test]
+    fn as_of_follows_the_snapshot_log_across_a_rollback() {
+        let s = vec![snap(1, 100), snap(2, 200)];
+        // 1 at 100, 2 at 200, then a rollback to 1 at 300.
+        let l = log(&[(1, 100), (2, 200), (1, 300)]);
+        assert_eq!(resolve_as_of_log(&s, &l, Some(1), 250).unwrap(), Some(2));
+        assert_eq!(resolve_as_of_log(&s, &l, Some(1), 350).unwrap(), Some(1));
+        assert_eq!(resolve_as_of_log(&s, &l, Some(1), 150).unwrap(), Some(1));
+        assert_eq!(resolve_as_of_log(&s, &l, Some(1), 99).unwrap(), None);
+        // The ancestry walk would have answered 1 for 250.
+        assert_eq!(resolve_as_of(&s, Some(1), 250), Some(1));
+    }
+
+    #[test]
+    fn as_of_with_an_unchanged_lineage_is_unchanged() {
+        let s = vec![snap(1, 100), snap(2, 200)];
+        let l = log(&[(1, 100), (2, 200)]);
+        assert_eq!(resolve_as_of_log(&s, &l, Some(2), 250).unwrap(), Some(2));
+        assert_eq!(resolve_as_of_log(&s, &l, Some(2), 150).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn as_of_names_an_expired_snapshot_and_falls_back_without_a_log() {
+        let s = vec![snap(2, 200)];
+        let l = log(&[(1, 100), (2, 200)]);
+        let e = resolve_as_of_log(&s, &l, Some(2), 150)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("snapshot 1") && e.contains("expired"), "{e}");
+        // No log: the ancestry answers, as before.
+        let lin = lineage();
+        assert_eq!(resolve_as_of_log(&lin, &[], Some(6), 450).unwrap(), Some(4));
     }
 
     #[test]

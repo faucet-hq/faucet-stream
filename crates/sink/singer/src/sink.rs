@@ -22,7 +22,7 @@ use faucet_core::{CallSlot, FaucetError, Sink, Value, WriteMode, async_trait, sc
 use tokio::sync::Mutex;
 
 use crate::config::{FlushOn, SingerSinkConfig};
-use crate::process::{TargetProcess, flush_marker};
+use crate::process::TargetProcess;
 use crate::schema::widen;
 
 /// The schema each overwrite run's writers sent, keyed by target command,
@@ -226,7 +226,7 @@ impl SingerDriver {
         inner.flush_seq += 1;
         let seq = inner.flush_seq;
         let mut buf = Vec::new();
-        write_state(&mut buf, &flush_marker(self.config.stream_name(), seq));
+        write_state(&mut buf, &process.marker(seq));
         process.write(&buf).await?;
         process.flush_stdin().await?;
         match self.config.flush_on {
@@ -234,8 +234,14 @@ impl SingerDriver {
                 process.wait_for_echo(seq, self.timeout()).await?;
                 inner.process = Some(process);
             }
-            FlushOn::Exit => {
-                process.finish_confirmed(seq, self.timeout()).await?;
+            FlushOn::Exit | FlushOn::ExitUnverified => {
+                process
+                    .finish_confirmed_with(
+                        seq,
+                        self.timeout(),
+                        self.config.flush_on.requires_echo(),
+                    )
+                    .await?;
                 inner.sent_schema = None;
             }
         }
@@ -431,12 +437,18 @@ impl StagingDriver for SingerDriver {
         }
         write_activate_version(&mut buf, stream, self.activate_version());
         inner.flush_seq += 1;
-        write_state(&mut buf, &flush_marker(stream, inner.flush_seq));
+        write_state(&mut buf, &process.marker(inner.flush_seq));
         let seq = inner.flush_seq;
         calls
             .call_once("confirm", async {
                 process.write(&buf).await?;
-                process.finish_confirmed(seq, self.timeout()).await
+                process
+                    .finish_confirmed_with(
+                        seq,
+                        self.timeout(),
+                        self.config.flush_on.requires_echo(),
+                    )
+                    .await
             })
             .await
     }

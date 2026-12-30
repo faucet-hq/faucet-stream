@@ -2932,6 +2932,25 @@ impl Target {
         Ok(s)
     }
 
+    /// After a cursor move the store committed: reset the failure state and
+    /// note the new epoch. The move already happened, so a status write that
+    /// fails is logged and counted, never reported as a failed request (a
+    /// retry of a skip would skip one more event): the scheduler resets the
+    /// state itself when it sees the epoch has moved (#1168, CORE-R16).
+    async fn settle_status(&self, state: &ServerState, epoch: u64) {
+        let reset = self
+            .update_status(state, |s| {
+                s.reset();
+                s.seen_epoch = Some(epoch);
+                true
+            })
+            .await;
+        if let Err(e) = reset {
+            tracing::warn!(feed = %self.feed.label(), delivery = %self.delivery.name, error = %e, "the cursor moved but the delivery's status could not be reset; the scheduler resets it");
+            metrics::status_reset_deferred(&self.feed.label());
+        }
+    }
+
     async fn head(&self) -> Result<(Head, faucet_common_feed::DeliveryHead), ServeError> {
         let head = head_of(&*self.store, &self.feed)
             .await?
@@ -3053,6 +3072,9 @@ fn claim_live(e: faucet_common_feed::FeedError) -> ServeError {
         }
         e @ (faucet_common_feed::FeedError::OutOfRange { .. }
         | faucet_common_feed::FeedError::PastWatermark { .. }) => unprocessable(e.to_string()),
+        // A move the store refuses as meaningless (to the position it is at)
+        // is a bad request, not an unavailable store (#1168, R390).
+        faucet_common_feed::FeedError::Invalid(m) => unprocessable(m),
         other => store_error(other),
     }
 }
@@ -3085,16 +3107,21 @@ pub async fn replay(
             dh.cursor
         )));
     }
+    // Replaying to where the delivery already is changes nothing: the same
+    // answer a repeat of the request gets (#1168, R390).
+    if to == dh.cursor {
+        return Ok(Moved {
+            from: dh.cursor.get(),
+            to: to.get(),
+            epoch: dh.epoch.0,
+        });
+    }
     let epoch = t
         .store
         .move_cursor(&calls, &t.dref.uid, dh.cursor, to, Move::Replay)
         .await
         .map_err(claim_live)?;
-    t.update_status(state, |s| {
-        s.reset();
-        true
-    })
-    .await?;
+    t.settle_status(state, epoch.0).await;
     Ok(Moved {
         from: dh.cursor.get(),
         to: to.get(),
@@ -3177,15 +3204,28 @@ async fn settle_bookmark(state: &ServerState, t: &Target) -> Result<(), ServeErr
     committed
 }
 
+/// Whether a recorded principal (`by`) is the caller: the whole normalised
+/// principal is equal, or equals the caller's name qualified with the request's
+/// tenant (`tenant:name`; `tenant::name` is the same spelling). A different
+/// principal that merely shares a last segment is never the same caller.
+pub(crate) fn same_principal(recorded: &str, actor: &str, tenant: Option<&str>) -> bool {
+    let norm = |s: &str| s.replace("::", ":");
+    let recorded = norm(recorded);
+    let actor = norm(actor);
+    recorded == actor || tenant.is_some_and(|t| recorded == format!("{t}:{actor}"))
+}
+
 /// Move a delivery forward past events that will not be delivered, leaving
 /// a gap that names them. `to` is the next event to read; default: one
 /// event past the position.
+#[allow(clippy::too_many_arguments)] // one per field of the request
 pub async fn skip(
     state: &ServerState,
     actor: &AuthContext,
     tenant: Option<&str>,
     name: &str,
     delivery: &str,
+    from: Option<u64>,
     to: Option<u64>,
     reason: &str,
 ) -> Result<Moved, ServeError> {
@@ -3198,6 +3238,42 @@ pub async fn skip(
     let t = target(state, actor, tenant, name, delivery).await?;
     settle_bookmark(state, &t).await?;
     let (head, dh) = t.head().await?;
+    match from {
+        // The position the caller saw. When the delivery is not there any
+        // more, either this very skip already ran (a retry: the gap is
+        // there, answer with it) or something else moved it.
+        Some(f) if f != dh.cursor.get() => {
+            let wanted = to.unwrap_or(f.saturating_add(1));
+            if wanted == dh.cursor.get() {
+                let gaps = t
+                    .store
+                    .gaps(&store_calls(), &t.feed.uid, Some(&t.dref.uid))
+                    .await
+                    .map_err(store_error)?;
+                if gaps.iter().any(|g| {
+                    g.from.get() == f
+                        && g.to.get() == wanted
+                        && same_principal(&g.by, &actor.principal, tenant)
+                }) {
+                    return Ok(Moved {
+                        from: f,
+                        to: wanted,
+                        epoch: dh.epoch.0,
+                    });
+                }
+            }
+            return Err(ServeError::Conflict(format!(
+                "the delivery moved meanwhile: it is at event {}, not {f}; read its position and retry",
+                dh.cursor
+            )));
+        }
+        Some(_) => {}
+        None => tracing::warn!(
+            feed = %t.feed.label(),
+            delivery = %t.delivery.name,
+            "a skip without `from` is relative to the position and is not safe to retry; send the position you read as `from`"
+        ),
+    }
     let to = Seq(to.unwrap_or(dh.cursor.get() + 1));
     if to <= dh.cursor {
         return Err(unprocessable(format!(
@@ -3227,11 +3303,7 @@ pub async fn skip(
         .await
         .map_err(claim_live)?;
     metrics::gap(&t.feed.label());
-    t.update_status(state, |s| {
-        s.reset();
-        true
-    })
-    .await?;
+    t.settle_status(state, epoch.0).await;
     Ok(Moved {
         from: dh.cursor.get(),
         to: to.get(),
@@ -3260,11 +3332,7 @@ pub async fn recover(
         .await
         .map_err(claim_live)?;
     metrics::gap(&t.feed.label());
-    t.update_status(state, |s| {
-        s.reset();
-        true
-    })
-    .await?;
+    t.settle_status(state, epoch.0).await;
     let _ = actor;
     Ok(Moved {
         from: dh.cursor.get(),

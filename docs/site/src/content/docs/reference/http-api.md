@@ -795,7 +795,7 @@ template) `POST /v1/templates/{id}/runs`, `run_template` and a template trigger.
 | `POST` | `/v1/templates/{id}/fanout` | `200` | Trigger a template once per tenant (`tenants: "all" \| [ids]`, `fanout_concurrency`) — operator / `RunWrite` |
 | `GET` | `/v1/triggers` | `200` | The `--triggers` file's triggers with live health, `last_fire`, `fired_total` / `errors_total` since start, and for a webhook its `methods`, `debounce_secs`, `dedupe_header` and accepted `content_types` (viewer / `StatusRead`; `triggers` feature) |
 | `GET` | `/healthz` | `200` | Liveness (unauthenticated) |
-| `GET` | `/readyz` | `200`/`503` | Readiness (unauthenticated) |
+| `GET` | `/readyz` | `200`/`503` | Readiness (unauthenticated); `503` while the history is degraded or unreachable, the queue is full, the server is draining, or the policy seed is pending (#1168) |
 | `GET` | `/metrics` | `200` | Prometheus exposition (unauthenticated) |
 
 ### `POST /v1/runs`
@@ -847,6 +847,13 @@ Request body:
   The request is identified by the config as submitted (before references
   resolve, merged with `--default-config`); a key claimed by the previous
   release, which identified it by the resolved config, still replays.
+  The key is confirmed in the same transaction that records the run. A retry
+  that finds the key claimed but its run never recorded (the first submitter
+  died between the two) answers `503` with `Retry-After` (code
+  `idempotency_in_doubt`) and the same key should be retried; once the claim is
+  older than `max(60 s, 2 x lease TTL)`, and every cluster member confirms its
+  claims, the retry takes it over and creates the run. A key whose run
+  retention removed answers `404` and is never reused.
 - **`clock`** — overrides the `${now.*}` clock for backfills (default: submit time).
 - **`concurrency`** — overrides this run's **connector** concurrency: how many
   concurrent connections/fetches the source and sink may use, whatever the
@@ -1950,9 +1957,13 @@ cookbook](/faucet-stream/cookbook/rollback/).
 
 ```json
 { "invocation_id": "019…", "row": "orders", "config": "version: 1\n…",
-  "config_format": "yaml", "dry_run": false, "force": false }
+  "config_format": "yaml", "dry_run": false, "force": false, "resume": false }
 ```
 
+- **`resume`** — finish an interrupted rollback of the invocation (audited as
+  `run.rollback.resume`); `force` is only what the original request carried.
+  `GET /readyz` shows `rollbacks_pending`. At 1000 open interrupted rollbacks a
+  new one is refused with `503` (`rollback_intents_full`).
 - **`invocation_id`** — one of the run's `invocations[].run_id`; optional when
   the run has exactly one invocation.
 - **`config`** — the config the run was made with; optional when the server

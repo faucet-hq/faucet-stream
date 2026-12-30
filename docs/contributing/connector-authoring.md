@@ -164,6 +164,27 @@ When such a field's default is no bound, add `"x-faucet-caller-set" = true`:
 A field that opens a listener is annotated `x-faucet-resource: listen`, so a
 server holds it to its `--allow-listen` ranges.
 
+
+### Say where a sink writes
+
+A sink config field that says *where* the sink writes (a table, topic, index,
+path, and the server, account or bucket that holds it) carries
+`x-faucet-destination`: `"object"`, `"object:ci"` (an object name the backend
+resolves case-insensitively) or `"connection"`. A field that makes the
+destination come from each record carries `x-faucet-destination-dynamic`:
+
+```rust
+#[schemars(extend("x-faucet-destination" = "object"))]
+pub table_name: String,
+```
+
+When a template's parameters are bound, `faucet` compares the annotated fields
+(and nothing else) to refuse two streams that write one destination. A sink
+with no annotation is compared by its whole config; list it with a reason in
+`scripts/destination-annotation-allow.txt`. A connection struct merged with
+`#[serde(flatten)]` cannot carry the annotation (the schema drops it), so
+annotate the sink only when its connection fields are top-level.
+
 ### Config schema quality
 
 Tools read a connector's config schema: `faucet schema`, `faucet init`, editor

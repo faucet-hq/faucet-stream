@@ -122,6 +122,15 @@ pub struct Manifest {
     /// Result schema.
     #[serde(default)]
     pub schema: Option<ResultSchema>,
+    /// The server cut the result at its row or byte limit.
+    #[serde(default)]
+    pub truncated: Option<bool>,
+    /// Rows in the whole result, when the server says.
+    #[serde(default)]
+    pub total_row_count: Option<i64>,
+    /// Chunks in the whole result, when the server says.
+    #[serde(default)]
+    pub total_chunk_count: Option<i64>,
 }
 
 /// A statement response (only the fields the connectors consume). `result`
@@ -146,6 +155,20 @@ impl StatementResponse {
     /// The parsed lifecycle state ([`StatementState::Unknown`] when absent).
     pub fn state(&self) -> StatementState {
         StatementState::parse(self.status.as_ref().map(|s| s.state.as_str()).unwrap_or(""))
+    }
+
+    /// Fail a response whose manifest says the server truncated the result:
+    /// what follows would be a short read that looks complete. (The request
+    /// sets no `row_limit`, so a truncation is always a server limit.)
+    pub fn check_complete_manifest(&self) -> Result<(), FaucetError> {
+        if self.manifest.as_ref().and_then(|m| m.truncated) == Some(true) {
+            return Err(FaucetError::Source(
+                "databricks: the server truncated the result at its row/byte limit, so it is \
+                 incomplete; narrow the query or read it in ranges"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The manifest's result columns (empty when absent).
@@ -304,6 +327,13 @@ impl Default for StatementOptions {
             max_retries: 3,
             retry_backoff: Duration::from_secs(1),
         }
+    }
+}
+
+/// Stop a pending cancel-on-drop guard.
+fn disarm(guard: &mut Option<faucet_core::io::AbandonGuard>) {
+    if let Some(g) = guard.as_mut() {
+        g.disarm();
     }
 }
 
@@ -504,8 +534,28 @@ impl StatementClient {
         let mut auth = self.authorization().await?;
         let started = Instant::now();
         let url = self.statements_url();
-        let resp = self.send(Verb::Post, &url, Some(body), &mut auth).await?;
+        // Every request of this statement ends at the statement deadline (and no
+        // later than the run's own), so a response arriving after it is not
+        // taken as a result for a statement the caller has already given up on.
+        let stmt_deadline = self
+            .options
+            .statement_timeout
+            .map(|l| tokio::time::Instant::now() + l);
+        let me = match stmt_deadline {
+            Some(dl) => {
+                let mut c = self.clone();
+                let eff = self.calls.deadline().map_or(dl, |d| d.min(dl));
+                c.calls = self.calls.clone().with_deadline(eff);
+                c
+            }
+            None => self.clone(),
+        };
+        let resp = me.send(Verb::Post, &url, Some(body), &mut auth).await?;
         let mut current: StatementResponse = self.parse(resp).await?;
+        // Armed once the statement is known to be running: if the caller drops
+        // this future while it waits (a cancelled run drops the stream), the
+        // statement is cancelled on a spawned task instead of running on.
+        let mut guard: Option<faucet_core::io::AbandonGuard> = None;
         loop {
             let raw_state = current
                 .status
@@ -513,8 +563,12 @@ impl StatementClient {
                 .map(|s| s.state.clone())
                 .unwrap_or_default();
             match StatementState::parse(&raw_state) {
-                StatementState::Succeeded => return Ok(current),
+                StatementState::Succeeded => {
+                    disarm(&mut guard);
+                    return Ok(current);
+                }
                 StatementState::Failed | StatementState::Canceled | StatementState::Closed => {
+                    disarm(&mut guard);
                     return Err(statement_error(
                         self.side,
                         &raw_state,
@@ -526,21 +580,22 @@ impl StatementClient {
                         self.side
                             .error("databricks: pending statement without a statement_id to poll")
                     })?;
+                    if guard.is_none() {
+                        guard = Some(self.abandon_guard(&id, &auth));
+                    }
                     if let Some(limit) = self.options.statement_timeout
                         && started.elapsed() >= limit
                     {
-                        self.cancel(&id, &auth).await;
-                        return Err(self.side.error(format!(
-                            "databricks: statement {id} did not finish within {}s (cancelled)",
-                            limit.as_secs()
-                        )));
+                        disarm(&mut guard);
+                        return self.settle_after_deadline(&id, &auth, &url, limit).await;
                     }
                     if let Err(spent) = self.calls.wait(self.options.poll_interval).await {
+                        disarm(&mut guard);
                         self.cancel(&id, &auth).await;
                         return Err(spent);
                     }
                     let poll_url = format!("{url}/{id}");
-                    let polled = match self.send(Verb::Get, &poll_url, None, &mut auth).await {
+                    let polled = match me.send(Verb::Get, &poll_url, None, &mut auth).await {
                         Ok(resp) => self.parse(resp).await,
                         Err(e) => Err(e),
                     };
@@ -550,12 +605,19 @@ impl StatementClient {
                     match polled {
                         Ok(next) => current = next,
                         Err(e) => {
+                            disarm(&mut guard);
+                            if let Some(limit) = self.options.statement_timeout
+                                && stmt_deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                            {
+                                return self.settle_after_deadline(&id, &auth, &url, limit).await;
+                            }
                             self.cancel(&id, &auth).await;
                             return Err(e);
                         }
                     }
                 }
                 StatementState::Unknown => {
+                    disarm(&mut guard);
                     if let Some(id) = current.statement_id.as_deref() {
                         self.cancel(id, &auth).await;
                     }
@@ -565,6 +627,72 @@ impl StatementClient {
                 }
             }
         }
+    }
+
+    /// The statement deadline passed: cancel it, then read its state once. A
+    /// statement that finished anyway (`SUCCEEDED`) is returned as a success
+    /// (for a write it applied, and rejecting it would invite a duplicate;
+    /// for a read the data is complete); anything else is a `Timeout` naming
+    /// the last known state.
+    async fn settle_after_deadline(
+        &self,
+        id: &str,
+        auth: &str,
+        url: &str,
+        limit: Duration,
+    ) -> Result<StatementResponse, FaucetError> {
+        self.cancel(id, auth).await;
+        let mut reader = self.clone();
+        let mut ctx = CallContext::new()
+            .with_timeout(CANCEL_TIMEOUT)
+            .without_retry();
+        if let Some(r) = self.calls.recorder() {
+            ctx = ctx.with_recorder(r.clone());
+        }
+        reader.calls = ctx;
+        let mut auth = auth.to_string();
+        let last = match reader
+            .send(Verb::Get, &format!("{url}/{id}"), None, &mut auth)
+            .await
+        {
+            Ok(resp) => reader.parse::<StatementResponse>(resp).await.ok(),
+            Err(_) => None,
+        };
+        let state = last
+            .as_ref()
+            .and_then(|r| r.status.as_ref())
+            .map(|s| s.state.clone())
+            .unwrap_or_default();
+        if StatementState::parse(&state) == StatementState::Succeeded
+            && let Some(done) = last
+        {
+            return Ok(done);
+        }
+        Err(self.side.error(format!(
+            "databricks: statement {id} did not finish within {} (cancel requested; last known \
+             state {})",
+            if limit.as_secs() == 0 {
+                format!("{}ms", limit.as_millis())
+            } else {
+                format!("{}s", limit.as_secs())
+            },
+            if state.is_empty() {
+                "unknown"
+            } else {
+                state.as_str()
+            }
+        )))
+    }
+
+    /// A guard that cancels statement `id` on a spawned task if dropped armed.
+    fn abandon_guard(&self, id: &str, auth: &str) -> faucet_core::io::AbandonGuard {
+        let client = self.clone();
+        let (id, auth) = (id.to_string(), auth.to_string());
+        faucet_core::io::AbandonGuard::new(move || {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move { client.cancel(&id, &auth).await });
+            }
+        })
     }
 
     /// Fetch a follow-up result chunk by its `next_chunk_internal_link`

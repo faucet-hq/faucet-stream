@@ -285,6 +285,24 @@ groups:
             heartbeats are not delayed; failover and cleanup are. faucet_serve_history_call_timeouts_total counts the
             calls that were cut off.
 
+      - alert: FaucetServeRollbackPending
+        expr: max(faucet_serve_rollbacks_pending) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "an interrupted rollback has not been finished"
+          description: >
+            {{ $value }} rollbacks started through this server were
+            interrupted between the undo and the state rewind. The scope they
+            touch refuses new runs until they finish. The next run of the row
+            finishes one by itself when it can, and a clustered server finishes
+            the ones whose run stored its config; otherwise run
+            `faucet rollback --resume` or repeat
+            POST /v1/runs/{id}/rollback with `resume: true` and the run's
+            config. A refused new rollback (503 rollback_intents_full) means
+            1000 are open.
+
       - alert: FaucetServePendingFinalize
         expr: max(faucet_serve_pending_finalize) > 0
         for: 15m
@@ -300,6 +318,32 @@ groups:
             (faucet_serve_pending_finalize_dropped_total); in a cluster it is
             kept with its lease and retried
             (faucet_serve_pending_finalize_refused_total).
+
+      - alert: FaucetServeSweepBlocked
+        expr: max(faucet_serve_sweep_blocked) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "sharded runs finished but cannot be finalized by this binary"
+          description: >
+            {{ $value }} sharded runs have every shard finished but a record
+            only a newer release can read, so they stay `sharded` until a
+            member that can read them runs the sweep (see /readyz
+            `sweep_blocked`). A rolling upgrade that stalls leaves them here;
+            finish it, or roll back to the release that wrote them.
+
+      - alert: FaucetServeClaimsRecovered
+        expr: increase(faucet_serve_claims_recovered_total{outcome="released"}[15m]) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "claims were committed but their answers never reached this replica"
+          description: >
+            The held-claim reconciler released claims this replica held but
+            ran nothing for (a lost claim response). Sustained, it points at
+            a flapping connection to the run history.
 
       - alert: FaucetServePolicyMergeBroken
         expr: increase(faucet_serve_policy_merge_failures_total[15m]) > 0
@@ -390,6 +434,40 @@ groups:
             param the server rejects, a tenant at a limit). Schedules are never
             paused automatically: open the schedule in the console to see each
             failed tick's reason, then fix it or pause it.
+      - alert: FaucetServeInlineOperationAbandoned
+        expr: (time() - faucet_serve_inline_abandoned_last_unix_seconds) < 86400
+        labels:
+          severity: critical
+        annotations:
+          summary: "a rollback, verify repair or DLQ replay was cut off by shutdown"
+          description: >-
+            A server exited while a rollback, verify repair or DLQ replay was
+            still running because --shutdown-inline-grace-secs expired. A
+            rollback cut off between undoing the destination and rewinding the
+            bookmark leaves them disagreeing: check the run's rollback status
+            and the server log, and raise terminationGracePeriodSeconds with
+            the inline grace.
+      - alert: FaucetServeTriggerEdgeConfirmFailing
+        expr: increase(faucet_serve_trigger_edge_confirm_failures_total[15m]) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "trigger {{ $labels.trigger }} cannot record that a queue crossing was submitted"
+          description: >-
+            The run history refused the confirmation write for a queue_depth
+            crossing, so the watcher fails its polls and re-fires the crossing
+            as a replay until it lands. Check FaucetServeHistoryDegraded.
+      - alert: FaucetServeTriggerListingTimingOut
+        expr: increase(faucet_serve_trigger_listing_timeouts_total[1h]) >= 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "trigger {{ $labels.trigger }} cannot finish listing its prefix"
+          description: >-
+            Whole-prefix listings keep outliving their deadline, so no new
+            object fires. Archive objects from the prefix, or raise
+            poll_timeout_secs if it legitimately takes longer to list.
       - alert: FaucetServeScheduleUnhealthy
         # A replica whose run history is unreachable holds its ticks; the
         # outage alerts through FaucetServeHistoryDegraded instead.

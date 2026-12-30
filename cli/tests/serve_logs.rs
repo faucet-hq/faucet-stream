@@ -32,6 +32,7 @@ fn args_on(port: u16) -> ServeArgs {
         cors_origin: vec![],
         body_limit_bytes: 1_048_576,
         shutdown_grace_secs: 5,
+        shutdown_inline_grace_secs: 30,
         retain_terminal_runs_secs: 604_800,
         idempotency_retention_secs: 86_400,
         log_retention_secs: 604_800,
@@ -204,4 +205,83 @@ async fn logs_unknown_run_is_404() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 404, "unknown run must yield 404");
+}
+
+/// #1168 R413: a plain-text persisted page carries the sequence to continue
+/// from and whether more lines remain; R414: a finished run without a log
+/// link template answers no "aged out" message.
+#[tokio::test(flavor = "multi_thread")]
+async fn persisted_text_logs_carry_the_continuation_headers() {
+    let port = free_port();
+    spawn_server(port).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.csv");
+    let output = dir.path().join("out.jsonl");
+    std::fs::write(&input, "name\nalice\nbob\n").unwrap();
+    let submit: serde_json::Value = client
+        .post(format!("{base}/v1/runs"))
+        .json(&serde_json::json!({ "config": csv_to_jsonl_yaml(&input, &output) }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = submit["run_id"].as_str().unwrap().to_string();
+    for _ in 0..400 {
+        let rec: serde_json::Value = client
+            .get(format!("{base}/v1/runs/{run_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if matches!(
+            rec["status"].as_str().unwrap_or(""),
+            "completed" | "failed" | "cancelled"
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Let the persistence writer flush the run's lines.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let resp = client
+        .get(format!("{base}/v1/runs/{run_id}/logs?format=text&limit=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let more = resp
+        .headers()
+        .get("x-faucet-more")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let last = resp
+        .headers()
+        .get("x-faucet-last-seq")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = resp.text().await.unwrap();
+    assert!(more.is_some(), "x-faucet-more is always present");
+    assert!(
+        !body.contains("aged out"),
+        "no link template is configured, so nothing aged out: {body}"
+    );
+    if !body.trim().is_empty() {
+        let last = last.expect("a non-empty page names its last sequence");
+        // Continuing from the last sequence never repeats the first line.
+        let next = client
+            .get(format!(
+                "{base}/v1/runs/{run_id}/logs?format=jsonl&after={last}&limit=1000"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(next.status(), 200);
+        assert!(next.headers().get("x-faucet-more").is_some());
+    }
 }

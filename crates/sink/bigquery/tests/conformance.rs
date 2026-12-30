@@ -163,6 +163,15 @@ mod fake {
             s
         }
 
+        /// Store `token` under the bare (unqualified) key `scope`, the way a
+        /// release before destination-qualified watermarks left it.
+        pub fn seed_token(&self, scope: &str, token: &str) {
+            self.tokens
+                .lock()
+                .unwrap()
+                .insert(scope.to_string(), token.to_string());
+        }
+
         pub fn len(&self) -> usize {
             *self.appended.lock().unwrap() + self.keyed.lock().unwrap().len()
         }
@@ -405,5 +414,17 @@ async fn conformance_declared_capabilities() {
             json!({"id": 958, "v": fake::POISON}),
         ],
     )
+    .await;
+}
+
+/// R321: the watermark key is qualified by destination; a legacy row under the
+/// bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_watermark_is_adopted_refused_or_ignored() {
+    let (_s, bq, sink) = fake_sink(|_| {}).await;
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let bq = bq.clone();
+        async move { bq.seed_token(&scope, &token) }
+    })
     .await;
 }

@@ -120,6 +120,8 @@ pub struct MemoryHistory {
     feed_tokens: Mutex<FeedTokenMap>,
     /// queue_depth trigger edges: trigger → (last ordinal, armed).
     trigger_edges: Mutex<std::collections::HashMap<String, (u64, bool)>>,
+    /// The latest confirmed crossing of each queue-depth trigger (#1168).
+    trigger_confirmed: Mutex<std::collections::HashMap<String, u64>>,
     /// Sealed secret params of clustered runs (#956): run id → sealed text.
     run_secrets: Mutex<RunSecrets>,
     /// Data-flow policy versions (#1043): scope → version → record.
@@ -360,6 +362,7 @@ impl MemoryHistory {
             feeds: Mutex::new(BTreeMap::new()),
             feed_tokens: Mutex::new(BTreeMap::new()),
             trigger_edges: Mutex::new(std::collections::HashMap::new()),
+            trigger_confirmed: Mutex::new(std::collections::HashMap::new()),
             run_secrets: Mutex::new(std::collections::HashMap::new()),
             policy_versions: Mutex::new(std::collections::HashMap::new()),
             run_budgets: Mutex::new(std::collections::HashMap::new()),
@@ -450,6 +453,16 @@ impl RunHistory for MemoryHistory {
     }
 
     async fn list(&self, filter: &ListFilter) -> Result<ListPage, HistoryError> {
+        // A bare-id cursor names a boundary run whatever the filter says (the
+        // SQL backend resolves it the same way), so a boundary run that no
+        // longer matches the filter cannot restart the page (#1168, R417).
+        let bare_boundary = filter.cursor.as_deref().and_then(|c| {
+            if crate::serve::history::decode_run_cursor(c).is_some() {
+                None
+            } else {
+                self.runs.get(c).map(|r| (r.submitted_at, r.run_id.clone()))
+            }
+        });
         let mut rows: Vec<RunRecord> = self
             .runs
             .iter()
@@ -465,8 +478,8 @@ impl RunHistory for MemoryHistory {
         if let Some(cursor) = &filter.cursor {
             if let Some((ts, id)) = crate::serve::history::decode_run_cursor(cursor) {
                 rows.retain(|r| (r.submitted_at, r.run_id.as_str()) < (ts, id.as_str()));
-            } else if let Some(pos) = rows.iter().position(|r| &r.run_id == cursor) {
-                rows.drain(..=pos);
+            } else if let Some((ts, id)) = bare_boundary {
+                rows.retain(|r| (r.submitted_at, r.run_id.as_str()) < (ts, id.as_str()));
             }
         }
         let limit = filter.limit.max(1);
@@ -983,6 +996,8 @@ impl RunHistory for MemoryHistory {
             upstream,
             downstream,
             profile,
+            partial: false,
+            skipped_edges: 0,
         }))
     }
 
@@ -1736,14 +1751,54 @@ impl RunHistory for MemoryHistory {
             .trigger_edges
             .lock()
             .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?;
+        let confirmed = self
+            .trigger_confirmed
+            .lock()
+            .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?
+            .get(trigger)
+            .copied();
         if let Some((current, armed)) = edges.get_mut(trigger)
             && *current == ordinal
             && !*armed
+            && confirmed != Some(ordinal)
         {
             *current -= 1;
             *armed = true;
         }
         Ok(())
+    }
+
+    async fn trigger_edge_confirm(&self, trigger: &str, ordinal: u64) -> Result<(), HistoryError> {
+        let edges = self
+            .trigger_edges
+            .lock()
+            .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?;
+        if edges
+            .get(trigger)
+            .is_some_and(|(current, armed)| *current == ordinal && !*armed)
+        {
+            self.trigger_confirmed
+                .lock()
+                .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?
+                .insert(trigger.to_string(), ordinal);
+        }
+        Ok(())
+    }
+
+    async fn trigger_edge_pending(&self, trigger: &str) -> Result<Option<u64>, HistoryError> {
+        let edges = self
+            .trigger_edges
+            .lock()
+            .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?;
+        let confirmed = self
+            .trigger_confirmed
+            .lock()
+            .map_err(|_| HistoryError::Backend("trigger edge lock poisoned".into()))?
+            .get(trigger)
+            .copied();
+        Ok(edges.get(trigger).and_then(|(ordinal, armed)| {
+            (!*armed && confirmed != Some(*ordinal)).then_some(*ordinal)
+        }))
     }
 
     // ── Pipeline-template registry (#444) ────────────────────────────────────
@@ -2005,6 +2060,23 @@ impl RunHistory for MemoryHistory {
 
     async fn schedule_delete(&self, name: &str) -> Result<bool, HistoryError> {
         Ok(self.schedule_map()?.remove(name).is_some())
+    }
+
+    async fn schedule_delete_expecting(
+        &self,
+        name: &str,
+        id: &str,
+        revision: u64,
+    ) -> Result<bool, HistoryError> {
+        let mut map = self.schedule_map()?;
+        if map
+            .get(name)
+            .is_some_and(|r| r.id == id && r.revision == revision)
+        {
+            map.remove(name);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn feed_insert(&self, feed: &super::feeds::FeedRecord) -> Result<bool, HistoryError> {
@@ -2707,6 +2779,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bare_id_cursor_resolves_its_boundary_run_whatever_the_filter_says() {
+        // #1168 R417: the boundary run no longer matches the status filter; the
+        // page must still continue after it, not start over.
+        let h = MemoryHistory::new(Duration::from_secs(60));
+        let t0 = Utc::now();
+        for i in 0..4 {
+            let r = rec(
+                &format!("r{i}"),
+                RunStatus::Failed,
+                t0 + chrono::Duration::seconds(i),
+            );
+            h.upsert(&r).await.unwrap();
+        }
+        // r2 was the last row of the previous page, but is Completed now.
+        let mut r2 = rec(
+            "r2",
+            RunStatus::Completed,
+            t0 + chrono::Duration::seconds(2),
+        );
+        r2.finished_at = Some(t0);
+        h.upsert(&r2).await.unwrap();
+        let page = h
+            .list(&ListFilter {
+                status: vec![RunStatus::Failed],
+                limit: 10,
+                cursor: Some("r2".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let ids: Vec<&str> = page.runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["r1", "r0"], "continues after the boundary run");
+        let unknown = h
+            .list(&ListFilter {
+                status: vec![RunStatus::Failed],
+                limit: 10,
+                cursor: Some("no-such-run".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(unknown.runs.len(), 3, "an unknown id is ignored, as in SQL");
+    }
+
+    #[tokio::test]
     async fn counts_follow_the_filter_and_ignore_the_page() {
         let h = MemoryHistory::new(Duration::from_secs(60));
         let t0 = Utc::now();
@@ -3347,6 +3464,26 @@ mod tests {
                 .join();
         });
         assert!(m.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_confirmation_lock_is_a_backend_error_and_confirm_settles() {
+        let h = MemoryHistory::new(std::time::Duration::from_secs(3600));
+        let n = h.trigger_edge_rise("q").await.unwrap().unwrap();
+        h.trigger_edge_confirm("q", n).await.unwrap();
+        assert_eq!(h.trigger_edge_pending("q").await.unwrap(), None);
+        poison(&h.trigger_confirmed);
+        for err in [
+            h.trigger_edge_retract("q", n).await.unwrap_err(),
+            h.trigger_edge_confirm("q", n).await.unwrap_err(),
+            h.trigger_edge_pending("q").await.unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("poisoned"), "{err}");
+        }
+        let g = MemoryHistory::new(std::time::Duration::from_secs(3600));
+        poison(&g.trigger_edges);
+        assert!(g.trigger_edge_confirm("q", 1).await.is_err());
+        assert!(g.trigger_edge_pending("q").await.is_err());
     }
 
     #[tokio::test]

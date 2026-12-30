@@ -37,6 +37,8 @@ pub(crate) struct ClickHouseDriver {
     pub(crate) pending: tokio::sync::Mutex<faucet_core::PageAccumulator>,
     /// The target's columns (name → type), loaded once; `Some(None)` when
     /// the table could not be described.
+    /// Set once a statement's outcome is unknown (see `commit_or_restore`).
+    poisoned: std::sync::OnceLock<String>,
     known_columns: tokio::sync::Mutex<Option<Option<ColumnTypes>>>,
     pub(crate) config: ClickHouseSinkConfig,
     pub(crate) client: faucet_core::http::Client,
@@ -262,6 +264,25 @@ impl ClickHouseDriver {
         Ok(())
     }
 
+    /// Record that an earlier statement's outcome is unknown (once per sink).
+    fn poison(&self, e: &FaucetError) {
+        if self.poisoned.set(e.to_string()).is_ok() {
+            tracing::warn!(error = %e, "clickhouse: a statement's outcome is unknown; its rows were not retried so they cannot be duplicated");
+            faucet_core::io::record_unknown_outcome("clickhouse");
+        }
+    }
+
+    /// Fail fast after an unknown outcome (the accumulator path only).
+    fn check_poison(&self) -> Result<(), FaucetError> {
+        match self.poisoned.get() {
+            Some(e) => Err(FaucetError::Sink(format!(
+                "clickhouse: an earlier statement's outcome is unknown ({e}); its rows were not \
+                 retried so they cannot be duplicated; check the destination"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Commit a group the accumulator handed out; on failure put back the
     /// uncommitted rows of earlier pages (`rows[..keep_end]`), so a retried
     /// write or `flush` commits them instead of dropping them.
@@ -272,6 +293,14 @@ impl ClickHouseDriver {
         keep_end: usize,
     ) -> Result<(), FaucetError> {
         if let Err((done, e)) = self.commit_group(calls, &rows).await {
+            // A failure that may have been applied must not put its rows back:
+            // the unwind flush would commit them a second time. They are left
+            // to the next run (the bookmark never advanced) and the sink
+            // refuses further accumulator writes.
+            if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
+                self.poison(&e);
+                return Err(e);
+            }
             if done < keep_end {
                 let mut rows = rows;
                 rows.truncate(keep_end);
@@ -314,6 +343,30 @@ impl ClickHouseDriver {
         self.execute_statement(calls, &sql).await?;
         self.table_ready.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The destination's column types for a staged load, read fresh (a table
+    /// created or altered since the cache was filled is seen). A table that
+    /// cannot be described fails the load before anything is uploaded: the
+    /// staged statement needs the types to type the file.
+    #[cfg(feature = "staging")]
+    pub(crate) async fn destination_column_types(
+        &self,
+        calls: &CallSlot,
+    ) -> Result<ColumnTypes, FaucetError> {
+        let body = self
+            .query_text(calls, &columns_query(&self.config.table))
+            .await?;
+        let cols = parse_columns(&body);
+        let mut known = self.known_columns.lock().await;
+        *known = Some((!cols.is_empty()).then(|| cols.clone()));
+        if cols.is_empty() {
+            return Err(FaucetError::Sink(format!(
+                "clickhouse: could not describe table {}; the staged load needs its column types",
+                self.config.table
+            )));
+        }
+        Ok(cols)
     }
 
     /// Make every field of `records` a column before the page is buffered:
@@ -399,6 +452,7 @@ impl ClickHouseDriver {
         Ok(Self {
             table_ready: std::sync::atomic::AtomicBool::new(false),
             declared: faucet_core::DeclaredSlot::new(),
+            poisoned: std::sync::OnceLock::new(),
             known_columns: tokio::sync::Mutex::new(None),
             pending: tokio::sync::Mutex::new(faucet_core::PageAccumulator::bounded(
                 config.commit_rows,
@@ -424,9 +478,23 @@ impl ClickHouseDriver {
         uploader: &faucet_core::staging::StageUploader,
         records: &[Value],
         staging: &crate::config::ClickHouseStagingConfig,
+        types: &ColumnTypes,
     ) -> Result<(faucet_core::staging::StagedFile, String), FaucetError> {
-        use crate::staged::{clickhouse_stage_insert_sql, staged_https_url};
+        use crate::staged::{clickhouse_stage_insert_sql_typed, staged_https_url};
         use std::sync::atomic::Ordering;
+
+        // The columns of the file, in its order, each with the destination's
+        // type. A page column the table lacks fails before anything is uploaded.
+        let columns = faucet_core::staging::page_columns(records)?
+            .into_iter()
+            .map(|name| match types.get(&name) {
+                Some(ty) => Ok((name, ty.clone())),
+                None => Err(FaucetError::Sink(format!(
+                    "clickhouse: table {} has no column `{name}` for a staged load",
+                    self.config.table
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let loc = uploader.location().clone();
         let seq = self.stage_seq.fetch_add(1, Ordering::Relaxed);
@@ -452,12 +520,13 @@ impl ClickHouseDriver {
             .access_key
             .as_deref()
             .zip(staging.secret_key.as_deref());
-        let sql = clickhouse_stage_insert_sql(
+        let sql = clickhouse_stage_insert_sql_typed(
             &quote_table(&self.config.table),
             loc.scheme,
             &url,
             creds,
             staging.spec.format,
+            &columns,
         )?;
         Ok((staged, sql))
     }
@@ -494,10 +563,11 @@ impl ClickHouseSink {
         uploader: &faucet_core::staging::StageUploader,
         records: &[Value],
         staging: &crate::config::ClickHouseStagingConfig,
+        types: &ColumnTypes,
     ) -> Result<(faucet_core::staging::StagedFile, String), FaucetError> {
         self.inner
             .driver()
-            .stage_and_build_sql(uploader, records, staging)
+            .stage_and_build_sql(uploader, records, staging, types)
             .await
     }
 }
@@ -515,6 +585,7 @@ impl ClickHouseDriver {
     /// advances — records left in the accumulator after a "successful" run
     /// would be data loss with a green exit code.
     async fn flush_pending(&self, calls: &CallSlot) -> Result<(), FaucetError> {
+        self.check_poison()?;
         let group = {
             let mut open = self.pending.lock().await;
             open.finish()
@@ -548,8 +619,16 @@ impl ClickHouseDriver {
         }
         match self.commit_group(calls, records).await {
             Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
-            Err((0, e)) => Err(e),
+            Err((0, e)) => {
+                if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
+                    self.poison(&e);
+                }
+                Err(e)
+            }
             Err((done, e)) => {
+                if clickhouse_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
+                    self.poison(&e);
+                }
                 let message = e.to_string();
                 Ok((0..records.len())
                     .map(|i| {
@@ -575,6 +654,7 @@ impl ClickHouseDriver {
         if records.is_empty() {
             return Ok(0);
         }
+        self.check_poison()?;
         self.ensure_table_ready(calls, records).await?;
         self.ensure_columns(calls, records).await?;
         let encoded = self.encode_nested(records).await;
@@ -753,13 +833,26 @@ mod staging_tests {
         let cfg = staging("s3://bucket/stage");
 
         let records = vec![json!({"id": 1}), json!({"id": 2})];
+        let types: ColumnTypes = [("id".to_string(), "Int64".to_string())].into();
         let (staged, sql) = sink
-            .stage_and_build_sql(&uploader, &records, &cfg)
+            .stage_and_build_sql(&uploader, &records, &cfg, &types)
             .await
             .unwrap();
 
         assert_eq!(staged.rows, 2);
-        assert!(sql.starts_with("INSERT INTO \"db\".\"events\" SELECT * FROM s3("));
+        // Columns are named on both sides and typed by the destination: no
+        // positional `SELECT *`, no inference from the file (R72).
+        assert!(sql.starts_with("INSERT INTO \"db\".\"events\" ("), "{sql}");
+        assert!(!sql.contains("SELECT *"), "{sql}");
+        assert!(sql.contains("Int64"), "{sql}");
+
+        // A page column the table lacks fails before anything is uploaded.
+        let e = sink
+            .stage_and_build_sql(&uploader, &[json!({"nope": 1})], &cfg, &types)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no column `nope`"), "{e}");
         assert!(sql.contains("s3.us-east-1.amazonaws.com"));
         assert!(sql.contains("'AKIA', 'secret'"));
         assert!(sql.contains("'JSONEachRow'"));
@@ -778,6 +871,12 @@ mod staging_tests {
     }
 }
 
+/// Whether a failed ClickHouse request may have been applied: a 4xx refusal is
+/// definitive; a lost answer, timeout, 5xx or cancel is not. Pure.
+pub(crate) fn clickhouse_fate(e: &FaucetError) -> faucet_core::io::OutcomeFate {
+    faucet_core::io::fate_of_http(e)
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests drive time and raw clients directly
 mod tests {
@@ -790,6 +889,19 @@ mod tests {
             "events",
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn an_unknown_outcome_poisons_the_accumulator_path() {
+        let sink = sink();
+        let s = sink.inner.driver();
+        assert!(s.check_poison().is_ok());
+        s.poison(&FaucetError::Sink("boom".into()));
+        // Recorded once: a second report does not replace the first.
+        s.poison(&FaucetError::Sink("again".into()));
+        let e = s.check_poison().unwrap_err().to_string();
+        assert!(e.contains("boom") && !e.contains("again"), "{e}");
+        assert!(e.contains("outcome is unknown"), "{e}");
     }
 
     #[test]

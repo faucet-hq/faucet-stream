@@ -22,12 +22,13 @@ use std::fmt;
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MongoSinkConfig {
     /// MongoDB connection URI (e.g. `mongodb://localhost:27017`).
-    #[schemars(extend("x-faucet-resource" = "url"))]
+    #[schemars(extend("x-faucet-resource" = "url", "x-faucet-destination" = "connection"))]
     pub connection_uri: String,
     /// Database name.
-    #[schemars(extend("x-faucet-format" = "name"))]
+    #[schemars(extend("x-faucet-format" = "name", "x-faucet-destination" = "object"))]
     pub database: String,
     /// Collection name.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub collection: String,
     /// Maximum number of documents per `insert_many` call. Defaults to
     /// [`DEFAULT_BATCH_SIZE`] (1000), which is a good balance for MongoDB's

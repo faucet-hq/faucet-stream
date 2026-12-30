@@ -1243,6 +1243,35 @@ pub async fn bound_seq_at_and_heads(backend: &dyn Backend) {
         );
     }
 
+    // `reaches_bytes` decides the byte threshold exactly: an exact-size
+    // batch reaches it, a single oversized first event does, and the read is
+    // bounded by `max_rows` (#1168, CORE-R23).
+    let reaches = |from: u64, bytes: u64, rows: u64| {
+        let (store, calls, feed) = (f.store.clone(), f.calls.clone(), feed.clone());
+        async move {
+            store
+                .reaches_bytes(&calls, &feed, Seq(from), bytes, rows)
+                .await
+                .expect("reaches_bytes")
+        }
+    };
+    if reaches(1, 1, 100).await.is_some() {
+        assert_eq!(
+            reaches(1, 90, 100).await,
+            Some(true),
+            "exactly the threshold"
+        );
+        assert_eq!(reaches(1, 91, 100).await, Some(false), "one byte short");
+        assert_eq!(reaches(4, 20, 100).await, Some(true), "one oversized event");
+        assert_eq!(
+            reaches(1, 31, 3).await,
+            None,
+            "a read cut by the cap cannot say no"
+        );
+        assert_eq!(reaches(1, 30, 3).await, Some(true));
+        assert_eq!(reaches(6, 1, 100).await, Some(false), "nothing at the end");
+    }
+
     if let Some(hourly) = f
         .store
         .hourly_counts(&f.calls, &feed, 24)

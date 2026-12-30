@@ -1149,6 +1149,50 @@ fn shared_client(
     Ok(cell.get_or_init(|| client).clone())
 }
 
+/// BigQuery rejects an `insertAll` request over 10 MB; a chunk is cut at 8 MiB
+/// of estimated payload so the real request (insert ids and the JSON envelope
+/// included) stays under it.
+pub(crate) const MAX_INSERT_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+
+/// Per-row envelope the estimate adds (`insertId`, `json` wrapper, separators).
+const INSERT_ROW_ENVELOPE_BYTES: usize = 64;
+
+/// Estimated bytes one row adds to an `insertAll` request.
+pub(crate) fn estimate_row_bytes(row: &Value) -> usize {
+    faucet_core::usage::estimate_json_bytes(row) as usize + INSERT_ROW_ENVELOPE_BYTES
+}
+
+/// `records` as `insertAll` chunks: at most `batch_size` rows (`0` = no row
+/// limit) and [`MAX_INSERT_REQUEST_BYTES`] of estimated payload each. Pure.
+pub(crate) fn insert_chunks(
+    records: &[Value],
+    batch_size: usize,
+) -> Vec<faucet_core::batching::BoundedChunk<'_, Value>> {
+    faucet_core::batching::chunks_bounded(
+        records,
+        batch_size,
+        MAX_INSERT_REQUEST_BYTES,
+        estimate_row_bytes,
+    )
+}
+
+/// The per-row text for the rows of an `insertAll` request that failed after
+/// earlier requests settled: a definitive client-side rejection (4xx other than
+/// 408/429) did not insert them; any other failure may have. Pure.
+pub(crate) fn unsettled_chunk_text(e: &FaucetError) -> String {
+    let rejected = matches!(
+        e,
+        FaucetError::HttpStatus { status, .. } if (400..500).contains(status) && !matches!(status, 408 | 429)
+    );
+    if rejected {
+        format!("BigQuery insertAll request was rejected: {e}")
+    } else {
+        format!(
+            "BigQuery insertAll request failed ({e}); these rows may or may not have been inserted"
+        )
+    }
+}
+
 impl BigQuerySink {
     /// Create a new BigQuery sink from the given configuration.
     ///
@@ -1791,7 +1835,7 @@ impl BigQueryDriver {
             return Ok(records.len());
         }
         let columns = self.target_schema(calls).await?;
-        let records = idempotent::canonical_records(&columns, records);
+        let records = idempotent::canonical_checked(&columns, records)?;
         self.reject_unknown_fields(&columns, &records)?;
         let payload = serde_json::to_string(&*records).map_err(|e| {
             FaucetError::Sink(format!("BigQuery overwrite: serialize page payload: {e}"))
@@ -2344,17 +2388,23 @@ impl BigQueryDriver {
             return Ok(records.len());
         }
 
-        let chunks: Vec<&[Value]> = if self.config.batch_size == 0 {
-            // Sentinel: pass the entire upstream page through in a single
-            // insertAll call. Subject to BigQuery's ~10MB request limit.
-            vec![records]
-        } else {
-            records.chunks(self.config.batch_size).collect()
-        };
+        // `batch_size: 0` means no row-count limit, but a request is still
+        // split by size so it stays under BigQuery's 10 MB insertAll limit
+        // (a request that fails after earlier chunks were accepted is a
+        // partial write).
+        let chunks = insert_chunks(records, self.config.batch_size);
+        if let Some(big) = chunks.iter().find(|c| c.oversized) {
+            return Err(FaucetError::Sink(format!(
+                "BigQuery insertAll: row {} is ~{} bytes, above the {MAX_INSERT_REQUEST_BYTES}-byte \
+                 request limit; nothing was sent",
+                big.start,
+                estimate_row_bytes(&big.items[0])
+            )));
+        }
 
         let mut total = 0;
         for chunk in chunks {
-            total += self.insert_batch(calls, chunk).await?;
+            total += self.insert_batch(calls, chunk.items).await?;
         }
 
         let table = format!(
@@ -2789,70 +2839,63 @@ impl BigQueryDriver {
     /// The caller must have already validated `plan.failed` is empty (and, for
     /// the exactly-once path, ensured the commit table exists). Returns the
     /// number of rows applied (upserts + deletes).
-    async fn run_upsert_script(
+    /// Run a keyed page as ordered runs (R59/R60) in ONE multi-statement
+    /// transaction: each run is a MERGE-then-DELETE that never holds two keys the
+    /// database may treat as equal, so a delete and a later upsert of one row
+    /// apply in page order, and for exactly-once the watermark guard and token
+    /// commit with every run (no partial page is ever visible or tokenless).
+    async fn run_upsert_runs(
         &self,
         calls: &CallSlot,
-        plan: &faucet_core::WritePlan,
+        records: &[Value],
         token: Option<(&str, &str)>,
     ) -> Result<usize, FaucetError> {
+        let plans = faucet_core::write_mode::plan_writes_runs_with(
+            records,
+            &self.config.write,
+            faucet_core::write_mode::text_fold_exact,
+        );
         let columns = self.target_schema(calls).await?;
         merge::validate_keys_present(&columns, &self.config.write.key)?;
-        let upserts = idempotent::canonical_records(&columns, &plan.upserts);
-        self.reject_unknown_fields(&columns, &upserts)?;
-
-        let has_upserts = !plan.upserts.is_empty();
-        let has_deletes = !plan.deletes.is_empty();
-        if !has_upserts && !has_deletes {
-            // Nothing planned; for the exactly-once path the bookmark still
-            // needs its token, so emit the watermark MERGE alone.
-            if token.is_none() {
-                return Ok(0);
+        let mut runs = Vec::with_capacity(plans.len());
+        let mut params = Vec::new();
+        let mut total = 0;
+        for (i, plan) in plans.iter().enumerate() {
+            let upserts = idempotent::canonical_checked(&columns, &plan.upserts)?;
+            self.reject_unknown_fields(&columns, &upserts)?;
+            let (payload_name, deletes_name) = merge::run_param_names(i);
+            if !plan.upserts.is_empty() {
+                let with_p = merge::with_presence(&columns, &self.config.write.key, &upserts)?;
+                let payload = serde_json::to_string(&with_p).map_err(|e| {
+                    FaucetError::Sink(format!("bigquery upsert: serialize payload: {e}"))
+                })?;
+                params.push(Self::string_param(&payload_name, &payload));
             }
+            if !plan.deletes.is_empty() {
+                params.push(Self::string_param(
+                    &deletes_name,
+                    &deletes_to_payload(&plan.deletes),
+                ));
+            }
+            runs.push((!plan.upserts.is_empty(), !plan.deletes.is_empty()));
+            total += plan.upserts.len() + plan.deletes.len();
         }
-
-        let key = &self.config.write.key;
-        let (project, dataset, table) = (
+        if total == 0 && token.is_none() {
+            return Ok(0);
+        }
+        let sql = merge::build_upsert_runs_sql(
+            &columns,
+            &self.config.write.key,
+            &runs,
+            token.is_some(),
             &self.config.project_id,
             &self.config.dataset_id,
             &self.config.table_id,
         );
-        let sql = match token {
-            Some(_) => merge::build_upsert_idempotent_sql(
-                &columns,
-                key,
-                has_upserts,
-                has_deletes,
-                project,
-                dataset,
-                table,
-            ),
-            None => merge::build_upsert_transaction_sql(
-                &columns,
-                key,
-                has_upserts,
-                has_deletes,
-                project,
-                dataset,
-                table,
-            ),
-        };
-
-        let mut params = Vec::new();
-        if has_upserts {
-            let payload = serde_json::to_string(&*upserts).map_err(|e| {
-                FaucetError::Sink(format!("bigquery upsert: serialize payload: {e}"))
-            })?;
-            params.push(Self::string_param("payload", &payload));
-        }
-        if has_deletes {
-            let deletes = deletes_to_payload(&plan.deletes);
-            params.push(Self::string_param("deletes", &deletes));
-        }
         if let Some((scope, tok)) = token {
-            params.push(Self::string_param("scope", scope));
+            params.push(Self::string_param("scope", &self.token_key(scope)));
             params.push(Self::string_param("token", tok));
         }
-
         let mut req = QueryRequest::new(sql);
         req.use_legacy_sql = false;
         req.parameter_mode = Some("NAMED".to_string());
@@ -2860,14 +2903,12 @@ impl BigQueryDriver {
         // exactly-once path a deterministic request_id additionally suppresses
         // duplicate jobs from a retried HTTP request within BigQuery's window.
         if let Some((scope, tok)) = token {
-            req.request_id = Some(idempotent::build_request_id(scope, tok));
+            req.request_id = Some(idempotent::build_request_id(&self.token_key(scope), tok));
         }
         req.query_parameters = Some(params);
-
         self.run_transaction(calls, req, "bigquery upsert write")
             .await?;
-
-        Ok(plan.upserts.len() + plan.deletes.len())
+        Ok(total)
     }
 
     /// Delete rows in `scope` whose key was not written by this run (#478).
@@ -2957,14 +2998,14 @@ impl BigQueryDriver {
             faucet_core::WriteMode::Upsert | faucet_core::WriteMode::Delete
         ) {
             self.ensure_table_ready(calls, records).await?;
-            let plan = faucet_core::plan_writes(records, &self.config.write);
-            if let Some((idx, msg)) = plan.failed.first() {
+            if let Some((idx, msg)) = faucet_core::key_failures(records, &self.config.write).first()
+            {
                 return Err(FaucetError::Sink(format!(
                     "bigquery {}: row {idx}: {msg}",
                     self.config.write.write_mode.as_str()
                 )));
             }
-            return self.run_upsert_script(calls, &plan, None).await;
+            return self.run_upsert_runs(calls, records, None).await;
         }
 
         // Overwrite: load the page into the staging table via the buffer-free
@@ -3060,9 +3101,9 @@ impl BigQueryDriver {
                     kept.push(r.clone());
                 }
             }
-            let plan = faucet_core::plan_writes(&kept, &self.config.write);
-            self.run_upsert_script(calls, &plan, None).await?;
-            for (idx, msg) in &plan.failed {
+            let failed = faucet_core::key_failures(&kept, &self.config.write);
+            self.run_upsert_runs(calls, &kept, None).await?;
+            for (idx, msg) in &failed {
                 outcomes[kept_at[*idx]] = Err(FaucetError::Sink(format!("bigquery {mode}: {msg}")));
             }
             return Ok(outcomes);
@@ -3080,22 +3121,57 @@ impl BigQueryDriver {
         // says. Runs without a DLQ go through `write_batch`, which does take
         // the load path (#612).
 
-        let chunks: Vec<&[Value]> = if self.config.batch_size == 0 {
-            vec![records]
-        } else {
-            records.chunks(self.config.batch_size).collect()
-        };
+        let chunks = insert_chunks(records, self.config.batch_size);
 
         let mut outcomes: Vec<faucet_core::RowOutcome> = Vec::with_capacity(records.len());
 
-        for chunk in chunks {
+        // Whether any insertAll request has been answered: an oversized row's
+        // failure outcome is not a sent request.
+        let mut sent_any = false;
+        for bounded in chunks {
+            let chunk = bounded.items;
+            if bounded.oversized {
+                // One row alone is above the request limit: it can never be
+                // sent, and fails on its own (DLQ-routable).
+                outcomes.push(Err(FaucetError::Sink(format!(
+                    "BigQuery insertAll: row is ~{} bytes, above the {MAX_INSERT_REQUEST_BYTES}-byte \
+                     request limit",
+                    estimate_row_bytes(&chunk[0])
+                ))));
+                continue;
+            }
             // `skipInvalidRows=true`: BigQuery commits every valid row and
             // returns `insertErrors` only for the rejected ones. This is what
             // makes mapping the flagged indices to `Err` and the rest to
             // `Ok(())` correct — the unflagged rows really were committed, so
             // the DLQ router quarantines only the bad rows and the bookmark
             // advances over genuinely-persisted data.
-            let response = self.insert_chunk_raw(calls, chunk, true).await?;
+            let response = match self.insert_chunk_raw(calls, chunk, true).await {
+                Ok(response) => response,
+                // Nothing has settled yet: the page failed as a whole and the
+                // run's batch policy decides, as before.
+                Err(e) if !sent_any => return Err(e),
+                // Earlier chunks were accepted (some rows with their own
+                // `insertErrors`): their outcomes are real and must survive.
+                // This chunk's rows may or may not have been inserted, and the
+                // later chunks were never sent; reporting the whole page failed
+                // would quarantine rows BigQuery already took.
+                Err(e) => {
+                    let remaining = records.len() - outcomes.len();
+                    let first = chunk.len();
+                    for k in 0..remaining {
+                        outcomes.push(Err(FaucetError::Sink(if k < first {
+                            unsettled_chunk_text(&e)
+                        } else {
+                            "BigQuery insertAll: not sent: an earlier insertAll request failed"
+                                .to_string()
+                        })));
+                    }
+                    return Ok(outcomes);
+                }
+            };
+
+            sent_any = true;
 
             // Build a set of failed row indices → first error message.
             let failed: HashMap<usize, String> = response
@@ -3148,20 +3224,20 @@ impl BigQueryDriver {
         self.ensure_table_ready(calls, records).await?;
 
         if !matches!(self.config.write.write_mode, faucet_core::WriteMode::Append) {
-            let plan = faucet_core::plan_writes(records, &self.config.write);
-            if let Some((idx, msg)) = plan.failed.first() {
+            if let Some((idx, msg)) = faucet_core::key_failures(records, &self.config.write).first()
+            {
                 return Err(FaucetError::Sink(format!(
                     "bigquery {}: row {idx}: {msg}",
                     self.config.write.write_mode.as_str()
                 )));
             }
             return self
-                .run_upsert_script(calls, &plan, Some((scope, token)))
+                .run_upsert_runs(calls, records, Some((scope, token)))
                 .await;
         }
 
         let columns = self.target_schema(calls).await?;
-        let records = idempotent::canonical_records(&columns, records);
+        let records = idempotent::canonical_checked(&columns, records)?;
         self.reject_unknown_fields(&columns, &records)?;
 
         let payload = serde_json::to_string(&*records).map_err(|e| {
@@ -3179,10 +3255,10 @@ impl BigQueryDriver {
         let mut req = QueryRequest::new(sql);
         req.use_legacy_sql = false;
         req.parameter_mode = Some("NAMED".to_string());
-        req.request_id = Some(idempotent::build_request_id(scope, token));
+        req.request_id = Some(idempotent::build_request_id(&self.token_key(scope), token));
         req.query_parameters = Some(vec![
             Self::string_param("payload", &payload),
-            Self::string_param("scope", scope),
+            Self::string_param("scope", &self.token_key(scope)),
             Self::string_param("token", token),
         ]);
 
@@ -3770,14 +3846,16 @@ impl CleanupDriver for BigQueryDriver {
     }
 }
 
-#[async_trait]
-impl CommitTokenDriver for BigQueryDriver {
-    /// Read the last durably-committed token for `scope` from the watermark
-    /// table, so the pipeline can skip already-committed pages on resume.
-    async fn last_token(
+impl BigQueryDriver {
+    /// The watermark row key for `scope` on this destination (R321).
+    pub(crate) fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
+    async fn read_token_row(
         &self,
         calls: &CallSlot,
-        scope: &str,
+        key: &str,
     ) -> Result<Option<String>, FaucetError> {
         self.ensure_commit_table(calls).await?;
         let mut req = QueryRequest::new(idempotent::build_select_token(
@@ -3786,7 +3864,7 @@ impl CommitTokenDriver for BigQueryDriver {
         ));
         req.use_legacy_sql = false;
         req.parameter_mode = Some("NAMED".to_string());
-        req.query_parameters = Some(vec![Self::string_param("scope", scope)]);
+        req.query_parameters = Some(vec![Self::string_param("scope", key)]);
 
         self.roundtrips.record("query");
 
@@ -3826,6 +3904,56 @@ impl CommitTokenDriver for BigQueryDriver {
         } else {
             Ok(None)
         }
+    }
+}
+
+#[async_trait]
+impl CommitTokenDriver for BigQueryDriver {
+    /// The destination qualifies the watermark key (R321).
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
+    /// Read the last durably-committed token for `scope` from the watermark
+    /// table, so the pipeline can skip already-committed pages on resume.
+    async fn last_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, &self.token_key(scope)).await
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, scope).await
+    }
+
+    /// Advance-only: one `MERGE` that inserts the qualified row or raises a
+    /// lower token (tokens are fixed width, so text order is sequence order).
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        self.ensure_commit_table(calls).await?;
+        let mut req = QueryRequest::new(idempotent::build_adopt_token(
+            &self.config.project_id,
+            &self.config.dataset_id,
+        ));
+        req.use_legacy_sql = false;
+        req.parameter_mode = Some("NAMED".to_string());
+        req.query_parameters = Some(vec![
+            Self::string_param("scope", &self.token_key(scope)),
+            Self::string_param("token", legacy_token),
+        ]);
+        self.run_transaction(calls, req, "BigQuery watermark adoption")
+            .await
+            .map(|_| ())
     }
 
     async fn write_with_token(
@@ -3968,6 +4096,14 @@ impl faucet_core::driver::ColumnarDriver for BigQueryDriver {
             }
             let rows = faucet_core::record_batch_to_values(batch)?;
             return self.insert_overwrite_page(calls, &rows).await;
+        }
+        // `create_table: false` plus a missing table is a typed error here,
+        // not a failed load job (the job itself also carries CREATE_NEVER).
+        if !self.config.create_table && !self.table_exists(calls, &self.config.table_id).await? {
+            return Err(FaucetError::Sink(format!(
+                "BigQuery table {}.{}.{} does not exist and `create_table` is disabled",
+                self.config.project_id, self.config.dataset_id, self.config.table_id
+            )));
         }
         if self.config.bulk_load.is_some() {
             self.roundtrips.record("load");
@@ -4822,5 +4958,29 @@ mod tests {
         );
         assert_eq!(cols(b"a,\"never closed\n"), None);
         assert_eq!(cols(b"x,y"), Some(vec!["x".to_string(), "y".to_string()]));
+    }
+
+    #[test]
+    fn an_unsettled_chunk_text_tells_a_rejection_from_an_unknown_outcome() {
+        use faucet_core::FaucetError;
+        let status = |s: u16| FaucetError::HttpStatus {
+            status: s,
+            url: "u".into(),
+            body: "b".into(),
+        };
+        assert!(
+            super::unsettled_chunk_text(&status(400))
+                .starts_with("BigQuery insertAll request was rejected")
+        );
+        for s in [408u16, 429, 500] {
+            assert!(
+                super::unsettled_chunk_text(&status(s))
+                    .contains("may or may not have been inserted"),
+                "{s}"
+            );
+        }
+        assert!(
+            super::unsettled_chunk_text(&FaucetError::Sink("x".into())).contains("may or may not")
+        );
     }
 }

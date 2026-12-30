@@ -45,9 +45,35 @@ pub async fn run(args: RollbackArgs) -> CliResult<()> {
         return Ok(());
     }
 
-    let run_id = args
-        .run
-        .ok_or_else(|| CliError::Config("rollback: --run <id> is required (or --list)".into()))?;
+    if args.resume {
+        let auth = crate::auth_catalog::build_auth_catalog(cfg.auth.as_ref())?;
+        let reports =
+            crate::rollback::resume_all(&cfg, &pipeline_name, args.row.as_deref(), &auth).await?;
+        faucet_core::shutdown_otel();
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&reports)
+                    .map_err(|e| CliError::Internal(format!("serializing JSON output: {e}")))?
+            );
+        } else if reports.is_empty() {
+            println!("no interrupted rollbacks");
+        } else {
+            for r in &reports {
+                print!("{}", render_report(r));
+            }
+        }
+        if let Some(blocked) = reports.iter().find(|r| r.blocked()) {
+            return Err(CliError::RollbackBlocked {
+                conflicts: blocked.outcome.conflicts,
+            });
+        }
+        return Ok(());
+    }
+
+    let run_id = args.run.ok_or_else(|| {
+        CliError::Config("rollback: --run <id> is required (or --list, or --resume)".into())
+    })?;
     let auth = crate::auth_catalog::build_auth_catalog(cfg.auth.as_ref())?;
     let report = crate::runtime::local::rollback(
         &crate::runtime::Principal::local(),
@@ -174,15 +200,29 @@ pub fn render_list(runs: &[RunMarker]) -> String {
     );
     for m in runs {
         out.push_str(&format!(
-            "{:<38} {:<20} {:<10} {:<20} {}\n",
+            "{:<38} {:<20} {:<10} {:<20} {}{}\n",
             m.run_id,
             m.row,
             m.mode.as_str(),
             m.started_at.format("%Y-%m-%d %H:%M:%SZ"),
-            m.sink_uri
+            m.sink_uri,
+            interrupted_note(m)
         ));
     }
     out
+}
+
+/// A rollback that started and did not finish: what completes it.
+fn interrupted_note(m: &RunMarker) -> &'static str {
+    match (&m.undo, &m.sink_digest) {
+        (None, _) => "",
+        (Some(_), Some(_)) => {
+            "  (rollback interrupted: the next run finishes it, or `faucet rollback --resume`)"
+        }
+        (Some(_), None) => {
+            "  (rollback interrupted: needs manual resume, `faucet rollback --resume`)"
+        }
+    }
 }
 
 #[cfg(test)]
@@ -286,6 +326,8 @@ mod tests {
             bookmark_before: None,
             token_before: None,
             undo: None,
+            undo_request: None,
+            sink_digest: None,
         };
         let t = render_list(&[m]);
         assert!(t.contains("abc") && t.contains("upsert") && t.contains("sqlite:///x#t"));

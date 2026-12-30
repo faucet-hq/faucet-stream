@@ -26,9 +26,6 @@ pub struct QueueDepthWatcher {
     name: String,
     probe: Box<dyn DepthProbe>,
     threshold: u64,
-    /// The latest crossing this watcher saw committed (its own fire, or a
-    /// replay of another instance's).
-    confirmed: Option<u64>,
     poll: Duration,
     compiled: std::sync::Arc<super::compiled::CompiledTrigger>,
     /// `poll_timeout_secs`; `None` = the default for the poll interval.
@@ -46,7 +43,6 @@ impl QueueDepthWatcher {
             name: compiled.name().to_string(),
             probe,
             threshold,
-            confirmed: None,
             poll,
             compiled,
             poll_timeout: None,
@@ -102,16 +98,18 @@ impl Watcher for QueueDepthWatcher {
         {
             Some(edge) => (edge, false),
             // Disarmed: a crossing already rose. Its fire may never have
-            // committed (a crash between the rise and the fire, or a failed
-            // retract), so re-fire it under the same ordinal until confirmed;
-            // the stable idempotency key makes a fire that did commit a replay.
+            // committed (a crash between the rise and the fire), so re-fire it
+            // under the same ordinal until a submission confirmed it. The
+            // confirmation is stored with the edge, so it survives a restart
+            // and the expiry of the run key: a settled crossing is never
+            // fired again (#1168, CORE-R19).
             None => match history
-                .trigger_edge_current(&self.name)
+                .trigger_edge_pending(&self.name)
                 .await
                 .map_err(|e| e.to_string())?
             {
-                Some(current) if self.confirmed != Some(current) => (current, true),
-                _ => return Ok(false),
+                Some(pending) => (pending, true),
+                None => return Ok(false),
             },
         };
         let event = TriggerEvent::QueueDepth {
@@ -122,9 +120,20 @@ impl Watcher for QueueDepthWatcher {
         let fired_at = chrono::Utc::now().to_rfc3339();
         let outcome = enqueue::fire(state, &self.compiled, event, &fired_at).await;
         if outcome.committed() || outcome.edge_already_fired() {
-            self.confirmed = Some(edge);
+            self.confirm(state, edge).await?;
             // A re-fire mostly replays a run another poll already started.
             return Ok(outcome.committed() && !refire);
+        }
+        // Retract only when the fire definitely did not commit. An error whose
+        // outcome is unknown (the history failed after the submission) leaves
+        // the crossing pending: the next poll re-fires it under the same key,
+        // which replays a run that did start.
+        // A refusal before any run key was claimed is definite: retract it so
+        // the watcher backs off like any other uncommitted fire.
+        let definite =
+            matches!(&outcome, FireOutcome::Error(m) if m.starts_with("submission refused"));
+        if matches!(outcome, FireOutcome::Error(_)) && !definite {
+            return uncommitted_result(outcome);
         }
         if let Err(e) = history.trigger_edge_retract(&self.name, edge).await {
             tracing::warn!(
@@ -135,6 +144,46 @@ impl Watcher for QueueDepthWatcher {
             );
         }
         uncommitted_result(outcome)
+    }
+}
+
+impl QueueDepthWatcher {
+    /// Store that crossing `edge` was submitted. Retried for up to the poll's
+    /// limit; when it cannot be stored the poll fails (the watcher turns
+    /// unhealthy and the next poll re-fires the crossing, a replay under the
+    /// same key, and tries again) rather than reporting a settled crossing
+    /// that a restart would fire twice.
+    async fn confirm(
+        &self,
+        state: &ServerState,
+        edge: u64,
+    ) -> Result<(), super::watcher::PollError> {
+        let history = state.history();
+        let deadline = std::time::Instant::now()
+            + self
+                .poll_timeout
+                .unwrap_or_else(|| super::watcher::default_poll_timeout(self.poll))
+                .mul_f64(0.5);
+        let mut pause = Duration::from_millis(100);
+        loop {
+            match history.trigger_edge_confirm(&self.name, edge).await {
+                Ok(()) => return Ok(()),
+                Err(e) if std::time::Instant::now() + pause < deadline => {
+                    tracing::debug!(trigger = %self.name, edge, error = %e, "confirming a queue crossing failed; retrying");
+                    #[allow(clippy::disallowed_methods)]
+                    // a bounded retry pause between history writes
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(Duration::from_secs(5));
+                }
+                Err(e) => {
+                    crate::serve::triggers::metrics::edge_confirm_failed(&self.name);
+                    return Err(format!(
+                        "could not record that crossing {edge} was submitted: {e}"
+                    )
+                    .into());
+                }
+            }
+        }
     }
 }
 

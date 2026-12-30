@@ -88,6 +88,22 @@ pub struct LiveClaim {
     /// failure of a one-event claim then holds them back.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocking: bool,
+    /// The ordinal of this claim among the delivery's claims, set when it is
+    /// recorded; `0` = a claim rebuilt from the store, which no ordering
+    /// refuses (#1168, R388).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub no: u64,
+    /// The store's epoch of the delivery when the claim was taken; `0` = unknown.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub epoch: u64,
+    /// Where the cursor stood when the run ended with part of the range
+    /// committed (`from < cursor < to`); set by the check that ends the claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progressed_to: Option<u64>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// How a delivery run ended.
@@ -98,9 +114,12 @@ pub struct LastRun {
     pub claim: String,
     pub from: u64,
     pub to: u64,
-    /// `delivered`, `failed`, `refused`, `cancelled` or `claim_lost`.
+    /// `delivered`, `partial`, `failed`, `refused`, `cancelled` or `claim_lost`.
     pub outcome: String,
     pub at: DateTime<Utc>,
+    /// Events of the range the run committed before it ended.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub progressed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -157,6 +176,19 @@ pub struct DeliveryStatus {
     /// flush policy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deliver_now: bool,
+    /// Claims recorded so far; the next one is numbered after it (#1168, R388).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub claims_started: u64,
+    /// The highest claim number whose end is recorded: an older claim's
+    /// finisher arriving late changes nothing.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub finished_no: u64,
+    /// The store epoch of the delivery last observed. A move of the cursor
+    /// (skip, replay, recover, a rebind) changes it, and the next observer
+    /// resets the failure state, whether or not the request that moved it got
+    /// to (#1168, CORE-R16). `None`: never observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_epoch: Option<u64>,
 }
 
 /// How a claimed range ended.
@@ -176,6 +208,9 @@ pub enum Outcome {
     ClaimLost,
     /// The run was cancelled.
     Cancelled,
+    /// The run was cancelled after part of its range was committed: the
+    /// progress is kept, nothing is counted against the delivery.
+    Partial,
 }
 
 impl Outcome {
@@ -187,6 +222,7 @@ impl Outcome {
             Outcome::Transient(_) => "refused",
             Outcome::ClaimLost => "claim_lost",
             Outcome::Cancelled => "cancelled",
+            Outcome::Partial => "partial",
         }
     }
 }
@@ -220,10 +256,48 @@ impl DeliveryStatus {
         self.backoff_until = Some(now + chrono::Duration::seconds(self.backoff_secs as i64));
     }
 
-    /// Record that `claim` was taken.
-    pub fn claimed(&mut self, claim: LiveClaim) {
+    /// Record that `claim` was taken. Refused (`false`, nothing changed) while
+    /// the document holds a different claim: another server recorded its own
+    /// first, and a stale record must not overwrite it (#1168, R388).
+    pub fn claimed(&mut self, mut claim: LiveClaim) -> bool {
+        if self.claim.as_ref().is_some_and(|c| c.id != claim.id) {
+            return false;
+        }
+        if claim.no == 0 {
+            self.claims_started = self.claims_started.saturating_add(1);
+            claim.no = self.claims_started;
+        }
         self.claim = Some(claim);
         self.deliver_now = false;
+        true
+    }
+
+    /// Record a claim rebuilt from the store (a claim this document does not
+    /// hold, or holds as another one): it replaces what is recorded.
+    pub fn adopt_claim(&mut self, claim: LiveClaim) {
+        self.claim = Some(claim);
+        self.deliver_now = false;
+    }
+
+    /// Note the store epoch of the delivery. When it differs from the one
+    /// last seen, a cursor move happened that this document has not reset
+    /// for. Returns whether the document changed.
+    pub fn observe_epoch(&mut self, epoch: u64) -> bool {
+        match self.seen_epoch {
+            Some(e) if e == epoch => false,
+            Some(_) => {
+                self.reset();
+                self.seen_epoch = Some(epoch);
+                true
+            }
+            // Never observed (a status written before epochs were noted): the
+            // epoch is unknown history, not a move, so adopt it and keep the
+            // state (a stalled delivery stays stalled across an upgrade).
+            None => {
+                self.seen_epoch = Some(epoch);
+                true
+            }
+        }
     }
 
     /// Record the run submitted for `claim`.
@@ -253,7 +327,27 @@ impl DeliveryStatus {
             }
             return false;
         }
-        let size = claim.to.saturating_sub(claim.from).max(1);
+        // A finisher from before a newer claim ended, or from before the
+        // delivery's position was moved, is stale: it changes nothing.
+        if claim.no != 0 && claim.no < self.finished_no {
+            return false;
+        }
+        if claim.epoch != 0 && self.seen_epoch.is_some_and(|e| e != claim.epoch) {
+            return false;
+        }
+        let full = claim.to.saturating_sub(claim.from).max(1);
+        // What of the range is still undelivered: after a committed page, the
+        // rest only (a blocking event is counted at its true size).
+        let size = match claim.progressed_to {
+            Some(p) => claim.to.saturating_sub(p).max(1),
+            None => full,
+        };
+        let progressed = match (outcome, claim.progressed_to) {
+            (Outcome::Delivered, _) => full,
+            (_, Some(p)) => p.saturating_sub(claim.from),
+            _ => 0,
+        };
+        self.finished_no = self.finished_no.max(claim.no);
         let error = match outcome {
             Outcome::Failed(e) | Outcome::Held(e) | Outcome::Transient(e) => Some(e.clone()),
             _ => None,
@@ -265,6 +359,7 @@ impl DeliveryStatus {
             to: claim.to,
             outcome: outcome.as_str().to_string(),
             at: now,
+            progressed,
             error: error.clone(),
         });
         if self.claim.as_ref().is_some_and(|c| c.id == claim.id) {
@@ -272,7 +367,7 @@ impl DeliveryStatus {
         }
         match outcome {
             Outcome::Delivered => {
-                self.batch_events = Some(doubled(size.max(self.batch(max_events)), max_events));
+                self.batch_events = Some(doubled(full.max(self.batch(max_events)), max_events));
                 if self.batch_events == Some(max_events.max(1)) {
                     self.batch_events = None;
                 }
@@ -286,6 +381,9 @@ impl DeliveryStatus {
                 self.last_delivered_at = Some(now);
             }
             Outcome::Failed(e) => {
+                if claim.progressed_to.is_some() {
+                    self.last_delivered_at = Some(now);
+                }
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
                 if size == 1 && claim.blocking {
                     self.failures_at_one = self.failures_at_one.saturating_add(1);
@@ -315,6 +413,9 @@ impl DeliveryStatus {
             Outcome::Transient(e) => {
                 self.last_error = Some(e.clone());
                 self.back_off(now);
+            }
+            Outcome::Partial => {
+                self.last_delivered_at = Some(now);
             }
             Outcome::ClaimLost | Outcome::Cancelled => {}
         }
@@ -416,6 +517,9 @@ mod tests {
             run_id: Some(format!("run-{id}")),
             claimed_at: Utc::now(),
             blocking: true,
+            no: 0,
+            epoch: 0,
+            progressed_to: None,
         }
     }
 
@@ -687,5 +791,101 @@ mod tests {
         assert_eq!(back.paused.as_ref().unwrap().by, "ops");
         forget(&h, "f", "d").await;
         assert_eq!(read(&h, "f", "d").await.unwrap(), DeliveryStatus::default());
+    }
+
+    #[test]
+    fn partial_progress_counts_the_remaining_events_and_cancel_is_not_a_failure() {
+        // #1168 R387: a page committed, a later one failed: the failure is
+        // counted at what remains, so a blocking event can still stall.
+        let start = Utc::now();
+        let mut s = DeliveryStatus::default();
+        let mut partial = claim("p", 1, 11);
+        partial.progressed_to = Some(10);
+        s.finish(&partial, &Outcome::Failed("page 2".into()), 100, 3, start);
+        assert_eq!(s.batch(100), 1, "the batch follows the one event left");
+        assert_eq!((s.failures_at_one, s.consecutive_failures), (1, 1));
+        assert_eq!(s.last_delivered_at, Some(start), "progress was made");
+        assert_eq!(s.last_run.as_ref().unwrap().progressed, 9);
+        // A cancel after progress records the progress and counts nothing.
+        let mut cancelled = claim("q", 10, 20);
+        cancelled.progressed_to = Some(15);
+        let later = start + chrono::Duration::seconds(1);
+        s.finish(&cancelled, &Outcome::Partial, 100, 3, later);
+        assert_eq!(s.last_run.as_ref().unwrap().outcome, "partial");
+        assert_eq!(s.last_run.as_ref().unwrap().progressed, 5);
+        assert_eq!(s.consecutive_failures, 1, "unchanged by a partial cancel");
+        assert_eq!(s.last_delivered_at, Some(later));
+        assert!(s.paused.is_none(), "a cancel never pauses a delivery");
+        assert_eq!(Outcome::Partial.as_str(), "partial");
+    }
+
+    #[test]
+    fn a_stale_finisher_or_claimer_changes_nothing() {
+        // #1168 R388.
+        let now = Utc::now();
+        let mut s = DeliveryStatus::default();
+        assert!(s.claimed(claim("a", 1, 5)));
+        let a_no = s.claim.as_ref().unwrap().no;
+        assert_eq!(a_no, 1);
+        // A second server's claim is refused while a different one is live.
+        assert!(!s.claimed(claim("b", 1, 5)));
+        assert_eq!(s.claim.as_ref().unwrap().id, "a");
+        // A rebuilt claim replaces what is recorded.
+        s.adopt_claim(claim("c", 1, 5));
+        assert_eq!(s.claim.as_ref().unwrap().id, "c");
+        // Claim 2 finishes; claim 1's late finisher is then refused.
+        let mut s = DeliveryStatus::default();
+        s.claimed(claim("a", 1, 5));
+        s.finish(&claim("a", 1, 5), &Outcome::Delivered, 10, 3, now);
+        let mut two = claim("b", 5, 9);
+        two.no = 2;
+        let mut one = claim("old", 1, 5);
+        one.no = 1;
+        assert!(s.finish(&two, &Outcome::Delivered, 10, 3, now));
+        assert!(
+            !s.finish(&one, &Outcome::Failed("late".into()), 10, 3, now),
+            "an older claim finishing after a newer one is ignored"
+        );
+        assert_eq!(s.last_run.as_ref().unwrap().claim, "b");
+        assert_eq!(s.consecutive_failures, 0);
+        // A finisher from another epoch (the position was moved) is stale.
+        let mut s = DeliveryStatus::default();
+        s.observe_epoch(3);
+        let mut old = claim("e", 1, 5);
+        old.epoch = 2;
+        assert!(!s.finish(&old, &Outcome::Failed("x".into()), 10, 3, now));
+        assert!(s.last_run.is_none());
+        let mut same = claim("f", 1, 5);
+        same.epoch = 3;
+        assert!(s.finish(&same, &Outcome::Delivered, 10, 3, now));
+    }
+
+    #[test]
+    fn the_first_move_of_a_delivery_resets_its_failure_state() {
+        // #1168 CORE-R16: epoch 0 -> 1 on a never-observed status still resets.
+        let now = Utc::now();
+        let mut s = DeliveryStatus::default();
+        s.finish(&claim("a", 1, 3), &Outcome::Failed("x".into()), 10, 3, now);
+        assert_eq!(s.consecutive_failures, 1);
+        assert!(s.observe_epoch(1), "adopted without resetting");
+        assert_eq!((s.consecutive_failures, s.seen_epoch), (1, Some(1)));
+        assert!(!s.observe_epoch(1), "nothing new");
+        s.finish(&claim("b", 1, 3), &Outcome::Failed("y".into()), 10, 3, now);
+        assert!(s.observe_epoch(2), "a later move resets");
+        assert_eq!(s.consecutive_failures, 0);
+        // A never-moved delivery is just noted.
+        let mut fresh = DeliveryStatus {
+            consecutive_failures: 2,
+            ..Default::default()
+        };
+        assert!(fresh.observe_epoch(0));
+        assert_eq!(fresh.consecutive_failures, 2, "epoch 0 is not a move");
+        // Nor is the first epoch noted after an upgrade, whatever it is.
+        let mut old = DeliveryStatus {
+            health: Health::Stalled,
+            ..Default::default()
+        };
+        old.observe_epoch(7);
+        assert_eq!(old.health, Health::Stalled);
     }
 }

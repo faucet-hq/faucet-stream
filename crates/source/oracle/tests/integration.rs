@@ -309,3 +309,35 @@ async fn oracle_query_source_end_to_end() {
     let err = native.fetch_all().await.unwrap_err();
     assert!(err.to_string().contains("JSON_SERIALIZE"), "{err}");
 }
+
+// R160: dropping a stream whose statement is still executing breaks that
+// statement, so the pool's only session is free again for the next read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_stream_breaks_the_running_statement_and_the_pool_is_reusable() {
+    let Some((_container, conn)) = common::start_oracle().await else {
+        return;
+    };
+    let mut cfg = OracleSourceConfig::new(
+        conn,
+        "SELECT COUNT(*) AS N FROM (SELECT 1 FROM all_objects a, all_objects b, all_objects c, \
+         all_objects d WHERE ROWNUM <= {n})",
+    );
+    cfg.max_connections = 1;
+    let source = OracleSource::new(cfg).await.expect("source");
+    let long = HashMap::from([("n".to_string(), json!(100_000_000_000_000_i64))]);
+    {
+        let mut stream = source.stream_pages(&long, 0);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next()).await;
+        assert!(first.is_err(), "the statement is still executing");
+        // the stream is dropped here: its guard breaks the statement
+    }
+    let small = HashMap::from([("n".to_string(), json!(10))]);
+    let rows = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        source.fetch_with_context(&small),
+    )
+    .await
+    .expect("the session was released promptly")
+    .expect("the next read on the same pool works");
+    assert_eq!(rows[0]["N"], json!(10));
+}

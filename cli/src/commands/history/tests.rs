@@ -71,6 +71,7 @@ fn record(id: &str, status: RunStatus, rows: u64, elapsed: Option<f64>) -> RunRe
         tenant: None,
         selection: None,
         dynamic_rows_digest: None,
+        default_base_digest: None,
         depends_on: None,
         host_access: false,
         caller_config: false,
@@ -83,6 +84,7 @@ fn record(id: &str, status: RunStatus, rows: u64, elapsed: Option<f64>) -> RunRe
         tzdata: None,
         feed: None,
         pipeline_name_suffix: None,
+        claim: None,
     }
 }
 

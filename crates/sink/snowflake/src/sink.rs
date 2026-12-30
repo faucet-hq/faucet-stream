@@ -37,6 +37,8 @@ pub(crate) struct SnowflakeDriver {
     /// Records accumulated across `write_batch` calls (#617). Without this,
     /// each small page was its own warehouse query.
     pending: tokio::sync::Mutex<faucet_core::PageAccumulator>,
+    /// Set once a statement's outcome is unknown (see `commit_or_restore`).
+    poisoned: std::sync::OnceLock<String>,
     config: SnowflakeSinkConfig,
     client: Client,
     /// Optional explicit endpoint override. When `None`, the URL is derived
@@ -170,6 +172,29 @@ fn copy_outcome_text(resp: &SnowflakeResponse) -> String {
 /// Map a parsed statement response onto a success/error result. Code
 /// `090001` is "Statement executed successfully"; any other non-null code
 /// is a Snowflake-side error.
+/// Whether a failed Snowflake statement may have been applied: a statement the
+/// service answered with an error code (rolled back) and a 4xx refusal are
+/// definitive; a lost answer, poll failure, 5xx, deadline or cancel is not. Pure.
+pub(crate) fn snowflake_fate(e: &FaucetError) -> faucet_core::io::OutcomeFate {
+    use faucet_core::io::OutcomeFate;
+    match e {
+        FaucetError::Sink(m) if m.starts_with("Snowflake error ") => OutcomeFate::NotApplied,
+        // "Snowflake SQL API returned HTTP 400 Bad Request: ..." (the SQL API
+        // refused the request: 4xx other than 408 / 429).
+        FaucetError::Sink(m) => match m
+            .strip_prefix("Snowflake SQL API returned HTTP ")
+            .and_then(|r| r.get(..3))
+            .and_then(|code| code.parse::<u16>().ok())
+        {
+            Some(c) if (400..500).contains(&c) && !matches!(c, 408 | 429) => {
+                OutcomeFate::NotApplied
+            }
+            _ => OutcomeFate::Unknown,
+        },
+        other => faucet_core::io::fate_of_http(other),
+    }
+}
+
 fn check_statement_code(sf_resp: &SnowflakeResponse) -> Result<(), FaucetError> {
     if let Some(code) = &sf_resp.code
         && code != "090001"
@@ -235,6 +260,25 @@ impl SnowflakeDriver {
         Ok(())
     }
 
+    /// Record that an earlier statement's outcome is unknown (once per sink).
+    fn poison(&self, e: &FaucetError) {
+        if self.poisoned.set(e.to_string()).is_ok() {
+            tracing::warn!(error = %e, "snowflake: a statement's outcome is unknown; its rows were not retried so they cannot be duplicated");
+            faucet_core::io::record_unknown_outcome("snowflake");
+        }
+    }
+
+    /// Fail fast after an unknown outcome (the accumulator path only).
+    fn check_poison(&self) -> Result<(), FaucetError> {
+        match self.poisoned.get() {
+            Some(e) => Err(FaucetError::Sink(format!(
+                "snowflake: an earlier statement's outcome is unknown ({e}); its rows were not \
+                 retried so they cannot be duplicated; check the destination"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Commit a group the accumulator handed out; on failure put back the
     /// uncommitted rows of earlier pages (`rows[..keep_end]`), so a retried
     /// write or `flush` commits them instead of dropping them (SQL-04).
@@ -245,6 +289,15 @@ impl SnowflakeDriver {
         keep_end: usize,
     ) -> Result<(), FaucetError> {
         if let Err((done, e)) = self.commit_group(calls, &rows).await {
+            // A failure that may have been applied (a lost answer, a poll
+            // failure, a deadline) must not put its rows back: the unwind
+            // flush would commit them a second time. They are left to the next
+            // run (the bookmark never advanced) and the sink refuses further
+            // accumulator writes, so nothing is silently re-sent or dropped.
+            if snowflake_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
+                self.poison(&e);
+                return Err(e);
+            }
             if done < keep_end {
                 let mut rows = rows;
                 rows.truncate(keep_end);
@@ -426,6 +479,13 @@ impl SnowflakeDriver {
     fn new(config: SnowflakeSinkConfig) -> Result<Self, FaucetError> {
         faucet_core::validate_batch_size(config.batch_size)?;
         faucet_common_snowflake::validate_account(&config.account)?;
+        // `match_by_column_name` is interpolated into the COPY statement, so it
+        // is one of the three values Snowflake defines (any case), never free text.
+        let mut config = config;
+        if let Some(stage) = config.bulk_load.as_mut() {
+            stage.match_by_column_name =
+                crate::config::normalize_match_by_column_name(&stage.match_by_column_name)?;
+        }
         // `bulk_load` (Arrow columnar COPY) only functions with the `arrow`
         // feature compiled in — reject a config that requests it otherwise so
         // the failure is loud at load time, not a silent row-path fallback.
@@ -440,6 +500,7 @@ impl SnowflakeDriver {
         Ok(Self {
             table_ready: std::sync::atomic::AtomicBool::new(false),
             declared: faucet_core::DeclaredSlot::new(),
+            poisoned: std::sync::OnceLock::new(),
             pending: tokio::sync::Mutex::new(faucet_core::PageAccumulator::bounded(
                 config.commit_rows,
                 config.commit_bytes,
@@ -561,7 +622,11 @@ impl SnowflakeDriver {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = faucet_core::http::bounded_error_text(
+                resp,
+                faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN,
+            )
+            .await;
             return Err(FaucetError::Sink(format!(
                 "Snowflake SQL API returned HTTP {status}: {body_text}"
             )));
@@ -573,10 +638,12 @@ impl SnowflakeDriver {
         // the statement completes (#78/#17).
         let is_async = status.as_u16() == 202;
 
-        let sf_resp: SnowflakeResponse = resp
-            .json()
-            .await
-            .map_err(|e| FaucetError::Sink(format!("failed to parse Snowflake response: {e}")))?;
+        let sf_resp: SnowflakeResponse = faucet_core::http::read_json_limited(
+            resp,
+            Some(faucet_core::http::DEFAULT_MAX_RESPONSE_BYTES),
+        )
+        .await
+        .map_err(|e| FaucetError::Sink(format!("failed to parse Snowflake response: {e}")))?;
 
         if is_async {
             let handle = sf_resp.statement_handle.ok_or_else(|| {
@@ -672,13 +739,22 @@ impl SnowflakeDriver {
                 continue;
             }
             if !status.is_success() {
-                let body_text = resp.text().await.unwrap_or_default();
+                let body_text = faucet_core::http::bounded_error_text(
+                    resp,
+                    faucet_core::util::DEFAULT_ERROR_BODY_MAX_LEN,
+                )
+                .await;
                 return Err(FaucetError::Sink(format!(
                     "Snowflake poll returned HTTP {status}: {body_text}"
                 )));
             }
             guard.disarm();
-            let sf_resp: SnowflakeResponse = resp.json().await.map_err(|e| {
+            let sf_resp: SnowflakeResponse = faucet_core::http::read_json_limited(
+                resp,
+                Some(faucet_core::http::DEFAULT_MAX_RESPONSE_BYTES),
+            )
+            .await
+            .map_err(|e| {
                 FaucetError::Sink(format!("failed to parse Snowflake poll response: {e}"))
             })?;
             check_statement_code(&sf_resp)?;
@@ -1080,6 +1156,7 @@ impl SnowflakeDriver {
     /// advances — records left in the accumulator after a "successful" run
     /// would be data loss with a green exit code.
     async fn flush_pending(&self, calls: &CallSlot) -> Result<(), FaucetError> {
+        self.check_poison()?;
         let group = {
             let mut open = self.pending.lock().await;
             open.finish()
@@ -1107,8 +1184,16 @@ impl SnowflakeDriver {
         self.ensure_columns(calls, records).await?;
         match self.commit_group(calls, records).await {
             Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
-            Err((0, e)) => Err(e),
+            Err((0, e)) => {
+                if snowflake_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
+                    self.poison(&e);
+                }
+                Err(e)
+            }
             Err((done, e)) => {
+                if snowflake_fate(&e) == faucet_core::io::OutcomeFate::Unknown {
+                    self.poison(&e);
+                }
                 let message = e.to_string();
                 Ok((0..records.len())
                     .map(|i| {
@@ -1129,6 +1214,7 @@ impl SnowflakeDriver {
         if records.is_empty() {
             return Ok(0);
         }
+        self.check_poison()?;
         self.ensure_table_ready(calls, records).await?;
         self.ensure_columns(calls, records).await?;
 
@@ -1289,23 +1375,21 @@ impl SinkDriver for SnowflakeDriver {
     }
 }
 
-#[async_trait]
-impl CommitTokenDriver for SnowflakeDriver {
-    /// Read the last durably-committed token for `scope` from the watermark
-    /// table, so the pipeline can skip already-committed pages on resume.
-    ///
-    /// The token string is treated as **opaque** — it may carry a `#` + JSON
-    /// bookmark suffix appended by core; this sink never parses or validates
-    /// its format.
-    async fn last_token(
+impl SnowflakeDriver {
+    /// The watermark row key for `scope` on this destination (R321).
+    pub(crate) fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
+    /// Read the token stored under the row key `key`.
+    async fn read_token_row(
         &self,
         calls: &CallSlot,
-        scope: &str,
+        key: &str,
     ) -> Result<Option<String>, FaucetError> {
         self.ensure_commit_table(calls).await?;
-
         let sql = idempotent::build_select_token(&self.config.database, &self.config.schema);
-        let bindings = json!({ "1": { "type": "TEXT", "value": scope } });
+        let bindings = json!({ "1": { "type": "TEXT", "value": key } });
         let resp = self
             .execute_statement(calls, &sql, Some(bindings), None)
             .await?;
@@ -1330,6 +1414,54 @@ impl CommitTokenDriver for SnowflakeDriver {
                 ))),
             },
         }
+    }
+}
+
+#[async_trait]
+impl CommitTokenDriver for SnowflakeDriver {
+    /// Read the last durably-committed token for `scope` from the watermark
+    /// table, so the pipeline can skip already-committed pages on resume.
+    ///
+    /// The token string is treated as **opaque** — it may carry a `#` + JSON
+    /// bookmark suffix appended by core; this sink never parses or validates
+    /// its format.
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
+    async fn last_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, &self.token_key(scope)).await
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, scope).await
+    }
+
+    /// Advance-only: one `MERGE` that inserts the qualified row or raises a
+    /// lower token (tokens are fixed width, so text order is sequence order).
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        self.ensure_commit_table(calls).await?;
+        let sql = idempotent::build_adopt_token(&self.config.database, &self.config.schema);
+        let bindings = json!({
+            "1": { "type": "TEXT", "value": self.token_key(scope) },
+            "2": { "type": "TEXT", "value": legacy_token },
+        });
+        self.execute_statement(calls, &sql, Some(bindings), None)
+            .await
+            .map(|_| ())
     }
 
     /// Atomically write `records` and record `token` for `scope` in one
@@ -1362,7 +1494,7 @@ impl CommitTokenDriver for SnowflakeDriver {
             let sql = idempotent::build_guarded_commit_only_statement_inline(
                 &self.config.database,
                 &self.config.schema,
-                scope,
+                &self.token_key(scope),
                 token,
             );
             (sql, idempotent::GUARDED_COMMIT_ONLY_STATEMENT_COUNT)
@@ -1375,7 +1507,7 @@ impl CommitTokenDriver for SnowflakeDriver {
                 &inserts,
                 &self.config.database,
                 &self.config.schema,
-                scope,
+                &self.token_key(scope),
                 token,
             );
             (
@@ -1451,6 +1583,24 @@ impl faucet_core::driver::ColumnarDriver for SnowflakeDriver {
         let sample = columnar_sample(batch)?;
         self.ensure_table_ready(calls, &sample).await?;
         self.ensure_columns(calls, &sample).await?;
+
+        // `MATCH_BY_COLUMN_NAME = CASE_SENSITIVE` never meets a field spelled
+        // differently from its column (it loads NULL). The preflight above
+        // accepts a case-folded match, so the fields take the table's spelling
+        // before the file is written.
+        let table_names: Vec<String> = self
+            .columns
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.as_ref()
+                    .filter(|c| c.known)
+                    .map(|c| c.names.iter().cloned().collect())
+            })
+            .unwrap_or_default();
+        let batch = faucet_core::columns::canonical_batch(batch, &table_names)
+            .map_err(|e| FaucetError::Sink(format!("snowflake bulk load: {e}")))?;
+        let batch = &batch;
 
         // Parquet encode is CPU-bound — keep it off the async runtime.
         let batch_owned = batch.clone();
@@ -2125,5 +2275,30 @@ mod tests {
         let sink = SnowflakeSink::new(config).unwrap();
         let records = vec![serde_json::json!({})];
         assert!(sink.build_insert(&records).is_err());
+    }
+
+    #[test]
+    fn snowflake_failures_have_a_fate() {
+        use faucet_core::io::OutcomeFate::{NotApplied, Unknown};
+        let sink = |m: &str| FaucetError::Sink(m.into());
+        assert_eq!(
+            snowflake_fate(&sink("Snowflake error 002003: no table")),
+            NotApplied
+        );
+        assert_eq!(
+            snowflake_fate(&sink("Snowflake SQL API returned HTTP 400 Bad Request: x")),
+            NotApplied
+        );
+        for lost in [
+            sink("Snowflake SQL API returned HTTP 503 Service Unavailable: x"),
+            sink("Snowflake SQL API returned HTTP 429 Too Many: x"),
+            sink("Snowflake poll returned HTTP 500: x"),
+            FaucetError::Timeout {
+                operation: "execute".into(),
+                after: std::time::Duration::from_secs(1),
+            },
+        ] {
+            assert_eq!(snowflake_fate(&lost), Unknown, "{lost}");
+        }
     }
 }

@@ -548,6 +548,14 @@ impl faucet_core::driver::ColumnarDriver for DeltaDriver {
         }
         let schema = state.schema.clone().expect("schema set above");
         self.ensure_table_writer(calls, &mut state, &schema).await?;
+        // Shape the batch like the locked schema (the row path's behaviour):
+        // extra columns are dropped with a WARN, missing nullable ones are
+        // nulls, in the table's column order.
+        let batch = faucet_common_delta::arrow_bridge::project_to_schema(
+            &batch,
+            &schema,
+            &mut state.warned_fields,
+        )?;
         let rows = batch.num_rows();
         let writer = state.writer.as_mut().expect("writer set");
         let written = match writer.write(batch).within(calls, "write").await {

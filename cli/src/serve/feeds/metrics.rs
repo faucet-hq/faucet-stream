@@ -159,6 +159,12 @@ pub fn gap(feed: &str) {
     counter!("faucet_feed_gaps_total", "feed" => feed.to_string()).increment(1);
 }
 
+/// A cursor move committed but its status reset could not be written; the
+/// scheduler resets the status itself on its next tick (#1168, CORE-R16).
+pub fn status_reset_deferred(feed: &str) {
+    counter!("faucet_feed_status_reset_deferred_total", "feed" => feed.to_string()).increment(1);
+}
+
 pub fn maintenance_behind(feed: &str, behind: bool) {
     gauge!("faucet_feed_maintenance_behind", "feed" => feed.to_string()).set(if behind {
         1.0

@@ -192,18 +192,36 @@ impl RedisDriver {
                 })),
                 Err(e) if n == 0 => return Err(e),
                 Err(e) => {
-                    let msg = e.to_string();
-                    out.resize_with(commands.len(), || {
-                        Some(FaucetError::Sink(format!(
-                            "{msg} (the command may have been applied)"
-                        )))
-                    });
+                    fail_from_chunk(&mut out, n, chunk, commands.len(), &e.to_string());
                     return Ok(out);
                 }
             }
         }
         Ok(out)
     }
+}
+
+/// Outcomes for a pipeline that failed at chunk `n`: the failed chunk's commands
+/// may have been applied (the answer was lost), the later chunks were never
+/// sent. `out` already holds the earlier chunks' per-command results. Pure.
+fn fail_from_chunk(
+    out: &mut Vec<Option<FaucetError>>,
+    n: usize,
+    chunk: usize,
+    total: usize,
+    msg: &str,
+) {
+    let failed_chunk_end = ((n + 1) * chunk).min(total);
+    out.resize_with(failed_chunk_end, || {
+        Some(FaucetError::Sink(format!(
+            "{msg} (the command may have been applied)"
+        )))
+    });
+    out.resize_with(total, || {
+        Some(FaucetError::Sink(
+            "not sent: an earlier pipeline chunk failed".to_string(),
+        ))
+    });
 }
 
 #[async_trait]
@@ -343,7 +361,7 @@ impl CommitTokenDriver for RedisDriver {
         check_idempotent_page(&commands)?;
         let lua = redis::Script::new(IDEMPOTENT_SCRIPT);
         let mut script = lua.prepare_invoke();
-        script.key(commit_token_key(scope));
+        script.key(commit_token_key(&self.token_key(scope)));
         for key in data_keys(&commands) {
             script.key(key);
         }
@@ -379,13 +397,65 @@ impl CommitTokenDriver for RedisDriver {
         calls: &CallSlot,
         scope: &str,
     ) -> Result<Option<String>, FaucetError> {
+        self.read_token(calls, &commit_token_key(&self.token_key(scope)))
+            .await
+    }
+
+    /// The destination qualifies the watermark key (R321).
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token(calls, &commit_token_key(scope)).await
+    }
+
+    /// Advance-only: one short script that sets the key when it is absent or
+    /// holds a lower token (tokens are fixed width, so text order is sequence
+    /// order).
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        const ADOPT: &str = "local c = redis.call('GET', KEYS[1]) \
+             if (not c) or c < ARGV[1] then redis.call('SET', KEYS[1], ARGV[1]) end \
+             return 1";
         let mut conn = self.conn.clone();
-        // The token is opaque to the sink (it may carry an embedded resume
-        // bookmark after a '#'); never parse it here — just hand it back.
+        let key = commit_token_key(&self.token_key(scope));
+        calls
+            .call_once("script", async {
+                redis::Script::new(ADOPT)
+                    .key(key)
+                    .arg(legacy_token)
+                    .invoke_async::<i64>(&mut conn)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| FaucetError::Sink(format!("Redis commit-token adopt failed: {e}")))
+            })
+            .await
+    }
+}
+
+impl RedisDriver {
+    /// The watermark key suffix for `scope` on this destination (R321).
+    fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
+    /// Read the opaque token stored at the Redis key `key`. The token may carry
+    /// an embedded resume bookmark after a '#'; it is never parsed here.
+    async fn read_token(&self, calls: &CallSlot, key: &str) -> Result<Option<String>, FaucetError> {
+        let mut conn = self.conn.clone();
         calls
             .call_once("get", async {
                 redis::cmd("GET")
-                    .arg(commit_token_key(scope))
+                    .arg(key)
                     .query_async::<Option<String>>(&mut conn)
                     .await
                     .map_err(|e| FaucetError::Sink(format!("Redis commit-token read failed: {e}")))
@@ -774,5 +844,36 @@ mod tests {
             }
             _ => panic!("expected a batch_size Config error"),
         }
+    }
+
+    /// R342: only the failed chunk may have been applied; later chunks were
+    /// never sent.
+    #[test]
+    fn a_pipeline_failure_marks_later_chunks_not_sent() {
+        let ok_first_chunk = || -> Vec<Option<FaucetError>> { vec![None, None] };
+        let mut out = ok_first_chunk();
+        fail_from_chunk(&mut out, 1, 2, 7, "boom");
+        assert_eq!(out.len(), 7);
+        assert!(
+            out[..2].iter().all(Option::is_none),
+            "earlier chunk keeps its results"
+        );
+        for e in &out[2..4] {
+            assert!(
+                e.as_ref()
+                    .unwrap()
+                    .to_string()
+                    .contains("may have been applied")
+            );
+        }
+        for e in &out[4..] {
+            let t = e.as_ref().unwrap().to_string();
+            assert!(t.contains("not sent") && !t.contains("applied"), "{t}");
+        }
+        // The failed chunk is the last one, and short.
+        let mut out = vec![None, None];
+        fail_from_chunk(&mut out, 1, 2, 3, "boom");
+        assert_eq!(out.len(), 3);
+        assert!(out[2].as_ref().unwrap().to_string().contains("applied"));
     }
 }

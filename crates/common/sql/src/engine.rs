@@ -80,12 +80,23 @@ pub trait SqlExecutor: Send {
 pub struct EngineOptions {
     /// Log, once per engine, record fields that match no column.
     pub warn_unmatched_fields: bool,
+    /// Accept an `INSERT` that affected fewer rows than it carried (a
+    /// row-suppressing trigger, rule or `INSTEAD OF` view). Off by default:
+    /// the page then fails and rolls back (R63); on, the shortfall is a
+    /// WARN and is counted as skipped.
+    pub allow_suppressed_inserts: bool,
 }
 
 impl EngineOptions {
     /// Defaults: no unmatched-field warning.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Accept inserts the database suppressed rows from (see the field).
+    pub fn allow_suppressed_inserts(mut self, on: bool) -> Self {
+        self.allow_suppressed_inserts = on;
+        self
     }
 
     /// Log record fields that match no column, once per engine.
@@ -341,11 +352,11 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
     // ── planning ────────────────────────────────────────────────────────
 
     fn ordered_plans<'a>(&self, records: &'a [Value]) -> Vec<WritePlanRef<'a>> {
-        if self.dialect.preserves_key_types() {
-            faucet_core::write_mode::plan_writes_typed_ordered_borrowed(records, &self.write)
-        } else {
-            faucet_core::plan_writes_ordered_borrowed(records, &self.write)
-        }
+        faucet_core::write_mode::plan_writes_typed_ordered_borrowed_with(
+            records,
+            &self.write,
+            self.dialect.key_text_fold(),
+        )
     }
 
     /// The page's keyed write groups in page order, failing on the first row
@@ -455,6 +466,14 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
             if cells.is_empty() {
                 return Err(self.no_match_error(index, obj, columns, &target.name));
             }
+            if let Some((field, column)) = index_of.collision(obj, cells.len()) {
+                return Err(FaucetError::Sink(collision_message(
+                    &self.dialect,
+                    index,
+                    &field,
+                    &column,
+                )));
+            }
             self.warn_unmatched(obj, &index_of, &target.name);
             rows.push(MatchedRow { index, cells });
         }
@@ -561,7 +580,12 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
             } else {
                 StatementKind::Insert
             };
-            out.push(Statement::new(kind, sql, params));
+            let stmt = Statement::new(kind, sql, params);
+            out.push(if upsert {
+                stmt
+            } else {
+                stmt.expecting_rows(sub.len())
+            });
         }
         Ok(())
     }
@@ -591,7 +615,8 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
                             })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Statement::new(StatementKind::InsertJson, sql, params))
+                Ok(Statement::new(StatementKind::InsertJson, sql, params)
+                    .expecting_rows(chunk.len()))
             })
             .collect()
     }
@@ -715,6 +740,9 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
                 .map(|p| p.upserts().len() + p.deletes().len())
                 .sum();
             WriteReport::keyed(offered, planned)
+        } else if self.options.allow_suppressed_inserts {
+            // rows the database suppressed were counted, not written
+            WriteReport::accepted(written).with_skipped(offered.saturating_sub(written))
         } else {
             WriteReport::accepted(written)
         }
@@ -736,10 +764,11 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
         }
         let columns = self.live_columns(exec, target).await?;
         let (written, statements) = self.insert_statements(target, &columns, records, upsert)?;
+        let mut suppressed = 0usize;
         for stmt in &statements {
-            exec.execute(stmt).await?;
+            suppressed += self.run_insert(exec, stmt).await?;
         }
-        Ok(written)
+        Ok(written.saturating_sub(suppressed))
     }
 
     /// Write each record whole into `column`.
@@ -753,10 +782,46 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
         if records.is_empty() {
             return Ok(0);
         }
+        let mut suppressed = 0usize;
         for stmt in &self.json_insert_statements(target, column, records)? {
-            exec.execute(stmt).await?;
+            suppressed += self.run_insert(exec, stmt).await?;
         }
-        Ok(records.len())
+        Ok(records.len().saturating_sub(suppressed))
+    }
+
+    /// Execute an `INSERT`, refusing a statement that reports fewer rows
+    /// than it carried (R63). Returns the rows suppressed when that is
+    /// allowed.
+    async fn run_insert<E: SqlExecutor + ?Sized>(
+        &self,
+        exec: &mut E,
+        stmt: &Statement<'_>,
+    ) -> Result<usize, FaucetError> {
+        let got = exec.execute(stmt).await?;
+        let Some(expected) = stmt.expected_rows else {
+            return Ok(0);
+        };
+        if got >= expected {
+            return Ok(0);
+        }
+        let short = (expected - got) as usize;
+        if self.options.allow_suppressed_inserts {
+            tracing::warn!(
+                connector = self.dialect.name(),
+                expected,
+                got,
+                "the database accepted fewer rows than this INSERT carried; \
+                 a trigger or rule suppressed the rest"
+            );
+            metrics::counter!("faucet_sql_suppressed_rows_total", "connector" => self.dialect.name())
+                .increment(short as u64);
+            return Ok(short);
+        }
+        Err(FaucetError::Sink(suppressed_message(
+            self.dialect.name(),
+            got,
+            expected,
+        )))
     }
 
     /// Delete the rows keyed by `deletes`. Returns the rows affected.
@@ -1011,6 +1076,29 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
         scope: &str,
         token: &str,
     ) -> Result<(), FaucetError> {
+        self.token_statement(exec, scope, token, self.dialect.commit_token_upsert_sql())
+            .await
+    }
+
+    /// Adopt a legacy token under `scope`: one advance-only statement that
+    /// inserts the row or raises a lower token, never lowers one.
+    pub async fn adopt_token<E: SqlExecutor + ?Sized>(
+        &self,
+        exec: &mut E,
+        scope: &str,
+        token: &str,
+    ) -> Result<(), FaucetError> {
+        self.token_statement(exec, scope, token, self.dialect.commit_token_adopt_sql())
+            .await
+    }
+
+    async fn token_statement<E: SqlExecutor + ?Sized>(
+        &self,
+        exec: &mut E,
+        scope: &str,
+        token: &str,
+        sql: String,
+    ) -> Result<(), FaucetError> {
         let params = vec![
             Param::owned(
                 faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
@@ -1023,12 +1111,8 @@ impl<D: SqlDialect> SqlSinkEngine<D> {
                 Value::String(token.to_string()),
             ),
         ];
-        exec.execute(&Statement::new(
-            StatementKind::TokenUpsert,
-            self.dialect.commit_token_upsert_sql(),
-            params,
-        ))
-        .await?;
+        exec.execute(&Statement::new(StatementKind::TokenUpsert, sql, params))
+            .await?;
         Ok(())
     }
 }
@@ -1090,6 +1174,30 @@ pub fn split_page<D: SqlDialect + ?Sized>(
     }
 }
 
+/// The failure for an `INSERT` the database acknowledged with fewer rows than
+/// it carried (R63).
+pub fn suppressed_message(dialect: &str, got: u64, expected: u64) -> String {
+    format!(
+        "{dialect} insert: the database accepted {got} of {expected} row(s) of this statement; \
+         a trigger, rule or constraint suppressed the rest. The page was not committed"
+    )
+}
+
+/// The refusal for a record with two fields on one column (R245): writing
+/// either would silently drop the other.
+fn collision_message<D: SqlDialect + ?Sized>(
+    dialect: &D,
+    index: usize,
+    field: &str,
+    column: &str,
+) -> String {
+    format!(
+        "{} row {index}: field '{field}' and another field of the record both map to column \
+         '{column}'; rename one of them (the destination matches names ignoring case)",
+        dialect.name()
+    )
+}
+
 /// Why [`split_page`] fails the record at `idx`, if it does.
 #[allow(clippy::too_many_arguments)]
 fn row_refusal<D: SqlDialect + ?Sized>(
@@ -1106,6 +1214,9 @@ fn row_refusal<D: SqlDialect + ?Sized>(
     let cells = index.match_record(obj);
     if require_match && cells.is_empty() {
         return Some(no_match_message(dialect, idx, obj, columns, table));
+    }
+    if let Some((field, column)) = index.collision(obj, cells.len()) {
+        return Some(collision_message(dialect, idx, &field, &column));
     }
     cells
         .iter()

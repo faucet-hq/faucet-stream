@@ -60,7 +60,7 @@
       "default": null
     },
     "flush_on": {
-      "description": "When written records count as persisted: `exit` (default) closes the\ntarget at every flush and waits for a clean exit; `state` keeps it\nrunning and waits for it to echo a `STATE`.",
+      "description": "When written records count as persisted: `exit` (default) closes the\ntarget at every flush and waits for a clean exit that echoed the flush\n`STATE`; `state` keeps it running and waits for the echo;\n`exit_unverified` accepts a clean exit alone (no evidence the target\nread its input).",
       "$ref": "#/$defs/FlushOn",
       "default": "exit"
     },
@@ -138,10 +138,10 @@
       ]
     },
     "FlushOn": {
-      "description": "When the sink treats written records as durably persisted by the target.\n\nMost Singer targets (including the Meltano SDK ones) emit `STATE` only when\nthey drain their buffers — usually at end of input — so `exit` is the\ndefault: it works with every target.",
+      "description": "When the sink treats written records as durably persisted by the target.\n\nMost Singer targets (including the Meltano SDK ones) echo `STATE` only when\nthey drain their buffers — usually at end of input — so `exit` (the\ndefault) closes the target at every flush and requires the echoed flush\n`STATE` as evidence it read its input. A target that never echoes `STATE`\nneeds `exit_unverified`.",
       "oneOf": [
         {
-          "description": "Send a `STATE`, close the target's stdin and wait for a successful exit;\nthe next write starts a fresh target process (default).",
+          "description": "Send a `STATE`, close the target's stdin and wait for a successful exit\nthat also echoed the `STATE`; the next write starts a fresh target\nprocess (default).",
           "type": "string",
           "const": "exit"
         },
@@ -149,6 +149,11 @@
           "description": "Keep one long-lived target: send a `STATE` and wait for the target to\necho it back — the Singer contract for \"everything before this state is\npersisted\". For targets that echo `STATE` as soon as the preceding\nrecords are persisted.",
           "type": "string",
           "const": "state"
+        },
+        {
+          "description": "Like `exit`, but a clean exit alone confirms the flush: the target need\nnot echo the flush `STATE`. Accepts a target that exits without having\nread its input, so records can be lost with a green run; use only for a\ntarget known not to echo `STATE`.",
+          "type": "string",
+          "const": "exit_unverified"
         }
       ]
     },

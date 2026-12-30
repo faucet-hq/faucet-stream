@@ -54,16 +54,21 @@ async fn open_conn(url: &str) -> redis::aio::MultiplexedConnection {
     panic!("redis connect: {:?}", last_err);
 }
 
-/// The watermark key the sink writes for a scope — mirrors the private
-/// `commit_token_key` helper; asserting the literal here pins the on-wire
-/// format as a stable contract.
-fn token_key(scope: &str) -> String {
-    format!("_faucet_commit_token:{scope}")
+/// The watermark key the sink writes for a scope: the scope qualified by the
+/// destination (R321) under the `_faucet_commit_token:` prefix. Mirrors the
+/// private `commit_token_key` helper; asserting the literal here pins the
+/// on-wire format as a stable contract.
+fn token_key(sink: &RedisSink, scope: &str) -> String {
+    let qualified = faucet_core::idempotency::token_store_scope(
+        scope,
+        Some(&faucet_core::Sink::dataset_uri(sink)),
+    );
+    format!("_faucet_commit_token:{qualified}")
 }
 
-async fn get_token(url: &str, scope: &str) -> Option<String> {
+async fn get_token(url: &str, sink: &RedisSink, scope: &str) -> Option<String> {
     let mut conn = open_conn(url).await;
-    conn.get(token_key(scope)).await.expect("token get")
+    conn.get(token_key(sink, scope)).await.expect("token get")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -88,7 +93,7 @@ async fn list_idempotent_write_commits_rows_and_token_atomically() {
     let len: usize = conn.llen("q").await.expect("llen");
     assert_eq!(len, 3, "all rows must land with the token");
     assert_eq!(
-        get_token(&url, "pipe::row1").await.as_deref(),
+        get_token(&url, &sink, "pipe::row1").await.as_deref(),
         Some("00000000000000000001"),
         "the commit token must land in the same transaction"
     );
@@ -115,7 +120,7 @@ async fn stream_idempotent_write_commits_rows_and_token_atomically() {
     let len: usize = conn.xlen("ev").await.expect("xlen");
     assert_eq!(len, 2);
     assert_eq!(
-        get_token(&url, "pipe::row1").await.as_deref(),
+        get_token(&url, &sink, "pipe::row1").await.as_deref(),
         Some("00000000000000000007")
     );
 }
@@ -146,7 +151,7 @@ async fn key_value_idempotent_write_commits_rows_and_token_atomically() {
     let exists: bool = conn.exists("u2").await.expect("exists u2");
     assert!(exists);
     assert_eq!(
-        get_token(&url, "pipe::kv").await.as_deref(),
+        get_token(&url, &sink, "pipe::kv").await.as_deref(),
         Some("00000000000000000002")
     );
 }
@@ -174,7 +179,7 @@ async fn idempotent_write_ignores_batch_size_rechunking() {
     let len: usize = conn.llen("big").await.expect("llen");
     assert_eq!(len, 7);
     assert_eq!(
-        get_token(&url, "pipe::big").await.as_deref(),
+        get_token(&url, &sink, "pipe::big").await.as_deref(),
         Some("00000000000000000001")
     );
 }
@@ -199,7 +204,7 @@ async fn empty_page_still_advances_the_token() {
     let exists: bool = conn.exists("q").await.expect("exists");
     assert!(!exists, "no data key for an empty page");
     assert_eq!(
-        get_token(&url, "pipe::empty").await.as_deref(),
+        get_token(&url, &sink, "pipe::empty").await.as_deref(),
         Some("00000000000000000005"),
         "the watermark must advance even for an empty page"
     );
@@ -323,7 +328,7 @@ async fn crash_between_write_and_bookmark_yields_no_duplicates_on_resume() {
     );
 
     // The watermark advanced to page 2's token.
-    let token = get_token(&url, "events::r1").await.expect("token");
+    let token = get_token(&url, &sink, "events::r1").await.expect("token");
     assert!(
         token.starts_with("00000000000000000002"),
         "watermark must sit at seq 2, got: {token}"
@@ -354,7 +359,7 @@ async fn a_wrongtype_key_writes_neither_rows_nor_the_watermark() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("WRONGTYPE"), "{err}");
-    assert_eq!(get_token(&url, "wt::row").await, None);
+    assert_eq!(get_token(&url, &sink, "wt::row").await, None);
     let still: String = conn.get("q-wrong").await.unwrap();
     assert_eq!(still, "a string");
 
@@ -370,7 +375,7 @@ async fn a_wrongtype_key_writes_neither_rows_nor_the_watermark() {
         .unwrap();
     let len: usize = conn.llen("q-ok").await.unwrap();
     assert_eq!(len, 2);
-    assert!(get_token(&url, "ok::row").await.is_some());
+    assert!(get_token(&url, &ok, "ok::row").await.is_some());
 }
 
 /// A page the script cannot apply as one bounded unit is refused before
@@ -408,8 +413,32 @@ async fn an_oversized_exactly_once_page_is_refused_up_front() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("atomically"), "{err}");
-    assert_eq!(get_token(&url, "big::row").await, None);
-    assert_eq!(get_token(&url, "wide::row").await, None);
+    assert_eq!(get_token(&url, &sink, "big::row").await, None);
+    assert_eq!(get_token(&url, &stream, "wide::row").await, None);
     let len: usize = conn.llen("big").await.unwrap();
     assert_eq!(len, 0);
+}
+
+/// R321: the watermark key is qualified by destination; a legacy key under the
+/// bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_watermark_is_adopted_refused_or_ignored() {
+    let (_container, url) = start_redis().await;
+    let sink = RedisSink::new(RedisSinkConfig::new(
+        &url,
+        RedisSinkType::List { key: "lw".into() },
+    ))
+    .await
+    .unwrap();
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let url = url.clone();
+        async move {
+            let mut conn = open_conn(&url).await;
+            let _: () = conn
+                .set(format!("_faucet_commit_token:{scope}"), token)
+                .await
+                .expect("seed legacy token");
+        }
+    })
+    .await;
 }

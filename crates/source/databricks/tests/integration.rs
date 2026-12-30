@@ -749,3 +749,171 @@ async fn chunk_links_to_other_origins_carry_no_credentials() {
     assert!(err.to_string().contains("refused"), "{err}");
     assert!(other.received_requests().await.unwrap().is_empty());
 }
+
+async fn post_result(server: &MockServer, manifest_extra: Value, result: Value) {
+    let mut m = manifest(&[("id", "INT")]);
+    for (k, v) in manifest_extra.as_object().cloned().unwrap_or_default() {
+        m[k] = v;
+    }
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "statement_id": "sc", "status": { "state": "SUCCEEDED" },
+            "manifest": m, "result": result
+        })))
+        .mount(server)
+        .await;
+}
+
+/// R222: a truncated manifest, or a result shorter than the manifest's totals,
+/// fails the read.
+#[tokio::test]
+async fn a_truncated_or_short_result_fails_the_read() {
+    for (extra, what) in [
+        (json!({"truncated": true}), "truncated"),
+        (json!({"total_row_count": 5}), "promised 5 row"),
+        (json!({"total_chunk_count": 2}), "promised 2 chunk"),
+    ] {
+        let server = MockServer::start().await;
+        post_result(
+            &server,
+            extra,
+            json!({"chunk_index": 0, "row_count": 2, "data_array": [["1"], ["2"]]}),
+        )
+        .await;
+        let src = source(&server.uri(), "SELECT id FROM t").await;
+        let e = src
+            .fetch_with_context(&HashMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(what), "{what}: {e}");
+    }
+    // Matching totals pass.
+    let server = MockServer::start().await;
+    post_result(
+        &server,
+        json!({"total_row_count": 2, "total_chunk_count": 1, "truncated": false}),
+        json!({"chunk_index": 0, "row_count": 2, "data_array": [["1"], ["2"]]}),
+    )
+    .await;
+    let src = source(&server.uri(), "SELECT id FROM t").await;
+    assert_eq!(
+        src.fetch_with_context(&HashMap::new()).await.unwrap().len(),
+        2
+    );
+}
+
+/// R224: a continuation link that repeats, and a skipped chunk index, fail.
+#[tokio::test]
+async fn a_repeated_link_or_skipped_chunk_fails_the_read() {
+    let server = MockServer::start().await;
+    post_result(
+        &server,
+        json!({}),
+        json!({"chunk_index": 0, "data_array": [["1"]],
+               "next_chunk_internal_link": "/api/2.0/sql/statements/sc/result/chunks/1"}),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/sc/result/chunks/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk_index": 1, "data_array": [["2"]],
+            "next_chunk_internal_link": "/api/2.0/sql/statements/sc/result/chunks/1"
+        })))
+        .mount(&server)
+        .await;
+    let src = source(&server.uri(), "SELECT id FROM t").await;
+    let e = src
+        .fetch_with_context(&HashMap::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("repeated the chunk link"), "{e}");
+
+    let server = MockServer::start().await;
+    post_result(
+        &server,
+        json!({}),
+        json!({"chunk_index": 0, "data_array": [["1"]],
+               "next_chunk_internal_link": "/api/2.0/sql/statements/sc/result/chunks/2"}),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api/2.0/sql/statements/sc/result/chunks/2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk_index": 2, "data_array": [["2"]]
+        })))
+        .mount(&server)
+        .await;
+    let src = source(&server.uri(), "SELECT id FROM t").await;
+    let e = src
+        .fetch_with_context(&HashMap::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("expected chunk 1"), "{e}");
+}
+
+/// R227: a row narrower than the result's columns is refused, not padded.
+#[tokio::test]
+async fn a_short_row_fails_the_read() {
+    let server = MockServer::start().await;
+    let mut m = manifest(&[("a", "INT"), ("b", "INT")]);
+    m["total_row_count"] = json!(1);
+    Mock::given(method("POST"))
+        .and(path("/api/2.0/sql/statements"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "statement_id": "sc", "status": { "state": "SUCCEEDED" }, "manifest": m,
+            "result": {"chunk_index": 0, "row_count": 1, "data_array": [["1"]]}
+        })))
+        .mount(&server)
+        .await;
+    let src = source(&server.uri(), "SELECT a, b FROM t").await;
+    let e = src
+        .fetch_with_context(&HashMap::new())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("1 cell(s) but the result has 2"), "{e}");
+}
+
+/// R222/R224 with EXTERNAL_LINKS: one response can carry several links, each
+/// its own chunk. The totals and the index continuity are checked per link.
+#[tokio::test]
+async fn several_external_links_in_one_response_are_counted_as_separate_chunks() {
+    for (total_chunks, ok) in [(3, true), (2, false)] {
+        let server = MockServer::start().await;
+        let mut m = manifest(&[("id", "INT")]);
+        m["total_row_count"] = json!(3);
+        m["total_chunk_count"] = json!(total_chunks);
+        Mock::given(method("POST"))
+            .and(path("/api/2.0/sql/statements"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "statement_id": "sx", "status": {"state": "SUCCEEDED"}, "manifest": m,
+                "result": {"external_links": (0..3u32).map(|n| json!({
+                    "chunk_index": n, "row_count": 1,
+                    "external_link": format!("{}/presigned/c{n}", server.uri())
+                })).collect::<Vec<_>>()}
+            })))
+            .mount(&server)
+            .await;
+        for n in 0..3u32 {
+            Mock::given(method("GET"))
+                .and(path(format!("/presigned/c{n}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([[n.to_string()]])))
+                .mount(&server)
+                .await;
+        }
+        let got = source(&server.uri(), "SELECT id FROM t")
+            .await
+            .fetch_with_context(&HashMap::new())
+            .await;
+        assert_eq!(got.is_ok(), ok, "{total_chunks}: {got:?}");
+        if ok {
+            assert_eq!(got.unwrap().len(), 3);
+        } else {
+            assert!(got.unwrap_err().to_string().contains("promised 2 chunk"));
+        }
+    }
+}

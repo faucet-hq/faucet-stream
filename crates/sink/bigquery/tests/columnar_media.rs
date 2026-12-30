@@ -410,3 +410,51 @@ async fn write_columnar_media_without_a_schema_still_loads() {
     assert_eq!(ups.len(), 1);
     assert!(!ups[0].1.contains("\"schema\""), "{}", ups[0].1);
 }
+
+/// R492: with `create_table: false` a missing table is a typed error before any
+/// upload; with the table present the load carries CREATE_NEVER.
+#[tokio::test]
+async fn create_table_false_checks_the_table_and_loads_with_create_never() {
+    let table_path = format!("/projects/{PROJECT_ID}/datasets/{DATASET_ID}/tables/{TABLE_ID}");
+    let server = MockServer::start().await;
+    mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path(table_path.clone()))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "error": {"code": 404, "message": "Not found: Table", "status": "NOT_FOUND"}
+        })))
+        .mount(&server)
+        .await;
+    let mut cfg = config(&server);
+    cfg.create_table = false;
+    let sink = build_sink(&server, cfg).await;
+    let e = sink
+        .write_batch_columnar(&batch(&["1"]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("does not exist") && e.contains("create_table"),
+        "{e}"
+    );
+    assert!(upload_bodies(&server).await.is_empty(), "nothing uploaded");
+
+    let server = MockServer::start().await;
+    mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path(table_path))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tableReference": {"projectId": PROJECT_ID, "datasetId": DATASET_ID, "tableId": TABLE_ID},
+            "schema": {"fields": [{"name": "id", "type": "STRING", "mode": "NULLABLE"}]}
+        })))
+        .mount(&server)
+        .await;
+    let mut cfg = config(&server);
+    cfg.create_table = false;
+    let sink = build_sink(&server, cfg).await;
+    sink.write_batch_columnar(&batch(&["1"]))
+        .await
+        .expect("load");
+    let body = String::from_utf8_lossy(&upload_bodies(&server).await[0]).into_owned();
+    assert!(body.contains("CREATE_NEVER"), "{body}");
+}

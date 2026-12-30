@@ -142,6 +142,14 @@ impl Sink for DatabricksSink {
     faucet_core::forward_sink!(inner);
 }
 
+/// Rows in a VALUES relation (0 for any other).
+fn rel_len(rel: &Relation<'_>) -> usize {
+    match rel {
+        Relation::Values(rows) => rows.len(),
+        _ => 0,
+    }
+}
+
 impl DatabricksDriver {
     fn new(config: DatabricksSinkConfig) -> Result<Self, FaucetError> {
         config.validate()?;
@@ -572,6 +580,21 @@ impl DatabricksDriver {
         cols: &[TableColumn],
         eo: Option<(&str, u64)>,
     ) -> Result<(), FaucetError> {
+        self.write_rows_landed(calls, records, cols, eo, &mut 0)
+            .await
+    }
+
+    /// [`write_rows`](Self::write_rows) that also says how many leading rows
+    /// fully acknowledged VALUES statements already landed, so a later
+    /// statement's failure does not erase them from the outcomes.
+    async fn write_rows_landed(
+        &self,
+        calls: &CallSlot,
+        records: &[Value],
+        cols: &[TableColumn],
+        eo: Option<(&str, u64)>,
+        landed: &mut usize,
+    ) -> Result<(), FaucetError> {
         let m = build_matrix(records, cols)?;
         let target = self.target();
         if eo.is_some() {
@@ -627,12 +650,42 @@ impl DatabricksDriver {
                     Replay::Unsafe,
                 ),
             };
+            let rows_in_range = rel_len(&rel);
             self.exec(calls, sql, replay).await?;
+            *landed += rows_in_range;
         }
         Ok(())
     }
 
     /// Apply an upsert/delete plan with `MERGE`.
+    /// A keyed page as ordered runs (R59/R60): a run never holds two keys the
+    /// database may treat as equal, and a delete and a later upsert of one row
+    /// apply in page order. The exactly-once token rides on the last run only;
+    /// a replay re-runs the earlier (idempotent) runs.
+    async fn write_keyed_runs(
+        &self,
+        calls: &CallSlot,
+        records: &[Value],
+        cols: &[TableColumn],
+        eo: Option<(&str, u64)>,
+    ) -> Result<(), FaucetError> {
+        let plans = faucet_core::write_mode::plan_writes_runs_with(
+            records,
+            &self.config.write,
+            faucet_core::write_mode::text_fold_exact,
+        );
+        let last = plans.len().saturating_sub(1);
+        for (i, plan) in plans.iter().enumerate() {
+            self.write_keyed(calls, plan, cols, if i == last { eo } else { None })
+                .await?;
+        }
+        if plans.is_empty() && eo.is_some() {
+            self.write_keyed(calls, &WritePlan::default(), cols, eo)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn write_keyed(
         &self,
         calls: &CallSlot,
@@ -700,6 +753,28 @@ impl DatabricksDriver {
         Ok(())
     }
 
+    /// The watermark row key for `scope` on this destination (R321).
+    fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
+    /// Read the token stored under the row key `key`.
+    async fn read_token_row(
+        &self,
+        calls: &CallSlot,
+        key: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.ensure_token_table(calls).await?;
+        let req = StatementRequest::new(sql::token_select_sql(&self.final_target()))
+            .param(StatementParam::string("scope", key));
+        let resp = self.run(calls, req, Replay::Safe).await?;
+        Ok(resp
+            .string_rows()
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten()))
+    }
+
     async fn put_token(
         &self,
         calls: &CallSlot,
@@ -707,7 +782,7 @@ impl DatabricksDriver {
         token: &str,
     ) -> Result<(), FaucetError> {
         let req = StatementRequest::new(sql::token_merge_sql(&self.final_target()))
-            .param(StatementParam::string("scope", scope))
+            .param(StatementParam::string("scope", self.token_key(scope)))
             .param(StatementParam::string("token", token));
         self.run(calls, req, Replay::Safe).await.map(|_| ())
     }
@@ -740,7 +815,7 @@ impl DatabricksDriver {
             if let Some(e) = Self::first_failure(&plan) {
                 return Err(e);
             }
-            self.write_keyed(calls, &plan, &cols, None).await?;
+            self.write_keyed_runs(calls, records, &cols, None).await?;
         } else {
             self.write_rows(calls, records, &cols, None).await?;
         }
@@ -753,8 +828,36 @@ impl DatabricksDriver {
         records: &[Value],
     ) -> Result<Vec<RowOutcome>, FaucetError> {
         if !self.config.write.dedups_by_key() {
-            self.write_page(calls, records).await?;
-            return Ok(records.iter().map(|_| Ok(())).collect());
+            if records.is_empty() {
+                return Ok(Vec::new());
+            }
+            let Some(cols) = self.ensure_table(calls, records, false).await? else {
+                return Ok(records.iter().map(|_| Ok(())).collect());
+            };
+            let mut landed = 0usize;
+            return match self
+                .write_rows_landed(calls, records, &cols, None, &mut landed)
+                .await
+            {
+                Ok(()) => Ok(records.iter().map(|_| Ok(())).collect()),
+                // Nothing settled: the page failed as a whole.
+                Err(e) if landed == 0 => Err(e),
+                // Earlier statements landed: they keep their outcome and only
+                // the rest fail (an INSERT is never retried, so the failed
+                // statement's rows may or may not have landed).
+                Err(e) => Ok((0..records.len())
+                    .map(|i| {
+                        if i < landed {
+                            Ok(())
+                        } else {
+                            Err(FaucetError::Sink(format!(
+                                "databricks sink: a later statement failed ({e}); this row may \
+                                 or may not have landed"
+                            )))
+                        }
+                    })
+                    .collect()),
+            };
         }
         if records.is_empty() {
             return Ok(Vec::new());
@@ -763,7 +866,7 @@ impl DatabricksDriver {
         if plan.failed.len() < records.len()
             && let Some(cols) = self.ensure_table(calls, records, false).await?
         {
-            self.write_keyed(calls, &plan, &cols, None).await?;
+            self.write_keyed_runs(calls, records, &cols, None).await?;
         }
         let mut out: Vec<RowOutcome> = records.iter().map(|_| Ok(())).collect();
         for (i, msg) in &plan.failed {
@@ -953,20 +1056,42 @@ impl SinkDriver for DatabricksDriver {
 
 #[async_trait]
 impl CommitTokenDriver for DatabricksDriver {
+    /// The destination qualifies the token table's row key (R321). Only that
+    /// key: the `_faucet_scope` / `_faucet_seq` data columns and the staged
+    /// exactly-once file name keep the raw scope.
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
     async fn last_token(
         &self,
         calls: &CallSlot,
         scope: &str,
     ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, &self.token_key(scope)).await
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        self.read_token_row(calls, scope).await
+    }
+
+    /// Advance-only: one `MERGE` that inserts the qualified row or raises a
+    /// lower token (tokens are fixed width, so text order is sequence order).
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
         self.ensure_token_table(calls).await?;
-        let req = StatementRequest::new(sql::token_select_sql(&self.final_target()))
-            .param(StatementParam::string("scope", scope));
-        let resp = self.run(calls, req, Replay::Safe).await?;
-        Ok(resp
-            .string_rows()
-            .into_iter()
-            .next()
-            .and_then(|r| r.into_iter().next().flatten()))
+        let req = StatementRequest::new(sql::token_adopt_sql(&self.final_target()))
+            .param(StatementParam::string("scope", self.token_key(scope)))
+            .param(StatementParam::string("token", legacy_token));
+        self.run(calls, req, Replay::Safe).await.map(|_| ())
     }
 
     async fn write_with_token(
@@ -991,7 +1116,7 @@ impl CommitTokenDriver for DatabricksDriver {
                     let Some(cols) = self.ensure_table(calls, records, false).await? else {
                         return Err(self.no_columns_error());
                     };
-                    self.write_keyed(calls, &plan, &cols, Some((scope, seq)))
+                    self.write_keyed_runs(calls, records, &cols, Some((scope, seq)))
                         .await?;
                 }
             }
@@ -1062,13 +1187,19 @@ impl RollbackDriver for DatabricksDriver {
     ) -> Result<(), FaucetError> {
         self.ensure_token_table(calls).await?;
         match token {
-            Some(t) => self.put_token(calls, scope, t).await,
+            Some(t) => self.put_token(calls, scope, t).await?,
             None => {
                 let req = StatementRequest::new(sql::token_delete_sql(&self.final_target()))
-                    .param(StatementParam::string("scope", scope));
-                self.run(calls, req, Replay::Safe).await.map(|_| ())
+                    .param(StatementParam::string("scope", self.token_key(scope)));
+                self.run(calls, req, Replay::Safe).await.map(|_| ())?
             }
         }
+        // An explicit rewind also removes the legacy (unqualified) row: left at
+        // its old value it would refuse the next run (state seq below it) or, for
+        // a downgraded release, anchor the position the operator just rewound.
+        let req = StatementRequest::new(sql::token_delete_sql(&self.final_target()))
+            .param(StatementParam::string("scope", scope));
+        self.run(calls, req, Replay::Safe).await.map(|_| ())
     }
 }
 
@@ -1193,6 +1324,65 @@ mod tests {
     use super::*;
     use crate::config::{DatabricksAuth, DatabricksStagingConfig};
 
+    /// A keyed page is several statements (one per ordered run) with the commit
+    /// token on the last. This models the table (upsert sets the carried
+    /// columns, keeps the rest; delete removes the row) and shows that a crash
+    /// after any run, followed by the replay of the whole page, converges to the
+    /// state of one uninterrupted application, so a partial page without its
+    /// token is repaired by the replay the missing token forces.
+    #[test]
+    fn replaying_a_partially_applied_page_converges() {
+        use std::collections::BTreeMap;
+        type Table = BTreeMap<String, BTreeMap<String, Value>>;
+        fn apply(table: &mut Table, plan: &WritePlan) {
+            for row in &plan.upserts {
+                let obj = row.as_object().unwrap();
+                let id = obj["id"].to_string();
+                let entry = table.entry(id).or_default();
+                for (k, v) in obj {
+                    entry.insert(k.clone(), v.clone());
+                }
+            }
+            for k in &plan.deletes {
+                table.remove(&k.0[0].1.to_string());
+            }
+        }
+        let spec: faucet_core::WriteSpec = serde_json::from_value(serde_json::json!({
+            "write_mode": "upsert", "key": ["id"],
+            "delete_marker": {"field": "op", "values": ["d"]}
+        }))
+        .unwrap();
+        let page = vec![
+            serde_json::json!({"id": 1, "a": 1}),
+            serde_json::json!({"id": "1", "op": "d"}),
+            serde_json::json!({"id": 1.0, "b": 2}),
+            serde_json::json!({"id": 2, "a": 5}),
+            serde_json::json!({"id": 3, "a": 9}),
+            serde_json::json!({"id": 3, "op": "d"}),
+        ];
+        let plans = faucet_core::write_mode::plan_writes_runs_with(
+            &page,
+            &spec,
+            faucet_core::write_mode::text_fold_exact,
+        );
+        assert!(plans.len() > 1, "the page needs several runs");
+        let start: Table = BTreeMap::from([(
+            "1".to_string(),
+            BTreeMap::from([("z".to_string(), serde_json::json!(7))]),
+        )]);
+        let mut whole = start.clone();
+        plans.iter().for_each(|p| apply(&mut whole, p));
+        for crash_after in 0..plans.len() {
+            let mut table = start.clone();
+            plans[..crash_after]
+                .iter()
+                .for_each(|p| apply(&mut table, p));
+            // no token was written: the next run replays the whole page
+            plans.iter().for_each(|p| apply(&mut table, p));
+            assert_eq!(table, whole, "crash after run {crash_after}");
+        }
+    }
+
     fn cfg() -> DatabricksSinkConfig {
         DatabricksSinkConfig::new(
             "https://x.cloud.databricks.com/",
@@ -1305,5 +1495,12 @@ mod tests {
         let mut c = cfg();
         c.table = String::new();
         assert!(DatabricksSink::new(c).is_err());
+    }
+
+    #[test]
+    fn rel_len_counts_only_a_values_relation() {
+        let rows: Vec<Vec<Option<String>>> = vec![vec![Some("a".into())], vec![None]];
+        assert_eq!(rel_len(&Relation::Values(&rows)), 2);
+        assert_eq!(rel_len(&Relation::File("s3://b/k")), 0);
     }
 }

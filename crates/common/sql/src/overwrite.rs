@@ -28,6 +28,19 @@ pub fn referenced_overwrite_error(
     ))
 }
 
+/// Record that an overwrite committed but its scratch table could not be
+/// dropped afterwards (R67). The destination already changed, so the run must
+/// not fail (a retry would redo a finished overwrite); the table is left for
+/// the operator and is dropped idempotently by the next run's begin.
+pub fn note_scratch_left(connector: &'static str, object: &str, err: &dyn std::fmt::Display) {
+    tracing::warn!(
+        connector,
+        object,
+        "overwrite committed; could not drop scratch table {object}: {err}"
+    );
+    metrics::counter!("faucet_overwrite_scratch_left_total", "connector" => connector).increment(1);
+}
+
 /// The refusal for an overwrite write whose staging relation is missing
 /// although the target exists. Begin clones an existing target into staging,
 /// so staging is gone only when another overwrite run of the table dropped it

@@ -61,6 +61,7 @@ async fn fetch_name(url: &str, id: i64) -> Option<String> {
 
 fn upsert_config(url: &str) -> SqliteSinkConfig {
     SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         database_url: url.to_string(),
         table_name: "users".to_string(),
         column_mapping: SqliteColumnMapping::AutoMap,
@@ -117,6 +118,7 @@ async fn delete_marker_removes_row() {
     let (_dir, url) = fresh_db("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)").await;
 
     let config = SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         database_url: url.clone(),
         table_name: "users".to_string(),
         column_mapping: SqliteColumnMapping::AutoMap,
@@ -222,6 +224,7 @@ async fn upsert_on_a_fresh_database_creates_a_keyed_table_and_dedups() {
     // first run's ON CONFLICT has a target and a re-run updates in place.
     let (_dir, url) = fresh_db("CREATE TABLE unrelated (id INTEGER)").await;
     let cfg = || SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         database_url: url.clone(),
         table_name: "users".into(),
         column_mapping: SqliteColumnMapping::AutoMap,
@@ -260,6 +263,7 @@ async fn dlq_and_exactly_once_paths_create_a_fresh_keyed_table() {
     for idempotent in [false, true] {
         let (_dir, url) = fresh_db("CREATE TABLE unrelated (id INTEGER)").await;
         let sink = SqliteSink::new(SqliteSinkConfig {
+            allow_suppressed_inserts: false,
             database_url: url.clone(),
             table_name: "users".into(),
             column_mapping: SqliteColumnMapping::AutoMap,

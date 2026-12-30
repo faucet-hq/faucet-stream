@@ -28,6 +28,8 @@ struct Recorder {
     journaled_keys: Vec<Vec<Value>>,
     /// Catalog reads: `columns` and `key_types` calls.
     catalog_reads: usize,
+    /// Report one row fewer than a statement expects (a suppressing trigger).
+    short_by_one: bool,
 }
 
 impl Recorder {
@@ -42,6 +44,7 @@ impl Recorder {
             absent: Vec::new(),
             journaled_keys: Vec::new(),
             catalog_reads: 0,
+            short_by_one: false,
         }
     }
 
@@ -83,7 +86,12 @@ impl SqlExecutor for Recorder {
                 .map(|p| p.value.as_ref().clone())
                 .collect(),
         ));
-        Ok(1)
+        let expected = stmt.expected_rows.unwrap_or(1);
+        Ok(if self.short_by_one {
+            expected.saturating_sub(1)
+        } else {
+            expected
+        })
     }
 
     async fn fetch_text(&mut self, stmt: &Statement<'_>) -> Result<Vec<String>, FaucetError> {
@@ -248,6 +256,141 @@ fn duplicate_keys_coalesce_last_write_wins<D: SqlDialect>(d: D) {
 #[test]
 fn matrix_dedup() {
     every_dialect!(duplicate_keys_coalesce_last_write_wins);
+}
+
+/// R59/R60: keys the database may treat as equal never share a statement and
+/// execute in page order; distinct keys with different carried columns still
+/// group.
+fn weakly_equal_keys_run_in_page_order<D: SqlDialect>(d: D) {
+    let name = d.name();
+    let engine = SqlSinkEngine::new(d, spec(WriteMode::Upsert, &["id"]));
+    let page = vec![
+        json!({"id": 1, "v": "a"}),
+        json!({"id": 1.0, "v": "b"}),
+        json!({"id": "1", "v": "c"}),
+    ];
+    let plans = engine.plan_keyed(&page).unwrap();
+    let order: Vec<&Value> = plans
+        .iter()
+        .flat_map(|p| p.upserts.iter().map(|r| &r["v"]))
+        .collect();
+    assert_eq!(plans.len(), 3, "{name}");
+    assert_eq!(order, [&json!("a"), &json!("b"), &json!("c")], "{name}");
+
+    let cases = vec![
+        json!({"id": "abc", "v": 1}),
+        json!({"id": "ABC", "v": 2, "extra": true}),
+        json!({"id": "Abc", "v": 3}),
+    ];
+    let plans = engine.plan_keyed(&cases).unwrap();
+    let order: Vec<i64> = plans
+        .iter()
+        .flat_map(|p| p.upserts.iter().map(|r| r["v"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        order,
+        [1, 2, 3],
+        "{name}: page order is the execution order"
+    );
+
+    let distinct = vec![
+        json!({"id": 1, "v": 1}),
+        json!({"id": 2, "v": 2, "extra": true}),
+        json!({"id": 3, "v": 3}),
+    ];
+    assert_eq!(engine.plan_keyed(&distinct).unwrap().len(), 1, "{name}");
+}
+
+fn d_is_upper_fold<D: SqlDialect>(e: &SqlSinkEngine<D>) -> bool {
+    e.dialect().column_matching() == ColumnMatching::UpperFold
+}
+
+/// R63: an append the database acknowledged with fewer rows than it carried
+/// fails (so the page and its token roll back); upserts and deletes are exempt.
+fn suppressed_rows_fail_the_page<D: SqlDialect>(d: D) {
+    let name = d.name();
+    let engine = SqlSinkEngine::new(d, spec(WriteMode::Append, &[]));
+    let t = target(engine.dialect(), "t");
+    let page = vec![json!({"id": 1}), json!({"id": 2})];
+    let mut rec = Recorder::new(&[("id", "int")]);
+    rec.short_by_one = true;
+    let err = futures_lite_block_on(engine.insert(&mut rec, &t, &page, false))
+        .expect_err(name)
+        .to_string();
+    assert!(
+        err.contains(" of ") && err.contains("suppressed"),
+        "{name}: {err}"
+    );
+    let json = futures_lite_block_on(engine.insert_json(&mut rec, &t, "doc", &page))
+        .expect_err(name)
+        .to_string();
+    assert!(
+        json.contains(" of ") && json.contains("suppressed"),
+        "{name}: {json}"
+    );
+    let mut ok = Recorder::new(&[("id", "int")]);
+    assert_eq!(
+        futures_lite_block_on(engine.insert(&mut ok, &t, &page, false)).unwrap(),
+        2,
+        "{name}"
+    );
+}
+
+#[test]
+fn matrix_suppressed_insert_rows() {
+    every_dialect!(suppressed_rows_fail_the_page);
+}
+
+/// R245: two fields of one record mapping onto one column fail the row for
+/// every dialect that folds names; exact dialects write both columns.
+fn two_fields_on_one_column_fail_the_row<D: SqlDialect>(d: D) {
+    let name = d.name();
+    let folds = d.column_matching() != ColumnMatching::Exact;
+    let engine = SqlSinkEngine::new(d, spec(WriteMode::Append, &[]));
+    let t = target(engine.dialect(), "t");
+    let upper = d_is_upper_fold(&engine);
+    let columns = vec![TableColumn::new(if upper { "ABC" } else { "abc" }, "int")];
+    let page = vec![json!({"abc": 1, "ABC": 2})];
+    let got = engine.map_page(&t, &columns, &page);
+    if folds {
+        let err = got.expect_err(name).to_string();
+        assert!(err.contains("both map to column"), "{name}: {err}");
+    } else {
+        assert!(got.is_ok(), "{name}");
+    }
+}
+
+#[test]
+fn matrix_field_collision() {
+    every_dialect!(two_fields_on_one_column_fail_the_row);
+}
+
+/// Review finding 1: a page of distinct non-ASCII keys is one statement group
+/// on every dialect; only a dialect that folds accents splits a colliding pair.
+fn non_ascii_keys_split_only_where_the_dialect_folds_them<D: SqlDialect>(d: D) {
+    let name = d.name();
+    let engine = SqlSinkEngine::new(d, spec(WriteMode::Upsert, &["id"]));
+    let page: Vec<Value> = (0..1000)
+        .map(|i| json!({"id": format!("é{i}"), "v": i}))
+        .collect();
+    assert_eq!(engine.plan_keyed(&page).unwrap().len(), 1, "{name}");
+    let pair = vec![json!({"id": "José", "v": 1}), json!({"id": "Jose", "v": 2})];
+    let runs = engine.plan_keyed(&pair).unwrap().len();
+    let folds = matches!(name, "mysql" | "mssql");
+    assert_eq!(runs, if folds { 2 } else { 1 }, "{name}");
+    // typed columns compare by meaning on every dialect
+    let typed = vec![json!({"id": true, "v": 1}), json!({"id": "true", "v": 2})];
+    assert_eq!(engine.plan_keyed(&typed).unwrap().len(), 2, "{name}");
+}
+
+#[test]
+fn matrix_non_ascii_keys() {
+    every_keyed_dialect!(non_ascii_keys_split_only_where_the_dialect_folds_them);
+}
+
+#[test]
+fn matrix_weak_key_identity() {
+    every_keyed_dialect!(weakly_equal_keys_run_in_page_order);
 }
 
 fn groups_run_in_page_order_with_journal_first<D: SqlDialect>(d: D) {
@@ -2000,4 +2143,31 @@ fn page_columns_share_the_page_cache<D: SqlDialect>(d: D) {
 #[test]
 fn matrix_page_columns() {
     every_dialect!(page_columns_share_the_page_cache);
+}
+
+/// M4: adopting a legacy watermark is one advance-only statement per dialect,
+/// so it can never lower a token a racing writer already committed.
+#[test]
+fn the_adopt_statement_only_raises_a_lower_token() {
+    use faucet_common_sql::SqlDialect;
+    use faucet_common_sql::dialects::{Mssql, Mysql, Oracle, Postgres, Sqlite};
+    let guarded = |name: &str, sql: String, needle: &str| {
+        assert!(sql.contains(needle), "{name}: {sql}");
+        assert_ne!(sql, "", "{name}");
+    };
+    guarded("postgres", Postgres.commit_token_adopt_sql(), "WHERE");
+    guarded("sqlite", Sqlite.commit_token_adopt_sql(), "WHERE");
+    guarded("mysql", Mysql.commit_token_adopt_sql(), "IF(");
+    guarded("mssql", Mssql.commit_token_adopt_sql(), "WHEN MATCHED AND");
+    guarded("mssql", Mssql.commit_token_adopt_sql(), "HOLDLOCK");
+    guarded(
+        "oracle",
+        Oracle.commit_token_adopt_sql(),
+        "DBMS_LOB.COMPARE",
+    );
+    // Each differs from the unconditional upsert.
+    assert_ne!(
+        Postgres.commit_token_adopt_sql(),
+        Postgres.commit_token_upsert_sql()
+    );
 }

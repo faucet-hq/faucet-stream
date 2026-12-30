@@ -147,8 +147,8 @@ async fn exactly_once_round_trip_and_no_duplicates_on_resume() {
 
 /// Two environments that share a pipeline/row scope on one cluster but use
 /// distinct `transactional_id_prefix`es never read each other's commit token
-/// (MSG-16). A prefixed sink still reads a pre-prefix (bare-scope) token until
-/// it writes its own.
+/// (MSG-16). A migrating prefixed sink still reads a pre-prefix (bare-scope)
+/// token as its legacy token.
 #[tokio::test]
 async fn a_transactional_id_prefix_isolates_commit_tokens() {
     let (_container, brokers) = start_kafka().await;
@@ -163,12 +163,23 @@ async fn a_transactional_id_prefix_isolates_commit_tokens() {
         cfg
     };
 
+    // A pre-prefix, pre-qualification release left its token under the bare
+    // scope; this release keys by destination, so the record is seeded directly.
     let legacy = KafkaSink::new(with_prefix(None, false)).await.unwrap();
-    legacy
-        .write_batch_idempotent(&[json!({"id": 1})], scope, &format_token(3))
-        .await
+    legacy.last_committed_token(scope).await.unwrap(); // creates the side-topic
+    let seed: rdkafka::producer::FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
         .unwrap();
-    legacy.flush().await.unwrap();
+    seed.send(
+        rdkafka::producer::FutureRecord::<str, str>::to("__faucet_commit_token")
+            .key(scope)
+            .payload(&format_token(3)),
+        Duration::from_secs(10),
+    )
+    .await
+    .map_err(|(e, _)| e)
+    .unwrap();
 
     let staging = KafkaSink::new(with_prefix(Some("staging"), false))
         .await
@@ -187,8 +198,11 @@ async fn a_transactional_id_prefix_isolates_commit_tokens() {
     let prod = KafkaSink::new(with_prefix(Some("prod"), true))
         .await
         .unwrap();
+    // The qualified key (R321) has no record yet; the bare-scope token is the
+    // legacy token a migrating sink reads, never staging's.
+    assert_eq!(prod.last_committed_token(scope).await.unwrap(), None);
     assert_eq!(
-        prod.last_committed_token(scope).await.unwrap(),
+        prod.legacy_committed_token(scope).await.unwrap(),
         Some(format_token(3)),
         "a migrating sink reads the bare-scope token, never staging's"
     );
@@ -277,4 +291,37 @@ async fn the_token_reader_waits_out_another_scopes_open_transaction() {
         started.elapsed() >= Duration::from_secs(2),
         "the read waited for the open transaction"
     );
+}
+
+/// R321: the side-topic record key is qualified by destination; a legacy record
+/// under the bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test]
+async fn legacy_watermark_is_adopted_refused_or_ignored() {
+    use rdkafka::producer::{FutureProducer, FutureRecord};
+    let (_container, brokers) = start_kafka().await;
+    let sink = KafkaSink::new(eo_config(&brokers, "eo_legacy"))
+        .await
+        .unwrap();
+    // Creates the commit-token side-topic.
+    sink.last_committed_token("warm").await.unwrap();
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()
+        .unwrap();
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let producer = producer.clone();
+        async move {
+            producer
+                .send(
+                    FutureRecord::<str, str>::to("__faucet_commit_token")
+                        .key(scope.as_str())
+                        .payload(token.as_str()),
+                    Duration::from_secs(10),
+                )
+                .await
+                .map_err(|(e, _)| e)
+                .expect("seed legacy token");
+        }
+    })
+    .await;
 }

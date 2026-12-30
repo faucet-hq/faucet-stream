@@ -1258,9 +1258,17 @@ async fn build_topology_inner(
         };
     }
 
-    builder.build().map_err(|e| CliError::InvalidTopology {
-        message: e.to_string(),
-    })
+    // Static when nothing in the pipeline spec can move a destination between
+    // runs: no `params:` block and no surviving `${...}` token anywhere in it
+    // (conservative: a token in a source also counts).
+    let destination_static = !crate::expand::params_move_destination(cfg)
+        && !serde_json::to_string(spec).is_ok_and(|text| text.contains("${"));
+    builder
+        .build()
+        .map(|t| t.with_destination_static(destination_static))
+        .map_err(|e| CliError::InvalidTopology {
+            message: e.to_string(),
+        })
 }
 
 /// Compile the config's governance blocks for a node graph.
@@ -1500,6 +1508,12 @@ pub async fn run_topology(
         .with_cancel(token.clone());
     opts.run_id = run_id.clone();
 
+    // Cancelled when any sink node loses its run lease. Unlike the graph's own
+    // cancel token (which a user cancel also fires, and whose flush must still
+    // persist its bookmark), it refuses every later state write and governed
+    // write of the graph: nothing may be checkpointed against a position a
+    // peer run now owns.
+    let any_lease_lost = faucet_core::CancellationToken::new();
     let mut admission_store = None;
     if let Some(state) = &cfg.pipeline.state {
         let store = crate::state::build_state_store(state).await?;
@@ -1513,6 +1527,11 @@ pub async fn run_topology(
         let store = if run.is_preview() {
             std::sync::Arc::new(crate::executor::ReadOnlyStateStore { inner: store })
                 as std::sync::Arc<dyn faucet_core::StateStore>
+        } else if admission_store.is_some() {
+            std::sync::Arc::new(crate::executor::LeaseCheckedStateStore {
+                inner: store,
+                lost: any_lease_lost.clone(),
+            }) as std::sync::Arc<dyn faucet_core::StateStore>
         } else {
             store
         };
@@ -1634,12 +1653,22 @@ pub async fn run_topology(
     // A sink node that loses its lease stops the graph (#862 M-012).
     let lease_watches: Vec<_> = markers
         .iter()
-        .filter_map(|(_, _, m)| m.stop_on_lease_loss(&token))
+        .flat_map(|(_, _, m)| {
+            [
+                m.stop_on_lease_loss(&token),
+                m.stop_on_lease_loss(&any_lease_lost),
+            ]
+        })
+        .flatten()
         .collect();
     // `run_attributed`: the post-run pass below reports per **sink node**, which
     // needs to know which node failed — and needs that on a failed run too, where
     // `run_reported` would hand back only the error (#459, #789 CLI-18).
-    let (mut reported, run_error) = topo.run_attributed(opts, governance).await;
+    let (mut reported, run_error) = faucet_core::pipeline::with_lease_loss(
+        Some(any_lease_lost.clone()),
+        topo.run_attributed(opts, governance),
+    )
+    .await;
     budgets.unpad(&mut reported);
     drop(lease_watches);
     let cancelled = run.cancel.as_ref().is_some_and(|c| c.is_cancelled());
@@ -1910,7 +1939,7 @@ fn lineage_ctx(
             let ident = identities.get(src)?;
             Some(faucet_lineage::DatasetRef {
                 namespace: lc.namespace.clone(),
-                name: ident.dataset_uri.clone(),
+                name: faucet_core::redact_uri_credentials(&ident.dataset_uri),
             })
         })
         .collect();
@@ -1927,7 +1956,7 @@ fn lineage_ctx(
         inputs,
         output: faucet_lineage::DatasetRef {
             namespace: lc.namespace.clone(),
-            name: sink.dataset_uri.clone(),
+            name: faucet_core::redact_uri_credentials(&sink.dataset_uri),
         },
         started_at: chrono::Utc::now(),
         finished_at: None,

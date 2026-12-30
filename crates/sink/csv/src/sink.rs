@@ -337,12 +337,19 @@ fn unknown_fields(columns: &[String], records: &[Value]) -> Vec<String> {
     out
 }
 
-/// Cut a torn last row (an interrupted write) from an uncompressed CSV file
-/// before appending to it: everything after the last newline that ends a
-/// record, i.e. one outside a quoted field. A file that ends in a newline is
-/// left alone without being read.
-fn cut_torn_row(path: &std::path::Path) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
+/// Make an uncompressed CSV file ready to append to.
+///
+/// A file that ends in a newline is left alone without being read. For one
+/// that does not, `own_write` says whether this sink instance wrote it in this
+/// run, so the bytes after the last record boundary (a newline outside a quoted
+/// field) are its own torn write and are cut. In a file an earlier run or
+/// another tool left nothing is ever deleted: a last row that merely lacks its
+/// newline (a spreadsheet export, even a ragged one) is terminated; a last row
+/// that leaves a quote open may be torn inside its last field, which a newline
+/// would seal as if it were whole, so the append is refused and the operator
+/// repairs or removes the row.
+fn cut_torn_row(path: &std::path::Path, own_write: bool) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
     // Anything but a regular file this process can read and write is left to
     // the header inspection and the open that follow, which report it.
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
@@ -380,13 +387,26 @@ fn cut_torn_row(path: &std::path::Path) -> std::io::Result<()> {
         }
     }
     drop(reader);
-    if keep < len {
+    if own_write {
         tracing::warn!(
             path = %path.display(),
             bytes = len - keep,
             "csv sink: cutting a partial last row left by an interrupted write"
         );
         file.set_len(keep)?;
+        file.sync_all()?;
+    } else if keep < len {
+        let mut tail = vec![0u8; (len - keep) as usize];
+        file.seek(SeekFrom::Start(keep))?;
+        file.read_exact(&mut tail)?;
+        if tail.iter().filter(|b| **b == b'"').count() % 2 == 1 {
+            return Err(std::io::Error::other(
+                "the last row leaves a quoted field open (a torn write, or a stray quote); \
+                 it is not changed, so repair or remove that row and retry",
+            ));
+        }
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(b"\n")?;
         file.sync_all()?;
     }
     Ok(())
@@ -638,8 +658,9 @@ fn open_writer(
             #[cfg(not(feature = "compression"))]
             let plain = true;
             if (opened_before || config.append) && plain {
-                cut_torn_row(std::path::Path::new(&config.path)).map_err(|e| {
-                    *opened_file = true;
+                cut_torn_row(std::path::Path::new(&config.path), opened_before).map_err(|e| {
+                    // The file was not opened: a retry must not treat it as
+                    // one this sink wrote.
                     FaucetError::Sink(format!(
                         "failed to repair CSV file '{}' before appending: {e}",
                         config.path
@@ -838,25 +859,64 @@ mod tests {
         ];
         for (before, after) in cases {
             std::fs::write(&p, before).unwrap();
-            cut_torn_row(&p).unwrap();
+            cut_torn_row(&p, true).unwrap();
             assert_eq!(std::fs::read_to_string(&p).unwrap(), after, "{before:?}");
         }
-        cut_torn_row(&dir.path().join("missing.csv")).unwrap();
+        cut_torn_row(&dir.path().join("missing.csv"), true).unwrap();
+        cut_torn_row(&dir.path().join("missing.csv"), false).unwrap();
+        // A file an earlier run or another tool left: a last row that lacks
+        // only its newline stays, ragged or not; a row leaving a quote open
+        // is refused and the file is not changed.
+        let foreign: [(&str, &str); 6] = [
+            ("a,b\n1,2\n3,4", "a,b\n1,2\n3,4\n"),
+            ("a,b\n1,2\n3,", "a,b\n1,2\n3,\n"),
+            ("a,b\n1,2\n3", "a,b\n1,2\n3\n"),
+            ("a,b", "a,b\n"),
+            ("a,b\n1,2\n", "a,b\n1,2\n"),
+            ("a,b\n1,\"q\"", "a,b\n1,\"q\"\n"),
+        ];
+        for (before, after) in foreign {
+            std::fs::write(&p, before).unwrap();
+            cut_torn_row(&p, false).unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), after, "{before:?}");
+        }
+        for open in ["a,b\n1,2\n3,\"x\ny", "a,b\n1,x\"y"] {
+            std::fs::write(&p, open).unwrap();
+            assert!(cut_torn_row(&p, false).is_err(), "{open:?}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), open);
+        }
     }
 
     #[tokio::test]
-    async fn an_append_run_cuts_a_torn_last_row_first() {
+    async fn an_append_run_never_deletes_a_foreign_last_row() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("out.csv");
         std::fs::write(&p, "id,name\n1,a\n2,\"tor").unwrap();
         let mut cfg = CsvSinkConfig::new(p.to_str().unwrap());
         cfg.append = true;
+        // A file this run did not write: a row torn inside a quoted field is
+        // never sealed or deleted; the append is refused and the file kept.
+        let sink = CsvSink::new(cfg.clone());
+        let err = sink
+            .write_batch(&[json!({"id": 3, "name": "c"})])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("quoted field open"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "id,name\n1,a\n2,\"tor"
+        );
+        // A complete last row that lacks its newline is kept and terminated.
+        std::fs::write(&p, "id,name\n1,a\n2,b").unwrap();
         let sink = CsvSink::new(cfg);
         sink.write_batch(&[json!({"id": 3, "name": "c"})])
             .await
             .unwrap();
         sink.flush().await.unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "id,name\n1,a\n3,c\n");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "id,name\n1,a\n2,b\n3,c\n"
+        );
     }
 
     struct FailAfter(usize);

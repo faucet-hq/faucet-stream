@@ -223,7 +223,11 @@ pub(crate) fn column_expr(field: &FieldSpec, json_var: &str, path: &str, depth: 
         }
     } else if field.ty == BqType::Struct {
         let fields = struct_field_list(&field.fields, json_var, path, depth + 1);
-        format!("STRUCT({fields})")
+        // `JSON_QUERY` over the STRING element is SQL NULL for a missing key and
+        // the text `null` for an explicit JSON null; either way the whole struct
+        // is NULL, not a struct of NULL children (which would flip `IS NULL`).
+        let probe = format!("JSON_QUERY({json_var}, {})", sql_str(path));
+        format!("IF({probe} IS NULL OR {probe} = 'null', NULL, STRUCT({fields}))")
     } else {
         let raw = if field.ty == BqType::Json {
             format!("JSON_QUERY({json_var}, {p})", p = sql_str(path))
@@ -308,6 +312,19 @@ pub fn build_select_token(project: &str, dataset: &str) -> String {
         token = COMMIT_TOKEN_TOKEN_COL,
         t = commit_table_ref(project, dataset),
         scope = COMMIT_TOKEN_SCOPE_COL,
+    )
+}
+
+/// Advance-only adoption of a legacy token under `@scope`: insert the row, or
+/// raise a lower token; never lower one.
+pub fn build_adopt_token(project: &str, dataset: &str) -> String {
+    format!(
+        "MERGE {t} T USING (SELECT @scope AS {scope}, @token AS {token}) S ON T.{scope} = S.{scope} \
+WHEN MATCHED AND T.{token} < S.{token} THEN UPDATE SET {token} = S.{token}, updated_at = CURRENT_TIMESTAMP() \
+WHEN NOT MATCHED THEN INSERT ({scope}, {token}, updated_at) VALUES (S.{scope}, S.{token}, CURRENT_TIMESTAMP())",
+        t = commit_table_ref(project, dataset),
+        scope = COMMIT_TOKEN_SCOPE_COL,
+        token = COMMIT_TOKEN_TOKEN_COL,
     )
 }
 
@@ -430,12 +447,9 @@ pub(crate) fn canonical_records<'a>(
     columns: &[FieldSpec],
     records: &'a [Value],
 ) -> std::borrow::Cow<'a, [Value]> {
-    let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-    let exact: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-    let needs = records.iter().any(|r| {
-        r.as_object()
-            .is_some_and(|o| o.keys().any(|k| !exact.contains(k.as_str())))
-    });
+    let needs = records
+        .iter()
+        .any(|r| r.as_object().is_some_and(|o| needs_canonical(columns, o)));
     if !needs {
         return std::borrow::Cow::Borrowed(records);
     }
@@ -443,23 +457,154 @@ pub(crate) fn canonical_records<'a>(
         records
             .iter()
             .map(|r| match r.as_object() {
-                Some(obj) => Value::Object(faucet_core::canonical_record(
-                    obj,
-                    &names,
-                    faucet_core::ColumnMatching::CaseInsensitive,
-                )),
+                Some(obj) => Value::Object(canonical_object(columns, obj)),
                 None => r.clone(),
             })
             .collect(),
     )
 }
 
+/// [`canonical_records`] after refusing nested keys that differ only in case
+/// (two keys onto one column), which the rename would otherwise merge silently.
+pub(crate) fn canonical_checked<'a>(
+    columns: &[FieldSpec],
+    records: &'a [Value],
+) -> Result<std::borrow::Cow<'a, [Value]>, faucet_core::FaucetError> {
+    let collisions = nested_collisions(columns, records);
+    if !collisions.is_empty() {
+        return Err(faucet_core::FaucetError::Sink(format!(
+            "BigQuery: nested field(s) {} are given by several keys that differ only in case, \
+             so the column cannot be filled unambiguously",
+            collisions.join(", ")
+        )));
+    }
+    Ok(canonical_records(columns, records))
+}
+
+/// Whether any key of `obj`, at any STRUCT level, is not spelled exactly as its
+/// column (so [`canonical_object`] would change something).
+fn needs_canonical(fields: &[FieldSpec], obj: &serde_json::Map<String, Value>) -> bool {
+    obj.iter()
+        .any(|(k, v)| match fields.iter().find(|f| f.name == *k) {
+            None => true,
+            Some(f) if f.ty == BqType::Struct => match v {
+                Value::Object(o) => needs_canonical(&f.fields, o),
+                Value::Array(items) => items
+                    .iter()
+                    .any(|i| i.as_object().is_some_and(|o| needs_canonical(&f.fields, o))),
+                _ => false,
+            },
+            Some(_) => false,
+        })
+}
+
+/// `obj` with every key (at every STRUCT level, repeated STRUCTs included)
+/// renamed to its column's spelling. The typed extraction reads
+/// `$.<column>` case-sensitively at each level, so a nested key spelled
+/// differently from its field would otherwise be read as `NULL`. JSON columns
+/// are opaque and left untouched.
+fn canonical_object(
+    fields: &[FieldSpec],
+    obj: &serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    let names: Vec<String> = fields.iter().map(|c| c.name.clone()).collect();
+    let mut out =
+        faucet_core::canonical_record(obj, &names, faucet_core::ColumnMatching::CaseInsensitive);
+    for f in fields.iter().filter(|f| f.ty == BqType::Struct) {
+        let Some(v) = out.get_mut(&f.name) else {
+            continue;
+        };
+        match v {
+            Value::Object(o) => *o = canonical_object(&f.fields, o),
+            Value::Array(items) => {
+                for i in items {
+                    if let Value::Object(o) = i {
+                        *o = canonical_object(&f.fields, o);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Field names no column (at any STRUCT level) carries, as dotted paths
+/// (`a.b`, repeated structs `a[].c`).
 pub(crate) fn unknown_fields(columns: &[FieldSpec], records: &[Value]) -> Vec<String> {
-    let known: std::collections::HashSet<&str> = columns.iter().map(|c| c.name.as_str()).collect();
     let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for r in records {
         if let Some(obj) = r.as_object() {
-            out.extend(obj.keys().filter(|k| !known.contains(k.as_str())).cloned());
+            collect_unknown(columns, obj, "", &mut out);
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn collect_unknown(
+    fields: &[FieldSpec],
+    obj: &serde_json::Map<String, Value>,
+    prefix: &str,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    for (k, v) in obj {
+        let Some(f) = fields.iter().find(|f| f.name == *k) else {
+            out.insert(format!("{prefix}{k}"));
+            continue;
+        };
+        if f.ty != BqType::Struct {
+            continue;
+        }
+        match v {
+            Value::Object(o) => collect_unknown(&f.fields, o, &format!("{prefix}{k}."), out),
+            Value::Array(items) => {
+                for i in items {
+                    if let Value::Object(o) = i {
+                        collect_unknown(&f.fields, o, &format!("{prefix}{k}[]."), out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Two keys of one object (at any STRUCT level) that fold onto the same column
+/// ignoring case: the page cannot say which one the column should get.
+pub(crate) fn nested_collisions(columns: &[FieldSpec], records: &[Value]) -> Vec<String> {
+    fn walk(
+        fields: &[FieldSpec],
+        obj: &serde_json::Map<String, Value>,
+        prefix: &str,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        for f in fields {
+            let hits: Vec<&String> = obj
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case(&f.name))
+                .collect();
+            if hits.len() > 1 && !hits.iter().any(|k| **k == f.name) {
+                out.insert(format!("{prefix}{}", f.name));
+            }
+            if f.ty == BqType::Struct {
+                let child = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(&f.name));
+                if let Some((_, v)) = child {
+                    let objs: Vec<&serde_json::Map<String, Value>> = match v {
+                        Value::Object(o) => vec![o],
+                        Value::Array(a) => a.iter().filter_map(Value::as_object).collect(),
+                        _ => vec![],
+                    };
+                    for o in objs {
+                        walk(&f.fields, o, &format!("{prefix}{}.", f.name), out);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for r in records {
+        if let Some(obj) = r.as_object() {
+            walk(columns, obj, "", &mut out);
         }
     }
     out.into_iter().collect()
@@ -509,6 +654,14 @@ fn check_fields(
                 Value::Null => {}
                 Value::Array(items) => {
                     for (j, item) in items.iter().enumerate() {
+                        if item.is_null() {
+                            // BigQuery arrays hold no NULL element: the page
+                            // fails here instead of inside the query.
+                            out.push(format!(
+                                "`{path}[{j}]` (record {row}: a repeated field cannot hold a null element)"
+                            ));
+                            continue;
+                        }
                         check_value(f, item, &format!("{path}[{j}]"), row, out, limit);
                     }
                 }
@@ -1018,7 +1171,7 @@ mod tests {
         );
         assert_eq!(
             column_expr(&f, "r", "$.addr", 0),
-            "STRUCT(JSON_VALUE(r, '$.addr.city') AS `city`, CAST(JSON_VALUE(r, '$.addr.zip') AS INT64) AS `zip`)"
+            "IF(JSON_QUERY(r, '$.addr') IS NULL OR JSON_QUERY(r, '$.addr') = 'null', NULL, STRUCT(JSON_VALUE(r, '$.addr.city') AS `city`, CAST(JSON_VALUE(r, '$.addr.zip') AS INT64) AS `zip`))"
         );
     }
 
@@ -1257,6 +1410,17 @@ RAISE USING MESSAGE = 'faucet-eo-watermark-ahead';\nEND IF"
     }
 
     #[test]
+    fn request_id_differs_per_destination() {
+        // The id is built from the destination-qualified watermark key, so two
+        // destinations sharing a scope and sequence never dedupe each other's job.
+        let key = |d: &str| faucet_core::idempotency::token_store_scope("pipe::row1", Some(d));
+        assert_ne!(
+            build_request_id(&key("bigquery://p/d/t1"), "00000000000000000007"),
+            build_request_id(&key("bigquery://p/d/t2"), "00000000000000000007")
+        );
+    }
+
+    #[test]
     fn create_if_missing_rewrites_only_create_or_replace() {
         assert_eq!(
             create_if_missing("CREATE OR REPLACE TABLE `p.d.t` (a INT64)"),
@@ -1472,5 +1636,118 @@ RAISE USING MESSAGE = 'faucet-eo-watermark-ahead';\nEND IF"
         assert_eq!(by["extra"], "FLOAT64");
         assert!(!by.contains_key("at"));
         assert!(declared_table_columns(&[], &declared.clone().reshaped()).is_none());
+    }
+
+    fn spec(name: &str, ty: BqType, repeated: bool, fields: Vec<FieldSpec>) -> FieldSpec {
+        FieldSpec {
+            name: name.into(),
+            ty,
+            repeated,
+            fields,
+        }
+    }
+
+    /// R489: nested keys are renamed to their field's spelling, unknown nested
+    /// names are reported as dotted paths, and case-only twins are refused.
+    #[test]
+    fn nested_struct_keys_are_canonicalised_checked_and_collisions_refused() {
+        let columns = vec![
+            spec("Id", BqType::Int64, false, vec![]),
+            spec(
+                "Addr",
+                BqType::Struct,
+                false,
+                vec![spec("City", BqType::String, false, vec![])],
+            ),
+            spec(
+                "Items",
+                BqType::Struct,
+                true,
+                vec![spec("Sku", BqType::String, false, vec![])],
+            ),
+        ];
+        let records = vec![json!({
+            "id": 1,
+            "addr": {"city": "x", "zip": "9"},
+            "items": [{"sku": "a"}, {"SKU": "b", "n": 1}]
+        })];
+        let out = canonical_records(&columns, &records);
+        assert_eq!(
+            out[0],
+            json!({"Id": 1, "Addr": {"City": "x", "zip": "9"},
+                   "Items": [{"Sku": "a"}, {"Sku": "b", "n": 1}]})
+        );
+        assert_eq!(
+            unknown_fields(&columns, &out),
+            vec!["Addr.zip".to_string(), "Items[].n".to_string()]
+        );
+        assert!(nested_collisions(&columns, &records).is_empty());
+        let clash = vec![json!({"addr": {"city": "x", "CITY": "y"}})];
+        assert_eq!(
+            nested_collisions(&columns, &clash),
+            vec!["Addr.City".to_string()]
+        );
+        assert!(canonical_checked(&columns, &clash).is_err());
+        // A page that is already exact stays borrowed.
+        let exact = vec![json!({"Id": 1, "Addr": {"City": "x"}})];
+        assert!(matches!(
+            canonical_records(&columns, &exact),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn nested_shapes_that_are_not_objects_are_left_alone() {
+        let f = |n: &str, ty: BqType, repeated: bool, fields: Vec<FieldSpec>| FieldSpec {
+            name: n.into(),
+            ty,
+            repeated,
+            fields,
+        };
+        let columns = vec![
+            f("Id", BqType::Int64, false, vec![]),
+            f(
+                "Addr",
+                BqType::Struct,
+                false,
+                vec![f("City", BqType::String, false, vec![])],
+            ),
+            f(
+                "Items",
+                BqType::Struct,
+                true,
+                vec![f("Sku", BqType::String, false, vec![])],
+            ),
+            f("Tags", BqType::String, true, vec![]),
+        ];
+        // A repeated struct whose item key is spelled differently needs the
+        // rename; a struct column holding a scalar does not.
+        let items_case = vec![json!({"Id": 1, "Items": [{"sku": "a"}, 7]})];
+        let out = canonical_records(&columns, &items_case);
+        assert_eq!(out[0], json!({"Id": 1, "Items": [{"Sku": "a"}, 7]}));
+        let scalar_struct = vec![json!({"Id": 1, "Addr": "x"})];
+        assert!(matches!(
+            canonical_records(&columns, &scalar_struct),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // A rename elsewhere in the record leaves a struct column the record
+        // does not carry, and one holding a scalar, as they are.
+        let mixed = vec![json!({"id": 1, "Addr": "x"}), json!({"id": 2})];
+        let out = canonical_records(&columns, &mixed);
+        assert_eq!(out[0], json!({"Id": 1, "Addr": "x"}));
+        assert_eq!(out[1], json!({"Id": 2}));
+        // Unknown-field and collision scans skip struct values that are no object.
+        let odd = vec![json!({"Addr": 5, "Items": [1, {"Sku": "a"}]})];
+        assert!(unknown_fields(&columns, &odd).is_empty());
+        assert!(nested_collisions(&columns, &odd).is_empty());
+        let odd = vec![json!({"Addr": 5})];
+        assert!(nested_collisions(&columns, &odd).is_empty());
+        // A repeated column naming a null element is reported, the others are checked.
+        let nulls = vec![json!({"Tags": ["a", null, "b"]})];
+        let out = shape_mismatches(&columns, &nulls, 5);
+        assert_eq!(
+            out,
+            vec!["`Tags[1]` (record 0: a repeated field cannot hold a null element)"]
+        );
     }
 }

@@ -175,6 +175,27 @@ fn canonical_record(record: &Value, names: &[String]) -> Result<Value, String> {
     )))
 }
 
+/// The input rows each commit chunk stands for: `covers` is the rows of every
+/// planned mutation in order, `lens` the number of mutations in each chunk.
+fn split_covers(covers: Vec<Vec<usize>>, lens: &[usize]) -> Vec<Vec<usize>> {
+    let mut covers = covers.into_iter();
+    lens.iter()
+        .map(|n| covers.by_ref().take(*n).flatten().collect())
+        .collect()
+}
+
+/// Fail the rows of a chunk that was cut (outcome unknown) or never sent, with
+/// `cause`, unless they already failed for their own reason.
+fn fail_cut_rows(outcomes: &mut [faucet_core::RowOutcome], rows: Vec<usize>, cause: &FaucetError) {
+    let mut failed = faucet_core::driver::RowOutcomes::new();
+    failed.fail_undecided(rows, cause, "spanner");
+    for (idx, outcome) in failed.into_map() {
+        if outcomes[idx].is_ok() {
+            outcomes[idx] = outcome;
+        }
+    }
+}
+
 /// One planned mutation plus the number of cells it mutates (drives the
 /// per-commit cell budget).
 #[derive(Debug)]
@@ -854,23 +875,32 @@ impl SpannerDriver {
             )))
         })?;
         let spec = self.keyed_spec(meta);
-        let plan = faucet_core::plan_writes(&records, &spec);
-        if let Some((idx, msg)) = plan.failed.first() {
+        if let Some((idx, msg)) = faucet_core::key_failures(&records, &spec).first() {
             return Err(FaucetError::Sink(format!(
                 "spanner {}: row {idx}: {msg}",
                 self.config.write.write_mode.as_str()
             )));
         }
-        let mut planned = Vec::with_capacity(plan.upserts.len() + plan.deletes.len());
-        for record in &plan.upserts {
-            let p = build_row_mutation(table, record, meta, WriteOp::InsertOrUpdate, &mut warned)
-                .map_err(|msg| FaucetError::Sink(format!("spanner upsert: {msg}")))?;
-            planned.push(p);
-        }
-        for key_tuple in &plan.deletes {
-            let p = build_delete_mutation(table, key_tuple, meta)
-                .map_err(|msg| FaucetError::Sink(format!("spanner delete: {msg}")))?;
-            planned.push(p);
+        // Mutations of one commit apply in list order, so the list follows the
+        // page's ordered runs (R59/R60).
+        let plans = faucet_core::write_mode::plan_writes_runs_with(
+            &records,
+            &spec,
+            faucet_core::write_mode::text_fold_exact,
+        );
+        let mut planned = Vec::with_capacity(records.len());
+        for plan in &plans {
+            for record in &plan.upserts {
+                let p =
+                    build_row_mutation(table, record, meta, WriteOp::InsertOrUpdate, &mut warned)
+                        .map_err(|msg| FaucetError::Sink(format!("spanner upsert: {msg}")))?;
+                planned.push(p);
+            }
+            for key_tuple in &plan.deletes {
+                let p = build_delete_mutation(table, key_tuple, meta)
+                    .map_err(|msg| FaucetError::Sink(format!("spanner delete: {msg}")))?;
+                planned.push(p);
+            }
         }
         let count = planned.len();
         Ok((planned, count))
@@ -1379,7 +1409,77 @@ impl CommitTokenDriver for SpannerDriver {
         scope: &str,
     ) -> Result<Option<String>, FaucetError> {
         calls
+            .call_once("query", self.read_committed_token(&self.token_key(scope)))
+            .await
+    }
+
+    /// The destination qualifies the watermark row key (R321).
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        calls
             .call_once("query", self.read_committed_token(scope))
+            .await
+    }
+
+    /// Advance-only: a read-write transaction reads the qualified row and
+    /// writes the legacy token only when none is stored or it is lower.
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        self.ensure_token_table(calls).await?;
+        let key = self.token_key(scope);
+        let token = legacy_token.to_string();
+        let read_sql = format!(
+            "SELECT {tok} FROM {table} WHERE {scope_col} = @scope",
+            tok = faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL,
+            table = SPANNER_COMMIT_TOKEN_TABLE,
+            scope_col = faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
+        );
+        calls
+            .call_once("adopt", async {
+                self.client
+                    .read_write_transaction(move |tx| {
+                        let read_sql = read_sql.clone();
+                        let key = key.clone();
+                        let token = token.clone();
+                        Box::pin(async move {
+                            let mut stmt = Statement::new(read_sql);
+                            stmt.add_param("scope", &key);
+                            let stored: Option<String> = {
+                                let mut iter = tx.query(stmt).await?;
+                                match iter.next().await? {
+                                    Some(row) => Some(row.column::<String>(0)?),
+                                    None => None,
+                                }
+                            };
+                            if stored.as_deref().is_none_or(|s| s < token.as_str()) {
+                                tx.buffer_write(vec![insert_or_update(
+                                    SPANNER_COMMIT_TOKEN_TABLE,
+                                    &[
+                                        faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
+                                        faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL,
+                                        "updated_at",
+                                    ],
+                                    &[&key, &token, &CommitTimestamp::new()],
+                                )]);
+                            }
+                            Ok::<(), gcloud_spanner::client::Error>(())
+                        })
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| sink_err("adopt legacy token", e))
+            })
             .await
     }
 
@@ -1582,6 +1682,9 @@ impl SpannerDriver {
         let records: &[Value] = &canonical;
         let spec = self.keyed_spec(&meta);
         let mut planned: Vec<Planned> = Vec::with_capacity(records.len());
+        // The input rows each planned mutation stands for, in `planned` order
+        // (a keyed page coalesces rows sharing a key into one mutation).
+        let mut covers: Vec<Vec<usize>> = Vec::with_capacity(records.len());
         if matches!(self.config.write.write_mode, faucet_core::WriteMode::Append) {
             let mut warned = self
                 .warned_fields
@@ -1590,7 +1693,10 @@ impl SpannerDriver {
             for (idx, record) in records.iter().enumerate() {
                 match build_row_mutation(table, record, &meta, WriteOp::InsertOrUpdate, &mut warned)
                 {
-                    Ok(p) => planned.push(p),
+                    Ok(p) => {
+                        planned.push(p);
+                        covers.push(vec![idx]);
+                    }
                     Err(msg) => {
                         outcomes[idx] = Err(FaucetError::Sink(format!("spanner append: {msg}")));
                     }
@@ -1598,7 +1704,22 @@ impl SpannerDriver {
             }
         } else {
             validate_key_matches_pk(&self.config.write.key, &meta.pk, table)?;
-            let plan = faucet_core::plan_writes(records, &spec);
+            let plan_failed = faucet_core::key_failures(records, &spec);
+            let plans = faucet_core::write_mode::plan_writes_runs_with(
+                records,
+                &spec,
+                faucet_core::write_mode::text_fold_exact,
+            );
+            let mut rows_by_key: std::collections::HashMap<String, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (idx, record) in records.iter().enumerate() {
+                if let Some(k) = faucet_core::write_mode::record_key(record, &spec.key) {
+                    rows_by_key
+                        .entry(faucet_core::key_to_doc_id(&k, ""))
+                        .or_default()
+                        .push(idx);
+                }
+            }
             let mut failed_keys: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
             {
@@ -1606,29 +1727,50 @@ impl SpannerDriver {
                     .warned_fields
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                for record in &plan.upserts {
-                    match build_row_mutation(
-                        table,
-                        record,
-                        &meta,
-                        WriteOp::InsertOrUpdate,
-                        &mut warned,
-                    ) {
-                        Ok(p) => planned.push(p),
-                        Err(msg) => {
-                            if let Some(k) = faucet_core::write_mode::record_key(record, &spec.key)
-                            {
-                                failed_keys.insert(faucet_core::key_to_doc_id(&k, ""), msg);
+                for plan in &plans {
+                    for record in &plan.upserts {
+                        match build_row_mutation(
+                            table,
+                            record,
+                            &meta,
+                            WriteOp::InsertOrUpdate,
+                            &mut warned,
+                        ) {
+                            Ok(p) => {
+                                planned.push(p);
+                                covers.push(
+                                    faucet_core::write_mode::record_key(record, &spec.key)
+                                        .and_then(|k| {
+                                            rows_by_key.get(&faucet_core::key_to_doc_id(&k, ""))
+                                        })
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                );
+                            }
+                            Err(msg) => {
+                                if let Some(k) =
+                                    faucet_core::write_mode::record_key(record, &spec.key)
+                                {
+                                    failed_keys.insert(faucet_core::key_to_doc_id(&k, ""), msg);
+                                }
                             }
                         }
                     }
-                }
-            }
-            for key_tuple in &plan.deletes {
-                match build_delete_mutation(table, key_tuple, &meta) {
-                    Ok(p) => planned.push(p),
-                    Err(msg) => {
-                        failed_keys.insert(faucet_core::key_to_doc_id(key_tuple, ""), msg);
+                    for key_tuple in &plan.deletes {
+                        match build_delete_mutation(table, key_tuple, &meta) {
+                            Ok(p) => {
+                                planned.push(p);
+                                covers.push(
+                                    rows_by_key
+                                        .get(&faucet_core::key_to_doc_id(key_tuple, ""))
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                );
+                            }
+                            Err(msg) => {
+                                failed_keys.insert(faucet_core::key_to_doc_id(key_tuple, ""), msg);
+                            }
+                        }
                     }
                 }
             }
@@ -1641,19 +1783,44 @@ impl SpannerDriver {
                     }
                 }
             }
-            for (idx, msg) in &plan.failed {
+            for (idx, msg) in &plan_failed {
                 outcomes[*idx] = Err(FaucetError::Sink(format!("spanner {mode}: {msg}")));
             }
         }
         for (idx, msg) in ambiguous {
             outcomes[idx] = Err(FaucetError::Sink(format!("spanner {mode}: {msg}")));
         }
-        for chunk in chunk_by_cells(planned, self.config.batch_size, CELL_BUDGET) {
-            self.client
-                .apply(chunk)
-                .within(calls, "commit")
-                .await?
-                .map_err(|e| sink_err("commit", e))?;
+        let chunks = chunk_by_cells(planned, self.config.batch_size, CELL_BUDGET);
+        let lens: Vec<usize> = chunks.iter().map(Vec::len).collect();
+        let mut chunk_rows = split_covers(covers, &lens).into_iter();
+        let mut committed = false;
+        let mut cut: Option<(FaucetError, Vec<usize>)> = None;
+        for chunk in chunks {
+            let rows = chunk_rows.next().unwrap_or_default();
+            if cut.is_some() {
+                // Not sent: an earlier chunk already failed.
+                if let Some((_, later)) = cut.as_mut() {
+                    later.extend(rows);
+                }
+                continue;
+            }
+            let sent = match self.client.apply(chunk).within(calls, "commit").await {
+                Ok(r) => r.map_err(|e| sink_err("commit", e)),
+                Err(e) => Err(e),
+            };
+            match sent {
+                Ok(_) => committed = true,
+                Err(e) => cut = Some((e, rows)),
+            }
+        }
+        if let Some((cause, rows)) = cut {
+            if !committed {
+                // Nothing landed: the page fails as a whole, as before.
+                return Err(cause);
+            }
+            // Earlier chunks committed and keep their outcomes; the cut chunk
+            // and every later one fail (outcome unknown or not sent).
+            fail_cut_rows(&mut outcomes, rows, &cause);
         }
         Ok(outcomes)
     }
@@ -1679,8 +1846,23 @@ impl SpannerDriver {
     }
 }
 
+/// What a watermark-checked commit attempt decided.
+enum Verdict {
+    /// The page and its token were buffered and committed.
+    Written,
+    /// This exact page was committed by an earlier attempt: nothing buffered.
+    AlreadyCommitted,
+    /// Another writer's token at or past this page's sequence: nothing buffered.
+    Ahead,
+}
+
 impl SpannerDriver {
-    /// Read the last committed watermark token for `scope`.
+    /// The watermark row key for `scope` on this destination (R321).
+    fn token_key(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
+    /// Read the last committed watermark token stored under the row key `scope`.
     async fn read_committed_token(&self, scope: &str) -> Result<Option<String>, FaucetError> {
         let mut tx = self
             .client
@@ -1730,7 +1912,7 @@ impl SpannerDriver {
         let (planned, count) = self.plan_page(records, &meta, WriteOp::Insert)?;
 
         let mut mutations: Vec<Mutation> = planned.into_iter().map(|p| p.mutation).collect();
-        let scope_owned = scope.to_string();
+        let scope_owned = self.token_key(scope);
         // The token may carry a `#<bookmark>` suffix — stored verbatim,
         // never parsed.
         let token_owned = token.to_string();
@@ -1745,24 +1927,92 @@ impl SpannerDriver {
         ));
 
         // The closure retries on ABORTED and must not keep state between
-        // attempts — it clones the pre-built mutation set per attempt.
+        // attempts: it clones the pre-built mutation set per attempt. Each
+        // attempt first reads the scope's stored watermark inside the
+        // transaction (the shared lock makes a concurrent same-scope writer
+        // abort and retry into the verdict below), so a delayed lower sequence
+        // can never commit after a newer one and move the watermark backward.
         let mutations = Arc::new(mutations);
-        self.client
+        let read_sql = format!(
+            "SELECT {tok} FROM {table} WHERE {scope_col} = @scope",
+            tok = faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL,
+            table = SPANNER_COMMIT_TOKEN_TABLE,
+            scope_col = faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
+        );
+        let (_, verdict) = self
+            .client
             .read_write_transaction(move |tx| {
                 let mutations = Arc::clone(&mutations);
+                let read_sql = read_sql.clone();
+                let scope = scope_owned.clone();
+                let token = token_owned.clone();
                 Box::pin(async move {
-                    tx.buffer_write(mutations.as_ref().clone());
-                    Ok::<(), gcloud_spanner::client::Error>(())
+                    let mut stmt = Statement::new(read_sql);
+                    stmt.add_param("scope", &scope);
+                    let stored: Option<String> = {
+                        let mut iter = tx.query(stmt).await?;
+                        match iter.next().await? {
+                            Some(row) => Some(row.column::<String>(0)?),
+                            None => None,
+                        }
+                    };
+                    // The nested `Result` follows `run_cleanup_txn`: a logical
+                    // verdict returns with nothing buffered, so the transaction
+                    // commits no mutations and ABORTED retry is undisturbed.
+                    match faucet_core::check_watermark(stored.as_deref(), &token) {
+                        faucet_core::WatermarkCheck::Behind => {
+                            tx.buffer_write(mutations.as_ref().clone());
+                            Ok::<Verdict, gcloud_spanner::client::Error>(Verdict::Written)
+                        }
+                        faucet_core::WatermarkCheck::Committed => Ok(Verdict::AlreadyCommitted),
+                        // `Ahead`, and any verdict added later: fail closed.
+                        _ => Ok(Verdict::Ahead),
+                    }
                 })
             })
             .await
             .map_err(|e| sink_err("idempotent commit", e))?;
+        match verdict {
+            Verdict::Written | Verdict::AlreadyCommitted => {}
+            Verdict::Ahead => {
+                return Err(faucet_core::watermark_ahead_error(scope, token));
+            }
+        }
         Ok(count)
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn chunk_rows_follow_the_mutations_and_a_cut_fails_it_and_every_later_chunk() {
+        // Mutations cover rows [0], [1,2] (a coalesced key), [3], [4]; chunks of
+        // 2, 1 and 1 mutations.
+        let covers = vec![vec![0], vec![1, 2], vec![3], vec![4]];
+        let chunks = split_covers(covers, &[2, 1, 1]);
+        assert_eq!(chunks, vec![vec![0, 1, 2], vec![3], vec![4]]);
+
+        // Chunk 1 committed; chunk 2 was cut; chunk 3 was never sent. Row 5
+        // had already failed for its own reason and keeps it.
+        let mut outcomes: Vec<faucet_core::RowOutcome> = (0..6).map(|_| Ok(())).collect();
+        outcomes[5] = Err(FaucetError::Sink("bad key".into()));
+        let cause = FaucetError::Sink("commit failed".into());
+        let mut later = chunks[1].clone();
+        later.extend(chunks[2].clone());
+        later.push(5);
+        fail_cut_rows(&mut outcomes, later, &cause);
+        for committed in [0, 1, 2] {
+            assert!(outcomes[committed].is_ok(), "row {committed} committed");
+        }
+        for failed in [3, 4] {
+            assert!(outcomes[failed].is_err(), "row {failed} was cut or unsent");
+        }
+        assert!(
+            matches!(&outcomes[5], Err(FaucetError::Sink(m)) if m == "bad key"),
+            "an earlier failure is kept"
+        );
+    }
     use super::*;
     use faucet_core::{WriteMode, WriteSpec};
     use gcloud_googleapis::spanner::v1::mutation::Operation;

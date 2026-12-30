@@ -8,3 +8,4 @@ crates/conformance/src/tds.rs: (*f as f32).to_le_bytes() -- the test TDS server 
 crates/core/src/file_format/json.rs: match parsed.as_f64() { -- checks whether a parsed literal survives as a double; an unfaithful one stays text
 crates/core/src/profiling/column.rs: if let Some(f) = n.as_f64() -- feeds numeric profile statistics (mean, min, max), not a written value
 crates/core/src/diff.rs: self.canonical_number(n.as_f64(), n.as_i64(), n.as_u64()) -- reached only with a non-zero float_tolerance, which compares numbers as doubles by design; a zero tolerance takes the exact canonical_decimal arm above
+crates/core/src/write_mode.rs: .parse::<f64>() -- builds a coarse grouping key for keys a typed column might treat as equal (7 / 7.0 / 7e0); it only decides whether two keys go to separate statements, and the exact decimal text stays the identity, so no value is rendered or written through a float

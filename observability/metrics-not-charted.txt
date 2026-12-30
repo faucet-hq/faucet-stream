@@ -19,3 +19,25 @@ faucet_serve_history_unparseable_timestamps_total: a stored run-history timestam
 faucet_serve_history_unparseable_values_total: a stored run-history number that did not parse was read; a damaged row named once in the server log, repaired by hand or by the server, nothing to trend
 faucet_serve_claim_unreadable_total: unreadable candidates skipped by the run and shard claim scans
 faucet_serve_callback_attempts_total: callback attempts by settled delivery outcome
+faucet_serve_stale_attempts_total: a rare event (an earlier attempt of a re-claimed run or shard was fenced out by its claim token, #1168); counted for investigation, nothing to trend
+faucet_serve_claims_recovered_total: a committed claim whose response was lost, released by the held-claim reconciler (#1168); alerted on by FaucetServeClaimsRecovered
+faucet_serve_run_start_refused_total: a claimed run or shard that did not start because its start could not be recorded or its claim was lost (#1168); a rare failover event, nothing to trend
+faucet_serve_claim_reload_timeouts_total: a claim whose config reload outlived the claim reload bound and was handed back (#1168); read with faucet_serve_run_reload_retries_total
+faucet_serve_finalize_drain_total: the shutdown drain of held terminal writes (drained or abandoned, #1168); read with faucet_serve_pending_finalize
+faucet_serve_pending_finalize_abandoned_total: terminal writes a shutdown left to failover because the history never took them (#1168); a rare event, ERROR-logged with the run ids
+faucet_serve_sweep_blocked: sharded runs whose record only a newer binary can read (#1168); alerted on by FaucetServeSweepBlocked and shown on /readyz
+faucet_serve_sweep_skipped_total: sharded parents the sweep skipped (undecodable, progress or write error, #1168); read with faucet_serve_sweep_blocked
+faucet_serve_idempotency_in_doubt_total: idempotency claims whose run was never recorded (retry_later, taken_over, claim_lost, #1168); a rare crash-recovery event, nothing to trend
+faucet_sink_unknown_outcome_total: writes whose outcome is unknown after the request was sent (the sink is poisoned and the run fails, #1168); the failed run is the signal, nothing to trend
+faucet_serve_inline_abandoned_total: shutdown exited with a rollback, verify repair or DLQ replay still running because --shutdown-inline-grace-secs expired (#1168); a rare event, ERROR-logged; persisted as a history note for the next start because the exiting process cannot be scraped (see faucet_serve_inline_abandoned_last_unix_seconds)
+faucet_feed_status_reset_deferred_total: a skip, replay or recover moved the cursor but its status reset could not be written; the scheduler resets it on its next tick (#1168); a rare event, WARN-logged
+faucet_serve_trigger_edge_confirm_failures_total: a queue_depth crossing was submitted but its confirmation could not be stored, so the poll failed and re-fires it as a replay (#1168); a rare event; alerted on by FaucetServeTriggerEdgeConfirmFailing
+faucet_serve_trigger_listing_timeouts_total: an object_arrival poll's listing outlived its whole-poll deadline (#1168); a rare store fault, the trigger shows the error; alerted on by FaucetServeTriggerListingTimingOut
+faucet_serve_trigger_listing_capped_total: an object_arrival poll found more new objects than max_objects_per_poll (#1168); per_object drains the rest over later polls, batch fails the poll
+faucet_serve_inline_abandoned_last_unix_seconds: unix time of the last shutdown that abandoned a rollback, verify repair or DLQ replay, read from the history at startup; alerted on by FaucetServeInlineOperationAbandoned (#1168)
+faucet_standalone_schedule_missed_ticks_total: ticks found missed at a standalone `faucet schedule` start (schedule.catch_up, #1168); a rare event, read the startup WARN
+faucet_standalone_schedule_catchup_runs_total: start-up catch-up decisions and ticks taken by a peer process (#1168); nothing to trend
+faucet_standalone_schedule_state_errors_total: failed cursor writes of a standalone schedule (#1168); the run went on, read the WARN
+faucet_standalone_schedule_exhausted: 1 while a standalone schedule idles because max_runs was already reached (#1168); a steady state, not a fault
+faucet_serve_rollbacks_pending: interrupted rollbacks the server remembers (#1168); alerted on by FaucetServeRollbackPending and shown on /readyz and in the console banner
+faucet_serve_rollback_resumes_total: completions of interrupted rollbacks by a clustered server (done|stale|error, #1168); read with faucet_serve_rollbacks_pending

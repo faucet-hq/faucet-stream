@@ -418,6 +418,11 @@ pub fn build_router(
             guard.clone(),
             crate::serve::guard::guard,
         ))
+        // Outermost: a plain-text extractor rejection from any route (the MCP
+        // route included) leaves as the JSON error envelope (#1168, R415).
+        .layer(axum::middleware::from_fn(
+            crate::serve::error::json_rejections,
+        ))
         .with_state(state.clone());
     // Ingest routes authenticate themselves; `--feeds-listen` moves them (#1034).
     #[cfg(feature = "feeds")]
@@ -506,6 +511,18 @@ async fn load_default_base(config: &ServeConfig) -> CliResult<Option<Value>> {
             Ok(Some(base))
         }
     }
+}
+
+/// The digest of the default config document as composed (`extends:`,
+/// `!include`, `profiles:` applied) but not interpolated: its structure (the
+/// sink, state store, transforms) is what a run admitted under it depends on,
+/// and a rotated secret value or an unrelated environment change must not
+/// make replicas disagree. Nothing resolved goes into it, so nothing resolved
+/// is stored (#1168, R300).
+pub(crate) fn default_base_digest(path: &std::path::Path, profile: Option<&str>) -> Option<String> {
+    let text = crate::compose::compose(path, profile).ok()?;
+    let doc: Value = crate::yaml::from_str(&text).ok()?;
+    Some(crate::serve::idempotency::fingerprint(&doc, None))
 }
 
 /// How often the background maintenance task purges expired history.
@@ -682,7 +699,9 @@ pub(crate) async fn heartbeat_member(state: &ServerState) {
         in_flight: state.registry().in_flight() as u32,
         state_format: faucet_core::state_version::STATE_FORMAT,
         pools: cluster.pools().to_vec(),
-        capabilities: crate::serve::history::instance_capabilities(),
+        capabilities: crate::serve::history::instance_capabilities_with(
+            state.default_base_digest().as_deref(),
+        ),
         clock_offset_ms,
     };
     if let Err(e) = state.history().heartbeat_instance(&beat).await {
@@ -916,15 +935,18 @@ async fn lease_upkeep(state: &ServerState) {
         }
         #[cfg(feature = "feeds")]
         state.feeds().lease_tick(state).await;
+        crate::serve::rollback_intents::resume_open(state).await;
     })
     .await;
     crate::serve::runner::retry_pending_finalize(state).await;
 }
 
 /// Cancel every local run and shard whose lease a peer now holds (the row is
-/// live but owned by another instance, or requeued). Returns how many.
+/// live but owned by another instance, or requeued, or claimed again under
+/// another token). Each local execution is judged on its own claim (#1168,
+/// R25). Returns how many.
 async fn cancel_lost_leases(state: &ServerState, bound: Duration) -> usize {
-    let keys = state.registry().live_keys();
+    let keys = state.registry().live_claims();
     if keys.is_empty() {
         return 0;
     }
@@ -940,38 +962,49 @@ async fn cancel_lost_leases(state: &ServerState, bound: Duration) -> usize {
             return 0;
         }
     };
-    for key in &lost {
+    for lease in &lost {
         tracing::error!(
-            key = %key,
+            key = %lease.key,
             "cluster: another instance holds this run's lease; cancelling the local execution"
         );
-        state.registry().cancel(key);
+        state
+            .registry()
+            .cancel_claim(&lease.key, lease.claim.as_ref());
     }
     lost.len()
 }
 
-/// The keys a peer holds, asked one at a time within `bound`.
+/// The executions a peer holds, asked one at a time within `bound`.
 async fn leases_lost_one_by_one(
     state: &ServerState,
-    keys: &[String],
+    keys: &[crate::serve::history::LeaseKey],
     bound: Duration,
-) -> Vec<String> {
+) -> Vec<crate::serve::history::LeaseKey> {
     let deadline = tokio::time::Instant::now() + bound;
     let mut lost = Vec::new();
-    for key in keys {
+    for lease in keys {
+        let key = lease;
         let check = async {
-            match key.split_once("::") {
+            match key.key.split_once("::") {
                 Some((run_id, shard_id)) => {
-                    state.history().shard_lease_lost(run_id, shard_id).await
+                    state
+                        .history()
+                        .shard_lease_lost_claimed(run_id, shard_id, key.claim.as_ref())
+                        .await
                 }
-                None => state.history().lease_lost(key).await,
+                None => {
+                    state
+                        .history()
+                        .lease_lost_claimed(&key.key, key.claim.as_ref())
+                        .await
+                }
             }
         };
         match tokio::time::timeout_at(deadline, check).await {
-            Ok(Ok(true)) => lost.push(key.clone()),
+            Ok(Ok(true)) => lost.push(lease.clone()),
             Ok(Ok(false)) => {}
             Ok(Err(e)) => {
-                tracing::debug!(key = %key, error = %e, "cluster: lease ownership check failed")
+                tracing::debug!(key = %key.key, error = %e, "cluster: lease ownership check failed")
             }
             Err(_) => break,
         }
@@ -1082,8 +1115,26 @@ async fn lease_upkeep_pass(state: ServerState, member_ttl: Duration) {
         })
         .await;
     }
+    // Runs a peer that predates the label marker wrote are indexed here, in
+    // every mode; a history that is down just skips the pass (#1168, R439).
+    with_call_bound(bound, async {
+        match state.history().repair_labels(LABEL_REPAIR_PER_TICK).await {
+            Ok(n) if n > 0 => {
+                tracing::info!(
+                    runs = n,
+                    "run history: indexed the labels of runs a peer wrote"
+                )
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(error = %e, "label repair skipped"),
+        }
+    })
+    .await;
     with_call_bound(bound, clear_settled_forgotten(state)).await;
 }
+
+/// Runs whose labels one lease tick indexes at most.
+const LABEL_REPAIR_PER_TICK: usize = 200;
 
 /// Failover reclaim, the sealed-param purge and the flagged-shard cancel.
 async fn cluster_reclaim(state: &ServerState, cluster: &crate::serve::cluster::ClusterHandle) {
@@ -1550,6 +1601,12 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         #[cfg(feature = "triggers")]
         triggers_handle,
     );
+    if let Some(path) = &config.default_config_path {
+        state.set_default_base_digest(default_base_digest(
+            path,
+            std::env::var("FAUCET_PROFILE").ok().as_deref(),
+        ));
+    }
     // Template versions this server's own files pin are never pruned.
     {
         #[allow(unused_mut)]
@@ -1593,6 +1650,19 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
             instance: instance_id.clone(),
         });
         crate::templates::metrics::describe();
+    }
+    if let Ok(Some(at)) = state
+        .history()
+        .meta_get(crate::serve::metrics::INLINE_ABANDONED_KEY)
+        .await
+        && let Ok(at) = at.parse::<i64>()
+    {
+        crate::serve::metrics::set_inline_abandoned_last(at);
+        tracing::warn!(
+            at,
+            "the last shutdown of this deployment abandoned a rollback, verify repair or DLQ \
+             replay (--shutdown-inline-grace-secs expired); check that destination and bookmark agree"
+        );
     }
     #[cfg(feature = "policy")]
     if let (Some(p), Some(path)) = (policy, &config.policy_path) {
@@ -1883,6 +1953,9 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
     let drain_state = state.clone();
     let drain_shutdown = shutdown.clone();
     let drain_grace = config.shutdown_grace;
+    // The claim loop is aborted at the first signal; its handle stays here so
+    // the shutdown can wait for it to be gone (#1168, R24/R29).
+    let claim_abort = claim.as_ref().map(|handle| handle.abort_handle());
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1892,7 +1965,7 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         tracing::info!("shutdown signal received; draining in-flight runs");
         drain_state.set_draining();
         // Stop pulling NEW work the moment we begin draining.
-        if let Some(claim) = claim {
+        if let Some(claim) = claim_abort {
             claim.abort();
         }
         // Grace for in-flight runs to finish naturally, then cooperatively
@@ -1926,6 +1999,59 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         state.registry().wait_drained(),
     )
     .await;
+    // Rollback, verify-repair and DLQ-replay operations run inside a request
+    // with no cancel signal and must finish their rewind, so wait for them
+    // for their own bounded window (#1168, R407).
+    if state.registry().inline_ops() > 0
+        && tokio::time::timeout(
+            config.shutdown_inline_grace,
+            state.registry().wait_inline_drained(),
+        )
+        .await
+        .is_err()
+    {
+        crate::serve::metrics::record_inline_abandoned();
+        // This process is about to exit and cannot be scraped: leave a durable
+        // note for the next server to report.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            state.history().meta_put(
+                crate::serve::metrics::INLINE_ABANDONED_KEY,
+                &chrono::Utc::now().timestamp().to_string(),
+            ),
+        )
+        .await;
+        tracing::error!(
+            remaining = state.registry().inline_ops(),
+            "shutdown: rollback / verify / replay operation(s) were still running when the \
+             inline grace (--shutdown-inline-grace-secs) expired; a rollback cut off here can \
+             leave the destination undone but the bookmark not rewound"
+        );
+    }
+    // The claim loop was aborted at the first signal, possibly mid-claim: wait
+    // until it is really gone, then write the terminal results still queued
+    // (the leases keep renewing meanwhile, so no peer requeues a run whose
+    // result is about to land) and release any claim that was committed but
+    // never dispatched (#1168, R24, R29).
+    if let Some(claim) = claim {
+        let _ = claim.await;
+    }
+    let abandoned = crate::serve::runner::drain_pending_finalize(
+        &state,
+        crate::serve::runner::finalize_drain(config.shutdown_grace),
+    )
+    .await;
+    if state.cluster().enabled() {
+        let released = crate::serve::cluster::reconcile_held(&state, true).await;
+        if released > 0 || abandoned > 0 {
+            tracing::warn!(
+                released,
+                abandoned,
+                "shutdown: released claims that were never dispatched; terminal writes the \
+                 backend never took were left to failover"
+            );
+        }
+    }
     maintenance.abort();
     log_shipper.abort();
     if let Some(worker) = callback_worker {
@@ -2082,7 +2208,10 @@ mod tests {
             self.single_checks.fetch_add(1, Ordering::SeqCst);
             Ok(run_id.starts_with("taken"))
         }
-        async fn leases_lost(&self, keys: &[String]) -> Result<Vec<String>, HistoryError> {
+        async fn leases_lost(
+            &self,
+            keys: &[crate::serve::history::LeaseKey],
+        ) -> Result<Vec<crate::serve::history::LeaseKey>, HistoryError> {
             self.batched_checks.fetch_add(1, Ordering::SeqCst);
             if self.fail_batch_check.load(Ordering::SeqCst) {
                 return Err(HistoryError::BackendClassified {
@@ -2092,7 +2221,7 @@ mod tests {
             }
             Ok(keys
                 .iter()
-                .filter(|k| k.starts_with("taken"))
+                .filter(|k| k.key.starts_with("taken"))
                 .cloned()
                 .collect())
         }

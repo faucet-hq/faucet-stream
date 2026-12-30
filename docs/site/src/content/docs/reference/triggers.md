@@ -97,6 +97,7 @@ mode: per_object            # per_object (one run per new object) | batch (one r
 start_at: now               # now (only objects after the first startup) | beginning (all objects, incl. existing)
 lookback_secs: 86400        # how far behind the newest fired object a late-listed one still fires (default 24h)
 poll_timeout_secs: null     # optional limit on one whole poll (default: none — see below)
+max_objects_per_poll: null  # most new objects one poll holds (default 10,000 per_object, 1,000,000 batch)
 ```
 
 With `start_at: now` the watcher stores where it starts before it fires
@@ -118,11 +119,29 @@ objects not yet fired are kept in memory. Point the trigger at a landing prefix
 that is cleaned up or archived, and size `poll_interval_secs` to its listing
 cost.
 
-A large prefix may take minutes to list; that is not cut off. Instead each wait
-for the next listing page is bounded by `max(poll_interval_secs, 60)` seconds:
-a store that stops answering fails the poll (the watcher backs off and, after
-three failures in a row, reports unhealthy) rather than freezing it. Set
-`poll_timeout_secs` to also bound the whole poll — listing plus firing.
+A large prefix may take minutes to list; that is not cut off early. Each wait
+for the next listing page is bounded by `max(poll_interval_secs, 60)` seconds,
+and the whole listing by `max(poll_interval_secs, 60, 600)` seconds: a store
+that stops answering, or keeps handing out pages, fails the poll (the watcher
+backs off and, after three failures in a row, reports unhealthy) rather than
+freezing it. A store that hands back a continuation token it already gave
+(a pagination fault) fails the listing at once with the cursor unchanged. Set
+`poll_timeout_secs` to bound the whole poll — listing plus firing — yourself;
+raise it if a prefix legitimately takes longer than ten minutes to list.
+
+One poll holds at most `max_objects_per_poll` new objects in memory. In
+`per_object` mode a larger backlog fires the oldest that many and the following
+polls find the rest, oldest first (counted in
+`faucet_serve_trigger_listing_capped_total`). In `batch` mode one run covers
+every new object, so a batch is never split: a poll that finds more than the
+limit fails with an error naming it, until you raise it or switch to
+`per_object`.
+
+On a cluster, an object fire is keyed by bucket, key, last-modified time **and
+ETag**, and a batch by its newest time and a digest of its members, so two
+rewrites of one object in the same timestamp tick, or two different batches
+with the same newest time, are distinct runs. The new keys apply once every
+live member supports them (during a rolling upgrade the older shape is used).
 
 A key the object-store client cannot read as a path (an empty, `.` or `..`
 segment, or a control character, such as `in//x.csv`) does not stop the

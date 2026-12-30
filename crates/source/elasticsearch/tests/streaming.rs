@@ -90,7 +90,11 @@ impl Respond for PagedResponder {
             json!({
                 "_scroll_id": format!("scroll-{}", idx + 1),
                 "hits": {
-                    "total": {"value": hits.len(), "relation": "eq"},
+                    // The search's total covers the whole result, not this page.
+                    "total": {
+                        "value": self.inner.pages.iter().map(|p| p.docs.len()).sum::<usize>(),
+                        "relation": "eq"
+                    },
                     "hits": hits,
                 }
             })
@@ -442,7 +446,7 @@ async fn substituted_index_values_are_path_encoded() {
     Mock::given(method("POST"))
         .and(path("/logs-a%2Fb%3Fx/_search"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "hits": {"hits": [{"_source": {"ok": true}}]}
+            "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [{"_source": {"ok": true}}]}
         })))
         .expect(1)
         .mount(&server)
@@ -624,7 +628,7 @@ async fn the_initial_search_sorts_by_doc_order() {
     Mock::given(method("POST"))
         .and(path("/idx/_search"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "hits": {"hits": [{"_source": {"id": 1}}]}
+            "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [{"_source": {"id": 1}}]}
         })))
         .mount(&server)
         .await;
@@ -638,6 +642,161 @@ async fn the_initial_search_sorts_by_doc_order() {
     let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
     assert_eq!(
         body,
-        json!({"query": {"term": {"kind": "a"}}, "sort": ["_doc"]})
+        json!({"query": {"term": {"kind": "a"}}, "sort": ["_doc"], "track_total_hits": true})
     );
+}
+
+fn search_reply(scroll_id: Option<&str>, total: Value, docs: usize) -> Value {
+    let mut body = json!({
+        "hits": {
+            "total": total,
+            "hits": (0..docs).map(|i| json!({"_index": "t", "_id": i, "_source": {"i": i}})).collect::<Vec<_>>(),
+        }
+    });
+    if let Some(id) = scroll_id {
+        body["_scroll_id"] = json!(id);
+    }
+    body
+}
+
+async fn search_only(server: &MockServer, reply: Value) {
+    Mock::given(method("POST"))
+        .and(path("/idx/_search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+        .mount(server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/_search/scroll"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"succeeded": true})))
+        .mount(server)
+        .await;
+}
+
+/// R80: a response with hits but no `_scroll_id` is only the whole result when
+/// the exact total says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_without_a_scroll_id_is_complete_only_when_it_reaches_the_total() {
+    let server = MockServer::start().await;
+    search_only(
+        &server,
+        search_reply(None, json!({"value": 5, "relation": "eq"}), 3),
+    )
+    .await;
+    let source =
+        ElasticsearchSource::new(ElasticsearchSourceConfig::new(server.uri(), "idx")).unwrap();
+    let e = source.fetch_all().await.unwrap_err().to_string();
+    assert!(e.contains("3 hit(s)") && e.contains("5 document(s)"), "{e}");
+
+    let server = MockServer::start().await;
+    search_only(
+        &server,
+        search_reply(None, json!({"value": 3, "relation": "eq"}), 3),
+    )
+    .await;
+    let source =
+        ElasticsearchSource::new(ElasticsearchSourceConfig::new(server.uri(), "idx")).unwrap();
+    assert_eq!(source.fetch_all().await.unwrap().len(), 3);
+
+    // A valid empty result ends cleanly.
+    let server = MockServer::start().await;
+    search_only(
+        &server,
+        search_reply(None, json!({"value": 0, "relation": "eq"}), 0),
+    )
+    .await;
+    let source =
+        ElasticsearchSource::new(ElasticsearchSourceConfig::new(server.uri(), "idx")).unwrap();
+    assert!(source.fetch_all().await.unwrap().is_empty());
+}
+
+/// R80: a scroll that ends short of the exact total fails; a `gte` total is a
+/// lower bound and is not reconciled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drained_scroll_is_reconciled_with_the_exact_total() {
+    for (relation, ok) in [("eq", false), ("gte", true)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/idx/_search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_reply(
+                Some("s1"),
+                json!({"value": 4, "relation": relation}),
+                2,
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/_search/scroll"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(search_reply(
+                Some("s1"),
+                json!(4),
+                0,
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/_search/scroll"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"succeeded": true})))
+            .mount(&server)
+            .await;
+        let source =
+            ElasticsearchSource::new(ElasticsearchSourceConfig::new(server.uri(), "idx")).unwrap();
+        let got = source.fetch_all().await;
+        assert_eq!(got.is_ok(), ok, "{relation}: {got:?}");
+        if !ok {
+            let e = got.unwrap_err().to_string();
+            assert!(
+                e.contains("ended after 2") && e.contains("counted 4"),
+                "{e}"
+            );
+        }
+    }
+}
+
+/// R322: a rejected scroll page still leaves the guard holding the newest
+/// scroll id, so the context that page rotated to is the one cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_page_still_clears_the_newest_scroll_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/idx/_search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(search_reply(
+            Some("s1"),
+            json!({"value": 4, "relation": "eq"}),
+            2,
+        )))
+        .mount(&server)
+        .await;
+    let mut rejected = search_reply(Some("s2"), json!(4), 0);
+    rejected["timed_out"] = json!(true);
+    Mock::given(method("POST"))
+        .and(path("/_search/scroll"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rejected))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/_search/scroll"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"succeeded": true})))
+        .mount(&server)
+        .await;
+    let source =
+        ElasticsearchSource::new(ElasticsearchSourceConfig::new(server.uri(), "idx")).unwrap();
+    assert!(source.fetch_all().await.is_err());
+    // The clear-scroll is a detached task.
+    for _ in 0..50 {
+        let deletes: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .collect();
+        if let Some(d) = deletes.first() {
+            let body: Value = serde_json::from_slice(&d.body).unwrap();
+            assert_eq!(body["scroll_id"], json!("s2"));
+            return;
+        }
+        #[allow(clippy::disallowed_methods)] // polls for a detached cleanup task
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the scroll context was never cleared");
 }

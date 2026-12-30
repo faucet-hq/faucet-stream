@@ -1012,6 +1012,7 @@ async fn verify_and_rollback_commands_over_a_config_file() {
         run,
         row: None,
         list,
+        resume: false,
         dry_run,
         force: false,
         json,
@@ -2023,9 +2024,13 @@ async fn a_pending_undo_that_finds_nothing_finishes_the_rewind() {
     );
 }
 
-/// A failed sink undo keeps the fence while the destination still holds the run.
+/// A failed sink undo that provably left the destination as it was (the dry
+/// runs before and after count the same, here because the delete is one
+/// transaction) does not fence the scope: it is retried like any rollback. A
+/// partly applied or committed undo keeps its fence (unit tests in
+/// `rollback::tests`).
 #[tokio::test]
-async fn a_failed_undo_attempt_blocks_runs_until_it_is_retried() {
+async fn a_failed_undo_that_changed_nothing_does_not_fence_the_scope() {
     let d = fresh().await;
     exec(&d.dst, "DROP TABLE dst").await;
     exec(
@@ -2062,13 +2067,9 @@ async fn a_failed_undo_attempt_blocks_runs_until_it_is_retried() {
         .unwrap()
         .remove(0);
     assert!(
-        marker.undo.is_some_and(|progress| !progress.applied),
-        "{marker:?}"
+        marker.undo.is_none(),
+        "an untouched destination leaves no pending undo: {marker:?}"
     );
-    let refused = run_expanded(expand(&cfg).unwrap(), opts("mirror", &cfg))
-        .await
-        .unwrap();
-    assert!(refused.had_failures(), "{refused:?}");
     assert_eq!(rows(&d.dst).await.len(), 4);
 
     exec(&d.dst, "DROP TRIGGER hold").await;
@@ -2320,4 +2321,317 @@ async fn grouped_overwrite_settles_the_bookmark_only_after_publishing() {
             .unwrap()
             .is_none()
     );
+}
+
+// ───────── interrupted rollbacks: tombstones and completion (#1168 O3) ─────────
+
+/// The sink of the config's first row, built as a rollback builds it.
+async fn undo_sink(cfg: &PipelineConfig) -> Box<dyn faucet_core::Sink> {
+    let node = expand(cfg).unwrap().remove(0);
+    let mut sink_cfg = node.sink.config.clone();
+    sink_cfg.as_object_mut().unwrap().remove("rollback");
+    faucet_cli::registry::build_sink(&node.sink.kind, sink_cfg, &Default::default())
+        .await
+        .unwrap()
+}
+
+fn undo_options(
+    marker: &faucet_cli::rollback::RunMarker,
+) -> faucet_core::rollback::RollbackOptions {
+    faucet_core::rollback::RollbackOptions {
+        run_id_column: marker.run_id_column.clone(),
+        mode: marker.mode,
+        force: false,
+        dry_run: false,
+        later_runs: false,
+    }
+}
+
+const TOMBSTONES: &str =
+    "SELECT count(*) FROM _faucet_run_journal WHERE table_name = '__faucet_tombstone__'";
+
+/// Mark the run's stored marker as a rollback requested by `alice` that
+/// committed its undo and died before the state rewind.
+async fn interrupt(d: &Dbs, marker: &faucet_cli::rollback::RunMarker, keep_digest: bool) {
+    use faucet_core::StateStore;
+    let store = faucet_core::FileStateStore::new(&d.state);
+    let key = faucet_cli::rollback::state::marker_key(&marker.state_key, &marker.run_id);
+    let mut stored = store.get(&key).await.unwrap().unwrap();
+    stored["undo"] = serde_json::json!({"rewind": true, "applied": false});
+    stored["undo_request"] = serde_json::json!({
+        "requested_by": "alice", "requested_at": chrono::Utc::now(), "force": false, "attempt": 1
+    });
+    if !keep_digest {
+        stored.as_object_mut().unwrap().remove("sink_digest");
+    }
+    store.put(&key, &stored).await.unwrap();
+}
+
+/// A committed undo leaves a tombstone: repeating it answers from it, applied,
+/// with the first undo's counts, and changes nothing. `forget_run` removes it.
+#[tokio::test]
+async fn a_committed_undo_answers_a_repeat_from_its_tombstone() {
+    let d = fresh().await;
+    exec(
+        &d.dst,
+        "INSERT INTO dst VALUES (1, 'old-one', 'r0'), (2, 'old-two', 'r0')",
+    )
+    .await;
+    let cfg = load(&config_yaml(
+        &d.src,
+        &d.dst,
+        &d.state,
+        "upsert",
+        "rollback: {}",
+    ));
+    let summary = run(&cfg).await;
+    let run_id = summary.invocations[0].run_id.clone().unwrap();
+    let marker = faucet_cli::rollback::list(&cfg, "mirror", None)
+        .await
+        .unwrap()
+        .remove(0);
+    let sink = undo_sink(&cfg).await;
+    let opts = undo_options(&marker);
+
+    let first = sink.rollback_run(&run_id, &opts).await.unwrap();
+    assert!(
+        first.applied && (first.deleted, first.restored) == (2, 2),
+        "{first:?}"
+    );
+    assert_eq!(count(&d.dst, TOMBSTONES).await, 1);
+    let after_one = rows(&d.dst).await;
+    assert_eq!(
+        after_one,
+        vec![(1, "old-one".into()), (2, "old-two".into())]
+    );
+
+    // The journal rows went with the undo; the repeat does not read "no journal
+    // rows" any more, it reads the tombstone.
+    let again = sink.rollback_run(&run_id, &opts).await.unwrap();
+    assert!(again.applied, "{again:?}");
+    assert_eq!(
+        again.note.as_deref(),
+        Some(faucet_core::rollback::ALREADY_UNDONE_NOTE)
+    );
+    assert_eq!((again.deleted, again.restored), (2, 2));
+    let mut dry = opts.clone();
+    dry.dry_run = true;
+    assert_eq!(
+        sink.rollback_run(&run_id, &dry)
+            .await
+            .unwrap()
+            .note
+            .as_deref(),
+        Some(faucet_core::rollback::ALREADY_UNDONE_NOTE)
+    );
+    assert_eq!(rows(&d.dst).await, after_one, "a repeat changed rows");
+
+    // A tombstone for another run, and for another run's journal, is not this
+    // run's: it still finds nothing of its own.
+    sink.forget_run(&run_id).await.unwrap();
+    assert_eq!(count(&d.dst, TOMBSTONES).await, 0);
+}
+
+/// An overwrite undo drops the kept previous table, so a repeat used to fail
+/// with "no previous copy"; the tombstone answers it instead.
+#[tokio::test]
+async fn an_overwrite_undo_repeats_without_its_previous_table() {
+    let d = fresh().await;
+    let cfg = load(&config_yaml(
+        &d.src,
+        &d.dst,
+        &d.state,
+        "overwrite",
+        "rollback: {}",
+    ));
+    exec(&d.dst, "INSERT INTO dst VALUES (9, 'nine', 'r0')").await;
+    let summary = run(&cfg).await;
+    assert!(!summary.had_failures(), "{summary:?}");
+    let run_id = summary.invocations[0].run_id.clone().unwrap();
+    let marker = faucet_cli::rollback::list(&cfg, "mirror", None)
+        .await
+        .unwrap()
+        .remove(0);
+    let sink = undo_sink(&cfg).await;
+    let first = sink
+        .rollback_run(&run_id, &undo_options(&marker))
+        .await
+        .unwrap();
+    assert!(first.applied && first.note.is_none(), "{first:?}");
+    assert_eq!(rows(&d.dst).await, vec![(9, "nine".into())]);
+    assert_eq!(
+        count(
+            &d.dst,
+            "SELECT count(*) FROM sqlite_master WHERE name = 'dst__faucet_prev'"
+        )
+        .await,
+        0
+    );
+    let again = sink
+        .rollback_run(&run_id, &undo_options(&marker))
+        .await
+        .expect("a repeat is not an error");
+    assert!(again.applied, "{again:?}");
+    assert_eq!(
+        again.note.as_deref(),
+        Some(faucet_core::rollback::ALREADY_UNDONE_NOTE)
+    );
+    assert_eq!(rows(&d.dst).await, vec![(9, "nine".into())]);
+}
+
+/// The run itself finishes an interrupted rollback before it reads its
+/// bookmark: the state is rewound, the marker and tombstone go, and the run
+/// then loads what was undone.
+#[tokio::test]
+async fn a_run_finishes_an_interrupted_undo_before_it_starts() {
+    let d = fresh().await;
+    let cfg = load(&config_yaml(
+        &d.src,
+        &d.dst,
+        &d.state,
+        "upsert",
+        "rollback: {}",
+    ));
+    let first = run(&cfg).await;
+    let run_id = first.invocations[0].run_id.clone().unwrap();
+    assert_eq!(rows(&d.dst).await.len(), 4);
+    let marker = faucet_cli::rollback::list(&cfg, "mirror", None)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(
+        marker.sink_digest.is_some(),
+        "the executor records the digest"
+    );
+    let sink = undo_sink(&cfg).await;
+    sink.rollback_run(&run_id, &undo_options(&marker))
+        .await
+        .unwrap();
+    assert_eq!(rows(&d.dst).await.len(), 0, "the undo committed");
+    interrupt(&d, &marker, true).await;
+
+    let second = run(&cfg).await;
+    assert!(!second.had_failures(), "{second:?}");
+    assert_eq!(
+        rows(&d.dst).await.len(),
+        4,
+        "the run loaded the undone rows again"
+    );
+    let listed = faucet_cli::rollback::list(&cfg, "mirror", None)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1, "only the new run is undoable now");
+    assert_ne!(listed[0].run_id, run_id);
+    assert!(listed[0].undo.is_none());
+    assert_eq!(
+        count(&d.dst, TOMBSTONES).await,
+        0,
+        "the intent's tombstone is gone"
+    );
+}
+
+/// A marker without the digest (an older release's) is never completed by a
+/// run: the run is refused with the usual message, and `--resume` finishes it.
+#[tokio::test]
+async fn a_marker_without_a_digest_waits_for_an_explicit_resume() {
+    let d = fresh().await;
+    let cfg = load(&config_yaml(
+        &d.src,
+        &d.dst,
+        &d.state,
+        "upsert",
+        "rollback: {}",
+    ));
+    let first = run(&cfg).await;
+    let run_id = first.invocations[0].run_id.clone().unwrap();
+    let marker = faucet_cli::rollback::list(&cfg, "mirror", None)
+        .await
+        .unwrap()
+        .remove(0);
+    let sink = undo_sink(&cfg).await;
+    sink.rollback_run(&run_id, &undo_options(&marker))
+        .await
+        .unwrap();
+    interrupt(&d, &marker, false).await;
+
+    let refused = run(&cfg).await;
+    assert!(refused.had_failures());
+    let error = refused.invocations[0].error.clone().unwrap();
+    assert!(error.contains("interrupted undo"), "{error}");
+    assert_eq!(rows(&d.dst).await.len(), 0, "the refused run wrote nothing");
+
+    let reports = faucet_cli::rollback::resume_all(&cfg, "mirror", None, &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0].outcome.applied && reports[0].bookmark_rewound,
+        "{:?}",
+        reports[0]
+    );
+    assert!(
+        faucet_cli::rollback::resume_all(&cfg, "mirror", None, &Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let after = run(&cfg).await;
+    assert!(!after.had_failures(), "{after:?}");
+    assert_eq!(rows(&d.dst).await.len(), 4);
+}
+
+/// `--list` says which interrupted rollbacks a run finishes and which need a
+/// person.
+#[tokio::test]
+async fn the_list_marks_an_interrupted_rollback() {
+    let d = fresh().await;
+    let cfg = load(&config_yaml(
+        &d.src,
+        &d.dst,
+        &d.state,
+        "upsert",
+        "rollback: {}",
+    ));
+    run(&cfg).await;
+    let marker = faucet_cli::rollback::list(&cfg, "mirror", None)
+        .await
+        .unwrap()
+        .remove(0);
+    interrupt(&d, &marker, true).await;
+    let with = faucet_cli::rollback::list(&cfg, "mirror", None)
+        .await
+        .unwrap();
+    let text = faucet_cli::commands::rollback::render_list(&with);
+    assert!(text.contains("the next run finishes it"), "{text}");
+    interrupt(&d, &marker, false).await;
+    let without = faucet_cli::rollback::list(&cfg, "mirror", None)
+        .await
+        .unwrap();
+    let text = faucet_cli::commands::rollback::render_list(&without);
+    assert!(text.contains("needs manual resume"), "{text}");
+}
+
+/// `faucet rollback --list` / `--resume` through the command layer.
+#[tokio::test]
+async fn rollback_command_lists_and_resumes() {
+    use clap::Parser;
+    let d = fresh().await;
+    let yaml = config_yaml(&d.src, &d.dst, &d.state, "upsert", "rollback: {}");
+    let cfg = load(&yaml);
+    let summary = run(&cfg).await;
+    assert!(!summary.had_failures(), "{summary:?}");
+    let path = d._dir.path().join("mirror.yaml");
+    std::fs::write(&path, yaml).unwrap();
+    let p = path.to_str().unwrap();
+    for extra in [
+        vec!["--list"],
+        vec!["--list", "--json"],
+        vec!["--resume"],
+        vec!["--resume", "--json"],
+    ] {
+        let mut argv = vec!["rollback", p, "--no-env-file"];
+        argv.extend(extra);
+        let args = faucet_cli::cli::RollbackArgs::try_parse_from(argv).unwrap();
+        faucet_cli::commands::rollback::run(args).await.unwrap();
+    }
 }

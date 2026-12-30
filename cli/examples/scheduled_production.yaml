@@ -19,6 +19,10 @@ schedule:
   cron: "*/15 * * * *"
   timezone: UTC
   overlap_policy: skip
+  # Run the latest tick that fell due while the process was down, once, and
+  # count max_runs across restarts. The cursor lives in `pipeline.state`
+  # below (a durable store); a claimed tick runs at most once.
+  catch_up: true
   on_failure: continue
   max_consecutive_failures: 5
   run_timeout_secs: 840

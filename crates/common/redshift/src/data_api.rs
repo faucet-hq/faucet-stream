@@ -102,6 +102,9 @@ pub struct ResultPage {
     pub rows: Vec<Vec<Field>>,
     /// The token of the next page, `None` on the last one.
     pub next_token: Option<String>,
+    /// Rows in the whole result (`TotalNumRows`), when the service reports a
+    /// positive count (an omitted total reads as 0 and is treated as absent).
+    pub total_rows: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -290,7 +293,16 @@ impl DataApiClient {
             Effect::Write => calls.call_once("submit", submit()).await?,
             Effect::Read => calls.call("submit", submit).await?,
         };
-        match Box::pin(self.wait(calls, client, &id)).await {
+        // If the caller drops this future while it waits (a cancelled run drops
+        // the stream), the statement is cancelled on a spawned task rather than
+        // left running; every return below disarms it first.
+        let mut guard = {
+            let (c, i) = (client.clone(), id.clone());
+            faucet_core::io::AbandonGuard::new(move || cancel_detached(c, i))
+        };
+        let waited = Box::pin(self.wait(calls, client, &id)).await;
+        guard.disarm();
+        match waited {
             Ok(done) => Ok(done),
             Err(Waited::Finished(e)) => Err(e),
             // The statement may still run: ask the service to cancel it.
@@ -411,6 +423,10 @@ impl DataApiClient {
                 .next_token()
                 .filter(|t| !t.is_empty())
                 .map(str::to_string),
+            // The SDK reports `TotalNumRows` as a plain i64 that reads 0 when the
+            // service omitted it, so only a positive value is evidence; a real
+            // empty result needs no reconciliation.
+            total_rows: Some(out.total_num_rows()).filter(|n| *n > 0),
         })
     }
 

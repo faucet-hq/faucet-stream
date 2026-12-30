@@ -151,10 +151,10 @@ pub(crate) async fn run_segment(
     tx: tokio::sync::mpsc::Sender<ScanEvent>,
 ) {
     run_segment_in(
-        CallContext::new(),
-        client,
-        config,
-        exprs,
+        &CallContext::new(),
+        &client,
+        &config,
+        &exprs,
         segment,
         total,
         cursor,
@@ -167,10 +167,10 @@ pub(crate) async fn run_segment(
 /// Each request is a `scan` / `query` call through `calls` (#880).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_segment_in(
-    calls: CallContext,
-    client: Client,
-    config: DynamoDbSourceConfig,
-    exprs: Expressions,
+    calls: &CallContext,
+    client: &Client,
+    config: &DynamoDbSourceConfig,
+    exprs: &Expressions,
     segment: u32,
     total: u32,
     cursor: Option<SegmentCursor>,
@@ -189,11 +189,11 @@ pub(crate) async fn run_segment_in(
         let page = config
             .retry
             .run_in(
-                &calls,
+                calls,
                 config.mode.as_str(),
                 &what,
                 FaucetError::Source,
-                || fetch_page(&client, &config, &exprs, segment, total, start.clone()),
+                || fetch_page(client, config, exprs, segment, total, start.clone()),
             )
             .await;
         let page = match page {

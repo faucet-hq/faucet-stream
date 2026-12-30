@@ -22,6 +22,48 @@ fn presence_alias(i: usize) -> String {
     format!("`__faucet_has_{i}`")
 }
 
+/// The reserved record field carrying, per upsert row, the indices (in the
+/// target's column order) of the non-key columns the record holds a key for,
+/// explicit nulls included. Computed in Rust from the canonical record, so
+/// "absent" versus "set to null" does not depend on how BigQuery renders an
+/// explicit JSON null from `JSON_QUERY`.
+pub(crate) const PRESENCE_FIELD: &str = "__faucet_p";
+
+/// `records` with [`PRESENCE_FIELD`] added to every object. A target column
+/// with that name is refused.
+pub(crate) fn with_presence(
+    columns: &[FieldSpec],
+    key: &[String],
+    records: &[serde_json::Value],
+) -> Result<Vec<serde_json::Value>, faucet_core::FaucetError> {
+    if columns.iter().any(|f| f.name == PRESENCE_FIELD) {
+        return Err(faucet_core::FaucetError::Sink(format!(
+            "BigQuery upsert: the target has a column named `{PRESENCE_FIELD}`, which the sink \
+             reserves for its own payload"
+        )));
+    }
+    Ok(records
+        .iter()
+        .map(|r| match r.as_object() {
+            Some(obj) => {
+                let present: Vec<serde_json::Value> = columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| !key.iter().any(|k| k == &f.name) && obj.contains_key(&f.name))
+                    .map(|(i, _)| serde_json::Value::from(i))
+                    .collect();
+                let mut o = obj.clone();
+                o.insert(
+                    PRESENCE_FIELD.to_string(),
+                    serde_json::Value::Array(present),
+                );
+                serde_json::Value::Object(o)
+            }
+            None => r.clone(),
+        })
+        .collect())
+}
+
 /// The MERGE source: the typed columns plus, for every non-key column, whether
 /// the record carries that key at all. `JSON_QUERY` returns SQL `NULL` only for
 /// a missing key (an explicit JSON `null` comes back as the text `null`), so
@@ -43,9 +85,10 @@ fn build_merge_source(columns: &[FieldSpec], key: &[String], payload_param: &str
             continue;
         }
         let path = format!("${}", json_path_segment(&f.name));
+        let _ = path;
         exprs.push(format!(
-            "JSON_QUERY(r, {}) IS NOT NULL AS {}",
-            sql_str(&path),
+            "CAST({i} AS STRING) IN UNNEST(JSON_VALUE_ARRAY(r, {})) AS {}",
+            sql_str(&format!("${}", json_path_segment(PRESENCE_FIELD))),
             presence_alias(i)
         ));
     }
@@ -60,6 +103,7 @@ fn build_merge_source(columns: &[FieldSpec], key: &[String], payload_param: &str
 /// A matched row keeps its current value for every column the record does not
 /// carry: assigning every table column nulled enrichment columns, columns a
 /// transform dropped, and anything a partial (CDC) image left out (SQL-11).
+#[cfg(test)]
 pub(crate) fn build_merge_upsert(
     columns: &[FieldSpec],
     key: &[String],
@@ -67,7 +111,19 @@ pub(crate) fn build_merge_upsert(
     dataset: &str,
     table: &str,
 ) -> String {
-    let src = build_merge_source(columns, key, "@payload");
+    build_merge_upsert_with(columns, key, project, dataset, table, "@payload")
+}
+
+/// [`build_merge_upsert`] over the page parameter `payload_param`.
+pub(crate) fn build_merge_upsert_with(
+    columns: &[FieldSpec],
+    key: &[String],
+    project: &str,
+    dataset: &str,
+    table: &str,
+    payload_param: &str,
+) -> String {
+    let src = build_merge_source(columns, key, payload_param);
     let on = key
         .iter()
         .map(|k| format!("T.{q} = S.{q}", q = quote_ident(k)))
@@ -109,12 +165,25 @@ pub(crate) fn build_merge_upsert(
 /// Keyed `DELETE` via a semi-join over the `@deletes` payload (an array of
 /// `{key_col: value, …}` objects). Key columns are typed via `column_expr` so
 /// an INT64 key compares as INT64, not STRING.
+#[cfg(test)]
 pub(crate) fn build_delete_by_keys(
     columns: &[FieldSpec],
     key: &[String],
     project: &str,
     dataset: &str,
     table: &str,
+) -> String {
+    build_delete_by_keys_with(columns, key, project, dataset, table, "@deletes")
+}
+
+/// [`build_delete_by_keys`] over the keys parameter `deletes_param`.
+pub(crate) fn build_delete_by_keys_with(
+    columns: &[FieldSpec],
+    key: &[String],
+    project: &str,
+    dataset: &str,
+    table: &str,
+    deletes_param: &str,
 ) -> String {
     let preds = key
         .iter()
@@ -131,7 +200,7 @@ pub(crate) fn build_delete_by_keys(
         .collect::<Vec<_>>()
         .join(" AND ");
     format!(
-        "DELETE FROM {t} T WHERE EXISTS (SELECT 1 FROM UNNEST(JSON_QUERY_ARRAY(@deletes)) AS d WHERE {preds})",
+        "DELETE FROM {t} T WHERE EXISTS (SELECT 1 FROM UNNEST(JSON_QUERY_ARRAY({deletes_param})) AS d WHERE {preds})",
         t = table_ref(project, dataset, table),
     )
 }
@@ -144,6 +213,7 @@ fn wrap_transaction(stmts: &[String]) -> String {
 }
 
 /// `BEGIN; [MERGE upsert]; [DELETE]; COMMIT;` — the at-least-once upsert/delete path.
+#[cfg(test)]
 pub(crate) fn build_upsert_transaction_sql(
     columns: &[FieldSpec],
     key: &[String],
@@ -165,6 +235,7 @@ pub(crate) fn build_upsert_transaction_sql(
 
 /// As [`build_upsert_transaction_sql`] but with the watermark `MERGE` appended
 /// inside the same transaction — the exactly-once + upsert composition.
+#[cfg(test)]
 pub(crate) fn build_upsert_idempotent_sql(
     columns: &[FieldSpec],
     key: &[String],
@@ -182,6 +253,62 @@ pub(crate) fn build_upsert_idempotent_sql(
         stmts.push(build_delete_by_keys(columns, key, project, dataset, table));
     }
     stmts.push(build_merge_token(project, dataset));
+    wrap_transaction(&stmts)
+}
+
+/// The parameter names of run `i` of a page: the first run keeps `payload` /
+/// `deletes`, later runs `payload_<i>` / `deletes_<i>`.
+pub(crate) fn run_param_names(i: usize) -> (String, String) {
+    if i == 0 {
+        ("payload".into(), "deletes".into())
+    } else {
+        (format!("payload_{i}"), format!("deletes_{i}"))
+    }
+}
+
+/// One transaction for a whole page: each run's `[MERGE] [DELETE]` in page
+/// order, and — for exactly-once — the watermark guard first and the token
+/// `MERGE` last, so rows and token commit together however many runs the page
+/// needed. `runs` holds `(has_upserts, has_deletes)` per run.
+pub(crate) fn build_upsert_runs_sql(
+    columns: &[FieldSpec],
+    key: &[String],
+    runs: &[(bool, bool)],
+    exactly_once: bool,
+    project: &str,
+    dataset: &str,
+    table: &str,
+) -> String {
+    let mut stmts = Vec::new();
+    if exactly_once {
+        stmts.push(build_watermark_guard(project, dataset));
+    }
+    for (i, (has_upserts, has_deletes)) in runs.iter().enumerate() {
+        let (payload, deletes) = run_param_names(i);
+        if *has_upserts {
+            stmts.push(build_merge_upsert_with(
+                columns,
+                key,
+                project,
+                dataset,
+                table,
+                &format!("@{payload}"),
+            ));
+        }
+        if *has_deletes {
+            stmts.push(build_delete_by_keys_with(
+                columns,
+                key,
+                project,
+                dataset,
+                table,
+                &format!("@{deletes}"),
+            ));
+        }
+    }
+    if exactly_once {
+        stmts.push(build_merge_token(project, dataset));
+    }
     wrap_transaction(&stmts)
 }
 
@@ -331,6 +458,41 @@ mod tests {
     use super::*;
     use crate::idempotent::{BqType, FieldSpec};
 
+    #[test]
+    fn a_multi_run_page_is_one_transaction_with_the_token_last() {
+        let cols = vec![scalar("id", BqType::Int64), scalar("v", BqType::String)];
+        let key = vec!["id".to_string()];
+        let sql = build_upsert_runs_sql(
+            &cols,
+            &key,
+            &[(false, true), (true, false)],
+            true,
+            "p",
+            "d",
+            "t",
+        );
+        assert_eq!(sql.matches("BEGIN TRANSACTION").count(), 1, "{sql}");
+        assert_eq!(sql.matches("COMMIT TRANSACTION").count(), 1, "{sql}");
+        let delete = sql.find("DELETE FROM").unwrap();
+        let merge = sql
+            .find("MERGE INTO `p.d.t`")
+            .or_else(|| sql.find("MERGE INTO"))
+            .unwrap();
+        assert!(delete < merge, "run order is page order: {sql}");
+        assert!(
+            sql.contains("@deletes") && sql.contains("@payload_1"),
+            "{sql}"
+        );
+        let token = sql.find("MERGE `p.d._faucet_commit_token`").unwrap();
+        assert!(
+            token > merge,
+            "the watermark MERGE is the last statement: {sql}"
+        );
+        // one run keeps the original parameter names
+        let one = build_upsert_runs_sql(&cols, &key, &[(true, true)], false, "p", "d", "t");
+        assert!(one.contains("@payload") && !one.contains("payload_1"));
+    }
+
     fn scalar(name: &str, ty: BqType) -> FieldSpec {
         FieldSpec {
             name: name.into(),
@@ -349,7 +511,7 @@ mod tests {
         let sql = build_merge_source(&id_name_cols(), &["id".into()], "@payload");
         assert_eq!(
             sql,
-            "SELECT CAST(JSON_VALUE(r, '$.id') AS INT64) AS `id`, JSON_VALUE(r, '$.name') AS `name`, JSON_QUERY(r, '$.name') IS NOT NULL AS `__faucet_has_1` FROM UNNEST(JSON_QUERY_ARRAY(@payload)) AS r"
+            "SELECT CAST(JSON_VALUE(r, '$.id') AS INT64) AS `id`, JSON_VALUE(r, '$.name') AS `name`, CAST(1 AS STRING) IN UNNEST(JSON_VALUE_ARRAY(r, '$.__faucet_p')) AS `__faucet_has_1` FROM UNNEST(JSON_QUERY_ARRAY(@payload)) AS r"
         );
     }
 
@@ -361,7 +523,7 @@ mod tests {
         ];
         let sql = build_merge_source(&cols, &["id".into()], "@payload");
         assert!(
-            sql.contains(r"JSON_QUERY(r, '$[\'order-id\']') IS NOT NULL AS `__faucet_has_1`"),
+            sql.contains(r"CAST(1 AS STRING) IN UNNEST(JSON_VALUE_ARRAY(r, '$.__faucet_p')) AS `__faucet_has_1`"),
             "{sql}"
         );
         assert!(!sql.contains("'$['order-id']'"), "{sql}");
@@ -372,7 +534,7 @@ mod tests {
         let sql = build_merge_upsert(&id_name_cols(), &["id".into()], "p", "d", "t");
         assert_eq!(
             sql,
-            "MERGE INTO `p.d.t` T USING (SELECT CAST(JSON_VALUE(r, '$.id') AS INT64) AS `id`, JSON_VALUE(r, '$.name') AS `name`, JSON_QUERY(r, '$.name') IS NOT NULL AS `__faucet_has_1` FROM UNNEST(JSON_QUERY_ARRAY(@payload)) AS r) S ON T.`id` = S.`id` WHEN MATCHED THEN UPDATE SET `name` = IF(S.`__faucet_has_1`, S.`name`, T.`name`) WHEN NOT MATCHED THEN INSERT (`id`, `name`) VALUES (S.`id`, S.`name`)"
+            "MERGE INTO `p.d.t` T USING (SELECT CAST(JSON_VALUE(r, '$.id') AS INT64) AS `id`, JSON_VALUE(r, '$.name') AS `name`, CAST(1 AS STRING) IN UNNEST(JSON_VALUE_ARRAY(r, '$.__faucet_p')) AS `__faucet_has_1` FROM UNNEST(JSON_QUERY_ARRAY(@payload)) AS r) S ON T.`id` = S.`id` WHEN MATCHED THEN UPDATE SET `name` = IF(S.`__faucet_has_1`, S.`name`, T.`name`) WHEN NOT MATCHED THEN INSERT (`id`, `name`) VALUES (S.`id`, S.`name`)"
         );
     }
 
@@ -678,5 +840,47 @@ mod tests {
         assert!(msg.contains("500000 key(s)"), "{msg}");
         assert!(msg.contains("Nothing was deleted"), "{msg}");
         assert!(msg.contains("complete_for"), "{msg}");
+    }
+
+    /// R491: presence is computed in Rust from the canonical record, explicit
+    /// nulls included, and a column named like the reserved field is refused.
+    #[test]
+    fn presence_lists_the_non_key_columns_a_record_holds() {
+        let col = |n: &str| FieldSpec {
+            name: n.into(),
+            ty: BqType::String,
+            repeated: false,
+            fields: vec![],
+        };
+        let columns = vec![col("id"), col("name"), col("note")];
+        let out = with_presence(
+            &columns,
+            &["id".to_string()],
+            &[
+                serde_json::json!({"id": 1, "name": null}),
+                serde_json::json!({"id": 2, "note": "x"}),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out[0]["__faucet_p"],
+            serde_json::json!([1]),
+            "explicit null counts as present"
+        );
+        assert_eq!(out[1]["__faucet_p"], serde_json::json!([2]));
+        let reserved = vec![col("id"), col("__faucet_p")];
+        assert!(with_presence(&reserved, &["id".to_string()], &[]).is_err());
+    }
+
+    #[test]
+    fn presence_leaves_a_non_object_record_as_it_is() {
+        let columns = vec![FieldSpec {
+            name: "id".into(),
+            ty: BqType::String,
+            repeated: false,
+            fields: vec![],
+        }];
+        let out = with_presence(&columns, &["id".to_string()], &[serde_json::json!(5)]).unwrap();
+        assert_eq!(out, vec![serde_json::json!(5)]);
     }
 }

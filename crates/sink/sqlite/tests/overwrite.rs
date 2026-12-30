@@ -77,6 +77,7 @@ async fn table_exists(url: &str, table: &str) -> bool {
 
 fn overwrite_config(url: &str, mapping: SqliteColumnMapping) -> SqliteSinkConfig {
     SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         database_url: url.to_string(),
         table_name: "users".to_string(),
         column_mapping: mapping,
@@ -478,4 +479,51 @@ async fn a_dropped_staging_is_not_recreated_from_a_page() {
     );
     assert!(!table_exists(&url, &format!("users__faucet_ovw_{token}")).await);
     assert_eq!(names(&url, "users").await, ["old"]);
+}
+
+#[tokio::test]
+async fn a_foreign_key_added_after_staging_refuses_the_swap() {
+    // R57: staging checks referencing tables once; the swap must recheck under
+    // its write lock or the DELETE cascades into a child created in between.
+    use faucet_core::Sink;
+    let dir = tempfile::TempDir::new().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("t.db").display());
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY, v TEXT)",
+        "INSERT INTO parent VALUES (1, 'old')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let mut c = faucet_sink_sqlite::SqliteSinkConfig::new(&url, "parent")
+        .column_mapping(faucet_sink_sqlite::SqliteColumnMapping::AutoMap);
+    c.write.write_mode = faucet_core::WriteMode::Overwrite;
+    let sink = faucet_sink_sqlite::SqliteSink::new(c).await.unwrap();
+    sink.begin_overwrite().await.unwrap();
+    sink.write_batch(&[serde_json::json!({"id": 2, "v": "new"})])
+        .await
+        .unwrap();
+    for sql in [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE CASCADE)",
+        "INSERT INTO child VALUES (1)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let err = sink.commit_overwrite().await.unwrap_err().to_string();
+    assert!(err.contains("child"), "{err}");
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM child")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "the child survived");
+    let (v,): (String,) = sqlx::query_as("SELECT v FROM parent WHERE id = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(v, "old", "the destination is unchanged");
 }

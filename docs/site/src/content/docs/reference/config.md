@@ -1684,6 +1684,7 @@ schedule:
   max_consecutive_failures: null  # null = never exit on failure; N = exit non-zero after N straight failures.
   on_failure: continue            # continue | stop. Default continue.
   start_immediately: false        # Run once on startup before waiting for the first tick. Default false.
+  catch_up: false                 # Run the latest tick missed while down, once; needs a durable `state:` block. Default false.
   run_timeout_secs: null          # Per-run wall-clock kill switch (seconds). Timed-out runs count as failed.
   shutdown_grace_secs: 30         # SIGTERM: wait this long for the in-flight run before aborting. Default 30.
 ```
@@ -1697,6 +1698,7 @@ schedule:
 | `max_consecutive_failures` | integer \| null | `null` | Exit non-zero after this many consecutive failed runs without a success in between. A successful run resets the counter. `null` means never exit on failures alone. |
 | `on_failure` | `continue` \| `stop` | `continue` | `stop` exits non-zero immediately after the first failed run. `continue` keeps scheduling; use `max_consecutive_failures` to bound sustained outages. |
 | `start_immediately` | bool | `false` | When `true`, the first run fires right on startup before the cron clock reaches its first tick. |
+| `catch_up` | bool | `false` | Keep a cursor (last dispatched tick, successful runs, missed ranges) in the pipeline's durable `state:` store, run the latest missed tick once at start (`${now.*}` = that tick), let two processes share a config without double-running a tick, and count `max_runs` across restarts. Needs a `file`, `redis` or `postgres` `state:` block (not `memory`), the same for every row. A claimed tick runs at most once. See the [scheduling cookbook](/faucet-stream/cookbook/scheduling/#catching-up-after-downtime-catch_up-true). |
 | `run_timeout_secs` | integer \| null | `null` | Per-run time limit in seconds. A run that exceeds this is cancelled at its next page boundary (flushing its sinks, within `shutdown_grace_secs`) and counts as a failure. `null` means no timeout. |
 | `shutdown_grace_secs` | integer | `30` | On SIGTERM/SIGINT, wait this many seconds for the in-flight run to finish before forcibly aborting it. |
 

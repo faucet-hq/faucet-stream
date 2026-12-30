@@ -1,0 +1,5 @@
+# expect-error: serve.history.backend=postgres disagrees with serve.history.url, which names sqlite
+serve:
+  history:
+    backend: postgres
+    url: sqlite:/data/history.db

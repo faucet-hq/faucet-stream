@@ -338,6 +338,17 @@ pub struct CatalogDatasetPage {
     pub total: Option<usize>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Lineage edges plus how many unreadable ones were left out (#1168, R412).
+#[derive(Debug, Default)]
+pub struct LineageReport {
+    pub edges: Vec<CatalogLineageEdge>,
+    pub skipped: usize,
+}
+
 /// The full detail view for one dataset.
 #[derive(Debug, Serialize)]
 pub struct CatalogDatasetDetail {
@@ -357,6 +368,13 @@ pub struct CatalogDatasetDetail {
     /// this dataset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<CatalogProfile>,
+    /// `true` when an edge touching this dataset was unreadable and left out,
+    /// so `upstream` / `downstream` may be incomplete (#1168, R412).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    /// How many unreadable edges were left out (`0` when none).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_edges: usize,
 }
 
 /// One run's column profile as recorded in the catalog (#708), keyed by the
@@ -461,6 +479,15 @@ pub fn plan_purge(
         }
     }
     plan
+}
+
+/// The text of a dataset URI that is stored and shown: credentials redacted
+/// with the full matcher (#1168, CORE-S01). The dataset **id** is derived from
+/// the observation's own (frozen-identity) text, never from this, so ids that
+/// existing catalog history is keyed by do not change; only the stored `uri`
+/// stops showing a secret the older matcher missed.
+pub fn display_uri(uri: &str) -> String {
+    faucet_core::redact_uri_credentials(uri)
 }
 
 /// Stable dataset id: the first 16 hex chars of sha256(uri). Short enough for
@@ -568,7 +595,7 @@ pub fn apply_observation(
         Some(prev) => prev.clone(),
         None => CatalogDataset {
             id: id.clone(),
-            uri: obs.uri.clone(),
+            uri: display_uri(&obs.uri),
             kind: obs.kind.clone(),
             roles: Vec::new(),
             first_seen: now,
@@ -592,6 +619,9 @@ pub fn apply_observation(
         ds.roles.sort();
     }
     ds.kind = obs.kind.clone();
+    // Every observation rewrites the stored text with the full redaction, so a
+    // row stored by an older matcher heals (the id is unchanged).
+    ds.uri = display_uri(&obs.uri);
     ds.last_seen = now;
     ds.last_success = now;
     ds.last_run_id = run_id.to_string();
@@ -640,8 +670,8 @@ pub fn apply_edge(
         None => CatalogLineageEdge {
             src_id: dataset_id(&source.uri),
             dst_id: dataset_id(&update.sink.uri),
-            src_uri: source.uri.clone(),
-            dst_uri: update.sink.uri.clone(),
+            src_uri: display_uri(&source.uri),
+            dst_uri: display_uri(&update.sink.uri),
             pipeline: update.pipeline.clone(),
             row: update.row.clone(),
             first_seen: update.recorded_at,
@@ -652,6 +682,8 @@ pub fn apply_edge(
             column_lineage: None,
         },
     };
+    edge.src_uri = display_uri(&source.uri);
+    edge.dst_uri = display_uri(&update.sink.uri);
     edge.pipeline = update.pipeline.clone();
     edge.row = update.row.clone();
     edge.last_seen = update.recorded_at;
@@ -1198,5 +1230,43 @@ mod multi_source_tests {
         };
         let e = apply_edge(None, &update, &update.sources[0]);
         assert_eq!(e.last_records, 9);
+    }
+}
+
+#[cfg(test)]
+mod display_uri_tests {
+    use super::*;
+
+    /// #1168 CORE-S01: the stored uri uses the full redaction, the id is still
+    /// derived from the identity text, so existing datasets keep their id.
+    #[test]
+    fn the_stored_uri_is_redacted_fully_and_the_id_is_stable() {
+        let identity = "https://h/x?api.key=hunter2&page=2";
+        assert!(!display_uri(identity).contains("hunter2"));
+        assert!(display_uri(identity).contains("page=2"));
+        // The id is a pure function of the identity text, as before.
+        assert_eq!(dataset_id(identity), dataset_id(identity));
+        assert_ne!(dataset_id(&display_uri(identity)), dataset_id(identity));
+    }
+
+    /// A re-observation replaces a stored uri that an older matcher left
+    /// showing a secret; the id does not move.
+    #[test]
+    fn a_re_observation_heals_the_stored_uri() {
+        let uri = "https://h/x?api.key=hunter2";
+        let o = DatasetObservation {
+            uri: uri.into(),
+            kind: "rest".into(),
+            role: DatasetRole::Source,
+            schema: None,
+            records: 1,
+        };
+        let now = Utc::now();
+        let (first, _) = apply_observation(None, &o, "r1", "p", "default", now);
+        let mut stale = first.clone();
+        stale.uri = uri.into();
+        let (healed, _) = apply_observation(Some(&stale), &o, "r2", "p", "default", now);
+        assert!(!healed.uri.contains("hunter2"), "{}", healed.uri);
+        assert_eq!(healed.id, first.id);
     }
 }

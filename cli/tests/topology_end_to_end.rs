@@ -2009,3 +2009,29 @@ pipeline:
     assert!(!summary.had_failures());
     assert!(!out.exists());
 }
+
+/// R321 wiring: the CLI declares a topology's sink destinations static only
+/// when nothing can move them (no `params:` and no run-time token in a sink).
+#[tokio::test]
+async fn topology_destination_static_follows_the_config() {
+    let dir = TempDir::new().unwrap();
+    let csv = orders_csv(dir.path());
+    let build = |sink_path: String, params: &str| {
+        let text = format!(
+            "version: 1\nname: t\n{params}pipeline:\n  sources:\n    orders: {{ type: csv, config: {{ path: {csv} }} }}\n  sinks:\n    out: {{ type: jsonl, config: {{ path: \"{sink_path}\" }} }}\n  nodes:\n    src: {{ kind: source, ref: orders }}\n    w: {{ kind: sink, ref: out }}\n  edges:\n    - {{ from: src, to: w }}\n",
+            csv = csv.display()
+        );
+        faucet_cli::config::PipelineConfig::from_text(&text, Path::new("t.yaml")).unwrap()
+    };
+    let out = dir.path().join("o.jsonl").display().to_string();
+    let auth = Default::default();
+    let fixed = faucet_cli::topology::build_topology(&build(out.clone(), ""), &auth)
+        .await
+        .unwrap();
+    assert!(fixed.destination_static());
+    let dated =
+        faucet_cli::topology::build_topology(&build(format!("{out}.${{now.date}}"), ""), &auth)
+            .await
+            .unwrap();
+    assert!(!dated.destination_static());
+}

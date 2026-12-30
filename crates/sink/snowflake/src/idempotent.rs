@@ -298,6 +298,21 @@ pub fn build_select_token(database: &str, schema: &str) -> String {
     )
 }
 
+/// Advance-only adoption of a legacy token (bindings: `1` scope, `2` token):
+/// insert the row, or raise a lower token; never lower one.
+pub fn build_adopt_token(database: &str, schema: &str) -> String {
+    format!(
+        "MERGE INTO {t} T USING (SELECT ? AS {scope}, ? AS {token}) S ON T.{scope} = S.{scope} \
+WHEN MATCHED AND T.{token} < S.{token} THEN UPDATE SET {token} = S.{token}, \
+{upd} = CURRENT_TIMESTAMP() \
+WHEN NOT MATCHED THEN INSERT ({scope}, {token}, {upd}) VALUES (S.{scope}, S.{token}, CURRENT_TIMESTAMP())",
+        t = commit_table_ref(database, schema),
+        scope = quote_ident(COMMIT_TOKEN_SCOPE_COL),
+        token = quote_ident(COMMIT_TOKEN_TOKEN_COL),
+        upd = quote_ident("updated_at"),
+    )
+}
+
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {

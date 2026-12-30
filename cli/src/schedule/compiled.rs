@@ -10,6 +10,11 @@ use croner::parser::{CronParser, FixedTimeRule, Seconds};
 use faucet_core::time::ChronoZone as Tz;
 use std::time::Duration;
 
+/// How far back the latest-tick search looks: 8 years covers a Feb-29 cron.
+pub const MAX_LOOKBACK_DAYS: i64 = 8 * 366;
+/// The most `try_next_after` steps the latest-tick search takes.
+pub const MAX_LOOKBACK_STEPS: u64 = 1_000_000;
+
 /// Why the next tick of a schedule could not be computed. Never "the schedule
 /// ended": that is `Ok(None)` from [`CompiledSchedule::try_next_after`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -38,6 +43,12 @@ pub struct CompiledSchedule {
     pub max_runs: Option<u64>,
     pub max_consecutive_failures: Option<u64>,
     pub start_immediately: bool,
+    /// `schedule.catch_up` (#1168 R345).
+    pub catch_up: bool,
+    /// The cron text and time-zone name as configured, for the cursor's
+    /// schedule hash.
+    cron_text: String,
+    tz_name: String,
     pub run_timeout: Option<Duration>,
     pub shutdown_grace: Duration,
 }
@@ -134,6 +145,9 @@ impl CompiledSchedule {
             max_runs: spec.max_runs,
             max_consecutive_failures: spec.max_consecutive_failures,
             start_immediately: spec.start_immediately,
+            catch_up: spec.catch_up,
+            cron_text: spec.cron.clone(),
+            tz_name: spec.timezone.clone(),
             run_timeout: spec.run_timeout_secs.map(Duration::from_secs),
             shutdown_grace: Duration::from_secs(spec.shutdown_grace_secs),
         };
@@ -244,6 +258,72 @@ impl CompiledSchedule {
         shortest
             .and_then(|s| u64::try_from(s).ok())
             .map(Duration::from_secs)
+    }
+
+    /// The cron expression and time zone as configured.
+    pub fn schedule_identity(&self) -> (&str, &str) {
+        (&self.cron_text, &self.tz_name)
+    }
+
+    /// How many ticks fall in `(after, upto]`, counting at most `cap`; the
+    /// second value is `true` when the count stopped at the cap (so the real
+    /// number is at least that). Uses [`Self::try_next_after`], the function the
+    /// live loop ticks with, so a daylight-saving gap or repeat is counted the
+    /// way it would have run.
+    pub fn count_ticks(
+        &self,
+        after: DateTime<Utc>,
+        upto: DateTime<Utc>,
+        cap: u64,
+    ) -> Result<(u64, bool), NextTickError> {
+        let (mut n, mut at) = (0u64, after);
+        while let Some(next) = self.try_next_after(at)? {
+            if next > upto {
+                return Ok((n, false));
+            }
+            n += 1;
+            if n >= cap {
+                return Ok((n, true));
+            }
+            at = next;
+        }
+        Ok((n, false))
+    }
+
+    /// The latest tick at or before `now`, found by searching forward over a
+    /// window ending at `now` that doubles until it holds one (twice the
+    /// schedule's shortest gap to start), so the answer is the tick that
+    /// actually ran last, however long the process was down. `Ok(None)` when
+    /// none exists within [`MAX_LOOKBACK_DAYS`] days or
+    /// [`MAX_LOOKBACK_STEPS`] steps: no occurrence is invented.
+    pub fn latest_tick_at_or_before(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, NextTickError> {
+        let gap = self
+            .nominal_shortest_gap()
+            .unwrap_or(Duration::from_secs(3600))
+            .max(Duration::from_secs(1));
+        let mut window = chrono::Duration::from_std(gap * 2).unwrap_or(chrono::Duration::days(1));
+        let limit = chrono::Duration::days(MAX_LOOKBACK_DAYS);
+        let mut steps = 0u64;
+        loop {
+            let window_now = window.min(limit);
+            let mut at = now - window_now;
+            let mut latest = None;
+            while let Some(next) = self.try_next_after(at)? {
+                steps += 1;
+                if next > now || steps > MAX_LOOKBACK_STEPS {
+                    break;
+                }
+                latest = Some(next);
+                at = next;
+            }
+            if latest.is_some() || window_now >= limit || steps > MAX_LOOKBACK_STEPS {
+                return Ok(latest);
+            }
+            window = window * 2;
+        }
     }
 
     /// The next due tick after firing the tick scheduled for `fired`, given the
@@ -621,5 +701,15 @@ mod tests {
             c.try_next_due_after_tick(fired, now),
             Ok(Some(now + chrono::Duration::seconds(1)))
         );
+    }
+
+    #[test]
+    fn count_ticks_caps_and_counts() {
+        let c = CompiledSchedule::compile(&spec("* * * * *", "UTC")).unwrap();
+        let a = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let b = a + chrono::Duration::minutes(10);
+        assert_eq!(c.count_ticks(a, b, 100).unwrap(), (10, false));
+        assert_eq!(c.count_ticks(a, b, 3).unwrap(), (3, true));
+        assert_eq!(c.count_ticks(b, a, 3).unwrap(), (0, false));
     }
 }

@@ -440,6 +440,10 @@ async fn exactly_once_append_replaces_by_scope_and_sequence() {
     assert!(w[5].starts_with("MERGE INTO `sales`.`_faucet_commit_token`"));
     let merge_body = wh.bodies().last().unwrap().clone();
     assert_eq!(merge_body["parameters"][1]["value"], json!(token));
+    // The watermark row is keyed by the scope qualified by the destination
+    // (R321); the data predicate above keeps the raw scope.
+    let key = merge_body["parameters"][0]["value"].as_str().unwrap();
+    assert!(key.starts_with("p::r\u{1f}databricks://"), "{key}");
 
     // A replayed page issues the same idempotent statements (no DDL again).
     wh.clear();
@@ -560,6 +564,22 @@ async fn rewind_moves_or_clears_the_watermark() {
     let w = wh.writes();
     assert!(w[1].starts_with("MERGE INTO `sales`.`_faucet_commit_token`"));
     assert!(w[2].starts_with("DELETE FROM `sales`.`_faucet_commit_token`"));
+    // Each rewind also removes the legacy (unqualified) row, by the raw scope.
+    let deletes: Vec<_> = wh
+        .bodies()
+        .into_iter()
+        .filter(|b| {
+            b["statement"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("DELETE FROM `sales`.`_faucet_commit_token`"))
+        })
+        .collect();
+    assert_eq!(deletes.len(), 3, "{deletes:?}");
+    assert!(
+        deletes
+            .iter()
+            .any(|d| d["parameters"][0]["value"] == json!("p::r"))
+    );
 }
 
 #[tokio::test]
@@ -1043,5 +1063,39 @@ async fn exactly_once_append_refuses_a_generated_always_column() {
         !wh.writes().iter().any(|w| w.contains("REPLACE WHERE")),
         "{:?}",
         wh.writes()
+    );
+}
+
+/// R76/R496 sibling: a later VALUES statement's failure keeps the rows of the
+/// statements that landed (an INSERT is never retried).
+#[tokio::test]
+async fn a_later_insert_failure_keeps_the_landed_chunks_outcomes() {
+    let wh = Warehouse::start().await;
+    wh.on(DESCRIBE, columns(&[("id", "bigint")]));
+    wh.on_seq(
+        "INSERT",
+        vec![
+            ResponseTemplate::new(200).set_body_json(ok()),
+            ResponseTemplate::new(200).set_body_json(failed("BOOM", "second chunk")),
+        ],
+    );
+    let s = sink(&wh, |c| c.batch_size = 1);
+    let out = s
+        .write_batch_partial(&[json!({"id": 1}), json!({"id": 2}), json!({"id": 3})])
+        .await
+        .unwrap();
+    assert!(out[0].is_ok(), "{out:?}");
+    assert!(out[1].is_err() && out[2].is_err(), "{out:?}");
+    assert!(
+        out[1]
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("may or may not")
+    );
+    assert_eq!(
+        wh.writes().len(),
+        2,
+        "no retry of the failed INSERT, nothing sent after it"
     );
 }

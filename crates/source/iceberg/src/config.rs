@@ -83,7 +83,8 @@ pub struct IcebergSourceConfig {
     pub snapshot_id: Option<i64>,
 
     /// Time travel: read the snapshot that was current at this RFC 3339
-    /// instant (e.g. `2026-01-31T00:00:00Z`). `mode: full` only.
+    /// instant (e.g. `2026-01-31T00:00:00Z`), according to the table's snapshot
+    /// log. `mode: full` only.
     #[serde(default)]
     pub as_of_timestamp: Option<String>,
 

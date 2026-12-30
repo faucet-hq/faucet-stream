@@ -1116,6 +1116,22 @@ pub fn transport_error(e: reqwest::Error) -> FaucetError {
     FaucetError::Http(crate::io::redact_reqwest_url(e, crate::redact::redact))
 }
 
+/// The text of an error response, read **at most** `max_bytes` bytes (a
+/// multi-megabyte error page or a hostile server cannot make the connector
+/// buffer it) and decoded lossily. A read failure yields what was read so far.
+/// Consumes the response.
+pub async fn bounded_error_text(mut resp: Response, max_bytes: usize) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let room = max_bytes.saturating_sub(out.len());
+        out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// The error for a non-2xx response: [`FaucetError::RateLimited`] for a `429`
 /// (or a `503` with `Retry-After`) that states its wait, otherwise
 /// [`FaucetError::HttpStatus`] with the body truncated to
@@ -2583,5 +2599,31 @@ mod tests {
         ] {
             assert!(matches!(bad, Err(FaucetError::Json(_))), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_error_body_is_read_only_up_to_the_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let head = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 8000000\r\n\r\n";
+            let _ = s.write_all(head.as_bytes()).await;
+            let block = vec![b'a'; 64 * 1024];
+            for _ in 0..100 {
+                // The client stops reading at the cap; a write error ends this.
+                if s.write_all(&block).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
+        let text = bounded_error_text(resp, 2048).await;
+        assert_eq!(text.len(), 2048);
+        assert!(text.bytes().all(|b| b == b'a'));
+        server.abort();
     }
 }

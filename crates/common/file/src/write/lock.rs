@@ -261,6 +261,18 @@ fn body(owner: &str, beat: u64, purpose: Purpose) -> String {
     )
 }
 
+/// Whether a lock body's `wall=` heartbeat is older than five leases.
+fn long_dead(text: &str, lease: Duration) -> bool {
+    let wall = text
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("wall=")?.parse::<u64>().ok());
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    wall.is_some_and(|w| now.saturating_sub(w) > lease.as_secs().saturating_mul(5))
+}
+
 fn names_owner(text: &str, owner: &str) -> bool {
     text.split_whitespace()
         .any(|f| f.strip_prefix("owner=") == Some(owner))
@@ -344,6 +356,18 @@ pub(crate) async fn acquire_with(
             match backend.read_side_file(&lock_name(top)).await? {
                 None => continue_after_vanish(&mut seen),
                 Some(text) if text.trim() == RELEASED => true,
+                // Holding the local fence, a lease whose last heartbeat is far
+                // older than any renewal (five leases, by its own wall clock)
+                // belongs to a writer that died long ago: no fenced writer can
+                // hold it, and a live one would have renewed it.
+                Some(text) if ExecutionFence::current().is_some() && long_dead(&text, t.lease) => {
+                    tracing::warn!(
+                        output = %label,
+                        epoch = top,
+                        "file sink: taking over a lock whose last heartbeat is long past"
+                    );
+                    true
+                }
                 Some(text) => match &seen {
                     Some((e, b, since)) if *e == top && *b == text => {
                         if since.elapsed() >= t.lease {

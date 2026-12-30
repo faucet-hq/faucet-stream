@@ -44,31 +44,85 @@ pub async fn discover(config: &SingerSourceConfig) -> Result<Value, FaucetError>
     )
     .await
     .map_err(spawn_err)?;
-    let run = child.wait_with_output();
-    let output = match config.idle_timeout_secs {
+    let mut child = child;
+    let run = read_discovery(&mut child, config.discovery_max_bytes);
+    let (status, stdout, stderr_tail) = match config.idle_timeout_secs {
         Some(secs) => tokio::time::timeout(std::time::Duration::from_secs(secs), run)
             .await
             .map_err(|_| {
                 FaucetError::Source(format!(
                     "tap discovery did not finish within {secs}s (idle_timeout_secs)"
                 ))
-            })?,
-        None => run.await,
-    }
-    .map_err(|e| FaucetError::Source(format!("tap discovery failed: {e}")))?;
+            })??,
+        None => run.await?,
+    };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
         // A tap echoing its own credentials must not put them in the error.
-        let stderr = faucet_core::redact::redact(&redactor.redact(stderr.trim()));
+        let stderr = faucet_core::redact::redact(&redactor.redact(stderr_tail.trim()));
         return Err(FaucetError::Source(format!(
-            "tap discovery exited with status {}; stderr:\n{stderr}",
-            output.status
+            "tap discovery exited with status {status}; stderr:\n{stderr}"
         )));
     }
 
-    serde_json::from_slice(&output.stdout)
+    serde_json::from_slice(&stdout)
         .map_err(|e| FaucetError::Source(format!("tap discovery output is not valid JSON: {e}")))
+}
+
+/// Read the tap's catalog from stdout, capped at `max_bytes` (the process is
+/// killed past it), and a bounded tail of its stderr, then wait for its exit
+/// (R249: `wait_with_output` buffered both streams without a limit).
+async fn read_discovery(
+    child: &mut tokio::process::Child,
+    max_bytes: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>, String), FaucetError> {
+    use tokio::io::{AsyncReadExt, BufReader};
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| FaucetError::Source("tap discovery: stdout not captured".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| FaucetError::Source("tap discovery: stderr not captured".into()))?;
+    let tail = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut lines = std::collections::VecDeque::with_capacity(20);
+        while let Ok(Some(line)) = faucet_common_singer::read_log_line(
+            &mut reader,
+            faucet_common_singer::MAX_LOG_LINE_BYTES,
+        )
+        .await
+        {
+            if lines.len() == 20 {
+                lines.pop_front();
+            }
+            lines.push_back(line);
+        }
+        lines.into_iter().collect::<Vec<_>>().join("\n")
+    });
+    let mut out = Vec::new();
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    (&mut stdout)
+        .take(limit)
+        .read_to_end(&mut out)
+        .await
+        .map_err(|e| FaucetError::Source(format!("tap discovery failed: {e}")))?;
+    if out.len() > max_bytes {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(FaucetError::Source(format!(
+            "tap discovery printed more than {max_bytes} bytes (discovery_max_bytes); stopped"
+        )));
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| FaucetError::Source(format!("tap discovery failed: {e}")))?;
+    let tail = tail.await.unwrap_or_default();
+    Ok((status, out, tail))
 }
 
 /// Result of [`select_streams`]: the rewritten catalog plus what was selected

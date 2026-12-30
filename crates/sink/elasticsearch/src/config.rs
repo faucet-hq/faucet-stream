@@ -14,9 +14,10 @@ pub type ElasticsearchSinkAuth = ElasticsearchAuth;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ElasticsearchSinkConfig {
     /// Base URL of the Elasticsearch cluster (e.g. `"http://localhost:9200"`).
-    #[schemars(extend("x-faucet-resource" = "url"))]
+    #[schemars(extend("x-faucet-resource" = "url", "x-faucet-destination" = "connection"))]
     pub base_url: String,
     /// Target index name.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub index: String,
     /// Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`
     /// pointer to a shared provider in the CLI's top-level `auth:` catalog.

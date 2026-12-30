@@ -93,6 +93,11 @@ pub struct Statement<'a> {
     pub sql: String,
     /// The values to bind, in placeholder order.
     pub params: Vec<Param<'a>>,
+    /// The rows the statement must affect, when it is a plain `INSERT` of
+    /// that many rows (an upsert or delete may legitimately touch 0 or 2).
+    /// A smaller reported count means a trigger, rule or constraint
+    /// suppressed rows with a successful statement.
+    pub expected_rows: Option<u64>,
 }
 
 impl<'a> Statement<'a> {
@@ -102,7 +107,14 @@ impl<'a> Statement<'a> {
             kind,
             sql: sql.into(),
             params,
+            expected_rows: None,
         }
+    }
+
+    /// This statement, declared to insert exactly `rows` rows.
+    pub fn expecting_rows(mut self, rows: usize) -> Self {
+        self.expected_rows = Some(rows as u64);
+        self
     }
 
     /// A statement without parameters.

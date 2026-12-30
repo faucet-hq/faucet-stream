@@ -171,6 +171,13 @@ pub struct CursorTracker {
     boundary_rows: usize,
     missing: usize,
     overflow_warned: bool,
+    /// Compare cursor values and find the cursor column the way a
+    /// case-insensitive collation does (MySQL, SQL Server).
+    collation: bool,
+    /// The database's text fold for values that differ beyond ASCII case (accent
+    /// insensitivity); see [`with_accent_fold`](Self::with_accent_fold).
+    fold: Option<fn(&str) -> String>,
+    resolved: bool,
 }
 
 impl CursorTracker {
@@ -187,6 +194,102 @@ impl CursorTracker {
             start: start.value,
             missing: 0,
             overflow_warned: false,
+            collation: false,
+            fold: None,
+            resolved: false,
+        }
+    }
+
+    /// For a source whose database compares text case-insensitively and
+    /// answers a column name in any case: two cursor values that differ only
+    /// by case or trailing spaces count as one value (so the boundary rows of
+    /// both spellings stay in one set and a resumed `>=` read drops them all,
+    /// R156), and a cursor column the result returns under another case is
+    /// adopted instead of never moving the bookmark (R155). Only ever
+    /// enlarges the boundary set: a row is still dropped only on an identical
+    /// whole-row fingerprint.
+    pub fn with_collation_equality(mut self) -> Self {
+        self.collation = true;
+        self
+    }
+
+    /// Check, on the first row of a read, that the cursor column is in the
+    /// result: a column the result lacks would otherwise be counted as
+    /// "missing" row after row while the bookmark never moves (R155). A source
+    /// that built the tracker [`with_collation_equality`](Self::with_collation_equality)
+    /// finds the column under any ASCII case (adopting that spelling; two
+    /// variants are ambiguous and refused); others need the exact name.
+    pub fn resolve_column(&mut self, row: &Value) -> Result<(), FaucetError> {
+        if self.resolved {
+            return Ok(());
+        }
+        let Some(obj) = row.as_object() else {
+            return Ok(());
+        };
+        if !obj.contains_key(&self.column) {
+            let found: Vec<&String> = if self.collation {
+                obj.keys()
+                    .filter(|k| k.eq_ignore_ascii_case(&self.column))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            match found.as_slice() {
+                [one] => self.column = (*one).clone(),
+                [] => {
+                    let mut cols: Vec<&str> = obj.keys().map(String::as_str).collect();
+                    cols.sort_unstable();
+                    return Err(FaucetError::Config(format!(
+                        "incremental replication: the cursor column '{}' is not in the \
+                         query's output {cols:?}",
+                        self.column
+                    )));
+                }
+                _ => {
+                    return Err(FaucetError::Config(format!(
+                        "incremental replication: the cursor column '{}' matches more than \
+                         one output column ignoring case; alias it",
+                        self.column
+                    )));
+                }
+            }
+        }
+        self.resolved = true;
+        Ok(())
+    }
+
+    /// Also treat strings the fold maps together (accents, widths) as possibly
+    /// one value. Only text whose folded forms are equal share a boundary; the
+    /// bookmark then keeps the first spelling so a resumed `>=` read starts at
+    /// or before all of them and can only re-read (R156). The fold must be at
+    /// least as coarse as the database's equality (lowercase + NFKD + strip
+    /// combining marks covers the default MySQL and SQL Server collations).
+    pub fn with_accent_fold(mut self, fold: fn(&str) -> String) -> Self {
+        self.collation = true;
+        self.fold = Some(fold);
+        self
+    }
+
+    fn possibly_equal(&self, a: &Value, b: &Value) -> bool {
+        match (self.fold, a, b) {
+            (Some(fold), Value::String(x), Value::String(y)) => fold(x) == fold(y),
+            _ => false,
+        }
+    }
+
+    fn same_value(&self, a: &Value, b: &Value) -> bool {
+        if a == b {
+            return true;
+        }
+        if !self.collation {
+            return false;
+        }
+        match (a, b) {
+            (Value::String(x), Value::String(y)) => {
+                x.trim_end_matches(' ').to_lowercase() == y.trim_end_matches(' ').to_lowercase()
+            }
+            (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+            _ => false,
         }
     }
 
@@ -194,12 +297,21 @@ impl CursorTracker {
     /// value are refused, up to the number emitted; a row without a cursor
     /// value is kept (and counted) without moving the position.
     pub fn admit(&mut self, row: &Value) -> bool {
+        if self.collation
+            && let Some(obj) = row.as_object()
+            && !obj.contains_key(&self.column)
+        {
+            let mut found = obj.keys().filter(|k| k.eq_ignore_ascii_case(&self.column));
+            if let (Some(k), None) = (found.next(), found.next()) {
+                self.column = k.clone();
+            }
+        }
         let Some(v) = row.get(&self.column).filter(|v| !v.is_null()) else {
             self.missing += 1;
             return true;
         };
         let fingerprint = fingerprint(row);
-        if *v == self.start
+        if (self.same_value(v, &self.start) || self.possibly_equal(v, &self.start))
             && let Some(left) = self
                 .start_boundary
                 .as_mut()
@@ -209,7 +321,12 @@ impl CursorTracker {
             *left -= 1;
             return false;
         }
-        if *v == self.value {
+        let fuzzy = !self.same_value(v, &self.value) && self.possibly_equal(v, &self.value);
+        if fuzzy || self.same_value(v, &self.value) {
+            if !fuzzy {
+                // the bookmark keeps the spelling of the last row emitted
+                self.value = v.clone();
+            }
             if let Some(b) = self.boundary.as_mut() {
                 *b.rows.entry(fingerprint).or_insert(0) += 1;
                 self.boundary_rows += 1;
@@ -350,7 +467,17 @@ fn canonical(v: &Value, out: &mut Hash2) {
 /// its predicate, looking through wrappers such as `CAST(… AS t)`, `(…)`,
 /// `TIMESTAMP …`, `to_timestamp(…)` and `…::type`; a match must end on an
 /// identifier boundary (`@bookmark` does not match `@bookmark_old`).
+pub fn strict_comparison_in(query: &str, token: &str, lex: crate::util::sql_scan::Lex) -> bool {
+    strict_comparison_masked(&crate::util::sql_scan::mask_non_code(query, lex), token)
+}
+
+/// [`strict_comparison`] over a query of unknown dialect: literals,
+/// quoted identifiers and comments are ignored (R363) before the scan.
 pub fn strict_comparison(query: &str, token: &str) -> bool {
+    strict_comparison_in(query, token, crate::util::sql_scan::Lex::Generic)
+}
+
+fn strict_comparison_masked(query: &str, token: &str) -> bool {
     if token.is_empty() {
         return false;
     }
@@ -476,6 +603,126 @@ mod tests {
         let mut fed = super::Hash2 { a: 1, b: 2 };
         fed.feed(b"abc");
         assert_eq!((hash.a, hash.b), (fed.a, fed.b));
+    }
+
+    #[test]
+    fn collation_equality_keeps_one_boundary_across_spellings() {
+        let row = |v: &str, id: i64| json!({"ts": v, "id": id});
+        let mut t =
+            CursorTracker::new("ts", CursorBookmark::initial(json!("A"))).with_collation_equality();
+        assert!(t.admit(&row("Abc", 1)));
+        assert!(t.admit(&row("abc", 2)));
+        let bookmark = t.bookmark();
+        assert_eq!(bookmark.value, json!("abc"));
+        assert_eq!(bookmark.boundary.as_ref().unwrap().len(), 2);
+        // resumed from the last spelling, both rows are dropped, a new one kept
+        let mut t = CursorTracker::new("ts", bookmark).with_collation_equality();
+        assert!(!t.admit(&row("Abc", 1)));
+        assert!(!t.admit(&row("abc", 2)));
+        assert!(t.admit(&row("ABC", 3)));
+        // without the flag the spellings are different values
+        let mut plain = CursorTracker::new("ts", CursorBookmark::initial(json!("A")));
+        assert!(plain.admit(&row("Abc", 1)));
+        assert!(plain.admit(&row("abc", 2)));
+        assert_eq!(plain.bookmark().boundary.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn values_that_may_be_accent_equal_share_a_boundary_and_the_first_spelling() {
+        // R156: José/Jose may be one value to an accent-insensitive collation.
+        let row = |v: &str, id: i64| json!({"ts": v, "id": id});
+        fn fold(s: &str) -> String {
+            s.replace('é', "e").to_lowercase()
+        }
+        let start =
+            || CursorTracker::new("ts", CursorBookmark::initial(json!("A"))).with_accent_fold(fold);
+        let mut t = start();
+        assert!(t.admit(&row("Jose", 1)));
+        assert!(t.admit(&row("José", 2)));
+        let b = t.bookmark();
+        assert_eq!(
+            b.value,
+            json!("Jose"),
+            "the bookmark stays at the first spelling"
+        );
+        assert_eq!(b.boundary.as_ref().unwrap().len(), 2);
+        let mut t = CursorTracker::new("ts", b).with_accent_fold(fold);
+        assert!(!t.admit(&row("Jose", 1)));
+        assert!(!t.admit(&row("José", 2)));
+        // different text stays different, accented or not: the bookmark advances
+        let mut t = start();
+        assert!(t.admit(&row("José", 1)));
+        assert!(t.admit(&row("Zoë", 2)));
+        assert_eq!(t.bookmark().value, json!("Zoë"));
+        let mut t = start();
+        assert!(t.admit(&row("a", 1)));
+        assert!(t.admit(&row("b", 2)));
+        assert_eq!(t.bookmark().value, json!("b"));
+    }
+
+    #[test]
+    fn a_cursor_column_missing_from_the_result_is_a_config_error() {
+        let mut t = CursorTracker::new("ts", CursorBookmark::initial(json!(0)));
+        let err = t.resolve_column(&json!({"id": 1})).unwrap_err().to_string();
+        assert!(err.contains("'ts'") && err.contains("id"), "{err}");
+        let mut ci =
+            CursorTracker::new("ts", CursorBookmark::initial(json!(0))).with_collation_equality();
+        assert!(ci.resolve_column(&json!({"TS": 1})).is_ok());
+        assert!(ci.admit(&json!({"TS": 5})));
+        assert_eq!(ci.bookmark().value, json!(5));
+        let mut two =
+            CursorTracker::new("ts", CursorBookmark::initial(json!(0))).with_collation_equality();
+        assert!(two.resolve_column(&json!({"Ts": 1, "tS": 2})).is_err());
+        // a NULL cursor value keeps the column present
+        let mut nul = CursorTracker::new("ts", CursorBookmark::initial(json!(0)));
+        assert!(nul.resolve_column(&json!({"ts": null})).is_ok());
+        let mut raw = CursorTracker::new("ts", CursorBookmark::initial(json!(0)));
+        assert!(raw.resolve_column(&json!("not an object")).is_ok());
+    }
+
+    #[test]
+    fn a_cursor_column_returned_in_another_case_is_adopted() {
+        let mut t = CursorTracker::new("updatedat", CursorBookmark::initial(json!(0)))
+            .with_collation_equality();
+        assert!(t.admit(&json!({"UpdatedAt": 5, "id": 1})));
+        assert_eq!(t.bookmark().value, json!(5));
+        assert_eq!(t.missing(), 0);
+        let mut exact = CursorTracker::new("updatedat", CursorBookmark::initial(json!(0)));
+        assert!(exact.admit(&json!({"UpdatedAt": 5})));
+        assert_eq!(exact.missing(), 1);
+    }
+
+    #[test]
+    fn strict_comparison_in_ignores_literals_and_comments() {
+        use crate::util::sql_scan::Lex;
+        let t = "${bookmark}";
+        assert!(!strict_comparison_in(
+            "ts >= ${bookmark} -- or > than later",
+            t,
+            Lex::Postgres
+        ));
+        assert!(!strict_comparison_in(
+            "ts >= /* > */ ${bookmark}",
+            t,
+            Lex::Postgres
+        ));
+        assert!(strict_comparison_in("ts > ${bookmark}", t, Lex::Postgres));
+        // a token only inside a literal is not a token
+        assert!(!strict_comparison_in(
+            "note = 'ts > ${bookmark}'",
+            t,
+            Lex::Postgres
+        ));
+    }
+
+    #[test]
+    fn the_plain_check_masks_literals_and_comments_too() {
+        // Oracle, Redshift, ClickHouse, Databricks and Spanner use it.
+        let t = ":bookmark";
+        assert!(!strict_comparison("ts >= :bookmark /* > */", t));
+        assert!(!strict_comparison("ts >= :bookmark -- > later", t));
+        assert!(!strict_comparison("note = 'a > :bookmark'", t));
+        assert!(strict_comparison("ts > :bookmark", t));
     }
 
     #[test]

@@ -502,6 +502,14 @@ have stored them in (the text, the number it spells, `1` / `0` for `true` /
 `rewind_commit_token`, `readback_source` (the `sqlite` source config
 `faucet verify` reads the destination back with). See the [rollback
 cookbook](https://faucet-hq.github.io/faucet-stream/cookbook/rollback/).
+
+**Idempotent undo (tombstones).** A committed undo leaves one row in
+`_faucet_run_journal` (`table_name = '__faucet_tombstone__'`, `key_json` naming
+the destination) written in the same transaction as the undo: the undo runs in one `BEGIN IMMEDIATE` transaction that also writes the tombstone. A repeat
+of `rollback_run` for the run answers from it (`applied`, note `already undone
+(tombstone)`, the first undo's counts) without touching the destination, so an
+interrupted rollback is finished by retrying it, even though the journal rows or
+the kept previous table are gone. `forget_run` removes it.
 Before-image lookup preserves quoted column names.
 
 SQLite journal keys follow the destination's affinity and unique-key collation.
@@ -520,3 +528,31 @@ Before-images preserve finite REAL values through native SQLite reads and
 binds. BLOBs are stored as hex and decoded by SQLite during restore. The first
 overwrite of a table that did not exist keeps an empty previous copy, so rolling
 that run back empties the table it created.
+
+## Safety notes
+
+- The overwrite swap rechecks referencing tables inside its write transaction;
+  a child table created after staging refuses the swap instead of losing rows to
+  `ON DELETE CASCADE`.
+- The scoped-cleanup key table takes the target column's own affinity
+  (`CREATE TEMP TABLE … AS SELECT … WHERE 0`), so a STRICT `ANY` key keeps `'01'`
+  and `'1'` apart.
+- An `INSERT` a trigger suppressed rows from (`RAISE(IGNORE)`) fails the page and
+  its token.
+
+## `allow_suppressed_inserts`
+
+Default `false`: an append whose `INSERT` / `COPY` the database acknowledges with
+fewer rows than it carried (a row-suppressing trigger or rule) fails the page and
+rolls it back. Set `true` where suppression is intended: the shortfall is logged,
+counted in `faucet_sql_suppressed_rows_total{connector}` and reported as skipped
+rows. Any shortfall between the rows offered and written then counts as skipped,
+whatever its cause. Upserts and deletes are never checked (they may affect 0 or 2 rows).
+
+## Exactly-once watermark key
+
+Under `delivery: exactly_once` the sink stores its commit token under the pipeline scope **qualified by the destination**: the sink's `dataset_uri()` text, with credentials redacted (so rotating a password changes nothing). Two destinations that share a pipeline scope therefore never share a watermark.
+
+- **Changing the destination text starts a new key.** Editing the host, database, schema or table spelling in the sink config makes the next run look under a new key. With no earlier row it resumes from the state store's position; a page the sink had committed but the state store had not yet recorded can then be written once more (a duplicate, never a skipped page).
+- **A watermark from an earlier release** (stored under the bare scope) is read once on resume and is never deleted. At or below the state store's position it is ignored. Exactly one page ahead of it (the crash window), it is copied into the qualified key when the sink destination is static, and refused when the destination contains run-time tokens or `params:`. More than one page ahead it is refused whatever the destination, with a message naming both positions: restore the state store, or remove the legacy token row. A run is never resumed silently past pages this sink did not write.
+- `faucet state reset --rewind-token` and run rollback clear the legacy row together with the qualified one.

@@ -15,7 +15,7 @@ use crate::sched::Scheduler;
 use crate::state::{ScanBookmark, SegmentCursor, StreamBookmark, state_key};
 use crate::streams::{
     IteratorOutcome, ShardEvent, acquire_iterator_in, describe_shards_in, peek_oldest_in,
-    read_slice_in,
+    read_slice_in, refresh_shards,
 };
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::types::TableDescription;
@@ -91,6 +91,43 @@ fn chunk_size(batch_size: usize) -> usize {
         usize::MAX
     } else {
         batch_size
+    }
+}
+
+/// The recovery replay after a gap resnapshot: `max_messages` must not cut it
+/// short (an old event left applied over the fresh snapshot, a live item
+/// deleted), so the cap waits until every shard open at the start has read a
+/// record created after the recovery began (`tip_ms`) or reported itself caught
+/// up (or finished). With no recovery the cap always applies.
+#[derive(Debug, Default)]
+pub(crate) struct Recovery {
+    tip_ms: i64,
+    pending: std::collections::BTreeSet<String>,
+}
+
+impl Recovery {
+    pub(crate) fn begin(tip_ms: i64, shards: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            tip_ms,
+            pending: shards.into_iter().collect(),
+        }
+    }
+
+    /// `shard` emitted a record created at `created_ms`.
+    pub(crate) fn read_to(&mut self, shard: &str, created_ms: i64) {
+        if created_ms > self.tip_ms {
+            self.pending.remove(shard);
+        }
+    }
+
+    /// `shard` reported caught up, or finished.
+    pub(crate) fn settled(&mut self, shard: &str) {
+        self.pending.remove(shard);
+    }
+
+    /// Whether `max_messages` may stop the run now.
+    pub(crate) fn cap_allowed(&self) -> bool {
+        self.pending.is_empty()
     }
 }
 
@@ -195,35 +232,55 @@ impl DynamoDbSource {
         let chunk = chunk_size(self.config.batch_size);
         Box::pin(async_stream::try_stream! {
             let exprs = expressions(&self.config);
+            let fingerprint = crate::state::request_fingerprint(&self.config);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<ScanEvent>(16);
-            let semaphore = Arc::new(tokio::sync::Semaphore::new(self.config.max_concurrency));
             let mut cursors: BTreeMap<u32, SegmentCursor> = resume
                 .into_iter()
                 .filter(|(s, _)| targets.contains(s))
                 .collect();
-            let mut handles = Vec::new();
-            for &segment in &targets {
-                let cursor = cursors.get(&segment).cloned();
-                if cursor == Some(SegmentCursor::Done) {
-                    continue;
-                }
-                let sem = semaphore.clone();
+            // A fixed pool of workers pulls segments from one queue, so the
+            // number of tasks is bounded by `max_concurrency` however many
+            // segments there are (up to a million), and each worker clones the
+            // config once. The set aborts its tasks when dropped, so a dropped
+            // stream stops the reads.
+            let queue: std::collections::VecDeque<(u32, Option<SegmentCursor>)> = targets
+                .iter()
+                .filter_map(|&segment| {
+                    let cursor = cursors.get(&segment).cloned();
+                    (cursor != Some(SegmentCursor::Done)).then_some((segment, cursor))
+                })
+                .collect();
+            let workers = self.config.max_concurrency.min(queue.len());
+            let queue = Arc::new(std::sync::Mutex::new(queue));
+            let mut pool = tokio::task::JoinSet::new();
+            for _ in 0..workers {
+                let queue = queue.clone();
                 let client = self.client.clone();
                 let config = self.config.clone();
                 let exprs = exprs.clone();
                 let tx = tx.clone();
                 let calls = self.calls.get();
-                handles.push(tokio::spawn(async move {
-                    let _permit = sem.acquire_owned().await.expect("semaphore closed");
-                    run_segment_in(calls, client, config, exprs, segment, total, cursor, tx)
+                pool.spawn(async move {
+                    loop {
+                        let next = queue.lock().expect("segment queue poisoned").pop_front();
+                        let Some((segment, cursor)) = next else { break };
+                        run_segment_in(
+                            &calls, &client, &config, &exprs, segment, total, cursor, tx.clone(),
+                        )
                         .await;
-                }));
+                    }
+                });
             }
             drop(tx);
 
             let bookmark = |cursors: &BTreeMap<u32, SegmentCursor>| {
                 emit_cursors.then(|| {
-                    ScanBookmark { total_segments: total, segments: cursors.clone() }.to_value()
+                    ScanBookmark {
+                        total_segments: total,
+                        segments: cursors.clone(),
+                        request: Some(fingerprint.clone()),
+                    }
+                    .to_value()
                 })
             };
             let mut buffer: Vec<Value> = Vec::new();
@@ -258,9 +315,7 @@ impl DynamoDbSource {
                     }
                 }
             }
-            for h in handles {
-                h.abort();
-            }
+            pool.abort_all();
             if let Some(error) = failure {
                 Err(error)?;
             }
@@ -320,6 +375,13 @@ impl DynamoDbSource {
                 .transpose()?
                 .unwrap_or_default();
 
+            // After a resnapshot the stream is replayed over the fresh table
+            // image. `max_messages` must not cut that replay short (an old event
+            // left applied over the snapshot, or a live item deleted, with no
+            // later event to repair it), so the cap waits until each shard has
+            // read past `recover_tip_ms` (everything that existed when recovery
+            // began) or reported itself caught up.
+            let mut recovery = Recovery::default();
             let mut gaps = detect_gaps(&bm, &arn, &described);
             let unverified = unverified_empty_shards(&bm, &described);
             if !unverified.is_empty() {
@@ -377,6 +439,10 @@ impl DynamoDbSource {
                         }
                         self.complete_read.complete();
                         bm = capture;
+                        recovery = Recovery::begin(
+                            crate::lag::now_ms(),
+                            described.iter().map(|s| s.id.clone()),
+                        );
                     }
                 }
             }
@@ -398,13 +464,23 @@ impl DynamoDbSource {
             let admit = |sched: &mut Scheduler, bm: &mut StreamBookmark| {
                 let now = Instant::now();
                 for id in sched.ready() {
+                    // An opened-but-empty shard with a verification time resumes
+                    // from its trim horizon with a creation-time floor; one
+                    // without (a bookmark that predates verification) reads
+                    // from the horizon unfiltered, as before.
+                    let verified = (bm.shards.get(&id).map(String::as_str) == Some(""))
+                        .then(|| bm.verified_at.get(&id).copied())
+                        .flatten();
                     let start = start_for(
                         bm.shards.get(&id).map(String::as_str),
                         sched.planner().parent_known(&id),
                         self.config.start_position,
                     );
                     bm.open(&id);
-                    sched.admit(&id, start, now);
+                    match verified {
+                        Some(secs) => sched.admit_verified(&id, secs * 1000, now),
+                        None => sched.admit(&id, start, now),
+                    }
                 }
             };
             admit(&mut sched, &mut bm);
@@ -444,6 +520,7 @@ impl DynamoDbSource {
                     Some(ShardEvent::Records { shard_id, records }) => {
                         if let Some(ts) = records.iter().filter_map(|(_, r)| r["ts_ms"].as_i64()).max() {
                             self.with_lag(|t| t.observe(&shard_id, ts));
+                            recovery.read_to(&shard_id, ts);
                         }
                         for (sequence, record) in records {
                             buffer.push(record);
@@ -457,6 +534,7 @@ impl DynamoDbSource {
                             }
                             if let Some(max) = max_messages
                                 && total >= max
+                                && recovery.cap_allowed()
                             {
                                 tracing::info!(table = %self.config.table_name, max,
                                     "dynamodb streams: max_messages reached");
@@ -467,6 +545,7 @@ impl DynamoDbSource {
                     }
                     Some(ShardEvent::Yielded { lease, delay, caught_up }) => {
                         if caught_up {
+                            recovery.settled(&lease.shard_id);
                             self.with_lag(|t| t.caught_up(&lease.shard_id));
                             bm.verify_empty(&lease.shard_id, crate::state::unix_now());
                         }
@@ -474,13 +553,25 @@ impl DynamoDbSource {
                     }
                     Some(ShardEvent::Done { shard_id }) => {
                         self.with_lag(|t| t.close(&shard_id));
+                        recovery.settled(&shard_id);
                         bm.finish(&shard_id);
                         sched.finished(&shard_id);
                         if !sched.planner().has_children(&shard_id) {
-                            match describe_shards_in(&calls, &self.streams, &arn).await {
+                            // The children of a finished shard are only found by
+                            // asking again. Giving up quietly would let the run
+                            // end "successfully" with a child unread (the next
+                            // run finds it through the bookmark's finished list,
+                            // but only while it is inside the 24 h retention),
+                            // so a refresh that keeps failing fails the run.
+                            match refresh_shards(&calls, &self.streams, &arn).await {
                                 Ok(fresh) => sched.planner().merge(fresh),
-                                Err(e) => tracing::warn!(error = %e,
-                                    "dynamodb streams: shard refresh failed"),
+                                Err(e) => {
+                                    tracing::error!(error = %e, shard = %shard_id,
+                                        "dynamodb streams: shard refresh failed; stopping so \
+                                         the child shards are read by the next run");
+                                    failure = Some(e);
+                                    break 'consume;
+                                }
                             }
                         }
                         admit(&mut sched, &mut bm);
@@ -492,6 +583,16 @@ impl DynamoDbSource {
                         break 'consume;
                     }
                     None => break 'consume,
+                }
+                // The cap was reached while a recovery replay still had to pass
+                // the tip; it stops as soon as the last shard has.
+                if let Some(max) = max_messages
+                    && total >= max
+                    && recovery.cap_allowed()
+                {
+                    tracing::info!(table = %self.config.table_name, max,
+                        "dynamodb streams: max_messages reached after the recovery replay");
+                    break 'consume;
                 }
             }
             rx.close();
@@ -532,7 +633,10 @@ impl faucet_core::Source for DynamoDbSource {
         let (targets, total) = self.scan_targets();
         let resume = self
             .start_bookmark()
-            .map(|v| ScanBookmark::from_value(&v).for_total(total))
+            .map(|v| {
+                ScanBookmark::from_value(&v)
+                    .for_request(total, &crate::state::request_fingerprint(&self.config))
+            })
             .unwrap_or_default();
         self.scan_stream(
             targets,
@@ -1332,5 +1436,70 @@ mod tests {
     async fn scan_mode_reports_no_lag() {
         let source = offline(DynamoDbSourceConfig::new("t")).await;
         assert_eq!(source.lag().await.unwrap(), None);
+    }
+
+    /// R84: a pool of `max_concurrency` workers reads every one of many
+    /// segments exactly once.
+    #[tokio::test]
+    async fn many_segments_are_each_read_once_by_a_small_worker_pool() {
+        use futures::StreamExt as _;
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, Request, Respond, ResponseTemplate};
+
+        struct Counting {
+            seen: Arc<Mutex<Vec<u64>>>,
+        }
+        impl Respond for Counting {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(body["Segment"].as_u64().unwrap());
+                ok(json!({"Items": [{"pk": {"S": "x"}}], "Count": 1}))
+                    .set_delay(std::time::Duration::from_millis(5))
+            }
+        }
+        let server = MockServer::start().await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        Mock::given(method("POST"))
+            .and(header("x-amz-target", "DynamoDB_20120810.Scan"))
+            .respond_with(Counting { seen: seen.clone() })
+            .mount(&server)
+            .await;
+        let mut config = DynamoDbSourceConfig::new("t");
+        config.mode = ReadMode::Scan;
+        config.segments = 40;
+        config.max_concurrency = 3;
+        let source = mock_source(&server.uri(), config);
+        let ctx = HashMap::new();
+        let mut pages = source.stream_pages(&ctx, 1000);
+        let mut records = 0;
+        let mut last = None;
+        while let Some(p) = pages.next().await {
+            let p = p.unwrap();
+            records += p.records.len();
+            last = p.bookmark.or(last);
+        }
+        assert_eq!(records, 40);
+        let mut segs = seen.lock().unwrap().clone();
+        segs.sort_unstable();
+        assert_eq!(segs, (0..40).collect::<Vec<u64>>(), "each segment once");
+        assert!(last.is_some());
+    }
+
+    /// R334: the cap is deferred until each shard read past the recovery tip
+    /// or settled; with no recovery it always applies.
+    #[test]
+    fn the_recovery_defers_the_cap_until_every_shard_passed_the_tip() {
+        assert!(Recovery::default().cap_allowed());
+        let mut r = Recovery::begin(1_000, ["s1".to_string(), "s2".to_string()]);
+        assert!(!r.cap_allowed());
+        r.read_to("s1", 900); // an old record: still replaying
+        assert!(!r.cap_allowed());
+        r.read_to("s1", 1_001); // past the tip
+        assert!(!r.cap_allowed(), "s2 is still replaying");
+        r.settled("s2"); // caught up (or finished)
+        assert!(r.cap_allowed());
     }
 }

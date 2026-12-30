@@ -8,7 +8,7 @@ use crate::executor::RunSummary;
 use crate::registry::build_source;
 use crate::serve::error::ServeError;
 use crate::serve::history::{Claim, InvocationRecord, RunRecord, RunStatus};
-use crate::serve::history::{ClaimedShard, ShardInsert, ShardOutcome};
+use crate::serve::history::{ClaimToken, ClaimedShard, Fence, ShardInsert, ShardOutcome};
 use crate::serve::load::{BodyOrigin, ConfigFormat, LoadedSubmission};
 use crate::serve::rbac::AuthContext;
 use crate::serve::state::ServerState;
@@ -236,14 +236,31 @@ pub(crate) fn refuse_unapproved_write(state: &ServerState, what: &str) -> Result
 
 /// A run slot for work that executes inline in the request (verify, DLQ
 /// replay), so it counts against `--max-concurrent-runs` like a queued run.
-pub(crate) fn inline_permit(
-    state: &ServerState,
-) -> Result<tokio::sync::OwnedSemaphorePermit, ServeError> {
-    state.semaphore().try_acquire_owned().map_err(|_| {
+pub(crate) fn inline_permit(state: &ServerState) -> Result<InlinePermit, ServeError> {
+    let permit = state.semaphore().try_acquire_owned().map_err(|_| {
         ServeError::TooManyRequests(
             "every run slot is busy (--max-concurrent-runs); retry when a run finishes".into(),
         )
+    })?;
+    // Count the operation before looking at the drain flag: either the drain
+    // sees this operation, or this request sees the drain and refuses (#1168,
+    // R407). The reverse order lets an operation start after the drain has
+    // already decided nothing is running.
+    let guard = state.registry().begin_inline();
+    if state.is_draining() {
+        return Err(ServeError::Draining);
+    }
+    Ok(InlinePermit {
+        _permit: permit,
+        _guard: guard,
     })
+}
+
+/// A run slot plus the drain count of an inline operation; both release when
+/// the detached task that owns it ends.
+pub(crate) struct InlinePermit {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _guard: crate::serve::registry::InlineGuard,
 }
 
 /// Fold a request-level budget (#703) into the config document, so the
@@ -381,14 +398,35 @@ fn resume_claimed(
     rec: RunRecord,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
+    // A claimed row always carries the token of its claim (#1168).
+    let Some(claim) = rec.claim.clone() else {
+        tracing::error!(run_id = %rec.run_id, "claimed run has no claim token; not running it");
+        return;
+    };
     // In flight from the moment it is claimed, so a shutdown drain waits for
     // it while it is still loading its config (#789 SERVE-48).
     state.registry().mark_running_unqueued();
+    // Registered here, in the claim loop's own frame and before anything is
+    // spawned (#1168, R24/R25/R28): there is no window in which a claimed row
+    // is owned but unknown to the cancel path, the lease fence, the held-claim
+    // reconciler or the drain. A registration under an earlier claim of this
+    // row cancels that stale attempt.
+    let run_token = CancellationToken::new();
+    state.registry().register_run_claimed(
+        rec.run_id.clone(),
+        run_token.clone(),
+        rec.tenant.clone(),
+        &claim,
+    );
     metrics::set_run_gauges(&state);
     let guard = InFlightGuard {
         state: state.clone(),
         run_id: rec.run_id.clone(),
+        claim: Some(claim),
     };
+    // The claim -> reload phase is bounded (#1168, R28): a secrets or history
+    // outage pins this slot for at most this long, then the claim is handed back.
+    let bound = tokio::time::Instant::now() + CLAIM_RELOAD_BOUND;
     tokio::spawn(async move {
         let guard = guard;
         let run_id = rec.run_id.clone();
@@ -408,14 +446,9 @@ fn resume_claimed(
             .await;
             return;
         };
-        // Registered before the config is loaded, so a cancel reaches a run
-        // whose reload is waiting out an outage.
-        let run_token = CancellationToken::new();
-        state
-            .registry()
-            .register_run(run_id.clone(), run_token.clone(), rec.tenant.clone());
         let deadline = retry_deadline(&rec);
-        let loaded = match reload_with_retry(&state, &rec, body, &run_token, deadline).await {
+        let loaded = match reload_with_retry(&state, &rec, body, &run_token, deadline, bound).await
+        {
             Ok(l) => l,
             Err(term) => {
                 stop_claimed(&state, &rec, term).await;
@@ -439,7 +472,7 @@ fn resume_claimed(
         {
             let coordinated = crate::runtime::under(
                 &principal,
-                shard_with_retry(&state, &rec, &loaded, sh.count, &run_token, deadline),
+                shard_with_retry(&state, &rec, &loaded, sh.count, &run_token, deadline, bound),
             )
             .await;
             match coordinated {
@@ -480,6 +513,10 @@ fn resume_claimed(
     });
 }
 
+/// How long a claimed run or shard may spend between its claim and its
+/// start (config reload, coordination) before it is handed back (#1168, R28).
+pub(crate) const CLAIM_RELOAD_BOUND: Duration = Duration::from_secs(300);
+
 /// The first wait between reload attempts of a claimed run; it doubles up to
 /// [`RELOAD_RETRY_MAX`] (#1051).
 pub(crate) const RELOAD_RETRY_BASE: Duration = Duration::from_secs(5);
@@ -492,14 +529,22 @@ fn retry_deadline(rec: &RunRecord) -> Option<tokio::time::Instant> {
         .map(|s| tokio::time::Instant::now() + Duration::from_secs(s))
 }
 
-/// End a claimed run that stopped before it executed: on shutdown a
-/// clustered run is handed back for a peer; anything else is finalized.
+/// End a claimed run that stopped before it executed: a hand-back (the
+/// reload bound, or a clustered shutdown) queues its release for a peer;
+/// anything else is finalized.
 async fn stop_claimed(state: &ServerState, rec: &RunRecord, term: Terminal) {
-    if matches!(term, Terminal::ShutdownFailed { .. })
-        && state.cluster().enabled()
-        && release_for_peer(state, &rec.run_id).await
-    {
-        return;
+    if !matches!(term, Terminal::HandBack { .. }) {
+        crate::runtime::server::forget_default_base_mismatch(&rec.run_id);
+    }
+    let hand_back_term = matches!(term, Terminal::HandBack { .. })
+        || (matches!(term, Terminal::ShutdownFailed { .. }) && state.cluster().enabled());
+    if hand_back_term {
+        if matches!(term, Terminal::HandBack { .. }) {
+            metrics::record_claim_reload_timeout("run");
+        }
+        if release_for_peer(state, rec).await {
+            return;
+        }
     }
     finalize(
         state,
@@ -512,42 +557,52 @@ async fn stop_claimed(state: &ServerState, rec: &RunRecord, term: Terminal) {
 }
 
 /// Wait `wait` before the next attempt of a claimed run's step: a cancel,
-/// a shutdown or the run's own timeout ends it with that terminal state.
+/// a shutdown or the run's own timeout ends it with that terminal state, and
+/// so does the claim's reload `bound` (a hand-back).
 #[allow(clippy::disallowed_methods)] // a runtime backoff timer, not a connector call
 async fn retry_pause(
     state: &ServerState,
     rec: &RunRecord,
     cancel: &CancellationToken,
     deadline: Option<tokio::time::Instant>,
+    bound: tokio::time::Instant,
     wait: Duration,
 ) -> Result<(), Terminal> {
-    let sleep = match deadline {
-        Some(d) => tokio::time::sleep_until(d.min(tokio::time::Instant::now() + wait)),
-        None => tokio::time::sleep(wait),
-    };
+    let mut until = (tokio::time::Instant::now() + wait).min(bound);
+    if let Some(d) = deadline {
+        until = until.min(d);
+    }
     let shutdown = state.shutdown_token();
     tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(Terminal::cancelled()),
         _ = shutdown.cancelled() => return Err(Terminal::shutdown_failed()),
-        _ = sleep => {}
+        _ = tokio::time::sleep_until(until) => {}
     }
     if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
         return Err(Terminal::timeout(rec.timeout_secs.unwrap_or(0)));
+    }
+    if tokio::time::Instant::now() >= bound {
+        return Err(Terminal::hand_back(format!(
+            "its config could not be re-loaded within {}s of the claim; handed back",
+            CLAIM_RELOAD_BOUND.as_secs()
+        )));
     }
     Ok(())
 }
 
 /// Re-load a claimed run's config. An error that may pass (the history or a
 /// secrets manager unavailable) is retried in place, with backoff, while this
-/// instance keeps the run's lease, until the run's own timeout or a cancel;
-/// any other error fails the run (#1051). `Err` is the run's terminal state.
+/// instance keeps the run's lease, until the run's own timeout, a cancel or
+/// the claim's reload `bound`; any other error fails the run (#1051). `Err`
+/// is the run's terminal state.
 async fn reload_with_retry(
     state: &ServerState,
     rec: &RunRecord,
     body: &str,
     cancel: &CancellationToken,
     deadline: Option<tokio::time::Instant>,
+    bound: tokio::time::Instant,
 ) -> Result<LoadedSubmission, Terminal> {
     let mut wait = RELOAD_RETRY_BASE;
     let mut attempt = 0u32;
@@ -564,6 +619,16 @@ async fn reload_with_retry(
                 invs: Vec::new(),
             });
         }
+        // A default-config mismatch is not waited out holding a concurrency
+        // slot: in a cluster the run goes back to pending so a replica whose
+        // default config matches (or this one, once reloaded) claims it.
+        if state.cluster().enabled()
+            && message.contains(crate::runtime::server::DEFAULT_CONFIG_CHANGED)
+        {
+            return Err(Terminal::hand_back(format!(
+                "this server's default config does not match the run's; handed back ({message})"
+            )));
+        }
         attempt += 1;
         metrics::record_run_reload_retry();
         tracing::warn!(
@@ -573,7 +638,7 @@ async fn reload_with_retry(
             error = %message,
             "re-loading a claimed run's config failed for now; retrying"
         );
-        retry_pause(state, rec, cancel, deadline, wait).await?;
+        retry_pause(state, rec, cancel, deadline, bound, wait).await?;
         wait = (wait * 2).min(RELOAD_RETRY_MAX);
     }
 }
@@ -588,20 +653,21 @@ async fn shard_with_retry(
     count: usize,
     cancel: &CancellationToken,
     deadline: Option<tokio::time::Instant>,
+    bound: tokio::time::Instant,
 ) -> Result<bool, Terminal> {
     let mut wait = RELOAD_RETRY_BASE;
     loop {
         if cancel.is_cancelled() {
             return Err(Terminal::cancelled());
         }
-        match coordinate_sharded_run(state, &rec.run_id, loaded, count, cancel).await {
+        match coordinate_sharded_run(state, rec, loaded, count, cancel).await {
             Ok(Coordinated::Whole) => return Ok(false),
             Ok(Coordinated::Sharded | Coordinated::Lost) => return Ok(true),
             Ok(Coordinated::Cancelled) => return Err(Terminal::cancelled()),
             Err(crate::error::CliError::HistoryUnavailable(m)) => {
                 metrics::record_run_reload_retry();
                 tracing::warn!(run_id = %rec.run_id, error = %m, "sharding a claimed run waits for the run history");
-                retry_pause(state, rec, cancel, deadline, wait).await?;
+                retry_pause(state, rec, cancel, deadline, bound, wait).await?;
                 wait = (wait * 2).min(RELOAD_RETRY_MAX);
             }
             Err(e) => {
@@ -646,13 +712,14 @@ enum Coordinated {
 /// [`RunHistory::coordinate_shards`]: crate::serve::history::RunHistory::coordinate_shards
 async fn coordinate_sharded_run(
     state: &ServerState,
-    run_id: &str,
+    rec: &RunRecord,
     loaded: &LoadedSubmission,
     count: usize,
     cancel: &CancellationToken,
 ) -> crate::error::CliResult<Coordinated> {
     use crate::error::CliError;
     use crate::serve::history::CoordinateOutcome;
+    let run_id = rec.run_id.as_str();
 
     // Sharding applies to a single-source pipeline; a matrix fan-out is not
     // shardable (each row is already an independent unit — use Mode A).
@@ -693,12 +760,10 @@ async fn coordinate_sharded_run(
             size_estimate: s.size_estimate,
         })
         .collect();
-    let mut sharded = state
-        .history()
-        .get(run_id)
-        .await
-        .map_err(history_cli_error)?
-        .ok_or_else(|| CliError::Internal(format!("run {run_id} vanished before sharding")))?;
+    // The claimed record itself, not a re-read (#1168, R27): a degraded
+    // history answers a read with its empty memory store, and the split is
+    // owner- and claim-fenced, so nothing a peer could have changed is lost.
+    let mut sharded = rec.clone();
     sharded.status = RunStatus::Sharded;
     let outcome = state
         .history()
@@ -750,38 +815,66 @@ fn history_cli_error(e: crate::serve::history::HistoryError) -> crate::error::Cl
 /// Execute one claimed shard (Mode B): rebuild + narrow the source to the shard,
 /// run it under a permit, owner-fenced-finalize the shard, then finalize the
 /// parent run once every shard is terminal.
-pub fn resume_claimed_shard(state: ServerState, claimed: ClaimedShard) {
+///
+/// Everything that makes the claim visible happens here, synchronously in the
+/// claim loop's frame (#1168, R24/R28): one cancel token for the whole life of
+/// the shard (reload, permit wait, execution) registered under the claim, the
+/// in-flight slot, and the execution permit the loop took before it claimed.
+pub fn resume_claimed_shard(
+    state: ServerState,
+    claimed: ClaimedShard,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
+    let ClaimedShard {
+        run_id,
+        shard_id,
+        descriptor,
+        run,
+        claim,
+    } = claimed;
+    let coop = CancellationToken::new();
+    state
+        .registry()
+        .register_shard_claimed(&run_id, &shard_id, coop.clone(), &claim);
+    // Count the shard in `in_flight` so the shutdown drain waits for it and
+    // fires the cooperative-flush cancel (audit #321 H5). The guard releases
+    // the slot + token on EVERY return path (including panic), so a shard can
+    // never leak the counter and wedge graceful shutdown.
+    state.registry().mark_shard_running();
+    let shard_guard = ShardInFlightGuard {
+        state: state.clone(),
+        run_id: run_id.clone(),
+        shard_id: shard_id.clone(),
+        claim: claim.clone(),
+    };
+    metrics::set_run_gauges(&state);
+    let bound = tokio::time::Instant::now() + CLAIM_RELOAD_BOUND;
     tokio::spawn(async move {
-        let ClaimedShard {
-            run_id,
-            shard_id,
-            descriptor,
-            run,
-        } = claimed;
-
+        let _shard_guard = shard_guard;
         let Some(body) = run.config_body.clone() else {
             tracing::error!(run_id, shard_id, "claimed shard's run has no stored config");
-            finalize_shard(&state, &run_id, &shard_id, ShardOutcome::Failed).await;
+            finalize_shard(&state, &run_id, &shard_id, ShardOutcome::Failed, &claim).await;
             return;
         };
-        // A retriable reload error is waited out in place (#1051).
-        let waiting = CancellationToken::new();
-        state
-            .registry()
-            .register_shard(&run_id, &shard_id, waiting.clone());
-        let loaded = reload_with_retry(&state, &run, &body, &waiting, retry_deadline(&run)).await;
-        state.registry().deregister_shard(&run_id, &shard_id);
+        // A retriable reload error is waited out in place (#1051), bounded
+        // by the claim's reload window (#1168, R28).
+        let loaded =
+            reload_with_retry(&state, &run, &body, &coop, retry_deadline(&run), bound).await;
         let loaded = match loaded {
             Ok(l) => l,
             Err(term) => {
                 let (outcome, reason) = match term {
                     Terminal::Cancelled { .. } => (ShardOutcome::Cancelled, None),
-                    Terminal::ShutdownFailed { .. } => {
+                    Terminal::HandBack { .. } | Terminal::ShutdownFailed { .. } => {
+                        if matches!(term, Terminal::HandBack { .. }) {
+                            metrics::record_claim_reload_timeout("shard");
+                        }
                         hand_back(
                             &state,
                             PendingFinalize::ReleaseShard {
                                 run_id: run_id.clone(),
                                 shard_id: shard_id.clone(),
+                                claim: claim.clone(),
                             },
                         )
                         .await;
@@ -795,41 +888,57 @@ pub fn resume_claimed_shard(state: ServerState, claimed: ClaimedShard) {
                     error = reason.as_deref().unwrap_or("cancelled"),
                     "re-loading shard config failed"
                 );
-                finalize_shard(&state, &run_id, &shard_id, outcome).await;
+                finalize_shard(&state, &run_id, &shard_id, outcome, &claim).await;
                 return;
             }
         };
+        // A cancel (or the lease fence) that fired while the reload ran.
+        if coop.is_cancelled() {
+            finalize_shard(&state, &run_id, &shard_id, ShardOutcome::Cancelled, &claim).await;
+            return;
+        }
 
-        let _permit = state
-            .semaphore()
-            .acquire_owned()
-            .await
-            .expect("semaphore not closed");
+        let _permit = match permit {
+            Some(p) => p,
+            None => state
+                .semaphore()
+                .acquire_owned()
+                .await
+                .expect("semaphore not closed"),
+        };
+        if coop.is_cancelled() {
+            finalize_shard(&state, &run_id, &shard_id, ShardOutcome::Cancelled, &claim).await;
+            return;
+        }
+        // The shard starts only while this instance still holds this claim
+        // (#1168, R26): a peer (or a later claim of this instance) that took
+        // the row over runs it, and this attempt never reaches a sink.
+        let history = state.history();
+        match start_claimed(&state, &coop, "shard", || {
+            history.start_shard(&run_id, &shard_id, Fence::Claimed(&claim))
+        })
+        .await
+        {
+            StartOutcome::Started => {}
+            StartOutcome::Lost => return,
+            StartOutcome::Refused => {
+                hand_back(
+                    &state,
+                    PendingFinalize::ReleaseShard {
+                        run_id: run_id.clone(),
+                        shard_id: shard_id.clone(),
+                        claim: claim.clone(),
+                    },
+                )
+                .await;
+                return;
+            }
+        }
 
         let shard = faucet_core::ShardSpec {
             id: shard_id.clone(),
             descriptor,
             size_estimate: None,
-        };
-        // Register a per-shard cooperative-cancel token BEFORE running so a
-        // cross-instance cancel reaches this shard: `cancel_run` flags the parent
-        // → `pending_shard_cancellations` → the claim loop calls
-        // `registry().cancel_run_shards(run_id)`, which fires this token. Removed
-        // on return so a terminated shard never leaks a token (shard accounting is
-        // separate from the run's `in_flight`, so a plain `deregister` is used).
-        let coop = CancellationToken::new();
-        state
-            .registry()
-            .register_shard(&run_id, &shard_id, coop.clone());
-        // Count the shard in `in_flight` so the shutdown drain waits for it and
-        // fires the cooperative-flush cancel (audit #321 H5). The guard releases
-        // the slot + token on EVERY return path (including panic), so a shard can
-        // never leak the counter and wedge graceful shutdown.
-        state.registry().mark_shard_running();
-        let _shard_guard = ShardInFlightGuard {
-            state: state.clone(),
-            run_id: run_id.clone(),
-            shard_id: shard_id.clone(),
         };
         let principal = crate::runtime::Principal::stored(&state, AuthContext::runtime(), &run);
         let (outcome, exit) = crate::runtime::under(
@@ -848,6 +957,7 @@ pub fn resume_claimed_shard(state: ServerState, claimed: ClaimedShard) {
                     run.clock.clone(),
                     run.concurrency,
                     run.submitted_at,
+                    run.started_at,
                 ),
             ),
         )
@@ -856,12 +966,13 @@ pub fn resume_claimed_shard(state: ServerState, claimed: ClaimedShard) {
         // A clustered shutdown hands the shard back to the cluster instead of
         // failing it, as it does a whole run (#789 SERVE-25): a peer resumes it
         // from its per-shard bookmark.
-        if exit == ShardExit::Fenced {
+        if exit == ShardExit::Fenced || (exit == ShardExit::Shutdown && state.cluster().enabled()) {
             hand_back(
                 &state,
                 PendingFinalize::ReleaseShard {
                     run_id: run_id.clone(),
                     shard_id: shard_id.clone(),
+                    claim: claim.clone(),
                 },
             )
             .await;
@@ -872,32 +983,8 @@ pub fn resume_claimed_shard(state: ServerState, claimed: ClaimedShard) {
             }
             return;
         }
-        if exit == ShardExit::Shutdown && state.cluster().enabled() {
-            match state.history().release_shard(&run_id, &shard_id).await {
-                Ok(true) => {
-                    tracing::info!(
-                        run_id,
-                        shard_id,
-                        "shutdown: shard handed back to the cluster as pending"
-                    );
-                    drop(_shard_guard);
-                    if !state.registry().has_run_shards(&run_id) {
-                        state.log_hub().finish(&run_id);
-                        schedule_log_drop(state.clone(), run_id.clone());
-                    }
-                    return;
-                }
-                Ok(false) => {}
-                Err(e) => tracing::warn!(
-                    run_id,
-                    shard_id,
-                    error = %e,
-                    "shutdown: could not requeue the shard"
-                ),
-            }
-        }
 
-        finalize_shard(&state, &run_id, &shard_id, outcome).await;
+        finalize_shard(&state, &run_id, &shard_id, outcome, &claim).await;
         // The last of this run's shards on this instance closes its log
         // buffer: SSE readers get `End`, the tail is persisted and the
         // buffer is dropped after the drain window (#789 SERVE-35).
@@ -907,6 +994,71 @@ pub fn resume_claimed_shard(state: ServerState, claimed: ClaimedShard) {
             schedule_log_drop(state.clone(), run_id.clone());
         }
     });
+}
+
+/// What [`start_claimed`] decided.
+enum StartOutcome {
+    Started,
+    /// A peer, or a later claim of this instance, holds the row: nothing runs.
+    Lost,
+    /// The start could not be recorded: nothing runs, the claim is released.
+    Refused,
+}
+
+/// Record that a claimed run or shard is starting, fenced by its claim
+/// (#1168, R26). A write the history refuses for a reason that may pass is
+/// retried for at most [`start_retry`]; one still failing means this instance
+/// cannot prove it owns the row, so it does not run it.
+#[allow(clippy::disallowed_methods)] // a runtime backoff timer, not a connector call
+async fn start_claimed<F, Fut>(
+    state: &ServerState,
+    cancel: &CancellationToken,
+    kind: &'static str,
+    mut start: F,
+) -> StartOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, crate::serve::history::HistoryError>>,
+{
+    let deadline = tokio::time::Instant::now() + start_retry(state.lease_ttl());
+    let mut wait = Duration::from_millis(250);
+    loop {
+        match start().await {
+            Ok(true) => return StartOutcome::Started,
+            Ok(false) => {
+                metrics::record_run_lost_ownership();
+                metrics::record_stale_attempt("start");
+                metrics::record_run_start_refused(kind, "lost");
+                tracing::warn!(
+                    kind,
+                    "claim is no longer this instance's; not executing it here"
+                );
+                return StartOutcome::Lost;
+            }
+            Err(e) => {
+                let now = tokio::time::Instant::now();
+                if !e.is_transient() || now >= deadline || cancel.is_cancelled() {
+                    metrics::record_run_start_refused(kind, "history");
+                    tracing::error!(
+                        kind,
+                        error = %e,
+                        fenced = state.cluster().is_fenced(),
+                        "could not record the start of a claimed run; not executing it, handing \
+                         the claim back"
+                    );
+                    return StartOutcome::Refused;
+                }
+                tokio::time::sleep(wait.min(deadline - now)).await;
+                wait = (wait * 2).min(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+/// How long a claimed run's start is retried: a third of the lease TTL, at
+/// most ten seconds (#1168, R26).
+pub(crate) fn start_retry(lease_ttl: Duration) -> Duration {
+    (lease_ttl / 3).min(Duration::from_secs(10))
 }
 
 /// Run one shard's pipeline (single node, source narrowed via `opts.shard`).
@@ -926,6 +1078,7 @@ async fn execute_shard(
     clock_flag: Option<String>,
     concurrency: Option<usize>,
     submitted_at: DateTime<Utc>,
+    run_started_at: Option<DateTime<Utc>>,
 ) -> (ShardOutcome, ShardExit) {
     let auth = match loaded.auth_catalog() {
         Ok(a) => a,
@@ -951,13 +1104,10 @@ async fn execute_shard(
     };
     // A shard's budget is the run's: granted from the run's ledger, measured
     // from when the run started.
-    let run_started = match state.history().get(run_id).await {
-        Ok(rec) => rec.and_then(|r| r.started_at).unwrap_or(submitted_at),
-        Err(e) => {
-            tracing::warn!(run_id, shard_id, error = %e, "shard: could not read the run's start");
-            submitted_at
-        }
-    };
+    // From the claimed record, not a history read (#1168, R27): a degraded
+    // history would answer with its empty memory store and mis-anchor the
+    // run's duration budget.
+    let run_started = run_started_at.unwrap_or(submitted_at);
     // `coop` is the per-shard cancel token registered by `resume_claimed_shard`;
     // a cross-instance cancel (F10), a server shutdown, or a timeout all fire it
     // so the shard's pipeline flushes at its next page boundary. A shard is not
@@ -1072,11 +1222,18 @@ enum ShardExit {
 /// retried from the lease loop: until it lands the shard row reads `running`
 /// under this instance's renewed lease, so no peer reclaims it and the parent
 /// would otherwise stay `sharded` for good.
-async fn finalize_shard(state: &ServerState, run_id: &str, shard_id: &str, outcome: ShardOutcome) {
+async fn finalize_shard(
+    state: &ServerState,
+    run_id: &str,
+    shard_id: &str,
+    outcome: ShardOutcome,
+    claim: &ClaimToken,
+) {
     let pending = PendingFinalize::Shard {
         run_id: run_id.to_string(),
         shard_id: shard_id.to_string(),
         outcome,
+        claim: claim.clone(),
     };
     if let Err(e) = write_pending(state, &pending).await {
         tracing::error!(
@@ -1127,7 +1284,7 @@ pub(crate) async fn maybe_finalize_parent(state: &ServerState, run_id: &str) {
             // from two instances delivers a single callback (#481). Re-read the
             // record: `finalize_sharded_parent` takes fields, not the record, so
             // this is the only way to get the persisted terminal state.
-            match state.history().get(run_id).await {
+            match state.history().get_authoritative(run_id).await {
                 Ok(Some(rec)) => finalized_elsewhere(state, &rec).await,
                 Ok(None) => tracing::warn!(
                     run_id,
@@ -1256,11 +1413,8 @@ pub(crate) async fn enqueue(
         ..
     } = admitted;
 
-    let dynamic_rows_digest = if state.cluster().enabled() {
-        crate::runtime::server::dynamic_rows_digest(&loaded)?
-    } else {
-        None
-    };
+    // Recorded on a single server too, so a restart's resume is checked.
+    let dynamic_rows_digest = crate::runtime::server::dynamic_rows_digest(&loaded)?;
     // At-least-once duplicate-write warning for clustered / source-sharded runs
     // with an append-mode destination (F26/F39).
     let sharded = loaded.cfg.shard.as_ref().is_some_and(|s| s.count >= 2);
@@ -1329,6 +1483,12 @@ pub(crate) async fn enqueue(
         loaded.cfg.name.as_deref(),
     );
 
+    // The key as stored in the idempotency table (tenant-scoped); also what
+    // the run's record write confirms (#1168, R56).
+    let scoped_key = req
+        .idempotency_key
+        .as_deref()
+        .map(|k| idempotency_scope(principal.tenant(), k));
     // Idempotency claim (if a key was supplied).
     if let Some(key) = &req.idempotency_key {
         // Fold the run-affecting request fields (clock / timeout_secs / labels)
@@ -1344,6 +1504,18 @@ pub(crate) async fn enqueue(
         );
         let fp = crate::serve::pools::fold_fingerprint(fp, req.pool.as_deref());
         let key = idempotency_scope(principal.tenant(), key);
+        // A claim whose run was never recorded is in doubt until it is old
+        // enough that its submitter cannot still be alive, and is taken over
+        // only once every member confirms its claims (#1168, R56).
+        let policy = crate::serve::history::InDoubtPolicy {
+            after: idem_in_doubt(state.lease_ttl()),
+            takeover: crate::runtime::server::members_have(
+                &state,
+                crate::serve::history::CAP_IDEM_CONFIRM,
+            )
+            .await
+            .map_err(ServeError::from)?,
+        };
         let claim = |fp: String| {
             let state = state.clone();
             let key = key.clone();
@@ -1351,7 +1523,13 @@ pub(crate) async fn enqueue(
             async move {
                 state
                     .history()
-                    .claim_idempotency(&key, &fp, &run_id, state.idempotency_retention())
+                    .claim_idempotency_confirmed(
+                        &key,
+                        &fp,
+                        &run_id,
+                        state.idempotency_retention(),
+                        policy,
+                    )
                     .await
                     .map_err(ServeError::from)
             }
@@ -1372,6 +1550,19 @@ pub(crate) async fn enqueue(
             }
             Claim::Conflict => {
                 return Err(ServeError::Conflict(IDEMPOTENCY_CONFLICT.into()));
+            }
+            Claim::InDoubt(_) => {
+                metrics::record_idempotency_in_doubt("retry_later");
+                return Err(ServeError::IdempotencyInDoubt {
+                    retry_after_secs: IDEM_RETRY_AFTER_SECS,
+                });
+            }
+            Claim::RunRemoved(_) => {
+                return Err(ServeError::NotFoundBecause(
+                    "the run for this idempotency key was removed by retention; submit again \
+                     with a new key"
+                        .into(),
+                ));
             }
         }
         // A `Fresh` claim is recorded BEFORE the record upsert below. The memory
@@ -1403,6 +1594,9 @@ pub(crate) async fn enqueue(
     rec.tenant = principal.tenant().map(str::to_string);
     rec.selection = req.selection.clone();
     rec.dynamic_rows_digest = dynamic_rows_digest;
+    if state.cluster().enabled() {
+        rec.default_base_digest = state.default_base_digest();
+    }
     rec.depends_on = req.depends_on.clone().filter(|d| !d.is_empty());
     rec.host_access = req.server_file;
     rec.caller_config = principal.caller_body();
@@ -1460,15 +1654,42 @@ pub(crate) async fn enqueue(
             release_orphaned_claim(&state, &req, &run_id).await;
             return Err(e);
         }
-        if let Err(e) = state.history().upsert_coordinated(&rec).await {
-            if req.sealed_params.is_some() {
-                crate::serve::sealed::forget(&state, &run_id).await;
+        // The run record and the confirmation of the idempotency claim are one
+        // transaction (#1168, R56): the claim is still this run's, or nothing
+        // is written.
+        match state
+            .history()
+            .insert_new_confirming(&rec, scoped_key.as_deref())
+            .await
+        {
+            Ok(crate::serve::history::AdmitOutcome::Inserted) => {}
+            Ok(crate::serve::history::AdmitOutcome::Exists) => {
+                if req.sealed_params.is_some() {
+                    crate::serve::sealed::forget(&state, &run_id).await;
+                }
+                release_orphaned_claim(&state, &req, &run_id).await;
+                return Err(ServeError::Internal(format!(
+                    "run id {run_id} is already recorded"
+                )));
             }
-            // The record write that should follow a `Fresh` claim failed — release
-            // the orphaned claim so a replay starts fresh instead of 404-ing for
-            // the whole retention window (F21). Best-effort.
-            release_orphaned_claim(&state, &req, &run_id).await;
-            return Err(ServeError::from(e));
+            Ok(crate::serve::history::AdmitOutcome::ClaimLost) => {
+                // Only this submitter's own run id is forgotten: the takeover
+                // run has another id, so the winner's sealed values stay.
+                if req.sealed_params.is_some() {
+                    crate::serve::sealed::forget(&state, &run_id).await;
+                }
+                return Err(claim_lost());
+            }
+            Err(e) => {
+                if req.sealed_params.is_some() {
+                    crate::serve::sealed::forget(&state, &run_id).await;
+                }
+                // The record write that should follow a `Fresh` claim failed — release
+                // the orphaned claim so a replay starts fresh instead of 404-ing for
+                // the whole retention window (F21). Best-effort.
+                release_orphaned_claim(&state, &req, &run_id).await;
+                return Err(ServeError::from(e));
+            }
         }
         // The admission lock is per instance, so two instances can both have
         // admitted the last slot: re-count with the record in place and back
@@ -1509,13 +1730,20 @@ pub(crate) async fn enqueue(
     }
     // The admission write is never kept in memory only (#1050): a history
     // that fails now refuses the run before anything has run.
-    match state.history().insert_new(&rec).await {
-        Ok(true) => {}
-        Ok(false) => {
+    match state
+        .history()
+        .insert_new_confirming(&rec, scoped_key.as_deref())
+        .await
+    {
+        Ok(crate::serve::history::AdmitOutcome::Inserted) => {}
+        Ok(crate::serve::history::AdmitOutcome::Exists) => {
             release_orphaned_claim(&state, &req, &run_id).await;
             return Err(ServeError::Internal(format!(
                 "run id {run_id} is already recorded"
             )));
+        }
+        Ok(crate::serve::history::AdmitOutcome::ClaimLost) => {
+            return Err(claim_lost());
         }
         Err(e) => {
             // See the cluster path above: release the orphaned claim (F21).
@@ -1558,6 +1786,27 @@ pub(crate) async fn enqueue(
         status: RunStatus::Queued,
         submitted_at,
     })
+}
+
+/// How long a client is told to wait before retrying a submission whose
+/// idempotency claim is still in doubt (#1168, R56).
+const IDEM_RETRY_AFTER_SECS: u64 = 5;
+
+/// How long an idempotency claim whose run is not yet recorded is in doubt
+/// (its submitter may still be about to record it): `max(60 s, 2 x lease TTL)`
+/// (#1168, R56).
+pub(crate) fn idem_in_doubt(lease_ttl: Duration) -> Duration {
+    Duration::from_secs(60).max(lease_ttl * 2)
+}
+
+/// The answer for a submitter whose idempotency claim was taken over while it
+/// was recording its run: nothing was recorded, the key now belongs to another
+/// run (#1168, R56).
+fn claim_lost() -> ServeError {
+    metrics::record_idempotency_in_doubt("claim_lost");
+    ServeError::IdempotencyInDoubt {
+        retry_after_secs: IDEM_RETRY_AFTER_SECS,
+    }
 }
 
 /// Record a tenant run in the run → tenant mapping (#709) so a listing can
@@ -1751,11 +2000,16 @@ impl Drop for ReservationGuard {
 struct InFlightGuard {
     state: ServerState,
     run_id: String,
+    /// The claim this attempt runs under (`None`: a single-server run); only
+    /// its own registry entry is dropped (#1168, R25).
+    claim: Option<ClaimToken>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.state.registry().mark_finished(&self.run_id);
+        self.state
+            .registry()
+            .mark_finished_claimed(&self.run_id, self.claim.as_ref());
         metrics::set_run_gauges(&self.state);
     }
 }
@@ -1768,13 +2022,16 @@ struct ShardInFlightGuard {
     state: ServerState,
     run_id: String,
     shard_id: String,
+    claim: ClaimToken,
 }
 
 impl Drop for ShardInFlightGuard {
     fn drop(&mut self) {
-        self.state
-            .registry()
-            .mark_shard_finished(&self.run_id, &self.shard_id);
+        self.state.registry().mark_shard_finished_claimed(
+            &self.run_id,
+            &self.shard_id,
+            Some(&self.claim),
+        );
         metrics::set_run_gauges(&self.state);
     }
 }
@@ -1805,9 +2062,17 @@ enum Terminal {
         records: u64,
         invs: Vec<InvocationRecord>,
     },
+    /// A claimed run or shard that could not get started within the claim's
+    /// reload window: released for a peer (or a later poll), not failed
+    /// (#1168, R28).
+    HandBack { reason: String },
 }
 
 impl Terminal {
+    fn hand_back(reason: String) -> Self {
+        Terminal::HandBack { reason }
+    }
+
     fn cancelled() -> Self {
         Terminal::Cancelled {
             records: 0,
@@ -1901,6 +2166,13 @@ impl Terminal {
                 records,
                 invs,
                 Some("server shutdown before the run finished".into()),
+            ),
+            Terminal::HandBack { reason } => (
+                RunStatus::Failed,
+                "claim_reload_timeout",
+                0,
+                Vec::new(),
+                Some(reason),
             ),
         }
     }
@@ -2188,6 +2460,7 @@ async fn execute_run(
             InFlightGuard {
                 state: state.clone(),
                 run_id: run_id.clone(),
+                claim: None,
             }
         }
     };
@@ -2202,20 +2475,25 @@ async fn execute_run(
             stop_claimed(&state, &own, Terminal::cancelled()).await;
             return;
         }
-        match state.history().start_owned(&own).await {
-            Ok(true) => {}
-            Ok(false) => {
-                metrics::record_run_lost_ownership();
-                tracing::warn!(%run_id, "run is owned by another replica now; not executing it here");
+        // The start is fenced by the claim and must be recorded before
+        // anything reaches a sink (#1168, R26): a run that cannot prove it
+        // still owns its row is handed back, never executed.
+        let history = state.history();
+        match start_claimed(&state, &run_token, "run", || history.start_owned(&own)).await {
+            StartOutcome::Started => {}
+            StartOutcome::Lost => return,
+            StartOutcome::Refused => {
+                hand_back(
+                    &state,
+                    PendingFinalize::ReleaseRun {
+                        rec: Box::new(own.clone()),
+                    },
+                )
+                .await;
+                state.log_hub().finish(&run_id);
+                schedule_log_drop(state.clone(), run_id.clone());
                 return;
             }
-            Err(e) => tracing::warn!(
-                %run_id,
-                error = %e,
-                fenced = state.cluster().is_fenced(),
-                history_reachable = state.cluster().history_reachable(),
-                "could not record the run as running; the lease fence still guards it"
-            ),
         }
     } else if let Err(e) = state.history().upsert(&own).await {
         tracing::warn!(%run_id, error = %e, "could not record the run as running");
@@ -2467,8 +2745,10 @@ async fn execute_run(
     if shutting_down
         && state.cluster().enabled()
         && matches!(terminal, Terminal::ShutdownFailed { .. })
-        && release_for_peer(&state, &run_id).await
+        && release_for_peer(&state, &own).await
     {
+        // A history that is down now keeps the release queued until it
+        // answers, instead of failing the run (#1168, R27).
         state.log_hub().finish(&run_id);
         schedule_log_drop(state.clone(), run_id.clone());
         return;
@@ -2479,7 +2759,7 @@ async fn execute_run(
         hand_back(
             &state,
             PendingFinalize::ReleaseRun {
-                run_id: run_id.clone(),
+                rec: Box::new(own.clone()),
             },
         )
         .await;
@@ -2495,22 +2775,30 @@ async fn execute_run(
     // `_guard` drops here → mark_finished + gauge refresh.
 }
 
-/// Requeue a run this instance owns as `pending` for a peer. `false` when it
-/// could not be released (the caller then fails it as before).
-async fn release_for_peer(state: &ServerState, run_id: &str) -> bool {
-    let rec = match state.history().get(run_id).await {
-        Ok(Some(r)) => r,
-        _ => return false,
-    };
-    match state.history().release_owned(&rec).await {
+/// Requeue a run this instance holds as `pending` for a peer, from its own
+/// claimed record (never a read, #1168 R27). `true` = handled: released, or
+/// queued because the history refused it for now (the lease keeps renewing
+/// until it lands, so no peer re-runs it meanwhile). `false` = the store
+/// answered that the run is not this instance's to release; the caller then
+/// writes its fenced terminal result, which is a no-op if it is not ours.
+pub(crate) async fn release_for_peer(state: &ServerState, own: &RunRecord) -> bool {
+    match state.history().release_owned(own).await {
         Ok(true) => {
-            tracing::info!(%run_id, "shutdown: run handed back to the cluster as pending");
+            tracing::info!(run_id = %own.run_id, "run handed back to the cluster as pending");
+            state.cluster().kick();
             true
         }
         Ok(false) => false,
         Err(e) => {
-            tracing::warn!(%run_id, error = %e, "shutdown: could not requeue the run");
-            false
+            tracing::warn!(
+                run_id = %own.run_id,
+                error = %e,
+                "could not hand the run back yet; retrying from the lease loop"
+            );
+            state.queue_finalize(PendingFinalize::ReleaseRun {
+                rec: Box::new(own.clone()),
+            });
+            true
         }
     }
 }
@@ -2542,7 +2830,12 @@ async fn finalize(
                 run_id,
                 "finalize: the run task holds no copy of its record; reading it from the history"
             );
-            state.history().get(run_id).await.ok().flatten()
+            state
+                .history()
+                .get_authoritative(run_id)
+                .await
+                .ok()
+                .flatten()
         }
     };
     let pending = match own {
@@ -2568,6 +2861,7 @@ async fn finalize(
             reason,
             refusals: 0,
             retry_at: None,
+            claim: None,
         },
     };
     if let Err(e) = write_pending(state, &pending).await {
@@ -2604,17 +2898,26 @@ pub(crate) enum PendingFinalize {
         refusals: u32,
         /// No retry before this instant (clustered backoff).
         retry_at: Option<std::time::Instant>,
+        /// The claim the run ran under (`None`: a single-server run).
+        claim: Option<ClaimToken>,
     },
-    /// One shard's owner-fenced terminal state.
+    /// One shard's owner- and claim-fenced terminal state.
     Shard {
         run_id: String,
         shard_id: String,
         outcome: ShardOutcome,
+        claim: ClaimToken,
     },
-    /// A run this instance's fence interrupted, to hand back as `pending`.
-    ReleaseRun { run_id: String },
-    /// A shard this instance's fence interrupted, to hand back as `pending`.
-    ReleaseShard { run_id: String, shard_id: String },
+    /// A run this instance holds and will not run (its fence, a clustered
+    /// shutdown, a start that could not be recorded), to hand back as
+    /// `pending`. Carries the claimed record, so no read can miss it (#1168).
+    ReleaseRun { rec: Box<RunRecord> },
+    /// A shard this instance holds and will not run, to hand back as `pending`.
+    ReleaseShard {
+        run_id: String,
+        shard_id: String,
+        claim: ClaimToken,
+    },
 }
 
 impl PendingFinalize {
@@ -2623,8 +2926,42 @@ impl PendingFinalize {
             PendingFinalize::Run { rec, .. } => &rec.run_id,
             PendingFinalize::Status { run_id, .. }
             | PendingFinalize::Shard { run_id, .. }
-            | PendingFinalize::ReleaseRun { run_id }
             | PendingFinalize::ReleaseShard { run_id, .. } => run_id,
+            PendingFinalize::ReleaseRun { rec } => &rec.run_id,
+        }
+    }
+
+    /// The claim this write still holds: a run or shard whose result waits for
+    /// the backend is live, never an orphan (#1168, R24).
+    pub(crate) fn lease_key(&self) -> Option<crate::serve::history::LeaseKey> {
+        use crate::serve::history::LeaseKey;
+        match self {
+            PendingFinalize::Run { rec, .. } => rec.claim.clone().map(|claim| LeaseKey {
+                key: rec.run_id.clone(),
+                claim: Some(claim),
+            }),
+            PendingFinalize::ReleaseRun { rec } => rec.claim.clone().map(|claim| LeaseKey {
+                key: rec.run_id.clone(),
+                claim: Some(claim),
+            }),
+            PendingFinalize::Status { run_id, claim, .. } => claim.clone().map(|claim| LeaseKey {
+                key: run_id.clone(),
+                claim: Some(claim),
+            }),
+            PendingFinalize::Shard {
+                run_id,
+                shard_id,
+                claim,
+                ..
+            }
+            | PendingFinalize::ReleaseShard {
+                run_id,
+                shard_id,
+                claim,
+            } => Some(LeaseKey {
+                key: crate::serve::registry::shard_key(run_id, shard_id),
+                claim: Some(claim.clone()),
+            }),
         }
     }
 
@@ -2674,11 +3011,13 @@ async fn write_pending(
             finished_at,
             error,
             reason,
+            claim,
             ..
         } => {
+            let fence = Fence::of(claim.as_ref());
             match state
                 .history()
-                .finalize_status_owned(run_id, *status, *finished_at, error.clone())
+                .finalize_status_owned(run_id, *status, *finished_at, error.clone(), fence)
                 .await?
             {
                 Some(rec) => completed(state, &rec, reason).await,
@@ -2694,12 +3033,14 @@ async fn write_pending(
             run_id,
             shard_id,
             outcome,
+            claim,
         } => {
             if !state
                 .history()
-                .finalize_shard(run_id, shard_id, *outcome)
+                .finalize_shard(run_id, shard_id, *outcome, Fence::Claimed(claim))
                 .await?
             {
+                metrics::record_stale_attempt("finalize");
                 tracing::warn!(
                     run_id,
                     shard_id,
@@ -2709,25 +3050,35 @@ async fn write_pending(
             maybe_finalize_parent(state, run_id).await;
             Ok(())
         }
-        PendingFinalize::ReleaseRun { run_id } => {
-            let released = match state.history().get(run_id).await? {
-                Some(rec) => state.history().release_owned(&rec).await?,
-                None => false,
-            };
-            if released {
-                tracing::info!(%run_id, "fence: run handed back to the cluster as pending");
+        PendingFinalize::ReleaseRun { rec } => {
+            // From the claimed record, never a read (#1168, R27): a degraded
+            // history answers a read with "no such run", which would settle
+            // the release. Only the primary's `false` means it is not ours.
+            let run_id = &rec.run_id;
+            if state.history().release_owned(rec).await? {
+                tracing::info!(%run_id, "run handed back to the cluster as pending");
                 state.cluster().kick();
             } else {
-                tracing::warn!(%run_id, "fence: run is no longer this instance's; not handed back");
+                metrics::record_stale_attempt("release");
+                tracing::warn!(%run_id, "run is no longer this instance's; not handed back");
             }
             Ok(())
         }
-        PendingFinalize::ReleaseShard { run_id, shard_id } => {
-            if state.history().release_shard(run_id, shard_id).await? {
-                tracing::info!(%run_id, %shard_id, "fence: shard handed back to the cluster as pending");
+        PendingFinalize::ReleaseShard {
+            run_id,
+            shard_id,
+            claim,
+        } => {
+            if state
+                .history()
+                .release_shard(run_id, shard_id, Fence::Claimed(claim))
+                .await?
+            {
+                tracing::info!(%run_id, %shard_id, "shard handed back to the cluster as pending");
                 state.cluster().kick();
             } else {
-                tracing::warn!(%run_id, %shard_id, "fence: shard is no longer this instance's; not handed back");
+                metrics::record_stale_attempt("release");
+                tracing::warn!(%run_id, %shard_id, "shard is no longer this instance's; not handed back");
             }
             Ok(())
         }
@@ -2758,9 +3109,10 @@ async fn finalize_owned(
     if state.history().finalize_owned(rec).await? {
         completed(state, rec, reason).await;
     } else {
+        metrics::record_stale_attempt("finalize");
         tracing::warn!(
             run_id = %rec.run_id,
-            "finalize: run was reclaimed by another instance; discarding result"
+            "finalize: run was reclaimed by another instance (or claimed again); discarding result"
         );
     }
     Ok(())
@@ -2779,11 +3131,22 @@ fn status_retry_delay(refusals: u32) -> Duration {
 /// Retry every terminal write (a run's or a shard's) that failed earlier; one
 /// that fails again stays queued. Returns how many were written.
 pub(crate) async fn retry_pending_finalize(state: &ServerState) -> usize {
+    retry_pending_finalize_with(state, false).await
+}
+
+/// [`retry_pending_finalize`], optionally ignoring a status's retry backoff
+/// (the shutdown drain, #1168 R29). The whole pass holds
+/// [`ServerState::finalize_pass`]: a write taken out of the queue is in
+/// neither the queue nor the registry, and the held-claim reconciler must not
+/// look at the claims while that is so (R24).
+pub(crate) async fn retry_pending_finalize_with(state: &ServerState, force: bool) -> usize {
+    let _pass = state.finalize_pass().lock().await;
     let mut written = 0;
     for pending in state.take_pending_finalize() {
-        if let PendingFinalize::Status {
-            retry_at: Some(at), ..
-        } = &pending
+        if !force
+            && let PendingFinalize::Status {
+                retry_at: Some(at), ..
+            } = &pending
             && *at > std::time::Instant::now()
         {
             state.queue_finalize(pending);
@@ -2810,6 +3173,7 @@ pub(crate) async fn retry_pending_finalize(state: &ServerState) -> usize {
                     reason,
                     refusals: 0,
                     retry_at: None,
+                    claim: rec.claim.clone(),
                 }
             }
             other => other,
@@ -2828,6 +3192,7 @@ pub(crate) async fn retry_pending_finalize(state: &ServerState) -> usize {
                         error,
                         reason,
                         refusals,
+                        claim,
                         ..
                     } = pending
                     else {
@@ -2850,6 +3215,7 @@ pub(crate) async fn retry_pending_finalize(state: &ServerState) -> usize {
                         reason,
                         refusals: refusals + 1,
                         retry_at: Some(std::time::Instant::now() + delay),
+                        claim,
                     });
                 } else {
                     tracing::error!(
@@ -2875,6 +3241,61 @@ pub(crate) async fn retry_pending_finalize(state: &ServerState) -> usize {
     written
 }
 
+/// The longest the shutdown waits for held terminal writes to land (#1168, R29).
+const FINALIZE_DRAIN_MAX: Duration = Duration::from_secs(15);
+
+/// `min(shutdown grace, 15 s)`: how long the shutdown drain of held terminal
+/// writes may take.
+pub(crate) fn finalize_drain(shutdown_grace: Duration) -> Duration {
+    shutdown_grace.min(FINALIZE_DRAIN_MAX)
+}
+
+/// Write the terminal results still queued before the server stops (#1168,
+/// R29): a result this instance knows but could not write (the history was
+/// down) is not dropped by a graceful shutdown. Runs while the lease loop
+/// still renews, so no peer requeues the run meanwhile. Entries still queued
+/// at `bound` are logged and **left in the queue** (they stay live for the
+/// held-claim reconciler and are never released, which would re-run a run
+/// whose rows already landed); their leases lapse and failover applies, the
+/// documented at-least-once contract of a crash. Returns how many it
+/// abandoned.
+#[allow(clippy::disallowed_methods)] // a shutdown poll timer, not a connector call
+pub(crate) async fn drain_pending_finalize(state: &ServerState, bound: Duration) -> usize {
+    if state.pending_finalize_len() == 0 {
+        return 0;
+    }
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // Each history call is bounded by what is left of the drain, so a
+        // stalled backend ends the pass instead of holding the shutdown; a
+        // call that times out leaves its write queued.
+        crate::serve::history::fallback::with_call_bound(
+            remaining.max(Duration::from_millis(100)),
+            retry_pending_finalize_with(state, true),
+        )
+        .await;
+        let left = state.pending_finalize_len();
+        if left == 0 {
+            metrics::record_finalize_drain("drained", 1);
+            return 0;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let ids = state.pending_finalize_ids();
+            tracing::error!(
+                abandoned = left,
+                run_ids = ?ids,
+                "shutdown: terminal writes the history never took; their runs keep their rows \
+                 and are re-run by a peer once the leases lapse (at-least-once)"
+            );
+            metrics::record_finalize_drain("abandoned", left as u64);
+            metrics::record_pending_finalize_abandoned(left as u64);
+            return left;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 /// Finalize every `sharded` parent whose shards are all terminal but which no
 /// shard task finalized inline (F11), firing the completion side effects for
 /// each one this call won. Returns how many it finalized.
@@ -2884,7 +3305,12 @@ pub(crate) async fn sweep_sharded_parents(
     let done = state
         .history()
         .finalize_completed_sharded_parents_records()
-        .await?;
+        .await;
+    // Parents this binary cannot read are surfaced, never silently skipped
+    // for good (#1168, R30).
+    let blocked = state.history().sweep_blocked();
+    metrics::set_sweep_blocked(blocked.len());
+    let done = done?;
     for rec in &done {
         finalized_elsewhere(state, rec).await;
     }
@@ -3134,6 +3560,7 @@ mod tests {
             run_id: &str,
             shard_id: &str,
             outcome: ShardOutcome,
+            _fence: Fence<'_>,
         ) -> Result<bool, crate::serve::history::HistoryError> {
             if self.down.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(crate::serve::history::HistoryError::Backend("down".into()));
@@ -3151,6 +3578,10 @@ mod tests {
             if self.down.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(crate::serve::history::HistoryError::Backend("down".into()));
             }
+            // As a real store: a run that is not stored is not releasable.
+            if self.inner.get(&rec.run_id).await?.is_none() {
+                return Ok(false);
+            }
             let mut rec = rec.clone();
             rec.status = RunStatus::Pending;
             self.inner.upsert(&rec).await.map(|_| true)
@@ -3159,6 +3590,7 @@ mod tests {
             &self,
             run_id: &str,
             shard_id: &str,
+            _fence: Fence<'_>,
         ) -> Result<bool, crate::serve::history::HistoryError> {
             if self.down.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(crate::serve::history::HistoryError::Backend("down".into()));
@@ -3199,7 +3631,7 @@ mod tests {
         hand_back(
             &state,
             PendingFinalize::ReleaseRun {
-                run_id: "r1".into(),
+                rec: Box::new(rec.clone()),
             },
         )
         .await;
@@ -3208,6 +3640,7 @@ mod tests {
             PendingFinalize::ReleaseShard {
                 run_id: "r1".into(),
                 shard_id: "0".into(),
+                claim: ClaimToken::mint(),
             },
         )
         .await;
@@ -3230,7 +3663,13 @@ mod tests {
         hand_back(
             &state,
             PendingFinalize::ReleaseRun {
-                run_id: "gone".into(),
+                rec: Box::new(RunRecord::queued(
+                    "gone".into(),
+                    None,
+                    BTreeMap::new(),
+                    None,
+                    Utc::now(),
+                )),
             },
         )
         .await;
@@ -3239,6 +3678,7 @@ mod tests {
             PendingFinalize::ReleaseShard {
                 run_id: "r1".into(),
                 shard_id: "9".into(),
+                claim: ClaimToken::mint(),
             },
         )
         .await;
@@ -3247,6 +3687,7 @@ mod tests {
         let p = PendingFinalize::ReleaseShard {
             run_id: "r1".into(),
             shard_id: "0".into(),
+            claim: ClaimToken::mint(),
         };
         assert_eq!(p.run_id(), "r1");
     }
@@ -3440,10 +3881,103 @@ mod tests {
             reason: "cancelled",
             refusals: 1,
             retry_at: Some(std::time::Instant::now()),
+            claim: None,
         });
         assert_eq!(retry_pending_finalize(&state).await, 1);
         let done = state.history().get("r1").await.unwrap().unwrap();
         assert_eq!(done.status, RunStatus::Cancelled);
+    }
+
+    /// The shutdown drain (#1168, R29): a terminal write the backend refused
+    /// lands once the backend answers inside the drain bound, and is
+    /// abandoned (left queued, never cleared) when it never does.
+    #[tokio::test]
+    async fn the_shutdown_drain_writes_held_results_or_abandons_them() {
+        let mut config = crate::serve::test_support::test_config();
+        config.cluster.enabled = true;
+        let history = std::sync::Arc::new(FlakyFinalize {
+            inner: crate::serve::history::memory::MemoryHistory::new(Duration::from_secs(60)),
+            down: std::sync::atomic::AtomicBool::new(true),
+            shards: Default::default(),
+        });
+        let state = ServerState::new(
+            &config,
+            None,
+            CancellationToken::new(),
+            history.clone(),
+            crate::serve::logs::LogHub::new(),
+            None,
+            #[cfg(feature = "triggers")]
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        let started = Utc::now();
+        let mut rec = RunRecord::queued("r1".into(), None, BTreeMap::new(), None, started);
+        rec.status = RunStatus::Running;
+        state.history().upsert(&rec).await.unwrap();
+        finalize(
+            &state,
+            Some(rec.clone()),
+            "r1",
+            started,
+            Terminal::Completed {
+                records: 3,
+                invs: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(state.pending_finalize_len(), 1);
+        // Never recovers inside the bound: abandoned, still queued, still live.
+        let abandoned = drain_pending_finalize(&state, Duration::from_millis(700)).await;
+        assert_eq!(abandoned, 1);
+        assert_eq!(state.pending_finalize_len(), 1, "never cleared at shutdown");
+        // Recovers during the drain: the original outcome lands.
+        let back = history.clone();
+        #[allow(clippy::disallowed_methods)] // the outage ends on a timer
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            back.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(
+            drain_pending_finalize(&state, Duration::from_secs(10)).await,
+            0
+        );
+        assert_eq!(state.pending_finalize_len(), 0);
+        let done = state.history().get("r1").await.unwrap().unwrap();
+        assert_eq!(done.status, RunStatus::Completed);
+    }
+
+    /// R26: a start the history refuses (for good, or past the bounded retry)
+    /// is `Refused`, a fenced-out start is `Lost`, and neither runs anything.
+    #[tokio::test]
+    async fn a_start_that_cannot_be_recorded_is_refused_not_run() {
+        use crate::serve::history::HistoryError;
+        let state = crate::serve::test_support::test_state();
+        let cancel = CancellationToken::new();
+        let r = start_claimed(&state, &cancel, "run", || async { Ok(true) }).await;
+        assert!(matches!(r, StartOutcome::Started));
+        let r = start_claimed(&state, &cancel, "run", || async { Ok(false) }).await;
+        assert!(matches!(r, StartOutcome::Lost));
+        let r = start_claimed(&state, &cancel, "run", || async {
+            Err(HistoryError::Backend("corrupt".into()))
+        })
+        .await;
+        assert!(
+            matches!(r, StartOutcome::Refused),
+            "a lasting error is refused at once"
+        );
+        let r = start_claimed(&state, &cancel, "run", || async {
+            Err(HistoryError::Unreachable("down".into()))
+        })
+        .await;
+        assert!(
+            matches!(r, StartOutcome::Refused),
+            "a transient one after the bound"
+        );
+        assert_eq!(
+            start_retry(Duration::from_secs(30)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(start_retry(Duration::from_secs(6)), Duration::from_secs(2));
     }
 
     #[test]
@@ -3489,7 +4023,14 @@ mod tests {
             #[cfg(feature = "triggers")]
             crate::serve::triggers::health::TriggersHandle::empty(),
         );
-        finalize_shard(&state, "r1", "0", ShardOutcome::Completed).await;
+        finalize_shard(
+            &state,
+            "r1",
+            "0",
+            ShardOutcome::Completed,
+            &ClaimToken::mint(),
+        )
+        .await;
         assert!(history.shards.lock().unwrap().is_empty());
         assert_eq!(retry_pending_finalize(&state).await, 0);
         history
@@ -3737,6 +4278,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_inline_action_counts_for_the_drain_and_is_refused_while_draining() {
+        let state = crate::serve::test_support::test_state();
+        let permit = inline_permit(&state).expect("a slot is free");
+        assert_eq!(state.registry().inline_ops(), 1);
+        drop(permit);
+        assert_eq!(state.registry().inline_ops(), 0);
+        state.set_draining();
+        assert!(matches!(inline_permit(&state), Err(ServeError::Draining)));
+        // The refused attempt released its count and its slot.
+        assert_eq!(state.registry().inline_ops(), 0);
+        assert_eq!(state.semaphore().available_permits(), 4);
+    }
+
+    #[tokio::test]
     async fn a_queued_run_is_failed_by_a_shutdown_before_it_starts() {
         let state = crate::serve::test_support::test_state();
         let _held = state.semaphore().acquire_many_owned(4).await.unwrap();
@@ -3762,6 +4317,7 @@ mod tests {
             "version: 1\npipeline:\n  source: {{ type: webhook, config: {{ listen_addr: \"127.0.0.1:0\", timeout_secs: 60 }} }}\n  sink: {{ type: jsonl, config: {{ path: \"{}\", append: true }} }}\n",
             dir.path().join("out.jsonl").display()
         ));
+        rec.claim = Some(ClaimToken::mint());
         state.history().upsert(&rec).await.unwrap();
         resume_claimed_run(state.clone(), rec);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -3868,6 +4424,7 @@ mod tests {
             cors_origins: vec![],
             body_limit_bytes: 1_048_576,
             shutdown_grace: Duration::from_secs(60),
+            shutdown_inline_grace: Duration::from_secs(30),
             retain_terminal_runs: Duration::from_secs(60),
             idempotency_retention: Duration::from_secs(60),
             log_retention: std::time::Duration::from_secs(0),
@@ -3997,6 +4554,7 @@ mod tests {
             cors_origins: vec![],
             body_limit_bytes: 1_048_576,
             shutdown_grace: Duration::from_secs(60),
+            shutdown_inline_grace: Duration::from_secs(30),
             retain_terminal_runs: Duration::from_secs(60),
             idempotency_retention: Duration::from_secs(60),
             log_retention: std::time::Duration::from_secs(0),
@@ -4098,6 +4656,7 @@ mod tests {
             cors_origins: vec![],
             body_limit_bytes: 1_048_576,
             shutdown_grace: Duration::from_secs(60),
+            shutdown_inline_grace: Duration::from_secs(30),
             retain_terminal_runs: Duration::from_secs(60),
             idempotency_retention: Duration::from_secs(60),
             log_retention: std::time::Duration::from_secs(0),
@@ -4253,6 +4812,7 @@ mod tests {
             cors_origins: vec![],
             body_limit_bytes: 1_048_576,
             shutdown_grace: Duration::from_secs(60),
+            shutdown_inline_grace: Duration::from_secs(30),
             retain_terminal_runs: Duration::from_secs(60),
             idempotency_retention: Duration::from_secs(60),
             log_retention: std::time::Duration::from_secs(0),
@@ -4363,6 +4923,14 @@ mod tests {
             dir: &std::path::Path,
             cluster: crate::serve::cluster::ClusterConfig,
         ) -> ServerState {
+            sqlite_state_slots(dir, cluster, 4).await
+        }
+
+        async fn sqlite_state_slots(
+            dir: &std::path::Path,
+            cluster: crate::serve::cluster::ClusterConfig,
+            slots: usize,
+        ) -> ServerState {
             let url = format!("sqlite://{}/h.db", dir.display());
             let history = Arc::new(
                 SqliteHistory::connect(
@@ -4378,13 +4946,14 @@ mod tests {
                 listen: "127.0.0.1:0".parse().unwrap(),
                 log_format: crate::cli::LogFormat::Text,
                 auth: AuthMode::None,
-                max_concurrent_runs: 4,
+                max_concurrent_runs: slots,
                 max_queued_runs: 4,
                 default_config_path: None,
                 history: HistoryBackendSpec::Memory,
                 cors_origins: vec![],
                 body_limit_bytes: 1_048_576,
                 shutdown_grace: Duration::from_secs(60),
+                shutdown_inline_grace: Duration::from_secs(30),
                 retain_terminal_runs: Duration::from_secs(60),
                 idempotency_retention: Duration::from_secs(60),
                 log_retention: std::time::Duration::from_secs(0),
@@ -4442,6 +5011,123 @@ mod tests {
             .expect("load submission")
         }
 
+        /// The claim this instance holds on a running shard.
+        async fn claim_of(state: &ServerState, run: &str, shard: &str) -> ClaimToken {
+            state
+                .history()
+                .claims_held()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|h| h.key == format!("{run}::{shard}"))
+                .expect("the shard is claimed by this instance")
+                .claim
+        }
+
+        /// R24: a claim the history holds for this instance with no execution
+        /// registered (its response was lost) is released without an attempt
+        /// bump; a registered one, one whose result is queued, and a pass in
+        /// progress are left alone.
+        #[tokio::test]
+        async fn a_held_claim_with_no_execution_is_released() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cluster = crate::serve::cluster::ClusterConfig::disabled();
+            cluster.enabled = true;
+            let state = sqlite_state_with(dir.path(), cluster).await;
+            for id in ["orphan", "live", "queued"] {
+                let mut r = RunRecord::queued(id.into(), None, BTreeMap::new(), None, Utc::now());
+                r.status = RunStatus::Pending;
+                r.config_body = Some("version: 1".into());
+                state.history().upsert(&r).await.unwrap();
+            }
+            let claimed = state
+                .history()
+                .claim_pending(10, &crate::serve::pools::default_only())
+                .await
+                .unwrap();
+            assert_eq!(claimed.len(), 3);
+            let by = |id: &str| claimed.iter().find(|r| r.run_id == id).unwrap().clone();
+            let live = by("live");
+            state.registry().register_run_claimed(
+                "live".into(),
+                CancellationToken::new(),
+                None,
+                live.claim.as_ref().unwrap(),
+            );
+            state.queue_finalize(PendingFinalize::Run {
+                rec: Box::new(by("queued")),
+                reason: "ok",
+                failures: 0,
+            });
+
+            // A pass in progress: skipped.
+            let pass = state.finalize_pass().lock().await;
+            assert_eq!(
+                crate::serve::cluster::reconcile_held(&state, false).await,
+                0
+            );
+            drop(pass);
+
+            assert_eq!(
+                crate::serve::cluster::reconcile_held(&state, false).await,
+                1
+            );
+            let get = async |id: &str| state.history().get(id).await.unwrap().unwrap();
+            let orphan = get("orphan").await;
+            assert_eq!((orphan.status, orphan.attempt), (RunStatus::Pending, 0));
+            assert_eq!(get("live").await.status, RunStatus::Running);
+            assert_eq!(get("queued").await.status, RunStatus::Running);
+            // It is claimable again, once.
+            let again = state
+                .history()
+                .claim_pending(10, &crate::serve::pools::default_only())
+                .await
+                .unwrap();
+            assert_eq!(again.len(), 1);
+        }
+
+        /// R28: with one execution slot, a backlog of shards is claimed one
+        /// at a time, however many polls pass while it reloads.
+        #[tokio::test]
+        async fn claimed_shards_are_bounded_by_the_execution_slots() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cluster = crate::serve::cluster::ClusterConfig::disabled();
+            cluster.enabled = true;
+            cluster.poll = Duration::from_millis(20);
+            let state = sqlite_state_slots(dir.path(), cluster, 1).await;
+            let mut run = RunRecord::queued("r".into(), None, BTreeMap::new(), None, Utc::now());
+            run.status = RunStatus::Sharded;
+            run.config_body = Some(UNREADABLE.into());
+            state.history().upsert(&run).await.unwrap();
+            let shards: Vec<ShardInsert> = (0..5)
+                .map(|i| ShardInsert {
+                    shard_id: i.to_string(),
+                    descriptor: serde_json::json!({}),
+                    size_estimate: None,
+                })
+                .collect();
+            state.history().insert_shards("r", &shards).await.unwrap();
+            let stop = CancellationToken::new();
+            let looping = tokio::spawn(crate::serve::cluster::claim_loop(
+                state.clone(),
+                stop.clone(),
+            ));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let p = state.history().shard_progress("r").await.unwrap();
+            assert_eq!((p.running, p.pending), (1, 4), "{p:?}");
+            stop.cancel();
+            state.shutdown_token().cancel();
+            let _ = looping.await;
+        }
+
+        /// A run's stored record, or a queued one when it was never stored.
+        async fn stored(state: &ServerState, run_id: &str) -> RunRecord {
+            match state.history().get(run_id).await.unwrap() {
+                Some(rec) => rec,
+                None => RunRecord::queued(run_id.into(), None, BTreeMap::new(), None, Utc::now()),
+            }
+        }
+
         async fn seed_run(state: &ServerState, run_id: &str, status: RunStatus) {
             let mut rec = RunRecord::queued(run_id.into(), None, BTreeMap::new(), None, Utc::now());
             rec.status = status;
@@ -4483,7 +5169,16 @@ mod tests {
             rec.timeout_secs = Some(30);
             let cancel = CancellationToken::new();
             cancel.cancel();
-            let r = shard_with_retry(&state, &rec, &l, 4, &cancel, None).await;
+            let r = shard_with_retry(
+                &state,
+                &rec,
+                &l,
+                4,
+                &cancel,
+                None,
+                tokio::time::Instant::now() + Duration::from_secs(3600),
+            )
+            .await;
             assert!(matches!(r, Err(Terminal::Cancelled { .. })), "cancelled");
             let r = shard_with_retry(
                 &state,
@@ -4492,6 +5187,7 @@ mod tests {
                 4,
                 &CancellationToken::new(),
                 Some(tokio::time::Instant::now()),
+                tokio::time::Instant::now() + Duration::from_secs(3600),
             )
             .await;
             assert!(
@@ -4499,7 +5195,16 @@ mod tests {
                 "timed out"
             );
             state.shutdown_token().cancel();
-            let r = shard_with_retry(&state, &rec, &l, 4, &CancellationToken::new(), None).await;
+            let r = shard_with_retry(
+                &state,
+                &rec,
+                &l,
+                4,
+                &CancellationToken::new(),
+                None,
+                tokio::time::Instant::now() + Duration::from_secs(3600),
+            )
+            .await;
             assert!(
                 matches!(r, Err(Terminal::ShutdownFailed { .. })),
                 "handed back on shutdown"
@@ -4518,9 +5223,15 @@ mod tests {
             )
             .await;
             assert_eq!(
-                coordinate_sharded_run(&state, "r", &l, 4, &CancellationToken::new())
-                    .await
-                    .unwrap(),
+                coordinate_sharded_run(
+                    &state,
+                    &stored(&state, "r").await,
+                    &l,
+                    4,
+                    &CancellationToken::new()
+                )
+                .await
+                .unwrap(),
                 Coordinated::Whole
             );
         }
@@ -4540,9 +5251,15 @@ mod tests {
             ))
             .await;
             assert_eq!(
-                coordinate_sharded_run(&state, "r", &l, 4, &CancellationToken::new())
-                    .await
-                    .unwrap(),
+                coordinate_sharded_run(
+                    &state,
+                    &stored(&state, "r").await,
+                    &l,
+                    4,
+                    &CancellationToken::new()
+                )
+                .await
+                .unwrap(),
                 Coordinated::Whole
             );
         }
@@ -4561,9 +5278,15 @@ mod tests {
             )
             .await;
             assert_eq!(
-                coordinate_sharded_run(&state, "r", &l, 4, &CancellationToken::new())
-                    .await
-                    .unwrap(),
+                coordinate_sharded_run(
+                    &state,
+                    &stored(&state, "r").await,
+                    &l,
+                    4,
+                    &CancellationToken::new()
+                )
+                .await
+                .unwrap(),
                 Coordinated::Sharded
             );
             // 4 shards inserted; parent flipped to Sharded.
@@ -4619,9 +5342,15 @@ mod tests {
             seed_run(&state, "flagged", RunStatus::Running).await;
             state.history().request_cancel("flagged").await.unwrap();
             assert_eq!(
-                coordinate_sharded_run(&state, "flagged", &l, 2, &CancellationToken::new())
-                    .await
-                    .unwrap(),
+                coordinate_sharded_run(
+                    &state,
+                    &stored(&state, "flagged").await,
+                    &l,
+                    2,
+                    &CancellationToken::new()
+                )
+                .await
+                .unwrap(),
                 Coordinated::Cancelled
             );
             assert_eq!(
@@ -4657,9 +5386,15 @@ mod tests {
             held.status = RunStatus::Running;
             peer.upsert(&held).await.unwrap();
             assert_eq!(
-                coordinate_sharded_run(&state, "held", &l, 2, &CancellationToken::new())
-                    .await
-                    .unwrap(),
+                coordinate_sharded_run(
+                    &state,
+                    &stored(&state, "held").await,
+                    &l,
+                    2,
+                    &CancellationToken::new()
+                )
+                .await
+                .unwrap(),
                 Coordinated::Lost
             );
             assert_eq!(
@@ -4671,20 +5406,38 @@ mod tests {
             let cancel = CancellationToken::new();
             cancel.cancel();
             assert_eq!(
-                coordinate_sharded_run(&state, "mine", &l, 2, &cancel)
+                coordinate_sharded_run(&state, &stored(&state, "mine").await, &l, 2, &cancel)
                     .await
                     .unwrap(),
                 Coordinated::Cancelled
             );
             let rec = state.history().get("mine").await.unwrap().unwrap();
-            let r = shard_with_retry(&state, &rec, &l, 2, &cancel, None).await;
+            let r = shard_with_retry(
+                &state,
+                &rec,
+                &l,
+                2,
+                &cancel,
+                None,
+                tokio::time::Instant::now() + Duration::from_secs(3600),
+            )
+            .await;
             assert!(matches!(r, Err(Terminal::Cancelled { .. })));
             assert_eq!(
                 state.history().shard_progress("mine").await.unwrap().total,
                 0
             );
 
-            let r = shard_with_retry(&state, &rec, &l, 2, &CancellationToken::new(), None).await;
+            let r = shard_with_retry(
+                &state,
+                &rec,
+                &l,
+                2,
+                &CancellationToken::new(),
+                None,
+                tokio::time::Instant::now() + Duration::from_secs(3600),
+            )
+            .await;
             assert!(matches!(r, Ok(true)));
             assert_eq!(
                 state.history().shard_progress("mine").await.unwrap().total,
@@ -4695,9 +5448,15 @@ mod tests {
                 RunStatus::Sharded
             );
             assert_eq!(
-                coordinate_sharded_run(&state, "mine", &l, 2, &CancellationToken::new())
-                    .await
-                    .unwrap(),
+                coordinate_sharded_run(
+                    &state,
+                    &stored(&state, "mine").await,
+                    &l,
+                    2,
+                    &CancellationToken::new()
+                )
+                .await
+                .unwrap(),
                 Coordinated::Sharded,
                 "a split this instance already made is not split again"
             );
@@ -4791,6 +5550,7 @@ mod tests {
                         "r",
                         &i.to_string(),
                         crate::serve::history::ShardOutcome::Completed,
+                        Fence::Claimed(&claim_of(&state, "r", &i.to_string()).await),
                     )
                     .await
                     .unwrap();
@@ -4809,12 +5569,22 @@ mod tests {
             seed_sharded_with_shards(&state, "r", 2).await;
             state
                 .history()
-                .finalize_shard("r", "0", crate::serve::history::ShardOutcome::Completed)
+                .finalize_shard(
+                    "r",
+                    "0",
+                    crate::serve::history::ShardOutcome::Completed,
+                    Fence::Claimed(&claim_of(&state, "r", "0").await),
+                )
                 .await
                 .unwrap();
             state
                 .history()
-                .finalize_shard("r", "1", crate::serve::history::ShardOutcome::Failed)
+                .finalize_shard(
+                    "r",
+                    "1",
+                    crate::serve::history::ShardOutcome::Failed,
+                    Fence::Claimed(&claim_of(&state, "r", "1").await),
+                )
                 .await
                 .unwrap();
             maybe_finalize_parent(&state, "r").await;
@@ -4832,7 +5602,12 @@ mod tests {
             // Only one shard finalized → run stays Sharded.
             state
                 .history()
-                .finalize_shard("r", "0", crate::serve::history::ShardOutcome::Completed)
+                .finalize_shard(
+                    "r",
+                    "0",
+                    crate::serve::history::ShardOutcome::Completed,
+                    Fence::Claimed(&claim_of(&state, "r", "0").await),
+                )
                 .await
                 .unwrap();
             maybe_finalize_parent(&state, "r").await;
@@ -4911,6 +5686,7 @@ mod tests {
                 None,
                 None,
                 Utc::now(),
+                None,
             )
             .await
             .0;
@@ -4966,7 +5742,7 @@ mod tests {
                 .unwrap();
             assert_eq!(claimed.len(), 1);
 
-            resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap());
+            resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap(), None);
 
             // Poll until the parent run reaches a terminal state (the spawned
             // task runs the shard, finalizes it, then finalizes the parent).
@@ -5014,6 +5790,7 @@ mod tests {
                         None,
                         None,
                         Utc::now(),
+                        None,
                     )
                     .await
                 }
@@ -5069,7 +5846,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(claimed.len(), 1);
-            resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap());
+            resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap(), None);
             tokio::time::sleep(Duration::from_millis(500)).await;
             state.shutdown_token().cancel();
             let mut progress = state.history().shard_progress("r").await.unwrap();
@@ -5093,7 +5870,13 @@ mod tests {
                     .len(),
                 2
             );
-            assert!(!state.history().release_shard("r", "nope").await.unwrap());
+            assert!(
+                !state
+                    .history()
+                    .release_shard("r", "nope", Fence::Unclaimed)
+                    .await
+                    .unwrap()
+            );
         }
 
         /// A cancel answered from a local token is recorded in the history
@@ -5300,7 +6083,7 @@ mod tests {
                 .claim_shards(1, &crate::serve::pools::default_only())
                 .await
                 .unwrap();
-            resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap());
+            resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap(), None);
             tokio::time::sleep(Duration::from_millis(500)).await;
             state.cluster().set_fenced(Some(Duration::from_secs(2)));
             state.registry().cancel_all();
@@ -5345,7 +6128,7 @@ mod tests {
                 .claim_shards(1, &crate::serve::pools::default_only())
                 .await
                 .unwrap();
-            resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap());
+            resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap(), None);
 
             let mut status = RunStatus::Sharded;
             for _ in 0..100 {
@@ -5359,9 +6142,11 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn coordinate_returns_err_when_source_build_fails() {
-            // A shardable-looking source with an invalid config fails to build →
-            // coordinate_sharded_run surfaces the error (the caller fails the run).
+        async fn coordinate_of_a_run_whose_row_is_gone_is_lost_not_failed() {
+            // The split is fenced on the claimed row (#1168, R27): a row that is
+            // not stored (or is another's) is `Lost`, never a failed run. (This
+            // test used to see an error here only because the coordinator read
+            // the run back, and a miss on that read failed a valid run.)
             let dir = tempfile::tempdir().unwrap();
             let state = sqlite_state(dir.path()).await;
             // s3 missing the required `file_format` field → build_source errors.
@@ -5371,10 +6156,17 @@ mod tests {
                  sink: { type: stdout, config: {} }\n",
             )
             .await;
-            assert!(
-                coordinate_sharded_run(&state, "r", &l, 4, &CancellationToken::new())
-                    .await
-                    .is_err()
+            assert_eq!(
+                coordinate_sharded_run(
+                    &state,
+                    &stored(&state, "r").await,
+                    &l,
+                    4,
+                    &CancellationToken::new()
+                )
+                .await
+                .unwrap(),
+                Coordinated::Lost
             );
         }
 
@@ -5405,6 +6197,7 @@ mod tests {
                 None,
                 None,
                 Utc::now(),
+                None,
             )
             .await
             .0;
@@ -5443,7 +6236,7 @@ mod tests {
                 .claim_shards(1, &crate::serve::pools::default_only())
                 .await
                 .unwrap();
-            resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap());
+            resume_claimed_shard(state.clone(), claimed.into_iter().next().unwrap(), None);
 
             let mut status = RunStatus::Sharded;
             for _ in 0..100 {
@@ -5557,6 +6350,7 @@ mod tests {
                         "r",
                         &i.to_string(),
                         crate::serve::history::ShardOutcome::Completed,
+                        Fence::Claimed(&claim_of(&state, "r", &i.to_string()).await),
                     )
                     .await
                     .unwrap();
@@ -5613,6 +6407,7 @@ mod tests {
                         "r",
                         &i.to_string(),
                         crate::serve::history::ShardOutcome::Completed,
+                        Fence::Claimed(&claim_of(&state, "r", &i.to_string()).await),
                     )
                     .await
                     .unwrap();
@@ -5639,17 +6434,32 @@ mod tests {
             seed_sharded_with_shards(&state, "r", 3).await;
             state
                 .history()
-                .finalize_shard("r", "0", crate::serve::history::ShardOutcome::Completed)
+                .finalize_shard(
+                    "r",
+                    "0",
+                    crate::serve::history::ShardOutcome::Completed,
+                    Fence::Claimed(&claim_of(&state, "r", "0").await),
+                )
                 .await
                 .unwrap();
             state
                 .history()
-                .finalize_shard("r", "1", crate::serve::history::ShardOutcome::Failed)
+                .finalize_shard(
+                    "r",
+                    "1",
+                    crate::serve::history::ShardOutcome::Failed,
+                    Fence::Claimed(&claim_of(&state, "r", "1").await),
+                )
                 .await
                 .unwrap();
             state
                 .history()
-                .finalize_shard("r", "2", crate::serve::history::ShardOutcome::Completed)
+                .finalize_shard(
+                    "r",
+                    "2",
+                    crate::serve::history::ShardOutcome::Completed,
+                    Fence::Claimed(&claim_of(&state, "r", "2").await),
+                )
                 .await
                 .unwrap();
             let n = state
@@ -5672,7 +6482,12 @@ mod tests {
             // Only one shard terminal → the parent stays sharded.
             state
                 .history()
-                .finalize_shard("r", "0", crate::serve::history::ShardOutcome::Completed)
+                .finalize_shard(
+                    "r",
+                    "0",
+                    crate::serve::history::ShardOutcome::Completed,
+                    Fence::Claimed(&claim_of(&state, "r", "0").await),
+                )
                 .await
                 .unwrap();
             let n = state
@@ -5723,6 +6538,7 @@ mod tests {
                 UNREADABLE,
                 &CancellationToken::new(),
                 retry_deadline(&rec),
+                tokio::time::Instant::now() + Duration::from_secs(3600),
             )
             .await;
             assert!(matches!(r, Err(Terminal::Timeout { secs: 12, .. })));
@@ -5740,6 +6556,7 @@ mod tests {
             let mut rec = RunRecord::queued("r".into(), None, BTreeMap::new(), None, Utc::now());
             rec.status = RunStatus::Running;
             rec.config_body = Some(UNREADABLE.into());
+            rec.claim = Some(ClaimToken::mint());
             state.history().upsert(&rec).await.unwrap();
             resume_claimed_run(state.clone(), rec);
             eventually(async || state.registry().is_registered("r")).await;
@@ -5804,14 +6621,20 @@ mod tests {
             let l = loaded(s3_config()).await;
             let gone = crate::serve::test_support::test_state();
             let rec = RunRecord::queued("ghost".into(), None, BTreeMap::new(), None, Utc::now());
-            let r = shard_with_retry(&gone, &rec, &l, 4, &CancellationToken::new(), None).await;
-            match r {
-                Err(Terminal::Failed { reason, .. }) => {
-                    assert!(reason.starts_with("sharding: "), "{reason}");
-                    assert!(reason.contains("vanished"), "{reason}");
-                }
-                _ => panic!("expected a failed run"),
-            }
+            let r = shard_with_retry(
+                &gone,
+                &rec,
+                &l,
+                4,
+                &CancellationToken::new(),
+                None,
+                tokio::time::Instant::now() + Duration::from_secs(3600),
+            )
+            .await;
+            // A run whose record is gone is no failure (#1168, R27): the split
+            // is fenced on the claimed row, and a lost row is not this
+            // instance's to fail.
+            assert!(matches!(r, Ok(true)));
 
             let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let flaky = Arc::new(crate::serve::test_support::Flaky {
@@ -5841,7 +6664,16 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 back.store(false, std::sync::atomic::Ordering::Release);
             });
-            let r = shard_with_retry(&state, &rec, &l, 4, &CancellationToken::new(), None).await;
+            let r = shard_with_retry(
+                &state,
+                &rec,
+                &l,
+                4,
+                &CancellationToken::new(),
+                None,
+                tokio::time::Instant::now() + Duration::from_secs(3600),
+            )
+            .await;
             assert!(matches!(r, Ok(true)));
             assert_eq!(status_of(&state, "r").await, Some(RunStatus::Sharded));
         }
@@ -5870,25 +6702,32 @@ mod tests {
             seed_sharded_with_shards(&state, "r", 3).await;
             let mut run = RunRecord::queued("r".into(), None, BTreeMap::new(), None, Utc::now());
             run.config_body = Some(UNREADABLE.into());
+            let mut tokens = std::collections::BTreeMap::new();
+            for shard in ["0", "1", "2"] {
+                tokens.insert(shard, claim_of(&state, "r", shard).await);
+            }
             let claim = |shard: &str, run: &RunRecord| ClaimedShard {
                 run_id: "r".into(),
                 shard_id: shard.into(),
                 descriptor: serde_json::json!({}),
                 run: run.clone(),
+                claim: tokens[shard].clone(),
             };
             let progress = async || state.history().shard_progress("r").await.unwrap();
 
             let mut timed = run.clone();
             timed.timeout_secs = Some(0);
-            resume_claimed_shard(state.clone(), claim("0", &timed));
+            resume_claimed_shard(state.clone(), claim("0", &timed), None);
             eventually(async || progress().await.failed == 1).await;
+            // The shard's guard drops its registry entry just after the write.
+            eventually(async || !state.registry().has_run_shards("r")).await;
 
-            resume_claimed_shard(state.clone(), claim("1", &run));
+            resume_claimed_shard(state.clone(), claim("1", &run), None);
             eventually(async || state.registry().has_run_shards("r")).await;
             assert_eq!(state.registry().cancel_run_shards("r"), 1);
             eventually(async || progress().await.cancelled == 1).await;
 
-            resume_claimed_shard(state.clone(), claim("2", &run));
+            resume_claimed_shard(state.clone(), claim("2", &run), None);
             eventually(async || state.registry().has_run_shards("r")).await;
             state.shutdown_token().cancel();
             eventually(async || progress().await.pending == 1).await;
@@ -6034,5 +6873,665 @@ mod tests {
             crate::serve::sealed::restore(sp.body(), sp.values()).unwrap(),
             out.config
         );
+    }
+
+    #[test]
+    fn a_handed_back_run_reports_a_claim_reload_timeout() {
+        let t = Terminal::hand_back("reload took too long".into());
+        let (status, reason, records, invs, err) = t.into_parts();
+        assert_eq!(status, RunStatus::Failed);
+        assert_eq!(reason, "claim_reload_timeout");
+        assert_eq!(records, 0);
+        assert!(invs.is_empty());
+        assert_eq!(err.as_deref(), Some("reload took too long"));
+        // A hand-back keeps nothing from a partial stop.
+        assert!(matches!(
+            Terminal::hand_back("x".into()).with_partial(5, Vec::new()),
+            Terminal::HandBack { .. }
+        ));
+    }
+
+    #[test]
+    fn a_lost_idempotency_claim_answers_in_doubt() {
+        match claim_lost() {
+            ServeError::IdempotencyInDoubt { retry_after_secs } => {
+                assert_eq!(retry_after_secs, IDEM_RETRY_AFTER_SECS)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// A release the history refuses for now is queued, and a queued release
+    /// keeps the claim's lease alive.
+    #[tokio::test]
+    async fn a_refused_release_is_queued_and_keeps_its_lease() {
+        let (state, history) = flaky_state(true);
+        let mut rec = RunRecord::queued("r1".into(), None, BTreeMap::new(), None, Utc::now());
+        rec.status = RunStatus::Running;
+        rec.claim = Some(ClaimToken::mint());
+        state.history().upsert(&rec).await.unwrap();
+        assert!(
+            release_for_peer(&state, &rec).await,
+            "queued counts as handled"
+        );
+        let pending = PendingFinalize::ReleaseRun {
+            rec: Box::new(rec.clone()),
+        };
+        let key = pending
+            .lease_key()
+            .expect("a claimed release holds its lease");
+        assert_eq!(key.key, "r1");
+        assert_eq!(key.claim, rec.claim);
+        history
+            .down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(retry_pending_finalize(&state).await, 1);
+        let now = state.history().get("r1").await.unwrap().unwrap();
+        assert_eq!(now.status, RunStatus::Pending);
+        // An unstored run is not this instance's to release.
+        let mut gone = rec.clone();
+        gone.run_id = "gone".into();
+        assert!(!release_for_peer(&state, &gone).await);
+    }
+
+    // ---- Round 3: failure paths of the claim, admission and finalize code ----
+
+    type Hist = crate::serve::history::HistoryError;
+
+    /// A memory-backed history whose claim, admission, start and finalize
+    /// answers are scripted per test.
+    #[derive(Default)]
+    struct Scripted {
+        inner: Option<crate::serve::history::memory::MemoryHistory>,
+        claim: Option<fn() -> Claim>,
+        admit: Option<fn() -> Result<crate::serve::history::AdmitOutcome, Hist>>,
+        start_owned: Option<fn() -> Result<bool, Hist>>,
+        start_shard: Option<fn() -> Result<bool, Hist>>,
+        stale_finalize: bool,
+        released_runs: std::sync::atomic::AtomicUsize,
+        released_shards: std::sync::atomic::AtomicUsize,
+        shard_outcomes: std::sync::Mutex<Vec<ShardOutcome>>,
+    }
+
+    impl Scripted {
+        fn new() -> Self {
+            Scripted {
+                inner: Some(crate::serve::history::memory::MemoryHistory::new(
+                    Duration::from_secs(60),
+                )),
+                ..Default::default()
+            }
+        }
+        fn mem(&self) -> &crate::serve::history::memory::MemoryHistory {
+            self.inner.as_ref().unwrap()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::serve::history::RunHistory for Scripted {
+        async fn claim_idempotency(
+            &self,
+            key: &str,
+            fingerprint: &str,
+            run_id: &str,
+            window: Duration,
+        ) -> Result<Claim, Hist> {
+            self.mem()
+                .claim_idempotency(key, fingerprint, run_id, window)
+                .await
+        }
+        async fn claim_idempotency_confirmed(
+            &self,
+            key: &str,
+            fingerprint: &str,
+            run_id: &str,
+            window: Duration,
+            policy: crate::serve::history::InDoubtPolicy,
+        ) -> Result<Claim, Hist> {
+            match self.claim {
+                Some(f) => Ok(f()),
+                None => {
+                    self.mem()
+                        .claim_idempotency_confirmed(key, fingerprint, run_id, window, policy)
+                        .await
+                }
+            }
+        }
+        async fn insert_new_confirming(
+            &self,
+            rec: &RunRecord,
+            idem_key: Option<&str>,
+        ) -> Result<crate::serve::history::AdmitOutcome, Hist> {
+            match self.admit {
+                Some(f) => f(),
+                None => self.mem().insert_new_confirming(rec, idem_key).await,
+            }
+        }
+        async fn upsert(&self, rec: &RunRecord) -> Result<(), Hist> {
+            self.mem().upsert(rec).await
+        }
+        async fn get(&self, id: &str) -> Result<Option<RunRecord>, Hist> {
+            self.mem().get(id).await
+        }
+        async fn list(
+            &self,
+            f: &crate::serve::history::ListFilter,
+        ) -> Result<crate::serve::history::ListPage, Hist> {
+            self.mem().list(f).await
+        }
+        async fn delete(&self, id: &str) -> Result<crate::serve::history::DeleteOutcome, Hist> {
+            self.mem().delete(id).await
+        }
+        async fn purge_expired(&self, retain_for: Duration) -> Result<usize, Hist> {
+            self.mem().purge_expired(retain_for).await
+        }
+        async fn recover_orphans(&self) -> Result<usize, Hist> {
+            self.mem().recover_orphans().await
+        }
+        fn degraded(&self) -> bool {
+            false
+        }
+        async fn start_owned(&self, rec: &RunRecord) -> Result<bool, Hist> {
+            match self.start_owned {
+                Some(f) => f(),
+                None => self.mem().upsert(rec).await.map(|_| true),
+            }
+        }
+        async fn start_shard(
+            &self,
+            _run_id: &str,
+            _shard_id: &str,
+            _fence: Fence<'_>,
+        ) -> Result<bool, Hist> {
+            match self.start_shard {
+                Some(f) => f(),
+                None => Ok(true),
+            }
+        }
+        async fn finalize_owned(&self, rec: &RunRecord) -> Result<bool, Hist> {
+            if self.stale_finalize {
+                return Ok(false);
+            }
+            self.mem().upsert(rec).await.map(|_| true)
+        }
+        async fn finalize_shard(
+            &self,
+            _run_id: &str,
+            _shard_id: &str,
+            outcome: ShardOutcome,
+            _fence: Fence<'_>,
+        ) -> Result<bool, Hist> {
+            if self.stale_finalize {
+                return Ok(false);
+            }
+            self.shard_outcomes.lock().unwrap().push(outcome);
+            Ok(true)
+        }
+        async fn release_owned(&self, rec: &RunRecord) -> Result<bool, Hist> {
+            self.released_runs
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut rec = rec.clone();
+            rec.status = RunStatus::Pending;
+            self.mem().upsert(&rec).await.map(|_| true)
+        }
+        async fn release_shard(
+            &self,
+            _run_id: &str,
+            _shard_id: &str,
+            _fence: Fence<'_>,
+        ) -> Result<bool, Hist> {
+            self.released_shards
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        }
+    }
+
+    fn scripted_state(clustered: bool, h: Scripted) -> (ServerState, std::sync::Arc<Scripted>) {
+        let mut config = crate::serve::test_support::test_config();
+        config.cluster.enabled = clustered;
+        let history = std::sync::Arc::new(h);
+        let state = ServerState::new(
+            &config,
+            None,
+            CancellationToken::new(),
+            history.clone(),
+            crate::serve::logs::LogHub::new(),
+            None,
+            #[cfg(feature = "triggers")]
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        (state, history)
+    }
+
+    const CSV_YAML: &str = "version: 1\npipeline:\n  source: { type: csv, config: { path: x.csv } }\n  sink: { type: jsonl, config: { path: out.jsonl } }\n";
+
+    fn submit_request(key: Option<&str>) -> SubmitRequest {
+        serde_json::from_value(serde_json::json!({
+            "config": CSV_YAML,
+            "idempotency_key": key,
+        }))
+        .unwrap()
+    }
+
+    fn running_rec(id: &str) -> RunRecord {
+        let mut rec = RunRecord::queued(id.into(), None, BTreeMap::new(), None, Utc::now());
+        rec.status = RunStatus::Running;
+        rec.claim = Some(ClaimToken::mint());
+        rec
+    }
+
+    #[test]
+    fn every_pending_write_names_its_lease() {
+        let rec = running_rec("r1");
+        let claim = rec.claim.clone();
+        let run = PendingFinalize::Run {
+            rec: Box::new(rec.clone()),
+            reason: "x",
+            failures: 0,
+        };
+        let k = run.lease_key().unwrap();
+        assert_eq!((k.key.as_str(), k.claim.clone()), ("r1", claim.clone()));
+        let status = PendingFinalize::Status {
+            run_id: "r2".into(),
+            status: RunStatus::Failed,
+            finished_at: Utc::now(),
+            error: None,
+            reason: "x",
+            refusals: 0,
+            retry_at: None,
+            claim: claim.clone(),
+        };
+        let k = status.lease_key().unwrap();
+        assert_eq!((k.key.as_str(), k.claim.clone()), ("r2", claim.clone()));
+        let unclaimed = PendingFinalize::Status {
+            run_id: "r2".into(),
+            status: RunStatus::Failed,
+            finished_at: Utc::now(),
+            error: None,
+            reason: "x",
+            refusals: 0,
+            retry_at: None,
+            claim: None,
+        };
+        assert!(unclaimed.lease_key().is_none());
+        let mut bare = rec.clone();
+        bare.claim = None;
+        assert!(
+            PendingFinalize::ReleaseRun {
+                rec: Box::new(bare.clone())
+            }
+            .lease_key()
+            .is_none()
+        );
+        assert!(
+            PendingFinalize::Run {
+                rec: Box::new(bare),
+                reason: "x",
+                failures: 0
+            }
+            .lease_key()
+            .is_none()
+        );
+        let tok = ClaimToken::mint();
+        let shard_key = crate::serve::registry::shard_key("r3", "4");
+        for p in [
+            PendingFinalize::Shard {
+                run_id: "r3".into(),
+                shard_id: "4".into(),
+                outcome: ShardOutcome::Failed,
+                claim: tok.clone(),
+            },
+            PendingFinalize::ReleaseShard {
+                run_id: "r3".into(),
+                shard_id: "4".into(),
+                claim: tok.clone(),
+            },
+        ] {
+            let k = p.lease_key().unwrap();
+            assert_eq!(k.key, shard_key);
+            assert_eq!(k.claim, Some(tok.clone()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_is_logged_with_its_fence_state() {
+        let _log = log_everything();
+        let state = crate::serve::test_support::test_state();
+        let r = start_claimed(&state, &CancellationToken::new(), "run", || async {
+            Err(Hist::Backend("corrupt".into()))
+        })
+        .await;
+        assert!(matches!(r, StartOutcome::Refused));
+    }
+
+    #[tokio::test]
+    async fn a_claimed_row_without_a_claim_token_is_not_run() {
+        let _log = log_everything();
+        let (state, history) = scripted_state(true, Scripted::new());
+        let mut rec = running_rec("nc");
+        rec.claim = None;
+        state.history().upsert(&rec).await.unwrap();
+        resume_claimed(state.clone(), rec, None);
+        assert_eq!(state.registry().in_flight(), 0, "never marked running");
+        let now = state.history().get("nc").await.unwrap().unwrap();
+        assert_eq!(now.status, RunStatus::Running, "left untouched");
+        assert_eq!(
+            history
+                .released_runs
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_pause_ends_at_the_run_timeout_or_the_reload_bound() {
+        let (state, _h) = scripted_state(true, Scripted::new());
+        let mut rec = running_rec("p1");
+        rec.timeout_secs = Some(7);
+        let cancel = CancellationToken::new();
+        let now = tokio::time::Instant::now();
+        let r = retry_pause(
+            &state,
+            &rec,
+            &cancel,
+            Some(now),
+            now + Duration::from_secs(100),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(matches!(r, Err(Terminal::Timeout { secs: 7, .. })));
+        let r = retry_pause(
+            &state,
+            &rec,
+            &cancel,
+            None,
+            now + Duration::from_secs(1),
+            Duration::from_secs(10),
+        )
+        .await;
+        match r {
+            Err(Terminal::HandBack { reason }) => assert!(reason.contains("handed back")),
+            other => panic!("unexpected {:?}", other.err().map(|_| ())),
+        }
+    }
+
+    /// A clustered replica whose default config is not the run's hands the
+    /// run back instead of waiting in place.
+    #[tokio::test]
+    async fn a_default_config_mismatch_hands_a_claimed_run_back() {
+        let (state, _h) = scripted_state(true, Scripted::new());
+        let mut rec = running_rec("dc");
+        rec.default_base_digest = Some("feedfacefeedface".into());
+        let bound = tokio::time::Instant::now() + Duration::from_secs(600);
+        let r = reload_with_retry(
+            &state,
+            &rec,
+            CSV_YAML,
+            &CancellationToken::new(),
+            None,
+            bound,
+        )
+        .await;
+        match r {
+            Err(Terminal::HandBack { reason }) => {
+                assert!(reason.contains("default config does not match"), "{reason}");
+                assert!(reason.contains(crate::runtime::server::DEFAULT_CONFIG_CHANGED));
+            }
+            other => panic!("unexpected {:?}", other.err().map(|_| ())),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_claimed_run_is_handed_back_or_finalized() {
+        let (state, history) = scripted_state(true, Scripted::new());
+        let rec = running_rec("sc");
+        state.history().upsert(&rec).await.unwrap();
+        stop_claimed(&state, &rec, Terminal::hand_back("late".into())).await;
+        assert_eq!(
+            history
+                .released_runs
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let now = state.history().get("sc").await.unwrap().unwrap();
+        assert_eq!(now.status, RunStatus::Pending);
+        // Any other stop ends the run instead.
+        stop_claimed(&state, &rec, Terminal::cancelled()).await;
+        let now = state.history().get("sc").await.unwrap().unwrap();
+        assert_eq!(now.status, RunStatus::Cancelled);
+        assert_eq!(
+            history
+                .released_runs
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a cancel is not released"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finalize_a_peer_already_made_is_discarded() {
+        let mut s = Scripted::new();
+        s.stale_finalize = true;
+        let (state, history) = scripted_state(true, s);
+        let mut rec = running_rec("fs");
+        state.history().upsert(&rec).await.unwrap();
+        rec.status = RunStatus::Completed;
+        finalize_owned(&state, &rec, "done").await.unwrap();
+        let stored = state.history().get("fs").await.unwrap().unwrap();
+        assert_eq!(
+            stored.status,
+            RunStatus::Running,
+            "the stale write was dropped"
+        );
+        write_pending(
+            &state,
+            &PendingFinalize::Shard {
+                run_id: "fs".into(),
+                shard_id: "0".into(),
+                outcome: ShardOutcome::Failed,
+                claim: ClaimToken::mint(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(history.shard_outcomes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_admission_the_history_answers_oddly_is_refused() {
+        use crate::serve::history::AdmitOutcome;
+        for clustered in [false, true] {
+            let mut s = Scripted::new();
+            s.admit = Some(|| Ok(AdmitOutcome::Exists));
+            let (state, _h) = scripted_state(clustered, s);
+            let err = submit(state.clone(), submit_request(None), admin_actor())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, ServeError::Internal(m) if m.contains("already recorded")),
+                "{clustered}: {err:?}"
+            );
+
+            let mut s = Scripted::new();
+            s.admit = Some(|| Ok(AdmitOutcome::ClaimLost));
+            let (state, _h) = scripted_state(clustered, s);
+            let err = submit(state.clone(), submit_request(None), admin_actor())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ServeError::IdempotencyInDoubt { .. }),
+                "{clustered}: {err:?}"
+            );
+
+            let mut s = Scripted::new();
+            s.admit = Some(|| Err(Hist::Backend("write refused".into())));
+            let (state, _h) = scripted_state(clustered, s);
+            let err = submit(state.clone(), submit_request(None), admin_actor())
+                .await
+                .unwrap_err();
+            assert!(
+                !matches!(err, ServeError::Internal(ref m) if m.contains("already recorded")),
+                "{clustered}: {err:?}"
+            );
+            assert_eq!(state.registry().queued(), 0, "the reservation is released");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idempotency_claim_in_doubt_or_removed_is_answered_not_run() {
+        let mut s = Scripted::new();
+        s.claim = Some(|| Claim::InDoubt("other".into()));
+        let (state, _h) = scripted_state(false, s);
+        let err = submit(state.clone(), submit_request(Some("k")), admin_actor())
+            .await
+            .unwrap_err();
+        match err {
+            ServeError::IdempotencyInDoubt { retry_after_secs } => {
+                assert_eq!(retry_after_secs, IDEM_RETRY_AFTER_SECS)
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let mut s = Scripted::new();
+        s.claim = Some(|| Claim::RunRemoved("other".into()));
+        let (state, _h) = scripted_state(false, s);
+        let err = submit(state.clone(), submit_request(Some("k")), admin_actor())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ServeError::NotFoundBecause(m) if m.contains("removed by retention")),
+            "{err:?}"
+        );
+        assert_eq!(state.registry().queued(), 0);
+    }
+
+    async fn eventually_async<F: std::future::Future<Output = bool>>(mut f: impl FnMut() -> F) {
+        for _ in 0..200 {
+            if f().await {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("condition never held");
+    }
+
+    fn claimed_shard(run: &RunRecord) -> ClaimedShard {
+        ClaimedShard {
+            run_id: run.run_id.clone(),
+            shard_id: "0".into(),
+            descriptor: serde_json::json!({}),
+            run: run.clone(),
+            claim: ClaimToken::mint(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shard_that_cannot_be_reloaded_here_is_handed_back() {
+        let (state, history) = scripted_state(true, Scripted::new());
+        let mut run = running_rec("sh");
+        run.config_body = Some(CSV_YAML.into());
+        run.default_base_digest = Some("feedfacefeedface".into());
+        resume_claimed_shard(state.clone(), claimed_shard(&run), None);
+        eventually_async(|| async {
+            history
+                .released_shards
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 1
+        })
+        .await;
+        assert!(history.shard_outcomes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_shard_cancelled_while_it_reloads_is_finalized_cancelled() {
+        let (state, history) = scripted_state(true, Scripted::new());
+        let mut run = running_rec("sx");
+        run.config_body = Some(CSV_YAML.into());
+        resume_claimed_shard(state.clone(), claimed_shard(&run), None);
+        // The task has not run yet: the cancel lands before its reload ends.
+        assert_eq!(state.registry().cancel_run_shards("sx"), 1);
+        eventually_async(|| async { history.shard_outcomes.lock().unwrap().len() == 1 }).await;
+        assert!(matches!(
+            history.shard_outcomes.lock().unwrap()[0],
+            ShardOutcome::Cancelled
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_shard_cancelled_while_it_waits_for_a_permit_is_finalized_cancelled() {
+        let (state, history) = scripted_state(true, Scripted::new());
+        let mut run = running_rec("sp");
+        run.config_body = Some(CSV_YAML.into());
+        let slots = crate::serve::test_support::test_config().max_concurrent_runs as u32;
+        let held = state
+            .semaphore()
+            .clone()
+            .acquire_many_owned(slots)
+            .await
+            .unwrap();
+        resume_claimed_shard(state.clone(), claimed_shard(&run), None);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state.registry().cancel_run_shards("sp"), 1);
+        drop(held);
+        eventually_async(|| async { history.shard_outcomes.lock().unwrap().len() == 1 }).await;
+        assert!(matches!(
+            history.shard_outcomes.lock().unwrap()[0],
+            ShardOutcome::Cancelled
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_shard_start_that_is_lost_or_refused_never_runs() {
+        // Lost: a peer holds the row, nothing is written here.
+        let mut s = Scripted::new();
+        s.start_shard = Some(|| Ok(false));
+        let (state, history) = scripted_state(true, s);
+        let mut run = running_rec("sl");
+        run.config_body = Some(CSV_YAML.into());
+        resume_claimed_shard(state.clone(), claimed_shard(&run), None);
+        eventually_async(|| async { state.registry().in_flight() == 0 }).await;
+        assert_eq!(
+            history
+                .released_shards
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(history.shard_outcomes.lock().unwrap().is_empty());
+        // Refused: the claim is handed back.
+        let mut s = Scripted::new();
+        s.start_shard = Some(|| Err(Hist::Backend("corrupt".into())));
+        let (state, history) = scripted_state(true, s);
+        resume_claimed_shard(state.clone(), claimed_shard(&run), None);
+        eventually_async(|| async {
+            history
+                .released_shards
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 1
+        })
+        .await;
+        assert!(history.shard_outcomes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_start_is_refused_is_handed_back_not_executed() {
+        let mut s = Scripted::new();
+        s.start_owned = Some(|| Err(Hist::Backend("corrupt".into())));
+        let (state, history) = scripted_state(true, s);
+        let mut rec = running_rec("ro");
+        rec.status = RunStatus::Pending;
+        rec.config_body = Some(CSV_YAML.into());
+        state.history().upsert(&rec).await.unwrap();
+        resume_claimed_run(state.clone(), rec);
+        eventually_async(|| async {
+            history
+                .released_runs
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 1
+        })
+        .await;
+        let now = state.history().get("ro").await.unwrap().unwrap();
+        assert_eq!(now.status, RunStatus::Pending);
+        eventually_async(|| async { state.registry().in_flight() == 0 }).await;
     }
 }

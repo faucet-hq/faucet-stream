@@ -32,6 +32,14 @@ streams the result rows as JSON objects with `O(batch_size)` memory. It supports
 `workgroup_name` instead (the dataset URI and the derived state key name that
 target: `redshift://workgroup:<name>/<database>`).
 
+## Completeness checks (Data API)
+
+A Data API read compares the rows it received with the total the service
+reports (`TotalNumRows`; `ResultRows` is not trusted because the API defines it as rows returned or affected) and fails on a
+mismatch. A repeated `NextToken` fails the read (it would duplicate rows or never
+end), and more than 32 empty pages in a row stop it. A total the service does not
+report is not checked.
+
 ## Incremental replication
 
 With `replication.type = incremental` the source reads only the rows not yet

@@ -145,7 +145,9 @@ async fn append_rollback_deletes_only_the_runs_rows() {
         .rollback_run("r1", &opts(RollbackMode::Append))
         .await
         .unwrap();
-    assert!(again.note.unwrap().contains("no rows"));
+    // A repeat of a committed undo is answered from its tombstone.
+    assert!(again.applied, "{again:?}");
+    assert!(again.note.unwrap().contains("already undone"));
 }
 
 #[tokio::test]
@@ -228,9 +230,10 @@ async fn upsert_rollback_restores_before_images_with_typed_columns() {
     assert!(r.get::<String, _>("j").starts_with("2026-01-01"));
     assert_eq!(r.get::<String, _>("t"), "{\"a\": 1}");
     pool.close().await;
+    // The run's before-images are gone; what remains is its undo tombstone.
     assert_eq!(
         scalar(&url, "SELECT count(*) FROM _faucet_run_journal").await,
-        0
+        1
     );
 }
 
@@ -397,26 +400,36 @@ async fn overwrite_rollback_swaps_the_previous_table_back() {
         ]
     );
     assert!(!table_exists(&url, "users__faucet_prev").await);
-    let err = sink
+    // The undo committed, so a repeat is answered from its tombstone (it used
+    // to fail: "no previous copy").
+    let again = sink
         .rollback_run("r1", &opts(RollbackMode::Overwrite))
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("no previous copy"), "{err}");
+        .unwrap();
+    assert!(
+        again.applied
+            && again
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("already undone")),
+        "{again:?}"
+    );
 
-    // A second overwrite by another run blocks r1's rollback (the kept copy is
-    // now r1's output, not its input) unless forced.
-    overwrite_run(&url, "r1", true, &[user(5, "r1-row", "r1")]).await;
+    // A new run id: r1 was undone above, and its tombstone answers repeats.
+    // A second overwrite by another run blocks r4's rollback (the kept copy is
+    // now r4's output, not its input) unless forced.
+    overwrite_run(&url, "r4", true, &[user(5, "r4-row", "r4")]).await;
     overwrite_run(&url, "r2", true, &[user(6, "r2-row", "r2")]).await;
     let out = sink
-        .rollback_run("r1", &opts(RollbackMode::Overwrite))
+        .rollback_run("r4", &opts(RollbackMode::Overwrite))
         .await
         .unwrap();
     assert_eq!((out.conflicts, out.applied), (1, false), "{out:?}");
     let mut force = opts(RollbackMode::Overwrite);
     force.force = true;
-    let out = sink.rollback_run("r1", &force).await.unwrap();
+    let out = sink.rollback_run("r4", &force).await.unwrap();
     assert!(out.applied);
-    assert_eq!(rows(&url).await[0].1, "r1-row");
+    assert_eq!(rows(&url).await[0].1, "r4-row");
     // Without keep_previous nothing is kept.
     overwrite_run(&url, "r3", false, &[user(7, "x", "r3")]).await;
     assert!(!table_exists(&url, "users__faucet_prev").await);

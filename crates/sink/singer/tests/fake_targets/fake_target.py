@@ -7,6 +7,9 @@ Reads Singer messages from stdin. Config (`--config FILE`) keys:
   mode       echo (default) | silent | echo_at_exit | crash | exit_early | hang | stale_state
              (stale_state: echoes a STATE that is not the flush marker and exits 0 unread)
              (hang: ignores SIGTERM and never exits after end of input)
+             (spoof: echoes markers of another stream / a never-sent sequence / a wrong
+              nonce, never the real one)
+             (buffer: holds every RECORD and writes them only at end of input)
   stderr_lines  extra stderr lines written before a crash
   crash_after  records to accept before crashing (mode crash)
   secret     echoed to stderr by mode crash (the sink must redact it)
@@ -49,6 +52,7 @@ def main():
     out = open(path, "a")
     records = 0
     last_state = None
+    held = []
     for line in sys.stdin:
         msg = json.loads(line)
         kind = msg["type"]
@@ -60,7 +64,10 @@ def main():
             if "version" in msg:
                 rec["_version"] = msg["version"]
             rec["_stream"] = msg["stream"]
-            out.write(json.dumps(rec) + "\n")
+            if mode == "buffer":
+                held.append(json.dumps(rec) + "\n")
+            else:
+                out.write(json.dumps(rec) + "\n")
             records += 1
             if mode == "crash" and records >= int(cfg.get("crash_after", 1)):
                 out.flush()
@@ -78,6 +85,15 @@ def main():
             log({"event": "state", "value": last_state, "records": records})
             if mode == "echo":
                 print(json.dumps({"type": "STATE", "value": last_state}), flush=True)
+            if mode == "spoof":
+                fl = (last_state or {}).get("faucet_flush", {})
+                for fake in (
+                    {"stream": "other", "seq": fl.get("seq", 1), "nonce": fl.get("nonce")},
+                    {"stream": fl.get("stream"), "seq": 999, "nonce": fl.get("nonce")},
+                    {"stream": fl.get("stream"), "seq": fl.get("seq", 1), "nonce": "stale"},
+                    {"stream": fl.get("stream"), "seq": fl.get("seq", 1)},
+                ):
+                    print(json.dumps({"type": "STATE", "value": {"faucet_flush": fake}}), flush=True)
         elif kind == "ACTIVATE_VERSION":
             out.flush()
             out.close()
@@ -87,6 +103,8 @@ def main():
                 f.writelines(kept)
             out = open(path, "a")
             log({"event": "activate", "version": version})
+    for held_line in held:
+        out.write(held_line)
     out.close()
     if mode == "echo_at_exit" and last_state is not None:
         print(json.dumps({"type": "STATE", "value": last_state}), flush=True)

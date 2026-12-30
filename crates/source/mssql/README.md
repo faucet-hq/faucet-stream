@@ -410,3 +410,11 @@ Licensed under either of [Apache License, Version 2.0](https://www.apache.org/li
 ## Declared column types
 
 The source declares the query's columns and their types (`Source::declared_columns`, #955) from the describe its read makes, so a sink that creates its table types it from the source rather than from the first page's JSON values. See [Declared column types](../../../docs/site/src/content/docs/reference/value-fidelity.md#declared-column-types).
+
+## One result set
+
+The query must produce one result set. A second set that yields rows (or a
+different column list) is refused on both the buffered and the paged path: merge
+sets with `UNION ALL`. A trailing empty set (a procedure's status set) is
+tolerated. A `@bookmark` token inside a string literal, comment or a longer
+variable (`@bookmark_old`) is not bound.

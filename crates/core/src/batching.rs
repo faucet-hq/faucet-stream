@@ -37,6 +37,68 @@ pub fn chunks<T>(items: &[T], batch_size: usize) -> impl ExactSizeIterator<Item 
     items.chunks(size)
 }
 
+/// One range produced by [`chunks_bounded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundedChunk<'a, T> {
+    /// The items of the range, consecutive and in order.
+    pub items: &'a [T],
+    /// Offset of the first item in the original slice.
+    pub start: usize,
+    /// A single item whose size alone exceeds the byte limit: it is a range of
+    /// its own and the caller decides what an oversized item means.
+    pub oversized: bool,
+}
+
+/// Split `items` into consecutive ranges of at most `max_items` items (`0` = no
+/// count limit) whose estimated size, by `size_of`, stays within `max_bytes`.
+/// An item larger than `max_bytes` is a range of its own, flagged `oversized`,
+/// never merged with a neighbour. Order is preserved and every item appears in
+/// exactly one range. Pure.
+pub fn chunks_bounded<T>(
+    items: &[T],
+    max_items: usize,
+    max_bytes: usize,
+    size_of: impl Fn(&T) -> usize,
+) -> Vec<BoundedChunk<'_, T>> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0usize;
+    for (i, item) in items.iter().enumerate() {
+        let size = size_of(item);
+        let count = i - start;
+        let full = count > 0
+            && ((max_items != 0 && count >= max_items) || bytes.saturating_add(size) > max_bytes);
+        if full || (count > 0 && size > max_bytes) {
+            out.push(BoundedChunk {
+                items: &items[start..i],
+                start,
+                oversized: false,
+            });
+            start = i;
+            bytes = 0;
+        }
+        if size > max_bytes {
+            out.push(BoundedChunk {
+                items: &items[i..=i],
+                start: i,
+                oversized: true,
+            });
+            start = i + 1;
+            bytes = 0;
+            continue;
+        }
+        bytes += size;
+    }
+    if start < items.len() {
+        out.push(BoundedChunk {
+            items: &items[start..],
+            start,
+            oversized: false,
+        });
+    }
+    out
+}
+
 /// Split an owned vector the same way as [`chunks`], moving the items.
 pub fn into_chunks<T>(items: Vec<T>, batch_size: usize) -> Vec<Vec<T>> {
     if items.is_empty() {
@@ -727,5 +789,38 @@ mod tests {
         }
         assert_eq!(got, vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(begun.elapsed(), Duration::from_millis(700));
+    }
+
+    #[test]
+    fn bounded_chunks_respect_count_and_bytes_and_flag_oversized() {
+        let sizes = [3usize, 3, 3, 10, 1, 1, 1];
+        let chunks = chunks_bounded(&sizes, 0, 7, |s| *s);
+        let shape: Vec<(Vec<usize>, bool)> = chunks
+            .iter()
+            .map(|c| (c.items.to_vec(), c.oversized))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (vec![3, 3], false),
+                (vec![3], false),
+                (vec![10], true),
+                (vec![1, 1, 1], false)
+            ]
+        );
+        // Order and coverage: ranges are consecutive and start offsets agree.
+        let mut at = 0;
+        for c in &chunks {
+            assert_eq!(c.start, at);
+            at += c.items.len();
+        }
+        assert_eq!(at, sizes.len());
+        // The count limit applies too.
+        let by_count = chunks_bounded(&sizes, 2, 1000, |s| *s);
+        assert_eq!(
+            by_count.iter().map(|c| c.items.len()).collect::<Vec<_>>(),
+            vec![2, 2, 2, 1]
+        );
+        assert!(chunks_bounded::<usize>(&[], 5, 5, |s| *s).is_empty());
     }
 }

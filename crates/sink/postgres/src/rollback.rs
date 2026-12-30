@@ -10,14 +10,15 @@
 
 use crate::config::PostgresColumnMapping;
 use crate::sink::{
-    PostgresDriver, bootstrap_lock_key, pg_bind_text, qualified_table_ref, run_bootstrap_ddl,
+    PostgresDriver, bootstrap_lock_key, pg_bind_text_with, qualified_table_ref, run_bootstrap_ddl,
 };
 use faucet_common_sql::SqlDialect;
 use faucet_common_sql::dialects::Postgres;
 use faucet_core::FaucetError;
 use faucet_core::rollback::{
-    JournalEntry, JournalSql, RollbackMode, RollbackOptions, RollbackOutcome, key_json, plan_keys,
-    plan_restore,
+    JournalEntry, JournalSql, RollbackMode, RollbackOptions, RollbackOutcome, TOMBSTONE_TABLE,
+    already_undone, key_json, parse_tombstone_image, plan_keys, plan_restore, tombstone_image,
+    tombstone_key,
 };
 use faucet_core::util::quote_ident;
 use serde_json::Value;
@@ -129,7 +130,11 @@ impl PostgresDriver {
             let mut q = sqlx::query_as::<_, (i32, String)>(&select);
             for kt in chunk {
                 for ((_, v), udt) in kt.0.iter().zip(key_udts.iter()) {
-                    q = q.bind(pg_bind_text(Some(v), udt));
+                    q = q.bind(
+                        pg_bind_text_with(Some(v), udt, self.config.binary_encoding).map_err(
+                            |e| FaucetError::Sink(format!("rollback journal: key column: {e}")),
+                        )?,
+                    );
                 }
             }
             let rows = q
@@ -292,7 +297,11 @@ impl PostgresDriver {
             let mut q = sqlx::query_scalar::<_, i64>(&count_sql);
             for e in chunk {
                 for ((_, v), udt) in e.tuple(key).0.iter().zip(key_udts.iter()) {
-                    q = q.bind(pg_bind_text(Some(v), udt));
+                    q = q.bind(
+                        pg_bind_text_with(Some(v), udt, self.config.binary_encoding).map_err(
+                            |e| FaucetError::Sink(format!("rollback journal: key column: {e}")),
+                        )?,
+                    );
                 }
             }
             if let Some((run_id, _)) = other_run {
@@ -320,11 +329,28 @@ impl PostgresDriver {
                 "postgres rollback requires column_mapping: auto_map".into(),
             ));
         }
+        // A committed undo left a tombstone (written in its own transaction):
+        // a repeat answers from it and touches nothing, so a retry after a
+        // failure between the undo and the state rewind never depends on
+        // finding the rows gone, or the kept previous table still there.
+        if let Some((deleted, restored)) = self.undo_tombstone(run_id).await? {
+            return Ok(already_undone(deleted, restored));
+        }
         if !self.table_exists(&self.config.table_name).await? {
             return Ok(RollbackOutcome::nothing(format!(
                 "table {} does not exist",
                 self.config.table_name
             )));
+        }
+        if !opts.dry_run {
+            // The journal is created outside the undo transaction, so the
+            // transaction holds only the tombstone write.
+            let mut conn = self
+                .pool
+                .acquire()
+                .await
+                .map_err(|e| sink_err("acquire", e))?;
+            self.ensure_journal(&mut conn).await?;
         }
         let mut tx = self.pool.begin().await.map_err(|e| sink_err("begin", e))?;
         let outcome = match opts.mode {
@@ -332,6 +358,9 @@ impl PostgresDriver {
             RollbackMode::Upsert => self.rollback_upsert(&mut tx, run_id, opts).await?,
             RollbackMode::Overwrite => self.rollback_overwrite(&mut tx, run_id, opts).await?,
         };
+        if outcome.applied && !opts.dry_run && outcome.note.is_none() {
+            self.write_tombstone(&mut tx, run_id, &outcome).await?;
+        }
         if outcome.applied && !opts.dry_run {
             tx.commit().await.map_err(|e| sink_err("commit", e))?;
         } else {
@@ -340,6 +369,69 @@ impl PostgresDriver {
                 .map_err(|e| sink_err("rollback tx", e))?;
         }
         Ok(outcome)
+    }
+
+    /// What a committed undo of `run_id` against this table did, when its
+    /// tombstone exists.
+    async fn undo_tombstone(&self, run_id: &str) -> Result<Option<(u64, u64)>, FaucetError> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| sink_err("acquire", e))?;
+        let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+            .bind(self.journal_ref())
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| sink_err("probe journal", e))?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+        let select = journal_sql().select().replace(
+            &quote_ident(faucet_core::rollback::RUN_JOURNAL_TABLE),
+            &self.journal_ref(),
+        );
+        let want = tombstone_key(&self.config.table_name);
+        let rows = sqlx::query(&select)
+            .bind(run_id)
+            .bind(TOMBSTONE_TABLE)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|e| sink_err("read tombstone", e))?;
+        for r in &rows {
+            let key: String = r.get(0);
+            if key == want {
+                let image: Option<Value> =
+                    r.try_get(1).map_err(|e| sink_err("tombstone row", e))?;
+                return Ok(Some(parse_tombstone_image(
+                    image.map(|v| v.to_string()).as_deref(),
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Record, inside the undo transaction, that this undo committed.
+    async fn write_tombstone(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        run_id: &str,
+        outcome: &RollbackOutcome,
+    ) -> Result<(), FaucetError> {
+        let insert = journal_sql().insert(1).replace(
+            &quote_ident(faucet_core::rollback::RUN_JOURNAL_TABLE),
+            &self.journal_ref(),
+        );
+        let insert = cast_journal_placeholders(&insert, 1);
+        sqlx::query(&insert)
+            .bind(run_id)
+            .bind(TOMBSTONE_TABLE)
+            .bind(tombstone_key(&self.config.table_name))
+            .bind(Some(tombstone_image(outcome.deleted, outcome.restored)))
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| sink_err("write tombstone", e))?;
+        Ok(())
     }
 
     async fn rollback_append(
@@ -610,6 +702,13 @@ impl PostgresDriver {
             .execute(&mut *conn)
             .await
             .map_err(|e| sink_err("forget run", e))?;
+        // The undo's tombstone lives exactly as long as the intent.
+        sqlx::query(&delete_journal)
+            .bind(run_id)
+            .bind(TOMBSTONE_TABLE)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| sink_err("forget tombstone", e))?;
         Ok(())
     }
 

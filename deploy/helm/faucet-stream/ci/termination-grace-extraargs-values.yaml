@@ -1,0 +1,13 @@
+# Both windows in extraArgs: 120 + 60 + 70 = 250 <= 300. The chart passes
+# neither flag itself, so each appears once.
+# expect: terminationGracePeriodSeconds: 300
+# expect-count: 1 --shutdown-grace-secs=120
+# expect-count: 1 --shutdown-inline-grace-secs=60
+serve:
+  enabled: true
+  history:
+    backend: sqlite
+  extraArgs:
+    - --shutdown-grace-secs=120
+    - --shutdown-inline-grace-secs=60
+  terminationGracePeriodSeconds: 300

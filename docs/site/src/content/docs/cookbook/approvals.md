@@ -275,6 +275,16 @@ row by row, the budget, the approvals so far and — for principals holding
 `change_approve` — the Approve and Reject controls. The server's policy still
 decides; a refused approval shows its reason.
 
+`GET /v1/changes` and `GET /v1/changes/{id}` (and the approve and reject
+answers) add four fields computed for the caller: `may_approve`,
+`approve_blocked_reason`, `may_reject` and `reject_blocked_reason`. They run the
+same check the approve and reject routes run (pending, the approval rules,
+tenant scope, already approved), so the console disables Approve with the
+reason as its tooltip instead of letting the click fail. A caller without the
+approve permission sees only their own role named. The fields are never stored,
+and the server re-checks every decision: a verdict that went stale between the
+read and the click ends in a `403` or `409`.
+
 ## Metrics
 
 | Metric | Meaning |

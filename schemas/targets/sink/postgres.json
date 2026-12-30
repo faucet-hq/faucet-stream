@@ -7,11 +7,13 @@
     "connection_url": {
       "description": "PostgreSQL connection URL (e.g. `postgres://user:pass@host/db`).",
       "type": "string",
-      "x-faucet-resource": "url"
+      "x-faucet-resource": "url",
+      "x-faucet-destination": "connection"
     },
     "table_name": {
       "description": "Target table name.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "schema": {
       "description": "Optional schema (namespace) qualifying [`table_name`](Self::table_name).\n\nWhen set, both the AutoMap column-discovery probe and the `INSERT`\ntarget `schema.table_name` explicitly. When unset (the default), the\ntable resolves against the connection's `search_path`, and column\ndiscovery is scoped to whichever schema the `INSERT` actually resolves\nto — so a same-named table in another schema no longer pollutes the\nAutoMap column set (#146 M13).",
@@ -19,7 +21,8 @@
         "string",
         "null"
       ],
-      "default": null
+      "default": null,
+      "x-faucet-destination": "object"
     },
     "column_mapping": {
       "description": "How to map JSON records to columns. Defaults to a single `jsonb`\ncolumn named `data`.",
@@ -36,6 +39,11 @@
       "format": "uint",
       "minimum": 0,
       "default": 1000
+    },
+    "allow_suppressed_inserts": {
+      "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.\nAny shortfall between the rows offered and the rows written then counts\nas skipped, whatever its cause.",
+      "type": "boolean",
+      "default": false
     },
     "max_connections": {
       "description": "Maximum number of connections in the pool. Defaults to 5.\n\nBounded on purpose: the pool must be finite so a wide fan-out (many\nmatrix rows / shards) cannot exhaust the server's own `max_connections`.\nThere is no \"unlimited\" setting — raise this explicitly if you need more.",

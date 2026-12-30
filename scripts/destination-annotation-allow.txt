@@ -1,0 +1,25 @@
+# Sinks whose config declares no `x-faucet-destination` field, so a template
+# composed over them is compared by its whole sink config (#1168 R240).
+# Checked by cli/tests/destination_annotations.rs: every sink either annotates
+# the fields that say where it writes or is listed here with a reason. One
+# entry per line:
+#   <kind>  # reason
+# A stale entry (the sink now annotates, or no longer exists) fails the test.
+
+http  # the destination is the request URL and is read per record; never compared
+stdout  # writes to the process's own stream; never compared
+singer  # the destination is whatever the target program does with its own config
+kafka  # `topic` is a tagged union whose `from_path` variant reads the topic per record; compared by the whole config
+redis  # the key or stream lives inside the `sink_type` union; compared by the whole config
+parquet  # `destination` is a tagged union of a local path and an S3 location; compared by the whole config
+mssql  # the connection settings are flattened from a shared struct (schemars drops a field annotation on a flattened member); compared by the whole config
+oracle  # as mssql
+redshift  # as mssql
+clickhouse  # as mssql
+spanner  # as mssql
+pubsub  # as mssql
+nats  # as mssql, and `subject_field` reads the subject per record
+rabbitmq  # as mssql, and the routing key may be read per record
+delta  # the table location is a flattened connection struct; as mssql
+azure-blob  # as mssql
+sftp  # as mssql

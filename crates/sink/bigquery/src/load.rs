@@ -98,13 +98,17 @@ pub(crate) async fn write_columnar_in(
 
     // Insert + poll the load job.
     let source_uri = format!("gs://{}/{key}", cfg.staging_bucket);
-    let job = build_load_job(
+    let mut job = build_load_job(
         &config.project_id,
         &config.dataset_id,
         &config.table_id,
         &source_uri,
         &cfg.write_disposition,
     );
+    // The row loaders honour `create_table: false` (CREATE_NEVER); so does this.
+    if let Some(load) = job.configuration.as_mut().and_then(|c| c.load.as_mut()) {
+        load.create_disposition = Some(create_disposition(config).to_string());
+    }
     let inserted = crate::sink::call_once(calls, "load", async {
         client
             .job()
@@ -261,7 +265,7 @@ pub(crate) async fn write_columnar_media_in(
             "load": {
                 "sourceFormat": "PARQUET",
                 "writeDisposition": write_disposition,
-                "createDisposition": "CREATE_IF_NEEDED",
+                "createDisposition": create_disposition(config),
                 "destinationTable": {
                     "projectId": config.project_id,
                     "datasetId": config.dataset_id,
@@ -328,6 +332,18 @@ pub(crate) async fn write_columnar_media_in(
     Ok(batch.num_rows())
 }
 
+/// The `createDisposition` of every load job this sink starts: `CREATE_NEVER`
+/// when `create_table` is off (a load must not create the table the config says
+/// already exists), `CREATE_IF_NEEDED` otherwise. One function for the staged,
+/// the media-upload and (through `apply_create_disposition`) the row loaders.
+pub(crate) fn create_disposition(config: &BigQuerySinkConfig) -> &'static str {
+    if config.create_table {
+        "CREATE_IF_NEEDED"
+    } else {
+        "CREATE_NEVER"
+    }
+}
+
 /// Poll a load job by id until it reports `DONE`, mapping a runtime
 /// `status.error_result` to `Err` (a failed job still returns HTTP 200 with the
 /// error in the body — the trap `await_query_complete` also guards). The
@@ -358,11 +374,13 @@ async fn await_load_job(
             .map_err(|e| FaucetError::Sink(format!("BigQuery load jobs.get failed: {e}")))
         })
         .await
-        .map_err(|e| (e, true))?;
+        // A `jobs.get` that failed says nothing about the job: it was accepted
+        // and may still be reading the staged object, which must stay.
+        .map_err(|e| (e, false))?;
         let status = job.status.ok_or_else(|| {
             (
                 FaucetError::Sink("BigQuery load job returned no status; cannot confirm".into()),
-                true,
+                false,
             )
         })?;
         if let Some(err) = status.error_result {
@@ -474,5 +492,18 @@ mod tests {
         let bytes = encode_parquet(&batch).unwrap();
         assert_eq!(&bytes[..4], b"PAR1");
         assert_eq!(&bytes[bytes.len() - 4..], b"PAR1");
+    }
+
+    #[test]
+    fn the_create_disposition_follows_create_table() {
+        let mut cfg = BigQuerySinkConfig::new(
+            "p",
+            "d",
+            "t",
+            faucet_common_bigquery::BigQueryCredentials::ApplicationDefault,
+        );
+        assert_eq!(create_disposition(&cfg), "CREATE_IF_NEEDED");
+        cfg.create_table = false;
+        assert_eq!(create_disposition(&cfg), "CREATE_NEVER");
     }
 }

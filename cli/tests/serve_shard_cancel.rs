@@ -28,6 +28,7 @@ fn args(port: u16, history: String) -> faucet_cli::cli::ServeArgs {
         cors_origin: vec![],
         body_limit_bytes: 1_048_576,
         shutdown_grace_secs: 5,
+        shutdown_inline_grace_secs: 30,
         retain_terminal_runs_secs: 604_800,
         idempotency_retention_secs: 86_400,
         log_retention_secs: 0,
@@ -123,17 +124,19 @@ async fn cancel_stops_unstarted_shards_and_the_run_ends_cancelled() {
         })
         .collect();
     ghost.insert_shards("big", &shards).await.unwrap();
-    assert_eq!(
-        ghost
-            .claim_shards(1, &faucet_cli::serve::pools::default_only())
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    let ghost_shard = ghost
+        .claim_shards(1, &faucet_cli::serve::pools::default_only())
+        .await
+        .unwrap();
+    assert_eq!(ghost_shard.len(), 1);
     assert!(
         ghost
-            .finalize_shard("big", "0", ShardOutcome::Completed)
+            .finalize_shard(
+                "big",
+                "0",
+                ShardOutcome::Completed,
+                faucet_cli::serve::history::Fence::Claimed(&ghost_shard[0].claim),
+            )
             .await
             .unwrap()
     );

@@ -142,7 +142,7 @@ impl S3Source {
         let mut keys = Vec::new();
         let mut continuation_token: Option<String> = None;
         let mut seen_tokens = HashSet::new();
-        let mut listed_keys = HashSet::new();
+        let mut previous_page: HashSet<String> = HashSet::new();
 
         let effective_prefix = prefix_override.or(self.config.prefix.as_deref());
 
@@ -206,19 +206,21 @@ impl S3Source {
             if !seen_tokens.insert(token.to_owned()) {
                 return Err(listing_error("continuation token repeated"));
             }
-            let previous_count = listed_keys.len();
-            listed_keys.extend(
-                response
-                    .contents()
-                    .iter()
-                    .filter_map(|object| object.key().filter(|key| !key.is_empty()))
-                    .map(str::to_owned),
-            );
-            if listed_keys.len() == previous_count {
+            // Progress: the page holds a key the previous page did not. Only
+            // one page of keys is kept (a set of every key would double a huge
+            // listing's memory); a repeating token is caught above.
+            let page_keys: HashSet<String> = response
+                .contents()
+                .iter()
+                .filter_map(|object| object.key().filter(|key| !key.is_empty()))
+                .map(str::to_owned)
+                .collect();
+            if page_keys.is_empty() || page_keys.is_subset(&previous_page) {
                 return Err(listing_error(
                     "truncated listing returned no new object keys",
                 ));
             }
+            previous_page = page_keys;
             continuation_token = Some(token.to_owned());
         }
 

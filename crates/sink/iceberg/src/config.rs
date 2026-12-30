@@ -248,13 +248,16 @@ impl Default for ParquetOpts {
 #[schemars(extend("x-faucet-aliases" = ["create_if_missing"]))]
 pub struct IcebergSinkConfig {
     /// Iceberg catalog connection settings.
+    #[schemars(extend("x-faucet-destination" = "connection"))]
     pub catalog: CatalogConfig,
 
     /// Multi-part namespace that contains the target table, e.g.
     /// `["analytics", "events"]`. Must be non-empty; no segment may be empty.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub namespace: Vec<String>,
 
     /// Name of the Iceberg table (without namespace), e.g. `"page_views"`.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub table: String,
 
     /// Create the table if it does not exist, inferring the schema from the

@@ -34,7 +34,12 @@ paths:
         references the server's own credentials; 422 for a subprocess
         connector (`singer`) unless the server runs with
         `--allow-subprocess-connectors`. Idempotency keys are scoped to the
-        tenant a run is for.
+        tenant a run is for. An idempotency key whose earlier submission
+        claimed it but has not recorded its run answers 503 with
+        `Retry-After` (code `idempotency_in_doubt`): retry with the same key;
+        once the claim is old enough that its submitter cannot be alive it is
+        taken over and the retry creates the run. A key whose run retention
+        removed answers 404 and is never reused (#1168).
       operationId: submitRun
       requestBody:
         required: true
@@ -176,7 +181,14 @@ paths:
         body. A key a later run changed since is a conflict: the response then
         carries `applied: false` and `conflicts > 0`, and nothing was changed
         (pass `force` to restore anyway). Requires the `Rollback` permission
-        (admin); audited as `run.rollback`.
+        (admin); audited as `run.rollback`. A rollback that is interrupted
+        (the process dies between the undo and the state rewind) is finished by
+        the next run of the row, by a clustered server at its next lease tick
+        (from the stored config), or by repeating this call with `resume`
+        (audited as `run.rollback.resume`); a repeat of a committed undo is
+        answered from its tombstone, applied, without touching the destination.
+        At 1000 open interrupted rollbacks a new one is refused with 503
+        `rollback_intents_full`.
       operationId: rollbackRun
       security: [{ bearerAuth: [] }]
       parameters: [ { $ref: "#/components/parameters/RunId" } ]
@@ -193,6 +205,7 @@ paths:
                 config_format: { type: string, enum: [yaml, json], default: yaml }
                 dry_run: { type: boolean, default: false }
                 force: { type: boolean, default: false }
+                resume: { type: boolean, default: false, description: "Finish an interrupted rollback of this invocation (audited as `run.rollback.resume`). `force` is only what the original request carried." }
       responses:
         "200":
           description: The rollback report (`applied`, `deleted`, `restored`, `conflicts`, `bookmark_rewound`, `token_rewound`).
@@ -203,6 +216,7 @@ paths:
         "404": { $ref: "#/components/responses/Error" }
         "409": { description: The run has not finished yet }
         "422": { description: The run's config is not stored and none was supplied, or it recorded no invocation ids }
+        "503": { description: The history is unreachable, or 1000 interrupted rollbacks are open (`rollback_intents_full`) }
   /v1/runs/{id}/config:
     get:
       summary: A run's stored config
@@ -259,6 +273,13 @@ paths:
         (#806), the persisted read returns the log-service link instead of
         nothing — a trailing `{"aged_out":true,"link":"…"}` record (`jsonl`) or
         a closing line (`text`) — and the SSE stream opens with a `link` event.
+        Only a finished run that captured logs gets the link: a queued or
+        running run, or one that never logged, answers an empty page.
+
+
+        A persisted page carries `X-Faucet-Last-Seq` (the sequence of its last
+        line: pass it as `after` to continue; the `text` body has no sequence
+        numbers) and `X-Faucet-More` (`true` while more lines follow).
       operationId: streamRunLogs
       parameters:
         - { $ref: "#/components/parameters/RunId" }
@@ -280,6 +301,13 @@ paths:
       responses:
         "200":
           description: SSE stream (default), NDJSON (`format=jsonl`), or plain text (`format=text`).
+          headers:
+            X-Faucet-Last-Seq:
+              description: Persisted reads only. The sequence of the page's last line.
+              schema: { type: integer, format: int64 }
+            X-Faucet-More:
+              description: Persisted reads only. `true` when more lines follow the page.
+              schema: { type: string, enum: ["true", "false"] }
           content:
             text/event-stream:
               schema: { type: string }
@@ -1395,7 +1423,7 @@ paths:
     post:
       summary: Skip events
       description: >
-        Moves the delivery forward to `{to}` (default: one event) and records a gap with the required `{reason}`. 409 while its run is in flight.
+        Moves the delivery forward to `{to}` (default: one event) and records a gap with the required `{reason}`. Send `{from}`, the position you read: the skip then applies only while the delivery is still there, so a retry cannot skip a second event (409 when it moved; the original result when the same skip already ran). Without `from` the skip is relative to the position, deprecated, and the response carries a `Warning` header. 409 while its run is in flight.
         Requires `FeedAdmin` (admin); audited as `feed.skip`.
       operationId: skipFeedDelivery
       parameters:
@@ -2259,6 +2287,8 @@ paths:
                   edges:
                     type: array
                     items: { $ref: "#/components/schemas/CatalogLineageEdge" }
+                  partial: { type: boolean, description: "Present and `true` when an unreadable edge was left out of a rooted slice, so the graph may be incomplete." }
+                  skipped_edges: { type: integer, description: "How many unreadable edges were left out (present with `partial`)." }
         "401": { $ref: "#/components/responses/Error" }
         "403": { description: Principal's role lacks the required permission }
   /v1/changes:
@@ -2320,7 +2350,7 @@ paths:
             application/json:
               schema:
                 type: array
-                items: { $ref: "#/components/schemas/ChangeRequest" }
+                items: { $ref: "#/components/schemas/ChangeView" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
   /v1/changes/counts:
@@ -2361,7 +2391,7 @@ paths:
           description: The request.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ChangeRequest" }
+              schema: { $ref: "#/components/schemas/ChangeView" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
   /v1/changes/{id}/approve:
@@ -2393,7 +2423,7 @@ paths:
           description: The updated request.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ChangeRequest" }
+              schema: { $ref: "#/components/schemas/ChangeView" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
@@ -2420,7 +2450,7 @@ paths:
           description: The rejected request.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ChangeRequest" }
+              schema: { $ref: "#/components/schemas/ChangeView" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
@@ -3998,7 +4028,8 @@ paths:
         `memory`, and whether it is `persistent`), `queue_ok`, `degraded`
         (while the backend is unreachable, so no new work is admitted: `since`
         — null otherwise), `pending_finalize` (finished runs whose terminal
-        record waits for the history), `policy_seed` (`pending` while the
+        record waits for the history), `sweep_blocked` (`count` and
+        `oldest_secs` of sharded runs this binary cannot read), `policy_seed` (`pending` while the
         `--policy` file is not in the policy store yet — new work waits for
         it — null otherwise), `draining`, and
         a `cluster` object (`enabled` bool, `instances` live-member count,
@@ -4031,6 +4062,13 @@ paths:
                     properties:
                       since: { type: string, format: date-time, nullable: true }
                   pending_finalize: { type: integer, description: "Finished runs whose terminal record waits for the history; retried from every lease tick (#1050)." }
+                  rollbacks_pending: { type: integer, description: "Interrupted rollbacks this server remembers (#1168). Informational: the scope they fence is the pipeline's, not the server's. A clustered server finishes the ones whose run stored its config; others are finished by the next run of the row, `faucet rollback --resume`, or `POST /v1/runs/{id}/rollback` with `resume`." }
+                  sweep_blocked:
+                    type: object
+                    description: "Sharded runs whose shards all finished but whose record this binary cannot read (a newer release wrote it); they stay `sharded` until a binary that can read them sweeps them (#1168). Informational: never makes the probe fail."
+                    properties:
+                      count: { type: integer }
+                      oldest_secs: { type: integer, nullable: true, description: "Age of the longest-blocked parent." }
                   policy_seed: { type: string, nullable: true, enum: [pending], description: "`pending` while the --policy file is not in the policy store yet; new work answers 503 until it has (#1050)." }
                   draining: { type: boolean, description: "true once shutdown began; new work is refused." }
                   cluster:
@@ -5118,6 +5156,17 @@ components:
             version: { type: integer }
         error: { type: string, description: "Why execution failed or the approval was invalidated." }
         deferred: { type: boolean, description: "Approved, and its execution was refused for a reason that passes on its own (the history unreachable, a full queue): the server runs it again. Omitted when false." }
+    ChangeView:
+      description: A change request as one caller sees it, with what that caller may do with it now. Computed per read, never stored; the server re-checks every decision.
+      allOf:
+        - { $ref: "#/components/schemas/ChangeRequest" }
+        - type: object
+          required: [may_approve, may_reject]
+          properties:
+            may_approve: { type: boolean, description: "The caller may approve this change now (pending, the approval rules, tenant scope, not already approved)." }
+            approve_blocked_reason: { type: string, description: "Why not. A caller without the approve permission sees only their own role named." }
+            may_reject: { type: boolean, description: "The caller may reject or withdraw this change now. Needs the approve permission." }
+            reject_blocked_reason: { type: string, description: "Why not." }
     CostSignal:
       type: object
       description: A backend-reported usage figure a connector learned during the run (BigQuery `bytes_billed`, a streaming insert's payload size, …).
@@ -5526,6 +5575,8 @@ components:
         - type: object
           required: [schema_timeline, stats, upstream, downstream]
           properties:
+            partial: { type: boolean, description: "Present and `true` when an unreadable edge touching this dataset was left out, so `upstream` / `downstream` may be incomplete." }
+            skipped_edges: { type: integer, description: "How many unreadable edges were left out (present with `partial`)." }
             schema_timeline:
               type: array
               description: Oldest first.

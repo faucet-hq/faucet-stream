@@ -85,12 +85,72 @@ impl SqliteSource {
         })
     }
 
+    /// Refuse a query whose output names a column twice before it is wrapped
+    /// as a derived table: the wrapper renames the second `id` to `id:1`, so a
+    /// query the unsharded read refuses would be accepted and shaped
+    /// differently, with the range filter on the first ambiguous column (R365).
+    async fn check_output_columns(&self, query: &str) -> Result<(), FaucetError> {
+        use sqlx::{Column as _, Executor as _};
+        let described = (&self.pool)
+            .describe(query)
+            .await
+            .map_err(|e| FaucetError::Source(format!("SQLite describe failed: {e}")))?;
+        let names: Vec<&str> = described.columns().iter().map(|c| c.name()).collect();
+        faucet_core::util::check_unique_columns("SQLite", names)
+    }
+
+    fn shard_applied(&self) -> bool {
+        self.applied_shard
+            .lock()
+            .expect("shard mutex poisoned")
+            .is_some()
+    }
+
     /// Apply the currently-set shard (if any) to a resolved query string.
     fn shard_wrap(&self, query: String) -> String {
         match &*self.applied_shard.lock().expect("shard mutex poisoned") {
-            Some(bounds) => bounds.wrap(&query, quote_ident_sqlite),
+            // A trailing `;` or `-- comment` would break the derived table (R162).
+            Some(bounds) => bounds.wrap(
+                &faucet_core::util::sql_scan::terminate_for_subquery(
+                    &query,
+                    faucet_core::util::sql_scan::Lex::Sqlite,
+                ),
+                quote_ident_sqlite,
+            ),
             None => query,
         }
+    }
+}
+
+/// One later step of the row cursor, ended by the run's cancel token or
+/// deadline instead of waiting on a stalled poll.
+async fn step_row<T>(
+    ctx: &faucet_core::CallContext,
+    step: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+) -> Result<T, FaucetError> {
+    let read = async {
+        step.await
+            .map_err(|e| FaucetError::Source(format!("SQLite query failed: {e}")))
+    };
+    let bounded = async {
+        match ctx.deadline() {
+            Some(deadline) => tokio::time::timeout_at(deadline, read)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(FaucetError::Timeout {
+                        operation: "query".into(),
+                        after: std::time::Duration::ZERO,
+                    })
+                }),
+            None => read.await,
+        }
+    };
+    match ctx.cancel() {
+        Some(token) => tokio::select! {
+            r = bounded => r,
+            () = token.cancelled() => Err(FaucetError::Cancelled { operation: "query".into() }),
+        },
+        None => bounded.await,
     }
 }
 
@@ -314,6 +374,10 @@ fn descriptors_from_catalog(rows: Vec<CatalogRow>) -> Vec<faucet_core::DatasetDe
 /// is `text` or `blob` exactly when the key holds a value that is not a
 /// number.
 fn shard_bounds_query(query: &str, quoted_key: &str) -> String {
+    let query = faucet_core::util::sql_scan::terminate_for_subquery(
+        query,
+        faucet_core::util::sql_scan::Lex::Sqlite,
+    );
     format!(
         "SELECT CAST(MIN({quoted_key}) AS INTEGER) AS lo, \
          CAST(MAX({quoted_key}) AS INTEGER) AS hi, \
@@ -374,6 +438,9 @@ impl faucet_core::Source for SqliteSource {
         context: &std::collections::HashMap<String, serde_json::Value>,
     ) -> Result<Vec<Value>, FaucetError> {
         let (query_str, bind_values) = resolve_query(&self.config, context);
+        if self.shard_applied() {
+            self.check_output_columns(&query_str).await?;
+        }
         let query_str = self.shard_wrap(query_str);
         let query = bind_params(sqlx::query(&query_str), &bind_values)?;
 
@@ -419,6 +486,9 @@ impl faucet_core::Source for SqliteSource {
 
         Box::pin(async_stream::try_stream! {
             let (query_str, bind_values) = resolve_query(&self.config, context);
+            if self.shard_applied() {
+                self.check_output_columns(&query_str).await?;
+            }
             let query_str = self.shard_wrap(query_str);
             let query = bind_params(sqlx::query(&query_str), &bind_values)?;
 
@@ -438,6 +508,9 @@ impl faucet_core::Source for SqliteSource {
             let mut buffer: Vec<Value> = Vec::with_capacity(initial_capacity);
             let mut total = 0usize;
 
+            // Later rows are read outside `call_once`: keep the run's cancel
+            // token and deadline in force for every step (R161).
+            let ctx = self.calls.get();
             let mut next = first;
             while let Some(row) = next {
                 buffer.push(row_to_json(&row)?);
@@ -446,10 +519,8 @@ impl faucet_core::Source for SqliteSource {
                     total += page.len();
                     yield StreamPage { records: page, bookmark: None };
                 }
-                next = rows
-                    .try_next()
-                    .await
-                    .map_err(|e| FaucetError::Source(format!("SQLite query failed: {e}")))?;
+                ctx.ensure_live("query")?;
+                next = step_row(&ctx, rows.try_next()).await?;
             }
             if !buffer.is_empty() {
                 total += buffer.len();
@@ -575,6 +646,7 @@ impl faucet_core::Source for SqliteSource {
             return Ok(vec![ShardSpec::whole()]);
         };
 
+        self.check_output_columns(&self.config.query).await?;
         let bounds_sql =
             shard_bounds_query(&self.config.query, &quote_ident_sqlite(&shard_cfg.key));
         let row = self
@@ -617,6 +689,108 @@ impl faucet_core::Source for SqliteSource {
 
 #[cfg(test)]
 mod tests {
+    use super::shard_bounds_query;
+
+    /// A step that outlives the run's deadline ends as a timeout; before it, the
+    /// step's own result (or error) passes through.
+    #[tokio::test]
+    async fn a_step_past_the_deadline_is_a_timeout() {
+        use super::step_row;
+        let past = faucet_core::CallContext::new()
+            .with_deadline(tokio::time::Instant::now() + std::time::Duration::from_millis(20));
+        let err = step_row(&past, async {
+            std::future::pending::<()>().await;
+            Ok::<_, sqlx::Error>(1)
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, faucet_core::FaucetError::Timeout { .. }),
+            "{err}"
+        );
+        let live = faucet_core::CallContext::new()
+            .with_deadline(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
+        assert_eq!(
+            step_row(&live, async { Ok::<_, sqlx::Error>(5) })
+                .await
+                .unwrap(),
+            5
+        );
+        let failed = step_row(&live, async { Err::<i32, _>(sqlx::Error::RowNotFound) })
+            .await
+            .unwrap_err();
+        assert!(
+            failed.to_string().contains("SQLite query failed"),
+            "{failed}"
+        );
+    }
+
+    /// R161: rows after the first are read under the run's cancel token.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_context_stops_a_stream_after_its_first_page() {
+        use faucet_core::Source as _;
+        use futures::StreamExt as _;
+        let source = crate::SqliteSource::new(
+            crate::SqliteSourceConfig::new(
+                "sqlite::memory:",
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000) \
+                 SELECT x FROM c",
+            )
+            .with_batch_size(10),
+        )
+        .await
+        .unwrap();
+        let token = faucet_core::CancellationToken::new();
+        source.set_call_context(faucet_core::CallContext::new().with_cancel(token.clone()));
+        let ctx = std::collections::HashMap::new();
+        let mut stream = source.stream_pages(&ctx, 0);
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.records.len(), 10);
+        token.cancel();
+        let next = stream.next().await.unwrap();
+        assert!(
+            matches!(next, Err(faucet_core::FaucetError::Cancelled { .. })),
+            "{next:?}"
+        );
+    }
+
+    /// R365: a duplicate output column fails identically sharded and not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_duplicate_output_column_is_refused_when_sharded_too() {
+        use faucet_core::Source as _;
+        let cfg = crate::SqliteSourceConfig::new("sqlite::memory:", "SELECT 1 AS id, 2 AS id");
+        let plain = crate::SqliteSource::new(cfg.clone()).await.unwrap();
+        let err = plain.fetch_all().await.unwrap_err().to_string();
+        assert!(err.contains("two columns named"), "{err}");
+        let sharded = crate::SqliteSource::new(cfg).await.unwrap();
+        sharded
+            .apply_shard(&faucet_core::ShardSpec::new(
+                "0",
+                serde_json::json!({"key": "id", "lo": 0, "hi": 10, "lo_unbounded": true,
+                                   "hi_unbounded": true, "include_null": true}),
+            ))
+            .await
+            .unwrap();
+        let err = sharded.fetch_all().await.unwrap_err().to_string();
+        assert!(err.contains("two columns named"), "{err}");
+    }
+
+    #[test]
+    fn a_trailing_semicolon_or_comment_does_not_break_the_bounds_query() {
+        // R162
+        for q in [
+            "SELECT id FROM t;",
+            "SELECT id FROM t -- note",
+            "SELECT id FROM t ; /* c */",
+        ] {
+            let sql = shard_bounds_query(q, "`id`");
+            assert!(
+                sql.contains("FROM (SELECT id FROM t\n) AS _faucet_bounds"),
+                "{sql}"
+            );
+        }
+    }
+
     /// #662 — a failure *mid-query* is a runtime fault, not a configuration
     /// one. The distinction is load-bearing: `Config` means "your YAML is
     /// wrong", so an operator seeing it during a database incident goes to

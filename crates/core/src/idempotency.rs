@@ -1022,3 +1022,252 @@ mod scope_key_tests {
         assert!(key.contains("__h:"), "{key}");
     }
 }
+
+/// The key a width-unlimited watermark store files a scope's token under when
+/// the destination qualifies it (R321): `scope` itself without a qualifier,
+/// else `{scope}\u{1f}{qualifier}`. A width-limited store shortens the result
+/// with [`scope_key`]. Pure.
+pub fn token_store_scope(scope: &str, qualifier: Option<&str>) -> String {
+    match qualifier {
+        Some(q) => format!("{scope}\u{1f}{q}"),
+        None => scope.to_string(),
+    }
+}
+
+/// What to do about a watermark an earlier release stored under the
+/// unqualified key. See [`plan_adoption`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Adoption {
+    /// The qualified key is authoritative, or the legacy token is harmless.
+    Nothing,
+    /// Copy the legacy token into the qualified key (advance-only).
+    Adopt,
+    /// Neither adopting nor ignoring is safe: stop with this message.
+    Refuse(String),
+}
+
+/// Decide the fate of a legacy (unqualified) watermark. Pure.
+///
+/// - the qualified token's sequence is at or above the legacy one, or there is
+///   no legacy token, or the legacy sequence is at or below the state store's
+///   (`start_seq`, which is ahead, so ignoring it cannot duplicate a page):
+///   nothing to do;
+/// - the legacy sequence is exactly `start_seq + 1` (the crash window of a
+///   release that wrote its page and then died before the state store moved):
+///   adopt it when the destination is static, refuse otherwise (the token may
+///   belong to another destination);
+/// - the legacy sequence is further ahead: refuse whatever the destination, it
+///   may be another writer's token under the same scope (the collision this
+///   qualification exists to end), and adopting it would re-anchor the source
+///   past pages this sink never wrote.
+pub fn plan_adoption(
+    connector: &str,
+    scope: &str,
+    qualified_seq: Option<u64>,
+    legacy_seq: Option<u64>,
+    start_seq: u64,
+    destination_static: bool,
+) -> Adoption {
+    let Some(legacy) = legacy_seq else {
+        return Adoption::Nothing;
+    };
+    if qualified_seq.is_some_and(|q| q >= legacy) || legacy <= start_seq {
+        return Adoption::Nothing;
+    }
+    if legacy == start_seq + 1 {
+        if destination_static {
+            return Adoption::Adopt;
+        }
+        return Adoption::Refuse(format!(
+            "the {connector} destination holds a watermark for scope {scope:?} at page {legacy}, \
+             ahead of the state store (page {start_seq}), and the sink destination is not static \
+             (it contains run-time tokens or params), so the watermark may belong to another \
+             destination. Reset the state, make the destination static, or delete the legacy \
+             `_faucet_commit_token` row for this scope"
+        ));
+    }
+    Adoption::Refuse(format!(
+        "the {connector} destination holds a watermark for scope {scope:?} at page {legacy} \
+         (the legacy `_faucet_commit_token` row), more than one page ahead of the state store \
+         (page {start_seq}); it may be another writer's token under the same scope, so it is not \
+         adopted. Either restore the state store to its previous position, or remove the legacy \
+         token row to resume from the state store's position"
+    ))
+}
+
+/// Run [`plan_adoption`] for `sink` before an exactly-once resume: read the
+/// qualified token and the legacy one, adopt or refuse as decided, and count
+/// the outcome. Does nothing for a sink with no legacy token (no qualified key,
+/// or no legacy row). The legacy row is never deleted.
+pub async fn adopt_legacy_watermark(
+    sink: &dyn crate::Sink,
+    scope: &str,
+    start_seq: u64,
+    destination_static: bool,
+) -> Result<(), crate::FaucetError> {
+    let connector = sink.connector_name();
+    let Some(legacy) = sink.legacy_committed_token(scope).await? else {
+        return Ok(());
+    };
+    #[allow(deprecated)] // the engine still drives legacy sinks through this hook until 3b
+    let qualified = sink.last_committed_token(scope).await?;
+    let decision = plan_adoption(
+        connector,
+        scope,
+        qualified.as_deref().and_then(parse_token),
+        parse_token(&legacy),
+        start_seq,
+        destination_static,
+    );
+    let outcome = match &decision {
+        Adoption::Adopt => "adopted",
+        Adoption::Refuse(_) => "refused",
+        _ => "ignored",
+    };
+    metrics::counter!(
+        "faucet_commit_token_adoptions_total",
+        "connector" => connector.to_string(),
+        "outcome" => outcome
+    )
+    .increment(1);
+    match decision {
+        Adoption::Adopt => {
+            tracing::info!(
+                connector,
+                scope,
+                legacy_seq = parse_token(&legacy),
+                state_seq = start_seq,
+                "adopting the legacy exactly-once watermark into the destination-qualified key"
+            );
+            sink.adopt_legacy_token(scope, &legacy).await
+        }
+        Adoption::Refuse(msg) => Err(crate::FaucetError::State(msg)),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod adoption_tests {
+    use super::*;
+
+    /// A sink holding a legacy and a qualified token, recording an adoption.
+    struct Held {
+        legacy: Option<String>,
+        qualified: Option<String>,
+        adopted: std::sync::Mutex<Option<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Sink for Held {
+        async fn write_batch(&self, r: &[serde_json::Value]) -> Result<usize, crate::FaucetError> {
+            Ok(r.len())
+        }
+        async fn legacy_committed_token(
+            &self,
+            _scope: &str,
+        ) -> Result<Option<String>, crate::FaucetError> {
+            Ok(self.legacy.clone())
+        }
+        async fn last_committed_token(
+            &self,
+            _scope: &str,
+        ) -> Result<Option<String>, crate::FaucetError> {
+            Ok(self.qualified.clone())
+        }
+        async fn adopt_legacy_token(
+            &self,
+            _scope: &str,
+            token: &str,
+        ) -> Result<(), crate::FaucetError> {
+            *self.adopted.lock().unwrap() = Some(token.to_string());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn adopt_legacy_watermark_adopts_refuses_or_ignores() {
+        let held = |legacy: Option<u64>| Held {
+            legacy: legacy.map(format_token),
+            qualified: None,
+            adopted: std::sync::Mutex::new(None),
+        };
+        // No legacy row: nothing to do.
+        let none = held(None);
+        adopt_legacy_watermark(&none, "k", 4, true).await.unwrap();
+        assert!(none.adopted.lock().unwrap().is_none());
+        // One page ahead, static: adopted.
+        let one = held(Some(5));
+        adopt_legacy_watermark(&one, "k", 4, true).await.unwrap();
+        assert_eq!(
+            one.adopted.lock().unwrap().as_deref(),
+            Some(format_token(5).as_str())
+        );
+        // Further ahead: refused with a state error, nothing adopted.
+        let far = held(Some(9));
+        let err = adopt_legacy_watermark(&far, "k", 4, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::FaucetError::State(_)), "{err}");
+        assert!(far.adopted.lock().unwrap().is_none());
+        // At or below the state store: ignored.
+        let behind = held(Some(3));
+        adopt_legacy_watermark(&behind, "k", 4, true).await.unwrap();
+        assert!(behind.adopted.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_token_store_scope_is_qualified_only_when_asked() {
+        assert_eq!(token_store_scope("p::r", None), "p::r");
+        assert_eq!(token_store_scope("p::r", Some("db.t")), "p::r\u{1f}db.t");
+        assert_ne!(
+            token_store_scope("p::r", Some("db.a")),
+            token_store_scope("p::r", Some("db.b"))
+        );
+    }
+
+    /// Every cell of the adoption decision, including the owner's rule: a legacy
+    /// token above state + 1 is refused even for a static destination.
+    #[test]
+    fn the_adoption_decision_table() {
+        let d = |q, l, s, st| plan_adoption("pg", "k", q, l, s, st);
+        // No legacy token, or the state store is already at or past it.
+        assert_eq!(d(None, None, 5, true), Adoption::Nothing);
+        assert_eq!(d(None, Some(5), 5, true), Adoption::Nothing);
+        assert_eq!(d(None, Some(3), 5, false), Adoption::Nothing);
+        // The qualified key is authoritative once at or above the legacy seq.
+        assert_eq!(d(Some(6), Some(6), 5, true), Adoption::Nothing);
+        assert_eq!(d(Some(9), Some(6), 5, false), Adoption::Nothing);
+        // Crash window (legacy == state + 1): adopt when static, refuse when not.
+        assert_eq!(d(None, Some(6), 5, true), Adoption::Adopt);
+        assert_eq!(d(Some(5), Some(6), 5, true), Adoption::Adopt);
+        assert!(
+            matches!(d(None, Some(6), 5, false), Adoption::Refuse(m) if m.contains("not static"))
+        );
+        // Further ahead: refused whatever the destination.
+        for st in [true, false] {
+            match d(None, Some(8), 5, st) {
+                Adoption::Refuse(m) => {
+                    assert!(m.contains("page 8") && m.contains("page 5"), "{m}");
+                    assert!(
+                        m.contains("restore the state store") && m.contains("remove the legacy"),
+                        "{m}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// Text order of fixed-width tokens is sequence order, with or without a
+    /// bookmark suffix (what the advance-only adoption compares).
+    #[test]
+    fn token_text_order_is_sequence_order() {
+        let a = format_token(9);
+        let b = format_token_with_bookmark(10, Some(&serde_json::json!({"pos": 1})));
+        assert!(a < b);
+        assert!(
+            format_token_with_bookmark(9, Some(&serde_json::json!({"pos": 99}))) < format_token(10)
+        );
+    }
+}

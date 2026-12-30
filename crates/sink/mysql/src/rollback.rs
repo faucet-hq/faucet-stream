@@ -2,9 +2,13 @@
 //! alongside upserts/deletes, the kept previous table of an overwrite, and the
 //! per-mode undo.
 //!
-//! Append and upsert undo run in one transaction. The overwrite undo is a
-//! single atomic `RENAME TABLE` (MySQL auto-commits DDL, so a transaction
-//! cannot span it — the rename itself is the atomic unit, as in the swap).
+//! Append and upsert undo run in one transaction, with the undo's tombstone
+//! written inside it. The overwrite undo is a single atomic `RENAME TABLE`
+//! (MySQL auto-commits DDL, so a transaction cannot span it — the rename itself
+//! is the atomic unit, as in the swap), bracketed by a two-phase tombstone: an
+//! `undoing` row committed before the first statement and the `undone` row
+//! after the last, so a retry knows from the rows and tables where it stopped.
+//! The undo needs InnoDB, as the sink does everywhere.
 
 use crate::config::MysqlColumnMapping;
 use crate::sink::{
@@ -12,13 +16,23 @@ use crate::sink::{
 };
 use faucet_core::FaucetError;
 use faucet_core::rollback::{
-    JournalEntry, JournalSql, RollbackMode, RollbackOptions, RollbackOutcome, key_json, plan_keys,
-    plan_restore,
+    JournalEntry, JournalSql, RollbackMode, RollbackOptions, RollbackOutcome, TOMBSTONE_TABLE,
+    already_undone, key_json, parse_tombstone_image, plan_keys, plan_restore, tombstone_image,
+    tombstone_key, tombstone_undoing_key,
 };
 use serde_json::Value;
 use sqlx::{MySqlConnection, Row};
 
 const MAX_MYSQL_PARAMS: usize = 65535;
+
+/// The tombstone rows of one run against one table, with the counts each holds.
+#[derive(Default)]
+struct Tombstones {
+    /// The undo committed.
+    undone: Option<(u64, u64)>,
+    /// A non-transactional undo started and has not recorded its end.
+    undoing: Option<(u64, u64)>,
+}
 
 /// The journal SQL of the MySQL dialect: InnoDB caps an index at 3072 bytes
 /// and utf8mb4 text is 4 bytes a character, so the key is a stored SHA-256 of
@@ -389,6 +403,11 @@ impl MysqlDriver {
                 "mysql rollback requires column_mapping: auto_map".into(),
             ));
         }
+        // A committed undo left a tombstone: a repeat answers from it.
+        let tomb = self.undo_tombstones(run_id).await?;
+        if let Some((deleted, restored)) = tomb.undone {
+            return Ok(already_undone(deleted, restored));
+        }
         if !self.table_exists(&self.config.table_name).await? {
             return Ok(RollbackOutcome::nothing(format!(
                 "table {} does not exist",
@@ -401,6 +420,24 @@ impl MysqlDriver {
                 .acquire()
                 .await
                 .map_err(|e| sink_err("acquire", e))?;
+            if let Some((_, restored)) = tomb.undoing {
+                if !self.table_exists(&self.previous_table_name()).await? {
+                    // The swap ran before the failure: finish what is left.
+                    return self.finish_undoing(&mut conn, run_id, restored, opts).await;
+                }
+                if opts.dry_run {
+                    // The `undoing` marker is written before the undo's first
+                    // statement, so an undo is in progress, possibly with its
+                    // in-place rows already replaced: a dry run says so, and a
+                    // caller never reads the counts as "untouched".
+                    return Ok(RollbackOutcome {
+                        restored,
+                        applied: false,
+                        note: Some(faucet_core::rollback::UNDO_IN_PROGRESS_NOTE.into()),
+                        ..Default::default()
+                    });
+                }
+            }
             return self.rollback_overwrite(&mut conn, run_id, opts).await;
         }
         self.ensure_journal().await?;
@@ -411,6 +448,16 @@ impl MysqlDriver {
                 self.rollback_upsert(&mut tx, run_id, opts).await?
             }
         };
+        if outcome.applied && !opts.dry_run && outcome.note.is_none() {
+            self.write_tombstone(
+                &mut tx,
+                run_id,
+                &tombstone_key(&self.config.table_name),
+                outcome.deleted,
+                outcome.restored,
+            )
+            .await?;
+        }
         if outcome.applied && !opts.dry_run {
             tx.commit().await.map_err(|e| sink_err("commit", e))?;
         } else {
@@ -419,6 +466,133 @@ impl MysqlDriver {
                 .map_err(|e| sink_err("rollback tx", e))?;
         }
         Ok(outcome)
+    }
+
+    /// The tombstone rows of `run_id` for this table: the committed undo and
+    /// the overwrite swap's "in progress" marker.
+    async fn undo_tombstones(&self, run_id: &str) -> Result<Tombstones, FaucetError> {
+        if !self
+            .table_exists(faucet_core::rollback::RUN_JOURNAL_TABLE)
+            .await?
+        {
+            return Ok(Tombstones::default());
+        }
+        let rows = sqlx::query(&journal_sql().select())
+            .bind(run_id)
+            .bind(TOMBSTONE_TABLE)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| sink_err("read tombstone", e))?;
+        let (undone, undoing) = (
+            tombstone_key(&self.config.table_name),
+            tombstone_undoing_key(&self.config.table_name),
+        );
+        let mut out = Tombstones::default();
+        for r in &rows {
+            let key: String = r.get(0);
+            let image: Option<String> = r.get(1);
+            let counts = parse_tombstone_image(image.as_deref());
+            if key == undone {
+                out.undone = Some(counts);
+            } else if key == undoing {
+                out.undoing = Some(counts);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Insert one tombstone row (`INSERT IGNORE`: a repeat is a no-op).
+    async fn write_tombstone(
+        &self,
+        conn: &mut MySqlConnection,
+        run_id: &str,
+        key: &str,
+        deleted: u64,
+        restored: u64,
+    ) -> Result<(), FaucetError> {
+        sqlx::query(&journal_sql().insert(1))
+            .bind(run_id)
+            .bind(TOMBSTONE_TABLE)
+            .bind(key)
+            .bind(Some(tombstone_image(deleted, restored)))
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| sink_err("write tombstone", e))?;
+        Ok(())
+    }
+
+    /// Drop one tombstone row by its key.
+    async fn delete_tombstone(
+        &self,
+        conn: &mut MySqlConnection,
+        run_id: &str,
+        key: &str,
+    ) -> Result<(), FaucetError> {
+        let table = quote_ident_mysql(faucet_core::rollback::RUN_JOURNAL_TABLE);
+        sqlx::query(&format!(
+            "DELETE FROM {table} WHERE run_id = ? AND table_name = ? AND key_json = ?"
+        ))
+        .bind(run_id)
+        .bind(TOMBSTONE_TABLE)
+        .bind(key)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| sink_err("drop tombstone", e))?;
+        Ok(())
+    }
+
+    /// The swap's last step and the tombstone flip: `undone` first, then the
+    /// `undoing` marker goes, so a crash between them still reads as done.
+    async fn complete_undo(
+        &self,
+        conn: &mut MySqlConnection,
+        run_id: &str,
+        restored: u64,
+    ) -> Result<(), FaucetError> {
+        self.write_tombstone(
+            &mut *conn,
+            run_id,
+            &tombstone_key(&self.config.table_name),
+            0,
+            restored,
+        )
+        .await?;
+        self.delete_tombstone(
+            &mut *conn,
+            run_id,
+            &tombstone_undoing_key(&self.config.table_name),
+        )
+        .await
+    }
+
+    /// A retry that finds the swap done (the kept table is gone, the `undoing`
+    /// marker is there): drop the leftover old table and record the undo.
+    async fn finish_undoing(
+        &self,
+        conn: &mut sqlx::pool::PoolConnection<sqlx::MySql>,
+        run_id: &str,
+        restored: u64,
+        opts: &RollbackOptions,
+    ) -> Result<RollbackOutcome, FaucetError> {
+        if opts.dry_run {
+            return Ok(RollbackOutcome {
+                restored,
+                applied: false,
+                note: Some(faucet_core::rollback::UNDO_IN_PROGRESS_NOTE.into()),
+                ..Default::default()
+            });
+        }
+        let old = quote_ident_mysql(&self.old_table_name());
+        sqlx::query(&format!("DROP TABLE IF EXISTS {old}"))
+            .execute(&mut **conn)
+            .await
+            .map_err(|e| sink_err("drop old table", e))?;
+        self.complete_undo(conn, run_id, restored).await?;
+        Ok(RollbackOutcome {
+            restored,
+            applied: true,
+            ..Default::default()
+        })
     }
 
     async fn rollback_append(
@@ -590,6 +764,17 @@ impl MysqlDriver {
                 ..Default::default()
             });
         }
+        // The swap is DDL, which auto-commits: record that it started, in a
+        // statement of its own, so a retry knows to look at the tables.
+        self.ensure_journal().await?;
+        self.write_tombstone(
+            conn,
+            run_id,
+            &tombstone_undoing_key(&self.config.table_name),
+            0,
+            restored as u64,
+        )
+        .await?;
         // A target with foreign keys or triggers gets its rows back in place,
         // keeping its definition (#789 SQL-108).
         if !deps.pinned.is_empty() {
@@ -603,6 +788,7 @@ impl MysqlDriver {
                 .execute(&mut **conn)
                 .await
                 .map_err(|e| sink_err("drop previous table", e))?;
+            self.complete_undo(conn, run_id, restored as u64).await?;
             return Ok(RollbackOutcome {
                 restored: restored as u64,
                 conflicts: conflicts as u64,
@@ -620,6 +806,7 @@ impl MysqlDriver {
                 .await
                 .map_err(|e| sink_err("restore previous table", e))?;
         }
+        self.complete_undo(conn, run_id, restored as u64).await?;
         Ok(RollbackOutcome {
             restored: restored as u64,
             conflicts: conflicts as u64,
@@ -642,6 +829,13 @@ impl MysqlDriver {
             .execute(&mut *conn)
             .await
             .map_err(|e| sink_err("forget run", e))?;
+        // The undo's tombstone rows live exactly as long as the intent.
+        sqlx::query(&journal_sql().delete_table())
+            .bind(run_id)
+            .bind(TOMBSTONE_TABLE)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| sink_err("forget tombstone", e))?;
         Ok(())
     }
 

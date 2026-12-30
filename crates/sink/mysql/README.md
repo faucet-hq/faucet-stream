@@ -535,6 +535,14 @@ watermark. Sink hooks: `supports_rollback`, `rollback_run`, `forget_run`,
 `faucet verify` reads the destination back with). See the [rollback
 cookbook](https://faucet-hq.github.io/faucet-stream/cookbook/rollback/).
 
+**Idempotent undo (tombstones).** A committed undo leaves one row in
+`_faucet_run_journal` (`table_name = '__faucet_tombstone__'`, `key_json` naming
+the destination) written in the same transaction as the undo: append and upsert undo write the tombstone inside their transaction; the overwrite swap is bracketed by an `undoing` row committed first and an `undone` row after (InnoDB tables required). A repeat
+of `rollback_run` for the run answers from it (`applied`, note `already undone
+(tombstone)`, the first undo's counts) without touching the destination, so an
+interrupted rollback is finished by retrying it, even though the journal rows or
+the kept previous table are gone. `forget_run` removes it.
+
 The journal table is created on its own connection before the write
 transaction begins (MySQL commits an open transaction on any `CREATE TABLE`),
 so a journaled page stays one transaction. Before-images keep binary columns as
@@ -549,3 +557,35 @@ A non-integer JSON number is bound as its shortest decimal text (`0.1`), which
 MySQL parses exactly into a `DECIMAL` (or a `DOUBLE`); a bound double would be
 converted from binary. Exact decimals from a source arrive as strings and are
 bound as text. See [value fidelity](https://faucet-hq.github.io/faucet-stream/reference/value-fidelity/).
+
+## Destination admission (keyed writes, exactly-once)
+
+A keyed write (`upsert` / `delete`) checks its target when the sink is built:
+the table must be on a transactional engine (InnoDB, NDB or RocksDB; a MyISAM
+table or a view is refused with the `ALTER TABLE … ENGINE=InnoDB` fix), it must
+have a PRIMARY KEY / UNIQUE index (an existing table with none is refused, not
+treated as absent), and `key` must equal one whole-column unique index — a
+prefix index such as `UNIQUE (code(3))` never counts. The `_faucet_commit_token`
+table gets the same engine check. Tables the sink creates, including the token
+table, are created `ENGINE=InnoDB` whatever the server default is.
+
+An append whose `INSERT` the database acknowledges with fewer rows than it
+carried (a row-suppressing trigger) fails the page and rolls it back instead of
+committing the page and its token.
+
+## `allow_suppressed_inserts`
+
+Default `false`: an append whose `INSERT` / `COPY` the database acknowledges with
+fewer rows than it carried (a row-suppressing trigger or rule) fails the page and
+rolls it back. Set `true` where suppression is intended: the shortfall is logged,
+counted in `faucet_sql_suppressed_rows_total{connector}` and reported as skipped
+rows. Any shortfall between the rows offered and written then counts as skipped,
+whatever its cause. Upserts and deletes are never checked (they may affect 0 or 2 rows).
+
+## Exactly-once watermark key
+
+Under `delivery: exactly_once` the sink stores its commit token under the pipeline scope **qualified by the destination**: the sink's `dataset_uri()` text, with credentials redacted (so rotating a password changes nothing). Two destinations that share a pipeline scope therefore never share a watermark.
+
+- **Changing the destination text starts a new key.** Editing the host, database, schema or table spelling in the sink config makes the next run look under a new key. With no earlier row it resumes from the state store's position; a page the sink had committed but the state store had not yet recorded can then be written once more (a duplicate, never a skipped page).
+- **A watermark from an earlier release** (stored under the bare scope) is read once on resume and is never deleted. At or below the state store's position it is ignored. Exactly one page ahead of it (the crash window), it is copied into the qualified key when the sink destination is static, and refused when the destination contains run-time tokens or `params:`. More than one page ahead it is refused whatever the destination, with a message naming both positions: restore the state store, or remove the legacy token row. A run is never resumed silently past pages this sink did not write.
+- `faucet state reset --rewind-token` and run rollback clear the legacy row together with the qualified one.

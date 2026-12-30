@@ -513,3 +513,48 @@ async fn money_reads_exactly_at_the_extremes() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["amount"], "12.3456");
 }
+
+// R158: two result sets are refused the same way on the buffered and the paged
+// read; a single set (and a trailing empty one) still reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_result_set_is_refused_on_both_read_paths() {
+    let _serial = SERIAL.lock().await;
+    let (_c, port) = start_mssql().await;
+    let cfg = conn_cfg(port);
+    let read = |query: &str| {
+        let mut scfg = MssqlSourceConfig::new(cfg.connection_url.clone().unwrap(), query);
+        scfg.connection.tls = cfg.tls.clone();
+        scfg
+    };
+    let source = MssqlSource::new(read("SELECT 1 AS a; SELECT 2 AS b"))
+        .await
+        .expect("source");
+    let ctx = std::collections::HashMap::new();
+    let buffered = source
+        .fetch_with_context(&ctx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(buffered.contains("more than one result set"), "{buffered}");
+    let mut stream = source.stream_pages(&ctx, 0);
+    let mut paged = None;
+    while let Some(page) = stream.next().await {
+        if let Err(e) = page {
+            paged = Some(e.to_string());
+            break;
+        }
+    }
+    assert!(
+        paged
+            .as_deref()
+            .is_some_and(|e| e.contains("more than one result set")),
+        "{paged:?}"
+    );
+    let ok = MssqlSource::new(read("SELECT 1 AS a"))
+        .await
+        .expect("source")
+        .fetch_with_context(&ctx)
+        .await
+        .unwrap();
+    assert_eq!(ok.len(), 1);
+}

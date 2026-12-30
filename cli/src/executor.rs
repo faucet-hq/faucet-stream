@@ -1857,7 +1857,7 @@ async fn run_expanded_unredacted(
         }
     }
 
-    finish_handoffs(&captured, &mut outcomes, remaining.is_empty()).await;
+    finish_handoffs(&captured, &mut outcomes, remaining.is_empty(), &children_of).await;
     Ok(RunSummary {
         invocations: outcomes,
     })
@@ -1932,13 +1932,44 @@ fn check_handoff_modes(
     Ok(())
 }
 
-async fn finish_handoffs(captured: &Captures, outcomes: &mut [InvocationOutcome], complete: bool) {
+/// Every row below `row` in the parent/child tree.
+fn descendants_of(row: &str, children_of: &HashMap<String, Vec<String>>) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let mut stack = vec![row.to_string()];
+    while let Some(next) = stack.pop() {
+        for child in children_of.get(&next).into_iter().flatten() {
+            if found.insert(child.clone()) {
+                stack.push(child.clone());
+            }
+        }
+    }
+    found
+}
+
+async fn finish_handoffs(
+    captured: &Captures,
+    outcomes: &mut [InvocationOutcome],
+    complete: bool,
+    children_of: &HashMap<String, Vec<String>>,
+) {
     let mut pending = std::mem::take(&mut *captured.pending.lock().await);
-    let mut settled = complete && outcomes.iter().all(|outcome| outcome.error.is_none());
+    // A store failure while settling one parent stops settling the rest.
+    let mut store_ok = true;
     while let Some(handoff) = pending.pop() {
+        // A parent's bookmark settles when its own invocation and the rows
+        // below it succeeded; an unrelated row's failure (`on_error: continue`)
+        // must not hold it back, or the parent is re-read and its journal
+        // grows on every run.
+        let below = descendants_of(&handoff.row, children_of);
+        let subtree_ok = outcomes.iter().all(|outcome| {
+            outcome.error.is_none()
+                || !(below.contains(&outcome.row_id)
+                    || (outcome.row_id == handoff.row
+                        && outcome.parent_record_key == handoff.parent_key))
+        });
         let result = if handoff.lost().is_cancelled() {
             Err(crate::pipeline_state::markers::RunMarkers::lease_lost_error(&handoff.row))
-        } else if settled && !captured.cancel.is_cancelled() {
+        } else if complete && store_ok && subtree_ok && !captured.cancel.is_cancelled() {
             handoff
                 .settle(&captured.cancel)
                 .await
@@ -1947,7 +1978,7 @@ async fn finish_handoffs(captured: &Captures, outcomes: &mut [InvocationOutcome]
             Ok(())
         };
         if let Err(error) = result {
-            settled = false;
+            store_ok = false;
             if let Some(outcome) = outcomes.iter_mut().find(|outcome| {
                 outcome.row_id == handoff.row && outcome.parent_record_key == handoff.parent_key
             }) {
@@ -2651,6 +2682,27 @@ async fn run_unit(
                                 unit.state_key
                             ))
                         })?;
+                        // Complete an interrupted rollback of this scope
+                        // under the run's own lease, before the bookmark is
+                        // read or a source built (#1168 O3). Not for a shard,
+                        // a limited or a dry run, nor an overwrite group.
+                        if overwrite_member.is_none()
+                            && opts.shard.is_none()
+                            && opts.limit.is_none()
+                            && !opts.dry_run
+                            && !lost.is_cancelled()
+                        {
+                            crate::rollback::resume_at_admission(
+                                node,
+                                Arc::clone(store),
+                                &unit.state_key,
+                                &run_id,
+                                &lost,
+                                &opts.auth,
+                                &opts.pipeline_name,
+                            )
+                            .await?;
+                        }
                         check_rollback_scopes(
                             store.as_ref(),
                             &unit.state_key,
@@ -2969,7 +3021,7 @@ async fn build_usage_record(
                 crate::catalog::model::canonicalize_uri(uri, &node.sink.config, opts.clock);
             (
                 Some(crate::serve::history::catalog::dataset_id(&canonical)),
-                Some(canonical),
+                Some(crate::serve::history::catalog::display_uri(&canonical)),
             )
         }
         None => (None, None),
@@ -3567,6 +3619,7 @@ async fn build_pipeline<'a>(
     let mut pipeline = Pipeline::new(source, sink)
         .with_name(pipeline_name.to_owned())
         .with_metric_name(opts.metric_pipeline())
+        .with_destination_static(node.sink_destination_static)
         .with_row(row_id.to_owned())
         .with_run_id(run_id.to_owned())
         .with_usage_meter(observers.meter)
@@ -3907,7 +3960,8 @@ async fn run_one_invocation(
     } else {
         build_sink(&node.sink.kind, sink_cfg, &opts.auth).await?
     };
-    let sink_dataset_uri = faucet_core::redact_uri_credentials(&raw_sink.dataset_uri());
+    // The identity form: ids derive from it; shown copies are redacted fully (#1168, CORE-S01).
+    let sink_dataset_uri = faucet_core::redact_uri_credentials_identity(&raw_sink.dataset_uri());
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sink: Box<dyn Sink> = raw_sink;
     if held_bookmark.is_some()
@@ -4074,7 +4128,9 @@ async fn run_one_invocation(
             node,
             &effective_state_key,
             opts.clock,
-            sink.dataset_uri(),
+            // State keeps the fully redacted text; a rollback compares
+            // through redaction, so older markers still match.
+            faucet_core::redact_uri_credentials(&sink.dataset_uri()),
             run_id_column.clone(),
         );
         if let Err(e) =
@@ -4134,6 +4190,12 @@ async fn run_one_invocation(
         .map(|p| (Arc::clone(&captured), Arc::clone(p)));
     let tap_limit = limit_left.clone();
     let tap_padded = Arc::clone(&observers.limit_padded);
+    let journal_limit = (capture.is_some()
+        && !opts.dry_run
+        && opts.limit.is_none()
+        && opts.shard.is_none()
+        && durable_handoff_store(node, opts))
+    .then_some(handoff::MAX_JOURNAL_BYTES - handoff::JOURNAL_OVERHEAD_BYTES);
     let fan_out_cap = FanOutCap::new(
         crate::config::ExecutionSpec::fan_out_cap(opts.execution.as_ref()),
         &node.id,
@@ -4150,6 +4212,7 @@ async fn run_one_invocation(
             Some((buf, projection)) => Box::new(
                 CapturingSink::wrap(s, buf, projection)
                     .with_limit(tap_limit)
+                    .with_journal_limit(journal_limit)
                     .with_fan_out_cap(fan_out_cap),
             ),
             None => s,
@@ -4200,11 +4263,11 @@ async fn run_one_invocation(
                 parent: lc.parent_job.clone(),
                 inputs: vec![faucet_lineage::DatasetRef {
                     namespace: lc.namespace.clone(),
-                    name: source.dataset_uri(),
+                    name: faucet_core::redact_uri_credentials(&source.dataset_uri()),
                 }],
                 output: faucet_lineage::DatasetRef {
                     namespace: lc.namespace.clone(),
-                    name: sink.dataset_uri(),
+                    name: faucet_core::redact_uri_credentials(&sink.dataset_uri()),
                 },
                 started_at: chrono::Utc::now(),
                 finished_at: None,
@@ -5585,6 +5648,22 @@ struct CapturingSink {
     projection: Arc<Projection>,
     limit: Option<Arc<AtomicUsize>>,
     fan_out: Option<FanOutCap>,
+    /// Serialized-size bound of the capture when a durable journal stores it.
+    journal_limit: Option<u64>,
+    held_bytes: std::sync::atomic::AtomicU64,
+}
+
+/// Counts the bytes a value serializes to.
+struct SizeCount(u64);
+
+impl std::io::Write for SizeCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len() as u64);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// `execution.max_fan_out_records` for one parent invocation's capture.
@@ -5638,11 +5717,45 @@ impl FanOutCap {
 impl CapturingSink {
     /// Check the fan-out cap before writing a page that would capture
     /// `incoming` more rows.
-    async fn admit(&self, incoming: usize) -> Result<(), FaucetError> {
+    async fn admit(&self, records: &[Value], take: usize) -> Result<(), FaucetError> {
+        if let Some(limit) = self.journal_limit {
+            // The durable handoff journal is one state record written after the
+            // page lands: a page that would push it past what the store takes
+            // is refused here, before anything is written, so the run never
+            // fails "after the data landed" for a size known in advance.
+            let mut incoming = 0u64;
+            for record in records.iter().take(take) {
+                let mut size = SizeCount(0);
+                let _ = serde_json::to_writer(&mut size, &project_record(record, &self.projection));
+                incoming = incoming.saturating_add(size.0);
+            }
+            let held = self.held_bytes.fetch_add(incoming, Ordering::Relaxed);
+            let total = held.saturating_add(incoming);
+            if total > limit {
+                self.held_bytes.fetch_sub(incoming, Ordering::Relaxed);
+                tracing::error!(
+                    limit,
+                    bytes = total,
+                    "fan-out handoff would pass its size limit: the page is refused before it \
+                     is written; lower execution.max_fan_out_records or reference fewer parent fields"
+                );
+                return Err(FaucetError::BudgetExceeded {
+                    budget: "fan-out handoff bytes".into(),
+                    limit,
+                    actual: total,
+                });
+            }
+        }
         match &self.fan_out {
-            Some(cap) => cap.admit(self.captured.lock().await.len(), incoming),
+            Some(cap) => cap.admit(self.captured.lock().await.len(), take),
             None => Ok(()),
         }
+    }
+
+    /// Bound the captured projection's serialized size by `limit` bytes.
+    fn with_journal_limit(mut self, limit: Option<u64>) -> Self {
+        self.journal_limit = limit;
+        self
     }
 
     fn with_fan_out_cap(mut self, cap: FanOutCap) -> Self {
@@ -5715,6 +5828,8 @@ impl CapturingSink {
             projection,
             limit: None,
             fan_out: None,
+            journal_limit: None,
+            held_bytes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -5739,7 +5854,7 @@ impl Sink for CapturingSink {
         records: &[Value],
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(take).await?;
+        self.admit(records, take).await?;
         let report = self.inner.write_batch_reported(records).await?;
         self.capture_report(records, take, &report).await?;
         Ok(report)
@@ -5750,7 +5865,7 @@ impl Sink for CapturingSink {
         page: &faucet_core::governance::GovernedPage<'_>,
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let take = self.within_cap(page.len());
-        self.admit(take).await?;
+        self.admit(page.records(), take).await?;
         let report = self.inner.write_governed(page).await?;
         self.capture_report(page.records(), take, &report).await?;
         Ok(report)
@@ -5758,7 +5873,7 @@ impl Sink for CapturingSink {
 
     async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(take).await?;
+        self.admit(records, take).await?;
         let written = self.inner.write_batch(records).await?;
         self.capture(records, take, written, false).await?;
         Ok(written)
@@ -5770,7 +5885,7 @@ impl Sink for CapturingSink {
         records: &[Value],
     ) -> Result<Vec<faucet_core::RowOutcome>, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(take).await?;
+        self.admit(records, take).await?;
         let outcomes = self.inner.write_batch_partial(records).await?;
         let mut buf = self.captured.lock().await;
         buf.extend(
@@ -5791,7 +5906,7 @@ impl Sink for CapturingSink {
         token: &str,
     ) -> Result<usize, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(take).await?;
+        self.admit(records, take).await?;
         let written = self
             .inner
             .write_batch_idempotent(records, scope, token)
@@ -5807,7 +5922,7 @@ impl Sink for CapturingSink {
         token: &str,
     ) -> Result<faucet_core::WriteReport, FaucetError> {
         let take = self.within_cap(records.len());
-        self.admit(take).await?;
+        self.admit(records, take).await?;
         let report = self
             .inner
             .write_batch_idempotent_reported(records, scope, token)
@@ -6043,6 +6158,14 @@ impl ExecuteOptions {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn size_count_counts_serialized_bytes() {
+        let mut c = super::SizeCount(0);
+        serde_json::to_writer(&mut c, &serde_json::json!({"a": 1})).unwrap();
+        assert_eq!(c.0, 7);
+        std::io::Write::flush(&mut c).unwrap();
+    }
+
+    #[test]
     fn durable_handoff_requires_replay_for_sources_with_read_side_effects() {
         let plain = faucet_core::Capabilities::plain_source();
         assert!(super::handoff_source_refusal(&plain).is_none());
@@ -6270,6 +6393,7 @@ mod tests {
             ExpandedNode {
                 opt_outs: Vec::new(),
                 sink_attested: true,
+                sink_destination_static: false,
                 dlq_attested: true,
                 id: id.into(),
                 row_index: 0,
@@ -7532,6 +7656,22 @@ matrix:
 
     /// A bookmark a scheme-2 run left under a number parent key's untyped key
     /// is adopted by its typed key on the first scheme-3 run.
+    #[test]
+    fn descendants_cover_the_whole_subtree_and_nothing_else() {
+        let children_of: HashMap<String, Vec<String>> = HashMap::from([
+            ("p".into(), vec!["c1".into(), "c2".into()]),
+            ("c1".into(), vec!["g".into()]),
+            ("other".into(), vec!["x".into()]),
+        ]);
+        let below = descendants_of("p", &children_of);
+        assert_eq!(
+            below,
+            HashSet::from(["c1".to_string(), "c2".to_string(), "g".to_string()])
+        );
+        assert!(descendants_of("g", &children_of).is_empty());
+        assert!(!below.contains("x") && !below.contains("other"));
+    }
+
     #[tokio::test]
     async fn a_number_parent_keys_scheme_2_bookmark_is_adopted() {
         use faucet_core::StateStore as _;
@@ -8599,6 +8739,7 @@ matrix:
             ExpandedNode {
                 opt_outs: Vec::new(),
                 sink_attested: true,
+                sink_destination_static: false,
                 dlq_attested: true,
                 id: id.into(),
                 row_index: 0,
@@ -8693,6 +8834,7 @@ matrix:
         let c = ExpandedNode {
             opt_outs: Vec::new(),
             sink_attested: true,
+            sink_destination_static: false,
             dlq_attested: true,
             id: "c".into(),
             row_index: 0,
@@ -9156,6 +9298,7 @@ matrix:
         ExpandedNode {
             opt_outs: Vec::new(),
             sink_attested: true,
+            sink_destination_static: false,
             dlq_attested: true,
             id: "n".into(),
             row_index: 0,
@@ -9617,6 +9760,7 @@ matrix:
         let orphan = ExpandedNode {
             opt_outs: Vec::new(),
             sink_attested: true,
+            sink_destination_static: false,
             dlq_attested: true,
             id: "orphan".into(),
             row_index: 0,
@@ -10380,6 +10524,26 @@ execution:
             crate::config::ExecutionSpec::fan_out_cap(None),
             crate::config::DEFAULT_MAX_FAN_OUT_RECORDS
         );
+    }
+
+    #[tokio::test]
+    async fn a_page_that_would_overflow_the_handoff_journal_is_refused_before_it_is_written() {
+        let projection = Arc::new(Projection::Full);
+        let inner: Box<dyn Sink> = Box::new(CountingSink::new());
+        let sink = CapturingSink::wrap(inner, Arc::new(Mutex::new(Vec::new())), projection)
+            .with_journal_limit(Some(20));
+        let page = vec![json!({"id": 1})];
+        // `{"id":1}` is eight bytes: fits.
+        sink.admit(&page, 1).await.unwrap();
+        let big: Vec<Value> = (0..100).map(|n| json!({"id": n})).collect();
+        let err = sink.admit(&big, 100).await.unwrap_err();
+        assert!(
+            matches!(&err, FaucetError::BudgetExceeded { budget, limit, .. }
+                if budget == "fan-out handoff bytes" && *limit == 20),
+            "{err}"
+        );
+        // The refused page is not counted: a smaller one still fits.
+        sink.admit(&page, 1).await.unwrap();
     }
 
     #[test]

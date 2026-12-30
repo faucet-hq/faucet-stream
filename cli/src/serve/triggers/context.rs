@@ -12,6 +12,13 @@ pub enum TriggerEvent {
         key: String,
         size: u64,
         last_modified: String, // RFC3339
+        /// The object's ETag, when the store reports one: two rewrites of one
+        /// object within one timestamp tick differ by it.
+        etag: Option<String>,
+        /// The shape of the idempotency key: `1` is the original
+        /// (bucket, key, time), `2` adds the ETag. Chosen when the event is
+        /// built, from what every live member understands.
+        key_v: u8,
     },
     /// One poll-cycle's worth of new objects (batch mode).
     ObjectBatch {
@@ -19,6 +26,11 @@ pub enum TriggerEvent {
         count: usize,
         /// Max last_modified seen this batch (for the idempotency key).
         watermark: String,
+        /// A digest of the batch's members (key, time and ETag of each).
+        digest: String,
+        /// The shape of the idempotency key (see [`TriggerEvent::Object`]):
+        /// `2` keys on the digest of what the batch holds.
+        key_v: u8,
     },
     Webhook {
         method: String,
@@ -60,6 +72,7 @@ impl TriggerEvent {
                 key,
                 size,
                 last_modified,
+                ..
             } => match token {
                 "object_key" => Some(key.clone()),
                 "bucket" => Some(bucket.clone()),
@@ -709,13 +722,56 @@ pub fn idempotency_key(name: &str, event: &TriggerEvent) -> String {
             bucket,
             key,
             last_modified,
+            etag,
+            key_v,
             ..
         } => {
-            format!("trig:{name}:{bucket}:{key}:{last_modified}")
+            if *key_v >= 2 {
+                // A rewrite with the same timestamp but another ETag is
+                // another event (#1168, CORE-R21).
+                format!(
+                    "trig:{name}:{bucket}:{key}:{last_modified}:{}",
+                    etag.as_deref().unwrap_or("")
+                )
+            } else {
+                format!("trig:{name}:{bucket}:{key}:{last_modified}")
+            }
         }
-        TriggerEvent::ObjectBatch { watermark, .. } => format!("trig:{name}:{watermark}"),
+        TriggerEvent::ObjectBatch {
+            watermark,
+            digest,
+            key_v,
+            ..
+        } => {
+            if *key_v >= 2 {
+                // Two listings with the same newest time but different
+                // members are different batches.
+                format!("trig:{name}:{watermark}:{digest}")
+            } else {
+                format!("trig:{name}:{watermark}")
+            }
+        }
         TriggerEvent::Webhook { idem, .. } => format!("trig:{name}:{idem}"),
         TriggerEvent::QueueDepth { edge, .. } => format!("trig:{name}:edge:{edge}"),
+    }
+}
+
+/// The version-1 key of an event built with a version-2 key, claimed beside it
+/// so a peer still deriving version-1 keys cannot fire the same event a second
+/// time (#1168, CORE-R21). `None` for events keyed the original way.
+pub fn legacy_key(name: &str, event: &TriggerEvent) -> Option<String> {
+    match event {
+        TriggerEvent::Object {
+            bucket,
+            key,
+            last_modified,
+            key_v,
+            ..
+        } if *key_v >= 2 => Some(format!("trig:{name}:{bucket}:{key}:{last_modified}")),
+        TriggerEvent::ObjectBatch {
+            watermark, key_v, ..
+        } if *key_v >= 2 => Some(format!("trig:{name}:{watermark}")),
+        _ => None,
     }
 }
 
@@ -781,6 +837,8 @@ mod tests {
             key: key.into(),
             size: 1,
             last_modified: "t".into(),
+            etag: None,
+            key_v: 1,
         };
         let spliced = "query: \"SELECT * FROM t WHERE k = '${trigger.object_key}'\"\n";
         for bad in ["x' OR '1'='1", "a;b", "../../etc/passwd", "a\nb", "a\\b"] {
@@ -854,6 +912,8 @@ mod tests {
             key: key.into(),
             size: 1,
             last_modified: "t".into(),
+            etag: None,
+            key_v: 1,
         };
         for doc in [
             "prefix: in/${trigger.object_key}\n",
@@ -970,6 +1030,8 @@ mod tests {
             key: "incoming/${env:HOME}/x$${env:HOME}.csv".into(),
             size: 1,
             last_modified: "t".into(),
+            etag: None,
+            key_v: 1,
         };
         let out = substitute("path: data/${trigger.object_key}\n", &e, "n", "f").unwrap();
         let resolved = crate::interpolate::interpolate(&out).unwrap();
@@ -992,6 +1054,8 @@ mod tests {
             key: "k".repeat(1000),
             size: 1,
             last_modified: "2026-06-12T10:00:00Z".into(),
+            etag: None,
+            key_v: 1,
         };
         let l = labels("n", &e);
         assert_eq!(
@@ -1007,6 +1071,8 @@ mod tests {
             key: "incoming/2026/data:set.json".into(),
             size: 42,
             last_modified: "2026-06-12T10:00:00Z".into(),
+            etag: None,
+            key_v: 1,
         }
     }
 
@@ -1123,6 +1189,65 @@ mod tests {
     }
 
     #[test]
+    fn version_two_keys_tell_same_time_rewrites_and_batches_apart() {
+        // #1168 CORE-R21.
+        let object = |etag: Option<&str>, key_v: u8| TriggerEvent::Object {
+            bucket: "b".into(),
+            key: "k".into(),
+            size: 1,
+            last_modified: "2026-06-12T10:00:00Z".into(),
+            etag: etag.map(str::to_string),
+            key_v,
+        };
+        assert_eq!(
+            idempotency_key("t", &object(Some("a"), 1)),
+            idempotency_key("t", &object(Some("b"), 1)),
+            "version 1 ignores the ETag"
+        );
+        assert_eq!(
+            idempotency_key("t", &object(Some("a"), 2)),
+            "trig:t:b:k:2026-06-12T10:00:00Z:a"
+        );
+        assert_ne!(
+            idempotency_key("t", &object(Some("a"), 2)),
+            idempotency_key("t", &object(Some("b"), 2))
+        );
+        assert_eq!(
+            idempotency_key("t", &object(None, 2)),
+            "trig:t:b:k:2026-06-12T10:00:00Z:"
+        );
+        let batch = |digest: &str, key_v: u8| TriggerEvent::ObjectBatch {
+            bucket: "b".into(),
+            count: 2,
+            watermark: "2026-06-12T10:00:00Z".into(),
+            digest: digest.into(),
+            key_v,
+        };
+        assert_eq!(
+            idempotency_key("t", &batch("x", 1)),
+            "trig:t:2026-06-12T10:00:00Z"
+        );
+        assert_eq!(
+            idempotency_key("t", &batch("x", 2)),
+            "trig:t:2026-06-12T10:00:00Z:x"
+        );
+        assert_ne!(
+            idempotency_key("t", &batch("x", 2)),
+            idempotency_key("t", &batch("y", 2))
+        );
+        // A version-2 event also names its version-1 key; version 1 names none.
+        assert_eq!(
+            legacy_key("t", &batch("x", 2)).as_deref(),
+            Some("trig:t:2026-06-12T10:00:00Z")
+        );
+        assert_eq!(
+            legacy_key("t", &object(Some("a"), 2)).as_deref(),
+            Some("trig:t:b:k:2026-06-12T10:00:00Z")
+        );
+        assert!(legacy_key("t", &object(Some("a"), 1)).is_none());
+    }
+
+    #[test]
     fn renders_name_template() {
         let n = render_name("{name}:{object_key}", &obj(), "t", "now");
         assert_eq!(n, "t:incoming/2026/data:set.json");
@@ -1227,6 +1352,8 @@ mod tests {
             key: "in/my file & more.csv".into(),
             size: 1,
             last_modified: "t".into(),
+            etag: None,
+            key_v: 1,
         };
         assert!(substitute("path: \"s3://b/${trigger.object_key}\"\n", &obj, "n", "f").is_ok());
     }

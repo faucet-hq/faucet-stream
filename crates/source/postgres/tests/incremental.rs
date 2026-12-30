@@ -237,3 +237,48 @@ async fn a_bookmark_in_the_previous_spelling_resumes_without_loss() {
     assert_eq!(done["value"], json!("2024-01-04T00:00:00.000000Z"));
     assert!(ids(&resumed(config(&url, query, 2), &done).await).is_empty());
 }
+
+// R362 / R364: a bytea cursor resumes at the bytes the bookmark names, and a
+// jsonb cursor compares as the JSON value it emitted ("1" stays a string).
+#[tokio::test(flavor = "multi_thread")]
+async fn bytea_and_jsonb_cursors_resume_at_their_own_position() {
+    let (_c, url) = start_postgres().await;
+    exec(
+        &url,
+        "CREATE TABLE b (id INT, k BYTEA NOT NULL, j JSONB NOT NULL);
+         INSERT INTO b VALUES (1, '\\x01'::bytea, '\"1\"'), (2, '\\x0102'::bytea, '1'),
+                              (3, '\\x7f'::bytea, '\"abc\"'), (4, '\\xff'::bytea, '{\"a\":1}');",
+    )
+    .await;
+    // bytea: the emitted base64 spelling is the bookmark
+    let cfg = PostgresSourceConfig::new(&url, "SELECT id, k FROM b")
+        .with_batch_size(2)
+        .incremental("k", json!("AA=="));
+    let source = PostgresSource::new(cfg.clone()).await.unwrap();
+    let first = pages(&source).await;
+    assert_eq!(ids(&first), vec![1, 2, 3, 4]);
+    let mid = first[0].bookmark.clone().unwrap();
+    exec(&url, "INSERT INTO b VALUES (5, '\\x0103'::bytea, '2')").await;
+    let resumed_ids = ids(&resumed(cfg, &mid).await);
+    assert!(
+        resumed_ids.contains(&5),
+        "the new row between is read: {resumed_ids:?}"
+    );
+    assert!(
+        resumed_ids.contains(&3) && resumed_ids.contains(&4),
+        "{resumed_ids:?}"
+    );
+
+    // jsonb: a string cursor and a number cursor are different values
+    let cfg = PostgresSourceConfig::new(&url, "SELECT id, j FROM b WHERE id <= 3")
+        .with_batch_size(10)
+        .incremental("j", json!(0));
+    let source = PostgresSource::new(cfg.clone()).await.unwrap();
+    let all = pages(&source).await;
+    let done = all.last().unwrap().bookmark.clone().unwrap();
+    let again = resumed(cfg, &done).await;
+    assert!(
+        ids(&again).is_empty(),
+        "a resumed jsonb cursor re-reads nothing"
+    );
+}

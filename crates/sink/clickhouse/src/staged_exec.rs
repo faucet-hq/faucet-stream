@@ -55,8 +55,9 @@ impl ClickHouseDriver {
         )?;
         let uploader = StageUploader::from_location_with(loc, &staging.spec.credentials)?
             .with_call_context(calls.get());
+        let types = self.destination_column_types(calls).await?;
         let (staged, sql) = self
-            .stage_and_build_sql(&uploader, records, staging)
+            .stage_and_build_sql(&uploader, records, staging, &types)
             .await?;
         let result = self.send_query(calls, &sql).await;
         uploader

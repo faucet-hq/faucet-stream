@@ -25,10 +25,15 @@
 mod config;
 mod pool;
 pub mod temporal;
+mod tracked;
 
 pub use config::{MssqlConnectionConfig, MssqlTls, MssqlTlsMode, PARAM_LIMIT, quote_ident_mssql};
 pub use pool::{
     ConnectionManager, KEEPALIVE_INTERVAL, KEEPALIVE_TIME, MssqlClient, MssqlPool,
     MssqlPooledConnection, RECONNECT_TIMEOUT, build_config, build_pool, call_statement,
     replace_connection, replace_connection_within, statement_call_context, with_statement_timeout,
+};
+pub use tracked::{
+    TrackedClient, TrackedManager, TrackedPool, TrackedPooledConnection, VALIDATE_TIMEOUT,
+    build_tracked_pool, replace_tracked_connection_within,
 };

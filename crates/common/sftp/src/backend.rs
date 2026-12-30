@@ -68,6 +68,9 @@ fn err(what: &str, path: &str, e: impl std::fmt::Display) -> FaucetError {
 }
 
 /// `Ok(false)` for the server's typed "no such file", the error otherwise.
+/// Suffix of the old file while a plain-RENAME replacement is in flight.
+const REPLACED_SUFFIX: &str = ".faucet-replaced";
+
 fn missing(what: &str, path: &str, e: SftpError) -> Result<bool, FaucetError> {
     if is_no_such_file(&e) {
         Ok(false)
@@ -273,10 +276,78 @@ impl SftpObjects {
                 .await
                 .map_err(|e| err("replace", to, e));
         }
-        conn.session()
-            .rename(from, to)
+        // Plain SFTP v3 RENAME refuses an existing target. Not atomic for
+        // readers: between moving the old file aside and renaming the new one
+        // in, `to` does not exist, so a concurrent reader can see no file (use
+        // a server with `posix-rename@openssh.com` where readers must never
+        // see a gap). Never remove the
+        // old file first (a failure between the two calls would leave neither
+        // version): move it aside, rename into place, then delete the aside,
+        // and put the old file back when the second rename fails.
+        let aside = format!("{to}{REPLACED_SUFFIX}");
+        let first = match conn.session().rename(from, to).await {
+            Ok(()) => {
+                // A copy an earlier crash left aside is older than what is
+                // now in place: clean it up on this next write to the path.
+                if let Err(e) = conn.session().remove_file(aside.as_str()).await
+                    && !is_no_such_file(&e)
+                {
+                    tracing::warn!(path = %aside, error = %e, "SFTP: could not delete a leftover replaced copy");
+                }
+                return Ok(());
+            }
+            Err(e) => e,
+        };
+        // Nothing to move: the failure is the source's, not the target's.
+        if !conn
+            .session()
+            .try_exists(from)
             .await
-            .map_err(|e| err("rename into place without POSIX replacement", to, e))
+            .map_err(|e| err("stat", from, e))?
+        {
+            return Err(err(
+                "rename into place without POSIX replacement",
+                to,
+                first,
+            ));
+        }
+        let present = conn
+            .session()
+            .try_exists(to)
+            .await
+            .map_err(|e| err("stat", to, e))?;
+        if !present {
+            return Err(err(
+                "rename into place without POSIX replacement",
+                to,
+                first,
+            ));
+        }
+        // An aside left by a crash while `to` exists is an older version.
+        if let Err(e) = conn.session().remove_file(aside.as_str()).await
+            && !is_no_such_file(&e)
+        {
+            return Err(err("clear the earlier replaced copy of", &aside, e));
+        }
+        conn.session()
+            .rename(to, aside.as_str())
+            .await
+            .map_err(|e| err("move the old file aside", to, e))?;
+        if let Err(e) = conn.session().rename(from, to).await {
+            if let Err(restore) = conn.session().rename(aside.as_str(), to).await {
+                return Err(FaucetError::Sink(format!(
+                    "SFTP: replacing '{to}' failed ({e}) and the old file could not be put back \
+                     ({restore}); it is kept as '{aside}'"
+                )));
+            }
+            return Err(err("rename into place without POSIX replacement", to, e));
+        }
+        if let Err(e) = conn.session().remove_file(aside.as_str()).await
+            && !is_no_such_file(&e)
+        {
+            tracing::warn!(path = %aside, error = %e, "SFTP: could not delete the replaced copy");
+        }
+        Ok(())
     }
 }
 

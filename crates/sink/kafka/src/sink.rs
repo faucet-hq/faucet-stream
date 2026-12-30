@@ -256,6 +256,11 @@ impl KafkaDriver {
     /// `init_transactions` — which also fences any zombie producer sharing this
     /// `transactional.id`. Cached for the run; a fatal producer error fails the
     /// run and the whole sink is rebuilt on the next run.
+    /// The side-topic key scope for `scope` on this destination (R321).
+    fn token_scope(&self, scope: &str) -> String {
+        faucet_core::idempotency::token_store_scope(scope, Some(&SinkDriver::dataset_uri(self)))
+    }
+
     async fn txn_producer(
         &self,
         calls: &CallSlot,
@@ -554,6 +559,90 @@ impl SinkDriver for KafkaDriver {
 
 #[async_trait]
 impl CommitTokenDriver for KafkaDriver {
+    /// The destination qualifies the side-topic record key (R321). The
+    /// `transactional.id` stays derived from the unqualified scope.
+    fn token_qualifier(&self) -> Option<String> {
+        Some(SinkDriver::dataset_uri(self))
+    }
+
+    async fn legacy_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+    ) -> Result<Option<String>, FaucetError> {
+        let base = crate::idempotent::client_config_base(&self.config)?;
+        calls
+            .call_once(
+                "metadata",
+                crate::idempotent::ensure_commit_topic(&self.config, &base),
+            )
+            .await?;
+        self.txn_producer(calls, scope).await?;
+        calls
+            .call_once(
+                "read_token",
+                crate::idempotent::read_last_token(&self.config, &base, scope, true),
+            )
+            .await
+    }
+
+    /// Produce the legacy token under the qualified key inside one Kafka
+    /// transaction. The pipeline only calls this when the qualified token is
+    /// absent or lower than the legacy one.
+    async fn adopt_token(
+        &self,
+        calls: &CallSlot,
+        scope: &str,
+        legacy_token: &str,
+    ) -> Result<(), FaucetError> {
+        let producer = self.txn_producer(calls, scope).await?;
+        let calls = calls.get();
+        producer
+            .begin_transaction()
+            .map_err(|e| FaucetError::Sink(format!("kafka begin_transaction: {e}")))?;
+        let eo = self.config.exactly_once_spec();
+        let key = crate::idempotent::token_key(
+            eo.transactional_id_prefix.as_deref(),
+            &self.token_scope(scope),
+        );
+        if let Err(e) = crate::idempotent::enqueue_in_txn(
+            &calls,
+            &producer,
+            &eo.commit_token_topic,
+            legacy_token.as_bytes(),
+            &RecordRouting {
+                key: Some(key.into_bytes()),
+                ..RecordRouting::default()
+            },
+            self.config.queue_full_backoff,
+            self.config.message_timeout,
+        )
+        .await
+        {
+            let _ =
+                crate::idempotent::abort_txn(producer.clone(), self.config.message_timeout).await;
+            return Err(e);
+        }
+        let p = producer.clone();
+        let timeout = self.config.message_timeout;
+        let commit = tokio::task::spawn_blocking(move || p.commit_transaction(timeout))
+            .await
+            .map_err(|e| FaucetError::Sink(format!("kafka commit task: {e}")));
+        match commit {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                let _ = crate::idempotent::abort_txn(producer.clone(), self.config.message_timeout)
+                    .await;
+                Err(FaucetError::Sink(format!("kafka commit_transaction: {e}")))
+            }
+            Err(e) => {
+                let _ = crate::idempotent::abort_txn(producer.clone(), self.config.message_timeout)
+                    .await;
+                Err(e)
+            }
+        }
+    }
+
     async fn last_token(
         &self,
         calls: &CallSlot,
@@ -573,7 +662,12 @@ impl CommitTokenDriver for KafkaDriver {
         calls
             .call_once(
                 "read_token",
-                crate::idempotent::read_last_token(&self.config, &base, scope),
+                crate::idempotent::read_last_token(
+                    &self.config,
+                    &base,
+                    &self.token_scope(scope),
+                    false,
+                ),
             )
             .await
     }
@@ -682,7 +776,10 @@ impl CommitTokenDriver for KafkaDriver {
         // value = token). No headers: this is faucet's own watermark on its own
         // side-topic, not a user record, so `headers_path` must not reach it.
         let eo = self.config.exactly_once_spec();
-        let token_key = crate::idempotent::token_key(eo.transactional_id_prefix.as_deref(), scope);
+        let token_key = crate::idempotent::token_key(
+            eo.transactional_id_prefix.as_deref(),
+            &self.token_scope(scope),
+        );
         if let Err(e) = crate::idempotent::enqueue_in_txn(
             &calls,
             &producer,

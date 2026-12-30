@@ -285,3 +285,11 @@ the `on_drift` policy (`warn` / `ignore` / `quarantine` / `fail` / `evolve`) and
 `kind` is the drift bucket (`added` / `widened` / `narrowed` / `dropped`). Alert
 on it (or just chart it) to see drift before it surprises you — even under
 `warn`, where nothing else changes.
+
+## Two fields, one column
+
+When the destination matches column names ignoring case (SQLite, MySQL, DuckDB,
+Redshift, Databricks, BigQuery, SQL Server, Snowflake, Oracle), a record that
+carries two fields mapping onto one column (`abc` and `ABC`) fails that row
+instead of silently writing one of them. Rename one of the fields in the source
+or with a `rename_field` transform.

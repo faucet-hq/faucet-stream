@@ -512,6 +512,7 @@ pub async fn reload(
     rec: &crate::serve::history::RunRecord,
     body: &str,
 ) -> Result<LoadedSubmission, ServeError> {
+    check_default_base(state, rec)?;
     let principal = Principal::stored(state, AuthContext::runtime(), rec);
     let opened = crate::serve::sealed::open_body(state, &rec.run_id, body)?;
     let body = crate::serve::sealed::unseal(state, &rec.run_id, &opened).await?;
@@ -526,8 +527,94 @@ pub async fn reload(
             .delivering(rec.pipeline_name_suffix.as_deref(), rec.feed.is_some()),
     )
     .await?;
-    check_dynamic_rows(&loaded, rec.dynamic_rows_digest.as_deref())?;
+    check_dynamic_rows(state, &loaded, rec.dynamic_rows_digest.as_deref()).await?;
     Ok(loaded)
+}
+
+/// How long a claimed run waits for this server's `--default-config` to match
+/// the one it was admitted under before it fails. A reload reaches one server
+/// at a time, so during a default-config rollout a mismatch is usually this
+/// server not having reloaded yet; the claim retries in place meanwhile.
+const DEFAULT_BASE_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A stored run executes on whichever replica claims it, but its config was
+/// merged with the `--default-config` of the replica that admitted it. A
+/// replica whose default config is another document would run the same body
+/// against other defaults (another sink, state store, transforms). Within
+/// [`DEFAULT_BASE_GRACE`] of the first mismatch the load is retried (an
+/// unavailable answer: the claim loop retries it, and this server may reload
+/// meanwhile); past it the run fails and must be submitted again (#1168,
+/// R300). A record without a digest (a run admitted by an older release, or
+/// without a default config) is run as before.
+fn check_default_base(
+    state: &ServerState,
+    rec: &crate::serve::history::RunRecord,
+) -> Result<(), ServeError> {
+    check_default_base_within(state, rec, DEFAULT_BASE_GRACE)
+}
+
+/// When this process first saw each run's default config mismatch.
+static FIRST_MISMATCH: std::sync::LazyLock<dashmap::DashMap<String, std::time::Instant>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// Forget a run's mismatch clock (the run ended or was cancelled here).
+pub fn forget_default_base_mismatch(run_id: &str) {
+    FIRST_MISMATCH.remove(run_id);
+}
+
+/// The marker a mismatch answer starts with, so the claim loop can hand the
+/// run back to a replica that matches instead of waiting in place.
+pub const DEFAULT_CONFIG_CHANGED: &str = "default_config_changed:";
+
+fn check_default_base_within(
+    state: &ServerState,
+    rec: &crate::serve::history::RunRecord,
+    grace: std::time::Duration,
+) -> Result<(), ServeError> {
+    let Some(admitted) = rec.default_base_digest.as_deref() else {
+        return Ok(());
+    };
+    let current = state.default_base_digest();
+    if current.as_deref() == Some(admitted) {
+        FIRST_MISMATCH.remove(&rec.run_id);
+        return Ok(());
+    }
+    let short = |d: Option<&str>| d.map_or("none".to_string(), |d| d.chars().take(12).collect());
+    let since = *FIRST_MISMATCH
+        .entry(rec.run_id.clone())
+        .or_insert_with(std::time::Instant::now);
+    // A live member that has the run's default config can run it: the claim
+    // hands the run back so that member takes it, and the run does not fail
+    // while one exists.
+    let peer_has_it = state
+        .cluster()
+        .live_members()
+        .iter()
+        .any(|m| m.default_base() == Some(admitted));
+    if peer_has_it || since.elapsed() < grace {
+        return Err(ServeError::Unavailable(format!(
+            "{DEFAULT_CONFIG_CHANGED} this server's --default-config is not the one the run was \
+             admitted under; {}",
+            if peer_has_it {
+                "another member has it"
+            } else {
+                "retrying"
+            }
+        )));
+    }
+    FIRST_MISMATCH.remove(&rec.run_id);
+    tracing::warn!(
+        run_id = %rec.run_id,
+        admitted = %short(Some(admitted)),
+        current = %short(current.as_deref()),
+        "a claimed run was admitted under a different --default-config; failing it"
+    );
+    Err(ServeError::Unprocessable {
+        message: "default_config_changed: the run was admitted under a different \
+                  --default-config than this server has; submit it again"
+            .into(),
+        details: None,
+    })
 }
 
 fn has_dynamic_rows(loaded: &LoadedSubmission) -> Result<bool, ServeError> {
@@ -548,13 +635,44 @@ pub(crate) fn dynamic_rows_digest(loaded: &LoadedSubmission) -> Result<Option<St
     Ok(Some(format!("{:x}", Sha256::digest(material))))
 }
 
-fn check_dynamic_rows(loaded: &LoadedSubmission, admitted: Option<&str>) -> Result<(), ServeError> {
+async fn check_dynamic_rows(
+    state: &ServerState,
+    loaded: &LoadedSubmission,
+    admitted: Option<&str>,
+) -> Result<(), ServeError> {
     let current = dynamic_rows_digest(loaded)?;
-    if current.as_deref() == admitted {
+    // A run recorded without a digest was enqueued by a replica from before the
+    // digest existed. That is only possible while such a replica can still be
+    // running: once every live member records digests, a missing one is
+    // refused rather than trusted.
+    let tolerate_missing = admitted.is_none()
+        && current.is_some()
+        && !members_have(state, crate::serve::history::CAP_DYNAMIC_ROWS_PIN)
+            .await
+            .map_err(ServeError::from)?;
+    if tolerate_missing {
+        tracing::warn!(
+            "running a stored run that has no generated-row digest (a replica without the digest is still a member)"
+        );
+    }
+    dynamic_rows_verdict(current.as_deref(), admitted, tolerate_missing)
+}
+
+fn dynamic_rows_verdict(
+    current: Option<&str>,
+    admitted: Option<&str>,
+    tolerate_missing: bool,
+) -> Result<(), ServeError> {
+    if admitted.is_none() && (current.is_none() || tolerate_missing) {
+        return Ok(());
+    }
+    if current == admitted {
         return Ok(());
     }
     Err(ServeError::Unprocessable {
-        message: "generated row selection differs from the admitted run or was never recorded; submit a new run".into(),
+        message: "generated row selection differs from the admitted run or was admitted without \
+                  one; submit a new run"
+            .into(),
         details: None,
     })
 }
@@ -1476,19 +1594,58 @@ pub async fn rollback(
         auth,
     };
     let nodes = loaded.nodes.clone();
+    let dry_run = req.dry_run;
+    // Remember the rollback before it starts, so a restart can find and finish
+    // it (#1168 O3). Refused at the cap rather than dropping an older one.
+    if !dry_run {
+        crate::serve::rollback_intents::record(
+            state,
+            &crate::serve::rollback_intents::RollbackIntent {
+                run_id: id.to_string(),
+                invocation_id: inputs.run_id.clone(),
+                row: inputs.row.clone(),
+                tenant: rec.tenant.clone(),
+                requested_by: principal.actor().principal.clone(),
+                requested_at: chrono::Utc::now(),
+                force: req.force,
+            },
+        )
+        .await?;
+    }
+    let audit_action = if req.resume {
+        "run.rollback.resume"
+    } else {
+        "run.rollback"
+    };
     // A rollback undoes the destination and then rewinds the bookmark: it
     // finishes even if the client goes away, so it never stops between them,
     // and its audit record is written with it, whatever the outcome.
     let (audit_state, actor, run_id) = (state.clone(), principal.actor(), id.to_string());
-    let dry_run = req.dry_run;
+    let requester = actor.principal.clone();
     let report = detached(None, async move {
         let _permit = permit;
         let outcome = caught(
             "rollback",
-            super::local::rollback_nodes(&run_as, &nodes, &inputs),
+            crate::rollback::REQUESTER.scope(
+                requester,
+                super::local::rollback_nodes(&run_as, &nodes, &inputs),
+            ),
         )
         .await
         .map_err(cli_to_serve);
+        // Whatever the rollback answered, nothing is left in flight unless it
+        // failed: a failure may have left its marker, which the intent keeps
+        // findable.
+        // A failure that left no partly applied undo (an unknown or unreadable
+        // marker, a live run holding the lease, a changed sink) also closes
+        // it, or stale intents would fill the cap and keep the alert up.
+        if !dry_run {
+            let settled =
+                outcome.is_ok() || !crate::rollback::undo_may_be_partial(&nodes, &inputs).await;
+            if settled {
+                crate::serve::rollback_intents::clear(&audit_state, &run_id, &inputs.run_id).await;
+            }
+        }
         match &outcome {
             Ok(report) => {
                 let result = if dry_run {
@@ -1503,7 +1660,7 @@ pub async fn rollback(
                 crate::serve::audit::write(
                     &audit_state,
                     &actor,
-                    "run.rollback",
+                    audit_action,
                     Some(run_id),
                     None,
                     result,
@@ -1514,7 +1671,7 @@ pub async fn rollback(
                 crate::serve::audit::write_detail(
                     &audit_state,
                     &actor,
-                    "run.rollback",
+                    audit_action,
                     Some(run_id),
                     crate::secrets::registry::redact_message(&e.to_string()),
                     "error",
@@ -2396,6 +2553,110 @@ mod templates {
 mod tests {
     use super::*;
 
+    /// #1168 R300 (review): while a live member advertises the run's default
+    /// config the run is never failed; it is handed back for that member.
+    #[test]
+    fn a_run_is_handed_back_not_failed_while_a_peer_has_its_default_config() {
+        let state = crate::serve::test_support::test_state();
+        let mut rec = crate::serve::history::RunRecord::queued(
+            "r-peer".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        rec.default_base_digest = Some("cccccccccccccccccccc".into());
+        state.set_default_base_digest(Some("dddddddddddddddddddd".into()));
+        let now = chrono::Utc::now();
+        state
+            .cluster()
+            .set_live_members(vec![crate::serve::history::InstanceRecord {
+                instance_id: "peer".into(),
+                started_at: now,
+                last_heartbeat: now,
+                listen: None,
+                max_concurrent: 1,
+                in_flight: 0,
+                state_format: 1,
+                pools: None,
+                capabilities: Some(crate::serve::history::instance_capabilities_with(Some(
+                    "cccccccccccccccccccc",
+                ))),
+                clock_offset_ms: None,
+            }]);
+        let err = check_default_base_within(&state, &rec, std::time::Duration::ZERO).unwrap_err();
+        assert!(
+            matches!(&err, ServeError::Unavailable(m) if m.starts_with(DEFAULT_CONFIG_CHANGED) && m.contains("another member")),
+            "{err:?}"
+        );
+        forget_default_base_mismatch("r-peer");
+        state.cluster().set_live_members(Vec::new());
+        let err = check_default_base_within(&state, &rec, std::time::Duration::ZERO).unwrap_err();
+        assert!(matches!(err, ServeError::Unprocessable { .. }), "{err:?}");
+    }
+
+    /// #1168 R300: a stored run executes only where the `--default-config` it
+    /// was admitted under is the one this server has.
+    #[test]
+    fn a_run_admitted_under_other_defaults_waits_then_fails_its_claim() {
+        let state = crate::serve::test_support::test_state();
+        let mut rec = crate::serve::history::RunRecord::queued(
+            "r1".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        let long = std::time::Duration::from_secs(3600);
+        // No digest recorded (an older run, or no default config): runs as before.
+        assert!(check_default_base_within(&state, &rec, long).is_ok());
+        rec.default_base_digest = Some("aaaaaaaaaaaaaaaaaaaa".into());
+        // A mismatch within the grace window is retried, not failed: this
+        // server may simply not have reloaded yet.
+        let waiting = check_default_base_within(&state, &rec, long).unwrap_err();
+        assert!(matches!(waiting, ServeError::Unavailable(_)), "{waiting:?}");
+        // After the reload the claim goes through.
+        state.set_default_base_digest(Some("aaaaaaaaaaaaaaaaaaaa".into()));
+        assert!(check_default_base_within(&state, &rec, long).is_ok());
+        // A server that never matches fails the run once the window is over.
+        state.set_default_base_digest(Some("bbbbbbbbbbbbbbbbbbbb".into()));
+        assert!(matches!(
+            check_default_base_within(&state, &rec, long),
+            Err(ServeError::Unavailable(_))
+        ));
+        let err = check_default_base_within(&state, &rec, std::time::Duration::ZERO).unwrap_err();
+        assert!(
+            matches!(&err, ServeError::Unprocessable { message, .. } if message.starts_with("default_config_changed")),
+            "{err:?}"
+        );
+    }
+
+    /// The digest covers the composed document, not resolved values: a changed
+    /// environment variable behind `${env:…}` does not change it, a changed
+    /// sink does.
+    #[test]
+    fn the_default_base_digest_ignores_resolved_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.yaml");
+        let write = |sink: &str, env_default: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "version: 1\nvars: {{ token: \"${{env:FAUCET_R300_TOKEN:-{env_default}}}\" }}\npipeline:\n  sink: {{ type: {sink}, config: {{}} }}\n"
+                ),
+            )
+            .unwrap();
+            crate::serve::server::default_base_digest(&path, None).expect("composes")
+        };
+        let a = write("jsonl", "one");
+        assert_eq!(a, write("jsonl", "one"), "stable");
+        assert_ne!(
+            a,
+            write("stdout", "one"),
+            "a changed sink is another document"
+        );
+    }
+
     #[test]
     fn a_generated_run_checks_the_admitted_row_identities() {
         let yaml = r#"
@@ -2420,13 +2681,128 @@ matrix:
             policy_pin: None,
         };
         let digest = dynamic_rows_digest(&loaded).unwrap().unwrap();
+        let verdict = |loaded: &LoadedSubmission, admitted: Option<&str>, tolerate: bool| {
+            dynamic_rows_verdict(
+                dynamic_rows_digest(loaded).unwrap().as_deref(),
+                admitted,
+                tolerate,
+            )
+        };
         loaded.nodes.reverse();
-        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_ok());
-        assert!(check_dynamic_rows(&loaded, None).is_err());
+        assert!(verdict(&loaded, Some(&digest), false).is_ok());
+        // A run with no digest is refused once every member records one, and
+        // tolerated only while a replica from before the digest may be running.
+        assert!(verdict(&loaded, None, false).is_err());
+        assert!(verdict(&loaded, None, true).is_ok());
         loaded.nodes[0].id = "new-dataset".into();
-        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_err());
+        assert!(verdict(&loaded, Some(&digest), false).is_err());
         loaded.nodes.pop();
-        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_err());
+        assert!(verdict(&loaded, Some(&digest), true).is_err());
+    }
+
+    fn generated_rows_submission() -> LoadedSubmission {
+        let yaml = r#"
+version: 1
+pipeline:
+  source:
+    type: rest
+    config:
+      base_url: https://example.invalid
+      discovery: { fan_out: true }
+  sink: { type: stdout, config: {} }
+matrix:
+  - id: admitted
+"#;
+        let cfg = crate::config::parse_with_extension(yaml, "yaml").unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        LoadedSubmission {
+            cfg,
+            nodes,
+            tenant: None,
+            policy_pin: None,
+        }
+    }
+
+    /// A single server (every member records digests) refuses a stored run
+    /// with no digest and accepts one with the right digest.
+    #[tokio::test]
+    async fn a_single_server_refuses_a_run_admitted_without_a_digest() {
+        let state = crate::serve::test_support::test_state();
+        let loaded = generated_rows_submission();
+        let digest = dynamic_rows_digest(&loaded).unwrap().unwrap();
+        check_dynamic_rows(&state, &loaded, Some(&digest))
+            .await
+            .unwrap();
+        let err = check_dynamic_rows(&state, &loaded, None).await.unwrap_err();
+        assert!(matches!(err, ServeError::Unprocessable { .. }), "{err:?}");
+        // A config with no generated rows has nothing to record or compare.
+        let mut plain = generated_rows_submission();
+        plain.cfg.pipeline.source.as_mut().unwrap().config = serde_json::json!({});
+        check_dynamic_rows(&state, &plain, None).await.unwrap();
+    }
+
+    /// While a live member lacks the digest capability (a rolling upgrade) a
+    /// stored run without a digest is tolerated.
+    #[tokio::test]
+    async fn a_missing_digest_is_tolerated_while_a_member_lacks_the_capability() {
+        use crate::serve::history::RunHistory as _;
+        let dir = tempfile::tempdir().unwrap();
+        let history = crate::serve::history::sqlite::SqliteHistory::connect(
+            &format!("sqlite:{}", dir.path().join("h.db").display()),
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(30),
+            "old".into(),
+        )
+        .await
+        .unwrap();
+        history
+            .heartbeat_instance(&crate::serve::history::InstanceHeartbeat {
+                started_at: chrono::Utc::now(),
+                listen: None,
+                max_concurrent: 1,
+                in_flight: 0,
+                state_format: 0,
+                pools: Vec::new(),
+                capabilities: Vec::new(),
+                clock_offset_ms: None,
+            })
+            .await
+            .unwrap();
+        let mut config = crate::serve::test_support::test_config();
+        config.cluster.enabled = true;
+        let state = ServerState::new(
+            &config,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            std::sync::Arc::new(history),
+            crate::serve::logs::LogHub::new(),
+            None,
+            #[cfg(feature = "triggers")]
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        // The cached view names a live member that has not got the capability.
+        state
+            .cluster()
+            .set_live_members(vec![crate::serve::history::InstanceRecord {
+                instance_id: "peer".into(),
+                started_at: chrono::Utc::now(),
+                last_heartbeat: chrono::Utc::now(),
+                listen: None,
+                max_concurrent: 1,
+                in_flight: 0,
+                state_format: 0,
+                pools: None,
+                capabilities: None,
+                clock_offset_ms: None,
+            }]);
+        let loaded = generated_rows_submission();
+        check_dynamic_rows(&state, &loaded, None).await.unwrap();
+        // A digest that does not match is refused whatever the members.
+        assert!(
+            check_dynamic_rows(&state, &loaded, Some("other"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

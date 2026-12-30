@@ -140,6 +140,73 @@ pub(crate) fn check_object_store_credentials_file(
     check_file(connector, field, path, true)
 }
 
+/// Read the Google key file at `path` once, for a client built from the text
+/// returned: the file is opened under the path guard (and, in a task running a
+/// config the host does not trust, through its reference policy's path roots,
+/// refusing links), must be a regular file of at most 1 MiB, and, in such a
+/// task, is validated as a `service_account` key on the very text returned.
+/// A client built from this text never re-reads the path, so the key it uses is
+/// the key that was checked, whatever the file becomes afterwards (#1168,
+/// CORE-S04).
+pub fn read_google_credentials_file(
+    connector: &str,
+    field: &str,
+    path: &std::path::Path,
+) -> Result<String, FaucetError> {
+    use std::io::Read;
+    let policy = caller_policy();
+    // The path policy and the server's file guard speak first: nothing about a
+    // path outside them (whether it exists, what kind of file it is) is read
+    // or revealed by a stat.
+    if let Some(p) = policy.as_deref().filter(|p| p.path_roots().is_some()) {
+        p.check_path(&path.to_string_lossy())
+            .map_err(|r| refused(connector, field, format!("'{}': {r}", path.display())))?;
+    }
+    crate::path_guard::check(path)?;
+    // Stat before opening: opening a FIFO or device by name can block.
+    if let Ok(meta) = std::fs::metadata(path)
+        && !meta.is_file()
+    {
+        return Err(refused(
+            connector,
+            field,
+            "the key file is not a regular file",
+        ));
+    }
+    // A file that cannot be opened or read is an auth failure (the key is
+    // missing); a refusal by the path policy stays a config error.
+    let io_err = |e: &dyn std::fmt::Display| {
+        FaucetError::Auth(format!("{connector}: `{field}`: reading the key file: {e}"))
+    };
+    let file = crate::path_guard::open_within(path, policy.as_deref()).map_err(|e| match e {
+        FaucetError::Source(_) => io_err(&e),
+        other => other,
+    })?;
+    let meta = file.metadata().map_err(|e| io_err(&e))?;
+    if !meta.is_file() {
+        return Err(refused(
+            connector,
+            field,
+            "the key file is not a regular file",
+        ));
+    }
+    let mut text = String::new();
+    file.take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| io_err(&e))?;
+    if text.len() as u64 > MAX_KEY_FILE_BYTES {
+        return Err(refused(
+            connector,
+            field,
+            "the key file is larger than 1 MiB",
+        ));
+    }
+    if let Some(policy) = policy {
+        check_json(&policy, connector, field, &text, false)?;
+    }
+    Ok(text)
+}
+
 fn check_file(
     connector: &str,
     field: &str,
@@ -197,6 +264,75 @@ mod tests {
         .await;
         crate::http::with_reference_policy(Arc::new(ReferencePolicy::open()), async {
             assert!(check_google_credentials("pubsub", "credentials", user).is_ok());
+        })
+        .await;
+    }
+
+    /// #1168 CORE-S04: a key file is read once, as a regular file within the
+    /// size bound; the text returned is what a client is built from.
+    #[test]
+    fn a_key_file_is_read_once_as_a_bounded_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key.json");
+        std::fs::write(&key, SA).unwrap();
+        assert_eq!(
+            read_google_credentials_file("pubsub", "credentials", &key).unwrap(),
+            SA
+        );
+        let err = read_google_credentials_file("pubsub", "credentials", dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pubsub: `credentials`"), "{err}");
+        let big = dir.path().join("big.json");
+        std::fs::write(&big, vec![b' '; (MAX_KEY_FILE_BYTES + 1) as usize]).unwrap();
+        let err = read_google_credentials_file("pubsub", "credentials", &big)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("larger than 1 MiB"), "{err}");
+        let missing = dir.path().join("none.json");
+        assert!(read_google_credentials_file("pubsub", "credentials", &missing).is_err());
+    }
+
+    /// For a caller's config the text returned is the text that was checked: a
+    /// non-service-account key is refused from the same read.
+    #[tokio::test]
+    async fn a_callers_key_file_is_validated_on_the_text_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.json");
+        std::fs::write(&user, r#"{"type": "authorized_user"}"#).unwrap();
+        let ok = dir.path().join("sa.json");
+        std::fs::write(&ok, SA).unwrap();
+        // The key's `token_uri` is held to the policy's URL rules too, so the
+        // policy must allow Google's https token endpoint for the valid key.
+        let policy = Arc::new(
+            ReferencePolicy::deny_all()
+                .with_path_roots([dir.path()])
+                .any_url_scheme()
+                .any_url_host(),
+        );
+        crate::http::with_reference_policy(policy, async {
+            assert!(read_google_credentials_file("pubsub", "credentials", &user).is_err());
+            assert_eq!(
+                read_google_credentials_file("pubsub", "credentials", &ok).unwrap(),
+                SA
+            );
+        })
+        .await;
+    }
+
+    /// A path outside the caller's roots is refused by the policy before any
+    /// stat, so the answer never says what kind of file it is.
+    #[tokio::test]
+    async fn a_path_outside_the_roots_is_refused_before_it_is_inspected() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let policy = Arc::new(ReferencePolicy::deny_all().with_path_roots([root.path()]));
+        crate::http::with_reference_policy(policy, async {
+            let err = read_google_credentials_file("pubsub", "credentials", outside.path())
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("regular file"), "{err}");
+            assert!(err.contains("pubsub: `credentials`"), "{err}");
         })
         .await;
     }
@@ -299,5 +435,30 @@ mod tests {
         })
         .await;
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn a_missing_key_file_is_an_auth_error_naming_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let err =
+            read_google_credentials_file("pubsub", "credentials", &dir.path().join("nope.json"))
+                .unwrap_err();
+        match err {
+            FaucetError::Auth(m) => {
+                assert!(
+                    m.contains("pubsub: `credentials`: reading the key file"),
+                    "{m}"
+                );
+            }
+            other => panic!("expected Auth, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_readable_key_file_is_returned_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.json");
+        std::fs::write(&path, SA).unwrap();
+        let text = read_google_credentials_file("pubsub", "credentials", &path).unwrap();
+        assert_eq!(text, SA);
     }
 }

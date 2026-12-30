@@ -812,7 +812,9 @@ pub async fn set(
             target,
             &[target.base_key(&row.id), key.clone()],
             LeaseScope::Bases,
-            req.force,
+            // The real run refuses a live lease whatever `--force` says, so the
+            // dry run must too, or it plans a change the run then refuses.
+            false,
             now,
         )
         .await?
@@ -948,7 +950,9 @@ pub async fn reset(
             target,
             &bases,
             LeaseScope::Bases,
-            req.force,
+            // The real run refuses a live lease whatever `--force` says, so the
+            // dry run must too, or it plans a change the run then refuses.
+            false,
             now,
         )
         .await?
@@ -1172,7 +1176,7 @@ pub async fn import(
                     target,
                     &[],
                     LeaseScope::Namespace,
-                    req.force,
+                    false,
                     now,
                 )
                 .await?,
@@ -1764,6 +1768,12 @@ matrix:
             set(&t, &s, &auth, &req, now()).await,
             Err(CliError::StateBusy(_))
         ));
+        // A dry run refuses the live lease too: it must not plan what the run
+        // would refuse.
+        req.dry_run = true;
+        let err = set(&t, &s, &auth, &req, now()).await.unwrap_err();
+        assert!(err.to_string().contains("held by run run-1"), "{err}");
+        req.dry_run = false;
         assert!(store.get("orders::a").await.unwrap().is_none());
         let err = reset(
             &t,

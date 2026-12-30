@@ -82,6 +82,17 @@ impl Scheduler {
         self.queue.push_back((Lease::new(shard_id, start), now));
     }
 
+    /// [`admit`](Self::admit) a shard that was verified to hold nothing unread
+    /// at `verified_ms` (unix ms): it is read like a `Latest` lease re-read from
+    /// the trim horizon, dropping records created before then, so a quiet shard
+    /// that was opened at `LATEST` does not replay older records on resume.
+    pub fn admit_verified(&mut self, shard_id: &str, verified_ms: i64, now: Instant) {
+        self.planner.start(shard_id);
+        let mut lease = Lease::new(shard_id, StartAt::Latest);
+        lease.latest_since_ms = Some(verified_ms);
+        self.queue.push_back((lease, now));
+    }
+
     /// Hand out leases while slots are free, in queue order, skipping shards
     /// that are not due yet.
     pub fn dispatch(&mut self, now: Instant) -> Vec<Lease> {
@@ -217,5 +228,23 @@ mod tests {
         assert!(s.is_idle());
         assert_eq!(s.next_wakeup(), None);
         assert_eq!(Scheduler::new(Planner::default(), 0).concurrency, 1);
+    }
+
+    #[test]
+    fn a_verified_quiet_shard_resumes_with_a_creation_time_floor() {
+        use crate::lineage::Planner;
+        let shard = |id: &str| crate::lineage::ShardInfo {
+            id: id.to_string(),
+            parent: None,
+        };
+        let mut s = Scheduler::new(Planner::new(vec![shard("s1")], &Default::default()), 2);
+        s.admit_verified("s1", 5_000_000, Instant::now());
+        let lease = s.dispatch(Instant::now()).remove(0);
+        assert_eq!(lease.position, StartAt::Latest);
+        assert_eq!(lease.latest_since_ms, Some(5_000_000));
+        // The first acquire re-reads from the horizon and filters by the floor.
+        let start = crate::streams::reacquire_position(&lease);
+        assert_eq!(start, StartAt::TrimHorizon);
+        assert!(crate::streams::replays_from_trim(&lease, &start));
     }
 }

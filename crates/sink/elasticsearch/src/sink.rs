@@ -99,6 +99,66 @@ fn created_by_overwrite(alias: &str, index: &str) -> bool {
         })
 }
 
+/// Whether a bulk `items[i]` entry has the documented shape: an object with one
+/// action key whose value is an object carrying a numeric `status`. Pure.
+fn well_formed_item(item: &Value) -> bool {
+    item.as_object().is_some_and(|o| {
+        o.len() == 1
+            && o.values()
+                .next()
+                .and_then(|v| v.get("status"))
+                .is_some_and(Value::is_number)
+    })
+}
+
+/// The alias options a swap carries over from the alias it replaces.
+const ALIAS_OPTIONS: &[&str] = &[
+    "filter",
+    "index_routing",
+    "search_routing",
+    "routing",
+    "is_write_index",
+    "is_hidden",
+];
+
+/// The alias definition shared by every index in `previous` in a
+/// `GET /_alias/<alias>` response, restricted to [`ALIAS_OPTIONS`]. Targets
+/// whose definitions differ cannot be merged into one `add` action, so the swap
+/// is refused instead of choosing one. Pure.
+fn shared_alias_definition(
+    body: &Value,
+    alias: &str,
+    previous: &[String],
+) -> Result<Value, String> {
+    let mut found: Option<Value> = None;
+    for idx in previous {
+        let def = body
+            .get(idx)
+            .and_then(|i| i.get("aliases"))
+            .and_then(|a| a.get(alias))
+            .and_then(Value::as_object);
+        let mut kept = serde_json::Map::new();
+        for key in ALIAS_OPTIONS {
+            if let Some(v) = def.and_then(|d| d.get(*key)) {
+                kept.insert((*key).to_string(), v.clone());
+            }
+        }
+        let kept = Value::Object(kept);
+        match &found {
+            None => found = Some(kept),
+            Some(first) if *first == kept => {}
+            Some(_) => {
+                return Err(format!(
+                    "elasticsearch overwrite: alias `{alias}` points at several indices whose \
+                     alias options (filter / routing / is_write_index) differ, so the swap cannot \
+                     carry them over; make them identical or detach the extra indices first"
+                ));
+            }
+        }
+    }
+    Ok(found.unwrap_or_else(|| Value::Object(serde_json::Map::new())))
+}
+
 /// Build the body for an atomic `POST /_aliases` swap: detach `alias` from every
 /// `previous` physical index and attach it to `staging`, all applied atomically
 /// by Elasticsearch. Pure.
@@ -107,12 +167,21 @@ fn build_alias_swap_actions(
     marker: &str,
     staging: &str,
     previous: &[String],
+    definition: &Value,
 ) -> Value {
     let mut actions: Vec<Value> = previous
         .iter()
         .map(|idx| serde_json::json!({ "remove": { "index": idx, "alias": alias } }))
         .collect();
-    actions.push(serde_json::json!({ "add": { "index": staging, "alias": alias } }));
+    let mut add = serde_json::json!({ "index": staging, "alias": alias });
+    if let (Some(add), Some(def)) = (add.as_object_mut(), definition.as_object()) {
+        for key in ALIAS_OPTIONS {
+            if let Some(v) = def.get(*key) {
+                add.insert((*key).to_string(), v.clone());
+            }
+        }
+    }
+    actions.push(serde_json::json!({ "add": add }));
     actions.push(serde_json::json!({ "remove": { "index": staging, "alias": marker } }));
     serde_json::json!({ "actions": actions })
 }
@@ -207,6 +276,20 @@ impl EsDriver {
         alias: &str,
         auth: &ElasticsearchAuth,
     ) -> Result<Option<Vec<String>>, FaucetError> {
+        Ok(self.alias_body(calls, alias, auth).await?.map(|body| {
+            body.as_object()
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default()
+        }))
+    }
+
+    /// `GET /_alias/<alias>`: the raw response, `None` when no such alias.
+    async fn alias_body(
+        &self,
+        calls: &CallSlot,
+        alias: &str,
+        auth: &ElasticsearchAuth,
+    ) -> Result<Option<Value>, FaucetError> {
         let url = format!("{}/_alias/{}", self.config.base_url, alias);
         let resp = self
             .send_once(
@@ -219,12 +302,24 @@ impl EsDriver {
             return Ok(None);
         }
         let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
-        let body: Value = self.client.json::<Value>(resp).await?;
-        Ok(Some(
-            body.as_object()
-                .map(|m| m.keys().cloned().collect())
-                .unwrap_or_default(),
-        ))
+        Ok(Some(self.client.json::<Value>(resp).await?))
+    }
+
+    /// The alias options of `alias`'s previous targets (`{}` when it has none).
+    /// Errors when the targets disagree.
+    async fn alias_definition(
+        &self,
+        calls: &CallSlot,
+        alias: &str,
+        previous: &[String],
+        auth: &ElasticsearchAuth,
+    ) -> Result<Value, FaucetError> {
+        match self.alias_body(calls, alias, auth).await? {
+            Some(body) => {
+                shared_alias_definition(&body, alias, previous).map_err(FaucetError::Sink)
+            }
+            None => Ok(Value::Object(serde_json::Map::new())),
+        }
     }
 
     /// The aliases that point at `index` (empty when it has none or no longer
@@ -432,9 +527,14 @@ impl EsDriver {
                 Self::apply_auth_value(self.client.get(&url), auth),
             )
             .await?;
-        if !resp.status().is_success() {
+        // Only "the index is gone" means no mappings to inherit. Any other
+        // failure must stop the overwrite: staging would otherwise start
+        // without the previous mappings and the swap would publish an index
+        // that reads differently from the one it replaces.
+        if resp.status().as_u16() == 404 {
             return Ok(None);
         }
+        let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
         let body: Value = self.client.json::<Value>(resp).await?;
         Ok(body
             .as_object()
@@ -459,9 +559,10 @@ impl EsDriver {
                 Self::apply_auth_value(self.client.get(&url), auth),
             )
             .await?;
-        if !resp.status().is_success() {
+        if resp.status().as_u16() == 404 {
             return Ok(None);
         }
+        let resp = check_http_response(resp, DEFAULT_ERROR_BODY_MAX_LEN).await?;
         let body: Value = self.client.json::<Value>(resp).await?;
         Ok(body
             .as_object()
@@ -663,26 +764,32 @@ impl EsDriver {
                     };
                 }
             };
-            let no_errors = resp.get("errors").and_then(Value::as_bool) == Some(false);
             let items = match resp.get_mut("items") {
                 Some(Value::Array(items)) => std::mem::take(items),
                 _ => Vec::new(),
             };
-            // `errors: false` with no item list vouches for every item; a list
-            // shorter than the request is truncated, and a missing item fails.
-            let all_ok = items.is_empty() && no_errors;
+            // Every entry needs its own `{ <action>: { status, .. } }` result:
+            // `errors: false` alone vouches for nothing. A missing, shorter or
+            // wrong-shaped list leaves the entry unanswered (`Null`: failed,
+            // outcome unknown).
+            if items.len() != pending.len() || !items.iter().all(well_formed_item) {
+                tracing::warn!(
+                    requested = pending.len(),
+                    answered = items.len(),
+                    "Elasticsearch bulk response has no usable per-item results"
+                );
+            }
             let mut items = items.into_iter();
             let mut retry = Vec::new();
             for &i in &pending {
                 match items.next() {
-                    Some(item) => {
+                    Some(item) if well_formed_item(&item) => {
                         if attempt < ITEM_RETRY_LIMIT && retriable_item(&item) {
                             retry.push(i);
                         }
                         results[i] = item;
                     }
-                    None if all_ok => results[i] = serde_json::json!({}),
-                    None => results[i] = Value::Null,
+                    Some(_) | None => results[i] = Value::Null,
                 }
             }
             if retry.is_empty() {
@@ -890,12 +997,16 @@ impl EsDriver {
             }
         };
         let mut term_scope = std::collections::BTreeMap::new();
+        let mut nested_of = std::collections::BTreeMap::new();
         for (field, value) in scope {
-            let (target, limit) = term_target(&properties, field).map_err(FaucetError::Sink)?;
-            check_ignore_above(field, value, limit).map_err(FaucetError::Sink)?;
-            term_scope.insert(target, value.clone());
+            let t = term_target_nested(&properties, field).map_err(FaucetError::Sink)?;
+            check_ignore_above(field, value, t.ignore_above).map_err(FaucetError::Sink)?;
+            if !t.nested.is_empty() {
+                nested_of.insert(t.target.clone(), t.nested);
+            }
+            term_scope.insert(t.target, value.clone());
         }
-        let body = build_cleanup_query(&term_scope, &ids);
+        let body = build_cleanup_query_nested(&term_scope, &nested_of, &ids);
 
         // `refresh=true` so the deletions are visible to searches as soon as the
         // call returns — a cleanup whose effect is invisible for the next second
@@ -1060,13 +1171,29 @@ fn check_cleanup_id_count(ids: usize) -> Result<(), FaucetError> {
 /// predicate alone so **every** document in the scope is deleted. That is not a
 /// degenerate case but the motivating one: the source claimed the scope is
 /// complete and reported no records in it.
+#[cfg(test)]
 fn build_cleanup_query(scope: &std::collections::BTreeMap<String, Value>, ids: &[String]) -> Value {
+    build_cleanup_query_nested(scope, &std::collections::BTreeMap::new(), ids)
+}
+
+/// [`build_cleanup_query`] where a scope field below `nested` objects is wrapped
+/// in one `nested` query per ancestor (outermost first), so the parent documents
+/// are the ones selected. `nested_of` maps a scope target field to its ancestors.
+fn build_cleanup_query_nested(
+    scope: &std::collections::BTreeMap<String, Value>,
+    nested_of: &std::collections::BTreeMap<String, Vec<String>>,
+    ids: &[String],
+) -> Value {
     let filter: Vec<Value> = scope
         .iter()
         .map(|(field, v)| {
             let mut term = serde_json::Map::with_capacity(1);
             term.insert(field.clone(), v.clone());
-            serde_json::json!({ "term": Value::Object(term) })
+            let mut query = serde_json::json!({ "term": Value::Object(term) });
+            for path in nested_of.get(field).into_iter().flatten().rev() {
+                query = serde_json::json!({ "nested": { "path": path, "query": query } });
+            }
+            query
         })
         .collect();
 
@@ -1424,31 +1551,59 @@ fn copyable_settings(index_settings: &Value) -> Value {
 /// object properties; an unmapped field is returned unchanged.
 /// Also returns the target's `ignore_above`: a longer string is stored but
 /// not indexed, so a `term` query on it matches nothing.
+#[cfg(test)]
 fn term_target(properties: &Value, field: &str) -> Result<(String, Option<u64>), String> {
+    term_target_nested(properties, field).map(|t| (t.target, t.ignore_above))
+}
+
+/// [`term_target`] plus the `nested` ancestors of the field. A `term` on a
+/// field below a `nested` object selects nothing at the top level: the query
+/// must be wrapped in a `nested` query per ancestor, outermost first.
+struct TermTarget {
+    target: String,
+    ignore_above: Option<u64>,
+    nested: Vec<String>,
+}
+
+fn term_target_nested(properties: &Value, field: &str) -> Result<TermTarget, String> {
     let ignore_above = |d: &Value| d.get("ignore_above").and_then(Value::as_u64);
+    let plain = |target: String, ignore_above: Option<u64>, nested: Vec<String>| {
+        Ok(TermTarget {
+            target,
+            ignore_above,
+            nested,
+        })
+    };
     let mut props = properties;
     let mut def: Option<&Value> = None;
-    for part in field.split('.') {
+    let mut nested: Vec<String> = Vec::new();
+    let parts: Vec<&str> = field.split('.').collect();
+    for (i, part) in parts.iter().enumerate() {
         match props.get(part) {
             Some(d) => {
+                // The leaf is the field itself; only an ancestor opens a
+                // nested scope.
+                if i + 1 < parts.len() && d.get("type").and_then(Value::as_str) == Some("nested") {
+                    nested.push(parts[..=i].join("."));
+                }
                 def = Some(d);
                 props = d.get("properties").unwrap_or(&Value::Null);
             }
-            None => return Ok((field.to_string(), None)),
+            None => return plain(field.to_string(), None, nested),
         }
     }
     let Some(def) = def else {
-        return Ok((field.to_string(), None));
+        return plain(field.to_string(), None, nested);
     };
     if def.get("type").and_then(Value::as_str) != Some("text") {
-        return Ok((field.to_string(), ignore_above(def)));
+        return plain(field.to_string(), ignore_above(def), nested);
     }
     let keyword = def.get("fields").and_then(Value::as_object).and_then(|f| {
         f.iter()
             .find(|(_, d)| d.get("type").and_then(Value::as_str) == Some("keyword"))
     });
     match keyword {
-        Some((sub, d)) => Ok((format!("{field}.{sub}"), ignore_above(d))),
+        Some((sub, d)) => plain(format!("{field}.{sub}"), ignore_above(d), nested),
         None => Err(format!(
             "cleanup: scope field '{field}' is mapped as analyzed `text` with no `keyword` \
              sub-field, so an exact match is impossible and the cleanup would delete nothing — \
@@ -1742,6 +1897,9 @@ impl StagingDriver for EsDriver {
         // Discover the alias's current physical targets (if any) and reject a
         // concrete index of the same name.
         let previous = self.overwrite_alias_targets(calls, &alias, &auth).await?;
+        // Refuse before staging when the previous targets' alias options differ.
+        self.alias_definition(calls, &alias, &previous, &auth)
+            .await?;
         let (mappings, settings) = match previous.first() {
             Some(idx) => (
                 self.overwrite_read_mappings(calls, idx, &auth).await?,
@@ -1792,7 +1950,11 @@ impl StagingDriver for EsDriver {
         // Make the staged docs searchable before the swap.
         self.overwrite_refresh(calls, &staging, &auth).await?;
 
-        let body = build_alias_swap_actions(&alias, &self.marker(), &staging, &previous);
+        let definition = self
+            .alias_definition(calls, &alias, &previous, &auth)
+            .await?;
+        let body =
+            build_alias_swap_actions(&alias, &self.marker(), &staging, &previous, &definition);
         let url = format!("{}/_aliases", self.config.base_url);
         let req = self
             .client

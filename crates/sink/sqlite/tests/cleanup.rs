@@ -303,3 +303,46 @@ async fn text_keys_match_natively() {
     pool.close().await;
     assert_eq!(ids, vec!["a".to_string(), "c".to_string()]);
 }
+
+// R65: the key table takes the target column's own affinity, so a STRICT `ANY`
+// key keeps '01' and '1' apart (a copied `ANY` would be NUMERIC and fold them).
+#[tokio::test]
+async fn a_strict_any_key_keeps_text_and_integer_forms_apart() {
+    let dir = TempDir::new().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("t.db").display());
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE assoc (scope INTEGER NOT NULL, id ANY NOT NULL, PRIMARY KEY (scope, id)) STRICT",
+        "INSERT INTO assoc VALUES (1, '01'), (1, '1'), (2, '1')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let mut config =
+        SqliteSinkConfig::new(&url, "assoc").column_mapping(SqliteColumnMapping::AutoMap);
+    config.write = WriteSpec {
+        write_mode: WriteMode::Upsert,
+        key: vec!["scope".into(), "id".into()],
+        delete_marker: None,
+        rollback: None,
+    };
+    let sink = SqliteSink::new(config).await.unwrap();
+    let written = [json!({"scope": 1, "id": "01"})];
+    let deleted = sink
+        .cleanup_scope(
+            &BTreeMap::from([("scope".to_string(), json!(1))]),
+            &seen(&written, &["scope", "id"]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1, "only the stale '1' of scope 1");
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT scope, CAST(id AS TEXT) FROM assoc ORDER BY scope, id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![(1, "01".to_string()), (2, "1".to_string())]);
+}

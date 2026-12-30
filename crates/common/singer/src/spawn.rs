@@ -61,6 +61,8 @@ pub async fn spawn_command_in(
 ) -> io::Result<tokio::process::Child> {
     let mut attempt = 1;
     loop {
+        // A cancelled or expired context never creates the child (R250).
+        calls.ensure_live("spawn").map_err(io::Error::other)?;
         match command.spawn() {
             Err(e) if is_text_file_busy(&e) && attempt < SPAWN_ATTEMPTS => {
                 calls
@@ -109,6 +111,24 @@ mod tests {
         let mut ok = tokio::process::Command::new("true");
         let mut child = spawn_command_in(&mut ok, &ctx).await.unwrap();
         assert!(child.wait().await.unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_or_expired_context_never_spawns() {
+        let token = faucet_core::CancellationToken::new();
+        token.cancel();
+        let ctx = faucet_core::CallContext::new().with_cancel(token);
+        let marker =
+            std::env::temp_dir().join(format!("faucet-singer-spawn-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let mut cmd = tokio::process::Command::new("touch");
+        cmd.arg(&marker);
+        assert!(spawn_command_in(&mut cmd, &ctx).await.is_err());
+        let expired = faucet_core::CallContext::new().with_deadline(tokio::time::Instant::now());
+        let mut cmd = tokio::process::Command::new("touch");
+        cmd.arg(&marker);
+        assert!(spawn_command_in(&mut cmd, &expired).await.is_err());
+        assert!(!marker.exists(), "no child was created");
     }
 
     #[test]

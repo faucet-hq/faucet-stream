@@ -412,11 +412,28 @@ fn append_chunk(
     url: &str,
 ) -> Result<usize, FaucetError> {
     let before = buf.len();
+    // Where the line that was still open before this chunk began.
+    let open_from = buf.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
     buf.extend_from_slice(bytes);
     let complete = bytes
         .iter()
         .rposition(|&b| b == b'\n')
         .map_or(0, |pos| before + pos + 1);
+    // A line over the limit is refused whether its newline arrives with it or
+    // later: the complete lines this chunk finished are checked too, not only
+    // the partial one left over.
+    if let Some(limit) = limit
+        && buf[open_from..complete.max(open_from)]
+            .split(|&b| b == b'\n')
+            .any(|line| line.len() as u64 > limit)
+    {
+        return Err(FaucetError::Custom(Box::new(
+            faucet_core::http::ResponseTooLarge {
+                url: faucet_core::redact_uri_credentials(url),
+                limit,
+            },
+        )));
+    }
     if let Some(limit) = limit
         && (buf.len() - complete) as u64 > limit
     {
@@ -590,6 +607,9 @@ impl Source for ClickHouseSource {
             {
                 page.push(value);
             }
+            // The header must have arrived: a body cut before it is not an
+            // empty result, and must not move an incremental bookmark.
+            decoder.finish()?;
 
             if !page.is_empty() || tracker.is_some() {
                 total += page.len();
@@ -631,7 +651,7 @@ impl Source for ClickHouseSource {
     fn dataset_uri(&self) -> String {
         format!(
             "{}?query={}",
-            faucet_core::redact_uri_credentials(&self.base_url),
+            faucet_core::redact_uri_credentials_identity(&self.base_url),
             self.config.query
         )
     }
@@ -1051,7 +1071,9 @@ mod tests {
     fn append_chunk_yields_the_lines_push_chunk_did() {
         let text = b"{\"a\":1}\n\n{\"b\":\"x\\ny\"}\n\n\n{\"c\":3}\n{\"tail\":";
         for size in 1..=text.len() {
-            for limit in [None, Some(4), Some(64)] {
+            // (A limit below a complete line's length is not compared: the reference
+            // accepted such a line when its newline arrived with it, which is R230.)
+            for limit in [None, Some(64)] {
                 let (mut old_buf, mut new_buf) = (Vec::new(), Vec::new());
                 for chunk in text.chunks(size) {
                     let old = push_chunk(&mut old_buf, chunk, limit, "http://h");
@@ -1075,6 +1097,25 @@ mod tests {
         }
         assert_eq!(lines_in(b"").count(), 0);
         assert_eq!(lines_in(b"\n").collect::<Vec<_>>(), vec![b"" as &[u8]]);
+    }
+
+    /// R230: a line over the limit is refused whether its newline arrives with
+    /// it or in a later chunk.
+    #[test]
+    fn an_oversized_line_is_refused_split_or_unsplit() {
+        let line = b"{\"a\":123456789}\n";
+        let mut unsplit = Vec::new();
+        assert!(append_chunk(&mut unsplit, line, Some(8), "http://h").is_err());
+        let mut split = Vec::new();
+        let first = append_chunk(&mut split, &line[..5], Some(8), "http://h");
+        let second = first.and_then(|_| append_chunk(&mut split, &line[5..], Some(8), "http://h"));
+        assert!(second.is_err());
+        // A line exactly at the limit, and short lines, pass.
+        let mut ok = Vec::new();
+        assert_eq!(
+            append_chunk(&mut ok, b"12345678\nabc\n", Some(8), "http://h").unwrap(),
+            13
+        );
     }
 
     #[test]

@@ -141,6 +141,8 @@ pub use columnar::{
     ColumnarPage, binary_values_for_arrow_json, check_integral, infer_arrow_schema,
     record_batch_to_values, values_to_record_batch, values_to_record_batch_inferred,
 };
+#[cfg(feature = "arrow")]
+pub use columns::canonical_batch;
 pub use columns::{ColumnMatching, canonical_record, column_for_field, field_for_column};
 pub use create_table::{
     DeclaredFit, PlannedColumn, missing_target_error, plan_columns, plan_columns_declared,
@@ -289,7 +291,10 @@ pub use transforming_source::TransformingSource;
 #[cfg(feature = "transform-tree-flatten")]
 pub use tree::{AncestorsSpec, ColumnsSpec, CompiledTreeFlatten, TreeFlattenSpec};
 pub use usage::{CostSignal, UsageMeter, UsageSide, UsageSnapshot, estimate_json_bytes};
-pub use util::{encode_url_component, redact_uri_credentials, redacted_uri_authority};
+pub use util::{
+    encode_url_component, redact_uri_credentials, redact_uri_credentials_identity,
+    redacted_uri_authority,
+};
 pub use verify::{IntegrityCheck, LengthCheck, VerifyingReader};
 pub use window::{
     WINDOW_END_PLACEHOLDER, WINDOW_PLACEHOLDER, WINDOW_START_PLACEHOLDER, Window, WindowBind,

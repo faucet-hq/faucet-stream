@@ -9698,6 +9698,18 @@
             }
           ]
         },
+        "catch_up": {
+          "description": "Catch up on ticks that fell due while the process was down. Off by\ndefault. When on, `faucet schedule` keeps a cursor (the last tick it\ndispatched, the successful runs, and the missed-tick ranges) in the\npipeline's durable `state:` store; at start it runs the latest missed\ntick once, with `${now.*}` set to that tick, and records the rest as a\nmissed range. It also lets two processes on one config run each tick\nonce, and makes `max_runs` count across restarts. Needs a `state:`\nblock of a store that supports atomic compare-and-put (`file`,\n`redis`, `postgres`; not `memory`), the same store for every matrix\nrow. A tick is claimed before its run starts, so a crash between the\nclaim and the run loses that tick (at most once), never repeats it.",
+          "default": false,
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/WholeParameter"
+            }
+          ]
+        },
         "run_timeout_secs": {
           "description": "Optional per-run time limit (seconds). A run exceeding this is\ncancelled at its next page boundary and counts as a failed run.",
           "default": null,
@@ -23254,10 +23266,10 @@
       ]
     },
     "sink_singer__FlushOn": {
-      "description": "When the sink treats written records as durably persisted by the target.\n\nMost Singer targets (including the Meltano SDK ones) emit `STATE` only when\nthey drain their buffers — usually at end of input — so `exit` is the\ndefault: it works with every target.",
+      "description": "When the sink treats written records as durably persisted by the target.\n\nMost Singer targets (including the Meltano SDK ones) echo `STATE` only when\nthey drain their buffers — usually at end of input — so `exit` (the\ndefault) closes the target at every flush and requires the echoed flush\n`STATE` as evidence it read its input. A target that never echoes `STATE`\nneeds `exit_unverified`.",
       "oneOf": [
         {
-          "description": "Send a `STATE`, close the target's stdin and wait for a successful exit;\nthe next write starts a fresh target process (default).",
+          "description": "Send a `STATE`, close the target's stdin and wait for a successful exit\nthat also echoed the `STATE`; the next write starts a fresh target\nprocess (default).",
           "type": "string",
           "const": "exit"
         },
@@ -23265,6 +23277,11 @@
           "description": "Keep one long-lived target: send a `STATE` and wait for the target to\necho it back — the Singer contract for \"everything before this state is\npersisted\". For targets that echo `STATE` as soon as the preceding\nrecords are persisted.",
           "type": "string",
           "const": "state"
+        },
+        {
+          "description": "Like `exit`, but a clean exit alone confirms the flush: the target need\nnot echo the flush `STATE`. Accepts a target that exits without having\nread its input, so records can be lost with a green run; use only for a\ntarget known not to echo `STATE`.",
+          "type": "string",
+          "const": "exit_unverified"
         }
       ]
     },
@@ -28698,7 +28715,7 @@
           "default": "always"
         },
         "copy_options": {
-          "description": "Extra `COPY_OPTIONS` entries appended verbatim to the append path's\n`COPY INTO`, e.g. `'mergeSchema' = 'false'`. The operator owns their\ncorrectness.",
+          "description": "Extra `COPY_OPTIONS` entries appended verbatim to the append path's\n`COPY INTO`, e.g. `'mergeSchema' = 'false'`. The operator owns their\ncorrectness, except that `force` (anything but `'false'`) is refused: it\ndisables the skip of already-loaded files that keeps a re-sent\nstatement from loading a page twice.",
           "type": [
             "string",
             "null"
@@ -32326,6 +32343,24 @@
                         "read_timeout_secs": {
                           "description": "Longest the source waits on the server for the next row (or for a\nwhole result in `fetch_all`), in seconds, before the read fails.\nDefaults to 3600; `0` waits forever.\n\nA peer that disappears without closing the connection (a failover, an\nidle eviction by a NAT or load balancer) otherwise leaves the read\nwaiting forever, and a scheduled or served run stuck in \"running\".",
                           "default": 3600,
+                          "anyOf": [
+                            {
+                              "x-faucet-unit": "seconds",
+                              "type": [
+                                "integer",
+                                "string"
+                              ],
+                              "format": "uint64",
+                              "minimum": 0
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "metadata_timeout_secs": {
+                          "description": "Longest a planning or metadata query (catalog discovery, primary keys,\nshard bounds, range digests) may take, in seconds (default 300; `0` =\nno limit). These legitimately scan, so they are not bound by\n`read_timeout_secs`; the describe and charset probes are.",
+                          "default": 300,
                           "anyOf": [
                             {
                               "x-faucet-unit": "seconds",
@@ -40523,6 +40558,41 @@
                             }
                           ]
                         },
+                        "exit_timeout_secs": {
+                          "description": "How long the tap may take to exit on its own after closing its stdout,\nin seconds (default 60). A tap doing normal cleanup is never signalled\nbefore this; one that hangs past it is terminated and the run fails.",
+                          "default": 60,
+                          "anyOf": [
+                            {
+                              "x-faucet-unit": "seconds",
+                              "type": [
+                                "integer",
+                                "string"
+                              ],
+                              "format": "uint64",
+                              "minimum": 0
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "discovery_max_bytes": {
+                          "description": "Largest catalog `--discover` may print, in bytes (default 64 MiB). A tap\nthat prints more is killed and discovery fails instead of buffering\nwithout limit.",
+                          "default": 67108864,
+                          "anyOf": [
+                            {
+                              "minimum": 0,
+                              "type": [
+                                "integer",
+                                "string"
+                              ],
+                              "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
                         "max_line_bytes": {
                           "description": "Longest tap output line accepted, in bytes (default 64 MiB). A longer\nline — a huge RECORD, or binary output with no newline — fails the run\ninstead of exhausting memory.",
                           "default": 67108864,
@@ -43058,7 +43128,7 @@
                           ]
                         },
                         "as_of_timestamp": {
-                          "description": "Time travel: read the snapshot that was current at this RFC 3339\ninstant (e.g. `2026-01-31T00:00:00Z`). `mode: full` only.",
+                          "description": "Time travel: read the snapshot that was current at this RFC 3339\ninstant (e.g. `2026-01-31T00:00:00Z`), according to the table's snapshot\nlog. `mode: full` only.",
                           "default": null,
                           "anyOf": [
                             {
@@ -49207,6 +49277,24 @@
                             "read_timeout_secs": {
                               "description": "Longest the source waits on the server for the next row (or for a\nwhole result in `fetch_all`), in seconds, before the read fails.\nDefaults to 3600; `0` waits forever.\n\nA peer that disappears without closing the connection (a failover, an\nidle eviction by a NAT or load balancer) otherwise leaves the read\nwaiting forever, and a scheduled or served run stuck in \"running\".",
                               "default": 3600,
+                              "anyOf": [
+                                {
+                                  "x-faucet-unit": "seconds",
+                                  "type": [
+                                    "integer",
+                                    "string"
+                                  ],
+                                  "format": "uint64",
+                                  "minimum": 0
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "metadata_timeout_secs": {
+                              "description": "Longest a planning or metadata query (catalog discovery, primary keys,\nshard bounds, range digests) may take, in seconds (default 300; `0` =\nno limit). These legitimately scan, so they are not bound by\n`read_timeout_secs`; the describe and charset probes are.",
+                              "default": 300,
                               "anyOf": [
                                 {
                                   "x-faucet-unit": "seconds",
@@ -57404,6 +57492,41 @@
                                 }
                               ]
                             },
+                            "exit_timeout_secs": {
+                              "description": "How long the tap may take to exit on its own after closing its stdout,\nin seconds (default 60). A tap doing normal cleanup is never signalled\nbefore this; one that hangs past it is terminated and the run fails.",
+                              "default": 60,
+                              "anyOf": [
+                                {
+                                  "x-faucet-unit": "seconds",
+                                  "type": [
+                                    "integer",
+                                    "string"
+                                  ],
+                                  "format": "uint64",
+                                  "minimum": 0
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "discovery_max_bytes": {
+                              "description": "Largest catalog `--discover` may print, in bytes (default 64 MiB). A tap\nthat prints more is killed and discovery fails instead of buffering\nwithout limit.",
+                              "default": 67108864,
+                              "anyOf": [
+                                {
+                                  "minimum": 0,
+                                  "type": [
+                                    "integer",
+                                    "string"
+                                  ],
+                                  "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
                             "max_line_bytes": {
                               "description": "Longest tap output line accepted, in bytes (default 64 MiB). A longer\nline — a huge RECORD, or binary output with no newline — fails the run\ninstead of exhausting memory.",
                               "default": 67108864,
@@ -59939,7 +60062,7 @@
                               ]
                             },
                             "as_of_timestamp": {
-                              "description": "Time travel: read the snapshot that was current at this RFC 3339\ninstant (e.g. `2026-01-31T00:00:00Z`). `mode: full` only.",
+                              "description": "Time travel: read the snapshot that was current at this RFC 3339\ninstant (e.g. `2026-01-31T00:00:00Z`), according to the table's snapshot\nlog. `mode: full` only.",
                               "default": null,
                               "anyOf": [
                                 {
@@ -62893,6 +63016,7 @@
                           "description": "GCP project ID.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "connection",
                               "type": "string"
                             },
                             {
@@ -62904,6 +63028,7 @@
                           "description": "BigQuery dataset ID.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -62915,6 +63040,7 @@
                           "description": "BigQuery table ID.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -63257,6 +63383,7 @@
                           "description": "Iceberg catalog connection settings.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "connection",
                               "$ref": "#/$defs/sink_iceberg__CatalogConfig"
                             },
                             {
@@ -63268,6 +63395,8 @@
                           "description": "Multi-part namespace that contains the target table, e.g.\n`[\"analytics\", \"events\"]`. Must be non-empty; no segment may be empty.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
+                              "type": "array",
                               "items": {
                                 "anyOf": [
                                   {
@@ -63277,8 +63406,7 @@
                                     "$ref": "#/$defs/WholeParameter"
                                   }
                                 ]
-                              },
-                              "type": "array"
+                              }
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -63289,6 +63417,7 @@
                           "description": "Name of the Iceberg table (without namespace), e.g. `\"page_views\"`.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -63542,8 +63671,9 @@
                           "description": "PostgreSQL connection URL (e.g. `postgres://user:pass@host/db`).",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "url",
-                              "type": "string"
+                              "x-faucet-destination": "connection",
+                              "type": "string",
+                              "x-faucet-resource": "url"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -63554,6 +63684,7 @@
                           "description": "Target table name.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -63566,6 +63697,7 @@
                           "default": null,
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": [
                                 "string",
                                 "null"
@@ -63603,6 +63735,21 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "allow_suppressed_inserts": {
+                          "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.\nAny shortfall between the rows offered and the rows written then counts\nas skipped, whatever its cause.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -63889,8 +64036,9 @@
                           "description": "Path to the output file.",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "path",
-                              "type": "string"
+                              "x-faucet-destination": "object",
+                              "type": "string",
+                              "x-faucet-resource": "path"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -64090,6 +64238,7 @@
                           "description": "Snowflake account identifier (e.g. `\"xy12345.us-east-1\"`).",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "connection",
                               "type": "string"
                             },
                             {
@@ -64113,8 +64262,9 @@
                           "description": "Database name.",
                           "anyOf": [
                             {
-                              "x-faucet-format": "name",
-                              "type": "string"
+                              "x-faucet-destination": "object",
+                              "type": "string",
+                              "x-faucet-format": "name"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -64125,6 +64275,7 @@
                           "description": "Schema name.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -64136,6 +64287,7 @@
                           "description": "Target table name.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -64399,8 +64551,9 @@
                           "description": "MySQL connection URL (e.g. `mysql://user:pass@host/db`).",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "url",
-                              "type": "string"
+                              "x-faucet-destination": "connection",
+                              "type": "string",
+                              "x-faucet-resource": "url"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -64411,6 +64564,7 @@
                           "description": "Target table name.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -64445,6 +64599,21 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "allow_suppressed_inserts": {
+                          "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.\nAny shortfall between the rows offered and the rows written then counts\nas skipped, whatever its cause.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -65063,8 +65232,9 @@
                           "description": "SQLite database URL (file path or `:memory:`).",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "path",
-                              "type": "string"
+                              "x-faucet-destination": "connection",
+                              "type": "string",
+                              "x-faucet-resource": "path"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -65075,6 +65245,7 @@
                           "description": "Target table name.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object:ci",
                               "type": "string"
                             },
                             {
@@ -65104,6 +65275,21 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "allow_suppressed_inserts": {
+                          "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.\nAny shortfall between the rows offered and the rows written then counts\nas skipped, whatever its cause.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -65348,8 +65534,9 @@
                           "description": "Path to the DuckDB database file, or `:memory:`. A `duckdb://` /\n`duckdb:` scheme prefix is accepted and stripped.",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "path",
-                              "type": "string"
+                              "x-faucet-destination": "connection",
+                              "type": "string",
+                              "x-faucet-resource": "path"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -65360,6 +65547,7 @@
                           "description": "Target table name.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object:ci",
                               "type": "string"
                             },
                             {
@@ -65545,8 +65733,9 @@
                           "description": "SQS queue URL (e.g. `https://sqs.us-east-1.amazonaws.com/1234/my-q`).",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "url",
-                              "type": "string"
+                              "x-faucet-destination": "object",
+                              "type": "string",
+                              "x-faucet-resource": "url"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -67255,7 +67444,7 @@
                           ]
                         },
                         "flush_on": {
-                          "description": "When written records count as persisted: `exit` (default) closes the\ntarget at every flush and waits for a clean exit; `state` keeps it\nrunning and waits for it to echo a `STATE`.",
+                          "description": "When written records count as persisted: `exit` (default) closes the\ntarget at every flush and waits for a clean exit that echoed the flush\n`STATE`; `state` keeps it running and waits for the echo;\n`exit_unverified` accepts a clean exit alone (no evidence the target\nread its input).",
                           "default": "exit",
                           "anyOf": [
                             {
@@ -67491,6 +67680,7 @@
                           "description": "S3 bucket name.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "connection",
                               "type": "string"
                             },
                             {
@@ -67503,6 +67693,7 @@
                           "default": "",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -67514,11 +67705,12 @@
                           "description": "Object key template inside the bucket, after `prefix` — the file\nsink's `path` (#777). May contain `{part}` (numbered objects) and\n`${now.*}` tokens; a trailing `/` is a directory of\n`part-{part}<extension>` objects. When set, `file_extension` is not\nused. Unset: every run writes new objects named\n`<prefix><run id>-<part><file_extension>` (`<run id>` is a fresh\ntime-ordered UUID, `<part>` is `00001`, `00002`, …).\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
                           "anyOf": [
                             {
-                              "x-faucet-format": "object-key",
+                              "x-faucet-destination": "object",
                               "type": [
                                 "string",
                                 "null"
-                              ]
+                              ],
+                              "x-faucet-format": "object-key"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -67565,6 +67757,7 @@
                           "description": "AWS region. `None` uses the SDK default.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "connection",
                               "type": [
                                 "string",
                                 "null"
@@ -67579,11 +67772,12 @@
                           "description": "Custom endpoint URL for S3-compatible services (e.g. MinIO).",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "url",
+                              "x-faucet-destination": "connection",
                               "type": [
                                 "string",
                                 "null"
-                              ]
+                              ],
+                              "x-faucet-resource": "url"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -67929,8 +68123,9 @@
                           "description": "MongoDB connection URI (e.g. `mongodb://localhost:27017`).",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "url",
-                              "type": "string"
+                              "x-faucet-destination": "connection",
+                              "type": "string",
+                              "x-faucet-resource": "url"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -67941,8 +68136,9 @@
                           "description": "Database name.",
                           "anyOf": [
                             {
-                              "x-faucet-format": "name",
-                              "type": "string"
+                              "x-faucet-destination": "object",
+                              "type": "string",
+                              "x-faucet-format": "name"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -67953,6 +68149,7 @@
                           "description": "Collection name.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -68377,8 +68574,9 @@
                           "description": "Path to the output CSV file.",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "path",
-                              "type": "string"
+                              "x-faucet-destination": "object",
+                              "type": "string",
+                              "x-faucet-resource": "path"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -68586,8 +68784,9 @@
                           "description": "Base URL of the Elasticsearch cluster (e.g. `\"http://localhost:9200\"`).",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "url",
-                              "type": "string"
+                              "x-faucet-destination": "connection",
+                              "type": "string",
+                              "x-faucet-resource": "url"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -68598,6 +68797,7 @@
                           "description": "Target index name.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -69433,6 +69633,7 @@
                           "description": "Kinesis Data Stream name.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -69444,6 +69645,7 @@
                           "description": "AWS region. `None` uses the SDK default chain.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "connection",
                               "type": [
                                 "string",
                                 "null"
@@ -69458,11 +69660,12 @@
                           "description": "Custom endpoint URL for LocalStack / VPC endpoints.",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "url",
+                              "x-faucet-destination": "connection",
                               "type": [
                                 "string",
                                 "null"
-                              ]
+                              ],
+                              "x-faucet-resource": "url"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -70762,8 +70965,9 @@
                           "description": "The file to write, as a template. `{part}` is replaced by the rollover\npart number (`00001`, `00002`, …); with a rollover cap and no `{part}`,\n`-{part}` is inserted before the extension. A path ending in `/` is a\ndirectory: files are named `part-{part}` plus the format's extension,\nso `format` must be set. `${now.*}` tokens are resolved by the CLI\nbefore the sink sees the path.",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "path",
-                              "type": "string"
+                              "x-faucet-destination": "object",
+                              "type": "string",
+                              "x-faucet-resource": "path"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -71371,6 +71575,7 @@
                           "description": "GCS bucket name.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "connection",
                               "type": "string"
                             },
                             {
@@ -71383,6 +71588,7 @@
                           "default": "",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -71394,11 +71600,12 @@
                           "description": "Object key template inside the bucket, after `prefix` — the file\nsink's `path` (#777). May contain `{part}` (numbered objects) and\n`${now.*}` tokens; a trailing `/` is a directory of\n`part-{part}<extension>` objects. When set, `file_extension` is not\nused. Unset: every run writes new objects named\n`<prefix><run id>-<part><file_extension>` (`<run id>` is a fresh\ntime-ordered UUID, `<part>` is `00001`, `00002`, …).\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
                           "anyOf": [
                             {
-                              "x-faucet-format": "object-key",
+                              "x-faucet-destination": "object",
                               "type": [
                                 "string",
                                 "null"
-                              ]
+                              ],
+                              "x-faucet-format": "object-key"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -71539,11 +71746,12 @@
                           "description": "Optional storage-host override (integration-test escape hatch).\n\nProcess-held credentials (`application_default`, a key file) are sent\nonly to a Google endpoint; use `auth: { type: anonymous }` elsewhere.",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "url",
+                              "x-faucet-destination": "connection",
                               "type": [
                                 "string",
                                 "null"
-                              ]
+                              ],
+                              "x-faucet-resource": "url"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -73374,6 +73582,7 @@
                           "description": "Table name. The table must exist.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -73385,6 +73594,7 @@
                           "description": "AWS region. `None` uses the SDK default chain.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "connection",
                               "type": [
                                 "string",
                                 "null"
@@ -73399,11 +73609,12 @@
                           "description": "Custom endpoint URL (DynamoDB Local, LocalStack, VPC endpoints).",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "url",
+                              "x-faucet-destination": "connection",
                               "type": [
                                 "string",
                                 "null"
-                              ]
+                              ],
+                              "x-faucet-resource": "url"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -73731,8 +73942,9 @@
                           "description": "Workspace base URL, e.g. `https://dbc-abc123.cloud.databricks.com`.",
                           "anyOf": [
                             {
-                              "x-faucet-resource": "url",
-                              "type": "string"
+                              "x-faucet-destination": "connection",
+                              "type": "string",
+                              "x-faucet-resource": "url"
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -73765,6 +73977,7 @@
                           "description": "Unity Catalog catalog. When unset, the warehouse's default catalog.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": [
                                 "string",
                                 "null"
@@ -73779,6 +73992,7 @@
                           "description": "Target schema.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -73790,6 +74004,7 @@
                           "description": "Target table.",
                           "anyOf": [
                             {
+                              "x-faucet-destination": "object",
                               "type": "string"
                             },
                             {
@@ -74586,6 +74801,7 @@
                               "description": "GCP project ID.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "connection",
                                   "type": "string"
                                 },
                                 {
@@ -74597,6 +74813,7 @@
                               "description": "BigQuery dataset ID.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -74608,6 +74825,7 @@
                               "description": "BigQuery table ID.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -74950,6 +75168,7 @@
                               "description": "Iceberg catalog connection settings.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "connection",
                                   "$ref": "#/$defs/sink_iceberg__CatalogConfig"
                                 },
                                 {
@@ -74961,6 +75180,8 @@
                               "description": "Multi-part namespace that contains the target table, e.g.\n`[\"analytics\", \"events\"]`. Must be non-empty; no segment may be empty.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
+                                  "type": "array",
                                   "items": {
                                     "anyOf": [
                                       {
@@ -74970,8 +75191,7 @@
                                         "$ref": "#/$defs/WholeParameter"
                                       }
                                     ]
-                                  },
-                                  "type": "array"
+                                  }
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -74982,6 +75202,7 @@
                               "description": "Name of the Iceberg table (without namespace), e.g. `\"page_views\"`.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -75235,8 +75456,9 @@
                               "description": "PostgreSQL connection URL (e.g. `postgres://user:pass@host/db`).",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "url",
-                                  "type": "string"
+                                  "x-faucet-destination": "connection",
+                                  "type": "string",
+                                  "x-faucet-resource": "url"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -75247,6 +75469,7 @@
                               "description": "Target table name.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -75259,6 +75482,7 @@
                               "default": null,
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": [
                                     "string",
                                     "null"
@@ -75296,6 +75520,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "allow_suppressed_inserts": {
+                              "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.\nAny shortfall between the rows offered and the rows written then counts\nas skipped, whatever its cause.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -75582,8 +75821,9 @@
                               "description": "Path to the output file.",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "path",
-                                  "type": "string"
+                                  "x-faucet-destination": "object",
+                                  "type": "string",
+                                  "x-faucet-resource": "path"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -75783,6 +76023,7 @@
                               "description": "Snowflake account identifier (e.g. `\"xy12345.us-east-1\"`).",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "connection",
                                   "type": "string"
                                 },
                                 {
@@ -75806,8 +76047,9 @@
                               "description": "Database name.",
                               "anyOf": [
                                 {
-                                  "x-faucet-format": "name",
-                                  "type": "string"
+                                  "x-faucet-destination": "object",
+                                  "type": "string",
+                                  "x-faucet-format": "name"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -75818,6 +76060,7 @@
                               "description": "Schema name.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -75829,6 +76072,7 @@
                               "description": "Target table name.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -76092,8 +76336,9 @@
                               "description": "MySQL connection URL (e.g. `mysql://user:pass@host/db`).",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "url",
-                                  "type": "string"
+                                  "x-faucet-destination": "connection",
+                                  "type": "string",
+                                  "x-faucet-resource": "url"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -76104,6 +76349,7 @@
                               "description": "Target table name.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -76138,6 +76384,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "allow_suppressed_inserts": {
+                              "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.\nAny shortfall between the rows offered and the rows written then counts\nas skipped, whatever its cause.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -76756,8 +77017,9 @@
                               "description": "SQLite database URL (file path or `:memory:`).",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "path",
-                                  "type": "string"
+                                  "x-faucet-destination": "connection",
+                                  "type": "string",
+                                  "x-faucet-resource": "path"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -76768,6 +77030,7 @@
                               "description": "Target table name.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object:ci",
                                   "type": "string"
                                 },
                                 {
@@ -76797,6 +77060,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "allow_suppressed_inserts": {
+                              "description": "Accept an append whose `INSERT` the database acknowledges with fewer\nrows than it carried (a row-suppressing trigger or rule). Default\n`false`: such a page fails and rolls back, so a suppressed row can never\nhide behind a committed page and token. `true` logs a warning, counts the\nrows in `faucet_sql_suppressed_rows_total` and reports them as skipped.\nAny shortfall between the rows offered and the rows written then counts\nas skipped, whatever its cause.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -77041,8 +77319,9 @@
                               "description": "Path to the DuckDB database file, or `:memory:`. A `duckdb://` /\n`duckdb:` scheme prefix is accepted and stripped.",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "path",
-                                  "type": "string"
+                                  "x-faucet-destination": "connection",
+                                  "type": "string",
+                                  "x-faucet-resource": "path"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -77053,6 +77332,7 @@
                               "description": "Target table name.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object:ci",
                                   "type": "string"
                                 },
                                 {
@@ -77238,8 +77518,9 @@
                               "description": "SQS queue URL (e.g. `https://sqs.us-east-1.amazonaws.com/1234/my-q`).",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "url",
-                                  "type": "string"
+                                  "x-faucet-destination": "object",
+                                  "type": "string",
+                                  "x-faucet-resource": "url"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -78948,7 +79229,7 @@
                               ]
                             },
                             "flush_on": {
-                              "description": "When written records count as persisted: `exit` (default) closes the\ntarget at every flush and waits for a clean exit; `state` keeps it\nrunning and waits for it to echo a `STATE`.",
+                              "description": "When written records count as persisted: `exit` (default) closes the\ntarget at every flush and waits for a clean exit that echoed the flush\n`STATE`; `state` keeps it running and waits for the echo;\n`exit_unverified` accepts a clean exit alone (no evidence the target\nread its input).",
                               "default": "exit",
                               "anyOf": [
                                 {
@@ -79184,6 +79465,7 @@
                               "description": "S3 bucket name.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "connection",
                                   "type": "string"
                                 },
                                 {
@@ -79196,6 +79478,7 @@
                               "default": "",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -79207,11 +79490,12 @@
                               "description": "Object key template inside the bucket, after `prefix` — the file\nsink's `path` (#777). May contain `{part}` (numbered objects) and\n`${now.*}` tokens; a trailing `/` is a directory of\n`part-{part}<extension>` objects. When set, `file_extension` is not\nused. Unset: every run writes new objects named\n`<prefix><run id>-<part><file_extension>` (`<run id>` is a fresh\ntime-ordered UUID, `<part>` is `00001`, `00002`, …).\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
                               "anyOf": [
                                 {
-                                  "x-faucet-format": "object-key",
+                                  "x-faucet-destination": "object",
                                   "type": [
                                     "string",
                                     "null"
-                                  ]
+                                  ],
+                                  "x-faucet-format": "object-key"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -79258,6 +79542,7 @@
                               "description": "AWS region. `None` uses the SDK default.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "connection",
                                   "type": [
                                     "string",
                                     "null"
@@ -79272,11 +79557,12 @@
                               "description": "Custom endpoint URL for S3-compatible services (e.g. MinIO).",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "url",
+                                  "x-faucet-destination": "connection",
                                   "type": [
                                     "string",
                                     "null"
-                                  ]
+                                  ],
+                                  "x-faucet-resource": "url"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -79622,8 +79908,9 @@
                               "description": "MongoDB connection URI (e.g. `mongodb://localhost:27017`).",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "url",
-                                  "type": "string"
+                                  "x-faucet-destination": "connection",
+                                  "type": "string",
+                                  "x-faucet-resource": "url"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -79634,8 +79921,9 @@
                               "description": "Database name.",
                               "anyOf": [
                                 {
-                                  "x-faucet-format": "name",
-                                  "type": "string"
+                                  "x-faucet-destination": "object",
+                                  "type": "string",
+                                  "x-faucet-format": "name"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -79646,6 +79934,7 @@
                               "description": "Collection name.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -80070,8 +80359,9 @@
                               "description": "Path to the output CSV file.",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "path",
-                                  "type": "string"
+                                  "x-faucet-destination": "object",
+                                  "type": "string",
+                                  "x-faucet-resource": "path"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -80279,8 +80569,9 @@
                               "description": "Base URL of the Elasticsearch cluster (e.g. `\"http://localhost:9200\"`).",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "url",
-                                  "type": "string"
+                                  "x-faucet-destination": "connection",
+                                  "type": "string",
+                                  "x-faucet-resource": "url"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -80291,6 +80582,7 @@
                               "description": "Target index name.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -81126,6 +81418,7 @@
                               "description": "Kinesis Data Stream name.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -81137,6 +81430,7 @@
                               "description": "AWS region. `None` uses the SDK default chain.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "connection",
                                   "type": [
                                     "string",
                                     "null"
@@ -81151,11 +81445,12 @@
                               "description": "Custom endpoint URL for LocalStack / VPC endpoints.",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "url",
+                                  "x-faucet-destination": "connection",
                                   "type": [
                                     "string",
                                     "null"
-                                  ]
+                                  ],
+                                  "x-faucet-resource": "url"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -82455,8 +82750,9 @@
                               "description": "The file to write, as a template. `{part}` is replaced by the rollover\npart number (`00001`, `00002`, …); with a rollover cap and no `{part}`,\n`-{part}` is inserted before the extension. A path ending in `/` is a\ndirectory: files are named `part-{part}` plus the format's extension,\nso `format` must be set. `${now.*}` tokens are resolved by the CLI\nbefore the sink sees the path.",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "path",
-                                  "type": "string"
+                                  "x-faucet-destination": "object",
+                                  "type": "string",
+                                  "x-faucet-resource": "path"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -83064,6 +83360,7 @@
                               "description": "GCS bucket name.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "connection",
                                   "type": "string"
                                 },
                                 {
@@ -83076,6 +83373,7 @@
                               "default": "",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -83087,11 +83385,12 @@
                               "description": "Object key template inside the bucket, after `prefix` — the file\nsink's `path` (#777). May contain `{part}` (numbered objects) and\n`${now.*}` tokens; a trailing `/` is a directory of\n`part-{part}<extension>` objects. When set, `file_extension` is not\nused. Unset: every run writes new objects named\n`<prefix><run id>-<part><file_extension>` (`<run id>` is a fresh\ntime-ordered UUID, `<part>` is `00001`, `00002`, …).\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
                               "anyOf": [
                                 {
-                                  "x-faucet-format": "object-key",
+                                  "x-faucet-destination": "object",
                                   "type": [
                                     "string",
                                     "null"
-                                  ]
+                                  ],
+                                  "x-faucet-format": "object-key"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -83232,11 +83531,12 @@
                               "description": "Optional storage-host override (integration-test escape hatch).\n\nProcess-held credentials (`application_default`, a key file) are sent\nonly to a Google endpoint; use `auth: { type: anonymous }` elsewhere.",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "url",
+                                  "x-faucet-destination": "connection",
                                   "type": [
                                     "string",
                                     "null"
-                                  ]
+                                  ],
+                                  "x-faucet-resource": "url"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -85067,6 +85367,7 @@
                               "description": "Table name. The table must exist.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -85078,6 +85379,7 @@
                               "description": "AWS region. `None` uses the SDK default chain.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "connection",
                                   "type": [
                                     "string",
                                     "null"
@@ -85092,11 +85394,12 @@
                               "description": "Custom endpoint URL (DynamoDB Local, LocalStack, VPC endpoints).",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "url",
+                                  "x-faucet-destination": "connection",
                                   "type": [
                                     "string",
                                     "null"
-                                  ]
+                                  ],
+                                  "x-faucet-resource": "url"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -85424,8 +85727,9 @@
                               "description": "Workspace base URL, e.g. `https://dbc-abc123.cloud.databricks.com`.",
                               "anyOf": [
                                 {
-                                  "x-faucet-resource": "url",
-                                  "type": "string"
+                                  "x-faucet-destination": "connection",
+                                  "type": "string",
+                                  "x-faucet-resource": "url"
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -85458,6 +85762,7 @@
                               "description": "Unity Catalog catalog. When unset, the warehouse's default catalog.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": [
                                     "string",
                                     "null"
@@ -85472,6 +85777,7 @@
                               "description": "Target schema.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -85483,6 +85789,7 @@
                               "description": "Target table.",
                               "anyOf": [
                                 {
+                                  "x-faucet-destination": "object",
                                   "type": "string"
                                 },
                                 {
@@ -91387,6 +91694,18 @@
         },
         "start_immediately": {
           "description": "Run once on startup before waiting for the first scheduled tick.",
+          "default": false,
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/WholeParameter"
+            }
+          ]
+        },
+        "catch_up": {
+          "description": "Catch up on ticks that fell due while the process was down. Off by\ndefault. When on, `faucet schedule` keeps a cursor (the last tick it\ndispatched, the successful runs, and the missed-tick ranges) in the\npipeline's durable `state:` store; at start it runs the latest missed\ntick once, with `${now.*}` set to that tick, and records the rest as a\nmissed range. It also lets two processes on one config run each tick\nonce, and makes `max_runs` count across restarts. Needs a `state:`\nblock of a store that supports atomic compare-and-put (`file`,\n`redis`, `postgres`; not `memory`), the same store for every matrix\nrow. A tick is claimed before its run starts, so a crash between the\nclaim and the run loses that tick (at most once), never repeats it.",
           "default": false,
           "anyOf": [
             {

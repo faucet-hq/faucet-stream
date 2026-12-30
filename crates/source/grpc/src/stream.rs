@@ -602,7 +602,7 @@ impl faucet_core::Source for GrpcStream {
     fn dataset_uri(&self) -> String {
         format!(
             "{}/{}/{}",
-            faucet_core::redact_uri_credentials(&self.config.endpoint),
+            faucet_core::redact_uri_credentials_identity(&self.config.endpoint),
             self.config.service_name,
             self.config.method_name
         )

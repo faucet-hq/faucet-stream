@@ -567,8 +567,11 @@ impl SqliteSink {
         .await
         .map_err(|e| FaucetError::Sink(format!("SQLite connection failed: {e}")))?;
 
-        let engine = SqlSinkEngine::new(Sqlite, config.write.clone())
-            .with_options(EngineOptions::new().warn_unmatched_fields(true));
+        let engine = SqlSinkEngine::new(Sqlite, config.write.clone()).with_options(
+            EngineOptions::new()
+                .warn_unmatched_fields(true)
+                .allow_suppressed_inserts(config.allow_suppressed_inserts),
+        );
         let mut layout = SqlLayout::new(config.table_name.clone())
             .create_table(config.create_table)
             .batch_size(config.batch_size);
@@ -621,6 +624,20 @@ impl SqliteDriver {
     /// Tables (other than the target and its own staging/previous copies) whose
     /// foreign keys reference the target.
     async fn referencing_tables(&self) -> Result<Vec<String>, FaucetError> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(sink_err("sqlite overwrite: read foreign keys"))?;
+        self.referencing_tables_on(&mut conn).await
+    }
+
+    /// [`referencing_tables`](Self::referencing_tables) on `conn`, so the swap
+    /// can recheck inside its own write transaction (R57).
+    async fn referencing_tables_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+    ) -> Result<Vec<String>, FaucetError> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT m.name FROM sqlite_master m, pragma_foreign_key_list(m.name) f \
              WHERE m.type = 'table' AND f.\"table\" = ? COLLATE NOCASE AND m.name <> ? \
@@ -628,7 +645,7 @@ impl SqliteDriver {
         )
         .bind(&self.config.table_name)
         .bind(&self.config.table_name)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| FaucetError::Sink(format!("sqlite overwrite: read foreign keys: {e}")))?;
         let staging = self.staging_table();
@@ -899,6 +916,18 @@ impl SqlDriver for SqliteDriver {
             .begin_with(BEGIN_WRITE)
             .await
             .map_err(sink_err("sqlite overwrite: begin swap"))?;
+        // A table may have started referencing the target since staging was
+        // created; with the write lock held no DDL can race this check, so
+        // refuse before the DELETE can cascade into it (R57).
+        let referencing = self.referencing_tables_on(&mut tx).await?;
+        if !referencing.is_empty() {
+            return Err(faucet_common_sql::referenced_overwrite_error(
+                "sqlite",
+                &self.config.table_name,
+                &referencing,
+                false,
+            ));
+        }
         // `rollback.keep_previous`: snapshot the rows about to be replaced, in
         // the same transaction, so a rollback can swap them back (#706).
         if self.config.write.keeps_previous() {
@@ -1105,10 +1134,21 @@ impl RollbackDriver for SqliteDriver {
         token: Option<&str>,
     ) -> Result<(), FaucetError> {
         calls
-            .call_once(
-                "rewind_commit_token",
-                self.rewind_commit_token_impl(scope, token),
-            )
+            .call_once("rewind_commit_token", async {
+                self.rewind_commit_token_impl(
+                    &faucet_core::idempotency::token_store_scope(
+                        scope,
+                        Some(&faucet_common_sql::SqlDriver::dataset_uri(self)),
+                    ),
+                    token,
+                )
+                .await?;
+                // An explicit rewind also removes the legacy (unqualified)
+                // row: left at its old value it would refuse the next run
+                // (state seq below it) or, for a downgraded release, anchor
+                // the position the operator just rewound.
+                self.rewind_commit_token_impl(scope, None).await
+            })
             .await
     }
 }
@@ -1375,26 +1415,17 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_temp_table_mirrors_declared_types() {
+    fn cleanup_temp_table_takes_the_targets_own_column_affinity() {
+        // R65: derived from the target (so a STRICT `ANY` key stays typeless
+        // and '01' is not turned into 1), not from a copied declared type.
         let sql = build_cleanup_temp_table_sql(&[
             ("id".to_string(), "INTEGER".to_string()),
             ("slug".to_string(), "VARCHAR(255)".to_string()),
         ]);
         assert_eq!(
             sql,
-            "CREATE TEMP TABLE temp.`faucet_cleanup_keys` (`id` INTEGER, `slug` VARCHAR(255))"
+            "CREATE TEMP TABLE temp.`faucet_cleanup_keys` AS SELECT `id`, `slug` FROM `` WHERE 0"
         );
-    }
-
-    #[test]
-    fn cleanup_temp_table_omits_an_unusable_type() {
-        // A typeless column is legal in SQLite; it only loses type affinity.
-        let sql = build_cleanup_temp_table_sql(&[("id".to_string(), String::new())]);
-        assert_eq!(sql, "CREATE TEMP TABLE temp.`faucet_cleanup_keys` (`id`)");
-        // A declared type that isn't type-spec-shaped is dropped rather than
-        // pasted into DDL.
-        let sql = build_cleanup_temp_table_sql(&[("id".to_string(), "INT); DROP".to_string())]);
-        assert_eq!(sql, "CREATE TEMP TABLE temp.`faucet_cleanup_keys` (`id`)");
     }
 
     #[test]

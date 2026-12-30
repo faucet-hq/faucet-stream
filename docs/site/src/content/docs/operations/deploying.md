@@ -118,6 +118,17 @@ config file in the image
 | `faucet schedule` | Deployment, `replicas: 1`, `strategy: Recreate` | `terminationGracePeriodSeconds` above the schedule's shutdown grace |
 | `faucet serve` | Deployment + Service | auth, a persistent history (the default SQLite file needs a volume at its data dir; Postgres for more than one replica), readiness on `/readyz`, liveness on `/healthz`, `--cluster` for more than one replica |
 
+A `faucet serve` pod needs `terminationGracePeriodSeconds` above the sum of
+what a stop does in turn: `--shutdown-grace-secs` (60 s), the cooperative flush
+of cancelled runs (30 s), the rollback, verify-repair and DLQ-replay operations
+that run inside a request and have no cancel signal
+(`--shutdown-inline-grace-secs`, 30 s), the drain of terminal writes the history
+refused (15 s) and the run-log persist and ship (20 s) — 155 s, so the chart
+defaults to 160 and refuses a period below the windows it passes plus 70 s.
+
+**Upgrading:** a Helm values file that pinned `terminationGracePeriodSeconds: 130` (the previous default) or lower now fails to render until it is raised to at least 160 or the `serve.shutdownGraceSecs` / `serve.shutdownInlineGraceSecs` windows are lowered. The same arithmetic applies to a Docker `--stop-timeout` and a systemd
+`TimeoutStopSec`.
+
 `faucet serve` keeps its run history in `$FAUCET_DATA_DIR/history.db` unless
 `--history` says otherwise; the image sets `FAUCET_DATA_DIR=/var/lib/faucet`
 and declares it a volume, and the chart mounts its PVC there when

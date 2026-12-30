@@ -67,6 +67,7 @@ async fn crash_between_write_and_bookmark_yields_no_duplicates() {
     }
 
     let cfg = SqliteSinkConfig {
+        allow_suppressed_inserts: false,
         column_mapping: SqliteColumnMapping::Json {
             column: "data".into(),
         },
@@ -126,4 +127,104 @@ async fn crash_between_write_and_bookmark_yields_no_duplicates() {
         1,
         "id=2 written once"
     );
+}
+
+/// R321: the watermark key is qualified by destination; a legacy row under the
+/// bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test]
+#[allow(deprecated)] // drives the 1.x lifecycle hooks directly (RFC 0014)
+async fn legacy_watermark_is_adopted_refused_or_ignored() {
+    use faucet_core::Sink;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy.db");
+    let url = format!("sqlite://{}", db.display());
+    {
+        let pool = sqlx::SqlitePool::connect(&format!("{url}?mode=rwc"))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE events (data TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let cfg = SqliteSinkConfig {
+        allow_suppressed_inserts: false,
+        column_mapping: SqliteColumnMapping::Json {
+            column: "data".into(),
+        },
+        ..SqliteSinkConfig::new(&url, "events")
+    };
+    let sink = SqliteSink::new(cfg).await.unwrap();
+    // Creates the watermark table.
+    sink.last_committed_token("warm").await.unwrap();
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let url = format!("{url}?mode=rwc");
+        async move {
+            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+            sqlx::query(&format!(
+                "INSERT INTO {} ({}, {}) VALUES (?, ?)",
+                faucet_core::idempotency::COMMIT_TOKEN_TABLE,
+                faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
+                faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL
+            ))
+            .bind(scope)
+            .bind(token)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    })
+    .await;
+}
+
+/// M2: an explicit rewind (`faucet state reset --rewind-token`, rollback) also
+/// clears the legacy row, so it can neither refuse the next run nor anchor a
+/// downgraded release at the position the operator just rewound.
+#[tokio::test]
+#[allow(deprecated)]
+async fn a_rewind_also_clears_the_legacy_watermark() {
+    use faucet_core::Sink;
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("rw.db").display());
+    {
+        let pool = sqlx::SqlitePool::connect(&format!("{url}?mode=rwc"))
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE events (data TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let sink = SqliteSink::new(SqliteSinkConfig {
+        allow_suppressed_inserts: false,
+        column_mapping: SqliteColumnMapping::Json {
+            column: "data".into(),
+        },
+        ..SqliteSinkConfig::new(&url, "events")
+    })
+    .await
+    .unwrap();
+    sink.last_committed_token("warm").await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&format!("{url}?mode=rwc"))
+        .await
+        .unwrap();
+    for t in [None, Some("00000000000000000002")] {
+        sqlx::query(&format!(
+            "INSERT OR REPLACE INTO {} ({}, {}) VALUES ('s', '00000000000000000009')",
+            faucet_core::idempotency::COMMIT_TOKEN_TABLE,
+            faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
+            faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(sink.legacy_committed_token("s").await.unwrap().is_some());
+        sink.rewind_commit_token("s", t).await.unwrap();
+        assert_eq!(
+            sink.legacy_committed_token("s").await.unwrap(),
+            None,
+            "the legacy row is cleared by a rewind to {t:?}"
+        );
+        assert_eq!(sink.last_committed_token("s").await.unwrap().as_deref(), t);
+    }
 }

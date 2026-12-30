@@ -106,7 +106,12 @@ async fn write_batch_idempotent_commits_rows_and_token_atomically() {
         2,
         "both page rows must be committed"
     );
-    let token_doc = read_token_doc(&uri, "pipe::row")
+    // The watermark `_id` is the scope qualified by the destination (R321).
+    let key = faucet_core::idempotency::token_store_scope(
+        "pipe::row",
+        Some(&faucet_core::Sink::dataset_uri(&sink)),
+    );
+    let token_doc = read_token_doc(&uri, &key)
         .await
         .expect("watermark doc must exist");
     assert_eq!(
@@ -325,4 +330,25 @@ async fn standalone_server_yields_typed_replica_set_error() {
         }
         other => panic!("expected a typed Sink error, got {other:?}"),
     }
+}
+
+/// R321: the watermark `_id` is qualified by destination; a legacy document
+/// under the bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_watermark_is_adopted_refused_or_ignored() {
+    let (_container, uri) = start_mongo_repl_set().await;
+    let sink = MongoSink::new(append_config(&uri)).await.expect("sink new");
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let uri = uri.clone();
+        async move {
+            let client = Client::with_uri_str(&uri).await.expect("client");
+            client
+                .database(DB)
+                .collection::<Document>(TOKEN_COLLECTION)
+                .insert_one(doc! { "_id": scope, "token": token })
+                .await
+                .expect("seed legacy token");
+        }
+    })
+    .await;
 }

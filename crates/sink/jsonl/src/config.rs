@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 )]
 pub struct JsonlSinkConfig {
     /// Path to the output file.
-    #[schemars(extend("x-faucet-resource" = "path"))]
+    #[schemars(extend("x-faucet-resource" = "path", "x-faucet-destination" = "object"))]
     pub path: PathBuf,
     /// Whether to append to an existing file (default: false, truncates).
     #[serde(default)]

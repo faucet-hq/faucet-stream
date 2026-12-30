@@ -50,6 +50,7 @@ async fn spawn_server(port: u16, dir: &Path) {
         cors_origin: vec![],
         body_limit_bytes: 1_048_576,
         shutdown_grace_secs: 5,
+        shutdown_inline_grace_secs: 30,
         retain_terminal_runs_secs: 604_800,
         idempotency_retention_secs: 86_400,
         log_retention_secs: 604_800,
@@ -366,9 +367,24 @@ async fn status_and_state_endpoints() {
         .send()
         .await
         .unwrap();
+    // `force` skips the in-flight check of the serve layer, but the run lease
+    // is refused whatever `force` says (a dry run plans what the real run
+    // would do, so it refuses too): the dry run is 409 while the lease is held.
+    assert_eq!(resp.status().as_u16(), 409);
+    lease.release().await;
+    let resp = client
+        .delete(&state_url)
+        .query(&[
+            ("config", config.as_str()),
+            ("include_markers", "true"),
+            ("dry_run", "true"),
+        ])
+        .bearer_auth("admin-tok")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status().as_u16(), 200);
     assert_eq!(resp.json::<Value>().await.unwrap()["applied"], false);
-    lease.release().await;
     let resp = client
         .delete(&state_url)
         .query(&[("config", config.as_str()), ("include_markers", "true")])

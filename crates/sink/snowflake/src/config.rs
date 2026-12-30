@@ -16,16 +16,19 @@ pub use faucet_common_snowflake::SnowflakeAuth;
 #[serde(deny_unknown_fields)]
 pub struct SnowflakeSinkConfig {
     /// Snowflake account identifier (e.g. `"xy12345.us-east-1"`).
+    #[schemars(extend("x-faucet-destination" = "connection"))]
     pub account: String,
     /// Warehouse to use for the session.
     #[schemars(extend("x-faucet-format" = "name"))]
     pub warehouse: String,
     /// Database name.
-    #[schemars(extend("x-faucet-format" = "name"))]
+    #[schemars(extend("x-faucet-format" = "name", "x-faucet-destination" = "object"))]
     pub database: String,
     /// Schema name.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub schema: String,
     /// Target table name.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub table: String,
     /// Optional role to assume for the session; without it Snowflake uses the
     /// user's default role.
@@ -253,6 +256,22 @@ impl std::fmt::Debug for SnowflakeStageConfig {
 
 fn default_batch_size() -> usize {
     DEFAULT_BATCH_SIZE
+}
+
+/// `MATCH_BY_COLUMN_NAME` values Snowflake defines; the option is interpolated
+/// into the COPY statement, so anything else is refused. Case-insensitive input
+/// is normalised to the upper-case spelling. Pure.
+pub(crate) fn normalize_match_by_column_name(
+    value: &str,
+) -> Result<String, faucet_core::FaucetError> {
+    let upper = value.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "CASE_SENSITIVE" | "CASE_INSENSITIVE" | "NONE" => Ok(upper),
+        _ => Err(faucet_core::FaucetError::Config(format!(
+            "snowflake bulk_load: `match_by_column_name` must be CASE_SENSITIVE, \
+             CASE_INSENSITIVE or NONE (got {value:?})"
+        ))),
+    }
 }
 
 fn default_match_by_column_name() -> String {
@@ -534,5 +553,19 @@ mod tests {
         assert_eq!(c.batch_atomicity(), faucet_core::BatchAtomicity::BestEffort);
         let c: SnowflakeSinkConfig = serde_json::from_value(serde_json::json!({"account": "xy12345", "warehouse": "W", "database": "D", "schema": "S", "table": "events", "auth": {"type": "oauth", "config": {"token": "tok"}}, "batch_size": 0})).unwrap();
         assert_eq!(c.batch_atomicity(), faucet_core::BatchAtomicity::Atomic);
+    }
+
+    #[test]
+    fn match_by_column_name_is_a_validated_value() {
+        for (input, want) in [
+            ("case_sensitive", "CASE_SENSITIVE"),
+            (" Case_Insensitive ", "CASE_INSENSITIVE"),
+            ("NONE", "NONE"),
+        ] {
+            assert_eq!(normalize_match_by_column_name(input).unwrap(), want);
+        }
+        for bad in ["", "CASE_SENSITIVE; DROP TABLE t", "yes"] {
+            assert!(normalize_match_by_column_name(bad).is_err(), "{bad:?}");
+        }
     }
 }

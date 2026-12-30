@@ -266,6 +266,23 @@ The sink re-chunks each incoming `StreamPage` to keep individual `POST /_bulk` c
 
 `batch_size` is purely a chunk-size knob — per-item error inspection of the `_bulk` response is unchanged.
 
+## Bulk acknowledgements
+
+Every `_bulk` entry needs its own `{ <action>: { status, .. } }` item in the
+response. `errors: false` without an item list (or with a shorter or malformed
+one) is not treated as success: the unanswered rows are reported failed with an
+unknown outcome and the response shape (never its body) is logged.
+
+## Overwrite details
+
+The swap carries over the alias options of the alias it replaces (`filter`,
+`index_routing`, `search_routing`, `routing`, `is_write_index`). When the alias
+points at several previous indices whose options differ the overwrite is refused
+before staging. Mappings and settings of the previous index are read before
+staging: only a `404` means there is nothing to inherit, any other failure stops
+the overwrite. Scoped cleanup on a field below a `nested` object queries it
+through a `nested` query per ancestor, so the parent documents are selected.
+
 ## Write modes (upsert / delete)
 
 Elasticsearch is schemaless and `_id`-addressable, so the sink supports append, upsert and delete by `_id`, plus `overwrite` through an alias swap (`Sink::supported_write_modes()` returns `[Append, Upsert, Delete, Overwrite]`; see [Overwrite](#overwrite-full-refresh)). The `_bulk` `index` action is an idempotent overwrite by `_id`, so an **upsert is just an `index` keyed on a stable `_id`**, and a **delete is a `delete` action by `_id`**.

@@ -38,6 +38,12 @@ pub struct ScanBookmark {
     /// Segment index → cursor.
     #[serde(default)]
     pub segments: BTreeMap<u32, SegmentCursor>,
+    /// Fingerprint of the request the cursors belong to (`request_fingerprint`).
+    /// A cursor only means something for the request that produced it: after the
+    /// filter, index, key condition, projection or direction changes, resuming
+    /// at it would skip rows. Absent on a bookmark written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
 }
 
 impl ScanBookmark {
@@ -50,6 +56,35 @@ impl ScanBookmark {
     /// Serialize.
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// [`for_total`](Self::for_total) that also requires the cursors to belong to
+    /// the same request. A different request, or a bookmark with cursors but no
+    /// fingerprint (written before it existed), restarts the scan: it re-reads
+    /// everything, which at-least-once delivery tolerates, instead of skipping
+    /// rows the changed request would have returned.
+    pub fn for_request(&self, total: u32, fingerprint: &str) -> BTreeMap<u32, SegmentCursor> {
+        if self.segments.is_empty() {
+            return BTreeMap::new();
+        }
+        match self.request.as_deref() {
+            Some(f) if f == fingerprint => self.for_total(total),
+            Some(_) => {
+                tracing::warn!(
+                    "dynamodb: scan bookmark was taken with a different request (filter, index, \
+                     key condition, projection, direction or consistency changed); \
+                     restarting the scan"
+                );
+                BTreeMap::new()
+            }
+            None => {
+                tracing::warn!(
+                    "dynamodb: scan bookmark carries no request fingerprint (written by an \
+                     earlier release); restarting the scan once"
+                );
+                BTreeMap::new()
+            }
+        }
     }
 
     /// The cursors to resume with for a scan of `total` segments. Cursors from
@@ -69,6 +104,33 @@ impl ScanBookmark {
             BTreeMap::new()
         }
     }
+}
+
+/// A stable FNV-1a fingerprint of the request-defining fields of a scan or
+/// query: mode, table, index, key condition, filter, projection, expression
+/// names and values, direction and consistency. Not included: `page_limit`,
+/// `max_concurrency`, `batch_size` (they do not change which rows are read)
+/// and the segment count (its own bookmark field). Pure.
+pub fn request_fingerprint(config: &crate::config::DynamoDbSourceConfig) -> String {
+    let canonical = serde_json::json!([
+        config.mode.as_str(),
+        config.table_name,
+        config.index_name,
+        config.key_condition_expression,
+        config.filter_expression,
+        config.projection,
+        config.expression_attribute_names,
+        config.expression_attribute_values,
+        config.scan_index_forward,
+        config.consistent_read,
+    ])
+    .to_string();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// Streams bookmark.
@@ -201,6 +263,7 @@ mod tests {
     #[test]
     fn scan_bookmark_round_trips() {
         let mut b = ScanBookmark {
+            request: None,
             total_segments: 2,
             ..Default::default()
         };
@@ -300,5 +363,64 @@ mod tests {
         }
         assert_eq!(state_key(ReadMode::Streams, "t"), "dynamodb-streams:t");
         assert_eq!(state_key(ReadMode::Query, "t"), "dynamodb:t");
+    }
+
+    #[test]
+    fn the_request_fingerprint_is_stable_and_sensitive_to_the_request() {
+        use crate::config::DynamoDbSourceConfig;
+        let base = DynamoDbSourceConfig::new("t");
+        let f = request_fingerprint(&base);
+        assert_eq!(f, request_fingerprint(&DynamoDbSourceConfig::new("t")));
+        let changed = |edit: &dyn Fn(&mut DynamoDbSourceConfig)| {
+            let mut c = DynamoDbSourceConfig::new("t");
+            edit(&mut c);
+            request_fingerprint(&c)
+        };
+        for fp in [
+            changed(&|c| c.filter_expression = Some("a > :v".into())),
+            changed(&|c| c.index_name = Some("gsi".into())),
+            changed(&|c| c.key_condition_expression = Some("pk = :p".into())),
+            changed(&|c| c.projection = Some("a".into())),
+            changed(&|c| {
+                c.expression_attribute_values.insert(":v".into(), json!(1));
+            }),
+            changed(&|c| {
+                c.expression_attribute_names.insert("#n".into(), "n".into());
+            }),
+            changed(&|c| c.scan_index_forward = !c.scan_index_forward),
+            changed(&|c| c.consistent_read = !c.consistent_read),
+            changed(&|c| c.table_name = "u".into()),
+        ] {
+            assert_ne!(fp, f);
+        }
+        // Not part of the request.
+        assert_eq!(changed(&|c| c.page_limit = Some(5)), f);
+        assert_eq!(changed(&|c| c.max_concurrency = 3), f);
+        assert_eq!(changed(&|c| c.batch_size = 7), f);
+    }
+
+    #[test]
+    fn cursors_resume_only_for_the_request_that_wrote_them() {
+        let mut b = ScanBookmark {
+            total_segments: 2,
+            request: Some("abc".into()),
+            ..Default::default()
+        };
+        b.segments.insert(0, SegmentCursor::Done);
+        b.segments
+            .insert(1, SegmentCursor::After(json!({"pk": {"S": "x"}})));
+        assert_eq!(b.for_request(2, "abc").len(), 2);
+        assert!(b.for_request(2, "other").is_empty(), "request changed");
+        assert!(b.for_request(4, "abc").is_empty(), "segment count changed");
+        b.request = None;
+        assert!(
+            b.for_request(2, "abc").is_empty(),
+            "a legacy bookmark restarts once"
+        );
+        assert!(ScanBookmark::default().for_request(2, "abc").is_empty());
+        // The fingerprint survives a round trip and is absent when unset.
+        b.request = Some("abc".into());
+        assert_eq!(ScanBookmark::from_value(&b.to_value()), b);
+        assert!(ScanBookmark::default().to_value().get("request").is_none());
     }
 }

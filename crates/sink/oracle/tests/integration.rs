@@ -916,3 +916,33 @@ async fn oracle_per_row_failures_skips_and_json_strings() {
         common::query_strings(&conn, "SELECT JSON_SERIALIZE(J) FROM JDOCS ORDER BY ID").await;
     assert_eq!(rows, vec![Some("\"42\"".into()), Some("{\"a\":1}".into())]);
 }
+
+/// R321: the watermark key is qualified by destination; a legacy row under the
+/// bare scope is adopted, refused or ignored per `plan_adoption`.
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_legacy_watermark_is_adopted_refused_or_ignored() {
+    let Some((_container, conn)) = common::start_oracle().await else {
+        return;
+    };
+    common::exec(&conn, &["CREATE TABLE LW (ID NUMBER, V VARCHAR2(20))"]).await;
+    let sink = OracleSink::new(OracleSinkConfig::new(conn.clone(), "LW"))
+        .await
+        .expect("sink");
+    // Creates the watermark table.
+    sink.last_committed_token("warm").await.expect("warm");
+    faucet_conformance::assert_legacy_watermark_adoption(&sink, |scope, token| {
+        let conn = conn.clone();
+        async move {
+            let insert = format!(
+                "INSERT INTO \"{}\" (\"{}\", \"{}\", \"updated_at\") VALUES ('{}', '{}', SYSTIMESTAMP)",
+                faucet_core::idempotency::COMMIT_TOKEN_TABLE,
+                faucet_core::idempotency::COMMIT_TOKEN_SCOPE_COL,
+                faucet_core::idempotency::COMMIT_TOKEN_TOKEN_COL,
+                scope.replace('\'', "''"),
+                token.replace('\'', "''"),
+            );
+            common::exec(&conn, &[insert.as_str()]).await;
+        }
+    })
+    .await;
+}

@@ -7,7 +7,8 @@
     "queue_url": {
       "description": "SQS queue URL (e.g. `https://sqs.us-east-1.amazonaws.com/1234/my-q`).",
       "type": "string",
-      "x-faucet-resource": "url"
+      "x-faucet-resource": "url",
+      "x-faucet-destination": "object"
     },
     "region": {
       "description": "AWS region. `None` uses the SDK default chain.",

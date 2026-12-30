@@ -152,6 +152,52 @@ fn settle(e: FaucetError) -> FaucetError {
     }
 }
 
+/// Completeness evidence for a paged `getQueryResults` read: a `pageToken` seen
+/// before is a cycle (it would duplicate rows or never end), and when the
+/// result ends the rows received must equal the `totalRows` the service
+/// reported (an absent or unparseable total is not checked). Pure.
+#[derive(Debug, Default)]
+pub(crate) struct PageGuard {
+    seen: std::collections::HashSet<String>,
+    rows: u64,
+    total: Option<u64>,
+}
+
+impl PageGuard {
+    /// A response arrived with `rows` rows and the service's `totalRows` text.
+    pub(crate) fn page(&mut self, rows: usize, total_rows: Option<&str>) {
+        self.rows += rows as u64;
+        if let Some(t) = total_rows.and_then(|t| t.trim().parse::<u64>().ok()) {
+            self.total = Some(t);
+        }
+    }
+
+    /// The next `pageToken` (if any). A repeated one fails the read; the end
+    /// of the result reconciles the row count.
+    pub(crate) fn next(&mut self, token: Option<&str>) -> Result<(), FaucetError> {
+        match token {
+            Some(t) => {
+                if !self.seen.insert(t.to_string()) {
+                    return Err(FaucetError::Source(
+                        "BigQuery: the service repeated a result pageToken; reading on would \
+                         duplicate rows or never end"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }
+            None => match self.total {
+                Some(t) if t != self.rows => Err(FaucetError::Source(format!(
+                    "BigQuery: the query returned {} of {t} row(s) (totalRows); the result is \
+                     incomplete",
+                    self.rows
+                ))),
+                _ => Ok(()),
+            },
+        }
+    }
+}
+
 impl BigQuerySource {
     /// The effective call context (#880), for the Storage Read path.
     #[cfg(feature = "arrow")]
@@ -897,7 +943,12 @@ impl faucet_core::Source for BigQuerySource {
 
         let fields = schema_fields(&initial)?;
         let mut all_rows: Vec<Value> = rows_from_response(&initial, &fields);
+        let mut guard = PageGuard::default();
+        guard.page(all_rows.len(), initial.total_rows.as_deref());
         let mut page_token = initial.page_token.clone();
+        if let Some(t) = page_token.as_deref() {
+            guard.next(Some(t))?;
+        }
         let mut job_complete = initial.job_complete.unwrap_or(false);
         let (job_id, job_location) = job_reference(&initial)?;
         let mut fields = fields;
@@ -942,14 +993,19 @@ impl faucet_core::Source for BigQuerySource {
                 fields = unique_fields(f.clone())?;
             }
 
-            for row in resp.rows.unwrap_or_default() {
+            let page_rows = resp.rows.unwrap_or_default();
+            guard.page(page_rows.len(), resp.total_rows.as_deref());
+            for row in page_rows {
                 all_rows.push(row_to_json(&row, &fields));
             }
             page_token = resp.page_token;
+            guard.next(page_token.as_deref())?;
             if page_token.is_none() {
                 break;
             }
         }
+
+        guard.next(None)?;
 
         tracing::info!(
             rows = all_rows.len(),
@@ -1021,7 +1077,10 @@ impl faucet_core::Source for BigQuerySource {
             };
             let chunk = if batch_size == 0 { usize::MAX } else { batch_size };
 
-            for row in rows_from_response_owned(&initial, &fields) {
+            let mut guard = PageGuard::default();
+            let initial_rows = rows_from_response_owned(&initial, &fields);
+            guard.page(initial_rows.len(), initial.total_rows.as_deref());
+            for row in initial_rows {
                 buffer.push(row);
                 if buffer.len() >= chunk {
                     let page = std::mem::replace(&mut buffer, Vec::with_capacity(chunk));
@@ -1031,6 +1090,9 @@ impl faucet_core::Source for BigQuerySource {
 
             let mut job_complete = initial.job_complete.unwrap_or(false);
             let mut page_token = initial.page_token.clone();
+            if let Some(t) = page_token.as_deref() {
+                guard.next(Some(t))?;
+            }
 
             // If the first response was incomplete, we have to know the job id
             // to keep polling. If it was complete but had no further token,
@@ -1071,7 +1133,9 @@ impl faucet_core::Source for BigQuerySource {
                     fields = unique_fields(f.clone())?;
                 }
 
-                for row in resp.rows.unwrap_or_default() {
+                let page_rows = resp.rows.unwrap_or_default();
+                guard.page(page_rows.len(), resp.total_rows.as_deref());
+                for row in page_rows {
                     buffer.push(row_to_json(&row, &fields));
                     if buffer.len() >= chunk {
                         let page = std::mem::replace(&mut buffer, Vec::with_capacity(chunk));
@@ -1079,10 +1143,12 @@ impl faucet_core::Source for BigQuerySource {
                     }
                 }
                 page_token = resp.page_token;
+                guard.next(page_token.as_deref())?;
                 if page_token.is_none() {
                     break;
                 }
             }
+            guard.next(None)?;
 
             if !buffer.is_empty() {
                 yield StreamPage { records: buffer, bookmark: None };
@@ -1537,5 +1603,30 @@ mod tests {
         .await
         .expect("the source builds without a network round trip");
         assert_eq!(src.config.project_id, "p");
+    }
+
+    /// R495 sibling: a repeated pageToken is a cycle; the end of the result is
+    /// reconciled with `totalRows`.
+    #[test]
+    fn the_page_guard_refuses_cycles_and_short_results() {
+        let mut g = PageGuard::default();
+        g.page(2, Some("4"));
+        g.next(Some("a")).unwrap();
+        g.page(2, Some("4"));
+        assert!(
+            g.next(Some("a"))
+                .unwrap_err()
+                .to_string()
+                .contains("repeated")
+        );
+        let mut g = PageGuard::default();
+        g.page(2, Some("4"));
+        g.next(None).unwrap_err();
+        let mut g = PageGuard::default();
+        g.page(4, Some("4"));
+        g.next(None).unwrap();
+        let mut g = PageGuard::default();
+        g.page(3, None);
+        g.next(None).unwrap();
     }
 }

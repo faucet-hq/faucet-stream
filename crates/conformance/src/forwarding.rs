@@ -143,6 +143,8 @@ pub const SINK_HOOKS: &[&str] = &[
     "rollback_run",
     "forget_run",
     "rewind_commit_token",
+    "legacy_committed_token",
+    "adopt_legacy_token",
     "readback_source",
     "abort_overwrite",
     "complete_run",
@@ -433,6 +435,14 @@ impl Sink for HookSink {
         self.hit("rewind_commit_token");
         Ok(())
     }
+    async fn legacy_committed_token(&self, _scope: &str) -> Result<Option<String>, FaucetError> {
+        self.hit("legacy_committed_token");
+        Ok(None)
+    }
+    async fn adopt_legacy_token(&self, _scope: &str, _legacy: &str) -> Result<(), FaucetError> {
+        self.hit("adopt_legacy_token");
+        Ok(())
+    }
     fn readback_source(&self) -> Option<(String, Value)> {
         self.hit("readback_source");
         Some(("hook".into(), json!({})))
@@ -598,6 +608,8 @@ pub async fn assert_sink_forwards_every_hook(sink: &dyn Sink, probe: &HookSink, 
         .await;
     let _ = sink.forget_run("run").await;
     let _ = sink.rewind_commit_token("scope", None).await;
+    let _ = sink.legacy_committed_token("scope").await;
+    let _ = sink.adopt_legacy_token("scope", "token").await;
     answer(
         &mut wrong,
         "readback_source",

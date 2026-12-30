@@ -602,7 +602,7 @@ impl SourceDriver for WebsocketDriver {
     }
 
     fn dataset_uri(&self) -> String {
-        faucet_core::redact_uri_credentials(&self.config.url)
+        faucet_core::redact_uri_credentials_identity(&self.config.url)
     }
 
     async fn check(

@@ -38,6 +38,11 @@ mod staged_exec;
 
 pub use config::ClickHouseSinkConfig;
 pub use sink::ClickHouseSink;
+/// The typed staged-load statement builder, public so an integration test can
+/// exercise it without a live warehouse and bucket.
+#[cfg(feature = "staging")]
+#[doc(hidden)]
+pub use staged::clickhouse_stage_insert_sql_typed;
 
 // Re-export the shared connection type so users configure the sink without
 // depending on `faucet-common-clickhouse` directly.

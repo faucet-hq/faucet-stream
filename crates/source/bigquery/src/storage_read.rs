@@ -78,6 +78,25 @@ fn check_row_count(sent: i64, decoded: usize) -> Result<(), FaucetError> {
     Ok(())
 }
 
+/// Refuse a message whose own row count contradicts its payload: a negative
+/// count, or rows claimed with no Arrow record batch to carry them (they would
+/// be skipped silently while the offset advanced over them). Pure.
+fn check_message(msg: &ReadRowsResponse) -> Result<(), FaucetError> {
+    if msg.row_count < 0 {
+        return Err(FaucetError::Source(format!(
+            "BigQuery Storage Read: a message reports a negative row count ({})",
+            msg.row_count
+        )));
+    }
+    if msg.row_count > 0 && !matches!(msg.rows, Some(Rows::ArrowRecordBatch(_))) {
+        return Err(FaucetError::Source(format!(
+            "BigQuery Storage Read: a message of {} row(s) carries no Arrow record batch",
+            msg.row_count
+        )));
+    }
+    Ok(())
+}
+
 /// The Arrow IPC end-of-stream marker (continuation token, zero length).
 const IPC_EOS: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
 
@@ -132,7 +151,9 @@ async fn build_environment(auth: &BigQueryCredentials) -> Result<Environment, Fa
             .await
             .map_err(|e| FaucetError::Auth(format!("BigQuery Storage Read ADC auth: {e}")))?,
         BigQueryCredentials::ServiceAccountKeyPath { path } => {
-            let cf = CredentialsFile::new_from_file(path.clone())
+            // Read once, checked on the text the client is built from.
+            let key = faucet_common_bigquery::read_key_file(path)?;
+            let cf = CredentialsFile::new_from_str(&key)
                 .await
                 .map_err(|e| FaucetError::Auth(format!("BigQuery Storage Read key file: {e}")))?;
             DefaultTokenSourceProvider::new_with_credentials(cfg, Box::new(cf))
@@ -256,6 +277,9 @@ where
                 match call(&calls, "read_rows", messages.next(), "ReadRows message").await? {
                     None => break 'open,
                     Some(Ok(msg)) => {
+                        // The message is validated before the offset moves, so a
+                        // resume never starts after rows that were not decoded.
+                        check_message(&msg)?;
                         if msg.row_count > 0 {
                             offset += msg.row_count;
                             failures = 0;
@@ -551,8 +575,37 @@ mod tests {
     fn msg(rows: i64) -> ReadRowsResponse {
         ReadRowsResponse {
             row_count: rows,
+            rows: (rows > 0).then(|| Rows::ArrowRecordBatch(Default::default())),
             ..Default::default()
         }
+    }
+
+    /// R495: rows claimed with no record batch, or a negative count, are an
+    /// error before the resume offset can move over them.
+    #[test]
+    fn a_message_whose_count_contradicts_its_payload_is_refused() {
+        super::check_message(&msg(3)).unwrap();
+        super::check_message(&msg(0)).unwrap();
+        let no_batch = ReadRowsResponse {
+            row_count: 2,
+            ..Default::default()
+        };
+        assert!(
+            super::check_message(&no_batch)
+                .unwrap_err()
+                .to_string()
+                .contains("no Arrow record batch")
+        );
+        let negative = ReadRowsResponse {
+            row_count: -1,
+            ..Default::default()
+        };
+        assert!(
+            super::check_message(&negative)
+                .unwrap_err()
+                .to_string()
+                .contains("negative")
+        );
     }
 
     /// An `open` that serves `script[n]` for the n-th call and records the

@@ -75,6 +75,19 @@ pub struct SingerSourceConfig {
     #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub idle_timeout_secs: Option<u64>,
 
+    /// How long the tap may take to exit on its own after closing its stdout,
+    /// in seconds (default 60). A tap doing normal cleanup is never signalled
+    /// before this; one that hangs past it is terminated and the run fails.
+    #[serde(default = "default_exit_timeout_secs")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
+    pub exit_timeout_secs: u64,
+
+    /// Largest catalog `--discover` may print, in bytes (default 64 MiB). A tap
+    /// that prints more is killed and discovery fails instead of buffering
+    /// without limit.
+    #[serde(default = "default_discovery_max_bytes")]
+    pub discovery_max_bytes: usize,
+
     /// Longest tap output line accepted, in bytes (default 64 MiB). A longer
     /// line — a huge RECORD, or binary output with no newline — fails the run
     /// instead of exhausting memory.
@@ -103,6 +116,14 @@ fn default_idle_timeout_secs() -> Option<u64> {
     Some(3600)
 }
 
+fn default_exit_timeout_secs() -> u64 {
+    60
+}
+
+fn default_discovery_max_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
 fn default_max_line_bytes() -> usize {
     faucet_common_singer::DEFAULT_MAX_LINE_BYTES
 }
@@ -120,6 +141,8 @@ impl SingerSourceConfig {
             state_key: None,
             flush_on_state: true,
             idle_timeout_secs: default_idle_timeout_secs(),
+            exit_timeout_secs: default_exit_timeout_secs(),
+            discovery_max_bytes: default_discovery_max_bytes(),
             max_line_bytes: default_max_line_bytes(),
             on_malformed: MalformedPolicy::Skip,
             inherit_env: InheritEnv::default(),

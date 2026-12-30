@@ -52,6 +52,70 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+/// Whether a failed write may have taken effect. `Unknown` is the default
+/// when unsure: a connector that restores or re-sends on `NotApplied` only is
+/// never wrong in the dangerous direction (a duplicate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeFate {
+    /// The backend definitively refused the request: nothing was applied.
+    NotApplied,
+    /// The request may have been applied (lost answer, timeout, cancel after
+    /// send, server error, anything unclassified).
+    Unknown,
+}
+
+/// The [`OutcomeFate`] of an HTTP-shaped failure: a 4xx other than 408/429 and
+/// a configuration error are definitive refusals; everything else (5xx,
+/// 408/429, transport errors, timeouts, cancellation) is `Unknown`. Pure.
+pub fn fate_of_http(e: &crate::FaucetError) -> OutcomeFate {
+    match e {
+        crate::FaucetError::HttpStatus { status, .. }
+            if (400..500).contains(status) && !matches!(status, 408 | 429) =>
+        {
+            OutcomeFate::NotApplied
+        }
+        crate::FaucetError::Config(_) => OutcomeFate::NotApplied,
+        _ => OutcomeFate::Unknown,
+    }
+}
+
+/// Runs a cleanup closure when dropped unless [`disarm`](Self::disarm)ed: the
+/// generic form of "cancel the remote statement if this future is dropped while
+/// waiting for it" (a cancelled run drops the stream, so no `await` after the
+/// wait ever runs). The closure must not block: spawn the work on the runtime
+/// (it does nothing outside one).
+pub struct AbandonGuard {
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl AbandonGuard {
+    /// Arm a guard running `cleanup` on drop.
+    pub fn new(cleanup: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            cleanup: Some(Box::new(cleanup)),
+        }
+    }
+
+    /// The remote work finished or was cancelled explicitly: do nothing on drop.
+    pub fn disarm(&mut self) {
+        self.cleanup = None;
+    }
+}
+
+impl Drop for AbandonGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.cleanup.take() {
+            f();
+        }
+    }
+}
+
+/// Count a write whose outcome is unknown
+/// (`faucet_sink_unknown_outcome_total{connector}`).
+pub fn record_unknown_outcome(connector: &'static str) {
+    metrics::counter!("faucet_sink_unknown_outcome_total", "connector" => connector).increment(1);
+}
+
 /// The attempt timeout a call gets when neither the connector nor the caller
 /// set one. Long enough for any single request a healthy backend answers;
 /// short enough that a hung connection cannot stall a run for good.
@@ -250,6 +314,27 @@ impl CallContext {
     /// Whether the cancel token has fired.
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+    }
+
+    /// Fail with [`FaucetError::Cancelled`] / [`FaucetError::Timeout`] when the
+    /// run was cancelled or its deadline passed, before starting an operation
+    /// with side effects (spawning a child process, opening a transaction)
+    /// that [`call`](Self::call) would otherwise have refused.
+    pub fn ensure_live(&self, op: &str) -> Result<(), FaucetError> {
+        if self.is_cancelled() {
+            return Err(FaucetError::Cancelled {
+                operation: op.to_string(),
+            });
+        }
+        if let Some(deadline) = self.inner.deadline
+            && Instant::now() >= deadline
+        {
+            return Err(FaucetError::Timeout {
+                operation: op.to_string(),
+                after: Duration::ZERO,
+            });
+        }
+        Ok(())
     }
 
     /// The round-trip recorder, when one is set.
@@ -1350,5 +1435,54 @@ mod tests {
         assert!(!same(&slot.get(), &slot.get()), "nothing installed yet");
         slot.install(CallContext::new().with_recorder(rec()));
         assert!(same(&slot.get(), &slot.get()));
+    }
+
+    #[test]
+    fn http_failures_have_a_fate() {
+        use crate::FaucetError;
+        let status = |s| FaucetError::HttpStatus {
+            status: s,
+            url: String::new(),
+            body: String::new(),
+        };
+        assert_eq!(fate_of_http(&status(400)), OutcomeFate::NotApplied);
+        assert_eq!(fate_of_http(&status(404)), OutcomeFate::NotApplied);
+        for unknown in [408, 429, 500, 503] {
+            assert_eq!(
+                fate_of_http(&status(unknown)),
+                OutcomeFate::Unknown,
+                "{unknown}"
+            );
+        }
+        assert_eq!(
+            fate_of_http(&FaucetError::Config("x".into())),
+            OutcomeFate::NotApplied
+        );
+        assert_eq!(
+            fate_of_http(&FaucetError::Sink("lost".into())),
+            OutcomeFate::Unknown
+        );
+    }
+
+    #[test]
+    fn an_abandon_guard_runs_unless_disarmed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        drop(AbandonGuard::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let h = hits.clone();
+        let mut g = AbandonGuard::new(move || {
+            h.fetch_add(1, Ordering::SeqCst);
+        });
+        g.disarm();
+        drop(g);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a disarmed guard does nothing"
+        );
     }
 }

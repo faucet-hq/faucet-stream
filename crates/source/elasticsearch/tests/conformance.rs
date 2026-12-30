@@ -70,7 +70,11 @@ impl Respond for PagedResponder {
             json!({
                 "_scroll_id": format!("scroll-{}", idx + 1),
                 "hits": {
-                    "total": {"value": hits.len(), "relation": "eq"},
+                    // The search's total covers the whole result, not this page.
+                    "total": {
+                        "value": self.inner.pages * self.inner.page_size,
+                        "relation": "eq"
+                    },
                     "hits": hits,
                 }
             })

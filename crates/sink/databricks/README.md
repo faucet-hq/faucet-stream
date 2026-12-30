@@ -264,3 +264,34 @@ When the run's source declares its column types (a SQL query source, #955 — se
 ## Caller configs under `faucet serve`
 
 The `staging` upload authenticates with `staging.credentials` (default: the store's default chain, i.e. the server's own identity). A config submitted to `faucet serve` by a caller may use the server's identity only when the server runs with `--allow-host-credentials` (never for a tenant), so a caller names `access_key` (`s3://`), `service_account_json_file` / `service_account_json_inline` (`gs://`), or `account_key` / `sas_token` (`az://`). A `/Volumes/...` location uploads with the sink's own credentials and takes no `staging.credentials`. The same check runs when the upload store is built.
+
+## Keyed pages with weakly equal keys (exactly-once)
+
+A keyed page whose keys may be equal to the warehouse (`7` and `"7"`, `true` and
+`"true"`, a timestamp in two spellings) is applied as ordered runs, one
+statement each, with the commit token on the last run only; the statement API
+has no multi-statement transaction. A crash after run *k* leaves a partial page
+without its token, and the replay re-applies every run in order. Each run is a
+keyed `MERGE` (upserts set only the columns they carry, deletes remove the row),
+so repeating a prefix does not change the result: the replay converges to the
+state of one uninterrupted application (checked by the
+`replaying_a_partially_applied_page_converges` test). Readers may see the
+partial page until the replay finishes.
+
+## `staging.copy_options` and `force`
+
+`staging.copy_options` is appended to the append path's `COPY INTO`. A `force`
+entry other than `'false'` is refused at load: a staged file name is unique per
+page and `COPY INTO` skips a file it already loaded, which is what makes a
+re-sent (ambiguous) statement safe; `force` disables that and could load a page
+twice. The check is a tolerant scan, so unparseable text without a `force` key is
+passed through unchanged (the word `force =` inside another option's string value
+is refused as a false positive).
+
+## Exactly-once watermark key
+
+Under `delivery: exactly_once` the sink stores its commit token under the pipeline scope **qualified by the destination**: the sink's `dataset_uri()` text, with credentials redacted (so rotating a password changes nothing). Two destinations that share a pipeline scope therefore never share a watermark.
+
+- **Changing the destination text starts a new key.** Editing the host, database, schema or table spelling in the sink config makes the next run look under a new key. With no earlier row it resumes from the state store's position; a page the sink had committed but the state store had not yet recorded can then be written once more (a duplicate, never a skipped page).
+- **A watermark from an earlier release** (stored under the bare scope) is read once on resume and is never deleted. At or below the state store's position it is ignored. Exactly one page ahead of it (the crash window), it is copied into the qualified key when the sink destination is static, and refused when the destination contains run-time tokens or `params:`. More than one page ahead it is refused whatever the destination, with a message naming both positions: restore the state store, or remove the legacy token row. A run is never resumed silently past pages this sink did not write.
+- `faucet state reset --rewind-token` and run rollback clear the legacy row together with the qualified one.

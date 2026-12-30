@@ -1598,9 +1598,17 @@ fn resolve_document(text: &str, path: &Path, inputs: &RunInputs) -> CliResult<Pi
 
     let cfg = if rendered.contains("$${") {
         crate::interpolate::unescape_document(&mut value);
-        serde_path_to_error::deserialize(value).map_err(|error| {
-            resolved_error(field_error(error.path(), &error.inner().to_string()))
-        })?
+        if ext.as_deref() == Some("json") {
+            serde_path_to_error::deserialize(value).map_err(|error| {
+                resolved_error(field_error(error.path(), &error.inner().to_string()))
+            })?
+        } else {
+            // Deserialize from text, as without an escape: a `Value` would
+            // refuse the scalar spellings (`name: 42`) the text accepts, so an
+            // unrelated `$${` elsewhere in the file would reject valid input.
+            let text = crate::yaml::to_string(&value).map_err(|e| resolved_error(e.to_string()))?;
+            crate::yaml::from_str(&text).map_err(|e| resolved_error(e.without_location()))?
+        }
     } else {
         cfg
     };
@@ -1951,6 +1959,21 @@ mod tests {
     }
 
     #[test]
+    fn a_json_config_with_an_escape_loads_with_the_escape_kept() {
+        let cfg = PipelineConfig::from_text_with(
+            r#"{"version":1,"name":"j","pipeline":{"source":{"type":"rest","config":{"base_url":"https://x/$${y}"}},"sink":{"type":"stdout","config":{}}}}"#,
+            Path::new("fixture.json"),
+            &RunInputs::default(),
+        )
+        .unwrap();
+        assert_eq!(cfg.name.as_deref(), Some("j"));
+        assert_eq!(
+            cfg.pipeline.source.unwrap().config["base_url"],
+            "https://x/$${y}"
+        );
+    }
+
+    #[test]
     fn resolved_yaml_preserves_scalar_string_and_escape_semantics() {
         let path = Path::new("fixture.yaml");
         let inputs = RunInputs::default();
@@ -1961,6 +1984,21 @@ mod tests {
             PipelineConfig::from_text_with("name: '$${literal}'\npipeline: {}\n", path, &inputs)
                 .unwrap();
         assert_eq!(cfg.name.as_deref(), Some("${literal}"));
+        // A scalar spelling and an escape in one document: the escape must not
+        // change how the rest is read.
+        let cfg = PipelineConfig::from_text_with(
+            "name: 42\npipeline:\n  source: { type: rest, config: { base_url: 'https://x/$${y}' } }\n  sink: { type: stdout, config: {} }\n",
+            path,
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(cfg.name.as_deref(), Some("42"));
+        // A connector's `config` is a deferred section: its escape is resolved
+        // by the runtime pass, so the loader leaves `$${` as written.
+        assert_eq!(
+            cfg.pipeline.source.unwrap().config["base_url"],
+            "https://x/$${y}"
+        );
     }
 
     #[test]

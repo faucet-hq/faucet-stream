@@ -745,6 +745,9 @@ fn coerce_partition_value(raw: &str, dt: &DataType) -> Value {
         return Value::Null;
     }
     if raw == HIVE_MARKER {
+        // Under the Delta protocol null is the empty string; this text is an
+        // ordinary value (R433). It stays literal for every type, and a column
+        // that cannot hold it fails the read rather than becoming null.
         return Value::String(raw.to_string());
     }
     match dt {
@@ -1148,7 +1151,13 @@ mod tests {
             json!("nan-ish")
         );
         assert_eq!(coerce_partition_value("", &DataType::Utf8), Value::Null);
-        for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        for data_type in [
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Int32,
+            DataType::Date32,
+        ] {
             assert_eq!(
                 coerce_partition_value(HIVE_MARKER, &data_type),
                 json!(HIVE_MARKER)

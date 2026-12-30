@@ -292,6 +292,15 @@ pub async fn replace_connection(
     replace_connection_within(cfg, conn, &faucet_core::CallContext::new()).await
 }
 
+/// A freshly connected client, bounded by [`RECONNECT_TIMEOUT`], for callers
+/// that swap it into a pooled connection themselves.
+pub(crate) async fn fresh_client(
+    cfg: &MssqlConnectionConfig,
+    ctx: &faucet_core::CallContext,
+) -> Result<MssqlClient, FaucetError> {
+    reconnect(cfg, &reconnect_context(ctx)).await
+}
+
 /// How long reconnecting a desynced connection may take.
 pub const RECONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 

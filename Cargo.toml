@@ -374,6 +374,7 @@ azure_security_keyvault_secrets = "1"
 azure_identity = "1"
 azure_core = "1"
 tokio-util = { version = "0.7", features = ["io"] }
+unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
 
 mongodb = "3.9"
 mysql_async = { version = "0.37", default-features = false, features = ["binlog", "default-rustls-ring"] }
