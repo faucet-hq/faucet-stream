@@ -71,7 +71,8 @@ pub async fn clear_snapshot_keys(
     base_id: &str,
     epoch: u64,
 ) {
-    let epoch_key = faucet_core::StateKey::invocation(pipeline, format!("{base_id}::{epoch}"));
+    let epoch_key =
+        faucet_core::StateKey::invocation(pipeline, base_id).with_shard(epoch.to_string());
     let mut keys = vec![epoch_key.render()];
     if store.supports_list() {
         match store.list(&epoch_key.children_prefix()).await {

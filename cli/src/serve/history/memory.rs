@@ -525,6 +525,13 @@ impl RunHistory for MemoryHistory {
         Ok(DeleteOutcome::Deleted)
     }
 
+    /// A claim with no run record behind it (a trigger's original-key marker)
+    /// is given back the same way a stored one is.
+    async fn release_idempotency(&self, run_id: &str) -> Result<(), HistoryError> {
+        self.idem.retain(|_, e| e.run_id != run_id);
+        Ok(())
+    }
+
     async fn purge_expired(&self, retain_for: Duration) -> Result<usize, HistoryError> {
         let now = Utc::now();
         let before = self.runs.len();
@@ -2990,6 +2997,23 @@ mod tests {
         assert_eq!(
             h.claim_idempotency("k", "fp2", "run3", w).await.unwrap(),
             Claim::Conflict
+        );
+    }
+
+    #[tokio::test]
+    async fn releasing_a_claim_frees_only_that_runs_key() {
+        let h = MemoryHistory::new(Duration::from_secs(60));
+        let w = Duration::from_secs(60);
+        h.claim_idempotency("k1", "fp", "run1", w).await.unwrap();
+        h.claim_idempotency("k2", "fp", "run2", w).await.unwrap();
+        h.release_idempotency("run1").await.unwrap();
+        assert_eq!(
+            h.claim_idempotency("k1", "fp", "run3", w).await.unwrap(),
+            Claim::Fresh
+        );
+        assert_eq!(
+            h.claim_idempotency("k2", "fp", "run4", w).await.unwrap(),
+            Claim::Replay("run2".into())
         );
     }
 
