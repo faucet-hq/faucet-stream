@@ -1,8 +1,10 @@
 # #1168 R468/R469: a long fullname is shortened, keeping the suffix whole, only
-# for the kinds with a real limit (serve file ConfigMaps 63, CronJob 52, Job 63).
-# expect: name: faucet-stream-long-release-name-for-the-chart-test-serve-policy
-# expect: name: faucet-stream-long-release-name-for-the-chart-t-serve-schedules
-# expect: name: faucet-stream-long-release-name-for-the-chart-te-serve-triggers
+# for the kinds with a real limit (CronJob 52, Job 63).
+# The serve file ConfigMaps keep the name the earlier chart gave them (cut at 63)
+# because those are valid and distinct: renaming them would orphan the mounts.
+# expect: name: faucet-stream-long-release-name-for-the-chart-tests-xyz-serve-p
+# expect: name: faucet-stream-long-release-name-for-the-chart-tests-xyz-serve-s
+# expect: name: faucet-stream-long-release-name-for-the-chart-tests-xyz-serve-t
 # expect: name: faucet-stream-long-release-name-for-the-chart-t-cron
 # expect: name: faucet-stream-long-release-name-for-the-chart-test-run-
 fullnameOverride: faucet-stream-long-release-name-for-the-chart-tests-xyz

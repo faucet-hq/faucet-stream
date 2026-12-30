@@ -249,8 +249,9 @@ otel: { flag: otel-config, volume: serve-otel, dir: /etc/faucet-serve-otel }
 `<fullname>-<suffix>` that fits `max` characters by shortening the fullname and
 keeping the suffix whole (#1168 R468, R469). Unchanged when it already fits.
 Only for kinds with a real name limit (CronJob 52, Job 63, a Service 63, a
-ConfigMap 63 for the serve file volumes): a name accepted today is never
-renamed, so PVCs, Secrets and the other objects keep their `<fullname>-<suffix>`.
+ConfigMap 63 for the serve file volumes, see `serveFileConfigMapName`): a name
+accepted today is never renamed, so PVCs, Secrets and the other objects keep
+their `<fullname>-<suffix>`.
 Usage: {{ include "faucet-stream.childName" (dict "root" . "suffix" "cron" "max" 52) }}
 */}}
 {{- define "faucet-stream.childName" -}}
@@ -258,8 +259,31 @@ Usage: {{ include "faucet-stream.childName" (dict "root" . "suffix" "cron" "max"
 {{- printf "%s-%s" (include "faucet-stream.fullname" .root | trunc $keep | trimSuffix "-") .suffix -}}
 {{- end -}}
 
+{{/*
+A serve file volume's ConfigMap name. The earlier chart named it
+`<fullname>-<volume>` cut at 63 characters. That is a valid name, and it stays
+exactly that unless the cut made two of this release's chart-owned serve files
+share one name (a render-time duplicate-name error, so never accepted); only
+those colliding names are shortened, keeping the suffix whole (#1168 R468).
+*/}}
 {{- define "faucet-stream.serveFileConfigMapName" -}}
+{{- $full := include "faucet-stream.fullname" .root -}}
+{{- $old := printf "%s-%s" $full .volume | trunc 63 | trimSuffix "-" -}}
+{{- $same := 0 -}}
+{{- $features := include "faucet-stream.serveFileFeatures" .root | fromYaml -}}
+{{- range $key, $f := $features -}}
+{{- $block := index $.root.Values.serve $key -}}
+{{- if and $block.enabled $block.content (not $block.existingConfigMap) (not $block.existingSecret) -}}
+{{- if eq (printf "%s-%s" $full $f.volume | trunc 63 | trimSuffix "-") $old -}}
+{{- $same = add $same 1 -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if gt (int $same) 1 -}}
 {{- include "faucet-stream.childName" (dict "root" .root "suffix" .volume "max" 63) -}}
+{{- else -}}
+{{- $old -}}
+{{- end -}}
 {{- end -}}
 
 {{/* A file block's content: a string verbatim, or a mapping rendered as YAML. */}}
@@ -543,4 +567,13 @@ true
 {{- if and .Values.serve.enabled .Values.serve.feeds.listen.enabled -}}
 true
 {{- end -}}
+{{- end -}}
+
+{{/*
+Checksum of the chart-owned pipeline file: the content and file name only, never
+the rendered object, whose labels carry the chart and app version. Hashing the
+object renamed the Job (and re-ran it) on every chart upgrade (#1168 R310).
+*/}}
+{{- define "faucet-stream.pipelineConfigChecksum" -}}
+{{- printf "%s\n%s" .Values.pipelineConfig.fileName (tpl (.Values.pipelineConfig.content | toString) .) | sha256sum -}}
 {{- end -}}

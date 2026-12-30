@@ -8,7 +8,7 @@ metadata:
   {{- if or .Values.job.podAnnotations .Values.pipelineConfig.create }}
   annotations:
     {{- if .Values.pipelineConfig.create }}
-    checksum/pipeline-config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    checksum/pipeline-config: {{ include "faucet-stream.pipelineConfigChecksum" . }}
     {{- end }}
     {{- with .Values.job.podAnnotations }}
     {{- toYaml . | nindent 4 }}

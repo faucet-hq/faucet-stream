@@ -33,6 +33,17 @@ class ImageTags(unittest.TestCase):
                          [f"{IMAGE}:1.2.0-full", f"{IMAGE}:1.2.0", f"{IMAGE}:full", f"{IMAGE}:latest"])
         self.assertEqual(self.tags("core", "1.2.0", published), [f"{IMAGE}:1.2.0-core", f"{IMAGE}:core"])
 
+    def test_a_full_page_with_no_stable_faucet_cli_release_fails_closed(self):
+        page = [rel(f"other-crate-v1.0.{i}") for i in range(200)]
+        with self.assertRaises(rp.PlanError):
+            rp.image_tags(IMAGE, "full", "1.0.0", SHA, page)
+        # Immutable tags need no guess; a pre-release never gets floating tags anyway.
+        self.assertEqual(rp.image_tags(IMAGE, "core", "1.0.0-rc.1", SHA, page), [f"{IMAGE}:1.0.0-rc.1-core"])
+        # A short page, or one that holds a stable release, still decides.
+        self.assertIn(f"{IMAGE}:full", rp.image_tags(IMAGE, "full", "1.0.0", SHA, page[:5]))
+        page[0] = rel("faucet-cli-v0.9.0")
+        self.assertIn(f"{IMAGE}:full", rp.image_tags(IMAGE, "full", "1.0.0", SHA, page))
+
     def test_the_release_being_published_counts_as_published(self):
         self.assertIn(f"{IMAGE}:full", self.tags("full", "1.3.0", [rel("faucet-cli-v1.2.0")]))
 

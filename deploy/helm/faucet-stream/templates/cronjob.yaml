@@ -30,7 +30,7 @@ spec:
           {{- if or .Values.cronjob.podAnnotations .Values.pipelineConfig.create }}
           annotations:
             {{- if .Values.pipelineConfig.create }}
-            checksum/pipeline-config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+            checksum/pipeline-config: {{ include "faucet-stream.pipelineConfigChecksum" . }}
             {{- end }}
             {{- with .Values.cronjob.podAnnotations }}
             {{- toYaml . | nindent 12 }}

@@ -108,6 +108,37 @@ class ChildNames(unittest.TestCase):
                 self.assertLessEqual(len(name), limit, (length, suffix, name))
                 self.assertTrue(name.endswith(f"-{suffix}"))
 
+    def test_the_pipeline_checksum_hashes_the_content_not_the_object(self):
+        helpers = (CHART / "templates" / "_helpers.tpl").read_text()
+        block = helpers[helpers.index('define "faucet-stream.pipelineConfigChecksum"'):]
+        block = block[: block.index("{{- end -}}")]
+        self.assertIn("pipelineConfig.content", block)
+        self.assertNotIn("configmap.yaml", block)
+        for name in ("job.yaml", "cronjob.yaml"):
+            text = (CHART / "templates" / name).read_text()
+            self.assertIn('include "faucet-stream.pipelineConfigChecksum" .', text, name)
+            self.assertNotIn("configmap.yaml", text, name)
+
+    def test_a_serve_file_configmap_keeps_its_earlier_name_unless_two_collide(self):
+        def old(full, volume):
+            return f"{full}-{volume}"[:63].rstrip("-")
+
+        def name(full, volume, enabled):
+            same = [v for v in enabled if old(full, v) == old(full, volume)]
+            return child_name(full, volume, 63) if len(same) > 1 else old(full, volume)
+
+        enabled = ["serve-triggers", "serve-schedules", "serve-policy"]
+        # A 55-character fullname cuts the suffixes but keeps them distinct: unchanged.
+        full = "faucet-stream-long-release-name-for-the-chart-tests-xyz"
+        self.assertEqual(len(full), 55)
+        for v in enabled:
+            self.assertEqual(name(full, v, enabled), old(full, v))
+        # A 62-character fullname made them all collide: shortened with the suffix kept.
+        full = full + "-012345"
+        for v in enabled:
+            self.assertEqual(name(full, v, enabled), child_name(full, v, 63))
+            self.assertTrue(name(full, v, enabled).endswith(v))
+
     def test_a_trailing_dash_is_trimmed(self):
         self.assertEqual(child_name("abc-" + "d" * 50, "serve-policy", 63)[:50].count("--"), 0)
         self.assertEqual(child_name("a" * 49 + "-bbbb", "serve-policy", 63), "a" * 49 + "-serve-policy")
@@ -131,13 +162,13 @@ class ChildNames(unittest.TestCase):
             self.assertNotIn("childName", block, define)
 
 
-def helm_template(values, name="t"):
+def helm_template(values, name="t", chart=CHART):
     """`helm template` with `values` (a dict, passed as a JSON values file)."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "values.json"
         path.write_text(json.dumps(values))
         return subprocess.run(
-            ["helm", "template", name, str(CHART), "--namespace", "faucet", "-f", str(path)],
+            ["helm", "template", name, str(chart), "--namespace", "faucet", "-f", str(path)],
             capture_output=True, text=True, timeout=120,
         )
 
@@ -173,6 +204,23 @@ class Rendered(unittest.TestCase):
     def test_an_unchanged_chart_gives_the_same_job_name(self):
         outs = [names_of(documents(helm_template(pipeline()).stdout), "Job") for _ in range(2)]
         self.assertEqual(outs[0], outs[1])
+
+    def test_a_chart_or_app_version_bump_keeps_the_job_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bumped = Path(tmp) / "faucet-stream"
+            shutil.copytree(CHART, bumped)
+            chart_yaml = bumped / "Chart.yaml"
+            text = chart_yaml.read_text()
+            text = re.sub(r"^version: .*$", "version: 9.9.9", text, flags=re.M)
+            text = re.sub(r"^appVersion: .*$", 'appVersion: "9.9.9"', text, flags=re.M)
+            chart_yaml.write_text(text)
+            values = pipeline()
+            values["image"] = {"tag": "1.2.3"}
+            before = helm_template(values)
+            after = helm_template(values, chart=bumped)
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertEqual(after.returncode, 0, after.stderr)
+        self.assertEqual(names_of(documents(before.stdout), "Job"), names_of(documents(after.stdout), "Job"))
 
     def test_long_names_stay_valid_and_unrelated_names_do_not_move(self):
         for length in range(40, 64):

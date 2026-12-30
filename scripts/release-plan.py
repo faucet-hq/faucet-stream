@@ -72,20 +72,29 @@ def is_highest_stable(tag: str, published: list[dict]) -> bool:
 # -- R206 --------------------------------------------------------------------
 
 
-def image_tags(image: str, profile: str, release: str, sha: str, published: list[dict]) -> list[str]:
+def image_tags(
+    image: str, profile: str, release: str, sha: str, published: list[dict], limit: int = LIST_LIMIT
+) -> list[str]:
     """Tags for one profile. `release` is the version being published ("" = a snapshot).
 
     The immutable `:<version>-<profile>` (and `:<version>` for `full`) always
     go out. Floating tags (`:<profile>`, and `:latest` for `full`) move only
     when this release is the highest stable published faucet-cli release (the
     release itself counts as published), so a re-image of an older release or a
-    pre-release never moves them backwards.
+    pre-release never moves them backwards. Fails closed, like `release_flags`,
+    when the release list is a full page without any stable faucet-cli release:
+    the highest cannot be known, so no floating tag moves on a guess.
     """
     if not release:
         return [f"{image}:{profile}-{sha[:12]}"]
     tags = [f"{image}:{release}-{profile}"]
     if profile == "full":
         tags.append(f"{image}:{release}")
+    if stable_version(f"{TAG_PREFIX}{release}") is not None and len(published) >= limit and not published_stable(published):
+        raise PlanError(
+            f"the release list is a full page ({limit}) with no stable faucet-cli release, "
+            "so the highest version cannot be determined; not moving the floating tags"
+        )
     if is_highest_stable(f"{TAG_PREFIX}{release}", published):
         tags.append(f"{image}:{profile}")
         if profile == "full":
@@ -196,6 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--release", default="")
     p.add_argument("--sha", required=True)
     p.add_argument("--published", required=True, help="JSON from `gh release list --json tagName,isPrerelease,isDraft`")
+    p.add_argument("--limit", type=int, default=LIST_LIMIT)
 
     p = sub.add_parser("chart-version")
     p.add_argument("--event", required=True)
@@ -221,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         if args.command == "image-tags":
-            tags = image_tags(args.image, args.profile, args.release, args.sha, parse_published(args.published))
+            tags = image_tags(args.image, args.profile, args.release, args.sha, parse_published(args.published), args.limit)
             print(",".join(tags))
         elif args.command == "chart-version":
             out = chart_version(args.event, args.release, args.sha, args.app, _bool(args.chart_matches_tag))
