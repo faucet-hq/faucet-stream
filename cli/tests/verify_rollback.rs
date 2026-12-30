@@ -2610,3 +2610,28 @@ async fn the_list_marks_an_interrupted_rollback() {
     let text = faucet_cli::commands::rollback::render_list(&without);
     assert!(text.contains("needs manual resume"), "{text}");
 }
+
+/// `faucet rollback --list` / `--resume` through the command layer.
+#[tokio::test]
+async fn rollback_command_lists_and_resumes() {
+    use clap::Parser;
+    let d = fresh().await;
+    let yaml = config_yaml(&d.src, &d.dst, &d.state, "upsert", "rollback: {}");
+    let cfg = load(&yaml);
+    let summary = run(&cfg).await;
+    assert!(!summary.had_failures(), "{summary:?}");
+    let path = d._dir.path().join("mirror.yaml");
+    std::fs::write(&path, yaml).unwrap();
+    let p = path.to_str().unwrap();
+    for extra in [
+        vec!["--list"],
+        vec!["--list", "--json"],
+        vec!["--resume"],
+        vec!["--resume", "--json"],
+    ] {
+        let mut argv = vec!["rollback", p, "--no-env-file"];
+        argv.extend(extra);
+        let args = faucet_cli::cli::RollbackArgs::try_parse_from(argv).unwrap();
+        faucet_cli::commands::rollback::run(args).await.unwrap();
+    }
+}

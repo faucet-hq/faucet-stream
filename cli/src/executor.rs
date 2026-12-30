@@ -6158,6 +6158,14 @@ impl ExecuteOptions {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn size_count_counts_serialized_bytes() {
+        let mut c = super::SizeCount(0);
+        serde_json::to_writer(&mut c, &serde_json::json!({"a": 1})).unwrap();
+        assert_eq!(c.0, 7);
+        std::io::Write::flush(&mut c).unwrap();
+    }
+
+    #[test]
     fn durable_handoff_requires_replay_for_sources_with_read_side_effects() {
         let plain = faucet_core::Capabilities::plain_source();
         assert!(super::handoff_source_refusal(&plain).is_none());
