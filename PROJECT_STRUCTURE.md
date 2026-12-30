@@ -68,13 +68,13 @@ deploy/                       — container + Kubernetes assets
   helm/test-chart.sh          — renders the chart test values and checks their expectations
   otel/                       — log-shipping recipes (Alloy → Loki, OTel Collector → S3/GCS/Azure)
 supply-chain/                 — cargo-vet audits, imports and exemptions (checked by `cargo vet --locked` in CI)
-scripts/                      — helper and CI-check scripts (try-local.sh, build-image.sh, chaos/run.sh, …)
+scripts/                      — helper and CI-check scripts (try-local.sh, build-image.sh, chaos/run.sh, release-plan.py, flip-release.sh, image-smoke.sh, publish-waves.sh, coverage-inventory.py, packaged-includes.py, …); each release or CI decision with logic has a stdlib `test_*.py`
   conformance-evidence/       — Rust AST evidence for the conformance coverage gate
   schema-breaking.py          — classifies schema snapshot changes against the newest release tag (test_schema_breaking.py)
   schema-quality-allow.txt    — ledger of reasoned exceptions to the config schema quality gate
 docs/site/                    — Astro Starlight documentation site (pages under docs/site/src/content/docs, generated reference pages under docs/site/generated)
 rfcs/                         — design RFCs
-.github/workflows/            — ci.yml, release-plz.yml, docs.yml, docker-images.yml, chaos.yml, codeql.yml, scorecard.yml, …
+.github/workflows/            — ci.yml, release-plz.yml, release-latest.yml, docs.yml, docker-images.yml, chaos.yml, codeql.yml, scorecard.yml, …
 .github/codeql/               — codeql-config.yml (CodeQL scan scope: test code excluded)
 .github/assets/               — brand assets: logo, wordmark, social-preview banner, favicon
 ```
