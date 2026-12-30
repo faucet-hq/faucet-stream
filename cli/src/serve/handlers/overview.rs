@@ -387,17 +387,22 @@ async fn pending_changes(
     state: &ServerState,
     tenant: Option<&str>,
 ) -> Result<Option<AttentionGroup<PendingChange>>, ServeError> {
-    let pending = crate::serve::changes::list(
-        state,
-        &crate::serve::changes::ChangeListFilter {
-            status: Some(crate::serve::changes::ChangeStatus::Pending),
-            tenant: tenant.map(str::to_string),
-            limit: ATTENTION_LIMIT * 5,
-            ..Default::default()
-        },
-    )
-    .await?;
-    let pending: Vec<PendingChange> = pending
+    let filter = crate::serve::changes::ChangeListFilter {
+        status: Some(crate::serve::changes::ChangeStatus::Pending),
+        tenant: tenant.map(str::to_string),
+        limit: ATTENTION_LIMIT * 5,
+        ..Default::default()
+    };
+    // The exact pending count first: it expires lapsed requests, so the list
+    // read after it holds only live ones, and "complete" is decided against
+    // the real total instead of inferred from how many rows survived the
+    // expiry (#1168, R416). A count that cannot be read means "unknown".
+    let total = crate::serve::changes::counts(state, &filter)
+        .await
+        .ok()
+        .map(|c| c.get("pending").copied().unwrap_or(0) as usize);
+    let listed = crate::serve::changes::list(state, &filter).await?;
+    let pending: Vec<PendingChange> = listed
         .into_iter()
         .filter(|c| c.status == crate::serve::changes::ChangeStatus::Pending)
         .map(|c| PendingChange {
@@ -411,8 +416,18 @@ async fn pending_changes(
     if pending.is_empty() && state.require_approval().is_empty() {
         return Ok(None);
     }
-    let all = pending.len() < ATTENTION_LIMIT * 5;
+    let all = pending_is_complete(total, pending.len(), filter.limit);
     Ok(Some(AttentionGroup::of(pending, all)))
+}
+
+/// Whether the listed pending requests are all of them: the exact count says
+/// so; without one, a list that did not fill its limit is complete and a full
+/// one is not.
+fn pending_is_complete(total: Option<usize>, listed: usize, limit: usize) -> bool {
+    match total {
+        Some(n) => n <= listed,
+        None => listed < limit,
+    }
 }
 
 #[cfg(feature = "templates")]
@@ -516,6 +531,18 @@ async fn reauth_connections(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_completeness_follows_the_exact_count() {
+        // A full list with more pending rows behind it is not complete, even
+        // when some listed rows expired (#1168, R416).
+        assert!(!pending_is_complete(Some(30), 25, 25));
+        assert!(pending_is_complete(Some(25), 25, 25));
+        assert!(pending_is_complete(Some(0), 0, 25));
+        // No count: only a list short of its limit is complete.
+        assert!(pending_is_complete(None, 3, 25));
+        assert!(!pending_is_complete(None, 25, 25));
+    }
 
     fn now() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-10-30T12:34:56Z")

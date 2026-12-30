@@ -590,6 +590,20 @@ pub fn fmt_redacted<T: serde::Serialize + ?Sized>(
 ///
 /// Input with neither shape is returned unchanged.
 pub fn redact_uri_credentials(uri: &str) -> String {
+    redact_uri_credentials_with(uri, true)
+}
+
+/// [`redact_uri_credentials`] as it behaved before the secret-name matcher
+/// also folded percent-encoding, full-width letters and `.` / `:` separators
+/// (#1168, CORE-S01). Kept, frozen, for the one place a redacted URI is an
+/// identity: the catalog derives a dataset id from it, and a stronger matcher
+/// would give an existing dataset a new id. Never use it for text that is
+/// shown, logged or published.
+pub fn redact_uri_credentials_identity(uri: &str) -> String {
+    redact_uri_credentials_with(uri, false)
+}
+
+fn redact_uri_credentials_with(uri: &str, strong: bool) -> String {
     let mut out = uri.to_string();
     // 1) URL userinfo: `scheme://user:pass@host/...` → `scheme://host/...`.
     //
@@ -631,7 +645,7 @@ pub fn redact_uri_credentials(uri: &str) -> String {
     //    password/pwd (audit #321 M11): a leaked `?api_key=…` or SAS `?sig=…`
     //    was previously passed through verbatim into lineage / catalog output.
     if out.contains('=') {
-        out = redact_secret_kv_values(&out);
+        out = redact_secret_kv_values(&out, strong);
     }
     out
 }
@@ -660,7 +674,7 @@ fn is_userinfo_shaped(candidate: &str) -> bool {
 /// runs to its format's field terminator — `;` in a keyword (ADO.NET / JDBC)
 /// string, `&` in a URL query — so `Password=a&b;` hides all of `a&b`; a
 /// quoted value runs to its closing quote first.
-fn redact_secret_kv_values(s: &str) -> String {
+fn redact_secret_kv_values(s: &str, strong: bool) -> String {
     let keyword_form = s.contains(';');
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -669,7 +683,7 @@ fn redact_secret_kv_values(s: &str) -> String {
         let seg_end = rest.find([';', '&', '?']).unwrap_or(rest.len());
         let seg = &rest[..seg_end];
         match seg.find('=') {
-            Some(eq) if is_secret_kv_key(&seg[..eq]) => {
+            Some(eq) if is_secret_kv_key(&seg[..eq], strong) => {
                 let term = match prev {
                     Some(';') => ';',
                     Some(_) => '&',
@@ -735,13 +749,16 @@ fn quoted_value_len(b: &[u8], q: u8) -> usize {
 /// bare `code` are left alone, and so are pagination cursors (`pageToken`,
 /// `nextToken`, …): the URI is also a catalog / lineage dataset identity, and
 /// such parameters name the dataset (`redis://…?key=list`, `…/rates?code=USD`).
-fn is_secret_kv_key(key: &str) -> bool {
-    let norm: String = key
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, '-' | '_' | ' '))
-        .flat_map(char::to_lowercase)
-        .collect();
+fn is_secret_kv_key(key: &str, strong: bool) -> bool {
+    let norm: String = if strong {
+        fold_key(key)
+    } else {
+        key.trim()
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_' | ' '))
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
     const EXACT: &[&str] = &[
         "pwd",
         "pass",
@@ -789,6 +806,42 @@ fn is_secret_kv_key(key: &str) -> bool {
         return false;
     }
     EXACT.contains(&norm.as_str()) || SUFFIXES.iter().any(|s| norm.ends_with(s))
+}
+
+/// A parameter name as the secret-name matcher compares it: percent-decoded
+/// (lossily, at most 256 bytes read), full-width ASCII letters and digits
+/// folded to ASCII, lower-cased, with `-`, `_`, `.`, `:` and spaces dropped,
+/// so `api.key`, `api%5Fkey`, `ａｐｉ＿ｋｅｙ` and `API-KEY` all read as `apikey`.
+fn fold_key(key: &str) -> String {
+    let trimmed = key.trim();
+    let bytes = trimmed.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len().min(256));
+    let mut i = 0;
+    while i < bytes.len() && decoded.len() < 256 {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            decoded.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded)
+        .chars()
+        .map(|c| match c {
+            // Full-width ASCII (U+FF01..=U+FF5E) sits a fixed offset above ASCII.
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            c => c,
+        })
+        .filter(|c| !matches!(c, '-' | '_' | '.' | ':' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// Best-effort check that a string looks like a `host[:port]` authority — used

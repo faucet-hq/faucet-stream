@@ -41,6 +41,10 @@ pub async fn reload(
                 ServeError::Internal(format!("serializing reloaded --default-config: {e}"))
             })?;
             state.set_default_base(Some(value));
+            state.set_default_base_digest(crate::serve::server::default_base_digest(
+                &path,
+                profile.as_deref(),
+            ));
             tracing::info!(path = %path.display(), "reloaded --default-config (POST /v1/reload)");
             crate::serve::audit::write(&state, &actor, "config.reload", None, None, "ok").await;
             Ok(Json(json!({

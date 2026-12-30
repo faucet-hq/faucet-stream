@@ -2969,7 +2969,7 @@ async fn build_usage_record(
                 crate::catalog::model::canonicalize_uri(uri, &node.sink.config, opts.clock);
             (
                 Some(crate::serve::history::catalog::dataset_id(&canonical)),
-                Some(canonical),
+                Some(crate::serve::history::catalog::display_uri(&canonical)),
             )
         }
         None => (None, None),
@@ -3908,7 +3908,8 @@ async fn run_one_invocation(
     } else {
         build_sink(&node.sink.kind, sink_cfg, &opts.auth).await?
     };
-    let sink_dataset_uri = faucet_core::redact_uri_credentials(&raw_sink.dataset_uri());
+    // The identity form: ids derive from it; shown copies are redacted fully (#1168, CORE-S01).
+    let sink_dataset_uri = faucet_core::redact_uri_credentials_identity(&raw_sink.dataset_uri());
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sink: Box<dyn Sink> = raw_sink;
     if held_bookmark.is_some()
@@ -4075,7 +4076,9 @@ async fn run_one_invocation(
             node,
             &effective_state_key,
             opts.clock,
-            sink.dataset_uri(),
+            // State keeps the fully redacted text; a rollback compares
+            // through redaction, so older markers still match.
+            faucet_core::redact_uri_credentials(&sink.dataset_uri()),
             run_id_column.clone(),
         );
         if let Err(e) =
@@ -4201,11 +4204,11 @@ async fn run_one_invocation(
                 parent: lc.parent_job.clone(),
                 inputs: vec![faucet_lineage::DatasetRef {
                     namespace: lc.namespace.clone(),
-                    name: source.dataset_uri(),
+                    name: faucet_core::redact_uri_credentials(&source.dataset_uri()),
                 }],
                 output: faucet_lineage::DatasetRef {
                     namespace: lc.namespace.clone(),
-                    name: sink.dataset_uri(),
+                    name: faucet_core::redact_uri_credentials(&sink.dataset_uri()),
                 },
                 started_at: chrono::Utc::now(),
                 finished_at: None,

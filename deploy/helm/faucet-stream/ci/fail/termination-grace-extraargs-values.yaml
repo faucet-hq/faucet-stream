@@ -1,0 +1,9 @@
+# The grace flag in extraArgs raises the floor: 120 + 30 + 70 = 220.
+# expect-error: Raise it to at least 220
+serve:
+  enabled: true
+  history:
+    backend: sqlite
+  extraArgs:
+    - --shutdown-grace-secs=120
+  terminationGracePeriodSeconds: 160

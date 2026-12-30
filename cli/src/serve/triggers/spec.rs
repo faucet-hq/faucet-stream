@@ -93,12 +93,22 @@ pub enum TriggerKind {
         lookback_secs: u64,
         /// Longest one poll (listing the prefix and firing what is new) may
         /// take before it counts as failed. Default: no limit on the whole
-        /// poll; instead each listing page must arrive within
-        /// `max(poll_interval_secs, 60)` seconds, so a stalled request fails
-        /// while a long listing of a large prefix keeps going.
+        /// poll, but each listing page must arrive within
+        /// `max(poll_interval_secs, 60)` seconds and the whole listing must
+        /// finish within `max(poll_interval_secs, 60, 600)` seconds, so a
+        /// stalled or endless listing fails while a long listing of a large
+        /// prefix keeps going.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("x-faucet-unit" = "seconds"))]
         poll_timeout_secs: Option<u64>,
+        /// Most new objects one poll holds in memory. In `per_object` mode
+        /// the oldest this many fire and the rest are found again, oldest
+        /// first, by the following polls (default 10,000). In `batch` mode
+        /// one run must cover every new object, so a poll that finds more
+        /// fails with an error naming this setting instead of firing part
+        /// of the batch (default 1,000,000).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_objects_per_poll: Option<u64>,
     },
     /// Fires on an HTTP request to `/v1/triggers/{name}` on the server.
     Webhook {

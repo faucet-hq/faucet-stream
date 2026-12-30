@@ -687,6 +687,11 @@ pub enum FeedCommand {
     Skip {
         name: String,
         delivery: String,
+        /// The delivery's position you read (`faucet feed status`). The skip
+        /// applies only while the delivery is still there, so running the
+        /// command again cannot skip a second event.
+        #[arg(long, value_name = "SEQ")]
+        from: Option<u64>,
         /// The next event to read (default: one event past the position).
         #[arg(long, value_name = "SEQ")]
         to: Option<u64>,
@@ -2678,6 +2683,12 @@ pub struct ServeArgs {
     /// SIGTERM/SIGINT drain window in seconds.
     #[arg(long, default_value_t = 60)]
     pub shutdown_grace_secs: u64,
+    /// After the drain window, how long shutdown still waits for rollback,
+    /// verify-repair and DLQ-replay operations that run inside a request (they
+    /// have no cancel signal and must finish their rewind). Raise it together
+    /// with the Helm `terminationGracePeriodSeconds`.
+    #[arg(long, default_value_t = 30)]
+    pub shutdown_inline_grace_secs: u64,
     /// Retain terminal run records this long (seconds).
     #[arg(long, default_value_t = 604_800)]
     pub retain_terminal_runs_secs: u64,

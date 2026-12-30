@@ -103,27 +103,28 @@ impl RunBuffer {
     /// past the cap), and best-effort broadcast to live subscribers. Returns the
     /// assigned sequence (used as the durable-log ordering key, #529).
     fn push(&self, line: String) -> u64 {
+        // Sequence allocation, ring push and broadcast happen under the ring
+        // lock, so concurrent producers publish in sequence order: a live
+        // subscriber never sees a higher sequence before a lower one and so
+        // never drops the lower as already seen (#1168, R411).
+        let mut ring = self.ring.lock().expect("log ring poisoned");
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let entry = LogLine { seq, line };
-        {
-            let mut ring = self.ring.lock().expect("log ring poisoned");
-            if ring.len() == RING_CAPACITY {
-                ring.pop_front();
-            }
-            ring.push_back(entry.clone());
+        if ring.len() == RING_CAPACITY {
+            ring.pop_front();
         }
+        ring.push_back(entry.clone());
         // No live subscribers → Err; the ring still holds the line for backfill.
         let _ = self.tx.send(LogMsg::Line(entry));
         seq
     }
 
-    fn snapshot(&self) -> Vec<LogLine> {
-        self.ring
-            .lock()
-            .expect("log ring poisoned")
-            .iter()
-            .cloned()
-            .collect()
+    /// The ring's lines and a live subscription taken under one lock: a line is
+    /// either in the snapshot or delivered live, never neither (#1168, R411).
+    fn snapshot_and_subscribe(&self) -> (Vec<LogLine>, broadcast::Receiver<LogMsg>) {
+        let ring = self.ring.lock().expect("log ring poisoned");
+        let rx = self.tx.subscribe();
+        (ring.iter().cloned().collect(), rx)
     }
 
     /// Mark the run terminal and notify live subscribers. `ended` is stored
@@ -261,8 +262,7 @@ impl LogHub {
         run_id: &str,
     ) -> Option<(Vec<LogLine>, broadcast::Receiver<LogMsg>, bool)> {
         let buf = Arc::clone(self.inner.get(run_id)?.value());
-        let rx = buf.tx.subscribe();
-        let snapshot = buf.snapshot();
+        let (snapshot, rx) = buf.snapshot_and_subscribe();
         let ended = buf.ended.load(Ordering::SeqCst);
         Some((snapshot, rx, ended))
     }
@@ -919,6 +919,40 @@ mod tests {
             snapshot.windows(2).all(|w| w[0].seq < w[1].seq),
             "sequence numbers must be strictly increasing"
         );
+    }
+
+    #[test]
+    fn concurrent_producers_publish_in_sequence_order() {
+        // Many producers racing on one buffer: a live subscriber must see every
+        // sequence in strictly increasing order with no gap (#1168, R411).
+        let hub = LogHub::new();
+        hub.append("r", "seed".into());
+        let (_snapshot, mut rx, _) = hub.reader("r").unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let hub = hub.clone();
+                std::thread::spawn(move || {
+                    for i in 0..200 {
+                        hub.append("r", format!("{t}-{i}"));
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let mut last: Option<u64> = None;
+        let mut seen = 0usize;
+        while let Ok(msg) = rx.try_recv() {
+            if let LogMsg::Line(l) = msg {
+                if let Some(prev) = last {
+                    assert_eq!(l.seq, prev + 1, "a line was skipped or reordered");
+                }
+                last = Some(l.seq);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 8 * 200);
     }
 
     #[test]

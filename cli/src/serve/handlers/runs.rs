@@ -39,6 +39,7 @@ pub(crate) fn redact_record(rec: &mut RunRecord, actor: &AuthContext) {
     // Kept only for a policy change's impact (#1051); never shown.
     rec.policy_projection = None;
     rec.dynamic_rows_digest = None;
+    rec.default_base_digest = None;
 }
 
 /// Why a tenant-scoped principal may not submit a config of its own: loading
@@ -323,14 +324,28 @@ pub(crate) async fn list_page(
     ),
     ServeError,
 > {
-    let counts = async {
-        if with_counts {
-            history.count_by_status(filter).await.map(Some)
-        } else {
-            Ok(None)
+    // The page and its counts are two reads. When the history switches between
+    // its persistent store and the in-memory fallback in between, they would
+    // describe different stores: read both again, and fail the request if the
+    // store keeps moving (#1168, R409).
+    let state = || (history.store_generation(), history.degraded());
+    for _ in 0..2 {
+        let before = state();
+        let page = history.list(filter).await.map_err(ServeError::from)?;
+        if !with_counts {
+            return Ok((page, None));
         }
-    };
-    tokio::try_join!(history.list(filter), counts).map_err(ServeError::from)
+        let counts = history
+            .count_by_status(filter)
+            .await
+            .map_err(ServeError::from)?;
+        if state() == before {
+            return Ok((page, Some(counts)));
+        }
+    }
+    Err(ServeError::Unavailable(
+        "the run history switched stores while answering; retry shortly".into(),
+    ))
 }
 
 const DEFAULT_LIMIT: usize = 50;

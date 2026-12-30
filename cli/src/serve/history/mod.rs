@@ -265,6 +265,12 @@ pub struct RunRecord {
     /// Digest of the generated row identities admitted for a clustered run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_rows_digest: Option<String>,
+    /// Digest of the `--default-config` document (composed, directives
+    /// unresolved) the run was admitted under, set for a clustered run: a
+    /// replica whose default config differs fails the claim instead of running
+    /// the run against other defaults (#1168, R300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_base_digest: Option<String>,
     /// The completion dependencies the run request added between its rows /
     /// streams (#960), as the caller sent them. Already folded into the
     /// stored config, so a claim or shard applies them; kept here to show
@@ -475,6 +481,7 @@ impl RunRecord {
             tenant: None,
             selection: None,
             dynamic_rows_digest: None,
+            default_base_digest: None,
             depends_on: None,
             host_access: false,
             caller_config: false,
@@ -606,6 +613,12 @@ pub const CAP_HOST_CREDENTIALS: &str = "host_credentials";
 /// `x-faucet-resource: path | url | command` (a listener's address).
 pub const CAP_REFERENCE_KINDS_V2: &str = "reference_kinds_v2";
 
+/// A member keys an object_arrival fire on the object's ETag, and a batch fire
+/// on a digest of its members (#1168, CORE-R21): events are built with the
+/// new key only while every live member understands it, so two replicas never
+/// derive different keys for one event.
+pub const CAP_TRIGGER_KEYS_V2: &str = "trigger_keys_v2";
+
 /// This member enforces the admitted dynamic row set on claim and resume.
 pub const CAP_DYNAMIC_ROWS_PIN: &str = "dynamic_rows_pin";
 /// A member runs feeds (#1034): it knows the `feed` source and binds a
@@ -627,8 +640,18 @@ pub const CAP_IDEM_CONFIRM: &str = "idem_confirm";
 /// the build's, added by [`instance_capabilities`].
 pub const CAP_TZDATA_PREFIX: &str = "tzdata:";
 
+/// The prefix of the capability naming the digest of a member's
+/// `--default-config` (`default_base:<digest>`, #1168 R300): a run admitted
+/// under one default config is claimed by a member that has the same one.
+pub const CAP_DEFAULT_BASE_PREFIX: &str = "default_base:";
+
 /// Every capability this build advertises, its tzdata release included.
 pub fn instance_capabilities() -> Vec<String> {
+    instance_capabilities_with(None)
+}
+
+/// [`instance_capabilities`] plus the digest of this server's default config.
+pub fn instance_capabilities_with(default_base: Option<&str>) -> Vec<String> {
     INSTANCE_CAPABILITIES
         .iter()
         .map(|c| (*c).to_string())
@@ -636,6 +659,7 @@ pub fn instance_capabilities() -> Vec<String> {
             "{CAP_TZDATA_PREFIX}{}",
             faucet_core::time::TZDATA_VERSION
         )))
+        .chain(default_base.map(|d| format!("{CAP_DEFAULT_BASE_PREFIX}{d}")))
         .collect()
 }
 
@@ -649,6 +673,7 @@ pub const INSTANCE_CAPABILITIES: &[&str] = &[
     CAP_HOST_CREDENTIALS,
     CAP_REFERENCE_KINDS_V2,
     CAP_DYNAMIC_ROWS_PIN,
+    CAP_TRIGGER_KEYS_V2,
     #[cfg(feature = "feeds")]
     CAP_FEEDS,
 ];
@@ -683,6 +708,15 @@ impl InstanceRecord {
         self.capabilities
             .as_ref()
             .is_some_and(|c| c.iter().any(|x| x == cap))
+    }
+
+    /// The digest of the default config the member advertises; `None` when it
+    /// has none or predates the capability.
+    pub fn default_base(&self) -> Option<&str> {
+        self.capabilities
+            .as_ref()?
+            .iter()
+            .find_map(|c| c.strip_prefix(CAP_DEFAULT_BASE_PREFIX))
     }
 
     /// The tzdata release the member advertises; `None` for a release that
@@ -1388,6 +1422,15 @@ pub trait RunHistory: Send + Sync {
     /// backend has nothing to recover (returns 0).
     async fn recover_orphans(&self) -> Result<usize, HistoryError>;
 
+    /// Index the label rows of up to `limit` runs whose label set is not
+    /// marked complete (written by a peer that predates the marker). Returns
+    /// how many it indexed. Backends without a label index return 0 (#1168,
+    /// R439).
+    async fn repair_labels(&self, limit: usize) -> Result<usize, HistoryError> {
+        let _ = limit;
+        Ok(0)
+    }
+
     /// Heartbeat: extend the lease of *this* instance's own non-terminal runs so
     /// a peer's [`recover_orphans`](Self::recover_orphans) won't reclaim them.
     /// Returns the number of leases renewed. The memory backend (single-process,
@@ -1813,6 +1856,28 @@ pub trait RunHistory: Send + Sync {
         ))
     }
 
+    /// Record that the crossing `ordinal` of `trigger` was submitted: it is
+    /// settled, and no watcher re-fires it after a restart (#1168, CORE-R19).
+    /// Applies only while `ordinal` is still the latest crossing. Default:
+    /// unsupported.
+    async fn trigger_edge_confirm(&self, trigger: &str, ordinal: u64) -> Result<(), HistoryError> {
+        let _ = (trigger, ordinal);
+        Err(HistoryError::Backend(
+            "this run-history backend does not support queue_depth trigger edges".into(),
+        ))
+    }
+
+    /// The ordinal of `trigger`'s latest crossing when its edge is disarmed and
+    /// that crossing was not confirmed: the one a watcher must (re-)fire under
+    /// its stable key. `None` when armed, settled or never seen (#1168,
+    /// CORE-R19). Default: unsupported.
+    async fn trigger_edge_pending(&self, trigger: &str) -> Result<Option<u64>, HistoryError> {
+        let _ = trigger;
+        Err(HistoryError::Backend(
+            "this run-history backend does not support queue_depth trigger edges".into(),
+        ))
+    }
+
     // ── Sealed secret params of a clustered run (#956) ───────────────────────
 
     /// Store the vault-sealed `secret: true` param values of `run_id`, outside
@@ -2138,6 +2203,19 @@ pub trait RunHistory: Send + Sync {
     async fn catalog_record(&self, update: &catalog::CatalogUpdate) -> Result<(), HistoryError> {
         let _ = update;
         Ok(())
+    }
+
+    /// [`catalog_lineage`](Self::catalog_lineage) that also says how many
+    /// unreadable edges the slice left out. Default: none were.
+    async fn catalog_lineage_report(
+        &self,
+        root: Option<&str>,
+        depth: u32,
+    ) -> Result<catalog::LineageReport, HistoryError> {
+        Ok(catalog::LineageReport {
+            edges: self.catalog_lineage(root, depth).await?,
+            skipped: 0,
+        })
     }
 
     /// List catalogued datasets, filtered + keyset-paginated
@@ -2977,6 +3055,23 @@ pub trait RunHistory: Send + Sync {
         Ok(false)
     }
 
+    /// Delete schedule `name` only while its stored record is still the one
+    /// with this `id` and `revision`: a schedule edited, or deleted and made
+    /// again, since a reviewer approved the delete is not deleted. Returns
+    /// whether it was. The built-in backends read, compare and delete in one
+    /// step; the default reads and compares first (#1168, CORE-R17).
+    async fn schedule_delete_expecting(
+        &self,
+        name: &str,
+        id: &str,
+        revision: u64,
+    ) -> Result<bool, HistoryError> {
+        match self.schedule_get(name).await? {
+            Some(r) if r.id == id && r.revision == revision => self.schedule_delete(name).await,
+            _ => Ok(false),
+        }
+    }
+
     /// Store a new feed (#1034); `false` when one with its key (tenant and
     /// name) already exists. Default: unsupported.
     async fn feed_insert(&self, feed: &feeds::FeedRecord) -> Result<bool, HistoryError> {
@@ -3263,6 +3358,14 @@ pub trait RunHistory: Send + Sync {
     /// When the persistent backend was found unreachable, while it still is.
     fn degraded_since(&self) -> Option<DateTime<Utc>> {
         None
+    }
+
+    /// A counter that moves each time the backend switches between the
+    /// persistent store and its in-memory fallback. A read made of several
+    /// calls compares it before and after to know they were all served by one
+    /// store (#1168, R409). Always 0 for a backend with no fallback.
+    fn store_generation(&self) -> u64 {
+        0
     }
 
     /// True when the backend is in fallback mode (drives `/readyz`). Always false

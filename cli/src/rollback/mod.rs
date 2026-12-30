@@ -406,7 +406,12 @@ async fn rollback_with_sink(
         )));
     }
     let addressed = sink.dataset_uri();
-    if addressed != marker.sink_uri {
+    // Equal, or equal once redacted: a marker written before the matcher
+    // learned more spellings holds a URL the sink now describes in full.
+    let same = addressed == marker.sink_uri
+        || faucet_core::redact_uri_credentials(&addressed)
+            == faucet_core::redact_uri_credentials(&marker.sink_uri);
+    if !same {
         return Err(CliError::Config(format!(
             "rollback: run {} wrote to {}, but the sink config now addresses {addressed}; load \
              the config with the parameters and profile the run used",

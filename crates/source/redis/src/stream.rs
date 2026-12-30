@@ -463,7 +463,7 @@ impl faucet_core::Source for RedisSource {
 
     fn dataset_uri(&self) -> String {
         use crate::config::RedisSourceType;
-        let base = faucet_core::redact_uri_credentials(&self.config.url);
+        let base = faucet_core::redact_uri_credentials_identity(&self.config.url);
         match &self.config.source_type {
             RedisSourceType::List { key } => format!("{base}?key={key}"),
             RedisSourceType::Stream { key, .. } => format!("{base}?stream={key}"),

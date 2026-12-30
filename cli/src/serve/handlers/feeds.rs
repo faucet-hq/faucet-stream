@@ -497,6 +497,13 @@ pub async fn replay(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkipBody {
+    /// The delivery's position the caller read. The skip applies only while
+    /// the delivery is still there; a retry of a skip that already ran
+    /// answers with its result instead of skipping one more event. Omitted:
+    /// the skip is relative to the position and is not safe to retry
+    /// (deprecated).
+    #[serde(default)]
+    pub from: Option<u64>,
     /// The next event to read; default: one event past the position.
     #[serde(default)]
     pub to: Option<u64>,
@@ -510,13 +517,15 @@ pub async fn skip(
     Path((name, delivery)): Path<(String, String)>,
     Query(q): Query<Scope>,
     Json(body): Json<SkipBody>,
-) -> Result<Json<Moved>, ServeError> {
+) -> Result<axum::response::Response, ServeError> {
+    use axum::response::IntoResponse;
     let moved = service::skip(
         &state,
         &actor,
         q.tenant.as_deref(),
         &name,
         &delivery,
+        body.from,
         body.to,
         &body.reason,
     )
@@ -524,7 +533,17 @@ pub async fn skip(
     let target = format!("{}/{delivery}", label(&actor, &q, &name));
     let detail = moved_detail(&moved, &format!("; {}", body.reason.trim()));
     audit(&state, &actor, &q, "feed.skip", target, detail, &moved).await;
-    moved.map(Json)
+    let moved = moved?;
+    let mut resp = Json(moved).into_response();
+    if body.from.is_none() {
+        resp.headers_mut().insert(
+            axum::http::header::WARNING,
+            axum::http::HeaderValue::from_static(
+                "299 - \"a skip without from is not safe to retry; send the position you read as from\"",
+            ),
+        );
+    }
+    Ok(resp)
 }
 
 pub async fn recover(

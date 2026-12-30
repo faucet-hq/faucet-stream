@@ -1479,8 +1479,12 @@ faucet feed list
 faucet feed show orders
 faucet feed pause orders archive --reason "warehouse maintenance"
 faucet feed replay orders archive --to-time 2026-11-15T00:00:00Z
-faucet feed skip orders archive --reason "malformed order"
+faucet feed skip orders archive --from 41 --reason "malformed order"
 ```
+
+`skip --from <seq>` names the position you read: the skip applies only while the
+delivery is still there, so running it again cannot skip a second event.
+Without `--from` the skip is relative to the position and is deprecated.
 
 The verbs are `list`, `show`, `create`, `apply`, `delete`, `pause`, `resume`,
 `deliver-now`, `replay`, `skip`, `recover`, `adopt-store`, `events`, `tail`, `stats`,
@@ -1574,6 +1578,7 @@ Selected flags (`faucet serve --help` for the full list):
 | `--pool <name>` | An execution pool this replica serves (#957). Repeatable or comma-separated; env `FAUCET_SERVE_POOLS`. Default: `default` only. A clustered replica claims only runs (and shards) in its pools; a submission to a pool no live member serves — or, unclustered, one this server does not serve — is a `422`. See [Execution pools](/faucet-stream/cookbook/cluster/#execution-pools). |
 | `--pool-wait-timeout-secs <n>` | With `--cluster`: fail a pending run whose pool no live member has served for `n` seconds (error `pool_unavailable`). Unset: such runs stay pending. Must be > 0. |
 | `--body-limit-bytes` / `--shutdown-grace-secs` / `--retain-terminal-runs-secs` / `--idempotency-retention-secs` | Tuning knobs. |
+| `--shutdown-inline-grace-secs` | After the drain window, how long shutdown still waits for a rollback, verify repair or DLQ replay running inside a request (they have no cancel signal and must finish their rewind). Default 30; raise it together with the Helm `terminationGracePeriodSeconds`. New ones are refused while the server drains. |
 | `--no-ui` | Disable the embedded web console at runtime even when the binary was built with `serve-ui`. |
 | `--local-output-retention-days <n>` | How long the local files a run's sinks wrote (jsonl/csv/parquet) are kept before the retention GC reclaims them (default `7`; env `FAUCET_LOCAL_SINK_OUTPUT_RETENTION_DAYS`). `0` disables the automatic sweep. See [Local output retention](#local-output-retention). |
 | `--local-output-in-flight-grace-secs <n>` | Never delete a local output touched within this many seconds — the guard against unlinking a file a run is still writing (default `60`; env `FAUCET_LOCAL_SINK_OUTPUT_IN_FLIGHT_GRACE_SECS`). Raise it above the longest expected gap between a slow source's pages; `0` disables it. |

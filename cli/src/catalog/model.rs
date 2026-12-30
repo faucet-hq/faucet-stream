@@ -58,7 +58,11 @@ pub fn canonicalize_uri(uri: &str, raw_config: &Value, clock: DateTime<FixedOffs
     for (search, replace) in pairs {
         out = out.replace(&search, &replace);
     }
-    faucet_core::redact_uri_credentials(&out)
+    // The frozen form: the dataset id is derived from this text, so a
+    // stronger secret-name matcher must not give existing datasets new ids
+    // (#1168, CORE-S01). Text that is shown or published uses
+    // `faucet_core::redact_uri_credentials`.
+    faucet_core::redact_uri_credentials_identity(&out)
 }
 
 /// A `${now.*}` token together with the literal characters that immediately

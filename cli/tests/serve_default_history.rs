@@ -312,6 +312,31 @@ fn an_unusable_data_directory_refuses_to_start() {
     );
 }
 
+/// #1168 R442: a data directory whose name looks percent-escaped opens the
+/// database and its lock in the same place, and a second server on it refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_awkward_data_directory_name_keeps_the_database_and_lock_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("a%20b?c");
+    let port = free_port();
+    let server = start(serve(port, dir.path(), Some(&data), &[]), port).await;
+    assert!(
+        data.join("history.db").exists(),
+        "the database is in the directory"
+    );
+    assert!(
+        data.join("history.db.lock").exists(),
+        "its lock is beside it"
+    );
+    assert!(
+        !dir.path().join("a b").exists() && !dir.path().join("a b?c").exists(),
+        "no differently named sibling was created"
+    );
+    let err = refused(serve(free_port(), dir.path(), Some(&data), &[]));
+    assert!(err.contains("another faucet server"), "{err}");
+    stop(server);
+}
+
 /// #1051: no schedule ticks more often than every 5 minutes, and a
 /// seconds field is refused — over the API and in a `--schedules` file.
 #[tokio::test(flavor = "multi_thread")]

@@ -59,10 +59,34 @@ const MIGRATION_LOCK: i64 = 0x6661_7563_6574;
 /// Run the migration under a session advisory lock, so instances starting
 /// together take turns: Postgres does not make concurrent `CREATE TABLE IF NOT
 /// EXISTS` of one table safe, and the loser would start degraded (#914).
+///
+/// The migration runs on a pool of its own whose connections wait at most a few
+/// seconds for a table lock (`lock_timeout`), with no statement timeout so long
+/// backfill reads are not cut. A queued `ALTER TABLE` makes every new query on
+/// its table wait behind it, so the migration never waits long for one lock:
+/// each statement retries a bounded number of times
+/// ([`run_ddl`](super::sql::run_ddl)) and startup fails, rather than stalling
+/// peers, when the lock is never free (#1168, R441).
 async fn migrate_serialized(pool: &sqlx::PgPool) -> Result<(), HistoryError> {
     let lock_error =
         |e| classify_backend_error_with_context("taking the run-history migration lock", e);
-    let mut lock = pool.acquire().await.map_err(lock_error)?;
+    let timeout_ms = super::sql::migration_lock_timeout_ms();
+    let set_timeouts = format!("SET lock_timeout = '{timeout_ms}ms'; SET statement_timeout = 0");
+    let migration_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(move |conn, _| {
+            let set_timeouts = set_timeouts.clone();
+            Box::pin(async move {
+                sqlx::Executor::execute(&mut *conn, set_timeouts.as_str()).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .map_err(lock_error)?;
+    let mut lock = migration_pool.acquire().await.map_err(lock_error)?;
+    // Waiting for another migrator's advisory lock is the one wait that may be
+    // long; this connection does nothing else.
     sqlx::query("SET lock_timeout = '120s'")
         .execute(&mut *lock)
         .await
@@ -73,10 +97,11 @@ async fn migrate_serialized(pool: &sqlx::PgPool) -> Result<(), HistoryError> {
                 .await,
         )
         .map_err(lock_error)?;
-    let migrated = super::sql::migrate!(pool);
+    let migrated = super::sql::migrate!(&migration_pool, "BEGIN");
     // Ending the session releases its advisory lock, and the connection never
     // goes back to the pool still holding it.
     let _ = sqlx::Connection::close(lock.detach()).await;
+    migration_pool.close().await;
     migrated
 }
 

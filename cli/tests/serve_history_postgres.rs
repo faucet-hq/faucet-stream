@@ -1706,3 +1706,97 @@ async fn postgres_idempotency_confirm_vs_takeover_lock_order() {
     }
     assert_eq!(confirm_wins + takeover_wins, 20);
 }
+
+/// #1168 R441: while another session holds a conflicting table lock, the
+/// migration waits in short bounded steps: a writer on the table is never
+/// stuck behind its queued lock request for more than about the migration's
+/// own `lock_timeout`, and the migration fails with a clear message once its
+/// attempts are spent, instead of blocking startup (and peers) indefinitely.
+#[tokio::test]
+#[allow(unsafe_code)] // the test sets the migration's debug-build knobs
+#[allow(clippy::disallowed_methods)] // the test paces its own polling
+async fn the_migration_never_queues_a_table_lock_for_long() {
+    use sqlx::Connection as _;
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let db = format!(
+        "faucet_lock_{}",
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let admin = sqlx::PgPool::connect(&url).await.expect("admin connection");
+    sqlx::query(&format!("CREATE DATABASE {db}"))
+        .execute(&admin)
+        .await
+        .expect("create the scratch database");
+    let scratch = match url.rsplit_once('/') {
+        Some((base, _)) => format!("{base}/{db}"),
+        None => panic!("no database in {url}"),
+    };
+    // A first start creates the schema.
+    drop(
+        PostgresHistory::connect(
+            &scratch,
+            Duration::from_secs(3600),
+            Duration::from_secs(30),
+            "first".into(),
+        )
+        .await
+        .expect("first migration"),
+    );
+    // Session A holds a lock that conflicts with the migration's index
+    // statements (SHARE), without blocking plain readers or writers.
+    let mut holder = sqlx::PgConnection::connect(&scratch).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut holder).await.unwrap();
+    sqlx::query("LOCK TABLE faucet_serve_runs IN ROW EXCLUSIVE MODE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    // SAFETY: this test binary runs it alone on these variables.
+    unsafe {
+        std::env::set_var("FAUCET_TEST_MIGRATION_LOCK_TIMEOUT_MS", "300");
+        std::env::set_var("FAUCET_TEST_MIGRATION_LOCK_ATTEMPTS", "3");
+    }
+    let migrating = {
+        let scratch = scratch.clone();
+        tokio::spawn(async move {
+            PostgresHistory::connect(
+                &scratch,
+                Duration::from_secs(3600),
+                Duration::from_secs(30),
+                "second".into(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        })
+    };
+    // Session C writes to the table while the migration's lock request queues
+    // and times out, over and over.
+    let mut writer = sqlx::PgConnection::connect(&scratch).await.unwrap();
+    let mut worst = Duration::ZERO;
+    while !migrating.is_finished() {
+        let t = std::time::Instant::now();
+        sqlx::query("UPDATE faucet_serve_runs SET name = name WHERE false")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        worst = worst.max(t.elapsed());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let outcome = migrating.await.unwrap();
+    unsafe {
+        std::env::remove_var("FAUCET_TEST_MIGRATION_LOCK_TIMEOUT_MS");
+        std::env::remove_var("FAUCET_TEST_MIGRATION_LOCK_ATTEMPTS");
+    }
+    let err = outcome.expect_err("the migration gives up while the lock is held");
+    assert!(
+        err.contains("migration blocked waiting for a lock"),
+        "{err}"
+    );
+    assert!(
+        worst < Duration::from_secs(2),
+        "a writer waited {worst:?} behind the migration's queued lock request"
+    );
+    sqlx::query("ROLLBACK").execute(&mut holder).await.unwrap();
+}

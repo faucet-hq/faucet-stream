@@ -1427,7 +1427,7 @@ impl faucet_core::Source for PostgresSource {
     fn dataset_uri(&self) -> String {
         format!(
             "{}?query={}",
-            faucet_core::redact_uri_credentials(&self.config.connection_url),
+            faucet_core::redact_uri_credentials_identity(&self.config.connection_url),
             self.config.query
         )
     }

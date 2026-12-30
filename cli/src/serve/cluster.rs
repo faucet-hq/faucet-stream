@@ -499,6 +499,7 @@ mod tests {
             cors_origins: vec![],
             body_limit_bytes: 1_048_576,
             shutdown_grace: std::time::Duration::from_secs(60),
+            shutdown_inline_grace: std::time::Duration::from_secs(30),
             retain_terminal_runs: std::time::Duration::from_secs(60),
             idempotency_retention: std::time::Duration::from_secs(60),
             log_retention: std::time::Duration::from_secs(0),

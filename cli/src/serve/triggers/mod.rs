@@ -162,6 +162,7 @@ pub fn spawn_watchers(
                 start_at,
                 lookback_secs,
                 poll_timeout_secs,
+                max_objects_per_poll,
             } => match object_arrival::ObjectArrivalWatcher::build_paged_store(store) {
                 Ok(((s, bucket, prefix), pager)) => {
                     let w = object_arrival::ObjectArrivalWatcher::new(
@@ -176,6 +177,7 @@ pub fn spawn_watchers(
                     )
                     .with_lookback(Duration::from_secs(*lookback_secs))
                     .with_poll_timeout(poll_timeout_secs.map(Duration::from_secs))
+                    .with_max_objects(*max_objects_per_poll)
                     .with_pager(pager);
                     handles.push(tokio::spawn(watcher::run_supervised(
                         w,

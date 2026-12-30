@@ -585,12 +585,25 @@ serve:
     initialDelaySeconds: 5
     periodSeconds: 10
 
+  # Shutdown windows passed to the server (unset = the server defaults, 60 and
+  # 30). terminationGracePeriodSeconds below must cover their sum plus 70 s; the
+  # chart derives that floor from these values (or from the same flags in
+  # serve.extraArgs) and refuses a smaller period, showing the arithmetic.
+  shutdownGraceSecs: null
+  shutdownInlineGraceSecs: null
+
   # Graceful drain: serve handles SIGTERM (--shutdown-grace-secs, default 60).
   # The worst case is the sum of what a stop does in turn: the run drain
   # (shutdown grace 60 s), the cooperative flush of cancelled runs (30 s), the
-  # drain of terminal writes the history refused (15 s), and the run-log
-  # persist and ship (10 s + 10 s), plus 5 s of margin: 60+30+15+10+10+5 = 130.
-  terminationGracePeriodSeconds: 130
+  # rollback / verify / DLQ-replay operations that run inside a request
+  # (--shutdown-inline-grace-secs, default 30 s; they have no cancel signal and
+  # must finish their rewind), the drain of terminal writes the history refused
+  # (15 s), and the run-log persist and ship (10 s + 10 s), plus 5 s of margin:
+  # 60+30+30+15+10+10+5 = 160 with the default windows; the chart refuses a
+  # period below the sum of the windows it passes (or finds in extraArgs) + 70.
+  # UPGRADING from a release whose default was 130: a values file that pinned
+  # 130 (or lower) now fails to render until you raise it or lower the windows.
+  terminationGracePeriodSeconds: 160
 
   podAnnotations: {}
   podLabels: {}

@@ -1240,6 +1240,45 @@ macro_rules! impl_feed_store {
                 Ok(Some(u64::try_from(bytes).unwrap_or(0)))
             }
 
+            async fn do_reaches_bytes(
+                &self,
+                feed: &$crate::FeedUid,
+                from: $crate::Seq,
+                bytes: u64,
+                max_rows: u64,
+            ) -> $crate::Result<Option<bool>> {
+                use sqlx::Row;
+                use $crate::sql::{clamp, seq_param, stmt};
+                let rows = sqlx::query(stmt!(
+                    Self::D,
+                    "SELECT size FROM faucet_feed_events \
+                     WHERE feed = ? AND lane = 0 AND seq >= ? ORDER BY seq LIMIT ?"
+                ))
+                .bind(feed.as_str())
+                .bind(seq_param(from)?)
+                .bind(clamp(max_rows.max(1)))
+                .fetch_all(&self.pool)
+                .await
+                .map_err(Self::be)?;
+                let need = i64::try_from(bytes).unwrap_or(i64::MAX);
+                let read = rows.len() as u64;
+                let mut sum: i64 = 0;
+                for row in rows {
+                    let size: i64 = row.try_get(0).map_err(Self::be)?;
+                    sum = sum.saturating_add(size);
+                    if sum >= need {
+                        return Ok(Some(true));
+                    }
+                }
+                // The read stopped at `max_rows` without reaching the
+                // threshold: more events follow that it did not count, so the
+                // answer is unknown, never "no".
+                if read >= max_rows.max(1) {
+                    return Ok(None);
+                }
+                Ok(Some(false))
+            }
+
             async fn do_tenant_bytes(
                 &self,
                 tenant: &$crate::TenantId,
@@ -1912,6 +1951,20 @@ macro_rules! impl_feed_store {
                 from: $crate::Seq,
             ) -> $crate::Result<Option<u64>> {
                 $crate::sql::each(calls, "bytes_from", || self.do_bytes_from(feed, from)).await
+            }
+
+            async fn reaches_bytes(
+                &self,
+                calls: &faucet_core::io::CallContext,
+                feed: &$crate::FeedUid,
+                from: $crate::Seq,
+                bytes: u64,
+                max_rows: u64,
+            ) -> $crate::Result<Option<bool>> {
+                $crate::sql::each(calls, "reaches_bytes", || {
+                    self.do_reaches_bytes(feed, from, bytes, max_rows)
+                })
+                .await
             }
 
             async fn tenant_bytes(

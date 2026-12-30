@@ -25,7 +25,7 @@ use super::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Calls made against the primary for one request when it is unreachable.
@@ -82,6 +82,8 @@ pub struct FallbackHistory {
     connector: Option<PrimaryConnector>,
     fallback: MemoryHistory,
     degraded: AtomicBool,
+    /// Moves on every switch between the primary and the fallback.
+    transitions: AtomicU64,
     /// `"postgres"` / `"sqlite"` — for log + metric context.
     label: &'static str,
     /// Base of [`last_ok_ms`](Self::last_ok_ms).
@@ -108,6 +110,7 @@ impl FallbackHistory {
             connector: None,
             fallback: MemoryHistory::new(idem_retention),
             degraded: AtomicBool::new(false),
+            transitions: AtomicU64::new(0),
             label,
             epoch: std::time::Instant::now(),
             last_ok_ms: std::sync::atomic::AtomicU64::new(0),
@@ -145,6 +148,7 @@ impl FallbackHistory {
             connector: None,
             fallback: MemoryHistory::new(idem_retention),
             degraded: AtomicBool::new(true),
+            transitions: AtomicU64::new(0),
             label,
             epoch: std::time::Instant::now(),
             last_ok_ms: std::sync::atomic::AtomicU64::new(0),
@@ -168,6 +172,7 @@ impl FallbackHistory {
             connector: Some(connector),
             fallback: MemoryHistory::new(idem_retention),
             degraded: AtomicBool::new(true),
+            transitions: AtomicU64::new(0),
             label,
             epoch: std::time::Instant::now(),
             last_ok_ms: std::sync::atomic::AtomicU64::new(0),
@@ -227,6 +232,7 @@ impl FallbackHistory {
 
     fn leave_degraded(&self) {
         if self.degraded.swap(false, Ordering::AcqRel) {
+            self.transitions.fetch_add(1, Ordering::SeqCst);
             tracing::warn!(
                 backend = self.label,
                 "run-history backend reachable again; leaving degraded mode"
@@ -269,6 +275,9 @@ impl FallbackHistory {
     fn trip(&self, err: &HistoryError) {
         self.mark_since();
         if !self.degraded.swap(true, Ordering::AcqRel) {
+            // Before the failed call falls through to the fallback, so a reader
+            // that sees its answer also sees the new generation (#1168, R409).
+            self.transitions.fetch_add(1, Ordering::SeqCst);
             tracing::error!(
                 backend = self.label,
                 error = %err,
@@ -532,6 +541,10 @@ impl RunHistory for FallbackHistory {
         via!(self, p => p.recover_orphans(), f => f.recover_orphans())
     }
 
+    async fn repair_labels(&self, limit: usize) -> Result<usize, HistoryError> {
+        via!(self, p => p.repair_labels(limit), f => f.repair_labels(limit))
+    }
+
     async fn renew_leases(&self) -> Result<usize, HistoryError> {
         strict!(self, p => p.renew_leases(), f => f.renew_leases())
     }
@@ -744,6 +757,12 @@ impl RunHistory for FallbackHistory {
     async fn trigger_edge_retract(&self, trigger: &str, ordinal: u64) -> Result<(), HistoryError> {
         strict!(self, p => p.trigger_edge_retract(trigger, ordinal), f => f.trigger_edge_retract(trigger, ordinal))
     }
+    async fn trigger_edge_confirm(&self, trigger: &str, ordinal: u64) -> Result<(), HistoryError> {
+        strict!(self, p => p.trigger_edge_confirm(trigger, ordinal), f => f.trigger_edge_confirm(trigger, ordinal))
+    }
+    async fn trigger_edge_pending(&self, trigger: &str) -> Result<Option<u64>, HistoryError> {
+        strict!(self, p => p.trigger_edge_pending(trigger), f => f.trigger_edge_pending(trigger))
+    }
 
     async fn record_audit(&self, entry: &AuditEntry) -> Result<(), HistoryError> {
         via!(self, p => p.record_audit(entry), f => f.record_audit(entry))
@@ -884,6 +903,13 @@ impl RunHistory for FallbackHistory {
         depth: u32,
     ) -> Result<Vec<crate::serve::history::catalog::CatalogLineageEdge>, HistoryError> {
         via!(self, p => p.catalog_lineage(root, depth), f => f.catalog_lineage(root, depth))
+    }
+    async fn catalog_lineage_report(
+        &self,
+        root: Option<&str>,
+        depth: u32,
+    ) -> Result<crate::serve::history::catalog::LineageReport, HistoryError> {
+        via!(self, p => p.catalog_lineage_report(root, depth), f => f.catalog_lineage_report(root, depth))
     }
     async fn tenant_upsert(
         &self,
@@ -1283,6 +1309,15 @@ impl RunHistory for FallbackHistory {
     async fn schedule_delete(&self, name: &str) -> Result<bool, HistoryError> {
         strict!(self, p => p.schedule_delete(name), f => f.schedule_delete(name))
     }
+
+    async fn schedule_delete_expecting(
+        &self,
+        name: &str,
+        id: &str,
+        revision: u64,
+    ) -> Result<bool, HistoryError> {
+        strict!(self, p => p.schedule_delete_expecting(name, id, revision), f => f.schedule_delete_expecting(name, id, revision))
+    }
     async fn feed_insert(&self, feed: &super::feeds::FeedRecord) -> Result<bool, HistoryError> {
         strict!(self, p => p.feed_insert(feed), f => f.feed_insert(feed))
     }
@@ -1418,6 +1453,10 @@ impl RunHistory for FallbackHistory {
 
     fn degraded(&self) -> bool {
         self.is_degraded()
+    }
+
+    fn store_generation(&self) -> u64 {
+        self.transitions.load(Ordering::SeqCst)
     }
 
     async fn recover_degraded(&self) -> bool {
@@ -2029,6 +2068,21 @@ mod tests {
         // Subsequent reads are served from the in-memory fallback.
         let got = fb.get("r1").await.unwrap();
         assert_eq!(got.unwrap().run_id, "r1");
+    }
+
+    #[tokio::test]
+    async fn the_store_generation_moves_on_every_switch() {
+        // #1168 R409: a read of several calls compares it to know one store
+        // served them all.
+        let fb = FallbackHistory::healthy(Box::new(AlwaysFail), Duration::from_secs(60), "test");
+        let g0 = fb.store_generation();
+        fb.mark_unreachable();
+        let g1 = fb.store_generation();
+        assert_ne!(g0, g1, "tripping moves the generation");
+        fb.mark_unreachable();
+        assert_eq!(fb.store_generation(), g1, "already degraded: no switch");
+        fb.leave_degraded();
+        assert_ne!(fb.store_generation(), g1, "leaving degraded moves it again");
     }
 
     #[tokio::test]

@@ -558,6 +558,7 @@ async fn server_with_sqlite_history_persists_runs() {
         cors_origin: vec![],
         body_limit_bytes: 1_048_576,
         shutdown_grace_secs: 5,
+        shutdown_inline_grace_secs: 30,
         retain_terminal_runs_secs: 604_800,
         idempotency_retention_secs: 86_400,
         log_retention_secs: 604_800,
@@ -3501,4 +3502,303 @@ async fn deleting_a_tenant_removes_queued_completion_deliveries() {
             .is_none()
     );
     assert!(h.claim_completion_callback().await.unwrap().is_none());
+}
+
+/// #1168 R443: a database this binary refuses is not modified before the
+/// refusal: no table or index is created in it.
+#[tokio::test]
+async fn a_refused_database_receives_no_writes() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("future.db");
+    let url = format!("sqlite:{}?mode=rwc", path.display());
+    {
+        let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for stmt in [
+            "CREATE TABLE faucet_serve_schema (id TEXT PRIMARY KEY, version TEXT NOT NULL)",
+            "INSERT INTO faucet_serve_schema VALUES ('schema','99')",
+        ] {
+            sqlx::query(stmt).execute(&mut conn).await.unwrap();
+        }
+        conn.close().await.unwrap();
+    }
+    let err = SqliteHistory::connect(
+        &format!("sqlite:{}", path.display()),
+        Duration::from_secs(60),
+        Duration::from_secs(30),
+        "i1".into(),
+    )
+    .await
+    .err()
+    .expect("a newer schema without min_readable is refused");
+    assert!(
+        faucet_cli::serve::history::sql::schema_too_new(&err),
+        "{err}"
+    );
+    let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let objects: Vec<(String,)> = sqlx::query_as(
+        "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        objects,
+        vec![("faucet_serve_schema".to_string(),)],
+        "nothing was created in a refused database"
+    );
+}
+
+/// #1168 R438 / R439: a run whose label rows are incomplete or absent (a v11
+/// peer wrote it, or a migration was interrupted) is indexed by the startup
+/// pass and by the periodic repair, and a label filter then finds it.
+#[tokio::test]
+async fn label_rows_are_completed_at_startup_and_by_the_repair() {
+    use faucet_cli::serve::history::labels::LabelFilter;
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.db");
+    let url = format!("sqlite:{}?mode=rwc", path.display());
+    let labelled = |id: &str| {
+        let mut labels = BTreeMap::new();
+        labels.insert("env".to_string(), "prod".to_string());
+        labels.insert("team".to_string(), "data".to_string());
+        RunRecord::queued(id.into(), None, labels, None, Utc::now())
+    };
+    let filter = |raw: &str| ListFilter {
+        labels: vec![LabelFilter::parse(raw).unwrap()],
+        limit: 50,
+        ..Default::default()
+    };
+    {
+        let s = SqliteHistory::connect(
+            &format!("sqlite:{}", path.display()),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            "i1".into(),
+        )
+        .await
+        .unwrap();
+        for id in ["a", "b", "c"] {
+            s.upsert(&labelled(id)).await.unwrap();
+        }
+        assert_eq!(s.list(&filter("team:data")).await.unwrap().runs.len(), 3);
+    }
+    // Interrupted migration: run "a" kept one of its two labels and was never
+    // marked complete; a v11 peer wrote "b" with no label rows at all.
+    {
+        let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for stmt in [
+            "UPDATE faucet_serve_runs SET labels_v = NULL WHERE run_id IN ('a','b')",
+            "DELETE FROM faucet_serve_run_labels WHERE run_id = 'a' AND key = 'team'",
+            "DELETE FROM faucet_serve_run_labels WHERE run_id = 'b'",
+        ] {
+            sqlx::query(stmt).execute(&mut conn).await.unwrap();
+        }
+        conn.close().await.unwrap();
+    }
+    // Startup completes both before the server serves.
+    let s = SqliteHistory::connect(
+        &format!("sqlite:{}", path.display()),
+        Duration::from_secs(60),
+        Duration::from_secs(30),
+        "i2".into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.list(&filter("team:data")).await.unwrap().runs.len(),
+        3,
+        "the startup pass restored the missing label rows"
+    );
+    // A peer that predates the marker writes a run after startup: the repair
+    // finds it.
+    {
+        let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for stmt in [
+            "UPDATE faucet_serve_runs SET labels_v = NULL WHERE run_id = 'c'",
+            "DELETE FROM faucet_serve_run_labels WHERE run_id = 'c'",
+        ] {
+            sqlx::query(stmt).execute(&mut conn).await.unwrap();
+        }
+        conn.close().await.unwrap();
+    }
+    assert_eq!(s.list(&filter("env:prod")).await.unwrap().runs.len(), 2);
+    assert_eq!(s.repair_labels(10).await.unwrap(), 1);
+    assert_eq!(s.list(&filter("env:prod")).await.unwrap().runs.len(), 3);
+    assert_eq!(s.repair_labels(10).await.unwrap(), 0, "nothing is left");
+}
+
+/// #1168 CORE-R19: a confirmed crossing is settled in the stored edge: it is
+/// no longer pending, a retract cannot undo it, and the next rise opens a new
+/// pending crossing.
+#[tokio::test]
+async fn a_confirmed_crossing_is_settled_and_cannot_be_retracted() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "edges.db").await;
+    let first = s.trigger_edge_rise("q").await.unwrap().expect("rises");
+    assert_eq!(s.trigger_edge_pending("q").await.unwrap(), Some(first));
+    s.trigger_edge_confirm("q", first).await.unwrap();
+    assert_eq!(s.trigger_edge_pending("q").await.unwrap(), None, "settled");
+    s.trigger_edge_retract("q", first).await.unwrap();
+    assert_eq!(
+        s.trigger_edge_current("q").await.unwrap(),
+        Some(first),
+        "a confirmed crossing stays disarmed"
+    );
+    // Confirming an ordinal that is not the latest does nothing.
+    s.trigger_edge_confirm("q", first + 5).await.unwrap();
+    s.trigger_edge_rearm("q").await.unwrap();
+    let second = s
+        .trigger_edge_rise("q")
+        .await
+        .unwrap()
+        .expect("rises again");
+    assert_eq!(second, first + 1);
+    assert_eq!(s.trigger_edge_pending("q").await.unwrap(), Some(second));
+    // An unconfirmed rise can still be retracted.
+    s.trigger_edge_retract("q", second).await.unwrap();
+    assert_eq!(s.trigger_edge_pending("q").await.unwrap(), None);
+}
+
+/// #1168 R412: a rooted lineage read touches only the edges around its root;
+/// an unreadable edge there is skipped and counted (`partial`), an unreadable
+/// edge elsewhere is never read.
+#[tokio::test]
+async fn a_rooted_lineage_read_reports_unreadable_neighbours_and_ignores_the_rest() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "lineage.db").await;
+    let mut conn = sqlx::SqliteConnection::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("lineage.db").display()
+    ))
+    .await
+    .unwrap();
+    for (src, dst) in [("a", "b"), ("x", "y")] {
+        sqlx::query("INSERT INTO faucet_catalog_edges (src_id, dst_id, last_seen, body) VALUES (?, ?, '2026-01-01T00:00:00.000000000Z', 'not json')")
+            .bind(src)
+            .bind(dst)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let report = s.catalog_lineage_report(Some("a"), 3).await.unwrap();
+    assert!(report.edges.is_empty());
+    assert_eq!(report.skipped, 1, "only the edge next to the root was read");
+    let elsewhere = s.catalog_lineage_report(Some("z"), 3).await.unwrap();
+    assert_eq!(
+        elsewhere.skipped, 0,
+        "an unrelated unreadable edge is not read"
+    );
+}
+
+/// #1168 CORE-R21: an original-key marker of a version-2 trigger fire is not
+/// taken over as an abandoned claim; another version-2 marker is a replay, a
+/// real version-1 fire (another fingerprint) conflicts.
+#[tokio::test]
+async fn a_trigger_marker_is_never_taken_over_as_abandoned() {
+    use faucet_cli::serve::history::{Claim, InDoubtPolicy};
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "markers.db").await;
+    let window = Duration::from_secs(3600);
+    let eager = || InDoubtPolicy {
+        after: Duration::ZERO,
+        takeover: true,
+    };
+    assert!(matches!(
+        s.claim_idempotency_confirmed("trig:t:k", "v2-marker", "trigmarker:a", window, eager())
+            .await
+            .unwrap(),
+        Claim::Fresh
+    ));
+    // Another version-2 event sharing the original key: a replay, not a conflict.
+    assert!(matches!(
+        s.claim_idempotency_confirmed("trig:t:k", "v2-marker", "trigmarker:b", window, eager())
+            .await
+            .unwrap(),
+        Claim::Replay(id) if id == "trigmarker:a"
+    ));
+    // A version-1 fire (its own fingerprint) conflicts, however old the marker.
+    assert!(matches!(
+        s.claim_idempotency_confirmed("trig:t:k", "request-fp", "run-1", window, eager())
+            .await
+            .unwrap(),
+        Claim::Conflict
+    ));
+    // Released, the key is free again.
+    s.release_idempotency("trigmarker:a").await.unwrap();
+    assert!(matches!(
+        s.claim_idempotency_confirmed("trig:t:k", "request-fp", "run-1", window, eager())
+            .await
+            .unwrap(),
+        Claim::Fresh
+    ));
+}
+
+/// #1168 R412: the unrooted lineage read also skips an unreadable edge and
+/// reports it, and an edge two hops reach is counted once.
+#[tokio::test]
+async fn the_whole_graph_read_skips_and_counts_unreadable_edges() {
+    use sqlx::Connection as _;
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(&dir, "whole.db").await;
+    let mut conn = sqlx::SqliteConnection::connect(&format!(
+        "sqlite:{}",
+        dir.path().join("whole.db").display()
+    ))
+    .await
+    .unwrap();
+    for (src, dst) in [("a", "b"), ("b", "c")] {
+        sqlx::query("INSERT INTO faucet_catalog_edges (src_id, dst_id, last_seen, body) VALUES (?, ?, '2026-01-01T00:00:00.000000000Z', 'not json')")
+            .bind(src)
+            .bind(dst)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    let all = s.catalog_lineage_report(None, 3).await.unwrap();
+    assert!(all.edges.is_empty());
+    assert_eq!(all.skipped, 2);
+    // Rooted at b, both edges touch the frontier at hop 1 and again at hop 2
+    // (a and c are reached): each is still counted once.
+    let rooted = s.catalog_lineage_report(Some("b"), 3).await.unwrap();
+    assert_eq!(rooted.skipped, 2);
+}
+
+/// A migration step that hit a lock timeout (SQLSTATE 55P03) is retried, and
+/// one that failed any other way is not (#1168, R441).
+#[tokio::test]
+async fn a_migration_step_retries_only_a_lock_timeout_by_code() {
+    use faucet_cli::serve::history::HistoryError;
+    use faucet_cli::serve::history::sql::{LOCK_TIMEOUT_TAG, retrying_locks};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = AtomicUsize::new(0);
+    let out = retrying_locks("test step", || async {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(HistoryError::BackendClassified {
+                message: format!("step: busy ({LOCK_TIMEOUT_TAG})"),
+                transience: faucet_cli::serve::history::Transience::Transient,
+            })
+        } else {
+            Ok(7)
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(out, 7);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    let calls = AtomicUsize::new(0);
+    let err = retrying_locks("test step", || async {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Err::<(), _>(HistoryError::BackendClassified {
+            message: "step: syntax error".into(),
+            transience: faucet_cli::serve::history::Transience::Unknown,
+        })
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("syntax error"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

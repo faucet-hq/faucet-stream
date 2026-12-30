@@ -512,6 +512,7 @@ pub async fn reload(
     rec: &crate::serve::history::RunRecord,
     body: &str,
 ) -> Result<LoadedSubmission, ServeError> {
+    check_default_base(state, rec)?;
     let principal = Principal::stored(state, AuthContext::runtime(), rec);
     let opened = crate::serve::sealed::open_body(state, &rec.run_id, body)?;
     let body = crate::serve::sealed::unseal(state, &rec.run_id, &opened).await?;
@@ -528,6 +529,92 @@ pub async fn reload(
     .await?;
     check_dynamic_rows(&loaded, rec.dynamic_rows_digest.as_deref())?;
     Ok(loaded)
+}
+
+/// How long a claimed run waits for this server's `--default-config` to match
+/// the one it was admitted under before it fails. A reload reaches one server
+/// at a time, so during a default-config rollout a mismatch is usually this
+/// server not having reloaded yet; the claim retries in place meanwhile.
+const DEFAULT_BASE_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A stored run executes on whichever replica claims it, but its config was
+/// merged with the `--default-config` of the replica that admitted it. A
+/// replica whose default config is another document would run the same body
+/// against other defaults (another sink, state store, transforms). Within
+/// [`DEFAULT_BASE_GRACE`] of the first mismatch the load is retried (an
+/// unavailable answer: the claim loop retries it, and this server may reload
+/// meanwhile); past it the run fails and must be submitted again (#1168,
+/// R300). A record without a digest (a run admitted by an older release, or
+/// without a default config) is run as before.
+fn check_default_base(
+    state: &ServerState,
+    rec: &crate::serve::history::RunRecord,
+) -> Result<(), ServeError> {
+    check_default_base_within(state, rec, DEFAULT_BASE_GRACE)
+}
+
+/// When this process first saw each run's default config mismatch.
+static FIRST_MISMATCH: std::sync::LazyLock<dashmap::DashMap<String, std::time::Instant>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// Forget a run's mismatch clock (the run ended or was cancelled here).
+pub fn forget_default_base_mismatch(run_id: &str) {
+    FIRST_MISMATCH.remove(run_id);
+}
+
+/// The marker a mismatch answer starts with, so the claim loop can hand the
+/// run back to a replica that matches instead of waiting in place.
+pub const DEFAULT_CONFIG_CHANGED: &str = "default_config_changed:";
+
+fn check_default_base_within(
+    state: &ServerState,
+    rec: &crate::serve::history::RunRecord,
+    grace: std::time::Duration,
+) -> Result<(), ServeError> {
+    let Some(admitted) = rec.default_base_digest.as_deref() else {
+        return Ok(());
+    };
+    let current = state.default_base_digest();
+    if current.as_deref() == Some(admitted) {
+        FIRST_MISMATCH.remove(&rec.run_id);
+        return Ok(());
+    }
+    let short = |d: Option<&str>| d.map_or("none".to_string(), |d| d.chars().take(12).collect());
+    let since = *FIRST_MISMATCH
+        .entry(rec.run_id.clone())
+        .or_insert_with(std::time::Instant::now);
+    // A live member that has the run's default config can run it: the claim
+    // hands the run back so that member takes it, and the run does not fail
+    // while one exists.
+    let peer_has_it = state
+        .cluster()
+        .live_members()
+        .iter()
+        .any(|m| m.default_base() == Some(admitted));
+    if peer_has_it || since.elapsed() < grace {
+        return Err(ServeError::Unavailable(format!(
+            "{DEFAULT_CONFIG_CHANGED} this server's --default-config is not the one the run was \
+             admitted under; {}",
+            if peer_has_it {
+                "another member has it"
+            } else {
+                "retrying"
+            }
+        )));
+    }
+    FIRST_MISMATCH.remove(&rec.run_id);
+    tracing::warn!(
+        run_id = %rec.run_id,
+        admitted = %short(Some(admitted)),
+        current = %short(current.as_deref()),
+        "a claimed run was admitted under a different --default-config; failing it"
+    );
+    Err(ServeError::Unprocessable {
+        message: "default_config_changed: the run was admitted under a different \
+                  --default-config than this server has; submit it again"
+            .into(),
+        details: None,
+    })
 }
 
 fn has_dynamic_rows(loaded: &LoadedSubmission) -> Result<bool, ServeError> {
@@ -2395,6 +2482,110 @@ mod templates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1168 R300 (review): while a live member advertises the run's default
+    /// config the run is never failed; it is handed back for that member.
+    #[test]
+    fn a_run_is_handed_back_not_failed_while_a_peer_has_its_default_config() {
+        let state = crate::serve::test_support::test_state();
+        let mut rec = crate::serve::history::RunRecord::queued(
+            "r-peer".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        rec.default_base_digest = Some("cccccccccccccccccccc".into());
+        state.set_default_base_digest(Some("dddddddddddddddddddd".into()));
+        let now = chrono::Utc::now();
+        state
+            .cluster()
+            .set_live_members(vec![crate::serve::history::InstanceRecord {
+                instance_id: "peer".into(),
+                started_at: now,
+                last_heartbeat: now,
+                listen: None,
+                max_concurrent: 1,
+                in_flight: 0,
+                state_format: 1,
+                pools: None,
+                capabilities: Some(crate::serve::history::instance_capabilities_with(Some(
+                    "cccccccccccccccccccc",
+                ))),
+                clock_offset_ms: None,
+            }]);
+        let err = check_default_base_within(&state, &rec, std::time::Duration::ZERO).unwrap_err();
+        assert!(
+            matches!(&err, ServeError::Unavailable(m) if m.starts_with(DEFAULT_CONFIG_CHANGED) && m.contains("another member")),
+            "{err:?}"
+        );
+        forget_default_base_mismatch("r-peer");
+        state.cluster().set_live_members(Vec::new());
+        let err = check_default_base_within(&state, &rec, std::time::Duration::ZERO).unwrap_err();
+        assert!(matches!(err, ServeError::Unprocessable { .. }), "{err:?}");
+    }
+
+    /// #1168 R300: a stored run executes only where the `--default-config` it
+    /// was admitted under is the one this server has.
+    #[test]
+    fn a_run_admitted_under_other_defaults_waits_then_fails_its_claim() {
+        let state = crate::serve::test_support::test_state();
+        let mut rec = crate::serve::history::RunRecord::queued(
+            "r1".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        let long = std::time::Duration::from_secs(3600);
+        // No digest recorded (an older run, or no default config): runs as before.
+        assert!(check_default_base_within(&state, &rec, long).is_ok());
+        rec.default_base_digest = Some("aaaaaaaaaaaaaaaaaaaa".into());
+        // A mismatch within the grace window is retried, not failed: this
+        // server may simply not have reloaded yet.
+        let waiting = check_default_base_within(&state, &rec, long).unwrap_err();
+        assert!(matches!(waiting, ServeError::Unavailable(_)), "{waiting:?}");
+        // After the reload the claim goes through.
+        state.set_default_base_digest(Some("aaaaaaaaaaaaaaaaaaaa".into()));
+        assert!(check_default_base_within(&state, &rec, long).is_ok());
+        // A server that never matches fails the run once the window is over.
+        state.set_default_base_digest(Some("bbbbbbbbbbbbbbbbbbbb".into()));
+        assert!(matches!(
+            check_default_base_within(&state, &rec, long),
+            Err(ServeError::Unavailable(_))
+        ));
+        let err = check_default_base_within(&state, &rec, std::time::Duration::ZERO).unwrap_err();
+        assert!(
+            matches!(&err, ServeError::Unprocessable { message, .. } if message.starts_with("default_config_changed")),
+            "{err:?}"
+        );
+    }
+
+    /// The digest covers the composed document, not resolved values: a changed
+    /// environment variable behind `${env:…}` does not change it, a changed
+    /// sink does.
+    #[test]
+    fn the_default_base_digest_ignores_resolved_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.yaml");
+        let write = |sink: &str, env_default: &str| {
+            std::fs::write(
+                &path,
+                format!(
+                    "version: 1\nvars: {{ token: \"${{env:FAUCET_R300_TOKEN:-{env_default}}}\" }}\npipeline:\n  sink: {{ type: {sink}, config: {{}} }}\n"
+                ),
+            )
+            .unwrap();
+            crate::serve::server::default_base_digest(&path, None).expect("composes")
+        };
+        let a = write("jsonl", "one");
+        assert_eq!(a, write("jsonl", "one"), "stable");
+        assert_ne!(
+            a,
+            write("stdout", "one"),
+            "a changed sink is another document"
+        );
+    }
 
     #[test]
     fn a_generated_run_checks_the_admitted_row_identities() {

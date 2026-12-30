@@ -226,6 +226,103 @@ pub struct ObjectArrivalWatcher {
     /// The same store, listed page by page so a key object_store cannot
     /// read is skipped rather than failing the listing.
     pager: Option<Arc<dyn PaginatedListStore>>,
+    /// `max_objects_per_poll`; `None` = the mode's default.
+    max_objects: Option<u64>,
+    /// Consecutive polls every live member advertised `trigger_keys_v2`.
+    v2_observations: u32,
+}
+
+/// Polls in a row every member must advertise the version-2 key capability
+/// before it is adopted (and recorded for good).
+const KEY_V2_OBSERVATIONS: u32 = 3;
+
+/// Default most new objects one `per_object` poll holds: the oldest fire, the
+/// rest wait for later polls (#1168, CORE-R22).
+pub const DEFAULT_MAX_OBJECTS_PER_OBJECT: usize = 10_000;
+
+/// Default ceiling of a `batch` poll, which must not fire part of a batch:
+/// finding more fails the poll.
+pub const DEFAULT_MAX_OBJECTS_PER_BATCH: usize = 1_000_000;
+
+/// The shortest whole-listing deadline: a large prefix takes as long as it
+/// takes while pages keep arriving, but not forever.
+const MIN_LISTING_DEADLINE: Duration = Duration::from_secs(600);
+
+/// An object ordered by `(last_modified, key)`, oldest first.
+struct ByAge(ListedObject);
+
+impl PartialEq for ByAge {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for ByAge {}
+impl PartialOrd for ByAge {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for ByAge {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .last_modified
+            .cmp(&other.0.last_modified)
+            .then_with(|| self.0.key.cmp(&other.0.key))
+    }
+}
+
+/// The new objects one listing keeps, bounded. `per_object` keeps the oldest
+/// `cap` (a max-heap evicts the newest), so what fires is always the oldest
+/// and the watermark never passes an object still waiting; `batch` keeps all
+/// and fails past `cap`, because a batch run covers every new object or none.
+struct Candidates {
+    batch: bool,
+    cap: usize,
+    held: std::collections::BinaryHeap<ByAge>,
+    seen: usize,
+    capped: bool,
+}
+
+impl Candidates {
+    fn new(batch: bool, cap: usize) -> Self {
+        Self {
+            batch,
+            cap: cap.max(1),
+            held: std::collections::BinaryHeap::new(),
+            seen: 0,
+            capped: false,
+        }
+    }
+
+    fn push(&mut self, o: ListedObject) -> Result<(), String> {
+        self.seen += 1;
+        if self.batch && self.seen > self.cap {
+            return Err(format!(
+                "listing objects: more than {} new objects in one poll; a batch run covers every \
+                 new object, so it is not split: raise max_objects_per_poll or use \
+                 mode: per_object",
+                self.cap
+            ));
+        }
+        self.held.push(ByAge(o));
+        if self.held.len() > self.cap {
+            self.held.pop();
+            self.capped = true;
+        }
+        Ok(())
+    }
+
+    fn into_sorted(self) -> (Vec<ListedObject>, bool) {
+        let capped = self.capped;
+        (
+            self.held
+                .into_sorted_vec()
+                .into_iter()
+                .map(|b| b.0)
+                .collect(),
+            capped,
+        )
+    }
 }
 
 /// Keys asked for per listing page.
@@ -314,7 +411,59 @@ impl ObjectArrivalWatcher {
             poll_timeout: None,
             page_timeout: super::watcher::default_poll_timeout(poll),
             pager: None,
+            max_objects: None,
+            v2_observations: 0,
         }
+    }
+
+    /// The key shape new events use. Once every live member has advertised
+    /// the capability for [`KEY_V2_OBSERVATIONS`] polls in a row, the decision
+    /// is stored for the trigger (a ratchet shared by every replica, read at
+    /// each poll), so a later capability flap cannot move events back to the
+    /// original keys; until then the original keys are used (#1168, CORE-R21).
+    async fn key_version(&mut self, state: &ServerState) -> u8 {
+        let history = state.history();
+        let key = format!("trigger_keyv:{}", self.name);
+        if matches!(history.meta_get(&key).await, Ok(Some(v)) if v == "2") {
+            return 2;
+        }
+        match crate::runtime::server::members_have(
+            state,
+            crate::serve::history::CAP_TRIGGER_KEYS_V2,
+        )
+        .await
+        {
+            Ok(true) => self.v2_observations += 1,
+            _ => self.v2_observations = 0,
+        }
+        if self.v2_observations >= KEY_V2_OBSERVATIONS && history.meta_put(&key, "2").await.is_ok()
+        {
+            return 2;
+        }
+        1
+    }
+
+    /// Bound the new objects one poll holds (`max_objects_per_poll`).
+    #[must_use]
+    pub fn with_max_objects(mut self, limit: Option<u64>) -> Self {
+        self.max_objects = limit;
+        self
+    }
+
+    /// How many new objects one poll may hold, by mode.
+    fn object_cap(&self) -> usize {
+        match (self.max_objects, self.mode) {
+            (Some(n), _) => usize::try_from(n).unwrap_or(usize::MAX),
+            (None, ArrivalMode::PerObject) => DEFAULT_MAX_OBJECTS_PER_OBJECT,
+            (None, ArrivalMode::Batch) => DEFAULT_MAX_OBJECTS_PER_BATCH,
+        }
+    }
+
+    /// The longest a whole listing may take: `poll_timeout_secs` when set,
+    /// else the larger of the page limit and ten minutes.
+    fn listing_deadline(&self) -> Duration {
+        self.poll_timeout
+            .unwrap_or_else(|| self.page_timeout.max(MIN_LISTING_DEADLINE))
     }
 
     /// List through `pager` (the same store, page by page).
@@ -407,14 +556,47 @@ impl ObjectArrivalWatcher {
     /// List the prefix, keeping only the objects the cursor has not fired:
     /// memory follows the new objects, not the size of the prefix.
     async fn list_new(&self) -> Result<Vec<ListedObject>, String> {
+        let deadline = self.listing_deadline();
+        let mut keep = Candidates::new(matches!(self.mode, ArrivalMode::Batch), self.object_cap());
+        let listed = tokio::time::timeout(deadline, self.collect_new(&mut keep)).await;
+        match listed {
+            Err(_) => {
+                super::metrics::listing_timeout(&self.name);
+                return Err(format!(
+                    "listing objects: the listing did not finish within {}s; raise \
+                     poll_timeout_secs if the prefix is that large",
+                    deadline.as_secs()
+                ));
+            }
+            Ok(Err(e)) => {
+                if e.contains("max_objects_per_poll") {
+                    super::metrics::listing_capped(&self.name);
+                }
+                return Err(e);
+            }
+            Ok(Ok(())) => {}
+        }
+        let (objects, capped) = keep.into_sorted();
+        if capped {
+            super::metrics::listing_capped(&self.name);
+            tracing::info!(
+                trigger = %self.name,
+                cap = self.object_cap(),
+                "more new objects than one poll holds: the oldest fire now, the rest on later polls"
+            );
+        }
+        Ok(objects)
+    }
+
+    async fn collect_new(&self, keep: &mut Candidates) -> Result<(), String> {
         if let Some(pager) = &self.pager {
-            return self.list_paged(pager.as_ref()).await;
+            return self.list_paged(pager.as_ref(), keep).await;
         }
         let prefix_path = self.prefix.as_deref().map(object_store::path::Path::from);
         let mut stream = self.store.list(prefix_path.as_ref());
-        let mut out = Vec::new();
-        // Bound each wait for the store, not the whole listing: a large
-        // prefix takes as long as it takes while pages keep arriving.
+        // Bound each wait for the store: a large prefix takes as long as it
+        // takes while pages keep arriving (the whole listing has its own,
+        // longer, deadline).
         loop {
             let next = tokio::time::timeout(self.page_timeout, stream.next())
                 .await
@@ -432,12 +614,16 @@ impl ObjectArrivalWatcher {
                 ),
                 None => format!("listing objects: {e}"),
             })?;
-            self.keep_if_new(meta, &mut out);
+            self.keep_if_new(meta, keep)?;
         }
-        Ok(out)
+        Ok(())
     }
 
-    fn keep_if_new(&self, meta: object_store::ObjectMeta, out: &mut Vec<ListedObject>) {
+    fn keep_if_new(
+        &self,
+        meta: object_store::ObjectMeta,
+        keep: &mut Candidates,
+    ) -> Result<(), String> {
         let o = ListedObject {
             key: meta.location.to_string(),
             last_modified: meta.last_modified,
@@ -445,8 +631,9 @@ impl ObjectArrivalWatcher {
             etag: meta.e_tag,
         };
         if self.cursor.is_new(&o) {
-            out.push(o);
+            keep.push(o)?;
         }
+        Ok(())
     }
 
     /// [`Self::list_new`] page by page. A page holding a key object_store
@@ -456,16 +643,21 @@ impl ObjectArrivalWatcher {
     async fn list_paged(
         &self,
         pager: &dyn PaginatedListStore,
-    ) -> Result<Vec<ListedObject>, String> {
+        keep: &mut Candidates,
+    ) -> Result<(), String> {
         let prefix = self
             .prefix
             .as_deref()
             .map(object_store::path::Path::from)
             .filter(|p| !p.as_ref().is_empty())
             .map(|p| format!("{}/", p.as_ref()));
-        let mut out = Vec::new();
         let mut offset: Option<String> = None;
         let mut token: Option<String> = None;
+        // Every continuation token this listing was given: a store that hands
+        // one back (on any page, current or earlier) is in a pagination fault
+        // and would loop; the poll fails and the cursor stays (#1168,
+        // CORE-R22).
+        let mut tokens_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut size = LIST_PAGE;
         let mut skipped = 0usize;
         loop {
@@ -488,15 +680,19 @@ impl ObjectArrivalWatcher {
             })?;
             match page {
                 Ok(page) => {
-                    let empty = page.result.objects.is_empty();
                     for meta in page.result.objects {
-                        self.keep_if_new(meta, &mut out);
+                        self.keep_if_new(meta, keep)?;
                     }
                     match page.page_token {
-                        Some(t) if !empty || token.as_deref() != Some(t.as_str()) => {
-                            token = Some(t)
+                        Some(t) => {
+                            if !tokens_seen.insert(t.clone()) {
+                                return Err("listing objects: the store repeated a page token \
+                                     (pagination fault); nothing fires and the cursor is unchanged"
+                                    .into());
+                            }
+                            token = Some(t);
                         }
-                        _ => return Ok(out),
+                        None => return Ok(()),
                     }
                 }
                 Err(e) => {
@@ -522,6 +718,7 @@ impl ObjectArrivalWatcher {
                     }
                     offset = Some(key.to_string());
                     token = None;
+                    tokens_seen.clear();
                     size = LIST_PAGE;
                 }
             }
@@ -563,6 +760,9 @@ impl Watcher for ObjectArrivalWatcher {
                 .then(a.key.cmp(&b.key))
         });
         let fired_at = chrono::Utc::now().to_rfc3339();
+        // The key shape every live member understands; a mixed cluster keeps
+        // the original one until the rollout is done (#1168, CORE-R21).
+        let key_v = self.key_version(state).await;
         let mut fired = false;
         // A fire a retry cannot fix (a config that does not load for this
         // object) is skipped past and reported, so one bad object cannot
@@ -579,6 +779,8 @@ impl Watcher for ObjectArrivalWatcher {
                         key: o.key.clone(),
                         size: o.size,
                         last_modified: o.last_modified.to_rfc3339(),
+                        etag: o.etag.clone(),
+                        key_v,
                     };
                     match enqueue::fire(state, &self.compiled, event, &fired_at).await {
                         outcome if outcome.committed() => {
@@ -609,7 +811,7 @@ impl Watcher for ObjectArrivalWatcher {
                 // time (unique, it only grows); a batch of late objects only
                 // shares its newest time with an earlier batch, so it also
                 // keys on what it holds.
-                let watermark = if new.iter().any(|o| self.cursor.is_newest(o)) {
+                let watermark = if key_v >= 2 || new.iter().any(|o| self.cursor.is_newest(o)) {
                     newest.to_rfc3339()
                 } else {
                     format!("{}:late:{}", newest.to_rfc3339(), batch_digest(&new))
@@ -618,6 +820,8 @@ impl Watcher for ObjectArrivalWatcher {
                     bucket: self.bucket.clone(),
                     count: new.len(),
                     watermark,
+                    digest: batch_digest(&new),
+                    key_v,
                 };
                 match enqueue::fire(state, &self.compiled, event, &fired_at).await {
                     outcome if outcome.committed() => {
@@ -801,6 +1005,7 @@ mod cursor_tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // the scripted store paces its own pages
 mod listing_tests {
     use super::*;
     use crate::serve::triggers::spec::{RunTemplate, TriggerKind, TriggerSpec};
@@ -1006,5 +1211,201 @@ mod listing_tests {
         // A store listed only as a stream reports the key it cannot read.
         let err = watcher(false).list_new().await.unwrap_err();
         assert!(err.contains("in//empty.csv"), "{err}");
+    }
+
+    /// A pager that answers from a script of `(objects, next token)` pages,
+    /// in order, repeating the last page when the script runs out.
+    struct Scripted {
+        pages: Vec<(Vec<ListedObject>, Option<String>)>,
+        calls: std::sync::atomic::AtomicUsize,
+        delay: Option<Duration>,
+    }
+
+    #[async_trait]
+    impl PaginatedListStore for Scripted {
+        async fn list_paginated(
+            &self,
+            _prefix: Option<&str>,
+            _opts: PaginatedListOptions,
+        ) -> object_store::Result<object_store::list::PaginatedListResult> {
+            let i = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(d) = self.delay {
+                tokio::time::sleep(d).await;
+            }
+            let (objects, token) = self.pages[i.min(self.pages.len() - 1)].clone();
+            Ok(object_store::list::PaginatedListResult {
+                result: object_store::ListResult {
+                    common_prefixes: Vec::new(),
+                    objects: objects
+                        .into_iter()
+                        .map(|o| object_store::ObjectMeta {
+                            location: object_store::path::Path::from(o.key),
+                            last_modified: o.last_modified,
+                            size: o.size,
+                            e_tag: o.etag,
+                            version: None,
+                        })
+                        .collect(),
+                },
+                page_token: token,
+            })
+        }
+    }
+
+    fn listed(key: &str, secs: i64) -> ListedObject {
+        ListedObject {
+            key: key.into(),
+            last_modified: chrono::Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap(),
+            size: 1,
+            etag: None,
+        }
+    }
+
+    use chrono::TimeZone;
+
+    fn watcher_over(
+        pages: Vec<(Vec<ListedObject>, Option<String>)>,
+        mode: ArrivalMode,
+    ) -> ObjectArrivalWatcher {
+        let pager = Arc::new(Scripted {
+            pages,
+            calls: Default::default(),
+            delay: None,
+        });
+        ObjectArrivalWatcher::new(
+            compiled(),
+            Arc::new(object_store::memory::InMemory::new()),
+            "b".into(),
+            Some("in".into()),
+            mode,
+            Duration::from_secs(30),
+            StartAt::Beginning,
+            chrono::Utc::now(),
+        )
+        .with_pager(pager)
+    }
+
+    /// #1168 CORE-R22: a store that hands a page token back, on a page with
+    /// objects or an empty one, or cycles A-B-A, fails the listing with a typed
+    /// error instead of looping.
+    #[tokio::test]
+    async fn a_repeated_page_token_fails_the_listing() {
+        let page = |key: &str, token: &str| (vec![listed(key, 1)], Some(token.to_string()));
+        let same = watcher_over(
+            vec![page("in/a", "t1"), page("in/b", "t1")],
+            ArrivalMode::PerObject,
+        );
+        let err = same.list_new().await.unwrap_err();
+        assert!(err.contains("repeated a page token"), "{err}");
+        let cycle = watcher_over(
+            vec![page("in/a", "A"), page("in/b", "B"), page("in/c", "A")],
+            ArrivalMode::PerObject,
+        );
+        let err = cycle.list_new().await.unwrap_err();
+        assert!(err.contains("repeated a page token"), "{err}");
+        let empty = watcher_over(
+            vec![page("in/a", "t1"), (Vec::new(), Some("t1".into()))],
+            ArrivalMode::PerObject,
+        );
+        assert!(empty.list_new().await.is_err());
+        let ends = watcher_over(
+            vec![page("in/a", "t1"), (vec![listed("in/b", 2)], None)],
+            ArrivalMode::PerObject,
+        );
+        assert_eq!(ends.list_new().await.unwrap().len(), 2);
+    }
+
+    /// A listing that never finishes fails at its whole-poll deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_that_outlives_its_deadline_fails() {
+        let pager = Arc::new(Scripted {
+            pages: vec![(vec![listed("in/a", 1)], Some("t".into()))],
+            calls: Default::default(),
+            delay: Some(Duration::from_secs(1)),
+        });
+        let mut w = ObjectArrivalWatcher::new(
+            compiled(),
+            Arc::new(object_store::memory::InMemory::new()),
+            "b".into(),
+            None,
+            ArrivalMode::PerObject,
+            Duration::from_secs(30),
+            StartAt::Beginning,
+            chrono::Utc::now(),
+        )
+        .with_pager(pager.clone())
+        .with_poll_timeout(Some(Duration::from_secs(5)));
+        // Distinct tokens each page, so only the deadline can stop it.
+        w.pager = Some(Arc::new(Endless(Default::default())));
+        let err = w.list_new().await.unwrap_err();
+        assert!(err.contains("did not finish within 5s"), "{err}");
+    }
+
+    struct Endless(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl PaginatedListStore for Endless {
+        async fn list_paginated(
+            &self,
+            _prefix: Option<&str>,
+            _opts: PaginatedListOptions,
+        ) -> object_store::Result<object_store::list::PaginatedListResult> {
+            let i = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(object_store::list::PaginatedListResult {
+                result: object_store::ListResult {
+                    common_prefixes: Vec::new(),
+                    objects: Vec::new(),
+                },
+                page_token: Some(format!("t{i}")),
+            })
+        }
+    }
+
+    /// In `per_object` mode a backlog beyond the cap is drained oldest first
+    /// over successive polls, never holding more than the cap.
+    #[tokio::test]
+    async fn a_per_object_backlog_beyond_the_cap_drains_oldest_first() {
+        let objects: Vec<ListedObject> = (0..25)
+            .rev()
+            .map(|i| listed(&format!("in/{i:02}"), i))
+            .collect();
+        let mut w =
+            watcher_over(vec![(objects, None)], ArrivalMode::PerObject).with_max_objects(Some(10));
+        let first = w.list_new().await.unwrap();
+        let keys: Vec<_> = first.iter().map(|o| o.key.clone()).collect();
+        assert_eq!(keys.len(), 10);
+        assert_eq!(keys[0], "in/00");
+        assert_eq!(keys[9], "in/09", "the oldest ten, in order");
+        for o in &first {
+            w.cursor.record(o);
+        }
+        let second: Vec<_> = w
+            .list_new()
+            .await
+            .unwrap()
+            .iter()
+            .map(|o| o.key.clone())
+            .collect();
+        assert_eq!(second[0], "in/10", "the next oldest follow");
+        assert_eq!(second.len(), 10);
+    }
+
+    /// A batch never splits: past the ceiling the poll fails with the cursor
+    /// untouched.
+    #[tokio::test]
+    async fn a_batch_over_the_ceiling_fails_loudly() {
+        let objects: Vec<ListedObject> = (0..6).map(|i| listed(&format!("in/{i}"), i)).collect();
+        let w = watcher_over(vec![(objects.clone(), None)], ArrivalMode::Batch)
+            .with_max_objects(Some(5));
+        let err = w.list_new().await.unwrap_err();
+        assert!(err.contains("max_objects_per_poll"), "{err}");
+        let ok = watcher_over(vec![(objects, None)], ArrivalMode::Batch).with_max_objects(Some(6));
+        assert_eq!(ok.list_new().await.unwrap().len(), 6);
+        assert_eq!(ok.object_cap(), 6,);
+        let defaults = watcher_over(vec![(Vec::new(), None)], ArrivalMode::Batch);
+        assert_eq!(defaults.object_cap(), DEFAULT_MAX_OBJECTS_PER_BATCH);
+        let defaults = watcher_over(vec![(Vec::new(), None)], ArrivalMode::PerObject);
+        assert_eq!(defaults.object_cap(), DEFAULT_MAX_OBJECTS_PER_OBJECT);
     }
 }

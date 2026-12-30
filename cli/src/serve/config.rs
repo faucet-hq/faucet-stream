@@ -112,8 +112,24 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 /// The SQLite history file in `dir`.
+///
+/// The path is percent-encoded for the SQLite URL grammar (sqlx decodes it and
+/// splits options at `?`), so a data directory such as `a%20b?c` opens exactly
+/// `<dir>/history.db`, the file whose lock [`claim_default_history`] holds
+/// (#1168, R442).
 pub fn default_history_url(dir: &std::path::Path) -> String {
-    format!("sqlite:{}", dir.join("history.db").display())
+    let path = dir.join("history.db");
+    let mut out = String::from("sqlite:");
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            ' ' => out.push_str("%20"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// What `--history memory` gives up on every restart.
@@ -134,6 +150,23 @@ pub fn claim_default_history(history: &HistoryBackendSpec) -> CliResult<Option<s
     let dir = default_data_dir();
     if default_history_url(&dir) != *url {
         return Ok(None);
+    }
+    // The URL must open exactly the file whose lock is taken below.
+    {
+        use sqlx::sqlite::SqliteConnectOptions;
+        use std::str::FromStr;
+        let opened = SqliteConnectOptions::from_str(url)
+            .map(|o| o.get_filename().to_path_buf())
+            .map_err(|e| CliError::Serve(format!("invalid default history url: {e}")))?;
+        let expected = dir.join("history.db");
+        if opened != expected {
+            return Err(CliError::Serve(format!(
+                "the default run history url opens {} but the lock is taken on {}; refusing to \
+                 start (rename the data directory or pass --history sqlite:<path>)",
+                opened.display(),
+                expected.display()
+            )));
+        }
     }
     let unwritable = |e: std::io::Error| {
         CliError::Serve(format!(
@@ -181,6 +214,9 @@ pub struct ServeConfig {
     pub cors_origins: Vec<String>,
     pub body_limit_bytes: usize,
     pub shutdown_grace: Duration,
+    /// How long shutdown waits for inline rollback / verify / replay
+    /// operations after the drain window (#1168, R407).
+    pub shutdown_inline_grace: Duration,
     pub retain_terminal_runs: Duration,
     pub idempotency_retention: Duration,
     /// How long persisted run logs are kept (#529), independent of run-record
@@ -664,6 +700,14 @@ impl ServeConfig {
             ));
         }
 
+        if args.shutdown_inline_grace_secs == 0 {
+            return Err(CliError::Serve(
+                "--shutdown-inline-grace-secs must be > 0 (0 would let shutdown exit while a \
+                 rollback is between undoing the destination and rewinding the bookmark)"
+                    .into(),
+            ));
+        }
+
         // A zero drain window makes graceful shutdown `timeout(Duration::ZERO,
         // wait_drained())` time out instantly and cancel in-flight runs —
         // defeating the drain. Reject it (mirroring the lease-ttl gate).
@@ -795,6 +839,7 @@ impl ServeConfig {
             cors_origins: args.cors_origin,
             body_limit_bytes: args.body_limit_bytes,
             shutdown_grace: Duration::from_secs(args.shutdown_grace_secs),
+            shutdown_inline_grace: Duration::from_secs(args.shutdown_inline_grace_secs),
             retain_terminal_runs: Duration::from_secs(args.retain_terminal_runs_secs),
             idempotency_retention: Duration::from_secs(args.idempotency_retention_secs),
             log_retention,
@@ -923,6 +968,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_default_history_url_round_trips_awkward_directory_names() {
+        use sqlx::sqlite::SqliteConnectOptions;
+        use std::str::FromStr;
+        for name in ["plain", "a%20b?c", "x#y z", "100%", "q?mark"] {
+            let dir = std::path::PathBuf::from("/data").join(name);
+            let url = default_history_url(&dir);
+            let opened = SqliteConnectOptions::from_str(&url)
+                .unwrap()
+                .get_filename()
+                .to_path_buf();
+            assert_eq!(opened, dir.join("history.db"), "{name}: {url}");
+        }
+    }
+
+    #[test]
     #[serial_test::serial(env)]
     fn otel_config_file_loads_resolves_env_and_validates() {
         let dir = tempfile::tempdir().unwrap();
@@ -1014,6 +1074,7 @@ mod tests {
             cors_origin: vec![],
             body_limit_bytes: 1_048_576,
             shutdown_grace_secs: 60,
+            shutdown_inline_grace_secs: 30,
             retain_terminal_runs_secs: 604_800,
             idempotency_retention_secs: 86_400,
             log_retention_secs: 604_800,
@@ -1398,6 +1459,18 @@ mod tests {
         a.lease_ttl_secs = 45;
         let cfg = ServeConfig::from_args(a).unwrap();
         assert_eq!(cfg.lease_ttl, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn zero_inline_shutdown_grace_is_rejected() {
+        let mut a = base_args();
+        a.no_auth = true;
+        a.shutdown_inline_grace_secs = 0;
+        let err = ServeConfig::from_args(a).unwrap_err();
+        assert!(
+            err.to_string().contains("--shutdown-inline-grace-secs"),
+            "{err}"
+        );
     }
 
     #[test]

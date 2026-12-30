@@ -124,8 +124,17 @@
               ],
               "format": "uint64",
               "minimum": 0,
-              "description": "Longest one poll (listing the prefix and firing what is new) may\ntake before it counts as failed. Default: no limit on the whole\npoll; instead each listing page must arrive within\n`max(poll_interval_secs, 60)` seconds, so a stalled request fails\nwhile a long listing of a large prefix keeps going.",
+              "description": "Longest one poll (listing the prefix and firing what is new) may\ntake before it counts as failed. Default: no limit on the whole\npoll, but each listing page must arrive within\n`max(poll_interval_secs, 60)` seconds and the whole listing must\nfinish within `max(poll_interval_secs, 60, 600)` seconds, so a\nstalled or endless listing fails while a long listing of a large\nprefix keeps going.",
               "x-faucet-unit": "seconds"
+            },
+            "max_objects_per_poll": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "description": "Most new objects one poll holds in memory. In `per_object` mode\nthe oldest this many fire and the rest are found again, oldest\nfirst, by the following polls (default 10,000). In `batch` mode\none run must cover every new object, so a poll that finds more\nfails with an error naming this setting instead of firing part\nof the batch (default 1,000,000)."
             },
             "type": {
               "type": "string",

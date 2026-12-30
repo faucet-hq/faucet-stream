@@ -63,6 +63,10 @@ pub fn preinit(trigger: &str, kind: &'static str) {
         .increment(0);
     counter!("faucet_serve_trigger_errors_total", "trigger" => trigger.to_string(), "type" => kind)
         .increment(0);
+    counter!("faucet_serve_trigger_edge_confirm_failures_total", "trigger" => trigger.to_string())
+        .increment(0);
+    counter!("faucet_serve_trigger_listing_timeouts_total", "trigger" => trigger.to_string())
+        .increment(0);
     healthy(trigger, true);
 }
 pub fn fired(trigger: &str, kind: &'static str) {
@@ -90,6 +94,23 @@ pub fn tenant_failed(trigger: &str, tenant: &str) {
 }
 pub fn error(trigger: &str, kind: &'static str) {
     counter!("faucet_serve_trigger_errors_total", "trigger" => trigger.to_string(), "type" => kind)
+        .increment(1);
+}
+/// A queue crossing was submitted but its confirmation could not be stored
+/// (#1168, CORE-R19).
+pub fn edge_confirm_failed(trigger: &str) {
+    counter!("faucet_serve_trigger_edge_confirm_failures_total", "trigger" => trigger.to_string())
+        .increment(1);
+}
+/// A listing was cut off by its whole-poll deadline (#1168, CORE-R22).
+pub fn listing_timeout(trigger: &str) {
+    counter!("faucet_serve_trigger_listing_timeouts_total", "trigger" => trigger.to_string())
+        .increment(1);
+}
+/// A listing hit the object cap (#1168, CORE-R22): `per_object` drains the
+/// rest over later polls, `batch` fails the poll.
+pub fn listing_capped(trigger: &str) {
+    counter!("faucet_serve_trigger_listing_capped_total", "trigger" => trigger.to_string())
         .increment(1);
 }
 pub fn healthy(trigger: &str, ok: bool) {

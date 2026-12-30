@@ -60,7 +60,7 @@ pub fn dataset_like(id: &str) -> String {
 /// in `faucet_serve_schema`. A database stamped with a newer version is
 /// refused at startup instead of being written by code that does not know
 /// its columns.
-pub const SCHEMA_VERSION: u32 = 11;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// The oldest binary schema version that can still read a database this
 /// binary writes, kept as the `min_readable` row of `faucet_serve_schema`.
@@ -94,6 +94,13 @@ pub const ADDED_COLUMNS: &[(u32, &str, &str)] = &[
     (11, "faucet_serve_shards", "claim"),
     (11, "faucet_serve_shards", "claim_started"),
     (11, "faucet_serve_idem", "phase"),
+    // Whether a run's label rows are complete (`'1'`), written in the same
+    // transaction as the labels; the startup pass and the periodic repair index
+    // every run where it is NULL (#1168, R438/R439). Nullable: a v11 peer never
+    // writes it.
+    (12, "faucet_serve_runs", "labels_v"),
+    // The submission of a queue-depth crossing was confirmed (#1168, CORE-R19).
+    (12, "faucet_serve_trigger_edges", "confirmed"),
 ];
 
 /// The columns of a `faucet_serve_log_ship` row, in [`decode_log_ship`] order.
@@ -178,6 +185,14 @@ pub const POST_MIGRATION_DDL: &[&str] = &[
         ON faucet_serve_runs (status, pool, submitted_at)",
     "CREATE INDEX IF NOT EXISTS faucet_serve_runs_submitted_by_idx \
         ON faucet_serve_runs (submitted_by, submitted_at)",
+    // Created after the label backfill, so the first upgrade does not index
+    // every run (#1168, R438).
+    "CREATE INDEX IF NOT EXISTS faucet_serve_runs_labels_pending \
+        ON faucet_serve_runs (run_id) WHERE labels_v IS NULL",
+    // Neighbourhood reads of the lineage graph go by either end of an edge
+    // (#1168, R412).
+    "CREATE INDEX IF NOT EXISTS faucet_catalog_edges_dst \
+        ON faucet_catalog_edges (dst_id)",
 ];
 
 /// Decode `faucet_template_test_results` bodies.
@@ -246,49 +261,56 @@ pub fn readable_by_this_binary(min_readable: Option<u32>) -> bool {
 /// `ALTER TABLE` race is re-probed, and on Postgres the caller serializes the
 /// whole migration across instances (`postgres::migrate_serialized`, #914).
 macro_rules! migrate {
-    ($pool:expr) => {{
+    ($pool:expr, $begin_write:expr) => {{
         use sqlx::Row as _;
         use $crate::serve::history::sql::{
             ADDED_COLUMNS, DDL, MIN_READABLE_SCHEMA, POST_MIGRATION_DDL, SCHEMA_VERSION,
             classify_backend_error_with_context as ctx,
         };
         async {
-            for stmt in DDL {
-                sqlx::query(stmt)
-                    .execute($pool)
-                    .await
-                    .map_err(|e| ctx("creating run-history schema", e))?;
-            }
-            let found: Option<String> =
-                sqlx::query("SELECT version FROM faucet_serve_schema WHERE id='schema'")
-                    .fetch_optional($pool)
-                    .await
-                    .map_err(|e| ctx("reading the run-history schema version", e))?
-                    .map(|r| r.try_get::<String, _>("version"))
-                    .transpose()
-                    .map_err(|e| ctx("reading the run-history schema version", e))?;
-            let found: u32 = match found {
-                None => 0,
-                Some(raw) => $crate::serve::history::sql::stored_schema_version(&raw)?,
+            // Read the compatibility stamps first, read-only, so a database
+            // this binary refuses receives no `CREATE` / `ALTER` (#1168, R443).
+            // A missing stamp table is a fresh database; any other failure
+            // (including connectivity) is an error.
+            let stamps_exist = $crate::serve::history::sql::stamp_table_exists!($pool)?;
+            let (found, readable): (u32, Option<u32>) = if stamps_exist {
+                let found: Option<String> =
+                    sqlx::query("SELECT version FROM faucet_serve_schema WHERE id='schema'")
+                        .fetch_optional($pool)
+                        .await
+                        .map_err(|e| ctx("reading the run-history schema version", e))?
+                        .map(|r| r.try_get::<String, _>("version"))
+                        .transpose()
+                        .map_err(|e| ctx("reading the run-history schema version", e))?;
+                let found: u32 = match found {
+                    None => 0,
+                    Some(raw) => $crate::serve::history::sql::stored_schema_version(&raw)?,
+                };
+                let readable: Option<u32> =
+                    sqlx::query("SELECT version FROM faucet_serve_schema WHERE id='min_readable'")
+                        .fetch_optional($pool)
+                        .await
+                        .map_err(|e| ctx("reading the run-history schema version", e))?
+                        .and_then(|r| r.try_get::<String, _>("version").ok())
+                        .and_then(|raw| {
+                            $crate::serve::history::sql::parse_stored_num(
+                                &raw,
+                                $crate::serve::history::sql::StoredRow::Schema,
+                                "version",
+                                "min_readable",
+                            )
+                        });
+                (found, readable)
+            } else {
+                (0, None)
             };
-            let readable: Option<u32> =
-                sqlx::query("SELECT version FROM faucet_serve_schema WHERE id='min_readable'")
-                    .fetch_optional($pool)
-                    .await
-                    .map_err(|e| ctx("reading the run-history schema version", e))?
-                    .and_then(|r| r.try_get::<String, _>("version").ok())
-                    .and_then(|raw| {
-                        $crate::serve::history::sql::parse_stored_num(
-                            &raw,
-                            $crate::serve::history::sql::StoredRow::Schema,
-                            "version",
-                            "min_readable",
-                        )
-                    });
             if found > SCHEMA_VERSION {
                 if !$crate::serve::history::sql::readable_by_this_binary(readable) {
                     return Err($crate::serve::history::sql::newer_schema_error(found));
                 }
+            }
+            for stmt in DDL {
+                $crate::serve::history::sql::run_ddl!($pool, *stmt, "creating run-history schema")?;
             }
             for (_, table, column) in ADDED_COLUMNS {
                 let probe = format!("SELECT {column} FROM {table} WHERE 1=0");
@@ -296,127 +318,146 @@ macro_rules! migrate {
                     continue;
                 }
                 let alter = format!("ALTER TABLE {table} ADD COLUMN {column} TEXT");
-                if let Err(e) = sqlx::query(&alter).execute($pool).await
-                    && sqlx::query(&probe).fetch_optional($pool).await.is_err()
+                if let Err(e) = $crate::serve::history::sql::run_ddl!(
+                    $pool,
+                    &alter,
+                    &format!("adding {table}.{column}")
+                ) && sqlx::query(&probe).fetch_optional($pool).await.is_err()
                 {
-                    return Err(ctx(&format!("adding {table}.{column}"), e));
+                    return Err(e);
                 }
+            }
+            if found < 12 {
+                // A crossing that was disarmed before confirmations were
+                // stored had its run submitted: settle it, or the first poll
+                // after the upgrade fires it again (#1168, CORE-R19).
+                $crate::serve::history::sql::retrying_locks("settling queue crossings", || async {
+                    sqlx::query(
+                        "UPDATE faucet_serve_trigger_edges SET confirmed = ordinal \
+                         WHERE armed = '0' AND confirmed IS NULL",
+                    )
+                    .execute($pool)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| ctx("settling queue crossings", e))
+                })
+                .await?;
             }
             if found < 2 {
-                let rows = sqlx::query(
-                    "SELECT run_id, row_id, body FROM faucet_usage WHERE tenant IS NULL",
-                )
-                .fetch_all($pool)
-                .await
-                .map_err(|e| ctx("backfilling usage tenants", e))?;
-                for row in rows {
-                    let body: String = row.try_get("body").unwrap_or_default();
-                    let Some(t) = $crate::serve::history::sql::body_tenant(&body) else {
-                        continue;
-                    };
-                    let run_id: String = row.try_get("run_id").unwrap_or_default();
-                    let row_id: String = row.try_get("row_id").unwrap_or_default();
-                    sqlx::query(&format!(
-                        "UPDATE faucet_usage SET tenant={} WHERE run_id={} AND row_id={}",
+                // Keyset batches: only a small page of bodies is in memory at
+                // once (#1168, R440).
+                let mut after = (String::new(), String::new());
+                loop {
+                    let rows = sqlx::query(&format!(
+                        "SELECT run_id, row_id, body FROM faucet_usage WHERE tenant IS NULL \
+                         AND (run_id, row_id) > ({}, {}) ORDER BY run_id, row_id LIMIT {}",
                         $crate::serve::history::sql::bind_mark(&*$pool, 1),
                         $crate::serve::history::sql::bind_mark(&*$pool, 2),
-                        $crate::serve::history::sql::bind_mark(&*$pool, 3),
+                        $crate::serve::history::sql::MIGRATION_BATCH
                     ))
-                    .bind(t)
-                    .bind(run_id)
-                    .bind(row_id)
-                    .execute($pool)
-                    .await
-                    .map_err(|e| ctx("backfilling usage tenants", e))?;
-                }
-                let rows =
-                    sqlx::query("SELECT id, body FROM faucet_serve_changes WHERE tenant IS NULL")
-                        .fetch_all($pool)
-                        .await
-                        .map_err(|e| ctx("backfilling change tenants", e))?;
-                for row in rows {
-                    let body: String = row.try_get("body").unwrap_or_default();
-                    let Some(t) = $crate::serve::history::sql::body_tenant(&body) else {
-                        continue;
-                    };
-                    let id: String = row.try_get("id").unwrap_or_default();
-                    sqlx::query(&format!(
-                        "UPDATE faucet_serve_changes SET tenant={} WHERE id={}",
-                        $crate::serve::history::sql::bind_mark(&*$pool, 1),
-                        $crate::serve::history::sql::bind_mark(&*$pool, 2),
-                    ))
-                    .bind(t)
-                    .bind(id)
-                    .execute($pool)
-                    .await
-                    .map_err(|e| ctx("backfilling change tenants", e))?;
-                }
-            }
-            // A run without label rows (written before v7, or by a v6 peer
-            // during a rolling upgrade) gets them from its body (#958). Each
-            // pass reads only runs submitted since the previous one began,
-            // less a margin for clock skew and in-flight inserts.
-            let backfill_from =
-                $crate::serve::history::sql::label_backfill_mark(chrono::Utc::now());
-            let since: Option<String> = sqlx::query(&format!(
-                "SELECT version FROM faucet_serve_schema WHERE id='{}'",
-                $crate::serve::history::sql::LABEL_BACKFILL_ID
-            ))
-            .fetch_optional($pool)
-            .await
-            .map_err(|e| ctx("backfilling run labels", e))?
-            .and_then(|r| r.try_get::<String, _>("version").ok());
-            let scan = "SELECT r.run_id, r.body FROM faucet_serve_runs r WHERE NOT EXISTS \
-                 (SELECT 1 FROM faucet_serve_run_labels l WHERE l.run_id = r.run_id)";
-            let rows = match &since {
-                Some(from) => {
-                    sqlx::query(&format!(
-                        "{scan} AND r.submitted_at >= {}",
-                        $crate::serve::history::sql::bind_mark(&*$pool, 1)
-                    ))
-                    .bind(from)
+                    .bind(&after.0)
+                    .bind(&after.1)
                     .fetch_all($pool)
                     .await
+                    .map_err(|e| ctx("backfilling usage tenants", e))?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    for row in rows {
+                        let body: String = row.try_get("body").unwrap_or_default();
+                        let run_id: String = row.try_get("run_id").unwrap_or_default();
+                        let row_id: String = row.try_get("row_id").unwrap_or_default();
+                        after = (run_id.clone(), row_id.clone());
+                        let Some(t) = $crate::serve::history::sql::body_tenant(&body) else {
+                            continue;
+                        };
+                        $crate::serve::history::sql::retrying_locks("backfilling usage tenants", || async {
+                            sqlx::query(&format!(
+                                "UPDATE faucet_usage SET tenant={} WHERE run_id={} AND row_id={}",
+                                $crate::serve::history::sql::bind_mark(&*$pool, 1),
+                                $crate::serve::history::sql::bind_mark(&*$pool, 2),
+                                $crate::serve::history::sql::bind_mark(&*$pool, 3),
+                            ))
+                            .bind(t.clone())
+                            .bind(run_id.clone())
+                            .bind(row_id.clone())
+                            .execute($pool)
+                            .await
+                            .map_err(|e| ctx("backfilling usage tenants", e))
+                        })
+                        .await?;
+                    }
                 }
-                None => sqlx::query(scan).fetch_all($pool).await,
-            }
-            .map_err(|e| ctx("backfilling run labels", e))?;
-            for row in rows {
-                let body: String = row.try_get("body").unwrap_or_default();
-                let run_id: String = row.try_get("run_id").unwrap_or_default();
-                for (k, v) in $crate::serve::history::sql::body_labels(&body) {
-                    sqlx::query(&format!(
-                        "INSERT INTO faucet_serve_run_labels (run_id, key, value) \
-                         VALUES ({}, {}, {}) ON CONFLICT (run_id, key) DO NOTHING",
+                let mut after = String::new();
+                loop {
+                    let rows = sqlx::query(&format!(
+                        "SELECT id, body FROM faucet_serve_changes WHERE tenant IS NULL \
+                         AND id > {} ORDER BY id LIMIT {}",
                         $crate::serve::history::sql::bind_mark(&*$pool, 1),
-                        $crate::serve::history::sql::bind_mark(&*$pool, 2),
-                        $crate::serve::history::sql::bind_mark(&*$pool, 3),
+                        $crate::serve::history::sql::MIGRATION_BATCH
                     ))
-                    .bind(&run_id)
-                    .bind(k)
-                    .bind(v)
-                    .execute($pool)
+                    .bind(&after)
+                    .fetch_all($pool)
                     .await
-                    .map_err(|e| ctx("backfilling run labels", e))?;
+                    .map_err(|e| ctx("backfilling change tenants", e))?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    for row in rows {
+                        let body: String = row.try_get("body").unwrap_or_default();
+                        let id: String = row.try_get("id").unwrap_or_default();
+                        after = id.clone();
+                        let Some(t) = $crate::serve::history::sql::body_tenant(&body) else {
+                            continue;
+                        };
+                        $crate::serve::history::sql::retrying_locks("backfilling change tenants", || async {
+                            sqlx::query(&format!(
+                                "UPDATE faucet_serve_changes SET tenant={} WHERE id={}",
+                                $crate::serve::history::sql::bind_mark(&*$pool, 1),
+                                $crate::serve::history::sql::bind_mark(&*$pool, 2),
+                            ))
+                            .bind(t.clone())
+                            .bind(id.clone())
+                            .execute($pool)
+                            .await
+                            .map_err(|e| ctx("backfilling change tenants", e))
+                        })
+                        .await?;
+                    }
                 }
             }
-            sqlx::query(&format!(
-                "INSERT INTO faucet_serve_schema (id, version) VALUES ('{}', {}) \
-                 ON CONFLICT (id) DO UPDATE SET version = CASE \
-                 WHEN faucet_serve_schema.version < excluded.version \
-                 THEN excluded.version ELSE faucet_serve_schema.version END",
-                $crate::serve::history::sql::LABEL_BACKFILL_ID,
-                $crate::serve::history::sql::bind_mark(&*$pool, 1)
-            ))
-            .bind(backfill_from)
-            .execute($pool)
-            .await
-            .map_err(|e| ctx("backfilling run labels", e))?;
+            // Every run whose label rows are not marked complete gets them
+            // from its body, a small batch per transaction, until none is
+            // left. The server does not start serving before this finishes, so
+            // a label filter is complete from the first request (#1168,
+            // R438/R439).
+            let mut after = String::new();
+            let mut indexed = 0usize;
+            loop {
+                let (n, last) =
+                    $crate::serve::history::sql::retrying_locks("indexing run labels", || async {
+                        $crate::serve::history::sql::label_batch!(
+                            $pool,
+                            $begin_write,
+                            &after,
+                            $crate::serve::history::sql::LABEL_BATCH
+                        )
+                    })
+                    .await?;
+                if n == 0 {
+                    break;
+                }
+                indexed += n;
+                after = last.unwrap_or(after);
+            }
+            if indexed > 0 {
+                tracing::info!(
+                    runs = indexed,
+                    "run history: indexed the labels of existing runs"
+                );
+            }
             for stmt in POST_MIGRATION_DDL {
-                sqlx::query(stmt)
-                    .execute($pool)
-                    .await
-                    .map_err(|e| ctx("creating run-history schema", e))?;
+                $crate::serve::history::sql::run_ddl!($pool, *stmt, "creating run-history schema")?;
             }
             // Both stamps only ever rise, so an older binary racing a newer
             // one cannot lower them.
@@ -424,26 +465,30 @@ macro_rules! migrate {
                 ("schema", SCHEMA_VERSION),
                 ("min_readable", MIN_READABLE_SCHEMA),
             ] {
-                sqlx::query(&format!(
-                    "INSERT INTO faucet_serve_schema (id, version) VALUES ({}, {}) \
-                     ON CONFLICT (id) DO UPDATE SET version = CASE WHEN {} THEN \
-                     CASE WHEN CAST(faucet_serve_schema.version AS BIGINT) \
-                     < CAST(excluded.version AS BIGINT) \
-                     THEN excluded.version ELSE faucet_serve_schema.version END \
-                     WHEN faucet_serve_schema.id = 'min_readable' THEN excluded.version \
-                     ELSE faucet_serve_schema.version END",
-                    $crate::serve::history::sql::bind_mark(&*$pool, 1),
-                    $crate::serve::history::sql::bind_mark(&*$pool, 2),
-                    $crate::serve::history::sql::is_count(
-                        $crate::serve::history::sql::dialect_of(&*$pool),
-                        "faucet_serve_schema.version"
-                    )
-                ))
-                .bind(id)
-                .bind(version.to_string())
-                .execute($pool)
-                .await
-                .map_err(|e| ctx("stamping the run-history schema version", e))?;
+                $crate::serve::history::sql::retrying_locks("stamping the schema version", || async {
+                    sqlx::query(&format!(
+                        "INSERT INTO faucet_serve_schema (id, version) VALUES ({}, {}) \
+                         ON CONFLICT (id) DO UPDATE SET version = CASE WHEN {} THEN \
+                         CASE WHEN CAST(faucet_serve_schema.version AS BIGINT) \
+                         < CAST(excluded.version AS BIGINT) \
+                         THEN excluded.version ELSE faucet_serve_schema.version END \
+                         WHEN faucet_serve_schema.id = 'min_readable' THEN excluded.version \
+                         ELSE faucet_serve_schema.version END",
+                        $crate::serve::history::sql::bind_mark(&*$pool, 1),
+                        $crate::serve::history::sql::bind_mark(&*$pool, 2),
+                        $crate::serve::history::sql::is_count(
+                            $crate::serve::history::sql::dialect_of(&*$pool),
+                            "faucet_serve_schema.version"
+                        )
+                    ))
+                    .bind(id)
+                    .bind(version.to_string())
+                    .execute($pool)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| ctx("stamping the run-history schema version", e))
+                })
+                .await?;
             }
             Ok::<(), $crate::serve::history::HistoryError>(())
         }
@@ -451,6 +496,283 @@ macro_rules! migrate {
     }};
 }
 pub(crate) use migrate;
+
+/// Rows per page of the tenant backfills, which hold one page of bodies at a
+/// time (#1168, R440).
+pub const MIGRATION_BATCH: usize = 200;
+
+/// Runs per transaction of the label backfill (#1168, R438).
+pub const LABEL_BATCH: usize = 50;
+
+/// Index the label rows of up to `$limit` runs whose `labels_v` is NULL and
+/// whose id is after `$after`, in one transaction. Each run's body is re-read
+/// inside the transaction (row-locked on Postgres, under `BEGIN IMMEDIATE` on
+/// SQLite), so a peer rewriting its labels meanwhile cannot leave a stale set;
+/// the run's label rows are replaced, not merged, and marked complete in the
+/// same transaction. Yields `(runs processed, last run id)`; a body that does
+/// not decode has no labels and is marked done.
+macro_rules! label_batch {
+    ($pool:expr, $begin_write:expr, $after:expr, $limit:expr) => {{
+        use sqlx::Row as _;
+        use $crate::serve::history::sql::{
+            Dialect, bind_mark, classify_backend_error_with_context as ctx, dialect_of,
+        };
+        async {
+            let ids: Vec<String> = sqlx::query(&format!(
+                "SELECT run_id FROM faucet_serve_runs WHERE labels_v IS NULL AND run_id > {} \
+                 ORDER BY run_id LIMIT {}",
+                bind_mark(&*$pool, 1),
+                $limit
+            ))
+            .bind($after)
+            .fetch_all($pool)
+            .await
+            .map_err(|e| ctx("indexing run labels", e))?
+            .iter()
+            .filter_map(|r| r.try_get::<String, _>("run_id").ok())
+            .collect();
+            if ids.is_empty() {
+                return Ok::<(usize, Option<String>), $crate::serve::history::HistoryError>((
+                    0, None,
+                ));
+            }
+            let lock = if matches!(dialect_of(&*$pool), Dialect::Postgres) {
+                " FOR UPDATE"
+            } else {
+                ""
+            };
+            let mut tx = $pool
+                .begin_with($begin_write)
+                .await
+                .map_err(|e| ctx("indexing run labels", e))?;
+            for id in &ids {
+                let Some(row) = sqlx::query(&format!(
+                    "SELECT body FROM faucet_serve_runs WHERE run_id = {}{lock}",
+                    bind_mark(&*$pool, 1)
+                ))
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| ctx("indexing run labels", e))?
+                else {
+                    continue;
+                };
+                let body: String = row.try_get("body").unwrap_or_default();
+                sqlx::query(&format!(
+                    "DELETE FROM faucet_serve_run_labels WHERE run_id = {}",
+                    bind_mark(&*$pool, 1)
+                ))
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| ctx("indexing run labels", e))?;
+                for (k, v) in $crate::serve::history::sql::body_labels(&body) {
+                    sqlx::query(&format!(
+                        "INSERT INTO faucet_serve_run_labels (run_id, key, value) \
+                         VALUES ({}, {}, {}) ON CONFLICT (run_id, key) DO NOTHING",
+                        bind_mark(&*$pool, 1),
+                        bind_mark(&*$pool, 2),
+                        bind_mark(&*$pool, 3),
+                    ))
+                    .bind(id)
+                    .bind(k)
+                    .bind(v)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| ctx("indexing run labels", e))?;
+                }
+                sqlx::query(&format!(
+                    "UPDATE faucet_serve_runs SET labels_v = '1' WHERE run_id = {}",
+                    bind_mark(&*$pool, 1)
+                ))
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| ctx("indexing run labels", e))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| ctx("indexing run labels", e))?;
+            Ok((ids.len(), ids.last().cloned()))
+        }
+        .await
+    }};
+}
+pub(crate) use label_batch;
+
+/// The query that tells whether the schema stamp table exists, per dialect.
+pub fn stamp_table_probe(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => {
+            "SELECT 1 AS present FROM information_schema.tables \
+             WHERE table_schema = current_schema() AND table_name = 'faucet_serve_schema'"
+        }
+        Dialect::Sqlite => {
+            "SELECT 1 AS present FROM sqlite_master \
+             WHERE type = 'table' AND name = 'faucet_serve_schema'"
+        }
+    }
+}
+
+/// Whether the schema stamp table exists. Only "missing" is a fresh database;
+/// a failed probe is an error, never "fresh" (#1168, R443).
+macro_rules! stamp_table_exists {
+    ($pool:expr) => {{
+        async {
+            sqlx::query($crate::serve::history::sql::stamp_table_probe(
+                $crate::serve::history::sql::dialect_of(&*$pool),
+            ))
+            .fetch_optional($pool)
+            .await
+            .map(|r| r.is_some())
+            .map_err(|e| {
+                $crate::serve::history::sql::classify_backend_error_with_context(
+                    "probing the run-history schema",
+                    e,
+                )
+            })
+        }
+        .await
+    }};
+}
+pub(crate) use stamp_table_exists;
+
+/// Attempts a migration statement makes when it cannot get its table lock
+/// (#1168, R441). Debug builds read `FAUCET_TEST_MIGRATION_LOCK_ATTEMPTS`.
+pub fn ddl_lock_attempts() -> u32 {
+    #[cfg(debug_assertions)]
+    if let Some(n) = std::env::var("FAUCET_TEST_MIGRATION_LOCK_ATTEMPTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return n;
+    }
+    10
+}
+
+/// The `lock_timeout` of the migration's own connections, in milliseconds.
+/// Short, so a queued `ALTER TABLE` never keeps peers' queries waiting behind
+/// it for long (#1168, R441). Debug builds read
+/// `FAUCET_TEST_MIGRATION_LOCK_TIMEOUT_MS`.
+pub fn migration_lock_timeout_ms() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(n) = std::env::var("FAUCET_TEST_MIGRATION_LOCK_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return n;
+    }
+    3_000
+}
+
+/// Whether a driver error is Postgres's `lock_not_available` (55P03).
+pub fn is_lock_timeout(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(db) if db.code().as_deref() == Some("55P03"))
+}
+
+/// Pause between lock attempts: 1 s growing to 15 s, with jitter.
+pub async fn lock_backoff(attempt: u32) {
+    let base_ms = (1_000u64 << attempt.min(4)).min(15_000);
+    let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]) * 4;
+    #[cfg(debug_assertions)]
+    let base_ms = if std::env::var_os("FAUCET_TEST_MIGRATION_LOCK_ATTEMPTS").is_some() {
+        50
+    } else {
+        base_ms
+    };
+    #[allow(clippy::disallowed_methods)] // a bounded retry pause outside any backend call context
+    tokio::time::sleep(Duration::from_millis(base_ms + jitter)).await;
+}
+
+/// Added to the text of a PostgreSQL lock-not-available error (SQLSTATE
+/// 55P03), so a migration retry recognises it by code rather than by the
+/// server's wording.
+pub const LOCK_TIMEOUT_TAG: &str = "SQLSTATE 55P03";
+
+/// Run a migration step, retrying it when the database says it could not take
+/// a row or table lock within the migration's short `lock_timeout` (a busy
+/// peer holding a run row): the same bounded retries as [`run_ddl`], so a
+/// peer's transaction cannot abort startup (#1168, R441).
+pub async fn retrying_locks<T, F, Fut>(what: &str, mut step: F) -> Result<T, HistoryError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, HistoryError>>,
+{
+    let attempts = ddl_lock_attempts().max(1);
+    for attempt in 1..=attempts {
+        match step().await {
+            Err(e) if attempt < attempts && e.to_string().contains(LOCK_TIMEOUT_TAG) => {
+                tracing::warn!(
+                    attempt,
+                    what,
+                    "run history: migration step waiting for a lock"
+                );
+                lock_backoff(attempt).await;
+            }
+            other => return other,
+        }
+    }
+    unreachable!("the loop returns on its last attempt")
+}
+
+/// What a failed migration attempt does next.
+pub enum DdlStep {
+    /// Pause, then try again.
+    Retry,
+    /// Give up with this error.
+    Fail(HistoryError),
+}
+
+/// Decide the next step after attempt `attempt` of `attempts` failed with `e`:
+/// only a lock timeout is retried, and the last attempt fails with a message
+/// naming the wait (#1168, R441).
+pub fn ddl_failure(e: sqlx::Error, what: &str, attempt: u32, attempts: u32) -> DdlStep {
+    if is_lock_timeout(&e) {
+        if attempt >= attempts {
+            return DdlStep::Fail(HistoryError::Backend(format!(
+                "migration blocked waiting for a lock ({what}; {attempts} attempts); a \
+                 long-running session is holding it"
+            )));
+        }
+        tracing::warn!(
+            attempt,
+            what,
+            "run history: migration waiting for a table lock"
+        );
+        return DdlStep::Retry;
+    }
+    DdlStep::Fail(classify_backend_error_with_context(what, e))
+}
+
+/// Run one migration statement, retrying while its table lock cannot be taken.
+/// Each attempt waits at most the connection's short `lock_timeout`; after
+/// [`ddl_lock_attempts`] the migration fails (startup refuses) instead of
+/// stalling peers behind a queued lock request (#1168, R441).
+macro_rules! run_ddl {
+    ($pool:expr, $stmt:expr, $what:expr) => {{
+        async {
+            let attempts = $crate::serve::history::sql::ddl_lock_attempts().max(1);
+            let mut attempt = 1u32;
+            loop {
+                match sqlx::query($stmt).execute($pool).await {
+                    Ok(_) => break Ok(()),
+                    Err(e) => {
+                        match $crate::serve::history::sql::ddl_failure(e, $what, attempt, attempts)
+                        {
+                            $crate::serve::history::sql::DdlStep::Retry => {
+                                $crate::serve::history::sql::lock_backoff(attempt).await;
+                                attempt += 1;
+                            }
+                            $crate::serve::history::sql::DdlStep::Fail(err) => break Err(err),
+                        }
+                    }
+                }
+            }
+        }
+        .await
+    }};
+}
+pub(crate) use run_ddl;
 
 /// The `tenant` a stored JSON body carries, if any.
 pub fn body_tenant(body: &str) -> Option<String> {
@@ -497,6 +819,17 @@ impl BindMark for sqlx::SqlitePool {
 pub fn bind_mark<P: BindMark + ?Sized>(pool: &P, n: usize) -> String {
     pool.mark(n)
 }
+
+/// `n` placeholders of a pool's dialect numbered from `start`: `$3, $4` or `?, ?`.
+pub fn in_list<P: BindMark + ?Sized>(pool: &P, start: usize, n: usize) -> String {
+    (start..start + n)
+        .map(|i| pool.mark(i))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Ids per statement of a neighbourhood edge read (#1168, R412).
+pub const EDGE_CHUNK: usize = 200;
 
 /// The dialect a pool speaks.
 pub fn dialect_of<P: BindMark + ?Sized>(pool: &P) -> Dialect {
@@ -1090,6 +1423,10 @@ pub struct Stmts {
     pub trigger_edge_rearm: String,
     pub trigger_edge_retract: String,
     pub trigger_edge_current: String,
+    /// Mark crossing `ordinal` confirmed. Params: trigger, ordinal.
+    pub trigger_edge_confirm: String,
+    /// The ordinal of the latest crossing when disarmed and unconfirmed. Param: trigger.
+    pub trigger_edge_pending: String,
     /// List run IDs owned by this instance that have a pending cancellation request.
     pub pending_cancellations: String,
     /// Upsert this instance's membership heartbeat into `faucet_serve_instances`.
@@ -1357,6 +1694,8 @@ pub struct Stmts {
     pub run_labels_exist: String,
     /// Drop every label row of one run.
     pub run_labels_delete: String,
+    /// Mark a run's label rows complete (`labels_v = '1'`). Param: run id.
+    pub run_labels_mark: String,
     /// Drop label rows whose run is gone. No params.
     pub purge_orphan_run_labels: String,
     pub state_ref_insert: String,
@@ -2081,10 +2420,18 @@ impl Stmts {
                 .into(),
             trigger_edge_retract: "UPDATE faucet_serve_trigger_edges \
                 SET ordinal = CAST(CAST(ordinal AS BIGINT) - 1 AS TEXT), armed = '1' \
-                WHERE trigger_name = $1 AND ordinal = $2 AND armed = '0'"
+                WHERE trigger_name = $1 AND ordinal = $2 AND armed = '0' \
+                AND (confirmed IS NULL OR confirmed <> ordinal)"
                 .into(),
             trigger_edge_current: "SELECT ordinal FROM faucet_serve_trigger_edges \
                 WHERE trigger_name = $1 AND armed = '0'"
+                .into(),
+            trigger_edge_confirm: "UPDATE faucet_serve_trigger_edges SET confirmed = $1 \
+                WHERE trigger_name = $2 AND ordinal = $3 AND armed = '0'"
+                .into(),
+            trigger_edge_pending: "SELECT ordinal FROM faucet_serve_trigger_edges \
+                WHERE trigger_name = $1 AND armed = '0' \
+                AND (confirmed IS NULL OR confirmed <> ordinal)"
                 .into(),
             cancel_flagged_pending_shards: "UPDATE faucet_serve_shards \
                 SET status = 'cancelled', finished_at = $1 \
@@ -2563,6 +2910,7 @@ impl Stmts {
             run_labels_exist: "SELECT 1 FROM faucet_serve_run_labels WHERE run_id=$1 LIMIT 1"
                 .into(),
             run_labels_delete: "DELETE FROM faucet_serve_run_labels WHERE run_id=$1".into(),
+            run_labels_mark: "UPDATE faucet_serve_runs SET labels_v='1' WHERE run_id=$1".into(),
             purge_orphan_run_labels: "DELETE FROM faucet_serve_run_labels \
                 WHERE run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM faucet_serve_runs r \
                     WHERE r.run_id = faucet_serve_run_labels.run_id)"
@@ -2909,10 +3257,18 @@ impl Stmts {
                 .into(),
             trigger_edge_retract: "UPDATE faucet_serve_trigger_edges \
                 SET ordinal = CAST(CAST(ordinal AS INTEGER) - 1 AS TEXT), armed = '1' \
-                WHERE trigger_name = ? AND ordinal = ? AND armed = '0'"
+                WHERE trigger_name = ? AND ordinal = ? AND armed = '0' \
+                AND (confirmed IS NULL OR confirmed <> ordinal)"
                 .into(),
             trigger_edge_current: "SELECT ordinal FROM faucet_serve_trigger_edges \
                 WHERE trigger_name = ? AND armed = '0'"
+                .into(),
+            trigger_edge_confirm: "UPDATE faucet_serve_trigger_edges SET confirmed = ? \
+                WHERE trigger_name = ? AND ordinal = ? AND armed = '0'"
+                .into(),
+            trigger_edge_pending: "SELECT ordinal FROM faucet_serve_trigger_edges \
+                WHERE trigger_name = ? AND armed = '0' \
+                AND (confirmed IS NULL OR confirmed <> ordinal)"
                 .into(),
             cancel_flagged_pending_shards: "UPDATE faucet_serve_shards \
                 SET status = 'cancelled', finished_at = ? \
@@ -3389,6 +3745,7 @@ impl Stmts {
             run_labels_exist: "SELECT 1 FROM faucet_serve_run_labels WHERE run_id=? LIMIT 1"
                 .into(),
             run_labels_delete: "DELETE FROM faucet_serve_run_labels WHERE run_id=?".into(),
+            run_labels_mark: "UPDATE faucet_serve_runs SET labels_v='1' WHERE run_id=?".into(),
             purge_orphan_run_labels: "DELETE FROM faucet_serve_run_labels \
                 WHERE run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM faucet_serve_runs r \
                     WHERE r.run_id = faucet_serve_run_labels.run_id)"
@@ -4052,6 +4409,12 @@ fn classified(message: String, e: &sqlx::Error) -> HistoryError {
     {
         note_demoted_node();
     }
+    let message = match e {
+        sqlx::Error::Database(db) if db.code().as_deref() == Some("55P03") => {
+            format!("{message} ({LOCK_TIMEOUT_TAG})")
+        }
+        _ => message,
+    };
     if matches!(e, sqlx::Error::PoolTimedOut) {
         HistoryError::PoolTimedOut(message)
     } else if unreachable_of(e) {
@@ -4829,6 +5192,16 @@ macro_rules! impl_sql_history {
                             Claim::Conflict
                         });
                     }
+                    // An original-key marker of a version-2 trigger fire has no run
+                    // to record; it is never taken over as abandoned (#1168,
+                    // CORE-R21), only expired with the idempotency window.
+                    if existing_run.starts_with("trigmarker:") {
+                        return Ok(if existing_fp == fingerprint {
+                            Claim::Replay(existing_run)
+                        } else {
+                            Claim::Conflict
+                        });
+                    }
                     if phase.as_deref() != Some("claimed") {
                         // Confirmed, or written before confirmation existed:
                         // retention removed the run; never take the key over.
@@ -5237,6 +5610,11 @@ macro_rules! impl_sql_history {
                             .await
                             .map_err(backend)?;
                     }
+                    sqlx::query(&self.stmts.run_labels_mark)
+                        .bind(&rec.run_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
                 }
                 tx.commit().await.map_err(backend)?;
                 Ok(if inserted {
@@ -5299,6 +5677,11 @@ macro_rules! impl_sql_history {
                                 .await
                                 .map_err(backend)?;
                         }
+                        sqlx::query(&self.stmts.run_labels_mark)
+                            .bind(&rec.run_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(backend)?;
                     } else if !rec.labels.is_empty()
                         && sqlx::query(&self.stmts.run_labels_exist)
                             .bind(&rec.run_id)
@@ -5318,6 +5701,11 @@ macro_rules! impl_sql_history {
                                 .await
                                 .map_err(backend)?;
                         }
+                        sqlx::query(&self.stmts.run_labels_mark)
+                            .bind(&rec.run_id)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(backend)?;
                     }
                     break;
                 }
@@ -5362,6 +5750,11 @@ macro_rules! impl_sql_history {
                             .await
                             .map_err(backend)?;
                     }
+                    sqlx::query(&self.stmts.run_labels_mark)
+                        .bind(&rec.run_id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(backend)?;
                 }
                 tx.commit().await.map_err(backend)?;
                 Ok(inserted)
@@ -5697,6 +6090,28 @@ macro_rules! impl_sql_history {
 
             async fn recover_orphans(&self) -> Result<usize, $crate::serve::history::HistoryError> {
                 self.recover_orphans_where(None).await
+            }
+
+            async fn repair_labels(
+                &self,
+                limit: usize,
+            ) -> Result<usize, $crate::serve::history::HistoryError> {
+                let mut done = 0usize;
+                let mut after = String::new();
+                while done < limit {
+                    let (n, last) = $crate::serve::history::sql::label_batch!(
+                        &self.pool,
+                        $begin_write,
+                        &after,
+                        $crate::serve::history::sql::LABEL_BATCH
+                    )?;
+                    if n == 0 {
+                        break;
+                    }
+                    done += n;
+                    after = last.unwrap_or(after);
+                }
+                Ok(done)
             }
 
             async fn recover_orphans_of_peers(
@@ -7019,6 +7434,40 @@ macro_rules! impl_sql_history {
                 $crate::serve::history::sql::parse_edge_ordinal(&ordinal).map(Some)
             }
 
+            async fn trigger_edge_confirm(
+                &self,
+                trigger: &str,
+                ordinal: u64,
+            ) -> Result<(), $crate::serve::history::HistoryError> {
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                sqlx::query(&self.stmts.trigger_edge_confirm)
+                    .bind(ordinal.to_string())
+                    .bind(trigger)
+                    .bind(ordinal.to_string())
+                    .execute(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                Ok(())
+            }
+
+            async fn trigger_edge_pending(
+                &self,
+                trigger: &str,
+            ) -> Result<Option<u64>, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let row = sqlx::query(&self.stmts.trigger_edge_pending)
+                    .bind(trigger)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(backend)?;
+                let Some(row) = row else {
+                    return Ok(None);
+                };
+                let ordinal: String = row.try_get("ordinal").map_err(backend)?;
+                $crate::serve::history::sql::parse_edge_ordinal(&ordinal).map(Some)
+            }
+
             async fn trigger_edge_retract(
                 &self,
                 trigger: &str,
@@ -8081,7 +8530,8 @@ macro_rules! impl_sql_history {
                     });
                 }
 
-                let edges = self.catalog_all_edges().await?;
+                let (edges, bad) = self.catalog_edges_touching(&[id.to_string()]).await?;
+                let skipped_edges = bad.len();
                 let (downstream, rest): (Vec<_>, Vec<_>) =
                     edges.into_iter().partition(|e| e.src_id == id);
                 let upstream = rest.into_iter().filter(|e| e.dst_id == id).collect();
@@ -8096,6 +8546,8 @@ macro_rules! impl_sql_history {
                     upstream,
                     downstream,
                     profile,
+                    partial: skipped_edges > 0,
+                    skipped_edges,
                 }))
             }
 
@@ -8158,9 +8610,85 @@ macro_rules! impl_sql_history {
                 Vec<$crate::serve::history::catalog::CatalogLineageEdge>,
                 $crate::serve::history::HistoryError,
             > {
+                Ok(self.catalog_lineage_report(root, depth).await?.edges)
+            }
+
+            async fn catalog_lineage_report(
+                &self,
+                root: Option<&str>,
+                depth: u32,
+            ) -> Result<
+                $crate::serve::history::catalog::LineageReport,
+                $crate::serve::history::HistoryError,
+            > {
                 use $crate::serve::history::catalog;
-                let edges = self.catalog_all_edges().await?;
-                Ok(catalog::lineage_slice(edges, root, depth))
+                let Some(root) = root else {
+                    // The whole graph: an unreadable edge is left out and
+                    // counted, as in a rooted read (#1168, R412).
+                    use sqlx::Row as _;
+                    let backend = $crate::serve::history::sql::classify_backend_error;
+                    let rows = sqlx::query(&self.stmts.catalog_select_edges)
+                        .fetch_all(&self.pool)
+                        .await
+                        .map_err(backend)?;
+                    let mut edges = Vec::with_capacity(rows.len());
+                    let mut skipped = 0usize;
+                    for r in &rows {
+                        let body: String = r.try_get("body").map_err(backend)?;
+                        match $crate::serve::history::sql::decode_json(&body, "catalog edge") {
+                            Ok(e) => edges.push(e),
+                            Err(e) => {
+                                skipped += 1;
+                                $crate::serve::metrics::record_unparseable_values(
+                                    "catalog_edges",
+                                    "body",
+                                    1,
+                                );
+                                tracing::warn!(error = %e, "run history: an unreadable lineage edge was left out");
+                            }
+                        }
+                    }
+                    return Ok(catalog::LineageReport { edges, skipped });
+                };
+                // Walk outward from the root over only the edges that touch
+                // the frontier, decoding only those rows (#1168, R412).
+                let mut frontier = vec![root.to_string()];
+                let mut reached: std::collections::HashSet<String> =
+                    std::collections::HashSet::from([root.to_string()]);
+                let mut kept: std::collections::BTreeMap<
+                    (String, String),
+                    catalog::CatalogLineageEdge,
+                > = std::collections::BTreeMap::new();
+                // Each unreadable edge counts once, however many hops reach it.
+                let mut skipped_keys = std::collections::BTreeSet::new();
+                for _ in 0..depth.max(1) {
+                    let mut next = Vec::new();
+                    let (found, bad) = self.catalog_edges_touching(&frontier).await?;
+                    skipped_keys.extend(bad);
+                    for e in found {
+                        for end in [&e.src_id, &e.dst_id] {
+                            if reached.insert(end.clone()) {
+                                next.push(end.clone());
+                            }
+                        }
+                        kept.entry((e.src_id.clone(), e.dst_id.clone())).or_insert(e);
+                    }
+                    if next.is_empty() {
+                        break;
+                    }
+                    frontier = next;
+                }
+                let mut edges: Vec<_> = kept.into_values().collect();
+                edges.sort_by(|a, b| {
+                    b.last_seen
+                        .cmp(&a.last_seen)
+                        .then_with(|| a.src_id.cmp(&b.src_id))
+                        .then_with(|| a.dst_id.cmp(&b.dst_id))
+                });
+                Ok(catalog::LineageReport {
+                    edges,
+                    skipped: skipped_keys.len(),
+                })
             }
 
             async fn catalog_purge(
@@ -8571,6 +9099,45 @@ macro_rules! impl_sql_history {
                     .await
                     .map_err(backend)?
                     .rows_affected();
+                Ok(n > 0)
+            }
+
+            async fn schedule_delete_expecting(
+                &self,
+                name: &str,
+                id: &str,
+                revision: u64,
+            ) -> Result<bool, $crate::serve::history::HistoryError> {
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                // Read the stored text, compare the identity and revision in
+                // it, and delete only while that very text is still stored.
+                let Some(row) = sqlx::query(&self.stmts.schedule_select)
+                    .bind(name)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(backend)?
+                else {
+                    return Ok(false);
+                };
+                let body: String = row.try_get("body").map_err(backend)?;
+                let record: $crate::serve::history::schedules::ScheduleRecord =
+                    sql::decode_json(&body, "schedule")?;
+                if record.id != id || record.revision != revision {
+                    return Ok(false);
+                }
+                let n = sqlx::query(&format!(
+                    "DELETE FROM faucet_serve_schedules WHERE name={} AND body={}",
+                    sql::bind_mark(&self.pool, 1),
+                    sql::bind_mark(&self.pool, 2),
+                ))
+                .bind(name)
+                .bind(&body)
+                .execute(&self.pool)
+                .await
+                .map_err(backend)?
+                .rows_affected();
                 Ok(n > 0)
             }
 
@@ -10513,6 +11080,75 @@ macro_rules! impl_sql_history {
                 }
                 tx.commit().await.map_err(backend)?;
                 Ok(Some(deleted.rows_affected()))
+            }
+
+            /// Every edge with one end in `ids`, newest activity first. Only the
+            /// matching rows are read and decoded; one that does not decode is
+            /// skipped, logged and counted, never failing the read (#1168, R412).
+            async fn catalog_edges_touching(
+                &self,
+                ids: &[String],
+            ) -> Result<
+                (
+                    Vec<$crate::serve::history::catalog::CatalogLineageEdge>,
+                    std::collections::BTreeSet<(String, String)>,
+                ),
+                $crate::serve::history::HistoryError,
+            > {
+                use sqlx::Row as _;
+                use $crate::serve::history::sql;
+                let backend = $crate::serve::history::sql::classify_backend_error;
+                let mut skipped = std::collections::BTreeSet::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut edges: Vec<$crate::serve::history::catalog::CatalogLineageEdge> =
+                    Vec::new();
+                for chunk in ids.chunks(sql::EDGE_CHUNK) {
+                    let n = chunk.len();
+                    let query = format!(
+                        "SELECT src_id, dst_id, body FROM faucet_catalog_edges \
+                         WHERE src_id IN ({}) OR dst_id IN ({}) \
+                         ORDER BY last_seen DESC, src_id, dst_id",
+                        sql::in_list(&self.pool, 1, n),
+                        sql::in_list(&self.pool, n + 1, n),
+                    );
+                    let mut q = sqlx::query(&query);
+                    for id in chunk.iter().chain(chunk.iter()) {
+                        q = q.bind(id);
+                    }
+                    for r in q.fetch_all(&self.pool).await.map_err(backend)? {
+                        let src: String = r.try_get("src_id").map_err(backend)?;
+                        let dst: String = r.try_get("dst_id").map_err(backend)?;
+                        if !seen.insert((src.clone(), dst.clone())) {
+                            continue;
+                        }
+                        let body: String = r.try_get("body").map_err(backend)?;
+                        match sql::decode_json(&body, "catalog edge") {
+                            Ok(edge) => edges.push(edge),
+                            Err(e) => {
+                                skipped.insert((src.clone(), dst.clone()));
+                                $crate::serve::metrics::record_unparseable_values(
+                                    "catalog_edges",
+                                    "body",
+                                    1,
+                                );
+                                tracing::warn!(
+                                    src,
+                                    dst,
+                                    error = %e,
+                                    "run history: a lineage edge next to the requested dataset \
+                                     is unreadable and was left out"
+                                );
+                            }
+                        }
+                    }
+                }
+                edges.sort_by(|a, b| {
+                    b.last_seen
+                        .cmp(&a.last_seen)
+                        .then_with(|| a.src_id.cmp(&b.src_id))
+                        .then_with(|| a.dst_id.cmp(&b.dst_id))
+                });
+                Ok((edges, skipped))
             }
 
             /// Every catalog lineage edge, newest activity first (#279).

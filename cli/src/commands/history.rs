@@ -45,6 +45,7 @@ pub fn export_json(mut runs: Vec<RunRecord>) -> CliResult<String> {
     for r in &mut runs {
         r.policy_projection = None;
         r.dynamic_rows_digest = None;
+        r.default_base_digest = None;
     }
     let json = serde_json::to_string_pretty(&runs)
         .map_err(|e| CliError::Internal(format!("rendering history JSON: {e}")))?;

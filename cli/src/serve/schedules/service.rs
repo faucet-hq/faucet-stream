@@ -923,6 +923,10 @@ fn sealed(
 
 /// A plan: what will be stored (sealed), and the rows a reviewer sees.
 struct Planned {
+    /// The identity and revision of the stored schedule this plan was made
+    /// against: an approved change applies to that record or to none
+    /// (#1168, CORE-R17).
+    observed: Option<(String, u64)>,
     spec: Option<ScheduleSpec>,
     /// The template's secret param names.
     secret: Vec<String>,
@@ -1030,6 +1034,7 @@ async fn plan_inner(
         },
     });
     Ok(Planned {
+        observed: current.map(|r| (r.id.clone(), r.revision)),
         spec: stored,
         secret,
         rows: vec![row],
@@ -1105,11 +1110,17 @@ pub async fn change_tenant(
 ///
 /// `approved` is true when an approved change request applies it: such a
 /// schedule's runs need no further approval under `--require-approval run`.
+///
+/// `reviewed_revision` is the revision of the stored schedule the executing
+/// plan compared with the reviewed material (an approved change only): the
+/// update or delete lands on that record or fails as a conflict, so an edit
+/// made between that comparison and this write survives (#1168, CORE-R17).
 pub async fn apply(
     state: &ServerState,
     actor: &AuthContext,
     p: ChangePayload,
     approved: bool,
+    reviewed_revision: Option<u64>,
 ) -> Result<Option<ScheduleView>, ServeError> {
     if approved && p.schedule_id.is_none() {
         return Err(ServeError::Conflict(
@@ -1154,8 +1165,13 @@ pub async fn apply(
         }
         ChangeAction::Update => {
             let spec = planned.spec.expect("planned");
+            // An approved change applies to the record the executing plan
+            // compared with the reviewed material, once: a lost
+            // compare-and-set is a conflict, not a retry on whatever is
+            // stored now.
+            let expect = reviewed(approved, &planned.observed, reviewed_revision);
             Some(
-                revise(state, actor, &p.name, "updated", |r| {
+                revise(state, actor, &p.name, "updated", expect.as_ref(), |r| {
                     r.spec = ScheduleSpec {
                         paused: r.spec.paused,
                         ..spec.clone()
@@ -1167,8 +1183,22 @@ pub async fn apply(
             )
         }
         ChangeAction::Delete => {
-            if !history.schedule_delete(&p.name).await.map_err(store_err)? {
-                return Err(ServeError::NotFound);
+            let deleted = match reviewed(approved, &planned.observed, reviewed_revision) {
+                Some((id, revision)) => history
+                    .schedule_delete_expecting(&p.name, &id, revision)
+                    .await
+                    .map_err(store_err)?,
+                None => history.schedule_delete(&p.name).await.map_err(store_err)?,
+            };
+            if !deleted {
+                return Err(if approved {
+                    ServeError::Conflict(format!(
+                        "schedule '{}' changed since this delete was reviewed",
+                        p.name
+                    ))
+                } else {
+                    ServeError::NotFound
+                });
             }
             status::forget(&*history, &p.name).await;
             None
@@ -1196,6 +1226,21 @@ pub async fn apply(
     }))
 }
 
+/// The identity and revision an approved change must land on: the record the
+/// plan saw, at the revision the executing re-plan compared with the reviewed
+/// material. `None` for an ungated change (it applies to the latest record).
+fn reviewed(
+    approved: bool,
+    observed: &Option<(String, u64)>,
+    reviewed_revision: Option<u64>,
+) -> Option<(String, u64)> {
+    if !approved {
+        return None;
+    }
+    let (id, seen) = observed.clone()?;
+    Some((id, reviewed_revision.unwrap_or(seen)))
+}
+
 /// Rewrite a stored schedule with `edit`, retrying a lost compare-and-set;
 /// logs `action` with the spec's diff (secrets masked).
 async fn revise(
@@ -1203,6 +1248,7 @@ async fn revise(
     actor: &AuthContext,
     name: &str,
     action: &str,
+    expect: Option<&(String, u64)>,
     edit: impl Fn(&mut ScheduleRecord) -> Vec<String>,
 ) -> Result<ScheduleRecord, ServeError> {
     let history = state.history();
@@ -1212,6 +1258,13 @@ async fn revise(
             .await
             .map_err(store_err)?
             .ok_or(ServeError::NotFound)?;
+        // Reviewed against one record: any other one is not this change's.
+        let drifted = expect.is_some_and(|(id, rev)| current.id != *id || current.revision != *rev);
+        if drifted {
+            return Err(ServeError::Conflict(format!(
+                "schedule '{name}' changed since this change was reviewed"
+            )));
+        }
         let mut edited = current.clone();
         let extra = edit(&mut edited);
         let mut detail = spec_diff(
@@ -1236,6 +1289,13 @@ async fn revise(
             .map_err(store_err)?
         {
             return Ok(next);
+        }
+        // Lost the compare-and-set: against a reviewed record that means it
+        // changed, so the change is invalidated rather than re-applied.
+        if expect.is_some() {
+            return Err(ServeError::Conflict(format!(
+                "schedule '{name}' changed while this change was applied"
+            )));
         }
     }
     Err(ServeError::Conflict(format!(
@@ -1282,7 +1342,7 @@ pub async fn change(
         .await?;
         return Ok(Changed::Pending(Box::new(change)));
     }
-    apply(state, actor, p, false)
+    apply(state, actor, p, false, None)
         .await
         .map(|v| Changed::Applied(v.map(Box::new)))
 }
@@ -1319,7 +1379,7 @@ pub async fn set_paused(
     let action = if paused { "paused" } else { "resumed" };
     let now = Utc::now();
     let by = actor.principal.clone();
-    let r = revise(state, actor, name, action, |r| {
+    let r = revise(state, actor, name, action, None, |r| {
         let mut extra: Vec<String> = reason.iter().map(|x| format!("reason: {x}")).collect();
         if paused {
             if !r.spec.paused {
@@ -1419,7 +1479,7 @@ pub async fn run_now(
     }
     if f.source == Source::Console {
         // Best effort: the run started either way.
-        let _ = revise(state, actor, name, "run_now", |_| Vec::new()).await;
+        let _ = revise(state, actor, name, "run_now", None, |_| Vec::new()).await;
     }
     crate::serve::audit::write_target_detail(
         state,
@@ -1832,8 +1892,79 @@ mod tests {
             spec: None,
             schedule_id: None,
         };
-        let e = apply(&state, &op, unbound, true).await.unwrap_err();
+        let e = apply(&state, &op, unbound, true, None).await.unwrap_err();
         assert!(matches!(&e, ServeError::Conflict(m) if m.contains("names no schedule")));
+        assert!(state.history().schedule_get("n").await.unwrap().is_some());
+    }
+
+    /// #1168 CORE-R17: an approved update or delete lands on the record the
+    /// executing plan compared with the reviewed material; an edit made since
+    /// survives and the change conflicts instead of overwriting it.
+    #[tokio::test]
+    async fn an_approved_change_never_overwrites_an_edit_made_after_its_plan() {
+        let state = crate::serve::test_support::test_state();
+        let op = actor(Role::Operator, None);
+        store(
+            &state,
+            spec_of(json!({"name": "n", "cron": "0 2 * * *", "template": {"id": "t"}})),
+            None,
+        )
+        .await;
+        let first = state.history().schedule_get("n").await.unwrap().unwrap();
+        // Another edit lands after the reviewed plan saw revision `first`.
+        revise(&state, &op, "n", "updated", None, |r| {
+            r.spec.cron = "0 3 * * *".into();
+            Vec::new()
+        })
+        .await
+        .unwrap();
+        let edited = state.history().schedule_get("n").await.unwrap().unwrap();
+        assert_eq!(edited.revision, first.revision + 1);
+        let update = ChangePayload {
+            action: ChangeAction::Update,
+            name: "n".into(),
+            spec: Some(spec_of(
+                json!({"name": "n", "cron": "0 4 * * *", "template": {"id": "t"}}),
+            )),
+            schedule_id: Some(first.id.clone()),
+        };
+        let e = apply(&state, &op, update, true, Some(first.revision))
+            .await
+            .unwrap_err();
+        assert!(matches!(&e, ServeError::Conflict(_)), "{e:?}");
+        let after = state.history().schedule_get("n").await.unwrap().unwrap();
+        assert_eq!(after.spec.cron, "0 3 * * *", "the later edit survives");
+        let delete = ChangePayload {
+            action: ChangeAction::Delete,
+            name: "n".into(),
+            spec: None,
+            schedule_id: Some(first.id.clone()),
+        };
+        let e = apply(&state, &op, delete.clone(), true, Some(first.revision))
+            .await
+            .unwrap_err();
+        assert!(matches!(&e, ServeError::Conflict(_)), "{e:?}");
+        assert!(state.history().schedule_get("n").await.unwrap().is_some());
+        // The reviewed revision deletes it.
+        apply(&state, &op, delete, true, Some(edited.revision))
+            .await
+            .expect("the reviewed record is deleted");
+        assert!(state.history().schedule_get("n").await.unwrap().is_none());
+        // A delete expecting an older identity leaves a recreated schedule.
+        store(
+            &state,
+            spec_of(json!({"name": "n", "cron": "0 2 * * *", "template": {"id": "t"}})),
+            None,
+        )
+        .await;
+        assert!(
+            !state
+                .history()
+                .schedule_delete_expecting("n", &first.id, edited.revision)
+                .await
+                .unwrap(),
+            "a schedule made again under the same name is not the reviewed one"
+        );
         assert!(state.history().schedule_get("n").await.unwrap().is_some());
     }
 

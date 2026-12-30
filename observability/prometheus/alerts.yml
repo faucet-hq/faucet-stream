@@ -416,6 +416,40 @@ groups:
             param the server rejects, a tenant at a limit). Schedules are never
             paused automatically: open the schedule in the console to see each
             failed tick's reason, then fix it or pause it.
+      - alert: FaucetServeInlineOperationAbandoned
+        expr: (time() - faucet_serve_inline_abandoned_last_unix_seconds) < 86400
+        labels:
+          severity: critical
+        annotations:
+          summary: "a rollback, verify repair or DLQ replay was cut off by shutdown"
+          description: >-
+            A server exited while a rollback, verify repair or DLQ replay was
+            still running because --shutdown-inline-grace-secs expired. A
+            rollback cut off between undoing the destination and rewinding the
+            bookmark leaves them disagreeing: check the run's rollback status
+            and the server log, and raise terminationGracePeriodSeconds with
+            the inline grace.
+      - alert: FaucetServeTriggerEdgeConfirmFailing
+        expr: increase(faucet_serve_trigger_edge_confirm_failures_total[15m]) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "trigger {{ $labels.trigger }} cannot record that a queue crossing was submitted"
+          description: >-
+            The run history refused the confirmation write for a queue_depth
+            crossing, so the watcher fails its polls and re-fires the crossing
+            as a replay until it lands. Check FaucetServeHistoryDegraded.
+      - alert: FaucetServeTriggerListingTimingOut
+        expr: increase(faucet_serve_trigger_listing_timeouts_total[1h]) >= 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "trigger {{ $labels.trigger }} cannot finish listing its prefix"
+          description: >-
+            Whole-prefix listings keep outliving their deadline, so no new
+            object fires. Archive objects from the prefix, or raise
+            poll_timeout_secs if it legitimately takes longer to list.
       - alert: FaucetServeScheduleUnhealthy
         # A replica whose run history is unreachable holds its ticks; the
         # outage alerts through FaucetServeHistoryDegraded instead.

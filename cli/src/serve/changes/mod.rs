@@ -1624,14 +1624,46 @@ pub async fn reject(
     Ok(change)
 }
 
+/// Write the change back, changed so that no other reader of the version in
+/// `change` can also write: `updated_at` moves forward (and a registration's
+/// `deferred` mark is cleared, since it is about to be attempted), through a
+/// compare-and-set on the version read. `None` when another server got there
+/// first; it owns the execution.
+async fn claim_for_execution(
+    state: &ServerState,
+    change: &ChangeRequest,
+) -> Result<Option<ChangeRequest>, ServeError> {
+    let mut claimed = change.clone();
+    claimed.touch();
+    // Always later than the version read, whatever the clocks say.
+    if claimed.updated_at <= change.updated_at {
+        claimed.updated_at = change.updated_at + chrono::Duration::microseconds(1);
+    }
+    if claimed.kind == ChangeKind::TemplateRegister {
+        claimed.deferred = false;
+    }
+    let taken = state
+        .history()
+        .change_transition_from(&claimed, change)
+        .await
+        .map_err(store_err)?;
+    Ok(taken.then_some(claimed))
+}
+
 /// Re-plan, compare, and carry out an approved request. `actor` is the
 /// approver who completed the quorum (for audit); the run itself is submitted
 /// as the requester.
 async fn execute(
     state: &ServerState,
     actor: &AuthContext,
-    mut change: ChangeRequest,
+    change: ChangeRequest,
 ) -> Result<ChangeRequest, ServeError> {
+    // Take the execution before doing any of it: of two servers (the
+    // approver's, and a peer's reconcile sweep) that both see an approved
+    // change, exactly one proceeds (#1168, CORE-R18).
+    let Some(mut change) = claim_for_execution(state, &change).await? else {
+        return load(state, &change.id).await;
+    };
     if let Err(why) = requester_still_authorized(state.auth_mode(), &change) {
         return finish_failed(state, actor, change, why).await;
     }
@@ -1891,7 +1923,14 @@ async fn execute(
                     Ok(p) => p,
                     Err(e) => return finish_failed(state, actor, change, e.to_string()).await,
                 };
-            crate::serve::schedules::service::apply(state, &requester, p, true)
+            // The revision the executing plan compared with the reviewed
+            // material: the write lands on that record or conflicts.
+            let reviewed = fresh
+                .rows
+                .first()
+                .and_then(|r| r.get("revision"))
+                .and_then(serde_json::Value::as_u64);
+            crate::serve::schedules::service::apply(state, &requester, p, true, reviewed)
                 .await
                 .map(|_| (None, None))
         }
@@ -2319,27 +2358,28 @@ pub async fn reconcile_stale_approved(state: &ServerState) -> usize {
             continue;
         }
         let actor = AuthContext::system("reconcile");
-        let done = if c.kind == ChangeKind::TemplateRegister && c.deferred {
-            // Cleared before the attempt: one interrupted from here on is
-            // not known to be safe to run again.
-            let mut c = c;
-            c.deferred = false;
-            c.touch();
-            match save(state, &c).await {
-                Ok(()) => execute(state, &actor, c).await,
+        let done = if c.kind == ChangeKind::TemplateRegister && !c.deferred {
+            // Not marked safe to run again: an execution interrupted from
+            // here on has an unknown outcome. Taken first, so a peer's sweep
+            // does not also fail it.
+            match claim_for_execution(state, &c).await {
+                Ok(Some(c)) => {
+                    finish_failed(
+                        state,
+                        &actor,
+                        c,
+                        "execution was interrupted after approval and its outcome is unknown; \
+                         check the template's versions before proposing it again"
+                            .into(),
+                    )
+                    .await
+                }
+                Ok(None) => continue,
                 Err(e) => Err(e),
             }
-        } else if c.kind == ChangeKind::TemplateRegister {
-            finish_failed(
-                state,
-                &actor,
-                c,
-                "execution was interrupted after approval and its outcome is unknown; check \
-                 the template's versions before proposing it again"
-                    .into(),
-            )
-            .await
         } else {
+            // A deferred registration (cleared by the claim inside `execute`
+            // before the attempt) or any other kind.
             execute(state, &actor, c).await
         };
         match done {
@@ -3289,6 +3329,82 @@ mod tests {
         assert_eq!(failed.status, ChangeStatus::Failed);
         assert!(!failed.deferred);
         assert!(failed.error.unwrap().contains("version 2"));
+    }
+
+    /// #1168 CORE-R18: two servers on one database both sweep a deferred
+    /// registration at the same moment; exactly one executes it, so exactly
+    /// one version is registered and the change ends in one terminal state.
+    #[cfg(feature = "templates")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_sweeps_register_a_deferred_template_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("h.db").display());
+        let connect = |name: &'static str| {
+            let url = url.clone();
+            async move {
+                let history = crate::serve::history::sqlite::SqliteHistory::connect(
+                    &url,
+                    std::time::Duration::from_secs(60),
+                    std::time::Duration::from_secs(30),
+                    name.into(),
+                )
+                .await
+                .unwrap();
+                ServerState::new(
+                    &crate::serve::test_support::test_config(),
+                    None,
+                    tokio_util::sync::CancellationToken::new(),
+                    std::sync::Arc::new(history),
+                    crate::serve::logs::LogHub::new(),
+                    None,
+                    #[cfg(feature = "triggers")]
+                    crate::serve::triggers::health::TriggersHandle::empty(),
+                )
+            }
+        };
+        let (a, b) = (connect("a").await, connect("b").await);
+        let created = create(
+            &a,
+            &actor("bob"),
+            NewChange {
+                kind: ChangeKind::TemplateRegister,
+                payload: json!({"id": "tpl", "config": crate::templates::bundle::smoke(&csv_yaml(dir.path(), "tpl", ""))}),
+                reason: None,
+                budget: None,
+                trusted_config: false,
+                caller_params: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let c = get(&a, &created.id).await.unwrap();
+        finish_refused(
+            &a,
+            &actor("alice"),
+            c,
+            ServeError::Unavailable("down".into()),
+        )
+        .await
+        .unwrap();
+        let mut c = get(&a, &created.id).await.unwrap();
+        assert!(c.deferred);
+        c.status = ChangeStatus::Approved;
+        c.updated_at = Utc::now() - chrono::TimeDelta::minutes(10);
+        save(&a, &c).await.unwrap();
+        let (x, y) = tokio::join!(reconcile_stale_approved(&a), reconcile_stale_approved(&b));
+        assert!(x + y >= 1);
+        let done = get(&a, &c.id).await.unwrap();
+        assert_eq!(done.status, ChangeStatus::Executed, "{:?}", done.error);
+        assert_eq!(done.template.as_ref().unwrap().version, 1);
+        let versions = a.history().template_versions("tpl").await.unwrap();
+        assert_eq!(versions.len(), 1, "registered once: {versions:?}");
+        // A peer's claim of the same version is refused once one has it.
+        let before = get(&a, &c.id).await.unwrap();
+        let stale = ChangeRequest {
+            updated_at: before.updated_at - chrono::TimeDelta::seconds(5),
+            ..before.clone()
+        };
+        assert!(claim_for_execution(&b, &stale).await.unwrap().is_none());
     }
 
     #[cfg(feature = "notify")]

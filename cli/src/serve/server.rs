@@ -418,6 +418,11 @@ pub fn build_router(
             guard.clone(),
             crate::serve::guard::guard,
         ))
+        // Outermost: a plain-text extractor rejection from any route (the MCP
+        // route included) leaves as the JSON error envelope (#1168, R415).
+        .layer(axum::middleware::from_fn(
+            crate::serve::error::json_rejections,
+        ))
         .with_state(state.clone());
     // Ingest routes authenticate themselves; `--feeds-listen` moves them (#1034).
     #[cfg(feature = "feeds")]
@@ -506,6 +511,18 @@ async fn load_default_base(config: &ServeConfig) -> CliResult<Option<Value>> {
             Ok(Some(base))
         }
     }
+}
+
+/// The digest of the default config document as composed (`extends:`,
+/// `!include`, `profiles:` applied) but not interpolated: its structure (the
+/// sink, state store, transforms) is what a run admitted under it depends on,
+/// and a rotated secret value or an unrelated environment change must not
+/// make replicas disagree. Nothing resolved goes into it, so nothing resolved
+/// is stored (#1168, R300).
+pub(crate) fn default_base_digest(path: &std::path::Path, profile: Option<&str>) -> Option<String> {
+    let text = crate::compose::compose(path, profile).ok()?;
+    let doc: Value = crate::yaml::from_str(&text).ok()?;
+    Some(crate::serve::idempotency::fingerprint(&doc, None))
 }
 
 /// How often the background maintenance task purges expired history.
@@ -682,7 +699,9 @@ pub(crate) async fn heartbeat_member(state: &ServerState) {
         in_flight: state.registry().in_flight() as u32,
         state_format: faucet_core::state_version::STATE_FORMAT,
         pools: cluster.pools().to_vec(),
-        capabilities: crate::serve::history::instance_capabilities(),
+        capabilities: crate::serve::history::instance_capabilities_with(
+            state.default_base_digest().as_deref(),
+        ),
         clock_offset_ms,
     };
     if let Err(e) = state.history().heartbeat_instance(&beat).await {
@@ -1095,8 +1114,26 @@ async fn lease_upkeep_pass(state: ServerState, member_ttl: Duration) {
         })
         .await;
     }
+    // Runs a peer that predates the label marker wrote are indexed here, in
+    // every mode; a history that is down just skips the pass (#1168, R439).
+    with_call_bound(bound, async {
+        match state.history().repair_labels(LABEL_REPAIR_PER_TICK).await {
+            Ok(n) if n > 0 => {
+                tracing::info!(
+                    runs = n,
+                    "run history: indexed the labels of runs a peer wrote"
+                )
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(error = %e, "label repair skipped"),
+        }
+    })
+    .await;
     with_call_bound(bound, clear_settled_forgotten(state)).await;
 }
+
+/// Runs whose labels one lease tick indexes at most.
+const LABEL_REPAIR_PER_TICK: usize = 200;
 
 /// Failover reclaim, the sealed-param purge and the flagged-shard cancel.
 async fn cluster_reclaim(state: &ServerState, cluster: &crate::serve::cluster::ClusterHandle) {
@@ -1563,6 +1600,12 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         #[cfg(feature = "triggers")]
         triggers_handle,
     );
+    if let Some(path) = &config.default_config_path {
+        state.set_default_base_digest(default_base_digest(
+            path,
+            std::env::var("FAUCET_PROFILE").ok().as_deref(),
+        ));
+    }
     // Template versions this server's own files pin are never pruned.
     {
         #[allow(unused_mut)]
@@ -1606,6 +1649,19 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
             instance: instance_id.clone(),
         });
         crate::templates::metrics::describe();
+    }
+    if let Ok(Some(at)) = state
+        .history()
+        .meta_get(crate::serve::metrics::INLINE_ABANDONED_KEY)
+        .await
+        && let Ok(at) = at.parse::<i64>()
+    {
+        crate::serve::metrics::set_inline_abandoned_last(at);
+        tracing::warn!(
+            at,
+            "the last shutdown of this deployment abandoned a rollback, verify repair or DLQ \
+             replay (--shutdown-inline-grace-secs expired); check that destination and bookmark agree"
+        );
     }
     #[cfg(feature = "policy")]
     if let (Some(p), Some(path)) = (policy, &config.policy_path) {
@@ -1942,6 +1998,35 @@ pub async fn serve(config: ServeConfig, mcp: crate::serve::McpServeSettings) -> 
         state.registry().wait_drained(),
     )
     .await;
+    // Rollback, verify-repair and DLQ-replay operations run inside a request
+    // with no cancel signal and must finish their rewind, so wait for them
+    // for their own bounded window (#1168, R407).
+    if state.registry().inline_ops() > 0
+        && tokio::time::timeout(
+            config.shutdown_inline_grace,
+            state.registry().wait_inline_drained(),
+        )
+        .await
+        .is_err()
+    {
+        crate::serve::metrics::record_inline_abandoned();
+        // This process is about to exit and cannot be scraped: leave a durable
+        // note for the next server to report.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            state.history().meta_put(
+                crate::serve::metrics::INLINE_ABANDONED_KEY,
+                &chrono::Utc::now().timestamp().to_string(),
+            ),
+        )
+        .await;
+        tracing::error!(
+            remaining = state.registry().inline_ops(),
+            "shutdown: rollback / verify / replay operation(s) were still running when the \
+             inline grace (--shutdown-inline-grace-secs) expired; a rollback cut off here can \
+             leave the destination undone but the bookmark not rewound"
+        );
+    }
     // The claim loop was aborted at the first signal, possibly mid-claim: wait
     // until it is really gone, then write the terminal results still queued
     // (the leases keep renewing meanwhile, so no peer requeues a run whose

@@ -927,3 +927,39 @@ fn check_unique_columns_refuses_the_first_repeated_name() {
         "{err}"
     );
 }
+
+/// #1168 CORE-S01: secret parameter names are matched after folding
+/// percent-encoding, full-width letters and `.` / `:` separators, in the form
+/// that is shown or published; the frozen identity form keeps its old reach so
+/// catalog dataset ids do not change.
+#[test]
+fn secret_names_are_matched_in_every_spelling() {
+    for key in [
+        "api.key",
+        "api%5Fkey",
+        "api%2Ekey",
+        "ａｐｉ＿ｋｅｙ",
+        "API-KEY",
+        "access:token",
+        "pass%77ord",
+    ] {
+        let uri = format!("https://h/x?{key}=hunter2&page=2");
+        let shown = redact_uri_credentials(&uri);
+        assert!(!shown.contains("hunter2"), "{key}: {shown}");
+        assert!(shown.contains("page=2"), "{key}: {shown}");
+    }
+    // Cursors and ordinary names are left alone.
+    assert_eq!(
+        redact_uri_credentials("https://h/x?pageToken=abc&key=list"),
+        "https://h/x?pageToken=abc&key=list"
+    );
+    // The identity form is exactly what it was: the dotted spelling is not
+    // redacted there, the plain one still is.
+    assert!(redact_uri_credentials_identity("https://h/x?api.key=zz").contains("zz"));
+    assert!(!redact_uri_credentials_identity("https://h/x?api_key=zz").contains("zz"));
+    // A truncated or invalid escape does not panic and is not decoded.
+    assert_eq!(
+        redact_uri_credentials("https://h/x?a%=1"),
+        "https://h/x?a%=1"
+    );
+}

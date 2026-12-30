@@ -78,15 +78,21 @@ async fn persisted_logs(
         .map_err(ServeError::from)?
         .ok_or(ServeError::NotFound)?;
     let limit = q.limit.unwrap_or(DEFAULT_LOG_LIMIT).clamp(1, MAX_LOG_LIMIT);
-    let page = state
+    // Ask for one more line than the page holds, so "is there more" is known
+    // (#1168, R413).
+    let mut page = state
         .history()
-        .list_run_logs(&id, q.after, limit)
+        .list_run_logs(&id, q.after, limit + 1)
         .await
         .map_err(ServeError::from)?;
+    let more = page.lines.len() > limit;
+    page.lines.truncate(limit);
+    let last_seq = page.lines.last().map(|l| l.seq);
     // The local copy aged out (#806): point at the log service instead of
-    // answering with nothing.
+    // answering with nothing, but only for a finished run that captured logs
+    // (#1168, R414).
     let aged_out_link = if page.lines.is_empty() && q.after.is_none() {
-        state.log_export().link(&rec)
+        aged_out_link(&state, &rec).await
     } else {
         None
     };
@@ -105,14 +111,16 @@ async fn persisted_logs(
                 "The local copy of this run's logs has aged out; view them in the log service: {link}\n"
             ));
         }
-        return Ok((
+        let mut resp = (
             [(
                 axum::http::header::CONTENT_TYPE,
                 "text/plain; charset=utf-8",
             )],
             body,
         )
-            .into_response());
+            .into_response();
+        continuation_headers(&mut resp, last_seq, more);
+        return Ok(resp);
     }
 
     // jsonl (NDJSON): one JSON object per line, then a trailing truncation marker.
@@ -129,11 +137,50 @@ async fn persisted_logs(
         body.push_str(&serde_json::json!({"aged_out": true, "link": link}).to_string());
         body.push('\n');
     }
-    Ok((
+    let mut resp = (
         [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
         body,
     )
-        .into_response())
+        .into_response();
+    continuation_headers(&mut resp, last_seq, more);
+    Ok(resp)
+}
+
+/// `X-Faucet-Last-Seq` / `X-Faucet-More`: how a plain-text page continues (its
+/// body carries no sequence numbers).
+fn continuation_headers(resp: &mut Response, last_seq: Option<u64>, more: bool) {
+    let headers = resp.headers_mut();
+    if let Some(seq) = last_seq
+        && let Ok(v) = axum::http::HeaderValue::from_str(&seq.to_string())
+    {
+        headers.insert("x-faucet-last-seq", v);
+    }
+    headers.insert(
+        "x-faucet-more",
+        axum::http::HeaderValue::from_static(if more { "true" } else { "false" }),
+    );
+}
+
+/// The log-service link for a run whose local logs aged out: the run is
+/// finished, it captured logs, and a link template is configured. A queued or
+/// running run, or one that never captured a line, has no logs to have aged
+/// out.
+async fn aged_out_link(
+    state: &ServerState,
+    rec: &crate::serve::history::RunRecord,
+) -> Option<String> {
+    if !rec.status.is_terminal() {
+        return None;
+    }
+    let link = state.log_export().link(rec)?;
+    let captured =
+        match crate::serve::log_export::LogExport::delivery(state.history().as_ref(), &rec.run_id)
+            .await
+        {
+            Ok((row, st)) => row.is_some() || st.total_seq.is_some() || st.dropped_lines > 0,
+            Err(_) => false,
+        };
+    captured.then_some(link)
 }
 
 /// The live SSE stream (unchanged behavior).
@@ -152,9 +199,10 @@ async fn stream_logs_sse(state: ServerState, id: String) -> Result<Response, Ser
             if !known {
                 return Err(ServeError::NotFound);
             }
-            // The local copy aged out (#806): lead with the log-service link.
+            // The local copy aged out (#806): lead with the log-service link,
+            // for a finished run that captured logs (#1168, R414).
             let link = match state.history().get(&id).await {
-                Ok(Some(rec)) => state.log_export().link(&rec),
+                Ok(Some(rec)) => aged_out_link(&state, &rec).await,
                 _ => None,
             };
             if let Some(link) = link {

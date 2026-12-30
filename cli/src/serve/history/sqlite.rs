@@ -37,7 +37,7 @@ impl SqliteHistory {
             .connect_with(opts)
             .await
             .map_err(|e| classify_backend_error_with_context("SQLite connection failed", e))?;
-        super::sql::migrate!(&pool)?;
+        super::sql::migrate!(&pool, "BEGIN IMMEDIATE")?;
         Ok(Self::from_parts(
             pool,
             idem_retention,

@@ -149,6 +149,9 @@ fn a_delivery_is_claimed_only_when_its_flush_policy_is_met() {
         run_id: None,
         claimed_at: now,
         blocking: false,
+        no: 0,
+        epoch: 0,
+        progressed_to: None,
     });
     assert_eq!(at(&head(20, 10, 3, 1), &recorded), Decision::CheckClaim);
 }
@@ -191,6 +194,21 @@ fn the_gap_and_the_batch_respect_the_tenant() {
 }
 
 #[test]
+fn the_byte_flush_threshold_ignores_the_batch_limit_and_honours_the_tenant_ceiling() {
+    let d = delivery(json!({
+        "name": "t", "template": {"id": "t"},
+        "flush": {"max_bytes": "10KB"}, "max_batch": {"bytes": "1KB"}
+    }));
+    let flush = d.flush.max_bytes.bytes();
+    assert_eq!(runner::byte_flush_threshold(&d, None), flush);
+    let limits = TenantLimits {
+        max_bytes_per_run: Some(4000),
+        ..Default::default()
+    };
+    assert_eq!(runner::byte_flush_threshold(&d, Some(&limits)), 3000);
+}
+
+#[test]
 fn a_refusal_that_passes_with_time_is_not_counted() {
     for e in [
         ServeError::Draining,
@@ -228,15 +246,15 @@ fn run(status: RunStatus, error: Option<&str>) -> RunRecord {
 fn a_run_counts_by_where_it_left_the_cursor() {
     // The cursor moved: delivered, whatever the run said afterwards.
     assert_eq!(
-        runner::outcome_of(&run(RunStatus::Failed, Some("profile drift")), true),
+        runner::outcome_of(&run(RunStatus::Failed, Some("profile drift")), 10, 1, 10),
         Outcome::Delivered
     );
     assert_eq!(
-        runner::outcome_of(&run(RunStatus::Cancelled, None), true),
+        runner::outcome_of(&run(RunStatus::Cancelled, None), 10, 1, 10),
         Outcome::Delivered
     );
     assert_eq!(
-        runner::outcome_of(&run(RunStatus::Cancelled, None), false),
+        runner::outcome_of(&run(RunStatus::Cancelled, None), 1, 1, 10),
         Outcome::Cancelled
     );
     // Only the source's own typed failure holds a delivery or reads as a
@@ -254,36 +272,90 @@ fn a_run_counts_by_where_it_left_the_cursor() {
     };
     let lock = "IO Error: Conflicting lock is held in another process";
     assert!(matches!(
-        runner::outcome_of(&said(lock, None), false),
+        runner::outcome_of(&said(lock, None), 1, 1, 10),
         Outcome::Failed(_)
     ));
     assert!(matches!(
-        runner::outcome_of(&said("claim c1 is no longer held by this run", None), false),
+        runner::outcome_of(
+            &said("claim c1 is no longer held by this run", None),
+            1,
+            1,
+            10
+        ),
         Outcome::Failed(_)
     ));
     assert_eq!(
-        runner::outcome_of(&said("stopped", Some(FeedFailure::ClaimLost)), false),
+        runner::outcome_of(&said("stopped", Some(FeedFailure::ClaimLost)), 1, 1, 10),
         Outcome::ClaimLost
     );
     assert!(matches!(
         runner::outcome_of(
             &said("delivery f1/d is held: event 9", Some(FeedFailure::Held)),
-            false
+            1,
+            1,
+            10
         ),
         Outcome::Held(_)
     ));
     assert_eq!(
-        runner::outcome_of(&run(RunStatus::Failed, Some("sink down")), false),
+        runner::outcome_of(&run(RunStatus::Failed, Some("sink down")), 1, 1, 10),
         Outcome::Failed("sink down".into())
     );
     assert_eq!(
-        runner::outcome_of(&run(RunStatus::Failed, None), false),
+        runner::outcome_of(&run(RunStatus::Failed, None), 1, 1, 10),
         Outcome::Failed("the run failed".into())
     );
     assert!(matches!(
-        runner::outcome_of(&run(RunStatus::Completed, None), false),
+        runner::outcome_of(&run(RunStatus::Completed, None), 1, 1, 10),
         Outcome::Failed(m) if m.contains("without delivering")
     ));
+}
+
+#[test]
+fn a_run_that_reached_its_range_is_delivered_and_partial_progress_is_never_hidden() {
+    // #1168 R387: the classification table, top to bottom.
+    let run = |status: RunStatus| {
+        let mut r = RunRecord::queued(
+            "r".into(),
+            None,
+            Default::default(),
+            None,
+            chrono::Utc::now(),
+        );
+        r.status = status;
+        r.error = Some("late failure".into());
+        r
+    };
+    // 1. The cursor reached the end of the claim: delivered, whatever the run says.
+    for status in [
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+        RunStatus::Completed,
+    ] {
+        assert_eq!(
+            runner::outcome_of(&run(status), 10, 1, 10),
+            Outcome::Delivered
+        );
+    }
+    // 2. Part of the range committed.
+    assert_eq!(
+        runner::outcome_of(&run(RunStatus::Cancelled), 5, 1, 10),
+        Outcome::Partial
+    );
+    assert!(matches!(
+        runner::outcome_of(&run(RunStatus::Failed), 5, 1, 10),
+        Outcome::Failed(m) if m == "late failure"
+    ));
+    assert_eq!(
+        runner::outcome_of(&run(RunStatus::Completed), 5, 1, 10),
+        Outcome::Delivered,
+        "a run that ended cleanly after progress"
+    );
+    // 3. No progress at all.
+    assert_eq!(
+        runner::outcome_of(&run(RunStatus::Cancelled), 1, 1, 10),
+        Outcome::Cancelled
+    );
 }
 
 #[test]
@@ -768,4 +840,16 @@ async fn forgetting_a_delete_proof_survives_an_unreachable_history() {
         crate::serve::triggers::health::TriggersHandle::empty(),
     );
     service::forget_delete_proof(&state, &delete_change("c1", "executed")).await;
+}
+
+#[test]
+fn a_skip_retry_is_recognised_across_principal_spellings() {
+    use super::service::same_principal;
+    assert!(same_principal("alice", "alice", None));
+    assert!(same_principal("acme:alice", "alice", Some("acme")));
+    assert!(same_principal("acme::alice", "alice", Some("acme")));
+    assert!(same_principal("acme::alice", "acme:alice", None));
+    assert!(!same_principal("acme:alice", "alice", None));
+    assert!(!same_principal("other:alice", "alice", Some("acme")));
+    assert!(!same_principal("acme:alice", "acme:bob", Some("acme")));
 }

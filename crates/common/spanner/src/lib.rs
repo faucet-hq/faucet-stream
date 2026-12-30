@@ -249,12 +249,13 @@ impl SpannerConnection {
 }
 
 async fn credentials_from_file(path: &str) -> Result<CredentialsFile, FaucetError> {
-    faucet_core::resolve::check_google_credentials_file(
+    // Read once, checked on the text the client is built from (#1168, CORE-S04).
+    let key = faucet_core::resolve::read_google_credentials_file(
         "spanner",
         "auth",
         std::path::Path::new(path),
     )?;
-    CredentialsFile::new_from_file(path.to_string())
+    CredentialsFile::new_from_str(&key)
         .await
         .map_err(|e| FaucetError::Auth(format!("spanner key file {path}: {e}")))
 }

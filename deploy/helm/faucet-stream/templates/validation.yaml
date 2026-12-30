@@ -42,6 +42,18 @@
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- /* #1168 R407: a stop waits for its drain, the cooperative flush (30 s), the
+       inline rollback / verify / replay operations, the terminal writes the
+       history refused (15 s) and the log persist and ship (20 s), plus 5 s:
+       grace + inline + 70 (60 + 30 + 70 = 160 by default). A shorter period
+       kills the pod mid-rollback. The grace flags come from the chart values
+       or serve.extraArgs. */ -}}
+{{- $grace := int (include "faucet-stream.graceArg" (list "--shutdown-grace-secs" .Values.serve.shutdownGraceSecs 60 .Values.serve.extraArgs)) -}}
+{{- $inline := int (include "faucet-stream.graceArg" (list "--shutdown-inline-grace-secs" .Values.serve.shutdownInlineGraceSecs 30 .Values.serve.extraArgs)) -}}
+{{- $floor := add $grace $inline 70 -}}
+{{- if and .Values.serve.enabled (lt (int .Values.serve.terminationGracePeriodSeconds) $floor) -}}
+{{- fail (printf "serve.terminationGracePeriodSeconds is %v but a stop can take %d s: %d s run drain (--shutdown-grace-secs) + 30 s flush of cancelled runs + %d s rollback / verify / replay operations (--shutdown-inline-grace-secs) + 15 s terminal writes + 20 s log persist and ship + 5 s margin. Raise it to at least %d, or lower the grace flags (serve.shutdownGraceSecs / serve.shutdownInlineGraceSecs)." .Values.serve.terminationGracePeriodSeconds $floor $grace $inline $floor) -}}
+{{- end -}}
 {{- if and .Values.serve.enabled (lt (int .Values.serve.localOutputs.retentionDays) 0) -}}
 {{- fail (printf "serve.localOutputs.retentionDays must be 0 (never expire) or a positive number of days (got %v)." .Values.serve.localOutputs.retentionDays) -}}
 {{- end -}}
@@ -59,6 +71,18 @@
 {{- $multi := or (gt (int .Values.serve.replicaCount) 1) .Values.serve.autoscaling.enabled -}}
 {{- if and .Values.serve.enabled $multi (ne (include "faucet-stream.historyBackend" $) "postgres") -}}
 {{- fail "serve.replicaCount > 1 or serve.autoscaling.enabled requires serve.history.backend=postgres (a shared history): with memory or a per-pod SQLite file each replica has its own run records and idempotency keys, so GET/cancel 404 on the other pods and a retried keyed submission can run twice." -}}
+{{- end -}}
+{{- /* #1168 R301: the server picks its history from the inline url, so an
+       explicit backend that names another one satisfies the checks while the pods
+       start on what the url says. */ -}}
+{{- $urlBackend := include "faucet-stream.historyUrlBackend" . -}}
+{{- if and .Values.serve.enabled .Values.serve.history.backend .Values.serve.history.url -}}
+{{- if ne (.Values.serve.history.backend | toString | lower | trim) $urlBackend -}}
+{{- fail (printf "serve.history.backend=%s disagrees with serve.history.url, which names %s: the server chooses its history from the url, so the pods would start on %s. Make them agree (or leave serve.history.backend unset)." (.Values.serve.history.backend | toString | lower | trim) (default "a history it does not accept" $urlBackend) (default "no history it accepts" $urlBackend)) -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.serve.enabled (or $multi .Values.serve.cluster.enabled) .Values.serve.history.url (ne $urlBackend "postgres") -}}
+{{- fail (printf "a clustered or multi-replica serve needs serve.history.url to be a postgres:// (or postgresql://) url, but it names %s: replicas on a per-pod history never share runs or idempotency keys. (An url in serve.history.existingSecret cannot be checked at render time; it must be postgres:// too.)" (default "a history the server does not accept" $urlBackend)) -}}
 {{- end -}}
 {{- if and .Values.serve.enabled $multi (not .Values.serve.cluster.enabled) -}}
 {{- fail "serve.replicaCount > 1 or serve.autoscaling.enabled requires serve.cluster.enabled=true, so runs are claimed and failed over across replicas instead of running only on the pod that received them." -}}

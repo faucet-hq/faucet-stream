@@ -87,7 +87,7 @@ pub async fn record(
         };
         let obs = LocalOutputObservation {
             path,
-            dataset_uri: ctx.dataset_uri.clone(),
+            dataset_uri: crate::serve::history::catalog::display_uri(&ctx.dataset_uri),
             dataset_id: dataset_id.clone(),
             kind: ctx.kind.clone(),
             pipeline: ctx.pipeline.clone(),

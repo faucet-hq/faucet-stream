@@ -186,6 +186,24 @@ pub fn record_stale_attempt(stage: &'static str) {
     metrics::counter!("faucet_serve_stale_attempts_total", "stage" => stage).increment(1);
 }
 
+/// Shutdown left rollback / verify / replay operations running because the
+/// inline grace expired (#1168, R407).
+pub fn record_inline_abandoned() {
+    metrics::counter!("faucet_serve_inline_abandoned_total").increment(1);
+}
+
+/// The history key that records the last shutdown that abandoned an inline
+/// operation: a process that is exiting cannot be scraped, so the next server
+/// to start reports it (#1168).
+pub const INLINE_ABANDONED_KEY: &str = "inline_abandoned_at";
+
+/// Publish when a server last exited with an abandoned inline operation
+/// (unix seconds; absent until one did), so the alert sees it after the
+/// restart.
+pub fn set_inline_abandoned_last(unix_seconds: i64) {
+    metrics::gauge!("faucet_serve_inline_abandoned_last_unix_seconds").set(unix_seconds as f64);
+}
+
 /// A claim this instance held no execution for was released (#1168, R24):
 /// `kind` is `run` or `shard`, `outcome` `released` or `lost` (a peer or a
 /// finish got there first).

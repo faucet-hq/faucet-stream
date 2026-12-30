@@ -5,6 +5,7 @@
 
 use crate::serve::history::{ClaimToken, LeaseKey};
 use dashmap::DashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -39,7 +40,30 @@ pub struct Registry {
     queued: AtomicUsize,
     in_flight: AtomicUsize,
     max_queued: usize,
-    drained: Notify,
+    drained: Arc<Notify>,
+    /// Operations running inline in a request (rollback, verify repair, DLQ
+    /// replay) that the shutdown drain must also wait for (#1168, R407).
+    inline: Arc<AtomicUsize>,
+}
+
+/// A running inline operation (rollback, verify repair, DLQ replay). While it
+/// is alive [`Registry::wait_drained`] does not resolve. Created in the request
+/// frame and moved into the detached task, so a client that disconnects
+/// cannot remove it.
+pub struct InlineGuard {
+    count: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
+
+impl Drop for InlineGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .count
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
+        self.drained.notify_waiters();
+    }
 }
 
 impl Registry {
@@ -52,7 +76,8 @@ impl Registry {
             queued: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             max_queued: max_queued.max(1),
-            drained: Notify::new(),
+            drained: Arc::new(Notify::new()),
+            inline: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -137,8 +162,24 @@ impl Registry {
 
     /// Queued → running: the run acquired its execution permit.
     pub fn mark_running(&self) {
+        // Increment first: a drain check between the two steps must see the run
+        // as queued or in flight, never neither (#1168, R408).
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
         self.dec_queued();
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Count one inline operation until the returned guard drops (#1168, R407).
+    pub fn begin_inline(&self) -> InlineGuard {
+        self.inline.fetch_add(1, Ordering::SeqCst);
+        InlineGuard {
+            count: Arc::clone(&self.inline),
+            drained: Arc::clone(&self.drained),
+        }
+    }
+
+    /// Inline operations still running.
+    pub fn inline_ops(&self) -> usize {
+        self.inline.load(Ordering::SeqCst)
     }
 
     /// Running transition for a run that never occupied a local queue slot (the
@@ -401,15 +442,33 @@ impl Registry {
     /// re-checking so a transition can't be missed.
     pub async fn wait_drained(&self) {
         loop {
-            if self.queued() == 0 && self.in_flight() == 0 {
+            if self.is_idle() {
                 return;
             }
             let notified = self.drained.notified();
-            if self.queued() == 0 && self.in_flight() == 0 {
+            if self.is_idle() {
                 return;
             }
             notified.await;
         }
+    }
+
+    /// Resolve once no inline operation is running.
+    pub async fn wait_inline_drained(&self) {
+        loop {
+            if self.inline_ops() == 0 {
+                return;
+            }
+            let notified = self.drained.notified();
+            if self.inline_ops() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.queued() == 0 && self.in_flight() == 0 && self.inline_ops() == 0
     }
 }
 
@@ -658,5 +717,34 @@ mod tests {
         let r = Registry::new(4);
         // No in-flight work → resolves immediately.
         r.wait_drained().await;
+    }
+
+    #[tokio::test]
+    async fn an_inline_operation_keeps_the_drain_pending() {
+        let r = Registry::new(4);
+        let guard = r.begin_inline();
+        assert_eq!(r.inline_ops(), 1);
+        let waited =
+            tokio::time::timeout(std::time::Duration::from_millis(30), r.wait_drained()).await;
+        assert!(waited.is_err(), "an inline operation must hold the drain");
+        drop(guard);
+        assert_eq!(r.inline_ops(), 0);
+        r.wait_drained().await;
+        r.wait_inline_drained().await;
+    }
+
+    #[test]
+    fn mark_running_raises_in_flight_before_queued_falls() {
+        let r = Registry::new(8);
+        assert!(r.try_reserve());
+        r.mark_running();
+        assert_eq!((r.queued(), r.in_flight()), (0, 1));
+        // The gap the order closes: after the in-flight increment and before
+        // the queued decrement, both are non-zero, never both zero.
+        assert!(r.try_reserve());
+        r.in_flight.fetch_add(1, Ordering::SeqCst);
+        assert!(r.queued() + r.in_flight() >= 1);
+        r.dec_queued();
+        assert_eq!((r.queued(), r.in_flight()), (0, 2));
     }
 }

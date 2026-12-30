@@ -1341,7 +1341,7 @@ feeds:
           const k = n();
           if (!reason) { err.hidden = false; err.textContent = "A reason is required."; return; }
           try {
-            await api(`${dpath(f, d)}/skip${q(f.tenant)}`, { method: "POST", body: { to: at + k, reason } });
+            await api(`${dpath(f, d)}/skip${q(f.tenant)}`, { method: "POST", body: { from: at, to: at + k, reason } });
             el.querySelector('[data-act="no"]').click();
             toast(html`<b>${d.name}</b> skipped ${plural(k, "event")}`, "ok");
             after();

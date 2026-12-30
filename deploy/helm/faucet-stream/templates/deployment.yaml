@@ -167,6 +167,12 @@ spec:
             {{- range .Values.serve.allowedOrigins }}
             - --allowed-origin={{ . }}
             {{- end }}
+            {{- if and .Values.serve.shutdownGraceSecs (not (include "faucet-stream.hasArg" (list "--shutdown-grace-secs" .Values.serve.extraArgs))) }}
+            - --shutdown-grace-secs={{ .Values.serve.shutdownGraceSecs }}
+            {{- end }}
+            {{- if and .Values.serve.shutdownInlineGraceSecs (not (include "faucet-stream.hasArg" (list "--shutdown-inline-grace-secs" .Values.serve.extraArgs))) }}
+            - --shutdown-inline-grace-secs={{ .Values.serve.shutdownInlineGraceSecs }}
+            {{- end }}
             {{- with .Values.serve.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
