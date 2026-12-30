@@ -756,6 +756,8 @@ mod tests {
         let inline = tokio::spawn(async move { waiting.wait_inline_drained().await });
         let waiting = r.clone();
         let all = tokio::spawn(async move { waiting.wait_drained().await });
+        // Give the waiters a moment to park before checking they are still waiting.
+        #[allow(clippy::disallowed_methods)] // test-only pause, no backend call
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert!(!inline.is_finished());
         assert!(!all.is_finished());

@@ -15,7 +15,7 @@ async fn a_service_account_file_that_is_not_a_key_is_an_auth_error() {
     if conn.effective_emulator_host().is_some() {
         return; // an emulator in the environment skips authentication
     }
-    let err = build_client(&conn).await.err().expect("must fail");
+    let err = build_client(&conn).await.expect_err("must fail");
     assert!(!err.to_string().is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
