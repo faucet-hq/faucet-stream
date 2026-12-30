@@ -9,7 +9,7 @@
 //! bookmarked starting positions are applied atomically with the partition
 //! assignment — no messages from before the bookmark are ever fetched.
 
-use crate::state::Bookmark;
+use crate::state::{Bookmark, PartitionOffset};
 use faucet_core::FaucetError;
 use rdkafka::Offset;
 use rdkafka::TopicPartitionList;
@@ -99,7 +99,21 @@ pub(crate) struct BookmarkContext {
     /// read a newer high watermark under `latest` and skip the records
     /// produced in between.
     pub(crate) assign_floors: Arc<Mutex<HashMap<(String, i32), i64>>>,
+    /// Where each partition first started in the current cycle, kept across
+    /// a revoke so a partition that is revoked and re-assigned before it
+    /// delivered anything resumes where it began, never at the then-current
+    /// log tip (R393). Filled with `entry().or_insert` at every assign;
+    /// cleared by [`Self::start_cycle`] (a new durable position) and
+    /// [`Self::end_cycle`] (a stream that ended normally), never by a revoke
+    /// or by the re-subscribe of a reused source (R394).
+    pub(crate) first_floors: Arc<Mutex<HashMap<(String, i32), i64>>>,
+    /// How long the start-offset lookups of one assignment may retry
+    /// (`start_offset_lookup_secs`); `None` = [`DEFAULT_START_LOOKUP`].
+    start_lookup: Option<Duration>,
 }
+
+/// The default `start_offset_lookup_secs`.
+pub(crate) const DEFAULT_START_LOOKUP: Duration = Duration::from_secs(15);
 
 /// Per-partition delivery / revocation order (#789 MSG-95).
 #[derive(Default)]
@@ -248,32 +262,132 @@ pub(crate) fn plain_pins(
     (pins, clamps)
 }
 
-/// The group's committed offsets of `tps`; empty when the lookup fails (the
-/// partitions then start at `auto.offset.reset`).
-fn group_committed(consumer: &BaseConsumer<BookmarkContext>, tps: &[(String, i32)]) -> Committed {
-    if tps.is_empty() {
-        return HashMap::new();
-    }
-    let mut query = TopicPartitionList::with_capacity(tps.len());
-    for (t, p) in tps {
-        query.add_partition(t, *p);
-    }
-    match consumer.committed_offsets(query, COMMITTED_LOOKUP_TIMEOUT) {
-        Ok(c) => committed_map(&c),
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "kafka source: committed-offsets lookup failed; partitions without a bookmark \
-                 start at auto_offset_reset"
-            );
-            HashMap::new()
+/// How long to wait before attempt number `attempt + 1` of a start-offset
+/// lookup, after `attempt` (1-based) attempts have failed `elapsed` into a
+/// `budget`. `None` ends the retries: the budget is spent, or would be by the
+/// wait. A budget of zero never retries, so it makes exactly one attempt.
+pub(crate) fn next_retry(elapsed: Duration, budget: Duration, attempt: u32) -> Option<Duration> {
+    let wait = Duration::from_millis(250)
+        .saturating_mul(1u32 << attempt.saturating_sub(1).min(3))
+        .min(Duration::from_secs(2));
+    (elapsed.saturating_add(wait) < budget).then_some(wait)
+}
+
+/// Wait between lookup attempts. The lookups run inside the librdkafka
+/// rebalance callback, a blocking thread that cannot reach the run's call
+/// context; their total is bounded by `start_offset_lookup_secs`.
+#[allow(clippy::disallowed_methods)] // blocking callback thread, bounded retry budget
+fn pause(wait: Duration) {
+    std::thread::sleep(wait);
+}
+
+/// Run `attempt` until it succeeds, retrying within `budget` (the first
+/// attempt is always made). The wait blocks: the lookups run inside the group
+/// rebalance callback, which already blocks on broker round trips.
+fn retry_within<T, E>(budget: Duration, mut attempt: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let started = std::time::Instant::now();
+    let mut n = 0u32;
+    loop {
+        n += 1;
+        match attempt() {
+            Ok(v) => return Ok(v),
+            Err(e) => match next_retry(started.elapsed(), budget, n) {
+                Some(wait) => pause(wait),
+                None => return Err(e),
+            },
         }
     }
+}
+
+/// The group's committed offsets of `tps`, retried within `budget`. An empty
+/// `tps` needs no lookup. A lookup that keeps failing is an error: starting
+/// partitions without knowing the group's position would put them at the live
+/// log tip under `latest`, skipping what was committed.
+fn group_committed(
+    consumer: &BaseConsumer<BookmarkContext>,
+    tps: &[(String, i32)],
+    budget: Duration,
+) -> Result<Committed, KafkaError> {
+    if tps.is_empty() {
+        return Ok(HashMap::new());
+    }
+    retry_within(budget, || {
+        let mut query = TopicPartitionList::with_capacity(tps.len());
+        for (t, p) in tps {
+            query.add_partition(t, *p);
+        }
+        consumer
+            .committed_offsets(query, COMMITTED_LOOKUP_TIMEOUT)
+            .map(|c| committed_map(&c))
+    })
+}
+
+/// Partitions of `wanted` that neither the group nor a watermark pair knows.
+pub(crate) fn unresolved_starts(
+    wanted: &[(String, i32)],
+    committed: &Committed,
+    watermarks: &HashMap<(String, i32), (i64, i64)>,
+) -> Vec<(String, i32)> {
+    wanted
+        .iter()
+        .filter(|tp| {
+            committed.get(*tp).copied().flatten().is_none() && !watermarks.contains_key(*tp)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Retry the watermark lookup of the partitions in `wanted` that `watermarks`
+/// is still missing, within `budget` (the first lookup was already made).
+fn fill_watermarks(
+    consumer: &BaseConsumer<BookmarkContext>,
+    watermarks: &mut HashMap<(String, i32), (i64, i64)>,
+    committed: &Committed,
+    wanted: &[(String, i32)],
+    budget: Duration,
+) {
+    let started = std::time::Instant::now();
+    let retry_budget = LookupBudget::new(budget);
+    let mut attempt = 1u32;
+    loop {
+        let missing = unresolved_starts(wanted, committed, watermarks);
+        if missing.is_empty() {
+            return;
+        }
+        let Some(wait) = next_retry(started.elapsed(), budget, attempt) else {
+            return;
+        };
+        pause(wait);
+        attempt += 1;
+        watermarks.extend(batch_watermarks(consumer, &missing, &retry_budget));
+    }
+}
+
+/// Where a re-assigned partition resumes outside member mode (R393): what this
+/// run delivered, else the start bookmark, else the position the partition
+/// first started at this cycle (`first_floors`, the lowest precedence). `None`
+/// when none of them knows any partition.
+pub(crate) fn resume_bookmark_with_floors(
+    start: Option<&Bookmark>,
+    first_floors: &HashMap<(String, i32), i64>,
+    delivered: &HashMap<(String, i32), i64>,
+) -> Option<Bookmark> {
+    let floors: Vec<PartitionOffset> = first_floors
+        .iter()
+        .map(|((topic, partition), offset)| PartitionOffset {
+            topic: topic.clone(),
+            partition: *partition,
+            offset: *offset,
+        })
+        .collect();
+    let merged = Bookmark::merged_with_floors(start, &floors, &[], delivered);
+    (!merged.partition_offsets.is_empty()).then_some(merged)
 }
 
 /// Where a re-assigned partition resumes outside member mode: the start
 /// bookmark, advanced by what this run already delivered. `None` when neither
 /// knows any partition.
+#[cfg(test)]
 pub(crate) fn resume_bookmark(
     start: Option<&Bookmark>,
     delivered: &HashMap<(String, i32), i64>,
@@ -301,11 +415,39 @@ impl BookmarkContext {
             return start.filter(|b| !b.partition_offsets.is_empty());
         }
         let delivered = self.delivered.lock().ok()?.clone();
-        resume_bookmark(start.as_ref(), &delivered)
+        let first = self
+            .first_floors
+            .lock()
+            .map(|f| f.clone())
+            .unwrap_or_default();
+        resume_bookmark_with_floors(start.as_ref(), &first, &delivered)
     }
 
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Bound the start-offset lookup retries of every assignment.
+    pub(crate) fn with_start_lookup(mut self, budget: Duration) -> Self {
+        self.start_lookup = Some(budget);
+        self
+    }
+
+    fn start_lookup(&self) -> Duration {
+        self.start_lookup.unwrap_or(DEFAULT_START_LOOKUP)
+    }
+
+    /// A new cycle with a new durable position begins: the previous cycle's
+    /// first floors no longer describe where this one starts.
+    pub(crate) fn start_cycle(&self) {
+        if let Ok(mut f) = self.first_floors.lock() {
+            f.clear();
+        }
+    }
+
+    /// The stream ended normally: its first floors are spent.
+    pub(crate) fn end_cycle(&self) {
+        self.start_cycle();
     }
 
     /// Record the first error from a callback. Subsequent errors are
@@ -490,14 +632,42 @@ impl BookmarkContext {
                         .map(|e| (e.topic().to_string(), e.partition()))
                         .filter(|tp| !seeked.contains(tp))
                         .collect();
-                    let watermarks = batch_watermarks(base_consumer, &unseeked, &lookups);
-                    let group = group_committed(base_consumer, &unseeked);
-                    let (pins, clamps) = plain_pins(
-                        &unseeked,
-                        &group,
-                        &watermarks,
-                        self.earliest.load(Ordering::Acquire),
-                    );
+                    let budget = self.start_lookup();
+                    let group = match group_committed(base_consumer, &unseeked, budget) {
+                        Ok(group) => Some(group),
+                        Err(e) => {
+                            // Starting these partitions without the group's
+                            // position would put them at the live log tip
+                            // under `latest`; fail the run instead (R33).
+                            self.record_error(FaucetError::Source(format!(
+                                "kafka source: could not read the group's committed offsets \
+                                 within start_offset_lookup_secs ({}s): {e}; failing rather than \
+                                 starting the partitions at the live log tip",
+                                budget.as_secs()
+                            )));
+                            None
+                        }
+                    };
+                    let (pins, clamps) = match group {
+                        Some(group) => {
+                            let mut watermarks =
+                                batch_watermarks(base_consumer, &unseeked, &lookups);
+                            fill_watermarks(
+                                base_consumer,
+                                &mut watermarks,
+                                &group,
+                                &unseeked,
+                                budget,
+                            );
+                            plain_pins(
+                                &unseeked,
+                                &group,
+                                &watermarks,
+                                self.earliest.load(Ordering::Acquire),
+                            )
+                        }
+                        None => (Vec::new(), Vec::new()),
+                    };
                     for (topic, partition, start, lost) in clamps {
                         tracing::warn!(
                             topic = %topic,
@@ -564,8 +734,14 @@ impl BookmarkContext {
                 if !seeds.is_empty() {
                     commit_seeds(base_consumer, &seeds);
                 }
+                let started = start_floors(tpl, &committed);
+                if let Ok(mut first) = self.first_floors.lock() {
+                    for (tp, offset) in &started {
+                        first.entry(tp.clone()).or_insert(*offset);
+                    }
+                }
                 if let Ok(mut floors) = self.assign_floors.lock() {
-                    floors.extend(start_floors(tpl, &committed));
+                    floors.extend(started);
                 }
 
                 let rebalance = Rebalance::Assign(tpl);
@@ -636,12 +812,8 @@ impl BookmarkContext {
             .into_iter()
             .map(|e| (e.topic().to_string(), e.partition()))
             .collect();
-        let mut query = TopicPartitionList::with_capacity(assigned.len());
-        for (t, p) in &assigned {
-            query.add_partition(t, *p);
-        }
-        let committed = match consumer.committed_offsets(query, COMMITTED_LOOKUP_TIMEOUT) {
-            Ok(c) => committed_map(&c),
+        let committed = match group_committed(consumer, &assigned, self.start_lookup()) {
+            Ok(c) => c,
             Err(e) => {
                 tracing::warn!(error = %e, "kafka member mode: committed-offsets lookup failed; not seeding");
                 return (Vec::new(), Vec::new(), HashMap::new());
@@ -656,7 +828,14 @@ impl BookmarkContext {
             .filter(|tp| !seeks.contains_key(*tp))
             .cloned()
             .collect();
-        let watermarks = batch_watermarks(consumer, &unseeked, lookups);
+        let mut watermarks = batch_watermarks(consumer, &unseeked, lookups);
+        fill_watermarks(
+            consumer,
+            &mut watermarks,
+            &committed,
+            &unseeked,
+            self.start_lookup(),
+        );
         let lows: HashMap<(String, i32), i64> = watermarks
             .iter()
             .map(|(tp, (low, _))| (tp.clone(), *low))
@@ -1121,5 +1300,116 @@ mod tests {
     #[test]
     fn resume_bookmark_is_none_when_nothing_is_known() {
         assert!(resume_bookmark(None, &HashMap::new()).is_none());
+    }
+
+    fn offsets_of(b: &Bookmark) -> HashMap<(String, i32), i64> {
+        b.partition_offsets
+            .iter()
+            .map(|p| ((p.topic.clone(), p.partition), p.offset))
+            .collect()
+    }
+
+    #[test]
+    fn a_retry_is_offered_only_inside_the_budget_and_never_at_zero() {
+        let budget = Duration::from_secs(15);
+        // Backoff doubles from 250 ms and is capped at 2 s.
+        assert_eq!(
+            next_retry(Duration::ZERO, budget, 1),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            next_retry(Duration::from_secs(1), budget, 2),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            next_retry(Duration::from_secs(1), budget, 9),
+            Some(Duration::from_secs(2))
+        );
+        // The wait that would overrun the budget ends the retries.
+        assert_eq!(next_retry(Duration::from_secs(14), budget, 9), None);
+        // A zero budget makes exactly one attempt.
+        assert_eq!(next_retry(Duration::ZERO, Duration::ZERO, 1), None);
+    }
+
+    #[test]
+    fn retry_within_makes_one_attempt_at_zero_and_stops_at_success() {
+        let mut calls = 0;
+        let out: Result<(), &str> = retry_within(Duration::ZERO, || {
+            calls += 1;
+            Err("down")
+        });
+        assert_eq!((out, calls), (Err("down"), 1));
+        let mut calls = 0;
+        let out: Result<i32, &str> = retry_within(Duration::from_secs(5), || {
+            calls += 1;
+            if calls < 3 { Err("flap") } else { Ok(7) }
+        });
+        assert_eq!((out, calls), (Ok(7), 3));
+    }
+
+    #[test]
+    fn unresolved_starts_need_neither_a_commit_nor_a_watermark() {
+        let tp = |p: i32| ("t".to_string(), p);
+        let committed: Committed = [(tp(0), Some(5)), (tp(1), None)].into();
+        let marks: HashMap<_, _> = [(tp(2), (0, 9))].into();
+        assert_eq!(
+            unresolved_starts(&[tp(0), tp(1), tp(2), tp(3)], &committed, &marks),
+            vec![tp(1), tp(3)]
+        );
+    }
+
+    #[test]
+    fn a_first_floor_resumes_a_partition_that_delivered_nothing() {
+        let tp = |p: i32| ("t".to_string(), p);
+        let first: HashMap<_, _> = [(tp(0), 40), (tp(1), 7)].into();
+        // Floor only.
+        let b = resume_bookmark_with_floors(None, &first, &HashMap::new()).unwrap();
+        assert_eq!(offsets_of(&b), first);
+        // Delivered beats the floor.
+        let delivered: HashMap<_, _> = [(tp(0), 55)].into();
+        let b = resume_bookmark_with_floors(None, &first, &delivered).unwrap();
+        assert_eq!(offsets_of(&b), [(tp(0), 55), (tp(1), 7)].into());
+        // The start bookmark beats the floor.
+        let start = Bookmark {
+            partition_offsets: vec![PartitionOffset {
+                topic: "t".into(),
+                partition: 1,
+                offset: 3,
+            }],
+        };
+        let b = resume_bookmark_with_floors(Some(&start), &first, &HashMap::new()).unwrap();
+        assert_eq!(offsets_of(&b), [(tp(0), 40), (tp(1), 3)].into());
+        assert!(resume_bookmark_with_floors(None, &HashMap::new(), &HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn first_floors_survive_a_revoke_and_clear_with_the_cycle() {
+        let ctx = BookmarkContext::new();
+        let tp = ("t".to_string(), 0);
+        ctx.first_floors.lock().unwrap().insert(tp.clone(), 9);
+        // A revoke touches assign_floors, never the cycle's first floors.
+        ctx.assign_floors.lock().unwrap().insert(tp.clone(), 9);
+        ctx.assign_floors.lock().unwrap().remove(&tp);
+        assert_eq!(
+            ctx.reassign_bookmark().map(|b| offsets_of(&b)),
+            Some([(tp.clone(), 9)].into())
+        );
+        // A new durable position (apply_start_bookmark) starts a new cycle.
+        ctx.start_cycle();
+        assert!(ctx.reassign_bookmark().is_none());
+        ctx.first_floors.lock().unwrap().insert(tp, 4);
+        ctx.end_cycle();
+        assert!(ctx.first_floors.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_start_lookup_defaults_and_can_be_set() {
+        assert_eq!(BookmarkContext::new().start_lookup(), DEFAULT_START_LOOKUP);
+        assert_eq!(
+            BookmarkContext::new()
+                .with_start_lookup(Duration::ZERO)
+                .start_lookup(),
+            Duration::ZERO
+        );
     }
 }

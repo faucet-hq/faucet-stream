@@ -56,6 +56,22 @@ pub struct KafkaSourceConfig {
     #[schemars(with = "u64")]
     #[schemars(extend("x-faucet-unit" = "seconds"))]
     pub poll_timeout: Duration,
+    /// How long, in seconds, partition assignment may keep retrying the
+    /// broker lookups that decide where each partition starts (the group's
+    /// committed offsets and, for a partition with none, the log start or
+    /// end that `auto_offset_reset` names). Within this window a failed
+    /// lookup is retried; once it passes the run fails with an error rather
+    /// than start a partition at the live log tip, which would silently skip
+    /// the records produced since the last bookmark. `0` makes exactly one
+    /// attempt. The lookups run inside the group rebalance, so the value is
+    /// capped at 60 to avoid holding it. Default 15.
+    #[serde(
+        default = "default_start_offset_lookup",
+        with = "faucet_core::config::duration_secs"
+    )]
+    #[schemars(with = "u64")]
+    #[schemars(extend("x-faucet-unit" = "seconds"))]
+    pub start_offset_lookup_secs: Duration,
     /// Kafka `session.timeout.ms`. Default 30 seconds.
     #[serde(
         default = "default_session_timeout",
@@ -136,6 +152,14 @@ fn broker_list(list: &str) -> Vec<&str> {
         .collect()
 }
 
+fn default_start_offset_lookup() -> Duration {
+    Duration::from_secs(15)
+}
+
+/// The longest `start_offset_lookup_secs` accepted: the lookups run inside the
+/// group rebalance callback.
+pub const MAX_START_OFFSET_LOOKUP: Duration = Duration::from_secs(60);
+
 fn default_poll_timeout() -> Duration {
     Duration::from_secs(1)
 }
@@ -188,6 +212,13 @@ impl KafkaSourceConfig {
             return Err(FaucetError::Config(
                 "kafka source: at least one of max_messages or idle_timeout must be set".into(),
             ));
+        }
+        if self.start_offset_lookup_secs > MAX_START_OFFSET_LOOKUP {
+            return Err(FaucetError::Config(format!(
+                "kafka source: start_offset_lookup_secs must be at most {} (the lookups hold \
+                 the group rebalance while they retry)",
+                MAX_START_OFFSET_LOOKUP.as_secs()
+            )));
         }
         faucet_core::validate_batch_size(self.batch_size)?;
         self.check_owned_client_keys()
@@ -306,6 +337,7 @@ mod tests {
             max_messages: Some(10),
             idle_timeout: None,
             poll_timeout: Duration::from_secs(1),
+            start_offset_lookup_secs: Duration::from_secs(15),
             session_timeout: Duration::from_secs(30),
             on_decode_error: OnDecodeError::Fail,
             extra_client_config: BTreeMap::new(),
@@ -334,6 +366,28 @@ mod tests {
         assert!(with("group.id", "someone-else").is_err());
         assert!(with("metadata.broker.list", "elsewhere:9092").is_err());
         assert!(with("auto.offset.reset", "flip-a-coin").is_err());
+    }
+
+    #[test]
+    fn start_offset_lookup_defaults_to_fifteen_seconds_and_is_bounded() {
+        let parsed: KafkaSourceConfig = serde_json::from_value(json!({
+            "brokers": "b:9092", "topics": ["t"], "group_id": "g", "max_messages": 1
+        }))
+        .unwrap();
+        assert_eq!(parsed.start_offset_lookup_secs, Duration::from_secs(15));
+
+        let mut c = minimal_config();
+        c.start_offset_lookup_secs = Duration::ZERO;
+        assert!(c.validate().is_ok(), "0 = exactly one attempt");
+        c.start_offset_lookup_secs = Duration::from_secs(60);
+        assert!(c.validate().is_ok());
+        c.start_offset_lookup_secs = Duration::from_secs(61);
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("start_offset_lookup_secs"), "{err}");
+
+        let round: KafkaSourceConfig =
+            serde_json::from_value(serde_json::to_value(minimal_config()).unwrap()).unwrap();
+        assert_eq!(round.start_offset_lookup_secs, Duration::from_secs(15));
     }
 
     #[test]

@@ -107,6 +107,7 @@ fn source_config(
         // specifically exercising the timeout path.
         idle_timeout: Some(Duration::from_secs(30)),
         poll_timeout: Duration::from_secs(1),
+        start_offset_lookup_secs: Duration::from_secs(15),
         session_timeout: Duration::from_secs(30),
         on_decode_error: OnDecodeError::Fail,
         extra_client_config: BTreeMap::new(),

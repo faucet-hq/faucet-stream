@@ -73,6 +73,7 @@ fn source_config(
         // specifically exercise the timeout path.
         idle_timeout: Some(Duration::from_secs(30)),
         poll_timeout: Duration::from_secs(1),
+        start_offset_lookup_secs: Duration::from_secs(15),
         session_timeout: Duration::from_secs(30),
         on_decode_error: OnDecodeError::Fail,
         extra_client_config: BTreeMap::new(),
@@ -265,4 +266,80 @@ async fn stream_pages_with_default_batch_size_emits_single_trailing_page() {
     drop(pages);
 
     assert_eq!(sizes, vec![3]);
+}
+
+/// R34: a run that reads nothing still records where it started. Under
+/// `latest` the starting position is the log tip; without the bookmark-only
+/// page a later run would start at the tip again and skip what was produced
+/// in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_run_records_its_start_position_and_the_next_run_keeps_it() {
+    let (_container, brokers) = start_kafka().await;
+    let topic = "quiet-anchor";
+    produce_json(&brokers, topic, 1).await;
+
+    let mut cfg = source_config(&brokers, topic, "g-quiet-anchor", 100, 10);
+    cfg.auto_offset_reset = OffsetReset::Latest;
+    cfg.idle_timeout = Some(Duration::from_secs(15));
+    let source = KafkaSource::new(cfg.clone()).await.expect("source new");
+    let ctx: HashMap<String, serde_json::Value> = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 10);
+    let mut seen = Vec::new();
+    while let Some(page) = pages.next().await {
+        seen.push(page.expect("page ok"));
+    }
+    drop(pages);
+    assert_eq!(seen.len(), 1, "one bookmark-only page: {seen:?}");
+    assert!(seen[0].records.is_empty());
+    let bookmark = seen[0].bookmark.clone().expect("the start position");
+
+    // Produced after the quiet run: the next run must read it.
+    produce_json(&brokers, topic, 1).await;
+    let next = KafkaSource::new(cfg).await.expect("source 2");
+    next.apply_start_bookmark(bookmark).await.expect("bookmark");
+    let mut pages = next.stream_pages(&ctx, 10);
+    let mut records = 0;
+    while let Some(page) = pages.next().await {
+        records += page.expect("page ok").records.len();
+    }
+    drop(pages);
+    assert_eq!(records, 1, "the record produced after the quiet run");
+}
+
+/// R394: a source reused after a stream that was dropped with uncheckpointed
+/// pages rejoins the group when it is re-anchored, so the dropped pages are
+/// read again instead of the in-memory position carrying on past them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reused_source_is_re_anchored_after_an_interrupted_stream() {
+    let (_container, brokers) = start_kafka().await;
+    let topic = "reanchor";
+    produce_json(&brokers, topic, 9).await;
+
+    let mut cfg = source_config(&brokers, topic, "g-reanchor", 100, 3);
+    cfg.idle_timeout = Some(Duration::from_secs(15));
+    let source = KafkaSource::new(cfg).await.expect("source new");
+    let ctx: HashMap<String, serde_json::Value> = HashMap::new();
+
+    let mut pages = source.stream_pages(&ctx, 3);
+    let first = pages.next().await.expect("page 1").expect("ok");
+    let _second = pages.next().await.expect("page 2").expect("ok");
+    drop(pages); // interrupted: page 2 was never checkpointed
+
+    source
+        .apply_start_bookmark(first.bookmark.clone().expect("bookmark"))
+        .await
+        .expect("re-anchor at page 1");
+    let mut pages = source.stream_pages(&ctx, 3);
+    let mut ids = Vec::new();
+    while let Some(page) = pages.next().await {
+        for r in page.expect("page ok").records {
+            ids.push(r["id"].as_i64().expect("id"));
+        }
+    }
+    drop(pages);
+    assert_eq!(
+        ids,
+        vec![4, 5, 6, 7, 8, 9],
+        "page 2's records are redelivered"
+    );
 }
