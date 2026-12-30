@@ -1265,6 +1265,7 @@
     {
       "type": "timeseries",
       "title": "Notifications dropped (by channel & reason)",
+      "description": "Notification events (counted in events, not batches) that were not delivered: coalesced, channel_error (a failed send or resolve), queue_full (the background queue was full) and deadline (a batch passed its delivery budget).",
       "gridPos": {
         "x": 8,
         "y": 77,

@@ -45,3 +45,7 @@ faucet_source_page_echo_stops_total: a page-number paging pass ended on a repeat
 faucet_pipeline_legacy_skip_total: a rare event (an exactly-once page skipped by count because the sink's watermark carries no resume position, written by an earlier release); nothing to trend, the run logs a WARN each time
 faucet_mirror_table_blocked_seconds: a per-table gauge of how long the shared stream waited for a table's pipeline (0 when not blocked); read with the stall counter and the status view
 faucet_mirror_table_stalls_total: a rare event (a table dropped from a mirror stream cycle for making no progress); `faucet mirror status` shows the stall count per table and the run logs a WARN each time
+faucet_logs_writer_control_timeouts_total: a rare event (a control message, op=end|flush, found the log-spool writer queue full until its deadline, #1168); the run logs a WARN each time and a lost End is retried
+faucet_logs_spool_end_dropped_total: a rare event (more than 1,024 deferred log-spool run ends waited on a stalled writer and the oldest was dropped, #1168); the run logs a WARN each time
+faucet_logs_unreadable_ack_accepted_total: a gateway whose OTLP/HTTP acknowledgments cannot be decoded and that the exporter has learned to accept (#1168); a WARN is logged once when it learns, nothing to trend
+faucet_serve_run_log_writer_register_failures_total: a rare event (the run-log writer watermark could not be registered at run start because the history was slow or down, #1168); the run falls back to registering at its first line and logs a WARN

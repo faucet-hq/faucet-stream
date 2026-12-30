@@ -565,7 +565,7 @@ mod sdk {
     /// metrics-only (or logs-only) OTLP configuration has no trace layer, so
     /// `faucet_otel_export_failures_total{signal="metrics"}` still moves on
     /// export errors. Returns `false` when there is no slot (a host that owns
-    /// its subscriber installs [`OtelErrorCountLayer`] itself) or the slot
+    /// its subscriber installs `OtelErrorCountLayer` itself) or the slot
     /// already holds a layer: a real trace layer already contains the counter.
     pub fn install_export_error_counter() -> bool {
         match TRACE_SLOT.get() {

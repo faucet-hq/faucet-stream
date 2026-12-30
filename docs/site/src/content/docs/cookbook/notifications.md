@@ -17,16 +17,71 @@ block, nothing changes.
 A run's events are delivered in the background, in order per pipeline row (a
 failure always reaches the channel before the success that resolves it), so a
 run — and its `faucet serve` slot — finishes as soon as its data is written.
-Each event is delivered with a short bounded retry; a channel outage is
-logged, counted (`faucet_notifications_dropped_total`), and swallowed. One run's
-events get 120 seconds in total; what is left after that is dropped
-(`reason="deadline"`). At most 16 runs' events wait per pipeline row and 1,024
-in all; more are dropped (`reason="queue_full"`), so one broken channel cannot
-hold up the others. `faucet run` and the other one-shot commands wait up to 30
-seconds at exit for pending deliveries (3 seconds after Ctrl-C); a process that
-is killed loses what was still pending. This is the same log-and-continue
-contract as lineage and SLA monitoring.
+A channel outage is logged, counted (`faucet_notifications_dropped_total`),
+and swallowed.
+
+- **Lanes are ordered and nothing is dropped for waiting.** A batch waits for
+  the batches before it on its row, then delivers under its **own** 120 second
+  budget, counted from when its delivery starts (not from when the run
+  finished). What is left of a batch after its own 120 seconds is dropped
+  (`reason="deadline"`). At most 16 batches wait per pipeline row and 1,024 in
+  all; more are dropped (`reason="queue_full"`), so one broken channel cannot
+  hold up the others. A dead channel holds its row for up to 16 x 120 seconds
+  while new batches are refused as `queue_full`: alert on
+  `faucet_notifications_pending`, for example
+  `faucet_notifications_pending > 0` for 10 minutes.
+- **`faucet run` and the other one-shot commands** wait up to 30 seconds at
+  exit for pending deliveries (3 seconds after Ctrl-C) and log how many events
+  in how many batches were abandoned; a process that is killed loses what was
+  still pending.
+- **Drop counts are events.** Every reason of
+  `faucet_notifications_dropped_total` counts events (before this release
+  `queue_full` counted batches: a dashboard summing it will see larger numbers
+  during an overflow, and the series mixes units across a rolling restart).
+
+This is the same log-and-continue contract as lineage and SLA monitoring.
 :::
+
+### Retries and duplicates
+
+Each delivery makes at most two attempts, classified by what the failure says:
+
+| Failure | Behaviour |
+|---------|-----------|
+| `429`, `503` | Throttled: waits the stated `Retry-After` (seconds or an HTTP date, at most 30 s), else 1 s, then retries once. |
+| other `5xx`, `408`, a connection that could not be made | Retries once after 250 ms. |
+| other `4xx` (a bad token or payload), a URL outside the server's reference policy | Permanent: not retried. |
+| a timeout or reset after the connection was made | The send may have taken effect: retried once anyway (a duplicate alert is cheaper than a lost one) and reported as `delivery unconfirmed`. |
+
+So an ambiguous failure can deliver an alert twice. Every request carries one
+id per (event, rule) delivery, reused by its retry: `Idempotency-Key: <uuid>`
+and `X-Faucet-Event-Id: <uuid>`, on Slack, webhook and PagerDuty requests, so a
+receiver can drop the duplicate. The id is a **header only** (the body gains no
+key), and the headers are **outside the webhook HMAC**, which covers the body
+only. A webhook `headers:` entry named `Idempotency-Key` or `X-Faucet-Event-Id`
+(any case) still loads, with one warning, and is replaced by the minted value at
+send, so exactly one value of each is sent.
+
+:::caution[Receiving the id headers]
+There is no timestamp or nonce in the signed body, so replay protection does
+not exist today, and the id headers neither add nor remove it. Do not dedupe on
+an id header **before** verifying the HMAC: an attacker holding one valid signed
+body can replay it with a fresh id (a duplicate) or, on a non-TLS path, send it
+with an in-flight event's id to make the receiver drop the real one (which needs
+the unpredictable UUID, so only an on-path attacker can). Use TLS and dedupe
+keyed on the verified signature plus the id, or on the id only after
+verification, scoped per source. Two rules pointing at one URL get different ids
+for the same event, and a re-send after a failed delivery released its coalesce
+window is a new delivery with a new id, so receivers cannot collapse those.
+`Idempotency-Key` is also the IETF header name; a receiver that enforces it is
+fine, because retries resend the identical body.
+:::
+
+A PagerDuty `resolve` also clears the coalescing window of the failure it
+closed, so a new failure inside `dedupe_window_secs` opens a new incident (a
+failed resolve leaves the incident open and the repeat coalesced). A delivery
+cut off at its batch deadline releases its coalescing reservation, so it does
+not suppress the next identical event.
 
 ## Events
 
@@ -236,16 +291,16 @@ The synthetic event uses the row `faucet-notify-test`, so its PagerDuty dedup
 key (`<pipeline>:faucet-notify-test`) never matches a real run's, and a
 failure-class test incident is resolved right after it is triggered (pass
 `--keep-open` to leave it open). The command prints what each rule did and
-exits non-zero when no rule took the event or any delivery failed, so it can
-gate a deploy.
+exits non-zero when no rule took the event (a trigger, or a PagerDuty resolve
+for `run_success`) or any delivery failed, so it can gate a deploy.
 
 ## Metrics
 
 | Metric | Labels | Meaning |
 |--------|--------|---------|
 | `faucet_notifications_sent_total` | `channel`, `event`, `outcome` | Deliveries attempted (`outcome` = `ok`/`error`). |
-| `faucet_notifications_dropped_total` | `channel`, `reason` | Not delivered (`reason` = `coalesced`/`channel_error`, or `queue_full`/`deadline` with `channel="*"`). |
-| `faucet_notifications_pending` | — | Runs' notification batches waiting or being delivered in the background (gauge). |
+| `faucet_notifications_dropped_total` | `channel`, `reason` | Events not delivered, counted in events (`reason` = `coalesced`/`channel_error` (a failed send or PagerDuty resolve), or `queue_full`/`deadline` with `channel="*"`). |
+| `faucet_notifications_pending` | — | Runs' notification batches waiting or being delivered in the background (gauge); a stalled channel keeps it non-zero. |
 | `faucet_notification_dispatch_duration_seconds` | `channel` | Per-delivery latency. |
 
 ## Relationship to Prometheus alerting

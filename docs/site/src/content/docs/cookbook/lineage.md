@@ -110,8 +110,20 @@ parent facet is emitted and faucet warns once at start-up.
 #### Failure reasons and volumes
 
 `FAIL` and `ABORT` events carry the `errorMessage` run facet (the run's error,
-secrets redacted). `RUNNING`, `COMPLETE`, `ABORT` and `FAIL` events carry the
-`outputStatistics` output facet with the records written so far (`rowCount`).
+secrets redacted). `COMPLETE`, `ABORT` and `FAIL` events carry the
+`outputStatistics` output facet with the records written, and a `RUNNING`
+heartbeat carries it when the run has a live counter. A run failed by
+`profiling.on_drift: fail` ends with `FAIL` (the terminal event is emitted after
+the profiling verdict, in matrix and topology mode alike), and `START`, `ABORT`
+and the terminal event of one run share one `nominalStartTime` (the terminal
+and `ABORT` events also carry a `nominalEndTime`).
+
+In topology mode `START` is emitted once the run holds its lease, so a run that
+was refused (another run holds a sink node's lease) leaves no lineage event.
+With `emit_on.running` a topology sends a `RUNNING` heartbeat per sink node that
+proves liveness and has **no** `outputStatistics`: a graph has no live per-node
+counter, and a zero would be a fabricated value (the same holds for a matrix
+heartbeat whose counter has nothing to report).
 
 ## Transports
 
@@ -151,6 +163,13 @@ Each event is produced as a JSON message to a Kafka topic. Requires building wit
 (`message.timeout.ms`), plus up to another 10 seconds when the producer's local
 queue is full, so an unreachable broker delays a run by seconds per event
 and the event is dropped, rather than waiting out Kafka's 5-minute default.
+
+Each message is **keyed by the run id**, so one run's `START`, `RUNNING` and
+terminal events land on one partition and a consumer reads them in order (the
+producer allows one in-flight request per connection, so a retry cannot overtake
+a later event). Messages written by an earlier release were keyless: during a
+rolling upgrade one run's early and later events may sit on different
+partitions.
 
 ```yaml
 lineage:
