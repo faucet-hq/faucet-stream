@@ -261,6 +261,58 @@ pub(crate) struct InstalledRecorders {
     pub(crate) sink: Arc<crate::observability::RoundtripRecorder>,
 }
 
+/// Reconcile the state store with the sink's exactly-once watermark before the
+/// first page (atomic-watermark mechanism). The decision is
+/// [`crate::idempotency::reconcile`], the one rule shared with the topology
+/// sink nodes: the token's embedded bookmark re-anchors the source only when
+/// the state is `Absent`, an envelope, or a bare bookmark the source proves is
+/// not newer than the token; otherwise the state's position stays and only the
+/// sequence moves up. Returns the sequence the run starts from.
+///
+/// A bare state (written by an at-least-once run) is then re-expressed as the
+/// exactly-once envelope, holding the decided pair, before any sink write: from
+/// then on a bare state under a token that is ahead can only mean
+/// exactly-once -> at-least-once -> exactly-once, and the crash window of the
+/// first exactly-once page finds an envelope.
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_watermark(
+    source: &dyn Source,
+    sink: &dyn Sink,
+    state_store: Option<&dyn StateStore>,
+    key: &str,
+    state_shape: crate::idempotency::StateShape,
+    state_bookmark: Option<Value>,
+    start_seq: u64,
+    destination_static: bool,
+) -> Result<u64, FaucetError> {
+    let reconciled = crate::idempotency::reconcile(
+        sink,
+        |a, b| source.position_le(a, b),
+        key,
+        state_shape,
+        state_bookmark,
+        start_seq,
+        destination_static,
+    )
+    .await?;
+    if reconciled.token_applied
+        && let Some(bm) = reconciled.bookmark.clone()
+    {
+        source.apply_start_bookmark(bm).await?;
+    }
+    if state_shape == crate::idempotency::StateShape::Bare
+        && let Some(store) = state_store
+    {
+        store
+            .put(
+                key,
+                &crate::idempotency::wrap_state(reconciled.bookmark.as_ref(), reconciled.seq),
+            )
+            .await?;
+    }
+    Ok(reconciled.seq)
+}
+
 /// Build and install the run's call contexts (#880) from `base`: each side gets
 /// its round-trip recorder, and the source gets the run's cancel token unless
 /// it drains on cancel itself. The sink never gets the token — a cancelled run
@@ -916,6 +968,10 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                 None => wrapped_state_store,
             };
             let mut start_seq = 0u64;
+            // What the state store held, for the exactly-once reconciliation
+            // with the sink's watermark below.
+            let mut state_shape = crate::idempotency::StateShape::Absent;
+            let mut state_bookmark: Option<Value> = None;
             if let (Some(store), Some(key)) = (wrapped_state_store.as_ref(), state_key.as_ref()) {
                 validate_state_key(key)?;
                 if let Some(stored) = store.get(key).await? {
@@ -925,7 +981,10 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                         crate::state_version::resolve_for_source(key, &stored, &wrapped_source)?
                             .data;
                     if self.delivery == crate::idempotency::DeliveryMode::ExactlyOnce {
-                        let (bookmark, seq) = crate::idempotency::unwrap_state(&prior);
+                        let (shape, bookmark, seq) =
+                            crate::idempotency::classify_state(Some(&prior));
+                        state_shape = shape;
+                        state_bookmark = bookmark.clone();
                         start_seq = seq;
                         if let Some(bm) = bookmark {
                             wrapped_source.apply_start_bookmark(bm).await?;
@@ -965,25 +1024,17 @@ impl<'a, So: Source + ?Sized, Si: Sink + ?Sized> Pipeline<'a, So, Si> {
                     == crate::idempotency::ReplayGuarantee::Deterministic
                 && let Some(key) = state_key.as_ref()
             {
-                crate::idempotency::adopt_legacy_watermark(
+                start_seq = reconcile_watermark(
+                    &wrapped_source,
                     &wrapped_sink,
+                    wrapped_state_store.as_deref(),
                     key,
+                    state_shape,
+                    state_bookmark,
                     start_seq,
                     self.destination_static,
                 )
                 .await?;
-            }
-            if self.delivery == crate::idempotency::DeliveryMode::ExactlyOnce
-                && wrapped_sink.supports_idempotent_writes()
-                && wrapped_source.replay_guarantee()
-                    == crate::idempotency::ReplayGuarantee::Deterministic
-                && let Some(key) = state_key.as_ref()
-                && let Some(token) = wrapped_sink.last_committed_token(key).await?
-                && let (sink_seq, Some(bm)) = crate::idempotency::read_watermark(key, &token)?
-                && sink_seq > start_seq
-            {
-                wrapped_source.apply_start_bookmark(bm).await?;
-                start_seq = sink_seq;
             }
 
             if wrapped_sink.capabilities().declared_types() {
@@ -2105,15 +2156,24 @@ where
         mechanism == Some(crate::idempotency::EffectivelyOnceMechanism::AtomicWatermark);
     let scope = state_key.clone().unwrap_or_default();
     let mut next_seq = options.start_seq;
-    let committed_seq = if exactly_once {
+    let (committed_seq, token_has_bookmark) = if exactly_once {
         sink.last_committed_token(&scope)
             .await?
             .map(|token| crate::idempotency::read_watermark(&scope, &token))
             .transpose()?
-            .map_or(0, |(seq, _)| seq)
+            .map_or((0, true), |(seq, bookmark)| (seq, bookmark.is_some()))
     } else {
-        0
+        (0, true)
     };
+    // The legacy count-skip below is accepted for one page only (R391).
+    crate::idempotency::count_skip_check(
+        &scope,
+        &pipeline_name,
+        &row,
+        committed_seq,
+        options.start_seq,
+        token_has_bookmark,
+    )?;
 
     let mut records_written = 0usize;
     let mut last_bookmark: Option<Value> = None;
@@ -4112,6 +4172,217 @@ mod tests {
         assert!(source.applied.lock().unwrap().is_empty());
         assert_eq!(r.records_written, 0, "page 1 already committed → skipped");
         assert!(sink.rows().is_empty());
+    }
+
+    /// [`AnchorRecordingSource`] that orders its (numeric) positions.
+    struct OrderedAnchorSource(AnchorRecordingSource);
+    #[async_trait]
+    impl Source for OrderedAnchorSource {
+        async fn fetch_with_context(
+            &self,
+            context: &std::collections::HashMap<String, Value>,
+        ) -> Result<Vec<Value>, FaucetError> {
+            self.0.fetch_with_context(context).await
+        }
+        async fn fetch_with_context_incremental(
+            &self,
+            context: &std::collections::HashMap<String, Value>,
+        ) -> Result<(Vec<Value>, Option<Value>), FaucetError> {
+            self.0.fetch_with_context_incremental(context).await
+        }
+        fn state_key(&self) -> Option<String> {
+            self.0.state_key()
+        }
+        async fn apply_start_bookmark(&self, bookmark: Value) -> Result<(), FaucetError> {
+            self.0.apply_start_bookmark(bookmark).await
+        }
+        fn supports_exactly_once(&self) -> bool {
+            true
+        }
+        fn position_le(&self, a: &Value, b: &Value) -> Option<bool> {
+            Some(a.as_i64()? <= b.as_i64()?)
+        }
+    }
+
+    /// An idempotent sink whose page write fails (a crash right after the run
+    /// start): the state store shows what the run wrote before it.
+    struct CrashingSink(IdempotentMockSink);
+    #[async_trait]
+    impl Sink for CrashingSink {
+        async fn write_batch(&self, records: &[Value]) -> Result<usize, FaucetError> {
+            self.0.write_batch(records).await
+        }
+        fn supports_idempotent_writes(&self) -> bool {
+            true
+        }
+        async fn write_batch_idempotent(
+            &self,
+            _records: &[Value],
+            _scope: &str,
+            _token: &str,
+        ) -> Result<usize, FaucetError> {
+            Err(FaucetError::Sink("crash".into()))
+        }
+        async fn last_committed_token(&self, scope: &str) -> Result<Option<String>, FaucetError> {
+            self.0.last_committed_token(scope).await
+        }
+    }
+
+    fn ordered_source() -> OrderedAnchorSource {
+        OrderedAnchorSource(AnchorRecordingSource {
+            applied: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    async fn exactly_once_run(
+        source: &dyn Source,
+        sink: &dyn Sink,
+        store: &Arc<dyn StateStore>,
+    ) -> Result<PipelineResult, FaucetError> {
+        Pipeline::new(source, sink)
+            .with_state_store(Arc::clone(store))
+            .with_delivery(crate::idempotency::DeliveryMode::ExactlyOnce)
+            .run()
+            .await
+    }
+
+    /// R392: the normal at-least-once -> exactly-once migration. A bare state
+    /// is rewritten as the envelope before the first sink write, so a crash
+    /// after that page committed (token written, state not) finds an envelope
+    /// and re-anchors at the token: no duplicate page.
+    #[tokio::test]
+    async fn an_at_least_once_to_exactly_once_crash_window_reanchors_without_duplicates() {
+        let store: Arc<dyn StateStore> = Arc::new(crate::state::MemoryStateStore::new());
+        store.put("anchor_key", &json!(9)).await.unwrap();
+        let crash = CrashingSink(IdempotentMockSink::new());
+        assert!(
+            exactly_once_run(&ordered_source(), &crash, &store)
+                .await
+                .is_err()
+        );
+        let (bm, seq) =
+            crate::idempotency::unwrap_state(&store.get("anchor_key").await.unwrap().unwrap());
+        assert_eq!((bm, seq), (Some(json!(9)), 0), "converted before the write");
+        assert!(crate::idempotency::is_eo_envelope(
+            &crate::state_version::peel_versioned(&store.get("anchor_key").await.unwrap().unwrap())
+        ));
+
+        // The page committed, but the process died before the state write.
+        let sink = IdempotentMockSink::new();
+        sink.tokens.lock().unwrap().insert(
+            "anchor_key".to_string(),
+            crate::idempotency::format_token_with_bookmark(1, Some(&json!(10))),
+        );
+        let source = ordered_source();
+        exactly_once_run(&source, &sink, &store).await.unwrap();
+        assert_eq!(
+            *source.0.applied.lock().unwrap(),
+            vec![json!(9), json!(10)],
+            "re-anchored at the token's position"
+        );
+        let token = sink
+            .last_committed_token("anchor_key")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::idempotency::parse_token_parts(&token).map(|(seq, _)| seq),
+            Some(2),
+            "numbering continues past the committed page"
+        );
+    }
+
+    /// R392: exactly-once -> at-least-once -> exactly-once. The state holds a
+    /// bare bookmark newer than the (old) token: the source is not rewound.
+    #[tokio::test]
+    async fn returning_to_exactly_once_after_at_least_once_does_not_rewind_the_source() {
+        let store: Arc<dyn StateStore> = Arc::new(crate::state::MemoryStateStore::new());
+        store.put("anchor_key", &json!(50)).await.unwrap();
+        let sink = CrashingSink(IdempotentMockSink::new());
+        sink.0.tokens.lock().unwrap().insert(
+            "anchor_key".to_string(),
+            crate::idempotency::format_token_with_bookmark(5, Some(&json!(20))),
+        );
+        let source = ordered_source();
+        assert!(exactly_once_run(&source, &sink, &store).await.is_err());
+        assert_eq!(*source.0.applied.lock().unwrap(), vec![json!(50)]);
+        let (bm, seq) =
+            crate::idempotency::unwrap_state(&store.get("anchor_key").await.unwrap().unwrap());
+        assert_eq!(
+            (bm, seq),
+            (Some(json!(50)), 5),
+            "the newer state position kept, the sink's sequence adopted"
+        );
+
+        // A bare state older than the token is the migration crash window of
+        // an older binary: the token's position wins.
+        let store: Arc<dyn StateStore> = Arc::new(crate::state::MemoryStateStore::new());
+        store.put("anchor_key", &json!(5)).await.unwrap();
+        let source = ordered_source();
+        assert!(exactly_once_run(&source, &sink, &store).await.is_err());
+        assert_eq!(
+            *source.0.applied.lock().unwrap(),
+            vec![json!(5), json!(20)],
+            "state at or before the token: re-anchored"
+        );
+    }
+
+    /// R392: a source that cannot order positions never rewinds a bare state.
+    #[tokio::test]
+    async fn an_unordered_source_keeps_a_bare_state_and_adopts_the_sequence() {
+        let store: Arc<dyn StateStore> = Arc::new(crate::state::MemoryStateStore::new());
+        store.put("anchor_key", &json!("state-pos")).await.unwrap();
+        let sink = IdempotentMockSink::new();
+        sink.tokens.lock().unwrap().insert(
+            "anchor_key".to_string(),
+            crate::idempotency::format_token_with_bookmark(5, Some(&json!("sink-pos"))),
+        );
+        let source = AnchorRecordingSource {
+            applied: std::sync::Mutex::new(Vec::new()),
+        };
+        exactly_once_run(&source, &sink, &store).await.unwrap();
+        assert_eq!(*source.applied.lock().unwrap(), vec![json!("state-pos")]);
+        let token = sink
+            .last_committed_token("anchor_key")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::idempotency::parse_token_parts(&token).map(|(seq, _)| seq),
+            Some(6)
+        );
+    }
+
+    /// R391: a sequence-only watermark two or more pages ahead of the state is
+    /// refused before anything is written or any state moves; one page ahead is
+    /// the accepted legacy skip (covered by the tests above and the cli's
+    /// legacy_watermark_resume).
+    #[tokio::test]
+    async fn run_stream_refuses_a_seq_only_watermark_three_pages_ahead() {
+        let sink = IdempotentMockSink::new();
+        sink.tokens
+            .lock()
+            .unwrap()
+            .insert("k".to_string(), crate::idempotency::format_token(3));
+        let store: Arc<dyn StateStore> = Arc::new(crate::state::MemoryStateStore::new());
+        let pages = vec![Ok(StreamPage {
+            records: vec![json!({"id": 1})],
+            bookmark: Some(json!("b1")),
+        })];
+        let err = run_stream(
+            futures::stream::iter(pages),
+            &sink,
+            eo_opts(Arc::clone(&store), "k", 0),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("3") && err.contains("resume position"),
+            "{err}"
+        );
+        assert!(sink.rows().is_empty(), "nothing written");
+        assert!(store.get("k").await.unwrap().is_none(), "no state change");
     }
 
     // ── StreamPage / batch_size tests ───────────────────────────────────────

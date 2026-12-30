@@ -323,6 +323,295 @@ pub(crate) fn resume_bookmark(stored: Value) -> Option<Value> {
     unwrap_state(&stored).0
 }
 
+/// Whether a stored state value is absent (or a stored `null`), a bare
+/// at-least-once bookmark, or the exactly-once envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateShape {
+    /// Nothing stored, or a stored `null`: a stored `null` never restarts from
+    /// scratch while the sink holds a position.
+    Absent,
+    /// A bare bookmark: written by an at-least-once run (or an older binary),
+    /// with no sequence.
+    Bare,
+    /// The exactly-once envelope `{"__faucet_eo": 1, bookmark, seq}`.
+    Envelope,
+}
+
+/// Classify a stored state value (versioned envelope peeled): its shape, the
+/// bookmark it holds and its sequence (`0` for `Absent` and `Bare`). Separate
+/// from the public [`unwrap_state`], which keeps treating everything that is
+/// not the envelope as a bare bookmark.
+pub(crate) fn classify_state(stored: Option<&Value>) -> (StateShape, Option<Value>, u64) {
+    let Some(stored) = stored else {
+        return (StateShape::Absent, None, 0);
+    };
+    let peeled = crate::state_version::peel_versioned(stored);
+    if peeled.is_null() {
+        return (StateShape::Absent, None, 0);
+    }
+    let (bookmark, seq) = unwrap_state(&peeled);
+    if is_eo_envelope(&peeled) {
+        (StateShape::Envelope, bookmark, seq)
+    } else {
+        (StateShape::Bare, bookmark, 0)
+    }
+}
+
+/// What the sink's stored watermark token says.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TokenView {
+    /// No token stored.
+    None,
+    /// A token with no usable resume bookmark: written before bookmarks were
+    /// embedded, by `adopt_legacy_watermark`, or with a suffix that is not
+    /// valid JSON.
+    SeqOnly(u64),
+    /// A token carrying its page's resume bookmark.
+    Bookmarked(u64, Value),
+}
+
+/// Read a stored token leniently: a truncated or non-JSON suffix is a
+/// sequence-only token; only a sequence that does not parse is `None`.
+#[cfg(test)]
+pub(crate) fn token_view(token: Option<&str>) -> TokenView {
+    match token.and_then(parse_token_parts) {
+        None => TokenView::None,
+        Some((seq, Some(bm))) => TokenView::Bookmarked(seq, bm),
+        Some((seq, None)) => TokenView::SeqOnly(seq),
+    }
+}
+
+/// How an exactly-once run reconciles the state store with the sink watermark.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Resume {
+    /// Nothing to reconcile.
+    Nothing,
+    /// Re-anchor the source at the token's embedded bookmark and take its
+    /// sequence (the crash window between a sink commit and the state write).
+    ApplyToken,
+    /// Keep the state's bookmark (its position is the newer one) and only
+    /// raise the sequence to the sink's, so the next page numbers past the
+    /// committed one.
+    KeepStateAdoptSeq,
+    /// A sequence-only token exactly one page ahead: the single accepted
+    /// legacy count-skip (R391), done by `run_stream`.
+    CountSkip,
+    /// A sequence-only token two or more pages ahead on a state that can name
+    /// its own position: replayed pages cannot be aligned.
+    Refuse(String),
+}
+
+/// The one decision shared by `Pipeline::run`, the topology sink nodes and
+/// (for a sequence-only token) the `run_stream` guard. `position_le` is the
+/// source's position order: `Some(true)` = the first position is at or before
+/// the second.
+///
+/// | state | token | decision |
+/// |---|---|---|
+/// | any | none, or sink seq <= state seq | `Nothing` |
+/// | Absent / Envelope | bookmarked, sink ahead | `ApplyToken` |
+/// | Bare | bookmarked, sink ahead | `ApplyToken` only when `position_le(state, token)` is `Some(true)`, else `KeepStateAdoptSeq` |
+/// | Bare | seq-only, sink ahead | `KeepStateAdoptSeq` |
+/// | Absent / Envelope | seq-only, one page ahead | `CountSkip` |
+/// | Absent / Envelope | seq-only, two or more ahead | `Refuse` |
+pub(crate) fn resume_decision(
+    shape: StateShape,
+    state_bookmark: Option<&Value>,
+    state_seq: u64,
+    token: &TokenView,
+    position_le: impl Fn(&Value, &Value) -> Option<bool>,
+) -> Resume {
+    let (sink_seq, token_bookmark) = match token {
+        TokenView::None => return Resume::Nothing,
+        TokenView::SeqOnly(seq) => (*seq, None),
+        TokenView::Bookmarked(seq, bm) => (*seq, Some(bm)),
+    };
+    if sink_seq <= state_seq {
+        return Resume::Nothing;
+    }
+    match (shape, token_bookmark) {
+        (StateShape::Absent | StateShape::Envelope, Some(_)) => Resume::ApplyToken,
+        (StateShape::Bare, Some(bm)) => match state_bookmark.and_then(|s| position_le(s, bm)) {
+            Some(true) => Resume::ApplyToken,
+            // The state is the newer position, or the source cannot order the
+            // two: keep the state (at most one duplicate page in the
+            // old-binary at-least-once -> exactly-once crash window).
+            _ => Resume::KeepStateAdoptSeq,
+        },
+        (StateShape::Bare, None) => Resume::KeepStateAdoptSeq,
+        (StateShape::Absent | StateShape::Envelope, None) => {
+            match count_skip_gap(sink_seq, state_seq) {
+                CountSkipGap::One => Resume::CountSkip,
+                CountSkipGap::Wide(gap) => {
+                    Resume::Refuse(count_skip_refusal(sink_seq, state_seq, gap))
+                }
+            }
+        }
+    }
+}
+
+/// How far a sequence-only watermark is ahead of the state's sequence.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CountSkipGap {
+    /// Exactly one page: the accepted legacy count-skip.
+    One,
+    /// Two or more pages.
+    Wide(u64),
+}
+
+fn count_skip_gap(sink_seq: u64, state_seq: u64) -> CountSkipGap {
+    match sink_seq.saturating_sub(state_seq) {
+        1 => CountSkipGap::One,
+        gap => CountSkipGap::Wide(gap),
+    }
+}
+
+fn count_skip_refusal(sink_seq: u64, state_seq: u64, gap: u64) -> String {
+    format!(
+        "the sink's watermark is at seq {sink_seq}, {gap} pages ahead of the state (seq \
+         {state_seq}), and the watermark carries no resume position (written by an earlier \
+         release), so replayed pages cannot be aligned without risking skipped records. \
+         Restore the state store to the sink's position, or reset both"
+    )
+}
+
+/// The guard in `run_stream` where the legacy count-skip lives: a sequence-only
+/// watermark (`token_has_bookmark == false`) ahead of `start_seq` is allowed to
+/// skip exactly one page; two or more are refused. A bookmarked token never
+/// reaches the skip (`Pipeline::run` and the topology re-anchor it), so a direct
+/// caller holding one is not refused. Counts and warns for the one-page skip.
+pub(crate) fn count_skip_check(
+    scope: &str,
+    pipeline: &str,
+    row: &str,
+    committed_seq: u64,
+    start_seq: u64,
+    token_has_bookmark: bool,
+) -> Result<(), crate::FaucetError> {
+    if token_has_bookmark || committed_seq <= start_seq {
+        return Ok(());
+    }
+    match count_skip_gap(committed_seq, start_seq) {
+        CountSkipGap::One => {
+            tracing::warn!(
+                state_key = scope,
+                sink_seq = committed_seq,
+                state_seq = start_seq,
+                "exactly-once: the sink's watermark has no resume position and is one page ahead \
+                 of the state; skipping that page by count (its replayed boundaries are assumed \
+                 identical)"
+            );
+            metrics::counter!(
+                "faucet_pipeline_legacy_skip_total",
+                "pipeline" => pipeline.to_string(),
+                "row" => row.to_string()
+            )
+            .increment(1);
+            Ok(())
+        }
+        CountSkipGap::Wide(gap) => Err(crate::FaucetError::State(format!(
+            "exactly-once: for '{scope}': {}",
+            count_skip_refusal(committed_seq, start_seq, gap)
+        ))),
+    }
+}
+
+/// The position and sequence an exactly-once run (or topology sink node)
+/// starts from once its state is reconciled with the sink's watermark.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Reconciled {
+    /// The bookmark the state holds, replaced by the token's when it was applied.
+    pub bookmark: Option<Value>,
+    /// The sequence the next page follows.
+    pub seq: u64,
+    /// Whether the token's embedded bookmark replaced the state's, so the
+    /// source must be re-anchored there.
+    pub token_applied: bool,
+}
+
+/// Read the sink's watermark, adopt or refuse a legacy one, and decide through
+/// [`resume_decision`] where the run starts. Read-only for the state store (the
+/// caller converts a bare state afterwards) and shared by `Pipeline::run` and
+/// the topology sink nodes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile(
+    sink: &dyn crate::Sink,
+    position_le: impl Fn(&Value, &Value) -> Option<bool>,
+    key: &str,
+    shape: StateShape,
+    state_bookmark: Option<Value>,
+    state_seq: u64,
+    destination_static: bool,
+) -> Result<Reconciled, crate::FaucetError> {
+    let mut seq = state_seq;
+    // A watermark an earlier release stored under the unqualified key is
+    // adopted, ignored or refused first. A bare state has no sequence to
+    // compare with: the legacy sequence only raises the start sequence.
+    if shape == StateShape::Bare {
+        if let Some(legacy) = sink.legacy_committed_token(key).await?
+            && let Some(legacy_seq) = parse_token(&legacy)
+        {
+            seq = seq.max(legacy_seq);
+        }
+    } else {
+        adopt_legacy_watermark(sink, key, seq, destination_static).await?;
+    }
+    #[allow(deprecated)] // the engine still drives legacy sinks through this hook until 3b
+    let token = sink.last_committed_token(key).await?;
+    // The strict read refuses a malformed token.
+    let view = match token.as_deref() {
+        Some(t) => read_watermark(key, t).map(|(seq, bookmark)| match bookmark {
+            Some(bm) => TokenView::Bookmarked(seq, bm),
+            None => TokenView::SeqOnly(seq),
+        })?,
+        None => TokenView::None,
+    };
+    let sink_seq = match &view {
+        TokenView::None => 0,
+        TokenView::SeqOnly(s) | TokenView::Bookmarked(s, _) => *s,
+    };
+    let mut out = Reconciled {
+        bookmark: state_bookmark.clone(),
+        seq,
+        token_applied: false,
+    };
+    match resume_decision(shape, state_bookmark.as_ref(), seq, &view, position_le) {
+        Resume::Nothing | Resume::CountSkip => {}
+        Resume::ApplyToken => {
+            if let TokenView::Bookmarked(_, bm) = view {
+                out.bookmark = Some(bm);
+                out.seq = sink_seq;
+                out.token_applied = true;
+            }
+        }
+        Resume::KeepStateAdoptSeq => {
+            tracing::info!(
+                state_key = %key,
+                state_seq = seq,
+                sink_seq,
+                "exactly-once: the sink's watermark is ahead of the state, but the state's \
+                 position is not older than the token's; keeping the state's bookmark and \
+                 adopting the sequence"
+            );
+            out.seq = seq.max(sink_seq);
+        }
+        Resume::Refuse(message) => {
+            return Err(crate::FaucetError::State(format!(
+                "exactly-once: for '{key}': {message}"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// Register the HELP text of this module's metrics.
+pub(crate) fn describe() {
+    metrics::describe_counter!(
+        "faucet_pipeline_legacy_skip_total",
+        "Exactly-once pages skipped by count because the sink's watermark carried no resume position."
+    );
+}
+
 /// Canonical watermark table the SQL sinks UPSERT the commit token into.
 pub const COMMIT_TOKEN_TABLE: &str = "_faucet_commit_token";
 /// Watermark column holding the pipeline state-key (`{name}::{row_id}`).
@@ -1269,5 +1558,157 @@ mod adoption_tests {
         assert!(
             format_token_with_bookmark(9, Some(&serde_json::json!({"pos": 99}))) < format_token(10)
         );
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn le(a: &Value, b: &Value) -> Option<bool> {
+        Some(a.as_i64()? <= b.as_i64()?)
+    }
+
+    fn none(_: &Value, _: &Value) -> Option<bool> {
+        None
+    }
+
+    fn decide(
+        shape: StateShape,
+        state_bm: Option<Value>,
+        state_seq: u64,
+        token: &TokenView,
+    ) -> Resume {
+        resume_decision(shape, state_bm.as_ref(), state_seq, token, le)
+    }
+
+    #[test]
+    fn a_state_is_classified_by_what_wrote_it() {
+        assert_eq!(classify_state(None), (StateShape::Absent, None, 0));
+        assert_eq!(
+            classify_state(Some(&Value::Null)),
+            (StateShape::Absent, None, 0),
+            "a stored null is absent"
+        );
+        assert_eq!(
+            classify_state(Some(&json!("pos"))),
+            (StateShape::Bare, Some(json!("pos")), 0)
+        );
+        let env = wrap_state(Some(&json!(7)), 3);
+        assert_eq!(
+            classify_state(Some(&env)),
+            (StateShape::Envelope, Some(json!(7)), 3)
+        );
+        assert_eq!(
+            classify_state(Some(&wrap_state(None, 4))),
+            (StateShape::Envelope, None, 4)
+        );
+    }
+
+    #[test]
+    fn a_token_is_read_leniently() {
+        assert_eq!(token_view(None), TokenView::None);
+        assert_eq!(token_view(Some("garbage")), TokenView::None);
+        assert_eq!(token_view(Some(&format_token(3))), TokenView::SeqOnly(3));
+        let bookmarked = format_token_with_bookmark(4, Some(&json!({"p": 1})));
+        assert_eq!(
+            token_view(Some(&bookmarked)),
+            TokenView::Bookmarked(4, json!({"p": 1}))
+        );
+        // A truncated or non-JSON suffix follows the sequence-only rows.
+        let truncated = format!("{}#{{\"p\":", format_token(5));
+        assert_eq!(token_view(Some(&truncated)), TokenView::SeqOnly(5));
+    }
+
+    #[test]
+    fn every_row_of_the_resume_table() {
+        use StateShape::{Absent, Bare, Envelope};
+        let bm = |n: i64, seq| TokenView::Bookmarked(seq, json!(n));
+        // No token, or the sink is not ahead.
+        assert_eq!(
+            decide(Envelope, Some(json!(5)), 3, &TokenView::None),
+            Resume::Nothing
+        );
+        assert_eq!(
+            decide(Envelope, Some(json!(5)), 3, &bm(9, 3)),
+            Resume::Nothing
+        );
+        assert_eq!(
+            decide(Bare, Some(json!(5)), 0, &TokenView::SeqOnly(0)),
+            Resume::Nothing
+        );
+        assert_eq!(decide(Absent, None, 0, &TokenView::None), Resume::Nothing);
+        // Absent / Envelope + bookmarked and ahead: the token anchors, a stored
+        // null never restarts from scratch while the sink holds a position.
+        assert_eq!(
+            decide(Envelope, Some(json!(5)), 3, &bm(9, 4)),
+            Resume::ApplyToken
+        );
+        assert_eq!(decide(Absent, None, 0, &bm(9, 4)), Resume::ApplyToken);
+        // Bare + bookmarked and ahead: decided by the position order.
+        assert_eq!(
+            decide(Bare, Some(json!(5)), 0, &bm(9, 4)),
+            Resume::ApplyToken
+        );
+        assert_eq!(
+            decide(Bare, Some(json!(9)), 0, &bm(9, 4)),
+            Resume::ApplyToken
+        );
+        assert_eq!(
+            decide(Bare, Some(json!(50)), 0, &bm(9, 4)),
+            Resume::KeepStateAdoptSeq
+        );
+        // A source that cannot order positions never rewinds a bare state.
+        assert_eq!(
+            resume_decision(Bare, Some(&json!(5)), 0, &bm(9, 4), none),
+            Resume::KeepStateAdoptSeq
+        );
+        // Bare + seq-only: never refused, never skipped.
+        assert_eq!(
+            decide(Bare, Some(json!(5)), 0, &TokenView::SeqOnly(8)),
+            Resume::KeepStateAdoptSeq
+        );
+        // Absent / Envelope + seq-only: one page is the legacy count-skip,
+        // two or more are refused.
+        assert_eq!(
+            decide(Envelope, Some(json!(5)), 3, &TokenView::SeqOnly(4)),
+            Resume::CountSkip
+        );
+        assert_eq!(
+            decide(Absent, None, 0, &TokenView::SeqOnly(1)),
+            Resume::CountSkip
+        );
+        let refused = decide(Envelope, Some(json!(5)), 3, &TokenView::SeqOnly(5));
+        assert!(
+            matches!(&refused, Resume::Refuse(m) if m.contains("seq 5") && m.contains("2 pages")),
+            "{refused:?}"
+        );
+        assert!(matches!(
+            decide(Absent, None, 0, &TokenView::SeqOnly(9)),
+            Resume::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn the_count_skip_guard_allows_one_page_and_counts_it() {
+        // Bookmarked tokens never reach the skip; nothing ahead is fine.
+        assert!(count_skip_check("k", "p", "r", 9, 0, true).is_ok());
+        assert!(count_skip_check("k", "p", "r", 3, 3, false).is_ok());
+        assert!(count_skip_check("k", "p", "r", 2, 3, false).is_ok());
+        assert!(
+            count_skip_check("k", "p", "r", 4, 3, false).is_ok(),
+            "gap 1"
+        );
+        for committed in [5, 8] {
+            let err = count_skip_check("k", "p", "r", committed, 3, false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("'k'") && err.contains("resume position"),
+                "{err}"
+            );
+        }
+        describe();
     }
 }
