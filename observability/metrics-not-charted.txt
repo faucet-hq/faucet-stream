@@ -29,3 +29,4 @@ faucet_serve_sweep_blocked: sharded runs whose record only a newer binary can re
 faucet_serve_sweep_skipped_total: sharded parents the sweep skipped (undecodable, progress or write error, #1168); read with faucet_serve_sweep_blocked
 faucet_serve_idempotency_in_doubt_total: idempotency claims whose run was never recorded (retry_later, taken_over, claim_lost, #1168); a rare crash-recovery event, nothing to trend
 faucet_serve_inline_abandoned_total: shutdown exited with a rollback, verify repair or DLQ replay still running because --shutdown-inline-grace-secs expired (#1168); a rare event, ERROR-logged
+faucet_feed_status_reset_deferred_total: a skip, replay or recover moved the cursor but its status reset could not be written; the scheduler resets it on its next tick (#1168); a rare event, WARN-logged

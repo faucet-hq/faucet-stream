@@ -166,10 +166,24 @@ pub fn classify(e: ServeError) -> Refusal {
     }
 }
 
-/// How a finished run ended for its delivery. `moved`: the cursor is past
-/// the claim's start.
-pub fn outcome_of(rec: &RunRecord, moved: bool) -> Outcome {
-    if moved {
+/// How a finished run ended for its delivery, from durable state only: the
+/// run record and where the store's cursor stands against the claim
+/// `from..to` (#1168, R387).
+///
+/// 1. `cursor >= to`: delivered, whatever the run says (a failure after the
+///    commit, a shutdown, a verify that ran late never counts against events
+///    already delivered).
+/// 2. `from < cursor < to`: a cancelled run is `Partial` (the progress is
+///    kept, nothing is counted); a failed one is `Failed`, counted at the
+///    size that remains; a run that completed is delivered.
+/// 3. `cursor == from`: cancelled, claim lost, held, failed, or completed
+///    without delivering, as the run says.
+pub fn outcome_of(rec: &RunRecord, cursor: u64, from: u64, to: u64) -> Outcome {
+    if cursor >= to {
+        return Outcome::Delivered;
+    }
+    let progressed = cursor > from;
+    if progressed && rec.status == RunStatus::Completed {
         return Outcome::Delivered;
     }
     let mut text = rec.error.clone().unwrap_or_default();
@@ -181,7 +195,11 @@ pub fn outcome_of(rec: &RunRecord, moved: bool) -> Outcome {
     }
     let text = text.trim_start_matches("; ").to_string();
     if rec.status == RunStatus::Cancelled {
-        return Outcome::Cancelled;
+        return if progressed {
+            Outcome::Partial
+        } else {
+            Outcome::Cancelled
+        };
     }
     use crate::serve::history::FeedFailure;
     let said = |kind: FeedFailure| rec.invocations.iter().any(|i| i.feed_error == Some(kind));
@@ -600,18 +618,34 @@ async fn claim_step(
         run_id: None,
         claimed_at: now,
         blocking: claim.to < w.head.end(),
+        no: 0,
+        epoch: claim.epoch.0,
+        progressed_to: None,
     };
     let recorded = w
         .update(state, |s| {
-            s.claimed(live.clone());
+            if !s.claimed(live.clone()) {
+                return false;
+            }
             s.needs_approval = None;
             true
         })
         .await;
-    if recorded.is_err() {
-        w.release(&live.id).await;
-        return None;
-    }
+    // Another server recorded its own claim first: this one is not ours to
+    // run. Release it (fenced by claim id) and leave theirs (#1168, R388).
+    let live = match recorded {
+        Err(_) => {
+            w.release(&live.id).await;
+            return None;
+        }
+        Ok(stored) => match stored.claim.as_ref().filter(|c| c.id == live.id) {
+            Some(mine) => mine.clone(),
+            None => {
+                w.release(&live.id).await;
+                return Some(stored);
+            }
+        },
+    };
     let binding = FeedBinding::new(
         w.uid.clone(),
         claim.epoch,
@@ -662,16 +696,6 @@ async fn finish(
                 changed && !already && was != Health::Stalled && s.health == Health::Stalled,
                 std::sync::atomic::Ordering::Release,
             );
-            if changed && !already && matches!(outcome, Outcome::Cancelled) {
-                s.paused = Some(status::Pause {
-                    at: now,
-                    by: SCHEDULER.to_string(),
-                    reason: Some(match &live.run_id {
-                        Some(id) => format!("its run {id} was cancelled"),
-                        None => "its run was cancelled".to_string(),
-                    }),
-                });
-            }
             changed
         })
         .await
@@ -694,17 +718,8 @@ async fn finish(
             Outcome::Failed(e) | Outcome::Held(e) => {
                 tracing::warn!(feed = %feed, delivery, health = stored.health.as_str(), batch = stored.batch(max_events), error = %e, "feed delivery run did not deliver")
             }
-            Outcome::Cancelled => {
-                crate::serve::audit::write_target_detail(
-                    state,
-                    &crate::serve::rbac::AuthContext::system(SCHEDULER),
-                    "feed.pause",
-                    format!("feed:{feed}/{delivery}"),
-                    "its run was cancelled".into(),
-                    "ok",
-                )
-                .await;
-            }
+            // A cancelled run does not pause the delivery (a shutdown cancels
+            // runs too): it simply continues from the cursor (#1168, R387).
             _ => {}
         }
     }
@@ -732,6 +747,9 @@ async fn check_step(state: &ServerState, rt: &FeedsRuntime, w: &Work) -> Option<
                 run_id: None,
                 claimed_at: Utc::now(),
                 blocking: c.to < w.head.end(),
+                no: 0,
+                epoch: w.dh.epoch.0,
+                progressed_to: None,
             }
         }
         (Some(sc), None) => sc.clone(),
@@ -781,7 +799,7 @@ async fn check_step(state: &ServerState, rt: &FeedsRuntime, w: &Work) -> Option<
             return w
                 .update(state, |s| {
                     if s.claim.as_ref().is_none_or(|c| c.id != live.id) {
-                        s.claimed(live.clone());
+                        s.adopt_claim(live.clone());
                     }
                     s.submitted(&live.id, &run_id, at);
                     true
@@ -802,13 +820,19 @@ async fn check_step(state: &ServerState, rt: &FeedsRuntime, w: &Work) -> Option<
         .flat_map(|h| h.deliveries.iter())
         .find(|d| d.delivery == w.uid)
         .map(|d| d.cursor)?;
-    let moved = cursor > Seq(live.from);
+    let cursor = cursor.get();
+    if cursor > live.from && cursor < live.to {
+        live.progressed_to = Some(cursor);
+    }
     let outcome = match &rec {
         Some(r) => {
             live.run_id = Some(r.run_id.clone());
-            outcome_of(r, moved)
+            outcome_of(r, cursor, live.from, live.to)
         }
-        None if moved => Outcome::Delivered,
+        None if cursor >= live.to => Outcome::Delivered,
+        None if cursor > live.from => Outcome::Failed(
+            "the run's record is gone after part of its events were delivered".into(),
+        ),
         None => Outcome::ClaimLost,
     };
     let after = finish(state, w, &live, &outcome).await?;
@@ -990,6 +1014,25 @@ impl Scheduler {
                     let key_of = key.clone();
                     seen.insert(key.clone());
                     let local = self.local.entry(key).or_default();
+                    // A cursor move this server did not see (or whose request
+                    // never got to reset the status) is noticed by the store's
+                    // epoch and resets the failure state here (#1168, CORE-R16).
+                    if local.status.seen_epoch != Some(dh.epoch.0) {
+                        let epoch = dh.epoch.0;
+                        match status::update(
+                            &*state.history(),
+                            feed.uid.as_str(),
+                            dref.uid.id(),
+                            |s| s.observe_epoch(epoch),
+                        )
+                        .await
+                        {
+                            Ok(s) => local.status = s,
+                            Err(e) => {
+                                tracing::debug!(feed = %feed.label(), delivery = %d.name, error = %e, "could not note the delivery's epoch")
+                            }
+                        }
+                    }
                     let gap = min_interval(d, feed.tenant().is_some(), rt.tenant_min_interval());
                     let never_read = local.read_at.is_none();
                     let pending_bytes = undelivered.get(&key_of).copied().unwrap_or(head.bytes);

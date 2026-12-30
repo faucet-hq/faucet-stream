@@ -737,25 +737,52 @@ async fn a_failing_sink_halves_the_batch_until_one_event_stalls_and_a_skip_moves
     // The sink is fixed; the poison event is skipped, with a reason.
     assert!(
         message(
-            service::skip(&srv.state, &admin(), None, "orders", "lake", None, " ")
-                .await
-                .unwrap_err()
+            service::skip(
+                &srv.state,
+                &admin(),
+                None,
+                "orders",
+                "lake",
+                None,
+                None,
+                " "
+            )
+            .await
+            .unwrap_err()
         )
         .contains("needs a reason")
     );
     assert!(
         message(
-            service::skip(&srv.state, &admin(), None, "orders", "lake", Some(99), "x")
-                .await
-                .unwrap_err()
+            service::skip(
+                &srv.state,
+                &admin(),
+                None,
+                "orders",
+                "lake",
+                None,
+                Some(99),
+                "x"
+            )
+            .await
+            .unwrap_err()
         )
         .contains("past the feed's end")
     );
     assert!(
         message(
-            service::skip(&srv.state, &admin(), None, "orders", "lake", Some(1), "x")
-                .await
-                .unwrap_err()
+            service::skip(
+                &srv.state,
+                &admin(),
+                None,
+                "orders",
+                "lake",
+                None,
+                Some(1),
+                "x"
+            )
+            .await
+            .unwrap_err()
         )
         .contains("a skip goes forward")
     );
@@ -766,6 +793,7 @@ async fn a_failing_sink_halves_the_batch_until_one_event_stalls_and_a_skip_moves
         None,
         "orders",
         "lake",
+        None,
         None,
         "event 1 is malformed",
     )

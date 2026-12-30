@@ -687,6 +687,11 @@ pub enum FeedCommand {
     Skip {
         name: String,
         delivery: String,
+        /// The delivery's position you read (`faucet feed status`). The skip
+        /// applies only while the delivery is still there, so running the
+        /// command again cannot skip a second event.
+        #[arg(long, value_name = "SEQ")]
+        from: Option<u64>,
         /// The next event to read (default: one event past the position).
         #[arg(long, value_name = "SEQ")]
         to: Option<u64>,

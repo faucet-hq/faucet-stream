@@ -828,10 +828,11 @@ pub async fn run(args: FeedArgs) -> CliResult<()> {
         FeedCommand::Skip {
             name,
             delivery,
+            from,
             to,
             reason,
         } => {
-            let moved = service::skip(&state, &who, tenant, name, delivery, *to, reason)
+            let moved = service::skip(&state, &who, tenant, name, delivery, *from, *to, reason)
                 .await
                 .map_err(failed)?;
             print(json, &moved, || {
