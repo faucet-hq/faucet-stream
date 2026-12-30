@@ -343,4 +343,21 @@ mod tests {
         super::record_shards_claimed(3);
         super::record_shards_reclaimed(2, 1);
     }
+
+    #[test]
+    fn robustness_metric_helpers_do_not_panic() {
+        super::record_run_lost_ownership();
+        super::record_stale_attempt("start");
+        super::record_inline_abandoned();
+        super::set_inline_abandoned_last(1_700_000_000);
+        super::record_claim_recovered("run", "released");
+        super::record_run_start_refused("shard", "lost");
+        super::record_claim_reload_timeout("run");
+        super::record_finalize_drain("drained", 2);
+        super::record_pending_finalize_abandoned(1);
+        super::set_sweep_blocked(3);
+        super::record_idempotency_in_doubt("retry_later");
+        super::record_shard_coordination("sharded");
+        assert_eq!(super::INLINE_ABANDONED_KEY, "inline_abandoned_at");
+    }
 }
