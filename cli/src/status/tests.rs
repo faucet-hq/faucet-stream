@@ -659,3 +659,234 @@ fn staging_object_matches_the_sinks_name() {
         assert_eq!(staging_object("postgres", "t"), "t__faucet_ovw");
     }
 }
+
+fn hrun(run_id: &str, ago_secs: i64, error: Option<&str>) -> HistoryRun {
+    HistoryRun {
+        run_id: run_id.into(),
+        row: "a".into(),
+        at: Utc::now() - chrono::Duration::seconds(ago_secs),
+        records: 1,
+        error: error.map(str::to_owned),
+    }
+}
+
+/// A store whose reads fail for keys containing `fail_on`.
+struct FailingReads {
+    inner: MemoryStateStore,
+    fail_on: &'static str,
+}
+
+#[faucet_core::async_trait]
+impl StateStore for FailingReads {
+    async fn get(&self, key: &str) -> Result<Option<Value>, faucet_core::FaucetError> {
+        if key.contains(self.fail_on) {
+            return Err(faucet_core::FaucetError::State("backend down".into()));
+        }
+        self.inner.get(key).await
+    }
+    async fn put(&self, key: &str, value: &Value) -> Result<(), faucet_core::FaucetError> {
+        self.inner.put(key, value).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), faucet_core::FaucetError> {
+        self.inner.delete(key).await
+    }
+}
+
+/// The bookmark read fails while run history reports a success: the row is
+/// `unknown`, never healthy, and never claims a full snapshot (R190).
+#[tokio::test]
+async fn an_unreadable_bookmark_is_unknown_even_with_a_history_success() {
+    let t = target("", "");
+    let store: Arc<dyn StateStore> = Arc::new(FailingReads {
+        inner: MemoryStateStore::new(),
+        fail_on: "orders::a",
+    });
+    let s = Stores::build(&t, Some(store)).await.unwrap();
+    let auth = AuthCatalog::new();
+    let mut inp = inputs(&auth);
+    inp.history = vec![hrun("h1", 60, None)];
+    let r = assemble(&t, Ok(&s), &inp).await.unwrap();
+    assert_eq!(r.rows[0].health, Health::Unknown);
+    assert_eq!(r.rows[0].health.exit_code(), 1);
+    assert_eq!(r.rows[0].resume, "unknown (state could not be read)");
+    assert!(r.rows[0].resume_bookmark.is_none());
+}
+
+/// A known failure stays `failed`, the worse signal (R190).
+#[tokio::test]
+async fn an_unreadable_bookmark_does_not_hide_a_known_failure() {
+    let t = target("", "");
+    let store: Arc<dyn StateStore> = Arc::new(FailingReads {
+        inner: MemoryStateStore::new(),
+        fail_on: "orders::a",
+    });
+    let s = Stores::build(&t, Some(store)).await.unwrap();
+    let auth = AuthCatalog::new();
+    let mut inp = inputs(&auth);
+    inp.history = vec![hrun("h1", 60, Some("boom"))];
+    let r = assemble(&t, Ok(&s), &inp).await.unwrap();
+    assert_eq!(r.rows[0].health, Health::Failed);
+}
+
+/// Failing profiling and rollback reads leave a row with a readable bookmark
+/// and a success healthy (R190).
+#[tokio::test]
+async fn unreadable_side_records_do_not_drive_health() {
+    for fail_on in ["__profiling__", "__rollback__"] {
+        let t = target("profiling: {}\n", "");
+        let inner = MemoryStateStore::new();
+        inner
+            .put("orders::a", &json!({"updated_at": "2026-09-26"}))
+            .await
+            .unwrap();
+        put_outcome(&inner, "orders::a", vec![ev(60, None)]).await;
+        let store: Arc<dyn StateStore> = Arc::new(FailingReads { inner, fail_on });
+        let s = Stores::build(&t, Some(store)).await.unwrap();
+        let auth = AuthCatalog::new();
+        let r = assemble(&t, Ok(&s), &inputs(&auth)).await.unwrap();
+        assert_eq!(
+            r.rows[0].health,
+            Health::Ok,
+            "{fail_on}: {:?}",
+            r.rows[0].reasons
+        );
+        assert!(
+            !r.rows[0].errors.is_empty(),
+            "{fail_on} read error is still shown"
+        );
+    }
+}
+
+/// An outcome-record read failure alone is unknown (R190).
+#[tokio::test]
+async fn an_unreadable_outcome_record_alone_is_unknown() {
+    let t = target("", "");
+    let inner = MemoryStateStore::new();
+    inner
+        .put("orders::a", &json!({"updated_at": "2026-09-26"}))
+        .await
+        .unwrap();
+    // The outcome marker key is the `Status` suffix.
+    let store: Arc<dyn StateStore> = Arc::new(FailingReads {
+        inner,
+        fail_on: "__status__",
+    });
+    let s = Stores::build(&t, Some(store)).await.unwrap();
+    let auth = AuthCatalog::new();
+    let mut inp = inputs(&auth);
+    inp.history = vec![hrun("h1", 60, None)];
+    let r = assemble(&t, Ok(&s), &inp).await.unwrap();
+    assert_eq!(r.rows[0].health, Health::Unknown);
+}
+
+/// Local state says failing but run history holds a newer success: the row is
+/// healthy (R194).
+#[tokio::test]
+async fn a_newer_history_success_overrides_a_stale_local_failure() {
+    let t = target("", "");
+    let (s, store) = stores(&t).await;
+    store
+        .put("orders::a", &json!({"updated_at": "2026-09-26"}))
+        .await
+        .unwrap();
+    put_outcome(
+        store.as_ref(),
+        "orders::a",
+        vec![ev(600, Some("old failure"))],
+    )
+    .await;
+    let auth = AuthCatalog::new();
+    let mut inp = inputs(&auth);
+    inp.history = vec![hrun("h-new", 10, None)];
+    let r = assemble(&t, Ok(&s), &inp).await.unwrap();
+    assert_eq!(r.rows[0].health, Health::Ok, "{:?}", r.rows[0].reasons);
+}
+
+/// History is listed in submission order; the run that *finished* last wins,
+/// whichever it was submitted (R194).
+#[tokio::test]
+async fn the_newest_finished_history_run_decides_health() {
+    let t = target("", "");
+    let (s, store) = stores(&t).await;
+    store
+        .put("orders::a", &json!({"updated_at": "2026-09-26"}))
+        .await
+        .unwrap();
+    let auth = AuthCatalog::new();
+    let mut inp = inputs(&auth);
+    // Listed first (submitted last) but finished earlier: a failure at -300s
+    // then a success at -10s.
+    inp.history = vec![
+        hrun("failed-early", 300, Some("boom")),
+        hrun("ok-late", 10, None),
+    ];
+    let r = assemble(&t, Ok(&s), &inp).await.unwrap();
+    assert_eq!(r.rows[0].health, Health::Ok, "{:?}", r.rows[0].reasons);
+    assert_eq!(
+        r.rows[0].last_success.as_ref().unwrap().run_id.as_deref(),
+        Some("ok-late")
+    );
+}
+
+fn two_sink_topology() -> PipelineTarget {
+    let text = r#"version: 1
+name: topo
+pipeline:
+  sources: { src: { type: csv, config: { path: in.csv } } }
+  sinks:
+    a: { type: stdout, config: {} }
+  state: { type: file, config: { path: ./s } }
+  nodes:
+    read: { kind: source, ref: src }
+    fan: { kind: tee, fanout: 2 }
+    left: { kind: sink, ref: a }
+    right: { kind: sink, ref: a }
+  edges:
+    - { from: read, to: fan }
+    - { from: fan, to: left }
+    - { from: fan, to: right }
+"#;
+    let cfg = PipelineConfig::from_text(text, Path::new("t.yaml")).unwrap();
+    PipelineTarget::resolve(&cfg, "topo").unwrap()
+}
+
+/// `--row left` and no `--row` print the same graph-wide resume (R195).
+#[tokio::test]
+async fn topology_resume_is_graph_wide_for_any_row_selection() {
+    let t = two_sink_topology();
+    let (s, store) = stores(&t).await;
+    let auth = AuthCatalog::new();
+    store.put("topo::left", &json!({"id": 1})).await.unwrap();
+    store.put("topo::right", &json!({"id": 2})).await.unwrap();
+    let all = assemble(&t, Ok(&s), &inputs(&auth)).await.unwrap();
+    let mut inp = inputs(&auth);
+    inp.row = Some("left");
+    let one = assemble(&t, Ok(&s), &inp).await.unwrap();
+    assert_eq!(one.rows.len(), 1);
+    assert_eq!(one.rows[0].resume, all.rows[0].resume);
+    assert!(
+        one.rows[0].resume.contains("disagree"),
+        "{}",
+        one.rows[0].resume
+    );
+}
+
+/// An unselected sink whose state cannot be read makes the resume a full
+/// replay rather than a wrong bookmark (R195).
+#[tokio::test]
+async fn an_unreadable_unselected_sink_makes_the_resume_a_full_replay() {
+    let t = two_sink_topology();
+    let inner = MemoryStateStore::new();
+    inner.put("topo::left", &json!({"id": 1})).await.unwrap();
+    inner.put("topo::right", &json!({"id": 1})).await.unwrap();
+    let store: Arc<dyn StateStore> = Arc::new(FailingReads {
+        inner,
+        fail_on: "topo::right",
+    });
+    let s = Stores::build(&t, Some(store)).await.unwrap();
+    let auth = AuthCatalog::new();
+    let mut inp = inputs(&auth);
+    inp.row = Some("left");
+    let r = assemble(&t, Ok(&s), &inp).await.unwrap();
+    assert_eq!(r.rows[0].resume, "full replay (sink node state unreadable)");
+}

@@ -4,7 +4,9 @@
 
 use crate::config::DlqSpec;
 use crate::dlq_replay::plan::{dlq_encryption_value, writes_json_lines};
-use crate::dlq_replay::reader::{DlqDecryptor, expand_location, scan_files};
+use crate::dlq_replay::reader::{
+    DlqDecryptor, count_unreadable_glob_entries, expand_location, is_no_files, scan_files,
+};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -78,9 +80,18 @@ pub fn backlog(spec: Option<&DlqSpec>, pipeline: &str, row: &str) -> DlqStatus {
             .into_iter()
             .filter(|p| !crate::dlq_replay::plan::is_replay_failure(p))
             .collect::<Vec<_>>(),
-        Err(_) => {
-            // Nothing written yet is an empty backlog, not an error.
+        // Nothing written yet is an empty backlog, not an error.
+        Err(e) if is_no_files(&e) => {
             out.readable = true;
+            return out;
+        }
+        // Any other listing failure (permission, path guard, broken glob) is
+        // an unreadable DLQ, never a readable zero (R196).
+        Err(e) => {
+            out.note = Some(format!(
+                "DLQ location unreadable: {}",
+                crate::secrets::registry::redact(&e.to_string())
+            ));
             return out;
         }
     };
@@ -91,9 +102,13 @@ pub fn backlog(spec: Option<&DlqSpec>, pipeline: &str, row: &str) -> DlqStatus {
             return out;
         }
     };
+    let skipped = count_unreadable_glob_entries(&glob);
     match scan_files(&files, &dec) {
         Ok(scan) => {
             out.readable = true;
+            if skipped > 0 {
+                out.note = Some(format!("{skipped} glob entries unreadable"));
+            }
             out.unreadable_lines = scan.malformed + scan.undecryptable;
             let mine = scan.envelopes.iter().filter(|e| {
                 e.pipeline.as_deref().is_none_or(|p| p == pipeline)

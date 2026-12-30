@@ -247,6 +247,11 @@ pub struct RowStatus {
     pub children: Vec<ChildrenStatus>,
     /// Fields that could not be read.
     pub errors: Vec<String>,
+    /// The row's bookmark or run-outcome record could not be read from its
+    /// state store (R190). Typed, so an unreadable SLA / profiling / rollback
+    /// side record cannot drive health.
+    #[serde(skip)]
+    pub state_unreadable: bool,
 }
 
 /// The state stores behind a report.
@@ -336,11 +341,15 @@ struct Facts {
     sla_success: Option<RunRef>,
     sla: crate::sla::SlaState,
     lease: Option<RunLease>,
+    /// The run-outcome record could not be read (R190).
+    outcomes_unreadable: bool,
 }
 
 async fn read_row(store: &dyn StateStore, base: &str, errors: &mut Vec<String>) -> Facts {
+    let mut outcomes_unreadable = false;
     let outcomes = outcome::read(store, base).await.unwrap_or_else(|e| {
         errors.push(format!("run outcomes: {e}"));
+        outcomes_unreadable = true;
         RunOutcomes::default()
     });
     let sla = match store.get(&crate::sla::sla_state_key(base)).await {
@@ -370,6 +379,7 @@ async fn read_row(store: &dyn StateStore, base: &str, errors: &mut Vec<String>) 
         sla_success,
         sla,
         lease,
+        outcomes_unreadable,
     }
 }
 
@@ -637,7 +647,22 @@ pub async fn assemble(
         rows.push(row_status(target, stores_ref, r, inputs).await);
     }
     if target.topology && !rows.is_empty() {
-        let topo_bookmarks: Vec<(Option<Value>, u64)> = rows
+        // The resume point is a property of the whole graph: it is computed
+        // over every sink row, so `--row a` and no `--row` agree (R195). The
+        // unselected sinks' state is read only for this and then discarded.
+        let mut extra: Vec<RowStatus> = Vec::new();
+        if inputs.row.is_some() {
+            for r in target
+                .rows
+                .iter()
+                .filter(|r| r.role != RowRole::Child && !selected.iter().any(|s| s.id == r.id))
+            {
+                extra.push(row_status(target, stores_ref, r, inputs).await);
+            }
+        }
+        let graph: Vec<&RowStatus> = rows.iter().chain(extra.iter()).collect();
+        let sink_unreadable = graph.iter().any(|r| r.state_unreadable);
+        let topo_bookmarks: Vec<(Option<Value>, u64)> = graph
             .iter()
             .map(|r| {
                 (
@@ -647,7 +672,9 @@ pub async fn assemble(
             })
             .collect();
         let atomic = target.rows.iter().any(|r| r.atomic_watermark);
-        let resume = if atomic {
+        let resume = if sink_unreadable {
+            None
+        } else if atomic {
             let ranked: Vec<(u64, Option<Value>)> = topo_bookmarks
                 .iter()
                 .map(|(b, s)| (*s, b.clone()))
@@ -669,6 +696,10 @@ pub async fn assemble(
                 Some(bm) => {
                     r.resume = bookmark_text(bm);
                     r.resume_bookmark = Some(bm.clone());
+                }
+                None if sink_unreadable => {
+                    r.resume = "full replay (sink node state unreadable)".into();
+                    r.resume_bookmark = None;
                 }
                 None if r.bookmark.is_some() => {
                     r.resume = if target.source_count > 1 {
@@ -751,17 +782,20 @@ async fn row_status(
         resume_bookmark: None,
         children: Vec::new(),
         errors: Vec::new(),
+        state_unreadable: false,
     };
-    let history_success = inputs
-        .history
-        .iter()
-        .find(|h| h.row == row.id && h.error.is_none())
-        .map(from_history);
-    let history_failure = inputs
-        .history
-        .iter()
-        .find(|h| h.row == row.id && h.error.is_some())
-        .map(from_history);
+    // The newest *finished* run of each kind: history is listed in submission
+    // order, which is not finish order (R194). A tie keeps the first listed.
+    let newest = |failed: bool| {
+        inputs
+            .history
+            .iter()
+            .filter(|h| h.row == row.id && h.error.is_some() == failed)
+            .reduce(|best, h| if h.at > best.at { h } else { best })
+            .map(from_history)
+    };
+    let history_success = newest(false);
+    let history_failure = newest(true);
     let store: Option<Arc<dyn StateStore>> = match stores {
         Err(e) => {
             st.errors.push(format!("state backend: {e}"));
@@ -799,7 +833,10 @@ async fn row_status(
             }
         }
         Ok(None) => {}
-        Err(e) => errors.push(format!("bookmark: {e}")),
+        Err(e) => {
+            errors.push(format!("bookmark: {e}"));
+            st.state_unreadable = true;
+        }
     }
     if st.exactly_once.is_none() && row.atomic_watermark {
         st.exactly_once = Some(ExactlyOnceStatus {
@@ -811,6 +848,7 @@ async fn row_status(
         });
     }
     let facts = read_row(store.as_ref(), &base, &mut errors).await;
+    st.state_unreadable |= facts.outcomes_unreadable;
     st.consecutive_failures = facts.outcomes.consecutive_failures;
     st.last_success = latest(
         latest(
@@ -879,27 +917,35 @@ async fn row_status(
     }
 
     // Resume point.
-    match st.exactly_once.as_ref() {
-        Some(eo) if eo.trusted == "sink" => {
-            let bm = eo.sink.as_ref().and_then(|p| p.bookmark.clone());
-            st.resume = format!(
-                "{} (the sink's watermark is ahead of the state store and wins)",
-                bm.as_ref().map(bookmark_text).unwrap_or_default()
-            );
-            st.resume_bookmark = bm;
-        }
-        eo => {
-            if let Some(bm) = &st.bookmark {
-                st.resume = bookmark_text(bm);
-                if let Some(eo) = eo {
-                    st.resume.push_str(match eo.agreement {
-                        Agreement::Agree => " (sink watermark agrees)",
-                        Agreement::StateAhead => " (state store is ahead of the sink watermark)",
-                        Agreement::NoToken => " (sink holds no watermark)",
-                        Agreement::NotProbed | Agreement::SinkAhead => "",
-                    });
+    if st.state_unreadable {
+        // Never "full snapshot": the bookmark may exist, it just cannot be read.
+        st.resume = "unknown (state could not be read)".into();
+        st.resume_bookmark = None;
+    } else {
+        match st.exactly_once.as_ref() {
+            Some(eo) if eo.trusted == "sink" => {
+                let bm = eo.sink.as_ref().and_then(|p| p.bookmark.clone());
+                st.resume = format!(
+                    "{} (the sink's watermark is ahead of the state store and wins)",
+                    bm.as_ref().map(bookmark_text).unwrap_or_default()
+                );
+                st.resume_bookmark = bm;
+            }
+            eo => {
+                if let Some(bm) = &st.bookmark {
+                    st.resume = bookmark_text(bm);
+                    if let Some(eo) = eo {
+                        st.resume.push_str(match eo.agreement {
+                            Agreement::Agree => " (sink watermark agrees)",
+                            Agreement::StateAhead => {
+                                " (state store is ahead of the sink watermark)"
+                            }
+                            Agreement::NoToken => " (sink holds no watermark)",
+                            Agreement::NotProbed | Agreement::SinkAhead => "",
+                        });
+                    }
+                    st.resume_bookmark = Some(bm.clone());
                 }
-                st.resume_bookmark = Some(bm.clone());
             }
         }
     }
@@ -945,8 +991,13 @@ async fn row_status(
         }
     }
     st.errors.extend(errors);
-    let failing = facts.outcomes.failing()
-        || matches!((&st.last_failure, &st.last_success), (Some(f), s) if s.as_ref().is_none_or(|s| f.at > s.at));
+    // The merged newest failure against the merged newest success: a stale
+    // local flag never overrides a newer success from run history (R194).
+    // Equal timestamps count as failing, the conservative reading.
+    let failing = match (&st.last_failure, &st.last_success) {
+        (Some(f), s) => s.as_ref().is_none_or(|s| f.at >= s.at),
+        (None, _) => facts.outcomes.failing(),
+    };
     finish(st, failing, inputs)
 }
 
@@ -978,11 +1029,7 @@ fn finish(mut st: RowStatus, failing: bool, inputs: &StatusInputs<'_>) -> RowSta
         .reasons
         .iter()
         .all(|r| !r.contains("unknown between runs"));
-    let mut health = if !st.errors.is_empty() && st.bookmark.is_none() && st.last_success.is_none()
-    {
-        st.reasons.push("state could not be read".into());
-        Health::Unknown
-    } else if failing {
+    let mut health = if failing {
         let f = st.last_failure.as_ref();
         st.reasons.push(format!(
             "last run failed{}",
@@ -991,6 +1038,14 @@ fn finish(mut st: RowStatus, failing: bool, inputs: &StatusInputs<'_>) -> RowSta
                 .unwrap_or_default()
         ));
         Health::Failed
+    } else if st.state_unreadable
+        || (!st.errors.is_empty() && st.bookmark.is_none() && st.last_success.is_none())
+    {
+        // A known failure above stays `Failed`, the worse signal; otherwise an
+        // unreadable bookmark / outcome record is `Unknown` even when run
+        // history reports a success (R190).
+        st.reasons.push("state could not be read".into());
+        Health::Unknown
     } else if !durable_known && st.last_success.is_none() {
         Health::Unknown
     } else {

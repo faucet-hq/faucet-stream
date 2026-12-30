@@ -86,6 +86,15 @@ pub async fn connect_from_spec(spec: &CatalogSpec) -> CliResult<CatalogHandle> {
         &uuid::Uuid::now_v7().to_string(),
     )
     .await?;
+    if store.degraded() {
+        // A writer never aborts a pipeline over a monitoring store, but the
+        // records of this run are going to the in-memory fallback.
+        tracing::warn!(
+            catalog = %crate::secrets::registry::redact(&spec.url),
+            since = ?store.degraded_since(),
+            "catalog store is unreachable; catalog records for this run will be lost"
+        );
+    }
     Ok(CatalogHandle {
         store,
         run_id: None,
@@ -93,6 +102,61 @@ pub async fn connect_from_spec(spec: &CatalogSpec) -> CliResult<CatalogHandle> {
         annotations: spec.datasets.clone(),
         tenant: None,
     })
+}
+
+/// The refusal text for a catalog store that is in its in-memory fallback.
+fn unavailable_message(url: Option<&str>, since: Option<chrono::DateTime<chrono::Utc>>) -> String {
+    let store = url
+        .map(|u| format!(" `{}`", crate::secrets::registry::redact(u)))
+        .unwrap_or_default();
+    let since = since
+        .map(|t| format!(" since {}", t.to_rfc3339()))
+        .unwrap_or_default();
+    format!(
+        "the catalog store{store} is unreachable{since}; this command would read the empty \
+         in-memory fallback instead of the real catalog"
+    )
+}
+
+/// Fail with [`CliError::HistoryUnavailable`] when `store` is serving its
+/// in-memory fallback (an unreachable backend at connect, or a trip mid-read).
+pub fn ensure_readable(store: &dyn RunHistory, url: Option<&str>) -> CliResult<()> {
+    if store.degraded() {
+        return Err(CliError::HistoryUnavailable(unavailable_message(
+            url,
+            store.degraded_since(),
+        )));
+    }
+    Ok(())
+}
+
+/// [`connect_from_spec`] for a command that **reads** the catalog (or gates on
+/// it): an unreachable backend is an error rather than an empty in-memory
+/// answer (R193). Writers keep [`connect_from_spec`], which only warns.
+pub async fn connect_for_read(spec: &CatalogSpec) -> CliResult<CatalogHandle> {
+    let handle = connect_from_spec(spec).await?;
+    ensure_readable(handle.store.as_ref(), Some(&spec.url))?;
+    Ok(handle)
+}
+
+/// Run a multi-call catalog read and refuse its answer when the store switched
+/// between the persistent backend and its fallback while it ran, or is
+/// degraded when it ends, so a half-persistent half-fallback answer is never
+/// shown.
+pub async fn read_consistently<T>(
+    handle: &CatalogHandle,
+    read: impl std::future::Future<Output = CliResult<T>>,
+) -> CliResult<T> {
+    let before = handle.store.store_generation();
+    let out = read.await;
+    if handle.store.store_generation() != before {
+        return Err(CliError::HistoryUnavailable(unavailable_message(
+            None,
+            handle.store.degraded_since(),
+        )));
+    }
+    ensure_readable(handle.store.as_ref(), None)?;
+    out
 }
 
 /// Parse the `catalog.url` field into a history-backend selection.

@@ -48,12 +48,27 @@ pub async fn build(args: &StatusArgs) -> CliResult<StatusReport> {
     if let Some(spec) = &cfg.catalog {
         match crate::catalog::connect_from_spec(spec).await {
             Ok(handle) => {
-                match crate::status::history::read(handle.store.as_ref(), &target.pipeline).await {
-                    Ok((h, a)) => {
-                        history = h;
-                        active_runs = a;
+                let before = handle.store.store_generation();
+                if handle.store.degraded() {
+                    notes.push(degraded_note(handle.store.as_ref()));
+                } else {
+                    match crate::status::history::read(handle.store.as_ref(), &target.pipeline)
+                        .await
+                    {
+                        // A store that tripped to its in-memory fallback during
+                        // the read answered from an empty store: show no history.
+                        Ok(_)
+                            if handle.store.degraded()
+                                || handle.store.store_generation() != before =>
+                        {
+                            notes.push(degraded_note(handle.store.as_ref()));
+                        }
+                        Ok((h, a)) => {
+                            history = h;
+                            active_runs = a;
+                        }
+                        Err(e) => notes.push(format!("run history unreadable: {e}")),
                     }
-                    Err(e) => notes.push(format!("run history unreadable: {e}")),
                 }
             }
             Err(e) => notes.push(format!("run history unreachable: {e}")),
@@ -70,4 +85,16 @@ pub async fn build(args: &StatusArgs) -> CliResult<StatusReport> {
     let mut report = assemble(&target, stores.as_ref().map_err(Clone::clone), &inputs).await?;
     report.notes.extend(notes);
     Ok(report)
+}
+
+/// The note for a catalog store serving its in-memory fallback: state is read
+/// from the state store, so health is still computed, but run history is not
+/// shown (R193).
+#[cfg(feature = "catalog")]
+fn degraded_note(store: &dyn crate::serve::history::RunHistory) -> String {
+    let since = store
+        .degraded_since()
+        .map(|t| format!(" since {}", t.to_rfc3339()))
+        .unwrap_or_default();
+    format!("run history degraded: catalog store unreachable{since}; run history not shown")
 }

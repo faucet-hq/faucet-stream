@@ -20,7 +20,14 @@ use crate::serve::history::{ListFilter, RunRecord};
 /// Execute the `history` subcommand.
 pub async fn run(args: HistoryArgs) -> CliResult<()> {
     let json = args.json;
-    let runs = load(args).await?;
+    let limit = args.limit.max(1);
+    let (runs, scan) = load_scanned(args).await?;
+    if !scan.complete && runs.len() < limit {
+        eprintln!(
+            "note: scanned {} runs; older runs were not searched",
+            scan.scanned
+        );
+    }
 
     if json {
         println!("{}", export_json(runs)?);
@@ -52,32 +59,101 @@ pub fn export_json(mut runs: Vec<RunRecord>) -> CliResult<String> {
     Ok(crate::secrets::registry::redact(&json).into_owned())
 }
 
+/// How many pages of run history `--row` / pipeline filtering scans before
+/// reporting that older runs were not searched.
+const MAX_PAGES: usize = 50;
+/// The page size while filtering client-side.
+const FILTER_PAGE: usize = 200;
+
+/// What a filtered history read covered.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Scan {
+    /// Runs examined.
+    pub scanned: usize,
+    /// The store had no older runs left to examine.
+    pub complete: bool,
+}
+
 /// The runs `faucet history` shows for `args`, newest first.
 pub async fn load(args: HistoryArgs) -> CliResult<Vec<RunRecord>> {
+    Ok(load_scanned(args).await?.0)
+}
+
+async fn load_scanned(args: HistoryArgs) -> CliResult<(Vec<RunRecord>, Scan)> {
     let labels =
         crate::serve::history::labels::parse_cli_filters(&args.label).map_err(CliError::Config)?;
     let (handle, pipeline_name) = connect(&args).await?;
-
-    // Over-fetch when filtering by row so the post-filter still returns a full
-    // page; otherwise fetch exactly the requested limit. Newest-first ordering
-    // is guaranteed by the backend.
-    let fetch = if args.row.is_some() {
-        args.limit.max(200)
-    } else {
-        args.limit.max(1)
-    };
-    let page = handle
-        .store
-        .list(&ListFilter {
-            name: pipeline_name,
-            limit: fetch,
+    crate::catalog::read_consistently(
+        &handle,
+        collect_runs(
+            handle.store.as_ref(),
+            pipeline_name.as_deref(),
+            args.row.as_deref(),
+            args.limit,
             labels,
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| CliError::Internal(format!("catalog run-history read: {e}")))?;
+        ),
+    )
+    .await
+}
 
-    Ok(select_runs(page.runs, args.row.as_deref(), args.limit))
+/// Page through the store (newest first) until `limit` runs match the pipeline
+/// identity and `--row`, the store ends, or [`MAX_PAGES`] pages were read, so
+/// a row whose runs sit behind other pipelines' is still found (R191) and a
+/// run is attributed like `faucet status` does (R192).
+pub(crate) async fn collect_runs(
+    store: &dyn crate::serve::history::RunHistory,
+    pipeline: Option<&str>,
+    row: Option<&str>,
+    limit: usize,
+    labels: Vec<crate::serve::history::labels::LabelFilter>,
+) -> CliResult<(Vec<RunRecord>, Scan)> {
+    collect_runs_bounded(store, pipeline, row, limit, labels, MAX_PAGES).await
+}
+
+pub(crate) async fn collect_runs_bounded(
+    store: &dyn crate::serve::history::RunHistory,
+    pipeline: Option<&str>,
+    row: Option<&str>,
+    limit: usize,
+    labels: Vec<crate::serve::history::labels::LabelFilter>,
+    max_pages: usize,
+) -> CliResult<(Vec<RunRecord>, Scan)> {
+    let limit = limit.max(1);
+    let filtering = pipeline.is_some() || row.is_some();
+    let page_size = if filtering {
+        FILTER_PAGE.max(limit)
+    } else {
+        limit
+    };
+    let mut out: Vec<RunRecord> = Vec::new();
+    let mut scan = Scan::default();
+    let mut cursor = None;
+    for _ in 0..max_pages {
+        let page = store
+            .list(&ListFilter {
+                limit: page_size,
+                labels: labels.clone(),
+                cursor: cursor.take(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| CliError::Internal(format!("catalog run-history read: {e}")))?;
+        scan.scanned += page.runs.len();
+        out.extend(page.runs.into_iter().filter(|r| {
+            pipeline.is_none_or(|p| crate::status::history::belongs_to(r, p))
+                && row.is_none_or(|row| r.invocations.iter().any(|i| i.row_id == row))
+        }));
+        match page.next_cursor {
+            Some(next) if out.len() < limit => cursor = Some(next),
+            Some(_) => break,
+            None => {
+                scan.complete = true;
+                break;
+            }
+        }
+    }
+    out.truncate(limit);
+    Ok((out, scan))
 }
 
 /// Load the config named by the flags and connect its `catalog:` store,
@@ -102,13 +178,14 @@ async fn connect(args: &HistoryArgs) -> CliResult<(CatalogHandle, Option<String>
                 .to_string(),
         )
     })?;
-    let handle = crate::catalog::connect_from_spec(spec).await?;
+    let handle = crate::catalog::connect_for_read(spec).await?;
     Ok((handle, cfg.name.clone()))
 }
 
 /// Apply the `--row` filter and `--limit` truncation to a fetched page
 /// (newest-first order preserved by the backend). Pure — unit-testable without
 /// a catalog store.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn select_runs(
     mut runs: Vec<RunRecord>,
     row: Option<&str>,

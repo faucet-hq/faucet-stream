@@ -49,7 +49,7 @@ pub(crate) async fn connect(common: &CatalogConfigArgs) -> CliResult<CatalogHand
                 .to_string(),
         )
     })?;
-    crate::catalog::connect_from_spec(spec).await
+    crate::catalog::connect_for_read(spec).await
 }
 
 async fn datasets(args: CatalogDatasetsArgs) -> CliResult<()> {
@@ -64,6 +64,7 @@ async fn datasets(args: CatalogDatasetsArgs) -> CliResult<()> {
         })
         .await
         .map_err(|e| CliError::Internal(format!("catalog read: {e}")))?;
+    crate::catalog::ensure_readable(handle.store.as_ref(), None)?;
     if args.common.json {
         println!("{}", to_pretty(&page)?);
         return Ok(());
@@ -151,14 +152,15 @@ async fn resolve_dataset(
 
 async fn show(args: CatalogShowArgs) -> CliResult<()> {
     let handle = connect(&args.common).await?;
-    let detail = resolve_dataset(&handle, &args.id, true)
-        .await?
-        .ok_or_else(|| {
-            CliError::Config(format!(
-                "no catalogued dataset with id '{}' — list ids with `faucet catalog datasets`",
-                args.id
-            ))
-        })?;
+    let detail =
+        crate::catalog::read_consistently(&handle, resolve_dataset(&handle, &args.id, true))
+            .await?
+            .ok_or_else(|| {
+                CliError::Config(format!(
+                    "no catalogued dataset with id '{}' — list ids with `faucet catalog datasets`",
+                    args.id
+                ))
+            })?;
     if args.common.json {
         println!("{}", to_pretty(&detail)?);
         return Ok(());
@@ -410,6 +412,7 @@ async fn lineage(args: CatalogLineageArgs) -> CliResult<()> {
         .catalog_lineage(args.root.as_deref(), args.depth.max(1))
         .await
         .map_err(|e| CliError::Internal(format!("catalog read: {e}")))?;
+    crate::catalog::ensure_readable(handle.store.as_ref(), None)?;
     if args.common.json {
         println!("{}", to_pretty(&serde_json::json!({ "edges": edges }))?);
         return Ok(());
