@@ -23,6 +23,35 @@ leaves a prefetched tail leased and unacked until `ack_wait`, and a page never
 exceeds the consumer's `max_ack_pending` (which would stall the run on its own
 unacked page). The final page's acks are flushed before the run ends.
 
+**Requirements and guarantees (#1168):**
+
+- The JetStream consumer must have `ack_policy: explicit`. Under `none` a message
+  settles on delivery and under `all` one ack settles earlier deliveries (other
+  workers' too on a shared pull consumer), defeating ack-after-write; the read is
+  refused with a `Config` error before the first pull. A single-reader `all`
+  consumer, which used to work, is refused as well: recreate it as `explicit`.
+- A pull window that ends empty yields what is buffered as a partial page (the
+  pull window is capped at 500 ms), so two readers sharing a consumer whose
+  `max_ack_pending` is below the sum of their page sizes do not stall holding
+  partial pages until `ack_wait`. Pages can therefore be smaller than
+  `batch_size` on a slow stream. A trickle of one message per window is not
+  flushed early: only an empty window is.
+- `idle_timeout_secs` restarts when the pipeline resumes the source after a
+  page, not when the last message arrived, so a slow sink cannot consume the
+  idle window.
+- `faucet doctor` (`check`) never subscribes or pulls: it connects, flushes and,
+  for JetStream, reads the stream and consumer info and the ack policy. Core NATS
+  has no side-effect-free read probe, so its subscribe probe is reported as
+  skipped.
+- A buffered `fetch_all` defers settlement: JetStream messages are acked only
+  after every page was collected, so a later error returns the error with nothing
+  acked (the messages are redelivered). Holding messages un-acked is bounded by
+  the consumer's `max_ack_pending`: when a buffered read reaches it while the
+  consumer still has messages to deliver, the read fails with a typed error
+  ("stalled at N unacknowledged messages") instead of ending short; use
+  `stream_pages` (the pipeline path) or raise the limit. A read that holds
+  exactly `max_ack_pending` messages and has nothing left to deliver succeeds.
+
 ## Configuration
 
 The shared connection surface (`servers` / `auth` / `tls` / `name` — see
