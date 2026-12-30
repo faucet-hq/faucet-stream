@@ -340,11 +340,10 @@ async fn a_one_session_server_lists_over_a_second_connection() {
     let s = sink(port, "/data/r/", overwrite);
     s.begin_overwrite().await.unwrap();
     write_and_flush(&s, &[json!({"a": 2})]).await.unwrap();
-    let e = s.commit_overwrite().await.unwrap_err().to_string();
-    assert!(
-        e.contains("rename into place without POSIX replacement '/data/r/part-00001.jsonl'"),
-        "{e}"
-    );
+    // Without posix-rename the old part is moved aside, the new one renamed in
+    // and the aside deleted: the commit succeeds, replaces the part, removes
+    // the stale one, and leaves nothing behind.
+    s.commit_overwrite().await.unwrap();
 
     let admin = session(port).await;
     let mut names: Vec<String> = admin
@@ -355,9 +354,7 @@ async fn a_one_session_server_lists_over_a_second_connection() {
         .filter(|n| n.starts_with("part-"))
         .collect();
     names.sort();
-    assert_eq!(names, ["part-00001.jsonl", "part-00002.jsonl"], "{names:?}");
+    assert_eq!(names, ["part-00001.jsonl"], "{names:?}");
     let first = admin.read("/data/r/part-00001.jsonl").await.unwrap();
-    let second = admin.read("/data/r/part-00002.jsonl").await.unwrap();
-    assert_eq!(first, b"{\"a\":1}\n");
-    assert_eq!(second, b"{\"a\":3}\n");
+    assert_eq!(first, b"{\"a\":2}\n");
 }

@@ -745,15 +745,10 @@ fn coerce_partition_value(raw: &str, dt: &DataType) -> Value {
         return Value::Null;
     }
     if raw == HIVE_MARKER {
-        // A string column may legitimately hold this text, so it stays. For
-        // any other type it cannot be a value of the column: it is the Hive
-        // layout's NULL, and a string would fail the typed column's assembly.
-        return match dt {
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-                Value::String(raw.to_string())
-            }
-            _ => Value::Null,
-        };
+        // Under the Delta protocol null is the empty string; this text is an
+        // ordinary value (R433). It stays literal for every type, and a column
+        // that cannot hold it fails the read rather than becoming null.
+        return Value::String(raw.to_string());
     }
     match dt {
         DataType::Boolean => match raw {
@@ -1156,23 +1151,16 @@ mod tests {
             json!("nan-ish")
         );
         assert_eq!(coerce_partition_value("", &DataType::Utf8), Value::Null);
-        for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
-            assert_eq!(
-                coerce_partition_value(HIVE_MARKER, &data_type),
-                json!(HIVE_MARKER)
-            );
-        }
         for data_type in [
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
             DataType::Int32,
             DataType::Date32,
-            DataType::Boolean,
-            DataType::Decimal128(10, 2),
-            DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, None),
         ] {
             assert_eq!(
                 coerce_partition_value(HIVE_MARKER, &data_type),
-                Value::Null,
-                "{data_type:?}"
+                json!(HIVE_MARKER)
             );
         }
         assert_eq!(

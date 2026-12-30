@@ -180,8 +180,9 @@ async fn append_rollback_deletes_only_the_runs_rows() {
         .rollback_run("r1", &opts(RollbackMode::Append))
         .await
         .unwrap();
-    assert_eq!(again.deleted, 0);
-    assert!(again.note.unwrap().contains("no rows"));
+    // A repeat of a committed undo is answered from its tombstone.
+    assert!(again.applied, "{again:?}");
+    assert!(again.note.unwrap().contains("already undone"));
 }
 
 #[tokio::test]
@@ -273,14 +274,19 @@ async fn upsert_rollback_restores_before_images() {
             (2, "old-2".into(), Some("r0".into())),
         ]
     );
-    assert_eq!(journal_rows(&url).await, 0, "journal cleared after restore");
+    assert_eq!(
+        journal_rows(&url).await,
+        1,
+        "the before-images are cleared; the undo's tombstone remains"
+    );
 
     let again = sink
         .rollback_run("r1", &opts(RollbackMode::Upsert))
         .await
         .unwrap();
-    assert!(again.applied && again.restored == 0);
-    assert!(again.note.unwrap().contains("no journal rows"));
+    // A repeat of a committed undo is answered from its tombstone.
+    assert!(again.applied);
+    assert!(again.note.unwrap().contains("already undone"));
 }
 
 #[tokio::test]
@@ -575,11 +581,20 @@ async fn overwrite_rollback_swaps_the_previous_table_back() {
     );
     assert!(!table_exists(&url, "users__faucet_prev").await);
 
-    let err = sink
+    // The undo committed, so a repeat is answered from its tombstone (it used
+    // to fail: "no previous copy").
+    let again = sink
         .rollback_run("r1", &opts(RollbackMode::Overwrite))
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("no previous copy"), "{err}");
+        .unwrap();
+    assert!(
+        again.applied
+            && again
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("already undone")),
+        "{again:?}"
+    );
 }
 
 #[tokio::test]
@@ -766,8 +781,11 @@ async fn rollback_finds_keys_stored_untyped_or_as_booleans() {
         assert_eq!(left, 0, "{create}: the row the run created is gone");
         pool.close().await;
 
-        // A later run's change to that key blocks the rollback.
-        sink.write_batch(&[json!({"id": key_value, "name": "again", RUN_COL: "r1"})])
+        // A later run's change to that key blocks the rollback. It is another
+        // run (r3): a repeat of r1's committed undo is answered from its
+        // tombstone and never re-evaluated.
+        let sink = SqliteSink::new(upsert_config(&url, "r3")).await.unwrap();
+        sink.write_batch(&[json!({"id": key_value, "name": "again", RUN_COL: "r3"})])
             .await
             .unwrap();
         exec(
@@ -776,7 +794,7 @@ async fn rollback_finds_keys_stored_untyped_or_as_booleans() {
         )
         .await;
         let out = sink
-            .rollback_run("r1", &opts(RollbackMode::Upsert))
+            .rollback_run("r3", &opts(RollbackMode::Upsert))
             .await
             .unwrap();
         assert_eq!(

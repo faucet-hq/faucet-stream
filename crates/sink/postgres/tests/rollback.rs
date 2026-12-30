@@ -145,7 +145,9 @@ async fn append_rollback_deletes_only_the_runs_rows() {
         .rollback_run("r1", &opts(RollbackMode::Append))
         .await
         .unwrap();
-    assert!(again.note.unwrap().contains("no rows"));
+    // A repeat of a committed undo is answered from its tombstone.
+    assert!(again.applied, "{again:?}");
+    assert!(again.note.unwrap().contains("already undone"));
 }
 
 #[tokio::test]
@@ -228,9 +230,10 @@ async fn upsert_rollback_restores_before_images_with_typed_columns() {
     assert!(r.get::<String, _>("j").starts_with("2026-01-01"));
     assert_eq!(r.get::<String, _>("t"), "{\"a\": 1}");
     pool.close().await;
+    // The run's before-images are gone; what remains is its undo tombstone.
     assert_eq!(
         scalar(&url, "SELECT count(*) FROM _faucet_run_journal").await,
-        0
+        1
     );
 }
 
@@ -397,11 +400,20 @@ async fn overwrite_rollback_swaps_the_previous_table_back() {
         ]
     );
     assert!(!table_exists(&url, "users__faucet_prev").await);
-    let err = sink
+    // The undo committed, so a repeat is answered from its tombstone (it used
+    // to fail: "no previous copy").
+    let again = sink
         .rollback_run("r1", &opts(RollbackMode::Overwrite))
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("no previous copy"), "{err}");
+        .unwrap();
+    assert!(
+        again.applied
+            && again
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("already undone")),
+        "{again:?}"
+    );
 
     // A second overwrite by another run blocks r1's rollback (the kept copy is
     // now r1's output, not its input) unless forced.
