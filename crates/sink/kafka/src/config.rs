@@ -706,6 +706,21 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_transactional_id_prefix_is_checked_for_control_characters_and_length() {
+        let mut c = minimal();
+        c.transactional_id_prefix = Some("faucet.prod".into());
+        c.validate().unwrap();
+        c.transactional_id_prefix = Some("bad\nprefix".into());
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("control characters"), "{err}");
+        c.transactional_id_prefix = Some("p".repeat(1024));
+        c.validate().unwrap();
+        c.transactional_id_prefix = Some("p".repeat(1025));
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("at most 1024 bytes"), "{err}");
+    }
+
     fn minimal() -> KafkaSinkConfig {
         KafkaSinkConfig {
             brokers: "b:9092".into(),

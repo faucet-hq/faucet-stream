@@ -1505,6 +1505,46 @@ mod adoption_tests {
         assert!(behind.adopted.lock().unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn reconcile_raises_a_bare_sequence_and_refuses_a_wide_count_skip() {
+        let unordered = |_: &serde_json::Value, _: &serde_json::Value| None::<bool>;
+        // A bare state has no sequence of its own: a legacy watermark only
+        // raises the start sequence, and the bookmark stays.
+        let legacy = Held {
+            legacy: Some(format_token(7)),
+            qualified: None,
+            adopted: std::sync::Mutex::new(None),
+        };
+        let out = reconcile(
+            &legacy,
+            unordered,
+            "k",
+            StateShape::Bare,
+            Some(serde_json::json!(1)),
+            2,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.seq, 7);
+        assert_eq!(out.bookmark, Some(serde_json::json!(1)));
+        assert!(!out.token_applied);
+        // A sequence-only watermark several pages ahead of an enveloped state
+        // cannot be count-skipped: refused, naming the scope.
+        let wide = Held {
+            legacy: None,
+            qualified: Some(format_token(9)),
+            adopted: std::sync::Mutex::new(None),
+        };
+        let err = reconcile(&wide, unordered, "k", StateShape::Envelope, None, 5, true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::FaucetError::State(m) if m.contains("exactly-once: for 'k'")),
+            "{err}"
+        );
+    }
+
     #[test]
     fn the_token_store_scope_is_qualified_only_when_asked() {
         assert_eq!(token_store_scope("p::r", None), "p::r");

@@ -1247,6 +1247,13 @@ pub(crate) mod source_tests {
                 "Timeout",
             ),
             (
+                FaucetError::OutcomeUnknown {
+                    operation: "put".into(),
+                    message: "m".into(),
+                },
+                "OutcomeUnknown",
+            ),
+            (
                 FaucetError::Custom(Box::new(std::io::Error::other("boom"))),
                 "Custom",
             ),

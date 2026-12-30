@@ -151,6 +151,31 @@ mod tests {
     use super::*;
     use mongodb::bson::doc;
 
+    #[test]
+    fn projection_values_include_or_exclude_by_every_numeric_type() {
+        for v in [
+            Bson::Boolean(true),
+            Bson::Int32(1),
+            Bson::Int64(2),
+            Bson::Double(0.5),
+        ] {
+            assert!(includes(&v), "{v:?}");
+            assert!(!excludes(&v), "{v:?}");
+        }
+        for v in [
+            Bson::Boolean(false),
+            Bson::Int32(0),
+            Bson::Int64(0),
+            Bson::Double(0.0),
+        ] {
+            assert!(excludes(&v), "{v:?}");
+            assert!(!includes(&v), "{v:?}");
+        }
+        // An expression is neither: it can drop the field either way.
+        let expr = Bson::String("$x".into());
+        assert!(!includes(&expr) && !excludes(&expr));
+    }
+
     fn project(body: Document) -> Document {
         doc! { "$project": body }
     }

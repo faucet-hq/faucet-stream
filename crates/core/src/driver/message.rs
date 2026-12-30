@@ -811,6 +811,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_row_keeps_the_type_of_the_failure_that_ended_its_request() {
+        let flat = |e: &FaucetError| FaucetError::Sink(format!("flat: {e}"));
+        let unknown = FaucetError::OutcomeUnknown {
+            operation: "put".into(),
+            message: "reset".into(),
+        };
+        assert!(matches!(
+            row_failure(&unknown, flat),
+            FaucetError::OutcomeUnknown { operation, message }
+                if operation == "put" && message == "reset"
+        ));
+        let closed = FaucetError::ConsumerClosed {
+            sink: "stdout".into(),
+        };
+        assert!(matches!(
+            row_failure(&closed, flat),
+            FaucetError::ConsumerClosed { sink } if sink == "stdout"
+        ));
+        assert!(matches!(
+            row_failure(
+                &FaucetError::Cancelled {
+                    operation: "x".into()
+                },
+                flat
+            ),
+            FaucetError::Cancelled { .. }
+        ));
+        let plain = row_failure(&FaucetError::Config("bad".into()), flat);
+        assert!(plain.to_string().contains("flat:"), "{plain}");
+    }
+
+    #[test]
     fn a_cut_short_group_keeps_a_cancel_and_words_anything_else() {
         let cancel = FaucetError::Cancelled {
             operation: "publish call".into(),
