@@ -35,6 +35,10 @@ catch it, because both sides change together.
   wrapper (the wrapper lives inside `data`).
 - `scalar-state-envelope-v1.json` — the versioned envelope around a scalar
   bookmark.
+- `schedule-cursor-v1.json` — the standalone scheduler's cursor (`schedule.catch_up`,
+  #1168), stored under `{pipeline}::__schedule__`: last dispatched tick, successful
+  runs across restarts, missed ranges and the tick claim. Read by
+  `cli/tests/schedule.rs`.
 - `key-renderings-v1.json` … `key-renderings-v4.json`
   — state **key** renderings (#882), named after the key scheme
   (`KEY_SCHEME_VERSION`) that wrote them: each entry gives a key's components

@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "last_tick": "2026-12-01T10:00:00Z",
+  "successful_runs": 4,
+  "cron_hash": "6d3a1b0c9e2f4a55",
+  "timezone": "UTC",
+  "missed": [
+    {
+      "from": "2026-11-30T17:01:00Z",
+      "to": "2026-12-01T10:00:00Z",
+      "count": 1000,
+      "at_least": true,
+      "caught_up": true
+    }
+  ],
+  "claim": {
+    "tick": "2026-12-01T10:00:00Z",
+    "owner": "0f6c3c1e-8c52-4a39-8f0e-2f1f5b9f7d11",
+    "at": "2026-12-01T10:00:02Z"
+  }
+}

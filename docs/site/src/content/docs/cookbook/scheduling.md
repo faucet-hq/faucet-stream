@@ -146,12 +146,66 @@ is **collapsed to a single catch-up**: the scheduler fires once at the next
 due time and moves on. There is no catch-up storm and no flood of backfilled
 runs.
 
-`faucet schedule` keeps no record of its ticks between processes. After a
-restart it starts at the next occurrence after it starts (or at once with
-`start_immediately: true`); ticks that fell due while no process was running
-are not run. When missed ticks must run after downtime, run the schedule
-under `faucet serve` (see [Schedules](/faucet-stream/cookbook/schedules/)),
-whose `catch_up` runs the latest missed tick once.
+By default `faucet schedule` keeps no record of its ticks between processes.
+After a restart it starts at the next occurrence after it starts (or at once
+with `start_immediately: true`); ticks that fell due while no process was
+running are not run.
+
+### Catching up after downtime (`catch_up: true`)
+
+Set `schedule.catch_up: true` and the scheduler keeps a **cursor** in the
+pipeline's own `state:` store, under `{name}::__schedule__`: the last tick it
+dispatched, the successful runs so far, the missed ranges (the last 50) and
+the claim on the latest tick. At start it counts the ticks that fell due since
+`last_tick`; if there are any it runs the **latest** one once, with `${now.*}`
+set to that tick (not to the time it actually started), and records the range
+as missed. A schedule that was never run here, and one whose cron or time zone
+changed since the cursor was written, start counting afresh and do not catch
+up: an edited schedule never replays the old cadence. A per-minute cron that
+was down for 17 hours runs the tick at the end of the outage, not the first of
+the 1,020 it missed; the count stops at 1,000 and is then "at least".
+
+The cursor is also the claim that keeps two processes on one config from
+running a tick twice: the first to move `last_tick` to a tick owns it, the other
+logs `tick taken by another scheduler process` and moves on. And `max_runs` now
+counts across restarts. A scheduler whose `max_runs` is already reached idles
+(the `faucet_standalone_schedule_exhausted` gauge is 1) until it is stopped or a
+reload (SIGHUP) raises or removes the cap, instead of exiting into a restart
+loop.
+
+What it needs and what it promises:
+
+- A durable `state:` block (`file`, `redis` or `postgres`), the same store for
+  every matrix row. `memory` or no state is a load-time error (`faucet
+  validate` shows it), because a scheduler started without one cannot know what
+  was missed. The store must support atomic compare-and-put; the built-in
+  durable stores do. On Kubernetes a `file` store on `emptyDir` is lost at pod
+  reschedule: use `postgres` or `redis`, or a volume that outlives the pod. With
+  a read-only root filesystem the file store's directory must be writable, as
+  for bookmarks; under systemd, give the unit a `StateDirectory=`.
+- **A claimed tick runs at most once.** The claim and the advance of
+  `last_tick` are one write, made before the run starts, so a crash between
+  that write and the run loses that tick (it is never repeated). If a
+  write fails after five lost races the tick still runs, so a duplicate is
+  possible there, a skipped tick is not.
+- A state store that is unreachable at start is retried for 30 seconds and
+  then the scheduler fails, rather than start without knowing what was
+  missed. A cursor that cannot be read, or that a newer faucet wrote, also stops
+  it. Once running, a failed cursor write is a warning and
+  `faucet_standalone_schedule_state_errors_total`; the run goes on.
+- `overlap_policy` applies to ticks that fire while the catch-up run is in
+  flight exactly as to any run; the catch-up run itself never counts as an
+  overlap. `start_immediately` and a catch-up coincide into one run.
+- `faucet schedule --once` reads and writes no cursor.
+- Rolling back to a release without the field refuses the config (unknown
+  field); remove `catch_up` first. `max_runs` is then per process again, and
+  the cursor key is ignored.
+
+The metrics are `faucet_standalone_schedule_missed_ticks_total`,
+`faucet_standalone_schedule_catchup_runs_total{outcome=ran|none|peer}`,
+`faucet_standalone_schedule_state_errors_total{op}` and the exhausted gauge
+above. Under `faucet serve`, [Schedules](/faucet-stream/cookbook/schedules/)
+has its own `catch_up` (default on) and keeps its ticks in the run history.
 
 A schedule whose cron runs out of occurrences (a seven-field cron's year
 field) stops ticking but finishes first: the run in flight completes under the

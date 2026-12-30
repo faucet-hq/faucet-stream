@@ -112,3 +112,211 @@ fn validate_rejects_bad_schedule_cron() {
         .failure()
         .stderr(predicates::str::contains("cron"));
 }
+
+// ── schedule.catch_up (#1168 R345) ──────────────────────────────────────────
+
+use chrono::{DateTime, Timelike, Utc};
+use faucet_cli::schedule::cursor::{ScheduleCursor, cursor_key, schedule_hash};
+use faucet_core::{FileStateStore, StateStore};
+
+fn floor_hour(t: DateTime<Utc>) -> DateTime<Utc> {
+    t.with_minute(0)
+        .and_then(|t| t.with_second(0))
+        .and_then(|t| t.with_nanosecond(0))
+        .unwrap()
+}
+
+/// A config with the cursor on (or off), its state in `<dir>/state`.
+fn catch_up_fixture(
+    schedule_block: &str,
+    state: &str,
+) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("in.csv");
+    std::fs::write(&csv, "name\nalice\nbob\n").unwrap();
+    let state_dir = dir.path().join("state");
+    let state_block = state.replace("{state}", &state_dir.display().to_string());
+    let cfg = dir.path().join("pipeline.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "version: 1\nname: sched-test\nschedule:\n  cron: \"0 * * * *\"\n{schedule_block}\npipeline:\n  source: {{ type: csv, config: {{ path: {csv} }} }}\n  sink: {{ type: jsonl, config: {{ path: {out} }} }}\n{state_block}",
+            csv = csv.display(),
+            out = dir.path().join("out.jsonl").display(),
+        ),
+    )
+    .unwrap();
+    (dir, cfg, state_dir)
+}
+
+const FILE_STATE: &str = "  state: { type: file, config: { path: \"{state}\" } }\n";
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Runtime::new().unwrap()
+}
+
+/// Seed the cursor as a scheduler that last dispatched `last_tick` and ran
+/// `successes` times would have left it.
+fn seed_cursor(
+    state_dir: &std::path::Path,
+    last_tick: DateTime<Utc>,
+    successes: u64,
+) -> (FileStateStore, String) {
+    let spec: faucet_cli::schedule::spec::ScheduleSpec =
+        faucet_cli::yaml::from_str("cron: \"0 * * * *\"").unwrap();
+    let compiled = faucet_cli::schedule::compiled::CompiledSchedule::compile(&spec).unwrap();
+    let mut cur = ScheduleCursor::fresh(&compiled, last_tick);
+    cur.successful_runs = successes;
+    assert_eq!(cur.cron_hash, schedule_hash(&compiled));
+    let store = FileStateStore::new(state_dir);
+    let key = cursor_key("sched-test");
+    runtime()
+        .block_on(store.put(&key, &serde_json::to_value(&cur).unwrap()))
+        .unwrap();
+    (store, key)
+}
+
+fn read_cursor(store: &FileStateStore, key: &str) -> ScheduleCursor {
+    let v = runtime().block_on(store.get(key)).unwrap().unwrap();
+    ScheduleCursor::from_value(&v).unwrap()
+}
+
+#[test]
+fn catch_up_runs_the_latest_missed_tick_once_and_counts_it() {
+    let (dir, cfg, state_dir) = catch_up_fixture("  catch_up: true\n  max_runs: 1", FILE_STATE);
+    let seeded = floor_hour(Utc::now()) - chrono::Duration::hours(3);
+    let (store, key) = seed_cursor(&state_dir, seeded, 0);
+    Command::cargo_bin("faucet")
+        .unwrap()
+        .arg("schedule")
+        .arg(&cfg)
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .success();
+    let out = std::fs::read_to_string(dir.path().join("out.jsonl")).unwrap();
+    assert_eq!(
+        out.lines().count(),
+        2,
+        "one catch-up run, not one per missed tick"
+    );
+    let cur = read_cursor(&store, &key);
+    assert_eq!(cur.successful_runs, 1, "the run is counted in the cursor");
+    assert!(cur.last_tick >= seeded + chrono::Duration::hours(3));
+    assert_eq!(cur.missed.len(), 1);
+    assert!(
+        cur.missed[0].count >= 3 && cur.missed[0].caught_up,
+        "{cur:?}"
+    );
+    assert_eq!(cur.claim.unwrap().tick, cur.last_tick);
+}
+
+#[test]
+fn catch_up_off_leaves_the_cursor_alone() {
+    // Off (the default): the cursor in the store is neither read nor written.
+    let (_dir, cfg, state_dir) =
+        catch_up_fixture("  max_runs: 1\n  start_immediately: true", FILE_STATE);
+    let seeded = floor_hour(Utc::now()) - chrono::Duration::hours(3);
+    let (store, key) = seed_cursor(&state_dir, seeded, 0);
+    Command::cargo_bin("faucet")
+        .unwrap()
+        .arg("schedule")
+        .arg(&cfg)
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .success();
+    let cur = read_cursor(&store, &key);
+    assert_eq!((cur.last_tick, cur.successful_runs), (seeded, 0));
+}
+
+#[test]
+fn catch_up_refuses_a_missing_or_memory_state_store() {
+    for (state, needle) in [("", "durable"), ("  state: { type: memory }\n", "memory")] {
+        let (_dir, cfg, _) = catch_up_fixture("  catch_up: true", state);
+        Command::cargo_bin("faucet")
+            .unwrap()
+            .arg("validate")
+            .arg(&cfg)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(needle));
+        Command::cargo_bin("faucet")
+            .unwrap()
+            .arg("schedule")
+            .arg(&cfg)
+            .timeout(Duration::from_secs(30))
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(needle));
+    }
+}
+
+#[test]
+fn validate_reports_catch_up_and_its_at_most_once_claim() {
+    let (_dir, cfg, _) = catch_up_fixture("  catch_up: true", FILE_STATE);
+    Command::cargo_bin("faucet")
+        .unwrap()
+        .arg("validate")
+        .arg(&cfg)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("catch_up on (state: file)"))
+        .stdout(predicates::str::contains("at most once"));
+}
+
+#[test]
+fn a_damaged_cursor_stops_the_scheduler_before_its_first_tick() {
+    let (_dir, cfg, state_dir) = catch_up_fixture("  catch_up: true", FILE_STATE);
+    let store = FileStateStore::new(&state_dir);
+    runtime()
+        .block_on(store.put(
+            &cursor_key("sched-test"),
+            &serde_json::json!({"garbage": 1}),
+        ))
+        .unwrap();
+    Command::cargo_bin("faucet")
+        .unwrap()
+        .arg("schedule")
+        .arg(&cfg)
+        .timeout(Duration::from_secs(30))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unreadable"));
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)] // waits on a real subprocess
+fn max_runs_already_reached_idles_instead_of_exiting() {
+    let (_dir, cfg, state_dir) = catch_up_fixture("  catch_up: true\n  max_runs: 1", FILE_STATE);
+    seed_cursor(&state_dir, Utc::now(), 1);
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("faucet"))
+        .arg("schedule")
+        .arg(&cfg)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    let still_running = child.try_wait().unwrap().is_none();
+    child.kill().ok();
+    child.wait().ok();
+    assert!(
+        still_running,
+        "the scheduler must idle, not exit into a restart loop"
+    );
+}
+
+/// The cursor document a release wrote stays readable (frozen fixture).
+#[test]
+fn the_v1_cursor_fixture_still_reads() {
+    let text =
+        include_str!("../../crates/conformance/tests/fixtures/state/schedule-cursor-v1.json");
+    let cur = ScheduleCursor::from_value(&serde_json::from_str(text).unwrap()).unwrap();
+    assert_eq!(cur.version, 1);
+    assert_eq!(cur.successful_runs, 4);
+    assert_eq!(cur.missed.len(), 1);
+    assert!(cur.missed[0].at_least && cur.missed[0].caught_up);
+    assert_eq!(
+        cur.claim.unwrap().owner,
+        "0f6c3c1e-8c52-4a39-8f0e-2f1f5b9f7d11"
+    );
+}

@@ -50,6 +50,22 @@ pub fn describe() {
         "faucet_schedule_last_run_duration_seconds",
         "Wall-clock duration of the most recent run."
     );
+    describe_counter!(
+        "faucet_standalone_schedule_missed_ticks_total",
+        "Ticks that fell due while `faucet schedule` was down (schedule.catch_up); a lower bound past the scan cap."
+    );
+    describe_counter!(
+        "faucet_standalone_schedule_catchup_runs_total",
+        "Start-up catch-up decisions, by outcome (ran|none|peer)."
+    );
+    describe_counter!(
+        "faucet_standalone_schedule_state_errors_total",
+        "Cursor writes that failed (claim|success|reload); the run went on."
+    );
+    describe_gauge!(
+        "faucet_standalone_schedule_exhausted",
+        "1 while the scheduler idles because max_runs was already reached (schedule.catch_up)."
+    );
     describe_histogram!(
         "faucet_schedule_run_lateness_seconds",
         "How late each run started relative to its scheduled tick."
@@ -72,6 +88,33 @@ pub fn reload(pipeline: &str, outcome: &'static str) {
 pub fn overlap(pipeline: &str, policy: &'static str) {
     counter!("faucet_schedule_overlaps_total", "pipeline" => pipeline.to_string(), "policy" => policy)
         .increment(1);
+}
+
+/// Ticks found missed at start (`schedule.catch_up`).
+pub fn missed_ticks(pipeline: &str, n: u64) {
+    counter!("faucet_standalone_schedule_missed_ticks_total", "pipeline" => pipeline.to_string())
+        .increment(n);
+}
+
+/// `outcome ∈ {"ran", "none", "peer"}`: `peer` is a tick another process
+/// already held.
+pub fn catchup_run(pipeline: &str, outcome: &'static str) {
+    counter!("faucet_standalone_schedule_catchup_runs_total", "pipeline" => pipeline.to_string(), "outcome" => outcome)
+        .increment(1);
+}
+
+/// `op ∈ {"claim", "success", "reload"}`.
+pub fn state_error(pipeline: &str, op: &'static str) {
+    counter!("faucet_standalone_schedule_state_errors_total", "pipeline" => pipeline.to_string(), "op" => op)
+        .increment(1);
+}
+
+pub fn exhausted(pipeline: &str, on: bool) {
+    gauge!("faucet_standalone_schedule_exhausted", "pipeline" => pipeline.to_string()).set(if on {
+        1.0
+    } else {
+        0.0
+    });
 }
 
 pub fn next_tick(pipeline: &str, when: DateTime<Utc>) {

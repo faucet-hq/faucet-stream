@@ -9698,6 +9698,11 @@
             }
           ]
         },
+        "catch_up": {
+          "type": "boolean",
+          "description": "Catch up on ticks that fell due while the process was down. Off by\ndefault. When on, `faucet schedule` keeps a cursor (the last tick it\ndispatched, the successful runs, and the missed-tick ranges) in the\npipeline's durable `state:` store; at start it runs the latest missed\ntick once, with `${now.*}` set to that tick, and records the rest as a\nmissed range. It also lets two processes on one config run each tick\nonce, and makes `max_runs` count across restarts. Needs a `state:`\nblock of a store that supports atomic compare-and-put (`file`,\n`redis`, `postgres`; not `memory`), the same store for every matrix\nrow. A tick is claimed before its run starts, so a crash between the\nclaim and the run loses that tick (at most once), never repeats it.",
+          "default": false
+        },
         "run_timeout_secs": {
           "description": "Optional per-run time limit (seconds). A run exceeding this is\ncancelled at its next page boundary and counts as a failed run.",
           "default": null,
@@ -91691,6 +91696,11 @@
               "$ref": "#/$defs/WholeParameter"
             }
           ]
+        },
+        "catch_up": {
+          "type": "boolean",
+          "description": "Catch up on ticks that fell due while the process was down. Off by\ndefault. When on, `faucet schedule` keeps a cursor (the last tick it\ndispatched, the successful runs, and the missed-tick ranges) in the\npipeline's durable `state:` store; at start it runs the latest missed\ntick once, with `${now.*}` set to that tick, and records the rest as a\nmissed range. It also lets two processes on one config run each tick\nonce, and makes `max_runs` count across restarts. Needs a `state:`\nblock of a store that supports atomic compare-and-put (`file`,\n`redis`, `postgres`; not `memory`), the same store for every matrix\nrow. A tick is claimed before its run starts, so a crash between the\nclaim and the run loses that tick (at most once), never repeats it.",
+          "default": false
         },
         "run_timeout_secs": {
           "description": "Optional per-run time limit (seconds). A run exceeding this is\ncancelled at its next page boundary and counts as a failed run.",

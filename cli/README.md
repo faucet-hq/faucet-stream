@@ -209,6 +209,7 @@ schedule:
   max_consecutive_failures: null  # null = never exit on failure; N = exit non-zero after N straight failures
   on_failure: continue            # continue (default) | stop (exit non-zero on first failed run)
   start_immediately: false        # run once on startup before waiting for the first tick
+  catch_up: false                 # run the latest tick missed while down, once (needs a durable state: block)
   run_timeout_secs: null          # optional per-run kill switch (seconds); a timed-out run counts as failed
   shutdown_grace_secs: 30         # SIGTERM: await the in-flight run this long, then abort
 ```

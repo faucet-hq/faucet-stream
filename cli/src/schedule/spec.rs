@@ -39,6 +39,20 @@ pub struct ScheduleSpec {
     #[serde(default)]
     pub start_immediately: bool,
 
+    /// Catch up on ticks that fell due while the process was down. Off by
+    /// default. When on, `faucet schedule` keeps a cursor (the last tick it
+    /// dispatched, the successful runs, and the missed-tick ranges) in the
+    /// pipeline's durable `state:` store; at start it runs the latest missed
+    /// tick once, with `${now.*}` set to that tick, and records the rest as a
+    /// missed range. It also lets two processes on one config run each tick
+    /// once, and makes `max_runs` count across restarts. Needs a `state:`
+    /// block of a store that supports atomic compare-and-put (`file`,
+    /// `redis`, `postgres`; not `memory`), the same store for every matrix
+    /// row. A tick is claimed before its run starts, so a crash between the
+    /// claim and the run loses that tick (at most once), never repeats it.
+    #[serde(default)]
+    pub catch_up: bool,
+
     /// Optional per-run time limit (seconds). A run exceeding this is
     /// cancelled at its next page boundary and counts as a failed run.
     #[serde(default)]
@@ -98,6 +112,7 @@ mod tests {
         assert_eq!(spec.max_runs, None);
         assert_eq!(spec.max_consecutive_failures, None);
         assert!(!spec.start_immediately);
+        assert!(!spec.catch_up);
         assert_eq!(spec.run_timeout_secs, None);
         assert_eq!(spec.shutdown_grace_secs, 30);
     }

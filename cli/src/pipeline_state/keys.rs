@@ -30,6 +30,8 @@ pub enum KeyKind {
     FanOut,
     /// `{name}::__replication__` — the snapshot→CDC phase marker.
     Replication,
+    /// `{name}::__schedule__` — the standalone scheduler's cursor.
+    Schedule,
     /// `{name}::__backfill__::{hash}` — a backfill's progress marker.
     BackfillMarker(String),
     /// `{name}::backfill::{range_hash}::{unit}` — one backfill unit's bookmark.
@@ -56,6 +58,7 @@ impl KeyKind {
             Self::Lease => "lease",
             Self::FanOut => "fan-out",
             Self::Replication => "replication",
+            Self::Schedule => "schedule",
             Self::BackfillMarker(_) => "backfill-marker",
             Self::BackfillUnit(_) => "backfill-unit",
             Self::ServeBackfillMarker(_) => "serve-backfill-marker",
@@ -103,6 +106,7 @@ pub fn classify(pipeline: &str, key: &str) -> Option<ClassifiedKey> {
     };
     let kind = match parsed.suffix() {
         Some(KeySuffix::Replication) => return Some(pipeline_level(KeyKind::Replication)),
+        Some(KeySuffix::Schedule) => return Some(pipeline_level(KeyKind::Schedule)),
         Some(KeySuffix::Backfill(h)) => {
             return Some(pipeline_level(KeyKind::BackfillMarker(h.clone())));
         }
@@ -242,11 +246,13 @@ mod tests {
             KeyKind::Status,
             KeyKind::Lease,
             KeyKind::Replication,
+            KeyKind::Schedule,
             KeyKind::BackfillMarker("h".into()),
             KeyKind::BackfillUnit("u".into()),
         ];
         let labels: Vec<_> = all.iter().map(KeyKind::label).collect();
-        assert_eq!(labels.len(), 10);
+        assert_eq!(labels.len(), 11);
+        assert_eq!(c("orders::__schedule__").kind, KeyKind::Schedule);
         assert!(!KeyKind::Bookmark.is_marker());
         assert!(!KeyKind::BackfillUnit("u".into()).is_marker());
         assert!(KeyKind::Sla.is_marker());
