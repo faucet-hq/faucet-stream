@@ -1151,6 +1151,71 @@ pub async fn adopt_legacy_watermark(
 mod adoption_tests {
     use super::*;
 
+    /// A sink holding a legacy and a qualified token, recording an adoption.
+    struct Held {
+        legacy: Option<String>,
+        qualified: Option<String>,
+        adopted: std::sync::Mutex<Option<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Sink for Held {
+        async fn write_batch(&self, r: &[serde_json::Value]) -> Result<usize, crate::FaucetError> {
+            Ok(r.len())
+        }
+        async fn legacy_committed_token(
+            &self,
+            _scope: &str,
+        ) -> Result<Option<String>, crate::FaucetError> {
+            Ok(self.legacy.clone())
+        }
+        async fn last_committed_token(
+            &self,
+            _scope: &str,
+        ) -> Result<Option<String>, crate::FaucetError> {
+            Ok(self.qualified.clone())
+        }
+        async fn adopt_legacy_token(
+            &self,
+            _scope: &str,
+            token: &str,
+        ) -> Result<(), crate::FaucetError> {
+            *self.adopted.lock().unwrap() = Some(token.to_string());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn adopt_legacy_watermark_adopts_refuses_or_ignores() {
+        let held = |legacy: Option<u64>| Held {
+            legacy: legacy.map(format_token),
+            qualified: None,
+            adopted: std::sync::Mutex::new(None),
+        };
+        // No legacy row: nothing to do.
+        let none = held(None);
+        adopt_legacy_watermark(&none, "k", 4, true).await.unwrap();
+        assert!(none.adopted.lock().unwrap().is_none());
+        // One page ahead, static: adopted.
+        let one = held(Some(5));
+        adopt_legacy_watermark(&one, "k", 4, true).await.unwrap();
+        assert_eq!(
+            one.adopted.lock().unwrap().as_deref(),
+            Some(format_token(5).as_str())
+        );
+        // Further ahead: refused with a state error, nothing adopted.
+        let far = held(Some(9));
+        let err = adopt_legacy_watermark(&far, "k", 4, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::FaucetError::State(_)), "{err}");
+        assert!(far.adopted.lock().unwrap().is_none());
+        // At or below the state store: ignored.
+        let behind = held(Some(3));
+        adopt_legacy_watermark(&behind, "k", 4, true).await.unwrap();
+        assert!(behind.adopted.lock().unwrap().is_none());
+    }
+
     #[test]
     fn the_token_store_scope_is_qualified_only_when_asked() {
         assert_eq!(token_store_scope("p::r", None), "p::r");

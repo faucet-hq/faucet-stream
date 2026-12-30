@@ -818,6 +818,22 @@ fn apply_auth_to(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn hits_total_reads_both_shapes_and_describes_them() {
+        use serde_json::json;
+        let bare = hits_total(&json!({"hits": {"total": 7}})).unwrap();
+        assert_eq!((bare.value, bare.exact), (7, true));
+        let gte =
+            hits_total(&json!({"hits": {"total": {"value": 10000, "relation": "gte"}}})).unwrap();
+        assert!(!gte.exact);
+        let eq = hits_total(&json!({"hits": {"total": {"value": 3}}})).unwrap();
+        assert!(eq.exact, "a missing relation is exact");
+        assert!(hits_total(&json!({"hits": {}})).is_none());
+        assert_eq!(describe_total(Some(bare)), "7 document(s)");
+        assert_eq!(describe_total(Some(gte)), "at least 10000 document(s)");
+        assert_eq!(describe_total(None), "no total");
+    }
     use super::*;
 
     #[test]

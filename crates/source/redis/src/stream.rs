@@ -927,6 +927,43 @@ mod tests {
     }
 
     #[test]
+    fn raw_text_and_field_values_cover_every_reply_shape() {
+        assert_eq!(
+            raw_text(&redis::Value::BulkString(b"a".to_vec())).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            raw_text(&redis::Value::SimpleString("b".into())).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            raw_text(&redis::Value::VerbatimString {
+                format: redis::VerbatimFormat::Text,
+                text: "c".into()
+            })
+            .as_deref(),
+            Some("c")
+        );
+        assert_eq!(raw_text(&redis::Value::Int(1)), None);
+
+        let dec = Decoding {
+            parse_json: RedisJsonParsing::All,
+            binary: RedisBinary::Base64,
+        };
+        let v = |r: redis::Value| field_value_to_json("f", &r, dec).unwrap();
+        assert_eq!(
+            v(redis::Value::BulkString(b"{\"x\":1}".to_vec())),
+            json!({"x": 1})
+        );
+        assert_eq!(v(redis::Value::SimpleString("t".into())), json!("t"));
+        assert_eq!(v(redis::Value::Int(7)), json!(7));
+        assert_eq!(v(redis::Value::Double(1.5)), json!(1.5));
+        assert_eq!(v(redis::Value::Boolean(true)), json!(true));
+        assert_eq!(v(redis::Value::Nil), Value::Null);
+        assert!(v(redis::Value::Okay).is_string());
+    }
+
+    #[test]
     fn keeps_its_auto_traits() {
         fn assert<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
         assert::<super::RedisSource>();
