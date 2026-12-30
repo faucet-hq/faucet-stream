@@ -57,6 +57,23 @@ async fn put_records(server: &MockServer, times: u64, records: Value) {
         .await;
 }
 
+/// Kinesis does not order the entries of one request: an earlier entry of a key
+/// that is accepted only on the resend lands after a later one. Both are
+/// written; the inversion is warned and counted, never turned into a failure.
+#[tokio::test]
+async fn an_entry_accepted_after_a_later_entry_of_its_key_still_succeeds() {
+    let server = MockServer::start().await;
+    put_records(&server, 1, json!([throttled(), ok()])).await;
+    put_records(&server, 1, json!([ok()])).await;
+    let sink = KinesisSink::new(config(&server.uri(), 500)).await.unwrap();
+    let out = sink
+        .write_batch_partial(&[json!({"k": "same", "n": 1}), json!({"k": "same", "n": 2})])
+        .await
+        .unwrap();
+    assert!(out.iter().all(Result::is_ok), "{out:?}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn a_throttled_entry_is_resent_alone_and_then_lands() {
     let server = MockServer::start().await;
@@ -462,7 +479,9 @@ async fn lanes_keep_each_others_outcomes_when_one_lane_fails() {
     let mut cfg = config(&server.uri(), 500);
     cfg.concurrency = 8;
     let sink = KinesisSink::new(cfg).await.unwrap();
-    let rows: Vec<Value> = ["bad", "good", "fine", "also"]
+    // These keys hash to four different lanes of eight (a key that shared
+    // "bad"'s lane would fail with it, by design).
+    let rows: Vec<Value> = ["bad", "other", "fine", "also"]
         .iter()
         .map(|k| json!({"k": k, "n": 1}))
         .collect();

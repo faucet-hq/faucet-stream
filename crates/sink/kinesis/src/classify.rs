@@ -89,7 +89,9 @@ pub(crate) fn classify_put_error(
         | FailureKind::Unrecognised => PutClass::Unknown,
         FailureKind::Construction => PutClass::Refused,
         FailureKind::Service => match status {
-            Some(500..=599) => PutClass::Unknown,
+            // A 5xx may follow an applied write; a 2xx the SDK could not read
+            // (a body that does not parse) means the write may have landed.
+            Some(200..=299) | Some(500..=599) => PutClass::Unknown,
             _ => PutClass::Refused,
         },
     }
@@ -107,18 +109,24 @@ pub(crate) fn is_connect_phase(err: &(dyn StdError + 'static)) -> bool {
         if e.downcast_ref::<ResolveDnsError>().is_some() {
             return true;
         }
-        if let Some(io) = e.downcast_ref::<std::io::Error>()
-            && matches!(
-                io.kind(),
-                ErrorKind::ConnectionRefused
-                    | ErrorKind::HostUnreachable
-                    | ErrorKind::NetworkUnreachable
-                    | ErrorKind::AddrNotAvailable
-            )
-        {
-            return true;
+        match e.downcast_ref::<std::io::Error>() {
+            Some(io) => {
+                if matches!(
+                    io.kind(),
+                    ErrorKind::ConnectionRefused
+                        | ErrorKind::HostUnreachable
+                        | ErrorKind::NetworkUnreachable
+                        | ErrorKind::AddrNotAvailable
+                ) {
+                    return true;
+                }
+                // `io::Error::source` returns its payload's source and so skips
+                // the payload itself (a resolver error wrapped by the
+                // connector): follow the payload directly.
+                current = io.get_ref().map(|inner| inner as &(dyn StdError + 'static));
+            }
+            None => current = e.source(),
         }
-        current = e.source();
     }
     false
 }
@@ -205,6 +213,52 @@ mod tests {
         assert!(!is_connect_phase(&text));
     }
 
+    /// A resolver error that a connector wrapped in an `io::Error` payload sits
+    /// behind `io::Error::source`, which skips the payload: it must still be
+    /// found, or a name that never resolved is reported as an unknown outcome.
+    #[test]
+    fn a_resolver_error_inside_an_io_payload_is_connect_phase() {
+        let wrapped = std::io::Error::other(ResolveDnsError::new(std::io::Error::other("no host")));
+        assert!(is_connect_phase(&wrapped));
+        let nested = Wrap(
+            "dispatch failure",
+            Box::new(std::io::Error::other(std::io::Error::from(
+                ErrorKind::ConnectionRefused,
+            ))),
+        );
+        assert!(is_connect_phase(&nested));
+    }
+
+    #[test]
+    fn the_sdk_error_shape_decides_the_failure_kind() {
+        use aws_sdk_kinesis::error::SdkError;
+        use aws_sdk_kinesis::operation::put_records::PutRecordsError;
+        use aws_smithy_runtime_api::client::result::ConnectorError;
+        type E = SdkError<PutRecordsError>;
+        let timeout: E = SdkError::timeout_error(std::io::Error::other("slow"));
+        assert_eq!(failure_kind(&timeout), FailureKind::Timeout);
+        let built: E = SdkError::construction_failure(std::io::Error::other("bad input"));
+        assert_eq!(failure_kind(&built), FailureKind::Construction);
+        let dns: E = SdkError::dispatch_failure(ConnectorError::io(Box::new(
+            ResolveDnsError::new(std::io::Error::other("no host")),
+        )));
+        assert_eq!(
+            failure_kind(&dns),
+            FailureKind::Dispatch {
+                connect_phase: true
+            }
+        );
+        let reset: E = SdkError::dispatch_failure(ConnectorError::io(Box::new(
+            std::io::Error::from(ErrorKind::ConnectionReset),
+        )));
+        assert_eq!(
+            failure_kind(&reset),
+            FailureKind::Dispatch {
+                connect_phase: false
+            }
+        );
+    }
+
     fn class(status: Option<u16>, code: Option<&str>, kind: FailureKind) -> PutClass {
         classify_put_error(status, code, kind)
     }
@@ -284,5 +338,7 @@ mod tests {
             );
         }
         assert_eq!(class(None, None, Construction), PutClass::Refused);
+        // A success status the SDK could not read as a response is unknown.
+        assert_eq!(class(Some(200), None, Service), PutClass::Unknown);
     }
 }
