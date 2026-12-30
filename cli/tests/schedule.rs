@@ -305,6 +305,77 @@ fn max_runs_already_reached_idles_instead_of_exiting() {
     );
 }
 
+/// `start_immediately` with `catch_up`, end to end: the first process on a
+/// fresh file store runs the latest occurrence once and claims it in the
+/// cursor; a second process on the same store claims nothing and runs nothing.
+#[test]
+#[allow(clippy::disallowed_methods)] // waits on real subprocesses
+fn start_immediately_with_catch_up_runs_once_across_two_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("in.csv");
+    std::fs::write(&csv, "name\nalice\nbob\n").unwrap();
+    let out = dir.path().join("out.jsonl");
+    let state_dir = dir.path().join("state");
+    let cfg = dir.path().join("pipeline.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "version: 1\nname: sched-test\nschedule:\n  cron: \"0 * * * *\"\n  catch_up: true\n  start_immediately: true\npipeline:\n  source: {{ type: csv, config: {{ path: {csv} }} }}\n  sink: {{ type: jsonl, config: {{ path: {out}, append: true }} }}\n  state: {{ type: file, config: {{ path: \"{state}\" }} }}\n",
+            csv = csv.display(),
+            out = out.display(),
+            state = state_dir.display(),
+        ),
+    )
+    .unwrap();
+    let start = || {
+        std::process::Command::new(assert_cmd::cargo::cargo_bin("faucet"))
+            .arg("schedule")
+            .arg(&cfg)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let lines = || {
+        std::fs::read_to_string(&out)
+            .map(|t| t.lines().count())
+            .unwrap_or(0)
+    };
+
+    // First start: the immediate run happens, once.
+    let mut first = start();
+    let began = std::time::Instant::now();
+    while lines() < 2 && began.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Let the run record its success in the cursor before stopping.
+    std::thread::sleep(Duration::from_secs(3));
+    first.kill().ok();
+    first.wait().ok();
+    assert_eq!(lines(), 2, "the immediate tick ran exactly once");
+    let store = FileStateStore::new(&state_dir);
+    let key = cursor_key("sched-test");
+    let cur = read_cursor(&store, &key);
+    assert_eq!(
+        cur.claim
+            .clone()
+            .expect("the immediate tick was claimed")
+            .tick,
+        cur.last_tick
+    );
+    assert_eq!(cur.last_tick, floor_hour(cur.last_tick));
+
+    // A second process on the same store: the occurrence is taken.
+    let mut second = start();
+    std::thread::sleep(Duration::from_secs(6));
+    let alive = second.try_wait().unwrap().is_none();
+    second.kill().ok();
+    second.wait().ok();
+    assert!(alive, "it waits for the next tick");
+    assert_eq!(lines(), 2, "the second start ran nothing");
+    assert_eq!(read_cursor(&store, &key).last_tick, cur.last_tick);
+}
+
 /// The cursor document a release wrote stays readable (frozen fixture).
 #[test]
 fn the_v1_cursor_fixture_still_reads() {
