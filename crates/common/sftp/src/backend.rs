@@ -276,14 +276,41 @@ impl SftpObjects {
                 .await
                 .map_err(|e| err("replace", to, e));
         }
-        // Plain SFTP v3 RENAME refuses an existing target. Never remove the
+        // Plain SFTP v3 RENAME refuses an existing target. Not atomic for
+        // readers: between moving the old file aside and renaming the new one
+        // in, `to` does not exist, so a concurrent reader can see no file (use
+        // a server with `posix-rename@openssh.com` where readers must never
+        // see a gap). Never remove the
         // old file first (a failure between the two calls would leave neither
         // version): move it aside, rename into place, then delete the aside,
         // and put the old file back when the second rename fails.
+        let aside = format!("{to}{REPLACED_SUFFIX}");
         let first = match conn.session().rename(from, to).await {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                // A copy an earlier crash left aside is older than what is
+                // now in place: clean it up on this next write to the path.
+                if let Err(e) = conn.session().remove_file(aside.as_str()).await
+                    && !is_no_such_file(&e)
+                {
+                    tracing::warn!(path = %aside, error = %e, "SFTP: could not delete a leftover replaced copy");
+                }
+                return Ok(());
+            }
             Err(e) => e,
         };
+        // Nothing to move: the failure is the source's, not the target's.
+        if !conn
+            .session()
+            .try_exists(from)
+            .await
+            .map_err(|e| err("stat", from, e))?
+        {
+            return Err(err(
+                "rename into place without POSIX replacement",
+                to,
+                first,
+            ));
+        }
         let present = conn
             .session()
             .try_exists(to)
@@ -296,7 +323,6 @@ impl SftpObjects {
                 first,
             ));
         }
-        let aside = format!("{to}{REPLACED_SUFFIX}");
         // An aside left by a crash while `to` exists is an older version.
         if let Err(e) = conn.session().remove_file(aside.as_str()).await
             && !is_no_such_file(&e)

@@ -449,16 +449,19 @@ fn check_side_file_name(name: &str, operation: &str) -> Result<(), FaucetError> 
     Ok(())
 }
 
-#[cfg(unix)]
-/// Whether a lock failure means the filesystem has no advisory locks (rather
-/// than a fault worth failing the write for).
+/// Whether a lock failure is the filesystem's definite "advisory locks are not
+/// implemented" (`ENOSYS`, `EOPNOTSUPP`/`ENOTSUP`, which std reports as
+/// [`std::io::ErrorKind::Unsupported`] on every unix), rather than a fault or a
+/// transient one worth failing the write for. Raw errno numbers are not used:
+/// they differ per OS (`ENOLCK` is 37 on Linux, a different error on macOS) and
+/// `ENOLCK` is transient on NFS when the lock daemon flaps, so it is never a
+/// reason to leave the fence.
 #[cfg(unix)]
 fn lock_unsupported(e: &std::io::Error) -> bool {
-    // ENOLCK / ENOSYS / EOPNOTSUPP on Linux and the BSD family.
     e.kind() == std::io::ErrorKind::Unsupported
-        || matches!(e.raw_os_error(), Some(37 | 38 | 45 | 77 | 78 | 95 | 102))
 }
 
+#[cfg(unix)]
 fn open_execution_fence(path: &Path) -> Result<std::fs::File, FaucetError> {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt as _;
@@ -613,8 +616,8 @@ impl StorageBackend for LocalBackend {
                                 dir = %dir.display(),
                                 error = %e,
                                 "file sink: this filesystem does not support advisory locks; \
-                                 concurrent writers of the output are coordinated by the lease \
-                                 lock alone"
+                                 writers of this output on this mount are coordinated by the \
+                                 lease lock alone"
                             );
                         }
                         Ok(ExecutionFenceAttempt::Unsupported)

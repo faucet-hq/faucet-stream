@@ -720,6 +720,10 @@ async fn rollback_with_sink(
             o
         }
         _ => {
+            // What the dry run before this attempt counted (rows to delete,
+            // rows to restore, conflicts): the evidence a failed attempt is
+            // compared with.
+            let mut before: Option<(u64, u64, u64)> = None;
             if !inputs.dry_run {
                 check_lease(store.as_ref(), &marker.state_key, lease).await?;
                 if earlier.is_none() {
@@ -745,6 +749,7 @@ async fn rollback_with_sink(
                         }
                         return Ok(base(preview, blocked));
                     }
+                    before = Some((preview.deleted, preview.restored, preview.conflicts));
                     check_lease(store.as_ref(), &marker.state_key, lease).await?;
                 }
                 // Recorded before the undo, so a failure after the sink
@@ -770,11 +775,13 @@ async fn rollback_with_sink(
                 Ok(outcome) => outcome,
                 Err(e) => {
                     // A failed undo may still have changed the destination
-                    // (auto-committing DDL, a commit whose acknowledgement was
-                    // lost), so the pending record stays unless a re-read
-                    // shows the run is still all there: only then a retry that
-                    // finds nothing cannot be this attempt's doing, and the
-                    // scope's runs need not be fenced off until the retry.
+                    // (auto-committing DDL, a chunked delete, a commit whose
+                    // acknowledgement was lost), so the pending record stays,
+                    // fencing the scope, unless a re-read counts exactly what
+                    // the dry run counted before the attempt: only then is the
+                    // destination provably as it was. Anything less (some rows
+                    // gone, a different restore count) is a partial undo and
+                    // must keep the fence until a retry settles it.
                     if !inputs.dry_run && earlier.is_none() {
                         let probe = RollbackOptions {
                             dry_run: true,
@@ -783,6 +790,7 @@ async fn rollback_with_sink(
                         let untouched = matches!(
                             sink.rollback_run(&marker.run_id, &probe).await,
                             Ok(o) if !nothing_undone(&o)
+                                && before == Some((o.deleted, o.restored, o.conflicts))
                         );
                         if untouched {
                             store.put(&marker_k, &marker_value(&marker)?).await?;
@@ -1315,6 +1323,61 @@ mod tests {
 
     /// An undo that failed with the run still all in the destination drops
     /// the pending record: a later retry that finds nothing is not taken for
+    /// A sink whose undo deletes some rows and then fails: a non-atomic undo.
+    struct HalfUndo(std::sync::atomic::AtomicU64);
+
+    #[async_trait::async_trait]
+    impl Sink for HalfUndo {
+        async fn write_batch(&self, _r: &[Value]) -> Result<usize, faucet_core::FaucetError> {
+            Ok(0)
+        }
+        fn config_schema(&self) -> Value {
+            json!({})
+        }
+        fn dataset_uri(&self) -> String {
+            "fake://t".into()
+        }
+        fn supports_rollback(&self) -> bool {
+            true
+        }
+        async fn rollback_run(
+            &self,
+            _run_id: &str,
+            opts: &RollbackOptions,
+        ) -> Result<RollbackOutcome, faucet_core::FaucetError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let left = self.0.load(SeqCst);
+            if opts.dry_run {
+                return Ok(RollbackOutcome {
+                    deleted: left,
+                    ..Default::default()
+                });
+            }
+            self.0.store(2, SeqCst);
+            Err(faucet_core::FaucetError::Sink("failed half way".into()))
+        }
+    }
+
+    /// A partly applied undo keeps its pending record: the probe counts fewer
+    /// rows than the dry run before the attempt, so the scope stays fenced.
+    #[tokio::test]
+    async fn a_partly_applied_undo_keeps_its_pending_record() {
+        let store: Arc<dyn StateStore> = Arc::new(faucet_core::MemoryStateStore::new());
+        let sink = HalfUndo(4.into());
+        let (node, marker, inputs) = flaky_case();
+        store
+            .put(
+                &state::marker_key("p::row", "r"),
+                &marker_value(&marker).unwrap(),
+            )
+            .await
+            .unwrap();
+        rollback_with_sink(&node, store.clone(), marker, &inputs, None, &sink)
+            .await
+            .expect_err("the undo failed half way");
+        assert!(stored_marker(store.as_ref()).await.undo.is_some());
+    }
+
     /// this attempt's commit, and the scope's runs are not fenced off.
     #[tokio::test]
     async fn an_undo_that_left_the_run_in_place_drops_the_pending_record() {

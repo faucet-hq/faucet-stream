@@ -280,6 +280,21 @@ async fn standard_rename_publishes_new_names_and_preserves_existing_destinations
     assert_eq!(std::fs::read(&out).unwrap(), b"latest\n");
     assert_eq!(plain.list("/data/standard/").await.unwrap(), [live]);
 
+    // A crash between moving the old file aside and renaming the new one in
+    // leaves only the aside; the next write to the path cleans it up.
+    plain.delete(live).await.unwrap();
+    std::fs::write(&src, b"orphan\n").unwrap();
+    plain
+        .upload(&src, &format!("{live}.faucet-replaced"))
+        .await
+        .unwrap();
+    std::fs::write(&src, b"final\n").unwrap();
+    plain.upload(&src, staged).await.unwrap();
+    plain.rename(staged, live).await.unwrap();
+    plain.download(live, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"final\n");
+    assert_eq!(plain.list("/data/standard/").await.unwrap(), [live]);
+
     plain.upload(&src, staged).await.unwrap();
     let new_name = "/data/standard/new";
     plain.rename(staged, new_name).await.unwrap();

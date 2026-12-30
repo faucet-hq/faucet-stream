@@ -337,22 +337,17 @@ fn unknown_fields(columns: &[String], records: &[Value]) -> Vec<String> {
     out
 }
 
-/// The most an unterminated last row may span for it to be cut as a torn
-/// write: a stray quote earlier in a file must not turn a long stretch of
-/// valid rows into one "torn" row.
-const MAX_TORN_ROW: u64 = 1024 * 1024;
-
 /// Make an uncompressed CSV file ready to append to.
 ///
 /// A file that ends in a newline is left alone without being read. For one
 /// that does not, `own_write` says whether this sink instance wrote it in this
 /// run, so the bytes after the last record boundary (a newline outside a quoted
 /// field) are its own torn write and are cut. In a file an earlier run or
-/// another tool left, the last row may be a complete record merely missing its
-/// newline (a spreadsheet export): it is cut only when it is provably torn (a
-/// quote left open, or fewer fields than the header, after a header row, and
-/// small); otherwise it is kept and terminated, so nothing of the file is
-/// deleted.
+/// another tool left nothing is ever deleted: a last row that merely lacks its
+/// newline (a spreadsheet export, even a ragged one) is terminated; a last row
+/// that leaves a quote open may be torn inside its last field, which a newline
+/// would seal as if it were whole, so the append is refused and the operator
+/// repairs or removes the row.
 fn cut_torn_row(path: &std::path::Path, own_write: bool) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     // Anything but a regular file this process can read and write is left to
@@ -392,9 +387,7 @@ fn cut_torn_row(path: &std::path::Path, own_write: bool) -> std::io::Result<()> 
         }
     }
     drop(reader);
-    let cut = own_write
-        || (keep > 0 && len - keep <= MAX_TORN_ROW && foreign_row_is_torn(&mut file, keep, len)?);
-    if cut {
+    if own_write {
         tracing::warn!(
             path = %path.display(),
             bytes = len - keep,
@@ -403,44 +396,20 @@ fn cut_torn_row(path: &std::path::Path, own_write: bool) -> std::io::Result<()> 
         file.set_len(keep)?;
         file.sync_all()?;
     } else if keep < len {
-        // Keep the row; close a quote it left open so the newline ends it.
         let mut tail = vec![0u8; (len - keep) as usize];
         file.seek(SeekFrom::Start(keep))?;
         file.read_exact(&mut tail)?;
-        let open_quote = tail.iter().filter(|b| **b == b'"').count() % 2 == 1;
+        if tail.iter().filter(|b| **b == b'"').count() % 2 == 1 {
+            return Err(std::io::Error::other(
+                "the last row leaves a quoted field open (a torn write, or a stray quote); \
+                 it is not changed, so repair or remove that row and retry",
+            ));
+        }
         file.seek(SeekFrom::End(0))?;
-        file.write_all(if open_quote { b"\"\n" } else { b"\n" })?;
+        file.write_all(b"\n")?;
         file.sync_all()?;
     }
     Ok(())
-}
-
-/// Whether the unterminated row at `keep..len` is a torn write: it leaves a
-/// quote open or has fewer fields than the file's header row.
-fn foreign_row_is_torn(file: &mut std::fs::File, keep: u64, len: u64) -> std::io::Result<bool> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut tail = vec![0u8; (len - keep) as usize];
-    file.seek(SeekFrom::Start(keep))?;
-    file.read_exact(&mut tail)?;
-    if tail.iter().filter(|b| **b == b'"').count() % 2 == 1 {
-        return Ok(true);
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let mut header = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(std::io::BufReader::new(&*file).take(keep));
-    let mut first = csv::StringRecord::new();
-    if !header.read_record(&mut first).unwrap_or(false) {
-        return Ok(false);
-    }
-    let mut row = csv::StringRecord::new();
-    let parsed = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(tail.as_slice())
-        .read_record(&mut row);
-    Ok(!matches!(parsed, Ok(true)) || row.len() < first.len())
 }
 
 fn has_existing_bytes(path: &str) -> Result<bool, FaucetError> {
@@ -690,7 +659,8 @@ fn open_writer(
             let plain = true;
             if (opened_before || config.append) && plain {
                 cut_torn_row(std::path::Path::new(&config.path), opened_before).map_err(|e| {
-                    *opened_file = true;
+                    // The file was not opened: a retry must not treat it as
+                    // one this sink wrote.
                     FaucetError::Sink(format!(
                         "failed to repair CSV file '{}' before appending: {e}",
                         config.path
@@ -894,14 +864,13 @@ mod tests {
         }
         cut_torn_row(&dir.path().join("missing.csv"), true).unwrap();
         cut_torn_row(&dir.path().join("missing.csv"), false).unwrap();
-        // A file an earlier run or another tool left: a complete last row
-        // that only lacks its newline stays; a provably torn one is cut; a
-        // one-line file is never emptied.
-        let foreign: [(&str, &str); 7] = [
+        // A file an earlier run or another tool left: a last row that lacks
+        // only its newline stays, ragged or not; a row leaving a quote open
+        // is refused and the file is not changed.
+        let foreign: [(&str, &str); 6] = [
             ("a,b\n1,2\n3,4", "a,b\n1,2\n3,4\n"),
             ("a,b\n1,2\n3,", "a,b\n1,2\n3,\n"),
-            ("a,b\n1,2\n3", "a,b\n1,2\n"),
-            ("a,b\n1,2\n3,\"x\ny", "a,b\n1,2\n"),
+            ("a,b\n1,2\n3", "a,b\n1,2\n3\n"),
             ("a,b", "a,b\n"),
             ("a,b\n1,2\n", "a,b\n1,2\n"),
             ("a,b\n1,\"q\"", "a,b\n1,\"q\"\n"),
@@ -911,29 +880,43 @@ mod tests {
             cut_torn_row(&p, false).unwrap();
             assert_eq!(std::fs::read_to_string(&p).unwrap(), after, "{before:?}");
         }
-        // A quote left open far above the last row cannot swallow valid rows.
-        let big = format!("a,b\n\"x,1\n{}2,3", "2,3\n".repeat(400_000));
-        std::fs::write(&p, &big).unwrap();
-        cut_torn_row(&p, false).unwrap();
-        assert!(
-            std::fs::read(&p).unwrap().len() >= big.len(),
-            "nothing deleted"
-        );
+        for open in ["a,b\n1,2\n3,\"x\ny", "a,b\n1,x\"y"] {
+            std::fs::write(&p, open).unwrap();
+            assert!(cut_torn_row(&p, false).is_err(), "{open:?}");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), open);
+        }
     }
 
     #[tokio::test]
-    async fn an_append_run_cuts_a_torn_last_row_first() {
+    async fn an_append_run_never_deletes_a_foreign_last_row() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("out.csv");
         std::fs::write(&p, "id,name\n1,a\n2,\"tor").unwrap();
         let mut cfg = CsvSinkConfig::new(p.to_str().unwrap());
         cfg.append = true;
+        // A file this run did not write: a row torn inside a quoted field is
+        // never sealed or deleted; the append is refused and the file kept.
+        let sink = CsvSink::new(cfg.clone());
+        let err = sink
+            .write_batch(&[json!({"id": 3, "name": "c"})])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("quoted field open"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "id,name\n1,a\n2,\"tor"
+        );
+        // A complete last row that lacks its newline is kept and terminated.
+        std::fs::write(&p, "id,name\n1,a\n2,b").unwrap();
         let sink = CsvSink::new(cfg);
         sink.write_batch(&[json!({"id": 3, "name": "c"})])
             .await
             .unwrap();
         sink.flush().await.unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "id,name\n1,a\n3,c\n");
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "id,name\n1,a\n2,b\n3,c\n"
+        );
     }
 
     struct FailAfter(usize);

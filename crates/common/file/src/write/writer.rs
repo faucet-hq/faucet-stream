@@ -21,6 +21,8 @@ pub const COMMIT_MARKER: &str = ".faucet-commit";
 const COMMIT_HEADER: &str = "#faucet-commit ";
 const MANIFEST_HEADER: &str = "#faucet-commit-v1";
 const COMPLETION_RECEIPT: &str = "overwrite-receipt";
+/// Side file `moving-<seq>`: the names a commit started moving into place.
+const MOVING_PREFIX: &str = "moving-";
 /// How long a peer's commit marker is treated as live.
 pub const COMMIT_LEASE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// Files moved or deleted at once when an overwrite run's files are moved
@@ -1486,10 +1488,25 @@ impl FileWriter {
         }
         let names = self.staged_names(None, true).await?;
         let seq = census.next_seq()?;
+        // The names that already exist in the destination: for these an
+        // old file of the same name is indistinguishable from the promoted one
+        // once the staged copy is gone, so recovery needs more than "present".
+        let existing: HashSet<String> = self
+            .existing(Area::Destination)
+            .await?
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        let replaced = names
+            .iter()
+            .filter(|n| existing.contains(*n))
+            .cloned()
+            .collect();
         let marker = CommitMarker {
             seq,
             written: Some(unix_secs()),
             names,
+            replaced: Some(replaced),
         };
         self.cleanup_completed(&census, g).await?;
         verify(g).await?;
@@ -1872,30 +1889,77 @@ impl FileWriter {
                 .map(|(_, n)| n)
                 .collect()
         };
+        // A name that is not staged but is in the destination was moved by a
+        // stopped promotion, unless it is one an old file of the same name
+        // occupied before the commit: then it counts only if this commit
+        // recorded that it started moving it (the `moving-<seq>` side file,
+        // written before each batch), so an old file is never taken for the
+        // new one.
+        let moving_name = format!("{MOVING_PREFIX}{}", marker.seq);
+        let mut moving: HashSet<String> = self
+            .backend
+            .read_side_file(&moving_name)
+            .await?
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let replaced: HashSet<&str> = marker
+            .replaced
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let ambiguous = |name: &String| {
+            marker.replaced.is_some() && replaced.contains(name.as_str()) && !moving.contains(name)
+        };
+        if let Some(name) = marker
+            .names
+            .iter()
+            .find(|n| !staged.contains(*n) && placed.contains(*n) && ambiguous(n))
+        {
+            return Err(overwrite_metadata(&format!(
+                "'{name}' is no longer staged and an older file of that name is in the destination; \
+                 it cannot be shown that the commit moved it"
+            )));
+        }
         verify(g).await?;
-        let staged = &staged;
-        let placed = &placed;
-        let moves = stream::iter(0..marker.names.len())
-            .map(|index| async move {
-                let name = &marker.names[index];
-                if !staged.contains(name) {
-                    return if placed.contains(name) {
-                        Ok(())
+        let (staged, placed) = (&staged, &placed);
+        let mut moves: Vec<Result<(), FaucetError>> = Vec::new();
+        for batch in marker.names.chunks(SWAP_CONCURRENCY) {
+            let to_move: Vec<&String> = batch.iter().filter(|n| staged.contains(*n)).collect();
+            if !to_move.is_empty() && marker.replaced.is_some() {
+                moving.extend(to_move.iter().map(|n| (*n).clone()));
+                let mut text: Vec<&str> = moving.iter().map(String::as_str).collect();
+                text.sort_unstable();
+                verify(g).await?;
+                fenced(
+                    g,
+                    self.backend.write_side_file(&moving_name, &text.join("\n")),
+                )
+                .await?;
+            }
+            let done = stream::iter(0..batch.len())
+                .map(|index| async move {
+                    let name = &batch[index];
+                    if !staged.contains(name) {
+                        return if placed.contains(name) {
+                            Ok(())
+                        } else {
+                            Err(overwrite_metadata(
+                                "a staged file is in neither the swap area nor the destination",
+                            ))
+                        };
+                    }
+                    if own {
+                        fenced(g, self.backend.promote(name)).await
                     } else {
-                        Err(overwrite_metadata(
-                            "a staged file is in neither the swap area nor the destination",
-                        ))
-                    };
-                }
-                if own {
-                    fenced(g, self.backend.promote(name)).await
-                } else {
-                    fenced(g, self.backend.promote_from_swap_run(run, name)).await
-                }
-            })
-            .buffer_unordered(SWAP_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
+                        fenced(g, self.backend.promote_from_swap_run(run, name)).await
+                    }
+                })
+                .buffer_unordered(SWAP_CONCURRENCY)
+                .collect::<Vec<_>>()
+                .await;
+            moves.extend(done);
+        }
         moves.into_iter().collect::<Result<Vec<()>, _>>()?;
         verify(g).await?;
         fenced(g, self.delete_all(Area::Destination, stale)).await?;
@@ -1908,7 +1972,10 @@ impl FileWriter {
             template: self.template.name.clone(),
             names: marker.names.clone(),
         };
-        self.record_completion(&receipt, g).await
+        self.record_completion(&receipt, g).await?;
+        // Best effort: it only matters while this commit is unfinished.
+        let _ = fenced(g, self.backend.delete_side_file(&moving_name)).await;
+        Ok(())
     }
 
     async fn record_completion(
@@ -1998,6 +2065,9 @@ struct CommitMarker {
     written: Option<u64>,
     /// The files the commit moves into place.
     names: Vec<String>,
+    /// The subset that already existed in the destination when the marker was
+    /// written; `None` for a marker an earlier release wrote.
+    replaced: Option<Vec<String>>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -2009,6 +2079,8 @@ struct CommitManifest {
     written: u64,
     count: usize,
     names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced: Option<Vec<String>>,
 }
 
 struct PendingCommit {
@@ -2133,6 +2205,7 @@ impl CommitMarker {
                 seq: manifest.seq,
                 written: Some(manifest.written),
                 names: manifest.names,
+                replaced: manifest.replaced,
             });
         }
         let (seq, written, body) = if let Some(header) = first.strip_prefix(COMMIT_HEADER) {
@@ -2160,6 +2233,7 @@ impl CommitMarker {
             seq,
             written,
             names,
+            replaced: None,
         })
     }
 
@@ -2171,6 +2245,7 @@ impl CommitMarker {
             written: self.written.unwrap_or(0),
             count: self.names.len(),
             names: self.names.clone(),
+            replaced: self.replaced.clone(),
         };
         let body = serde_json::to_string(&manifest)
             .map_err(|_| overwrite_metadata("could not encode commit marker"))?;

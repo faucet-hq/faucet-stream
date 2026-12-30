@@ -127,11 +127,19 @@ pub fn encode(
         }
     }
     let mut w = quick_xml::Writer::new(Vec::new());
-    w.write_event(Event::Start(BytesStart::new(root_element)))
+    // A prefixed name needs its prefix bound to a namespace to be
+    // namespace-well-formed; the record element reuses the root's binding.
+    let root_prefix = root_element.split_once(':').map(|(p, _)| p);
+    w.write_event(Event::Start(element_start(root_element)))
         .map_err(err)?;
     for (index, r) in records.iter().enumerate() {
-        w.write_event(Event::Start(BytesStart::new(record_element)))
-            .map_err(err)?;
+        let mut record = BytesStart::new(record_element);
+        if let Some((prefix, _)) = record_element.split_once(':')
+            && Some(prefix) != root_prefix
+        {
+            record = element_start(record_element);
+        }
+        w.write_event(Event::Start(record)).map_err(err)?;
         write_value(&mut w, r, record_element, index + 1)?;
         w.write_event(Event::End(BytesEnd::new(record_element)))
             .map_err(err)?;
@@ -196,6 +204,20 @@ fn write_value(
 
 fn is_xml_char(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
+}
+
+/// An element start for `name`, declaring its prefix (`m:rows` gets
+/// `xmlns:m="urn:faucet-stream:m"`) so the output is namespace-well-formed;
+/// [`decode`] reads elements back by local name, so the URN never matters.
+fn element_start(name: &str) -> BytesStart<'static> {
+    let mut start = BytesStart::new(name.to_owned());
+    if let Some((prefix, _)) = name.split_once(':') {
+        start.push_attribute((
+            format!("xmlns:{prefix}").as_str(),
+            format!("urn:faucet-stream:{prefix}").as_str(),
+        ));
+    }
+    start
 }
 
 /// A legal element name for the root or record element: an XML name, or one
@@ -479,9 +501,24 @@ fn parse(
                     if depth == 1 && selector.is_some() {
                         root_matches = selector == Some(name.as_str());
                         // Attributes alone (`<rows count="0"/>`) are an empty
-                        // export, not data the selector failed to find.
+                        // export, not data the selector failed to find, unless
+                        // an attribute carries the record element's own name
+                        // (the records were written as attributes): then it is
+                        // data the decoder does not read, and is refused. Any
+                        // attribute-only root is logged, since an error reply
+                        // (`<Error code="17"/>`) has the same shape.
+                        let attributes_name_the_record = selector.is_some_and(|record| {
+                            obj.keys().any(|k| k.strip_prefix('@') == Some(record))
+                        });
+                        if !root_has_children && obj.keys().any(|k| k.starts_with('@')) {
+                            tracing::warn!(
+                                "xml: the document element has attributes and no children; \
+                                 reading it as an empty export"
+                            );
+                        }
                         root_nonempty = Some(
                             root_has_children
+                                || attributes_name_the_record
                                 || !text.trim_matches([' ', '\t', '\r', '\n']).is_empty(),
                         );
                     } else {
@@ -744,6 +781,7 @@ mod tests {
             "<rows><summary>empty export</summary></rows>",
             "<rows><summary/><totals/></rows>",
             "<rows>text</rows>",
+            "<rows row='x'/>",
             "<rows>&#160;</rows>",
         ] {
             let err = decode(xml.as_bytes(), "row").expect_err("missing descendant");
@@ -935,7 +973,7 @@ mod tests {
         let bytes = encode(&[json!({"id": 1})], "m:rows", "m:row").unwrap();
         assert_eq!(
             String::from_utf8(bytes.clone()).unwrap(),
-            "<m:rows><m:row><id>1</id></m:row></m:rows>"
+            "<m:rows xmlns:m=\"urn:faucet-stream:m\"><m:row><id>1</id></m:row></m:rows>"
         );
         assert_eq!(decode(&bytes, "row").unwrap(), [json!({"id": "1"})]);
         for bad in ["a:b:c", ":a", "a:", "1a", "a b", ""] {

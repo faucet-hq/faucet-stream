@@ -1068,6 +1068,36 @@ async fn a_staged_file_lost_from_both_places_is_an_error() {
 }
 
 #[tokio::test]
+async fn an_older_file_of_the_same_name_is_not_taken_for_a_moved_one() {
+    let mem = Arc::new(Mem::default());
+    for n in [1, 2] {
+        mem.objects.lock().unwrap().insert(
+            format!("pre/d/part-0000{n}.jsonl"),
+            b"{\"old\":1}\n".to_vec(),
+        );
+    }
+    partial_commit(&mem).await;
+    // The staged copy vanished (an operator cleaned it) and nothing records
+    // that this commit started moving it.
+    let staged = mem
+        .keys()
+        .into_iter()
+        .find(|k| k.ends_with("/part-00002.jsonl") && k.contains(".faucet-overwrite-"))
+        .unwrap();
+    mem.objects.lock().unwrap().remove(&staged);
+    mem.objects
+        .lock()
+        .unwrap()
+        .retain(|k, _| !k.contains("/moving-"));
+    let err = overwrite_remote(&mem).begin_overwrite().await.unwrap_err();
+    assert!(
+        matches!(&err, FaucetError::Sink(e) if e.contains("cannot be shown")),
+        "{err}"
+    );
+    assert_eq!(mem.text("pre/d/part-00002.jsonl"), "{\"old\":1}\n");
+}
+
+#[tokio::test]
 async fn a_marker_a_newer_commit_superseded_is_dropped_not_validated() {
     let mem = Arc::new(Mem::default());
     partial_commit(&mem).await;
@@ -2659,6 +2689,7 @@ fn overwrite_metadata_decodes_only_supported_complete_records() {
         seq: 42,
         written: Some(7),
         names: vec!["line\nbreak".into(), "tab\tname".into()],
+        replaced: Some(vec!["tab\tname".into()]),
     };
     let text = m.render(Some("67000000abcdef"), "part-{part}").unwrap();
     assert_eq!(
@@ -3003,6 +3034,7 @@ async fn overwrite_recovery_accepts_explicit_empty_and_escaped_names() {
         seq: 12,
         written: Some(0),
         names: vec![name.into()],
+        replaced: None,
     };
     let manifest = marker.render(None, name).unwrap();
     std::fs::write(area.join(COMMIT_MARKER), &manifest).unwrap();

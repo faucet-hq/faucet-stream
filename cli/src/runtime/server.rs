@@ -526,7 +526,7 @@ pub async fn reload(
             .delivering(rec.pipeline_name_suffix.as_deref(), rec.feed.is_some()),
     )
     .await?;
-    check_dynamic_rows(&loaded, rec.dynamic_rows_digest.as_deref())?;
+    check_dynamic_rows(state, &loaded, rec.dynamic_rows_digest.as_deref()).await?;
     Ok(loaded)
 }
 
@@ -548,20 +548,44 @@ pub(crate) fn dynamic_rows_digest(loaded: &LoadedSubmission) -> Result<Option<St
     Ok(Some(format!("{:x}", Sha256::digest(material))))
 }
 
-fn check_dynamic_rows(loaded: &LoadedSubmission, admitted: Option<&str>) -> Result<(), ServeError> {
-    // A run admitted without a digest was enqueued by a replica from before
-    // the digest existed (a rolling upgrade): there is nothing to compare
-    // with. A current replica records a digest whenever the config has
-    // generated rows, so this cannot hide a config that changed since admission.
-    let Some(admitted) = admitted else {
-        return Ok(());
-    };
+async fn check_dynamic_rows(
+    state: &ServerState,
+    loaded: &LoadedSubmission,
+    admitted: Option<&str>,
+) -> Result<(), ServeError> {
     let current = dynamic_rows_digest(loaded)?;
-    if current.as_deref() == Some(admitted) {
+    // A run recorded without a digest was enqueued by a replica from before the
+    // digest existed. That is only possible while such a replica can still be
+    // running: once every live member records digests, a missing one is
+    // refused rather than trusted.
+    let tolerate_missing = admitted.is_none()
+        && current.is_some()
+        && !members_have(state, crate::serve::history::CAP_DYNAMIC_ROWS_PIN)
+            .await
+            .map_err(ServeError::from)?;
+    if tolerate_missing {
+        tracing::warn!(
+            "running a stored run that has no generated-row digest (a replica without the digest is still a member)"
+        );
+    }
+    dynamic_rows_verdict(current.as_deref(), admitted, tolerate_missing)
+}
+
+fn dynamic_rows_verdict(
+    current: Option<&str>,
+    admitted: Option<&str>,
+    tolerate_missing: bool,
+) -> Result<(), ServeError> {
+    if admitted.is_none() && (current.is_none() || tolerate_missing) {
+        return Ok(());
+    }
+    if current == admitted {
         return Ok(());
     }
     Err(ServeError::Unprocessable {
-        message: "generated row selection differs from the admitted run; submit a new run".into(),
+        message: "generated row selection differs from the admitted run or was admitted without \
+                  one; submit a new run"
+            .into(),
         details: None,
     })
 }
@@ -2459,14 +2483,23 @@ matrix:
             policy_pin: None,
         };
         let digest = dynamic_rows_digest(&loaded).unwrap().unwrap();
+        let verdict = |loaded: &LoadedSubmission, admitted: Option<&str>, tolerate: bool| {
+            dynamic_rows_verdict(
+                dynamic_rows_digest(loaded).unwrap().as_deref(),
+                admitted,
+                tolerate,
+            )
+        };
         loaded.nodes.reverse();
-        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_ok());
-        // A run a pre-digest replica enqueued has nothing to compare with.
-        assert!(check_dynamic_rows(&loaded, None).is_ok());
+        assert!(verdict(&loaded, Some(&digest), false).is_ok());
+        // A run with no digest is refused once every member records one, and
+        // tolerated only while a replica from before the digest may be running.
+        assert!(verdict(&loaded, None, false).is_err());
+        assert!(verdict(&loaded, None, true).is_ok());
         loaded.nodes[0].id = "new-dataset".into();
-        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_err());
+        assert!(verdict(&loaded, Some(&digest), false).is_err());
         loaded.nodes.pop();
-        assert!(check_dynamic_rows(&loaded, Some(&digest)).is_err());
+        assert!(verdict(&loaded, Some(&digest), true).is_err());
     }
 
     #[tokio::test]

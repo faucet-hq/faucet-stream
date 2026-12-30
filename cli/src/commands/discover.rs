@@ -246,7 +246,8 @@ pub(crate) fn unique_row_ids(datasets: &[DatasetDescriptor]) -> CliResult<Vec<St
                 let mut material = d.name.clone();
                 if duplicate {
                     material.push('\0');
-                    material.push_str(&d.config_patch.to_string());
+                    // Canonical, so the id never depends on key order.
+                    material.push_str(&faucet_core::util::canonical_json(&d.config_patch));
                 }
                 format!("{base}-{:08x}", fnv1a(&material) as u32)
             };
@@ -295,6 +296,12 @@ pub(crate) fn legacy_row_ids(datasets: &[DatasetDescriptor]) -> CliResult<Vec<Ve
                 d.sink_patch,
             ]));
             out.push(format!("{base}-{:016x}", fnv1a(&material)));
+            // The id this build gave datasets listed under one identical name
+            // before the patch was hashed in canonical form.
+            if name_count[d.name.as_str()] > 1 {
+                let material = format!("{}\0{}", d.name, d.config_patch);
+                out.push(format!("{base}-{:08x}", fnv1a(&material) as u32));
+            }
             out.retain(|id| id != now && !current_set.contains(id.as_str()));
             out.dedup();
             out
@@ -926,6 +933,14 @@ mod tests {
         assert_ne!(together[0], together[1]);
         // Fully identical entries cannot be told apart: refused, not renumbered.
         assert!(unique_row_ids(&[first.clone(), first]).is_err());
+        // The patch is hashed canonically: key order never changes an id.
+        let other = ds("t", "table", json!({"z": 0}));
+        let ab: Value = serde_json::from_str(r#"{"a":1,"b":2}"#).unwrap();
+        let ba: Value = serde_json::from_str(r#"{"b":2,"a":1}"#).unwrap();
+        assert_eq!(
+            unique_row_ids(&[ds("t", "table", ab), other.clone()]).unwrap(),
+            unique_row_ids(&[ds("t", "table", ba), other]).unwrap()
+        );
     }
 
     // ── schema summary ────────────────────────────────────────────────────────

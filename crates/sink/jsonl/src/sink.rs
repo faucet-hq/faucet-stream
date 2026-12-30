@@ -434,8 +434,10 @@ async fn repair_foreign_tail(path: &std::path::Path) -> std::io::Result<()> {
             .or((window == len).then_some(before));
         tail.len() as u64 <= MAX_TORN_RECORD
             && serde_json::from_slice::<serde::de::IgnoredAny>(tail).is_err()
+            // JSON Lines records are objects: a file of bare numbers or
+            // strings is not shown to be one of ours by a valid value.
             && previous
-                .is_some_and(|line| serde_json::from_slice::<serde::de::IgnoredAny>(line).is_ok())
+                .is_some_and(|line| serde_json::from_slice::<Value>(line).is_ok_and(|v| v.is_object()))
     });
     if provably_torn {
         trim_partial_line(path).await
@@ -777,6 +779,7 @@ mod tests {
             ("a,b\n1,\"x", "a,b\n1,\"x\n"),
             ("{\"id\":1}\n{\"id\":2,\"na", "{\"id\":1}\n"),
             ("{\"id\":1}\n", "{\"id\":1}\n"),
+            ("1\n2\nabc", "1\n2\nabc\n"),
         ] {
             let p = dir.path().join("foreign.jsonl");
             std::fs::write(&p, before).unwrap();
