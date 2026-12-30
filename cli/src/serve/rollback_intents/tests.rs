@@ -304,3 +304,30 @@ async fn a_clustered_server_finishes_an_interrupted_rollback_from_the_stored_con
     pool.close().await;
     assert_eq!(left, 0, "the undone rows stay undone");
 }
+
+#[tokio::test]
+async fn an_unreachable_history_refuses_a_new_rollback_with_a_503() {
+    let history = std::sync::Arc::new(crate::serve::test_support::Flaky {
+        inner: std::sync::Arc::new(crate::serve::history::memory::MemoryHistory::new(
+            std::time::Duration::from_secs(60),
+        )),
+        down: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        writes_down: Default::default(),
+    });
+    let state = crate::serve::state::ServerState::new(
+        &crate::serve::test_support::test_config(),
+        None,
+        tokio_util::sync::CancellationToken::new(),
+        history,
+        crate::serve::logs::LogHub::new(),
+        None,
+        #[cfg(feature = "triggers")]
+        crate::serve::triggers::health::TriggersHandle::empty(),
+    );
+    let err = record(&state, &intent("a")).await.unwrap_err();
+    let ServeError::Unavailable(message) = &err else {
+        panic!("{err:?}");
+    };
+    assert!(message.starts_with("rollback intents: "), "{message}");
+    assert!(open_ids(&state).await.is_empty());
+}
