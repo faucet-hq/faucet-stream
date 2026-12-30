@@ -193,3 +193,74 @@ async fn an_unauthenticated_graphql_error_refreshes_the_shared_token() {
     let err = unshared.fetch_all().await.unwrap_err().to_string();
     assert!(err.contains("Invalid token"), "{err}");
 }
+
+#[derive(Debug)]
+struct HungProvider;
+
+#[async_trait::async_trait]
+impl AuthProvider for HungProvider {
+    async fn credential(&self) -> Result<Credential, FaucetError> {
+        std::future::pending().await
+    }
+    async fn invalidate(&self, _stale: &Credential) -> Result<Credential, FaucetError> {
+        std::future::pending().await
+    }
+    fn provider_name(&self) -> &'static str {
+        "hung"
+    }
+}
+
+/// A provider that never answers is ended by the run's deadline (R512).
+#[tokio::test]
+async fn a_hung_provider_credential_is_bounded_by_the_call_deadline() {
+    use faucet_core::Source;
+    let stream = GraphqlStream::new(
+        GraphqlStreamConfig::new("http://127.0.0.1:1/graphql", "query { items { id } }")
+            .records_path("$.data.items[*]"),
+    )
+    .with_auth_provider(Arc::new(HungProvider));
+    stream.set_call_context(
+        faucet_core::CallContext::new()
+            .with_deadline(tokio::time::Instant::now() + std::time::Duration::from_millis(100)),
+    );
+    let err = stream.fetch_all().await.unwrap_err();
+    assert!(matches!(err, FaucetError::Timeout { .. }), "{err:?}");
+}
+
+/// A provider whose `invalidate` hangs after a 401 is bounded too (R512).
+#[derive(Debug)]
+struct HangOnInvalidate;
+
+#[async_trait::async_trait]
+impl AuthProvider for HangOnInvalidate {
+    async fn credential(&self) -> Result<Credential, FaucetError> {
+        Ok(Credential::Bearer("old".into()))
+    }
+    async fn invalidate(&self, _stale: &Credential) -> Result<Credential, FaucetError> {
+        std::future::pending().await
+    }
+    fn provider_name(&self) -> &'static str {
+        "hang-on-invalidate"
+    }
+}
+
+#[tokio::test]
+async fn a_hung_invalidate_is_bounded() {
+    use faucet_core::Source;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let stream = GraphqlStream::new(
+        GraphqlStreamConfig::new(server.uri(), "query { items { id } }")
+            .records_path("$.data.items[*]"),
+    )
+    .with_auth_provider(Arc::new(HangOnInvalidate));
+    stream.set_call_context(
+        faucet_core::CallContext::new()
+            .with_deadline(tokio::time::Instant::now() + std::time::Duration::from_millis(300)),
+    );
+    let err = stream.fetch_all().await.unwrap_err();
+    assert!(matches!(err, FaucetError::Timeout { .. }), "{err:?}");
+}

@@ -49,6 +49,8 @@ fn offset_config(
         page_size,
         stop_when_short,
         substitute_in_query: false,
+        rows_path: None,
+        allow_repeated_pages: false,
     })
 }
 
@@ -67,6 +69,8 @@ fn substitute_config(server: &MockServer, page_size: usize) -> GraphqlStreamConf
         page_size,
         stop_when_short: true,
         substitute_in_query: true,
+        rows_path: None,
+        allow_repeated_pages: false,
     })
 }
 
@@ -296,9 +300,10 @@ async fn a_clamped_page_size_is_read_in_full_and_advances_by_rows_received() {
 }
 
 /// A server that ignores the offset returns the same page forever; the
-/// identical-page guard ends the walk.
+/// identical-page guard fails the run instead of ending it green with rows
+/// possibly unread (R90).
 #[tokio::test(flavor = "multi_thread")]
-async fn an_offset_ignoring_server_stops_on_the_repeated_page() {
+async fn an_offset_ignoring_server_fails_on_the_repeated_page() {
     let server = MockServer::start().await;
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
@@ -309,18 +314,19 @@ async fn an_offset_ignoring_server_stops_on_the_repeated_page() {
         })
         .mount(&server)
         .await;
-    let records = GraphqlStream::new(offset_config(&server, 2, false))
+    let err = GraphqlStream::new(offset_config(&server, 2, false))
         .fetch_all()
         .await
-        .unwrap();
-    assert_eq!(records.len(), 2);
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("same records at offset 2"), "{err}");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 
 /// The guard compares records, so per-response `extensions` (query cost,
 /// request ids) cannot defeat it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_repeated_page_with_changing_extensions_still_stops() {
+async fn a_repeated_page_with_changing_extensions_still_fails() {
     let server = MockServer::start().await;
     let hits = Arc::new(AtomicUsize::new(0));
     let h = hits.clone();
@@ -333,11 +339,12 @@ async fn a_repeated_page_with_changing_extensions_still_stops() {
         })
         .mount(&server)
         .await;
-    let records = GraphqlStream::new(offset_config(&server, 2, false))
+    let err = GraphqlStream::new(offset_config(&server, 2, false))
         .fetch_all()
         .await
-        .unwrap();
-    assert_eq!(records.len(), 2);
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("same records at offset 2"), "{err}");
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
 
@@ -362,4 +369,283 @@ async fn an_offset_server_alternating_pages_fails() {
         .to_string();
     assert!(err.contains("went round a loop"), "{err}");
     assert_eq!(hits.load(Ordering::SeqCst), 3);
+}
+
+/// Two pages followed by an identical adjacent page and then a distinct page:
+/// the repeat fails the run by default (R90) and yields nothing from the
+/// repeated page.
+#[tokio::test(flavor = "multi_thread")]
+async fn identical_adjacent_pages_followed_by_a_distinct_page_error_by_default() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|req: &Request| {
+            let page = match request_offset(req).unwrap() {
+                0 | 2 => make_page(0, 2),
+                _ => make_page(4, 1),
+            };
+            ResponseTemplate::new(200).set_body_json(page)
+        })
+        .mount(&server)
+        .await;
+    let source = GraphqlStream::new(offset_config(&server, 2, false));
+    let ctx: HashMap<String, Value> = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 2);
+    let first = pages.next().await.unwrap().unwrap();
+    assert_eq!(first.records.len(), 2);
+    let err = pages.next().await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("Rows may be unread"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identical_adjacent_pages_with_allow_repeated_pages_reads_all_rows() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|req: &Request| {
+            let page = match request_offset(req).unwrap() {
+                0 | 2 => make_page(0, 2),
+                4 => make_page(4, 1),
+                _ => make_page(0, 0),
+            };
+            ResponseTemplate::new(200).set_body_json(page)
+        })
+        .mount(&server)
+        .await;
+    let mut config = offset_config(&server, 2, true).max_pages(10);
+    if let Some(faucet_source_graphql::config::GraphqlPaginationSpec::Offset(off)) =
+        &mut config.pagination
+    {
+        off.allow_repeated_pages = true;
+    }
+    let records = GraphqlStream::new(config).fetch_all().await.unwrap();
+    assert_eq!(records.len(), 5, "the repeated page is kept");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_ignoring_offset_errors_not_green() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(make_page(0, 3)))
+        .mount(&server)
+        .await;
+    let err = GraphqlStream::new(offset_config(&server, 3, false))
+        .fetch_all()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, faucet_core::FaucetError::Source(_)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_run_never_emits_a_bookmark_after_the_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(make_page(0, 2)))
+        .mount(&server)
+        .await;
+    let mut config = offset_config(&server, 2, false);
+    config.replication_method = faucet_core::ReplicationMethod::Incremental;
+    config.replication_key = Some("id".into());
+    let source = GraphqlStream::new(config);
+    let ctx: HashMap<String, Value> = HashMap::new();
+    let mut pages = source.stream_pages(&ctx, 2);
+    let mut bookmarks = 0;
+    let mut failed = false;
+    while let Some(page) = pages.next().await {
+        match page {
+            Ok(p) => bookmarks += usize::from(p.bookmark.is_some()),
+            Err(_) => failed = true,
+        }
+    }
+    assert!(failed);
+    assert_eq!(bookmarks, 0);
+}
+
+/// `rows_path` counts the upstream page, so a `records_path` that drops rows
+/// does not shrink the offset advance (R508).
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_path_advances_the_offset_by_the_upstream_count() {
+    let server = MockServer::start().await;
+    let offsets = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let seen = offsets.clone();
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            let offset = request_offset(req).unwrap();
+            seen.lock().unwrap().push(offset);
+            // Pages of 4 upstream rows, only the even ids carry `keep`.
+            let n = if offset < 8 { 4 } else { 0 };
+            let rows: Vec<Value> = (offset..offset + n)
+                .map(|i| json!({ "id": i, "keep": i % 2 == 0 }))
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({ "data": { "orders": rows } }))
+        })
+        .mount(&server)
+        .await;
+    let mut config = GraphqlStreamConfig::new(
+        server.uri(),
+        "query($q_offset: Int) { orders(offset: $q_offset) { id } }",
+    )
+    .records_path("$.data.orders[*]")
+    .offset_pagination(GraphqlOffsetPagination {
+        r#type: OffsetPaginationKind::Offset,
+        offset_variable: "q_offset".into(),
+        page_size: 4,
+        stop_when_short: false,
+        substitute_in_query: false,
+        rows_path: Some("$.data.orders".into()),
+        allow_repeated_pages: false,
+    });
+    config.records_path = Some("$.data.orders[?(@.keep == true)]".into());
+    let records = GraphqlStream::new(config).fetch_all().await.unwrap();
+    assert_eq!(records.len(), 4, "only the kept rows are emitted");
+    assert_eq!(*offsets.lock().unwrap(), vec![0, 4, 8]);
+}
+
+/// An all-filtered page does not stop pagination when `rows_path` sees the
+/// upstream rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_filtered_page_does_not_stop_pagination_with_rows_path() {
+    let server = MockServer::start().await;
+    let offsets = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let seen = offsets.clone();
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            let offset = request_offset(req).unwrap();
+            seen.lock().unwrap().push(offset);
+            let rows: Vec<Value> = if offset < 4 {
+                (offset..offset + 2)
+                    .map(|i| json!({ "id": i, "node": null }))
+                    .collect()
+            } else if offset == 4 {
+                vec![json!({ "id": 4, "node": { "v": 1 } })]
+            } else {
+                Vec::new()
+            };
+            ResponseTemplate::new(200).set_body_json(json!({ "data": { "orders": rows } }))
+        })
+        .mount(&server)
+        .await;
+    let config = GraphqlStreamConfig::new(
+        server.uri(),
+        "query($q_offset: Int) { orders(offset: $q_offset) { id } }",
+    )
+    .records_path("$.data.orders[*].node")
+    .offset_pagination(GraphqlOffsetPagination {
+        r#type: OffsetPaginationKind::Offset,
+        offset_variable: "q_offset".into(),
+        page_size: 2,
+        stop_when_short: false,
+        substitute_in_query: false,
+        rows_path: Some("$.data.orders".into()),
+        allow_repeated_pages: false,
+    });
+    let records = GraphqlStream::new(config).fetch_all().await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(*offsets.lock().unwrap(), vec![0, 2, 4, 5]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn filter_slice_and_union_records_paths_without_rows_path_are_refused_at_load() {
+    for path in [
+        "$.data.orders[?(@.x)]",
+        "$.data.orders[:10]",
+        "$.data.orders[0,1]",
+        "$.data.orders['a','b']",
+    ] {
+        let mut config = GraphqlStreamConfig::new("http://localhost/graphql", "{ x }")
+            .records_path(path)
+            .offset_pagination(GraphqlOffsetPagination {
+                r#type: OffsetPaginationKind::Offset,
+                offset_variable: "o".into(),
+                page_size: 2,
+                stop_when_short: false,
+                substitute_in_query: false,
+                rows_path: None,
+                allow_repeated_pages: false,
+            });
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("rows_path"), "{path}: {err}");
+        if let Some(faucet_source_graphql::config::GraphqlPaginationSpec::Offset(off)) =
+            &mut config.pagination
+        {
+            off.rows_path = Some("$.data.orders".into());
+        }
+        config.validate().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recursive_descent_wildcard_and_edges_node_records_paths_still_load() {
+    for path in [
+        "$..nodes",
+        "$.data.items[*]",
+        "$.data.users.edges[*].node",
+        "$.data['a:b'].items",
+        "$.data['a,b'].items",
+    ] {
+        GraphqlStreamConfig::new("http://localhost/graphql", "{ x }")
+            .records_path(path)
+            .offset_pagination(GraphqlOffsetPagination {
+                r#type: OffsetPaginationKind::Offset,
+                offset_variable: "o".into(),
+                page_size: 2,
+                stop_when_short: false,
+                substitute_in_query: false,
+                rows_path: None,
+                allow_repeated_pages: false,
+            })
+            .validate()
+            .unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+}
+
+#[test]
+fn allow_repeated_pages_requires_max_pages() {
+    let config = GraphqlStreamConfig::new("http://localhost/graphql", "{ x }").offset_pagination(
+        GraphqlOffsetPagination {
+            r#type: OffsetPaginationKind::Offset,
+            offset_variable: "o".into(),
+            page_size: 2,
+            stop_when_short: false,
+            substitute_in_query: false,
+            rows_path: None,
+            allow_repeated_pages: true,
+        },
+    );
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("max_pages")
+    );
+}
+
+/// A page whose records path extracts nothing while the response holds rows
+/// elsewhere logs one warning and ends paging (R508 runtime guard).
+#[tokio::test(flavor = "multi_thread")]
+async fn lossy_extraction_stops_with_a_warning_when_rows_path_is_unset() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": { "orders": [ { "id": 1, "node": null } ] } })),
+        )
+        .mount(&server)
+        .await;
+    let config =
+        GraphqlStreamConfig::new(server.uri(), "query($o: Int) { orders(offset: $o) { id } }")
+            .records_path("$.data.orders[*].node")
+            .offset_pagination(GraphqlOffsetPagination {
+                r#type: OffsetPaginationKind::Offset,
+                offset_variable: "o".into(),
+                page_size: 1,
+                stop_when_short: false,
+                substitute_in_query: false,
+                rows_path: None,
+                allow_repeated_pages: false,
+            });
+    let records = GraphqlStream::new(config).fetch_all().await.unwrap();
+    assert!(records.is_empty());
 }

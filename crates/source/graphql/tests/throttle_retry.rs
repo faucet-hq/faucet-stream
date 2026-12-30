@@ -233,3 +233,40 @@ fn an_unsafe_success_rule_is_rejected_at_load() {
     let err = c.validate().unwrap_err().to_string();
     assert!(err.contains("graphql: `retry_on_response[0]`"), "{err}");
 }
+
+/// The matcher path decodes strictly from the bytes, like the plain path: an
+/// invalid UTF-8 success body is an error, not a replacement character (R511).
+#[tokio::test]
+async fn matcher_path_rejects_invalid_utf8_like_the_plain_path() {
+    let server = MockServer::start().await;
+    let mut body = br#"{"data":{"orders":{"nodes":[{"id":"a"#.to_vec();
+    body.push(0xFF);
+    body.extend_from_slice(br#""}]}}}"#);
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body.clone(), "application/json"))
+        .mount(&server)
+        .await;
+    let (s, _) = stream(
+        &server,
+        vec![cost_throttle_rule("$.errors[*].extensions.code")],
+    );
+    let err = s.fetch_all().await.unwrap_err();
+    assert!(matches!(err, faucet_core::FaucetError::Json(_)), "{err:?}");
+    // The plain path (no rules) agrees.
+    let plain = GraphqlStream::new(
+        GraphqlStreamConfig::new(server.uri(), QUERY).records_path("$.data.orders.nodes[*]"),
+    );
+    assert!(plain.fetch_all().await.is_err());
+}
+
+#[tokio::test]
+async fn matcher_path_still_retries_a_throttled_response() {
+    let (server, calls) = serve(1, throttled(false)).await;
+    let (s, _) = stream(
+        &server,
+        vec![cost_throttle_rule("$.errors[*].extensions.code")],
+    );
+    let records = s.fetch_all().await.unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

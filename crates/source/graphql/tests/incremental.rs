@@ -285,3 +285,42 @@ async fn a_cursor_cycle_on_a_full_read_fails() {
         .expect("a cursor loop fails the run");
     assert!(err.to_string().contains("went round a loop"), "{err}");
 }
+
+/// The buffered incremental API returns the bookmark the page stream computed
+/// (R510).
+#[tokio::test]
+async fn buffered_incremental_returns_the_stream_bookmark() {
+    let server = MockServer::start().await;
+    let api = Api::default();
+    *api.rows.lock().unwrap() = rows(3);
+    Mock::given(method("POST"))
+        .respond_with(api.clone())
+        .mount(&server)
+        .await;
+    let source = GraphqlStream::new(config(&server));
+    let (records, bookmark) = source.fetch_all_incremental().await.unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(bookmark, Some(json!("2026-01-03T00:00:00Z")));
+}
+
+/// A truncated incremental pass that cannot keep its bookmark refuses in
+/// buffered mode exactly as it does streamed (R510).
+#[tokio::test]
+async fn buffered_truncated_pass_refuses_the_bookmark() {
+    let server = MockServer::start().await;
+    let api = Api::default();
+    *api.rows.lock().unwrap() = rows(5);
+    Mock::given(method("POST"))
+        .respond_with(api.clone())
+        .mount(&server)
+        .await;
+    let mut cfg = config(&server);
+    cfg.replication_bind = None;
+    cfg.max_pages = Some(1);
+    let source = GraphqlStream::new(cfg);
+    let err = source.fetch_all_incremental().await.unwrap_err();
+    assert!(
+        err.to_string().contains("bookmark"),
+        "a truncated pass must not keep a bookmark: {err}"
+    );
+}

@@ -590,3 +590,60 @@ async fn stream_pages_keep_over_precise_numbers_exact() {
         json!({"amount": "12345678901234567890.12", "big": "18446744073709551616", "small": 1.5})
     );
 }
+
+/// A numeric cursor goes back as a JSON number, not a string (R509).
+#[tokio::test(flavor = "multi_thread")]
+async fn numeric_cursor_is_sent_back_as_a_json_number() {
+    let server = MockServer::start().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let s = seen.clone();
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            let after = request_variables(req)
+                .get("after")
+                .cloned()
+                .unwrap_or(Value::Null);
+            s.lock().unwrap().push(after.clone());
+            let mut page = make_page(0, 1, None);
+            if after.is_null() {
+                page["data"]["users"]["pageInfo"] = json!({ "hasNextPage": true, "endCursor": 42 });
+            }
+            ResponseTemplate::new(200).set_body_json(page)
+        })
+        .mount(&server)
+        .await;
+    let records = GraphqlStream::new(relay_config(&server, 1))
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(*seen.lock().unwrap(), vec![Value::Null, json!(42)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn string_cursor_stays_a_string() {
+    let server = MockServer::start().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let s = seen.clone();
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            let after = request_variables(req)
+                .get("after")
+                .cloned()
+                .unwrap_or(Value::Null);
+            s.lock().unwrap().push(after.clone());
+            let mut page = make_page(0, 1, None);
+            if after.is_null() {
+                page["data"]["users"]["pageInfo"] =
+                    json!({ "hasNextPage": true, "endCursor": "42" });
+            }
+            ResponseTemplate::new(200).set_body_json(page)
+        })
+        .mount(&server)
+        .await;
+    GraphqlStream::new(relay_config(&server, 1))
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![Value::Null, json!("42")]);
+}
