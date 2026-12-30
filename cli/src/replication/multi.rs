@@ -59,11 +59,12 @@ struct Shared {
 }
 
 impl Shared {
+    fn plan_opt(&self, table: &str) -> Option<TablePlan> {
+        self.plans.lock().ok().and_then(|p| p.get(table).cloned())
+    }
+
     fn plan(&self, table: &str) -> CliResult<TablePlan> {
-        self.plans
-            .lock()
-            .ok()
-            .and_then(|p| p.get(table).cloned())
+        self.plan_opt(table)
             .ok_or_else(|| CliError::Internal(format!("mirror: no plan for table '{table}'")))
     }
 
@@ -494,7 +495,13 @@ async fn snapshot_table(
     cancel: CancellationToken,
 ) -> CliResult<bool> {
     let Prepared { shards, epoch } = prepared;
-    let plan = shared.plan(&table)?;
+    // A discovery that ran after the snapshot was prepared may have refused
+    // the table and pruned its plan: it already decided the table's fate
+    // (paused, with the reason), so the snapshot is skipped, not failed.
+    let Some(plan) = shared.plan_opt(&table) else {
+        tracing::info!(pipeline = %shared.opts.pipeline_name, table = %table, "mirror: table left the plan while its snapshot was prepared; skipping it");
+        return Ok(false);
+    };
     let cdc_node = shared.table_node(&plan)?;
     let snap = shared.snapshot_node(&plan, &cdc_node, epoch);
     tracing::info!(pipeline = %shared.opts.pipeline_name, table = %table, shards = shards.len(), "mirror: snapshotting table");
@@ -1806,6 +1813,58 @@ replication:
             .unwrap();
         assert_eq!(diff, DiscoveryDiff::default());
         assert_eq!(shared.state.lock().await.tables, before);
+    }
+
+    /// C-L6: a snapshot whose table a discovery removed from the plan cache is
+    /// skipped quietly instead of failing.
+    #[tokio::test]
+    async fn a_snapshot_for_a_pruned_plan_is_skipped_not_failed() {
+        let shared = shared_over(Arc::new(MemoryStateStore::new()));
+        let prepared = Prepared {
+            shards: Vec::new(),
+            epoch: 1,
+        };
+        let out = snapshot_table(shared, "gone".into(), prepared, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!out);
+    }
+
+    /// C-M2: a cycle that ends Ok for a table discovery paused meanwhile does
+    /// not clear the pause reason.
+    #[tokio::test]
+    async fn apply_cycle_keeps_the_reason_of_a_table_paused_during_the_cycle() {
+        let shared = shared_over(Arc::new(MemoryStateStore::new()));
+        {
+            let mut state = shared.state.lock().await;
+            multi_state::reconcile_discovery(
+                &mut state,
+                &[("a".to_string(), plan_of("a"))].into(),
+                true,
+                Utc::now(),
+            );
+            state.tables.get_mut("a").unwrap().phase = TablePhase::Active;
+            multi_state::reconcile_discovery(
+                &mut state,
+                &[("a".to_string(), Resolution::Refused("lost its key".into()))].into(),
+                true,
+                Utc::now(),
+            );
+        }
+        let mut d = driver_over(shared.clone());
+        let result = CycleResult {
+            tables: [("a".to_string(), Ok(()))].into(),
+            confirmed: ["a".to_string()].into(),
+            ..CycleResult::default()
+        };
+        let _ = d.apply_cycle(&result).await;
+        let state = shared.state.lock().await;
+        assert_eq!(state.tables["a"].phase, TablePhase::Paused);
+        assert_eq!(
+            state.tables["a"].last_error.as_deref(),
+            Some("lost its key")
+        );
+        assert_eq!(state.tables["a"].last_applied_at, None);
     }
 
     /// R220: the plan cache holds only what the latest discovery accepted, and

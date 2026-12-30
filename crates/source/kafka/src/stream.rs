@@ -980,6 +980,12 @@ impl Source for KafkaSource {
                     Err(e)?;
                 }
 
+                // The rebalance callback runs while `recv()` waits: an error it
+                // recorded (a failed start-offset lookup) must surface before a
+                // page carrying a record read from the wrong start leaves the
+                // source with a bookmark.
+                self.check_callback_error()?;
+
                 // Yield a full page as soon as the buffer hits `page_chunk`.
                 // Bookmark = cumulative snapshot of pending_offsets after this
                 // page's last message. Snapshot before flushing the buffer so
@@ -1011,6 +1017,7 @@ impl Source for KafkaSource {
             // Flush the trailing buffer (may be empty if the run terminated
             // exactly on a page boundary). When non-empty, emit one final
             // page carrying the cumulative bookmark.
+            self.check_callback_error()?;
             if !buffer.is_empty() {
                 let bookmark = self.build_bookmark(&pending_offsets).await?;
                 self.note_emitted(bookmark.as_ref());
@@ -1459,6 +1466,19 @@ mod tests {
         KafkaSource::new(config)
             .await
             .expect("offline construction")
+    }
+
+    /// The start-lookup failure recorded by the rebalance callback surfaces
+    /// from the check the page loop now runs before every yield, exactly once.
+    #[tokio::test]
+    async fn a_recorded_callback_error_is_returned_once_by_the_pre_yield_check() {
+        let source = offline_source().await;
+        source.check_callback_error().expect("nothing recorded");
+        *source.context.callback_error.lock().unwrap() =
+            Some(FaucetError::Source("start lookup failed".into()));
+        let err = source.check_callback_error().unwrap_err();
+        assert!(err.to_string().contains("start lookup failed"), "{err}");
+        source.check_callback_error().expect("drained");
     }
 
     #[tokio::test]

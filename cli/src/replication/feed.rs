@@ -480,7 +480,7 @@ pub async fn run_demux(
             };
             if covered {
                 if st.tx.is_some() {
-                    st.offered = page.bookmark.clone();
+                    note_offered(&mut st.offered, page.bookmark.as_ref());
                 }
                 continue;
             }
@@ -505,7 +505,7 @@ pub async fn run_demux(
             let due = page.bookmark.is_some() && st.last_sent_at.elapsed() >= IDLE_FLUSH;
             if records.is_empty() && !due {
                 if st.tx.is_some() {
-                    st.offered = page.bookmark.clone();
+                    note_offered(&mut st.offered, page.bookmark.as_ref());
                 }
                 continue;
             }
@@ -635,13 +635,22 @@ async fn send(
         st.last_sent = bookmark.clone();
         st.last_sent_at = Instant::now();
     }
-    st.offered = bookmark.clone();
+    note_offered(&mut st.offered, bookmark.as_ref());
     if let Ok(mut g) = live.lock() {
         let entry = g.entry(st.table.clone()).or_default();
         entry.changes += records;
         if bookmark.is_some() {
             entry.last_offered_at = Some(Utc::now());
         }
+    }
+}
+
+/// Record the last bookmark a table was offered: a page without a bookmark
+/// keeps the previous one, so the final flush still sees the table as offered
+/// up to the last bookmark.
+fn note_offered(offered: &mut Option<Value>, bookmark: Option<&Value>) {
+    if let Some(b) = bookmark {
+        *offered = Some(b.clone());
     }
 }
 
@@ -688,6 +697,16 @@ async fn offer<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bookmark_less_page_keeps_the_last_offered_bookmark() {
+        let mut offered = None;
+        note_offered(&mut offered, Some(&serde_json::json!("B1")));
+        note_offered(&mut offered, None);
+        assert_eq!(offered, Some(serde_json::json!("B1")));
+        note_offered(&mut offered, Some(&serde_json::json!("B2")));
+        assert_eq!(offered, Some(serde_json::json!("B2")));
+    }
+
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};

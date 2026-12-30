@@ -553,6 +553,15 @@ pub enum FailureAction {
     Paused,
 }
 
+/// Whether a failure is still meaningful in `phase`: not once discovery has
+/// paused, dropped or refused the table.
+fn counts_cycle_outcome_failure(phase: TablePhase) -> bool {
+    !matches!(
+        phase,
+        TablePhase::Paused | TablePhase::Dropped | TablePhase::Refused
+    )
+}
+
 /// Record a failure of `name`; pause it once it has failed `max_failures`
 /// consecutive times.
 pub fn record_failure(
@@ -565,6 +574,10 @@ pub fn record_failure(
     let Some(t) = state.tables.get_mut(name) else {
         return FailureAction::Retry;
     };
+    // A table a discovery already paused, dropped or refused keeps its reason.
+    if !counts_cycle_outcome_failure(t.phase) {
+        return FailureAction::Retry;
+    }
     t.consecutive_failures += 1;
     t.last_error = Some(crate::pipeline_state::outcome::scrub_error(
         &crate::secrets::registry::redact_message(error),
@@ -592,8 +605,14 @@ pub fn mark_resnapshot(state: &mut MirrorState, name: &str, reason: &str, now: D
 /// not mark the table as having applied a position: only a page the table's
 /// pipeline confirmed does ([`confirm_tables`]), so a quiet or stalled table is
 /// never shown as current (R176).
+///
+/// Only an `Active` table is touched: a table that discovery paused (R220) or
+/// sent back to snapshot for a destination change (R170) while its cycle was
+/// open keeps the reason discovery recorded.
 pub fn record_success(state: &mut MirrorState, name: &str, now: DateTime<Utc>) {
-    if let Some(t) = state.tables.get_mut(name) {
+    if let Some(t) = state.tables.get_mut(name)
+        && t.phase == TablePhase::Active
+    {
         t.consecutive_failures = 0;
         t.last_error = None;
         state.updated_at = now;
@@ -605,7 +624,9 @@ pub fn record_success(state: &mut MirrorState, name: &str, now: DateTime<Utc>) {
 /// of stalls ends. A source that reported no bookmark confirms nothing.
 pub fn confirm_tables(state: &mut MirrorState, names: &BTreeSet<String>, now: DateTime<Utc>) {
     for name in names {
-        if let Some(t) = state.tables.get_mut(name) {
+        if let Some(t) = state.tables.get_mut(name)
+            && t.phase == TablePhase::Active
+        {
             t.last_applied_at = Some(now);
             t.stalls = 0;
             state.updated_at = now;
@@ -725,6 +746,47 @@ pub fn lagging(
 
 #[cfg(test)]
 mod tests {
+    /// C-M2: a table discovery paused or re-snapshotted while its cycle was
+    /// open keeps its reason; a late success/confirm/failure changes nothing.
+    #[test]
+    fn late_cycle_outcomes_do_not_touch_a_paused_or_reset_table() {
+        let mut s = MirrorState::new(t0());
+        reconcile_discovery(&mut s, &resolved(&[("a", plan("a"))]), true, t0());
+        s.tables.get_mut("a").unwrap().phase = TablePhase::Active;
+        reconcile_discovery(
+            &mut s,
+            &resolved(&[("a", Resolution::Refused("lost its key".into()))]),
+            true,
+            t0(),
+        );
+        let later = t0() + chrono::Duration::seconds(60);
+        record_success(&mut s, "a", later);
+        confirm_tables(&mut s, &BTreeSet::from(["a".to_string()]), later);
+        assert_eq!(
+            record_failure(&mut s, "a", "boom", 1, later),
+            FailureAction::Retry
+        );
+        let t = &s.tables["a"];
+        assert_eq!(t.phase, TablePhase::Paused);
+        assert_eq!(t.last_error.as_deref(), Some("lost its key"));
+        assert_eq!(t.last_applied_at, None);
+        assert_eq!(t.consecutive_failures, 0);
+
+        // A destination-change reset (Pending) is protected the same way.
+        let mut s = MirrorState::new(t0());
+        reconcile_discovery(&mut s, &resolved(&[("b", plan("b"))]), true, t0());
+        mark_resnapshot(&mut s, "b", "destination changed; snapshotted again", t0());
+        record_success(&mut s, "b", later);
+        confirm_tables(&mut s, &BTreeSet::from(["b".to_string()]), later);
+        let t = &s.tables["b"];
+        assert_eq!(t.phase, TablePhase::Pending);
+        assert_eq!(
+            t.last_error.as_deref(),
+            Some("destination changed; snapshotted again")
+        );
+        assert_eq!(t.last_applied_at, None);
+    }
+
     use super::*;
     use serde_json::json;
 

@@ -448,7 +448,7 @@ lineage-kafka = ["lineage", "faucet-lineage/transport-kafka"]
 # lifecycle / health events out to Slack / PagerDuty / a signed webhook.
 # CLI-only; not in `default`, included in `full`. `dep:reqwest` for delivery,
 # `dep:hmac` + `dep:sha2` for the optional webhook HMAC-SHA256 signature.
-notify = ["dep:reqwest", "dep:hmac", "dep:sha2"]
+notify = ["dep:reqwest", "dep:hmac"]
 
 # Enables the `faucet init --interactive` prompt UI (`dialoguer`-driven Select
 # prompts for source / sink kind). Off by default so minimal builds don't pull
@@ -511,7 +511,7 @@ otel = [
 
 # Built-in cron scheduler (`faucet schedule` + the `schedule:` config block).
 # Pulls a cron parser + IANA timezone db; opt out of it for slim builds.
-schedule = ["dep:croner", "dep:sha2"]
+schedule = ["dep:croner"]
 
 # HTTP control plane (`faucet serve`). Pulls axum + an in-process run registry.
 # Enables `observability` (serve renders /metrics on its own port). Gates the
@@ -523,7 +523,7 @@ schedule = ["dep:croner", "dep:sha2"]
 # it in; the feature-isolation CI matrix builds `serve` alone.
 # `sqlx/sqlite`: the run history is a SQLite file by default (#1049), so every
 # server build can persist it.
-serve = ["observability", "faucet-core/signature", "tokio/net", "tokio/time", "tokio/io-util", "dep:axum", "dep:tower-http", "dep:subtle", "dep:dashmap", "dep:sha2", "dep:async-stream", "dep:reqwest", "dep:sqlx", "sqlx/sqlite"]
+serve = ["observability", "faucet-core/signature", "tokio/net", "tokio/time", "tokio/io-util", "dep:axum", "dep:tower-http", "dep:subtle", "dep:dashmap", "dep:async-stream", "dep:reqwest", "dep:sqlx", "sqlx/sqlite"]
 serve-history-postgres = ["serve", "dep:sqlx", "sqlx/postgres", "faucet-common-feed?/postgres"]
 # Kept for builds that name it: `serve` now includes the SQLite history.
 serve-history-sqlite = ["serve"]
@@ -730,7 +730,7 @@ subtle = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
 # faucet serve idempotency-key hashing (Phase 2+; `serve`) + notify webhook
 # HMAC signing (#280; `notify`).
-sha2 = { workspace = true, optional = true }
+sha2 = { workspace = true }
 # notify webhook HMAC-SHA256 signature (#280); only compiled with `notify`.
 hmac = { workspace = true, optional = true }
 # faucet serve SSE log streaming (Phase 4); only compiled with `serve`.

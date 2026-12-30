@@ -149,6 +149,39 @@ fn a_mismatched_slot_on_a_durable_resume_follows_the_policy() {
 }
 
 #[test]
+fn a_missing_temporary_slot_is_not_refused_at_connect_time() {
+    use crate::config::OnSlotMismatch::{Fail, Warn};
+    use crate::config::SlotType::{Permanent, Temporary};
+    // Temporary: the fresh slot's position decides later, never the absence.
+    assert_eq!(missing_slot_policy(Some(Fail), Temporary), None);
+    assert_eq!(
+        slot_resume_verdict(missing_slot_policy(Some(Fail), Temporary), None, Some(5)),
+        SlotVerdict::Proceed
+    );
+    // Permanent keeps the configured policy.
+    assert_eq!(missing_slot_policy(Some(Fail), Permanent), Some(Fail));
+    assert_eq!(missing_slot_policy(Some(Warn), Permanent), Some(Warn));
+    // A bookmark behind the new slot is still refused by the advance check;
+    // at or past it there is no gap.
+    assert!(matches!(
+        slot_resume_verdict(Some(Fail), Some(0x20), Some(0x10)),
+        SlotVerdict::Refuse(_)
+    ));
+    assert_eq!(
+        slot_resume_verdict(Some(Fail), Some(0x10), Some(0x20)),
+        SlotVerdict::Proceed
+    );
+}
+
+#[test]
+fn the_mismatch_text_names_the_temporary_slot_remedy() {
+    let text = slot_mismatch_error("my_slot", "is at 0/20, ahead of the bookmark 0/10");
+    assert!(text.contains("slot_type: temporary"), "{text}");
+    assert!(text.contains("slot_type: permanent"), "{text}");
+    assert!(text.contains("on_slot_mismatch: warn"), "{text}");
+}
+
+#[test]
 fn the_mismatch_text_names_the_slot_and_both_remedies() {
     let text = slot_mismatch_error("my_slot", "does not exist");
     assert!(text.contains("'my_slot' does not exist"), "{text}");

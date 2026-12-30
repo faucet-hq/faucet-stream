@@ -381,7 +381,7 @@ pub async fn ensure_slot_resuming(
         return Ok(());
     }
 
-    match slot_resume_verdict(resume, None, None) {
+    match slot_resume_verdict(missing_slot_policy(resume, slot_type), None, None) {
         SlotVerdict::Refuse(why) => {
             return Err(FaucetError::Source(slot_mismatch_error(slot_name, &why)));
         }
@@ -683,6 +683,21 @@ enum SlotVerdict {
     Refuse(String),
 }
 
+/// The policy applied when the slot is missing at connect time. A temporary
+/// slot is always created fresh at the current WAL position, so it is never
+/// refused here: `advance_slot_resuming` then compares the bookmark with the
+/// new slot's position and refuses only when the resume really would skip
+/// changes (bookmark behind the new slot). A bookmark at or past it has no gap.
+fn missing_slot_policy(
+    resume: Option<crate::config::OnSlotMismatch>,
+    slot_type: crate::config::SlotType,
+) -> Option<crate::config::OnSlotMismatch> {
+    match slot_type {
+        crate::config::SlotType::Temporary => None,
+        crate::config::SlotType::Permanent => resume,
+    }
+}
+
 /// The policy for a slot that does not match a durable bookmark. `resume` is
 /// `Some(policy)` only for a run resuming from a durable bookmark; `slot` is
 /// the slot's `confirmed_flush_lsn` (`None` when the slot is missing) and
@@ -718,7 +733,10 @@ fn slot_mismatch_error(slot_name: &str, why: &str) -> String {
         "the replication slot '{slot_name}' {why}; changes between them cannot be replayed \
          from this slot. If the slot was dropped or replaced, re-snapshot the destination. If \
          you restored the state store from a backup while the destination and slot are intact, \
-         set `on_slot_mismatch: warn` to continue from the slot"
+         set `on_slot_mismatch: warn` to continue from the slot. A `slot_type: temporary` slot \
+         is dropped when each run ends and recreated at the current position, so it cannot \
+         resume an older bookmark: use `slot_type: permanent`, or `on_slot_mismatch: warn` to \
+         accept the gap"
     )
 }
 

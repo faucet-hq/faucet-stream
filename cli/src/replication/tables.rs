@@ -67,16 +67,14 @@ fn canonical_json(value: &Value, out: &mut String) {
     }
 }
 
-/// FNV-1a over 128 bits, as 32 hex digits: a stable fingerprint, not a secret.
+/// SHA-256 as 64 hex digits: a one-way digest, so the stored identity never
+/// exposes values (a per-table sink patch may carry credentials).
 fn fingerprint(bytes: &[u8]) -> String {
-    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
-    let mut hash = OFFSET;
-    for b in bytes {
-        hash ^= u128::from(*b);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    format!("{hash:032x}")
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Everything needed to mirror one table.
@@ -485,6 +483,17 @@ impl Router {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_destination_digest_is_sha256() {
+        // SHA-256 of the canonical JSON `{"a":1}`.
+        let id = DestinationId::of("k", &json!({"a": 1}));
+        assert_eq!(id.keys.len(), 64);
+        assert_eq!(
+            id.keys,
+            "015abd7f5cc57a2dd94b7590f04ad8084273905ee33ec5cebeae62276a97f862"
+        );
+    }
+
     use super::*;
     use crate::replication::spec::NewTables;
 

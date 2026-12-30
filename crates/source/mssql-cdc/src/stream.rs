@@ -58,9 +58,10 @@ pub struct MssqlCdcSource {
     /// [`Source::lag`] measures from (#733).
     emitted: Mutex<Option<Bookmarks>>,
     /// The column shape of each capture instance's change function, learned
-    /// once per process by a zero-row probe (R100). A capture instance's
-    /// columns are immutable: re-enabling CDC creates a new instance name.
-    projections: Mutex<HashMap<String, Projection>>,
+    /// once per process by a zero-row probe (R100). Keyed on the instance name
+    /// and its `start_lsn`, so an instance dropped and re-created under the
+    /// same name is probed again.
+    projections: Mutex<ProjectionCache>,
     /// Backend-call context (#880): the run's deadline, cancel token and
     /// round-trip recorder; `statement_timeout_secs` bounds each statement.
     calls: faucet_core::CallSlot,
@@ -119,7 +120,7 @@ impl MssqlCdcSource {
             tables,
             pending_bookmark: Mutex::new(None),
             emitted: Mutex::new(None),
-            projections: Mutex::new(HashMap::new()),
+            projections: Mutex::new(ProjectionCache::default()),
             calls,
         })
     }
@@ -501,9 +502,9 @@ impl MssqlCdcSource {
             .projections
             .lock()
             .expect("projections mutex poisoned")
-            .get(&q.ci)
+            .get(&q.ci, q.start)
         {
-            return Ok(known.clone());
+            return Ok(known);
         }
         let sql = changes_probe_sql(&q.ci);
         let (from_hex, to_hex) = (q.from.to_hex(), q.to.to_hex());
@@ -548,7 +549,7 @@ impl MssqlCdcSource {
         self.projections
             .lock()
             .expect("projections mutex poisoned")
-            .insert(q.ci.clone(), projection.clone());
+            .insert(&q.ci, q.start, projection.clone());
         Ok(projection)
     }
 
@@ -853,6 +854,9 @@ struct ChangeQuery {
     table: String,
     from: Lsn,
     to: Lsn,
+    /// `cdc.change_tables.start_lsn` of the instance: changes when the
+    /// instance is dropped and re-created under the same name.
+    start: Option<Lsn>,
 }
 
 /// One decoded change row.
@@ -972,6 +976,7 @@ fn plan_instance(
                 table,
                 from,
                 to,
+                start: bounds.start,
             }))
         }
     }
@@ -1147,6 +1152,24 @@ fn changes_sql_with(
     Ok(changes_statement(capture_instance, &list, ""))
 }
 
+/// Projections per `(capture instance, start LSN)`: a re-created instance has
+/// a new start LSN and so never reuses a stale column list.
+#[derive(Default)]
+struct ProjectionCache(HashMap<String, (Option<Lsn>, Projection)>);
+
+impl ProjectionCache {
+    fn get(&self, ci: &str, start: Option<Lsn>) -> Option<Projection> {
+        match self.0.get(ci) {
+            Some((s, p)) if *s == start => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    fn insert(&mut self, ci: &str, start: Option<Lsn>, projection: Projection) {
+        self.0.insert(ci.to_string(), (start, projection));
+    }
+}
+
 /// The column shape of a capture instance's change function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Projection {
@@ -1282,6 +1305,7 @@ mod tests {
             table: ci.into(),
             from: lsn("00000000000000000001"),
             to: lsn("00000000000000000100"),
+            start: None,
         }
     }
 
@@ -1574,6 +1598,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recreated_capture_instance_is_probed_again() {
+        let mut cache = ProjectionCache::default();
+        let (a, b) = (
+            Some(lsn("00000000000000000001")),
+            Some(lsn("00000000000000000009")),
+        );
+        cache.insert("dbo_a", a, Projection::Plain);
+        assert_eq!(cache.get("dbo_a", a), Some(Projection::Plain));
+        // Same name, new start LSN: the cached shape is not reused.
+        assert_eq!(cache.get("dbo_a", b), None);
+        cache.insert("dbo_a", b, Projection::Money(vec![("m".into(), true)]));
+        assert_eq!(
+            cache.get("dbo_a", b),
+            Some(Projection::Money(vec![("m".into(), true)]))
+        );
+        assert_eq!(cache.get("dbo_a", a), None);
+    }
+
+    #[test]
     fn marks_never_pass_an_instance_s_own_upper_bound() {
         let short = ChangeQuery {
             to: lsn("00000000000000000050"),
@@ -1662,6 +1705,7 @@ mod tests {
             table: ci.into(),
             from: Lsn::from_hex("00000000000000000001").unwrap(),
             to: Lsn::from_hex("00000000000000000100").unwrap(),
+            start: None,
         };
         let mut marks = Bookmarks::new();
         let ahead = Lsn::from_hex("00000000000000000090").unwrap();

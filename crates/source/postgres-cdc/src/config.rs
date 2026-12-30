@@ -234,6 +234,11 @@ pub struct PostgresCdcSourceConfig {
     ///   the state store from a backup while the destination and the slot
     ///   are intact.
     ///
+    /// A `slot_type: temporary` slot is recreated at the current position on
+    /// every run, so under `fail` a resume is accepted only when the bookmark
+    /// is at or past that position and refused when it is behind (changes
+    /// would be skipped); use `slot_type: permanent` for resumable runs.
+    ///
     /// Does not apply to a run with no bookmark (a first run, or `start_lsn`
     /// override), nor to `faucet mirror`'s position capture, which creates the
     /// slot.
