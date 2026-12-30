@@ -48,6 +48,25 @@ fn resolve_rel(dir: &Path, rel: &str) -> PathBuf {
     }
 }
 
+/// `path` with `.` and `a/..` steps folded away, without touching the
+/// filesystem (the file may not exist).
+fn lexically_normal(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Every file the composition of `entry` can read: the entry itself, each
 /// `extends:` target and each `!include` fragment, transitively (R199). A
 /// fragment resolves against the directory of the file that references it;
@@ -67,7 +86,10 @@ pub fn dependencies(entry: &Path) -> Vec<PathBuf> {
             for rel in file_references(file) {
                 let target = resolve_rel(dir, &rel);
                 if seen.insert(cycle_key(&target)) {
-                    out.push(target.clone());
+                    // Listed without `..` steps so a path compares equal to
+                    // the same file named another way, though it may not
+                    // exist yet. Traversal keeps the path as written.
+                    out.push(lexically_normal(&target));
                     next.push(target);
                 }
             }
