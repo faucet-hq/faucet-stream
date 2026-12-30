@@ -1919,3 +1919,91 @@ async fn postgres_catalog_timeline_is_atomic_and_first_observations_serialise() 
     assert_eq!(detail.dataset.schema_versions, 2);
     assert_eq!(detail.schema_timeline.len(), 2);
 }
+
+/// #1168 R232 / R231: sixteen writers on four instances observe one edge at
+/// once. The edge is read, merged and written under the sink dataset's row
+/// lock, so every observation counts, two pipelines each keep a writer entry,
+/// and the public view never carries a writer's column lineage while the full
+/// read does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_concurrent_catalog_records_do_not_lose_edge_counts_or_writers() {
+    use faucet_cli::serve::history::catalog::{CatalogUpdate, DatasetObservation, DatasetRole};
+    let Some((_pg, url)) = postgres().await else {
+        return;
+    };
+    let mut instances = Vec::new();
+    for i in 0..4 {
+        instances.push(std::sync::Arc::new(
+            PostgresHistory::connect(
+                &url,
+                Duration::from_secs(3600),
+                Duration::from_secs(60),
+                format!("edge-{i}"),
+            )
+            .await
+            .expect("connect postgres history"),
+        ));
+    }
+    let p = format!("edge-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let obs = |uri: String, role| DatasetObservation {
+        uri,
+        kind: "csv".into(),
+        role,
+        schema: None,
+        records: 1,
+    };
+    let src = format!("csv://{p}/src");
+    let dst = format!("csv://{p}/dst");
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..16usize {
+        let h = instances[i % 4].clone();
+        let pipeline = if i % 2 == 0 {
+            format!("{p}-pa")
+        } else {
+            format!("{p}-pb")
+        };
+        let update = CatalogUpdate {
+            run_id: format!("{p}-r{i}"),
+            pipeline,
+            row: "default".into(),
+            recorded_at: Utc::now(),
+            sources: vec![obs(src.clone(), DatasetRole::Source)],
+            sink: obs(dst.clone(), DatasetRole::Sink),
+            column_lineage: Some(serde_json::json!({"fields": {"x": ["x"]}})),
+        };
+        tasks.spawn(async move { h.catalog_record(&update).await.unwrap() });
+    }
+    while let Some(r) = tasks.join_next().await {
+        r.unwrap();
+    }
+    let h = &instances[0];
+    let edges: Vec<_> = h
+        .catalog_lineage(None, 5)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.src_uri == src)
+        .collect();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].runs, 16, "no concurrent increment is lost");
+    let runs_of = |name: String| {
+        edges[0]
+            .writers
+            .iter()
+            .find(|w| w.pipeline == name)
+            .unwrap()
+            .runs
+    };
+    assert_eq!(
+        (runs_of(format!("{p}-pa")), runs_of(format!("{p}-pb"))),
+        (8, 8)
+    );
+    let public = serde_json::to_value(&edges[0]).unwrap();
+    assert!(
+        public["writers"][0].get("column_lineage").is_none(),
+        "{public}"
+    );
+    let full = h.catalog_lineage_full(None, 5).await.unwrap();
+    let full_edge = full.edges.iter().find(|e| e.src_uri == src).unwrap();
+    assert!(full_edge.writers.iter().all(|w| w.column_lineage.is_some()));
+}

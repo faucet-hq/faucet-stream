@@ -304,6 +304,69 @@ mod tests {
         assert!(err.to_string().contains("catalog.url"), "{err}");
     }
 
+    fn fallback_handle() -> (
+        std::sync::Arc<crate::serve::history::fallback::FallbackHistory>,
+        CatalogHandle,
+    ) {
+        use crate::serve::history::fallback::FallbackHistory;
+        use crate::serve::history::memory::MemoryHistory;
+        let fb = std::sync::Arc::new(FallbackHistory::healthy(
+            Box::new(MemoryHistory::new(Duration::from_secs(60))),
+            Duration::from_secs(60),
+            "sqlite",
+        ));
+        let handle = CatalogHandle {
+            store: fb.clone(),
+            run_id: None,
+            sample_records: 1,
+            annotations: Vec::new(),
+            tenant: None,
+        };
+        (fb, handle)
+    }
+
+    /// A read that ends on a healthy store passes through; one during which the
+    /// store tripped to its fallback is refused whatever it returned, so a
+    /// half-persistent half-fallback answer is never shown (R193).
+    #[tokio::test]
+    async fn read_consistently_refuses_a_store_that_tripped_mid_read() {
+        let (fb, handle) = fallback_handle();
+        let ok = read_consistently(&handle, async { Ok(7) }).await.unwrap();
+        assert_eq!(ok, 7);
+        let err = read_consistently(&handle, async {
+            fb.mark_unreachable();
+            Ok(7)
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CliError::HistoryUnavailable(_)), "{err}");
+        assert!(err.to_string().contains("unreachable"), "{err}");
+        // Already degraded when the read starts: refused too, even though the
+        // generation did not move during it.
+        let err = read_consistently(&handle, async { Ok(7) })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliError::HistoryUnavailable(_)), "{err}");
+        // The read's own error still surfaces on a healthy store.
+        let (_fb2, healthy) = fallback_handle();
+        let err = read_consistently::<u8>(&healthy, async { Err(CliError::Config("boom".into())) })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("boom"));
+    }
+
+    #[test]
+    fn ensure_readable_names_the_redacted_store() {
+        let (fb, handle) = fallback_handle();
+        ensure_readable(handle.store.as_ref(), Some("sqlite:./a.db")).unwrap();
+        fb.mark_unreachable();
+        let err = ensure_readable(handle.store.as_ref(), Some("postgres://u:hunter2-pw@h/db"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unreachable"), "{err}");
+        assert!(!err.contains("hunter2-pw"), "{err}");
+    }
+
     #[test]
     fn parse_url_recognises_all_three_schemes() {
         assert!(matches!(

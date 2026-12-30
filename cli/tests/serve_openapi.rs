@@ -297,3 +297,30 @@ fn list_runs_documents_every_query_parameter() {
     .collect();
     assert_eq!(params, expected);
 }
+
+/// #1168 R231: the public lineage edge documents `writers` without a per-writer
+/// column-lineage facet (only impact analysis reads those, through the full
+/// read), while the edge's own most-recent-writer facet stays documented.
+#[test]
+fn the_public_lineage_edge_never_documents_a_writer_facet() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/openapi.yaml");
+    let doc: faucet_cli::yaml::Value =
+        faucet_cli::yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let edge = &doc["components"]["schemas"]["CatalogLineageEdge"];
+    let top = edge["properties"].as_mapping().expect("edge properties");
+    assert!(
+        top.contains_key("column_lineage"),
+        "the latest writer's facet stays"
+    );
+    let writer = edge["properties"]["writers"]["items"]["properties"]
+        .as_mapping()
+        .expect("writer properties");
+    assert!(
+        !writer.contains_key("column_lineage") && !writer.contains_key("facet_oversize"),
+        "a writer's facet must not be part of the public schema: {writer:?}"
+    );
+    let description = edge["properties"]["writers"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("never"), "{description}");
+}

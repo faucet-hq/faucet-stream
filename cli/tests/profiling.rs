@@ -570,3 +570,47 @@ async fn reset_then_late_writer_does_not_restore_old_baseline() {
     let ids: Vec<&str> = history.runs.iter().map(|r| r.run_id.as_str()).collect();
     assert_eq!(ids, vec!["new"], "the old baseline stays gone");
 }
+
+/// R167: runs that finish together (real tasks, two store instances over one
+/// directory) each fold into the baseline through compare-and-put; none is lost
+/// to a last-writer-wins overwrite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_runs_all_land_in_the_baseline() {
+    use faucet_core::{FileStateStore, Profiler, ProfilingSpec};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let stores: Vec<Arc<dyn StateStore>> = vec![
+        Arc::new(FileStateStore::new(dir.path())),
+        Arc::new(FileStateStore::new(dir.path())),
+    ];
+    let spec = Arc::new(ProfilingSpec::default());
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..6 {
+        let store = stores[i % 2].clone();
+        let spec = spec.clone();
+        tasks.spawn(async move {
+            let mut p = Profiler::new(ProfilingSpec::default());
+            p.observe_page(&[serde_json::json!({"a": i})]);
+            faucet_cli::profiling::evaluate_post_run(
+                &spec,
+                Some(&store),
+                "p::r",
+                "p",
+                "r",
+                &format!("run-{i}"),
+                p.finish(),
+                chrono::Utc::now(),
+            )
+            .await
+            .persisted
+        });
+    }
+    while let Some(persisted) = tasks.join_next().await {
+        assert!(persisted.unwrap(), "every writer wins within its retries");
+    }
+    let key = profiling_state_key("p::r");
+    let history = ProfileHistory::from_value(stores[0].get(&key).await.unwrap().unwrap());
+    let mut ids: Vec<String> = history.runs.iter().map(|r| r.run_id.clone()).collect();
+    ids.sort();
+    assert_eq!(ids, (0..6).map(|i| format!("run-{i}")).collect::<Vec<_>>());
+}

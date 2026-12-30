@@ -64,6 +64,37 @@ async fn readers_refuse_an_unreachable_catalog_store() {
     assert_refused("plan --diff", run(&["plan", c, "--diff"]).await);
 }
 
+/// The readers the first test does not reach: `catalog show` and `annotate`
+/// (an annotate would otherwise write to the memory fallback and report
+/// success), `plan --impact` (an empty answer reads as "no impact"), and both
+/// connect sites of `cleanup` (an empty ledger cleans nothing and says so).
+#[tokio::test(flavor = "multi_thread")]
+async fn more_readers_refuse_an_unreachable_catalog_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let c = cfg.to_str().unwrap();
+    assert_refused(
+        "catalog show",
+        run(&["catalog", "show", "abc123", "--config", c]).await,
+    );
+    assert_refused(
+        "catalog annotate",
+        run(&[
+            "catalog", "annotate", "abc123", "--config", c, "--owner", "team-a",
+        ])
+        .await,
+    );
+    assert_refused("plan --impact", run(&["plan", c, "--impact"]).await);
+    assert_refused(
+        "cleanup (config ledger)",
+        run(&["cleanup", "--config", c, "--no-env-file"]).await,
+    );
+    assert_refused(
+        "cleanup (--store)",
+        run(&["cleanup", "--store", UNREACHABLE, "--no-env-file"]).await,
+    );
+}
+
 /// `state set` fails closed: the unreadable history cannot say no run is in
 /// flight, and `--force` does not bypass it; the explicit flag does (R3-1).
 #[tokio::test(flavor = "multi_thread")]
