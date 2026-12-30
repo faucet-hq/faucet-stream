@@ -715,7 +715,7 @@
       "type": "object",
       "properties": {
         "transactional_id_prefix": {
-          "description": "Namespace prefix for the producer's auto-derived `transactional.id`.\nThe id is `\"{prefix}.{sanitized_scope}\"`; defaults to `\"faucet\"`. Set it\nto isolate transactional ids across clusters or environments that share\na pipeline scope namespace.",
+          "description": "Namespace prefix for the producer's auto-derived `transactional.id`.\nThe id is `\"{prefix}.{escaped_scope}\"` (every byte of the scope outside\n`[A-Za-z0-9_-]` is written `~HH`, so distinct scopes never share an id);\ndefaults to `\"faucet\"`. Set it to isolate transactional ids across\nclusters or environments that share a pipeline scope namespace. Must not\ncontain control characters.",
           "type": [
             "string",
             "null"
@@ -741,9 +741,34 @@
         "migrate_unprefixed_token": {
           "description": "With a `transactional_id_prefix`, resume from the bare-scope token an\nunprefixed sink wrote until this sink commits its own (default `false`).\nTurn it on only for the one deployment that is adding a prefix to an\nexisting pipeline; another environment's token would skip its pages.",
           "type": "boolean"
+        },
+        "fence_legacy_transactional_id": {
+          "description": "On the first start of this process after upgrading, fence a producer\nstill using the previous `transactional.id` spelling so it cannot commit\nor hold the side-topic's stable offset (default `true`). The fence needs\n`Write` on the previous id; when that is denied or the coordinator does\nnot answer, a warning is logged and the run continues. Set `false` when\nthe principal may use only the new id. Old-release instances sharing the\nprefix should be stopped first.",
+          "type": "boolean",
+          "default": true
+        },
+        "legacy_token_adoption": {
+          "description": "What to do about a watermark an earlier release wrote under an older\nspelling of the record key. `auto` (default) reads those spellings and\nadopts one that is exactly one page ahead of the state store; a token\nfurther ahead is refused (it may belong to another writer). `ignore`\nskips them and resumes from the state store: recovery from a refused\nadoption, at the price of delivering the last page again.",
+          "$ref": "#/$defs/LegacyTokenAdoption",
+          "default": "auto"
         }
       },
       "additionalProperties": false
+    },
+    "LegacyTokenAdoption": {
+      "description": "See [`KafkaExactlyOnceSpec::legacy_token_adoption`].",
+      "oneOf": [
+        {
+          "description": "Read the earlier key spellings and adopt a token one page ahead.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Do not read the earlier spellings; resume from the state store.",
+          "type": "string",
+          "const": "ignore"
+        }
+      ]
     }
   }
 }

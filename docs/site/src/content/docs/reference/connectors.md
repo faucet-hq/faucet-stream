@@ -50,7 +50,7 @@ connector's config schema and advertised capabilities; that tier shows in
 | SQLite | T1 ✅ | `source-sqlite` | ✓ | ✗ | ✗ | ✗ | ✓ | SQL query, rows as JSON |
 | DuckDB | T2 | `source-duckdb` | ✓ | ✗ | ✗ | ✗ | ✗ | SQL query (file or `:memory:`), rows as JSON; blocking-task + channel streaming |
 | AWS SQS | T2 | `source-sqs` | ✓ | ✗ | ✗ | ✗ | ✗ | long-poll ReceiveMessage, delete-after-emit (at-least-once), idle/max-messages termination |
-| NATS | T2 | `source-nats` | ✓ | ✗ | ✗ | ✗ | ✗ | subject subscription or JetStream durable consumer; idle/max-messages termination |
+| NATS | T2 | `source-nats` | ✓ | ✗ | ✗ | ✗ | ✗ | subject subscription or JetStream durable consumer (`ack_policy: explicit` required); idle/max-messages termination |
 | RabbitMQ | T2 | `source-rabbitmq` | ✓ | ✗ | ✗ | ✗ | ✗ | AMQP 0.9.1 queue consumer (`lapin`), optional declare + bind; a page is acked (`basic.ack` multiple) only after the sink flushes it — at-least-once; idle/max-messages termination |
 | SFTP | T2 | `source-sftp` | ✓ | ✗ | ✗ | ✗ | ✗ | list/glob a remote dir over SSH; JSONL, JSON array, raw text, Parquet (`parquet.columns`), plus CSV / XML / Excel / Avro / ORC via [file formats](/faucet-stream/cookbook/file-formats/) |
 | AWS S3 | T1 ✅ | `source-s3` | ✓⁵ | ✗ | ✗ | ✓ | ✓ | object reader: JSONL, JSON array, raw text, Parquet, plus CSV / XML / Excel / Avro / ORC via [file formats](/faucet-stream/cookbook/file-formats/) |
@@ -269,8 +269,8 @@ config this project treats as a defect.
 | Oracle Database | T1 ✅ | `sink-oracle` | ✓ | ✗ | **✓** | **✓** | atomic | array DML per page (per-row DLQ), keyed `MERGE` upsert / `DELETE`, `_faucet_commit_token` in the same transaction; needs Oracle Instant Client at runtime ([installation](/faucet-stream/getting-started/installation/#oracle-instant-client)) |
 | SQLite | T1 ✅ | `sink-sqlite` | ✓ | ✗ | **✓** | **✓** | atomic (`batch_size: 0` or keyed) | transaction-wrapped batch |
 | DuckDB | T2 | `sink-duckdb` | ✓ | ✗ | ✗ | ✗ | atomic | transaction-wrapped multi-row `INSERT` (JSON column or auto-mapped); append-only |
-| AWS SQS | T2 | `sink-sqs` | ✓ | ✗ | ✗ | ✗ | best-effort | batched SendMessageBatch (10/req), per-entry partial-failure retry; FIFO group/dedup |
-| NATS | T2 | `sink-nats` | ✓ | ✗ | ✗ | ✗ | best-effort | publish to a subject (optional subject-per-record), flush per batch |
+| AWS SQS | T2 | `sink-sqs` | ✓ | ✗ | ✗ | ✗ | best-effort | batched SendMessageBatch (10/req), per-entry partial-failure retry, an unknown outcome is never resent; FIFO group/dedup, one message per request unless `fifo_batch` |
+| NATS | T2 | `sink-nats` | ✓ | ✗ | ✗ | ✗ | best-effort | publish to a subject (optional subject-per-record), flush per batch; core NATS is not acknowledged by the server (use `jetstream: true` for per-row acks) |
 | RabbitMQ | T2 | `sink-rabbitmq` | ✓ | ✗ | ✗ | ✗ | best-effort | publish to an exchange with a static / field / JSONPath routing key; publisher confirms per batch; `mandatory` returns surface as per-row (DLQ-routable) errors |
 | SFTP | T2 | `sink-sftp` | ✓ | ✗ | ✗ | ✗ | atomic (no rollover cap) | files over SSH, temp-then-rename upload; every [file format](/faucet-stream/cookbook/file-formats/) the `file` sink writes (JSONL, JSON array, CSV, XML, Excel, Avro, Parquet, raw text) through the shared file writer, with `file_name` templates, rollover, `if_exists` / `write_mode: overwrite`, compression and encryption; each file built on scratch disk |
 | Singer bridge ⚠️ | T2 ⚠️ | `sink-singer` | no-op | ✗ | `key_properties` | ✗ | best-effort | runs an external Singer target; `SCHEMA`/`RECORD` over stdin with back-pressure, bookmarks advance only after the target confirms (echoed `STATE` or clean exit, `flush_on`); `write_mode: overwrite` → `ACTIVATE_VERSION`. **Tier-2 / experimental** |
@@ -284,7 +284,7 @@ config this project treats as a defect.
 | HTTP | T1 ✅ᵐ | `sink-http` | ✓ | ✗ | ✗ | ✗ | per-row | POST, concurrent under a semaphore |
 | Stdout | T1 ✅ | `sink-stdout` | no-op | ✗ | ✗ | ✗ | best-effort | JSON Lines / pretty JSON / TSV |
 | Apache Kafka | T1 ✅ | `sink-kafka` | ✓ | ✗ | ✗ | **✓** | best-effort | producer, batched sends, multi-topic routing; transactional producer + compacted watermark side-topic for effectively-once |
-| AWS Kinesis | T1 ✅ | `sink-kinesis` | ✓ | ✗ | ✗ | ✗ | best-effort | batched PutRecords; partition-key routing, per-entry partial-failure retry (DLQ-routable) |
+| AWS Kinesis | T1 ✅ | `sink-kinesis` | ✓ | ✗ | ✗ | ✗ | best-effort | batched PutRecords; partition-key routing, per-entry partial-failure retry (DLQ-routable), an unknown outcome is never resent |
 | Google Cloud Pub/Sub | T1 ✅ᵉ | `sink-pubsub` | ✓ | ✗ | ✗ | ✗ | per-row | batched publish; optional ordering key, per-entry partial-failure retry (DLQ-routable) |
 | Cloud Spanner | T1 ✅ᵉ | `sink-spanner` | ✓ | ✗ | **✓** | **✓** | best-effort | batched mutations (`insert` / `insert_or_update` / `delete`), cell-budget chunking, commit-token transaction for effectively-once |
 | Apache Parquet *(deprecated: use `file`)* | T1 ✅ | `sink-parquet` | ✓ | ✗⁶ | ✗ | ✗ | best-effort (local); S3 atomic without a rollover cap | local/S3, schema inference (re-inferred per file on rollover), row/byte rollover; the S3 destination is the same shared file sink as `s3` with `format: parquet` (schema widened, never dropped) |

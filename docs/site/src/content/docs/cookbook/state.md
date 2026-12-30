@@ -434,8 +434,13 @@ records and the token atomically inside its own transaction:
   commit-token record into a compacted side-topic (default
   `__faucet_commit_token`, auto-created with `cleanup.policy=compact`) inside one
   Kafka transaction, so the data and the watermark commit atomically. The
-  `transactional.id` is auto-derived from the pipeline scope. Downstream
-  consumers should read the destination with `isolation.level=read_committed`.
+  `transactional.id` is auto-derived from the pipeline scope by an injective
+  escaping (no two scopes share an id or a watermark key); upgrading from an
+  earlier spelling fences the old id once per process and adopts a token one page
+  ahead (`exactly_once.fence_legacy_transactional_id`,
+  `exactly_once.legacy_token_adoption`: stop old-release instances first, and do
+  not downgrade without resetting state). Downstream consumers should read the
+  destination with `isolation.level=read_committed`.
 
 - **Snowflake sink** — one multi-statement SQL API request
   (`BEGIN; UPDATE …; SELECT …; INSERT …; MERGE INTO _faucet_commit_token …;

@@ -81,6 +81,22 @@ For a sink that can only succeed or fail a whole batch (no per-row detail):
 - `propagate` — a batch failure aborts the run (the default, fail-fast behavior).
 - `dlq_all` — route every row in the failed batch to the DLQ and keep going.
 
+Two typed failures are never dead-lettered, whatever `on_batch_error` says, and
+the bookmark does not advance past their page: `ConsumerClosed` (a closed stdout
+pipe) and `OutcomeUnknown` (an SQS FIFO request that may have been applied and is
+never resent in the run; the next run resends the page and FIFO de-duplication
+collapses a copy that landed).
+
+Ordered messaging sinks keep a failed message's group or key **held** for the rest
+of the run (SQS `hold_failed_groups`, Pub/Sub `hold_failed_ordering_keys`, both
+default `true`), so a later page cannot overtake the message a DLQ will replay.
+SQS has one static `message_group_id`, so after one poison message with a DLQ
+configured every later message of the run is dead-lettered and the run can still
+finish green; set the option to `false` to hold per write call only. A Kafka
+record skipped by `on_key_error: skip` is a failed row (DLQ-routable) when a DLQ
+is configured; `poison.action: drop` then drops it too, leaving only the poison
+metric as a trace.
+
 Sinks that *do* report per-row results (BigQuery, Elasticsearch, and the HTTP
 sink in `Individual` mode) override the partial-write path so only the genuinely
 failed rows are dead-lettered — the already-delivered rows are not duplicated

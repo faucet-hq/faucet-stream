@@ -24853,7 +24853,7 @@
       "type": "object",
       "properties": {
         "transactional_id_prefix": {
-          "description": "Namespace prefix for the producer's auto-derived `transactional.id`.\nThe id is `\"{prefix}.{sanitized_scope}\"`; defaults to `\"faucet\"`. Set it\nto isolate transactional ids across clusters or environments that share\na pipeline scope namespace.",
+          "description": "Namespace prefix for the producer's auto-derived `transactional.id`.\nThe id is `\"{prefix}.{escaped_scope}\"` (every byte of the scope outside\n`[A-Za-z0-9_-]` is written `~HH`, so distinct scopes never share an id);\ndefaults to `\"faucet\"`. Set it to isolate transactional ids across\nclusters or environments that share a pipeline scope namespace. Must not\ncontain control characters.",
           "type": [
             "string",
             "null"
@@ -24888,9 +24888,37 @@
             "boolean",
             "string"
           ]
+        },
+        "fence_legacy_transactional_id": {
+          "description": "On the first start of this process after upgrading, fence a producer\nstill using the previous `transactional.id` spelling so it cannot commit\nor hold the side-topic's stable offset (default `true`). The fence needs\n`Write` on the previous id; when that is denied or the coordinator does\nnot answer, a warning is logged and the run continues. Set `false` when\nthe principal may use only the new id. Old-release instances sharing the\nprefix should be stopped first.",
+          "type": [
+            "boolean",
+            "string"
+          ],
+          "default": true
+        },
+        "legacy_token_adoption": {
+          "description": "What to do about a watermark an earlier release wrote under an older\nspelling of the record key. `auto` (default) reads those spellings and\nadopts one that is exactly one page ahead of the state store; a token\nfurther ahead is refused (it may belong to another writer). `ignore`\nskips them and resumes from the state store: recovery from a refused\nadoption, at the price of delivering the last page again.",
+          "$ref": "#/$defs/sink_kafka__LegacyTokenAdoption",
+          "default": "auto"
         }
       },
       "additionalProperties": true
+    },
+    "sink_kafka__LegacyTokenAdoption": {
+      "description": "See [`KafkaExactlyOnceSpec::legacy_token_adoption`].",
+      "oneOf": [
+        {
+          "description": "Read the earlier key spellings and adopt a token one page ahead.",
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "description": "Do not read the earlier spellings; resume from the state store.",
+          "type": "string",
+          "const": "ignore"
+        }
+      ]
     },
     "sink_kinesis__KinesisCredentials": {
       "description": "How to authenticate with AWS Kinesis.\n\nSerializes as `{ type: <method>, config: { … } }` (adjacent tagging,\nsnake_case discriminators) — the consistent auth wire shape shared by\nevery faucet connector.",
@@ -65842,6 +65870,36 @@
                             }
                           ]
                         },
+                        "fifo_batch": {
+                          "description": "Send several messages of the FIFO message group in one\n`SendMessageBatch` request. A transient per-entry failure can then put\nthe group out of order (the failed message is resent after later ones\nSQS already accepted). Default `false`: a FIFO queue gets one message\nper request, so a request never holds two messages of one group and a\nresend cannot reorder it; `batch_size` is then ignored. Has no effect\non a standard queue.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "hold_failed_groups": {
+                          "description": "After a message of a FIFO message group fails definitively (a sender\nfault, a refused request, retries exhausted), send nothing more of that\ngroup for the rest of this sink's life, so a later page cannot overtake\nthe message a dead-letter queue will replay. Default `true`. This sink\nuses one static `message_group_id`, so after one failed message every\nlater message of the run fails the same way (and is dead-lettered when a\n`dlq:` is configured). `false` keeps the hold within one write call\nonly. Has no effect on a standard queue.",
+                          "default": true,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
                         "batch_size": {
                           "description": "Max entries per `SendMessageBatch` request (1–10). Default 10.\n\n**The house `batch_size = 0` \"no batching\" sentinel does not apply\nhere** — `SendMessageBatch` caps a request at\n[`MAX_ENTRIES_PER_REQUEST`](crate::MAX_ENTRIES_PER_REQUEST)\n(10) entries, so an unbatched whole-page request is not expressible.\n`0` (and anything above 10) is rejected at config load; pages larger\nthan `batch_size` are re-chunked into several requests (also\nre-chunked to stay under the 1 MiB per-request payload limit, and\nre-split into 256 KiB requests where a queue still enforces that).",
                           "default": 10,
@@ -70379,7 +70437,7 @@
                           ]
                         },
                         "max_retries": {
-                          "description": "Number of retries on transient failures (default: 0).\nA `POST` / `PATCH` is not retried after a timeout or a\nconnection dropped mid-response, since the endpoint may already hold it.",
+                          "description": "Number of retries on transient failures (default: 0).\nA `POST` / `PATCH` is retried only when the request provably did not\ntake effect: HTTP 429, a 503 with `Retry-After`, or a failure to\nconnect. It is not retried after a 5xx, a timeout or a connection\ndropped mid-response, since the endpoint may already hold the body;\nset [`idempotent_endpoint`](Self::idempotent_endpoint) to retry those\ntoo.",
                           "default": 0,
                           "anyOf": [
                             {
@@ -70389,6 +70447,21 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "idempotent_endpoint": {
+                          "description": "The endpoint de-duplicates a resent body, for example through an\n`Idempotency-Key` header, so a `POST` / `PATCH` may be retried after a\n5xx or a timeout like an idempotent method. Defaults to `false`:\nwithout it a `POST` / `PATCH` whose outcome is unknown is not resent,\nand the row (or, in `Array` mode, the chunk) fails.",
+                          "default": false,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -70430,7 +70503,7 @@
                           ]
                         },
                         "timeout": {
-                          "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it. Defaults to `30`.",
+                          "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it: no per-request bound is applied, not even the\nengine's 300 s default. Defaults to `30`. Resolving a shared auth\nprovider's credential is not covered by this timeout; it is bounded by\nthe provider itself and by the run deadline.",
                           "default": 30,
                           "anyOf": [
                             {
@@ -72608,6 +72681,21 @@
                                 "string"
                               ],
                               "format": "uint"
+                            },
+                            {
+                              "$ref": "#/$defs/WholeParameter"
+                            }
+                          ]
+                        },
+                        "hold_failed_ordering_keys": {
+                          "description": "After a message with an ordering key fails (it could not be encoded,\nthe publish failed, or its confirmation timed out), publish nothing more\nwith that ordering key for the life of this sink, so a later page cannot\novertake the message a dead-letter queue will replay. Default `true`:\nafter one failed message every later message of its key fails as held\n(and is dead-lettered when a `dlq:` is configured). `false` keeps the\nhold within one write call. At most 100 000 keys are held; beyond that\nthe write fails rather than grow.",
+                          "default": true,
+                          "anyOf": [
+                            {
+                              "type": [
+                                "boolean",
+                                "string"
+                              ]
                             },
                             {
                               "$ref": "#/$defs/WholeParameter"
@@ -77627,6 +77715,36 @@
                                 }
                               ]
                             },
+                            "fifo_batch": {
+                              "description": "Send several messages of the FIFO message group in one\n`SendMessageBatch` request. A transient per-entry failure can then put\nthe group out of order (the failed message is resent after later ones\nSQS already accepted). Default `false`: a FIFO queue gets one message\nper request, so a request never holds two messages of one group and a\nresend cannot reorder it; `batch_size` is then ignored. Has no effect\non a standard queue.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "hold_failed_groups": {
+                              "description": "After a message of a FIFO message group fails definitively (a sender\nfault, a refused request, retries exhausted), send nothing more of that\ngroup for the rest of this sink's life, so a later page cannot overtake\nthe message a dead-letter queue will replay. Default `true`. This sink\nuses one static `message_group_id`, so after one failed message every\nlater message of the run fails the same way (and is dead-lettered when a\n`dlq:` is configured). `false` keeps the hold within one write call\nonly. Has no effect on a standard queue.",
+                              "default": true,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
                             "batch_size": {
                               "description": "Max entries per `SendMessageBatch` request (1–10). Default 10.\n\n**The house `batch_size = 0` \"no batching\" sentinel does not apply\nhere** — `SendMessageBatch` caps a request at\n[`MAX_ENTRIES_PER_REQUEST`](crate::MAX_ENTRIES_PER_REQUEST)\n(10) entries, so an unbatched whole-page request is not expressible.\n`0` (and anything above 10) is rejected at config load; pages larger\nthan `batch_size` are re-chunked into several requests (also\nre-chunked to stay under the 1 MiB per-request payload limit, and\nre-split into 256 KiB requests where a queue still enforces that).",
                               "default": 10,
@@ -82164,7 +82282,7 @@
                               ]
                             },
                             "max_retries": {
-                              "description": "Number of retries on transient failures (default: 0).\nA `POST` / `PATCH` is not retried after a timeout or a\nconnection dropped mid-response, since the endpoint may already hold it.",
+                              "description": "Number of retries on transient failures (default: 0).\nA `POST` / `PATCH` is retried only when the request provably did not\ntake effect: HTTP 429, a 503 with `Retry-After`, or a failure to\nconnect. It is not retried after a 5xx, a timeout or a connection\ndropped mid-response, since the endpoint may already hold the body;\nset [`idempotent_endpoint`](Self::idempotent_endpoint) to retry those\ntoo.",
                               "default": 0,
                               "anyOf": [
                                 {
@@ -82174,6 +82292,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "idempotent_endpoint": {
+                              "description": "The endpoint de-duplicates a resent body, for example through an\n`Idempotency-Key` header, so a `POST` / `PATCH` may be retried after a\n5xx or a timeout like an idempotent method. Defaults to `false`:\nwithout it a `POST` / `PATCH` whose outcome is unknown is not resent,\nand the row (or, in `Array` mode, the chunk) fails.",
+                              "default": false,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
@@ -82215,7 +82348,7 @@
                               ]
                             },
                             "timeout": {
-                              "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it. Defaults to `30`.",
+                              "description": "Per-request timeout in seconds. Covers one HTTP request (a stalled peer\nfails the request, so retries and resilience can act), not the whole\nrun. `null` disables it: no per-request bound is applied, not even the\nengine's 300 s default. Defaults to `30`. Resolving a shared auth\nprovider's credential is not covered by this timeout; it is bounded by\nthe provider itself and by the run deadline.",
                               "default": 30,
                               "anyOf": [
                                 {
@@ -84393,6 +84526,21 @@
                                     "string"
                                   ],
                                   "format": "uint"
+                                },
+                                {
+                                  "$ref": "#/$defs/WholeParameter"
+                                }
+                              ]
+                            },
+                            "hold_failed_ordering_keys": {
+                              "description": "After a message with an ordering key fails (it could not be encoded,\nthe publish failed, or its confirmation timed out), publish nothing more\nwith that ordering key for the life of this sink, so a later page cannot\novertake the message a dead-letter queue will replay. Default `true`:\nafter one failed message every later message of its key fails as held\n(and is dead-lettered when a `dlq:` is configured). `false` keeps the\nhold within one write call. At most 100 000 keys are held; beyond that\nthe write fails rather than grow.",
+                              "default": true,
+                              "anyOf": [
+                                {
+                                  "type": [
+                                    "boolean",
+                                    "string"
+                                  ]
                                 },
                                 {
                                   "$ref": "#/$defs/WholeParameter"
