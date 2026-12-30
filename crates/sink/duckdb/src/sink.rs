@@ -579,6 +579,13 @@ fn write_transaction(
             Ok(()) => Ok(total),
             Err(e) => {
                 let _ = guard.execute_batch("ROLLBACK");
+                // The commit did not land, so the write is not committing any
+                // more. A catalog-conflict retry re-runs this transaction and
+                // must be able to take the STARTED -> COMMITTING step again;
+                // left at COMMITTING it was misread as an abandoned write
+                // ("abandoned before commit ... cancelled") for a legitimate
+                // concurrent writer.
+                let _ = state.compare_exchange(WRITE_COMMITTING, WRITE_STARTED, SeqCst, SeqCst);
                 Err(FaucetError::Sink(format!("DuckDB commit failed: {e}")))
             }
         },
