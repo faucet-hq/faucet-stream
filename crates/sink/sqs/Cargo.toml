@@ -18,6 +18,7 @@ serde_json.workspace = true
 schemars.workspace = true
 aws-sdk-sqs.workspace = true
 aws-smithy-runtime-api.workspace = true
+hyper-util.workspace = true
 metrics.workspace = true
 async-trait.workspace = true
 futures.workspace = true

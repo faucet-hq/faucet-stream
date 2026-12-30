@@ -100,13 +100,24 @@ pub(crate) fn classify_put_error(
 /// True when the error chain proves the connection was never established: an
 /// `io::Error` of kind `ConnectionRefused`, `HostUnreachable`,
 /// `NetworkUnreachable` or `AddrNotAvailable`, or the resolver's own
-/// [`ResolveDnsError`]. `UnexpectedEof`, `BrokenPipe`, `ConnectionReset`,
-/// `ConnectionAborted`, timeouts and TLS errors are deliberately **not**
-/// matched: they can follow a written body.
+/// [`ResolveDnsError`], or a connect error of the SDK's pooled HTTP client
+/// (name resolution, TCP connect or the TLS handshake failed before any
+/// request byte was written). `UnexpectedEof`, `BrokenPipe`,
+/// `ConnectionReset`, `ConnectionAborted`, timeouts and TLS errors on an
+/// established connection are deliberately **not** matched: they can follow a
+/// written body.
 pub(crate) fn is_connect_phase(err: &(dyn StdError + 'static)) -> bool {
     let mut current: Option<&(dyn StdError + 'static)> = Some(err);
     while let Some(e) = current {
         if e.downcast_ref::<ResolveDnsError>().is_some() {
+            return true;
+        }
+        // The SDK's HTTP client reports a failure to establish the
+        // connection (name resolution, TCP connect, TLS handshake) as a
+        // connect error of its pooled client: no request byte was written.
+        if e.downcast_ref::<hyper_util::client::legacy::Error>()
+            .is_some_and(hyper_util::client::legacy::Error::is_connect)
+        {
             return true;
         }
         match e.downcast_ref::<std::io::Error>() {
@@ -257,6 +268,20 @@ mod tests {
                 connect_phase: false
             }
         );
+    }
+
+    #[test]
+    fn an_unreadable_response_is_a_response_failure_and_a_chain_displays() {
+        use aws_sdk_kinesis::error::SdkError;
+        use aws_sdk_kinesis::operation::put_records::PutRecordsError;
+        use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+        use aws_smithy_runtime_api::http::StatusCode;
+        type E = SdkError<PutRecordsError>;
+        let raw = HttpResponse::new(StatusCode::try_from(200u16).unwrap(), "".into());
+        let bad: E = SdkError::response_error(std::io::Error::other("garbled"), raw);
+        assert_eq!(failure_kind(&bad), FailureKind::Response);
+        let chain = chain_of(ErrorKind::TimedOut);
+        assert_eq!(chain.to_string(), "dispatch failure");
     }
 
     fn class(status: Option<u16>, code: Option<&str>, kind: FailureKind) -> PutClass {

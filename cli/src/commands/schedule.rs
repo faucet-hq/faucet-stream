@@ -2206,4 +2206,67 @@ mod tests {
         assert_eq!(st.successful_runs(), 0);
         assert!(!idle, "the count restarted below max_runs");
     }
+
+    /// A store whose every call fails, so the cursor helpers take their
+    /// error arms.
+    struct DownStore;
+
+    #[async_trait::async_trait]
+    impl faucet_core::StateStore for DownStore {
+        async fn get(
+            &self,
+            _key: &str,
+        ) -> Result<Option<serde_json::Value>, faucet_core::FaucetError> {
+            Err(faucet_core::FaucetError::State("store down".into()))
+        }
+        async fn put(
+            &self,
+            _key: &str,
+            _value: &serde_json::Value,
+        ) -> Result<(), faucet_core::FaucetError> {
+            Err(faucet_core::FaucetError::State("store down".into()))
+        }
+        async fn delete(&self, _key: &str) -> Result<(), faucet_core::FaucetError> {
+            Err(faucet_core::FaucetError::State("store down".into()))
+        }
+    }
+
+    async fn down_catch(dir: &std::path::Path) -> (CatchUp, CompiledSchedule) {
+        let (mut c, comp) = catch_for(dir, EVERY_MINUTE, EVERY_MINUTE_YAML).await;
+        c.store = std::sync::Arc::new(DownStore);
+        (c, comp)
+    }
+
+    #[tokio::test]
+    async fn a_failing_store_does_not_stop_a_tick_from_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, comp) = down_catch(dir.path()).await;
+        let tick = Utc::now() + chrono::Duration::minutes(1);
+        assert!(
+            !claim_due_tick(&c, &comp, tick, Utc::now(), "cu").await,
+            "a store that fails runs the tick anyway"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_store_leaves_the_success_count_and_follow_up_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, comp) = down_catch(dir.path()).await;
+        let mut st = sched_state(&comp);
+        let (idle, after) =
+            record_success(&c, &mut st, &comp, Utc::now(), AfterRun::ExitOk, "cu").await;
+        assert!(!idle);
+        assert!(matches!(after, AfterRun::ExitOk));
+        assert_eq!(st.successful_runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failing_store_on_reload_keeps_the_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, comp) = down_catch(dir.path()).await;
+        let mut st = sched_state(&comp);
+        st.set_successful_runs(1);
+        assert!(!reset_cursor_on_reload(&c, &mut st, &comp, "cu").await);
+        assert_eq!(st.successful_runs(), 1);
+    }
 }

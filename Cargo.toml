@@ -275,6 +275,7 @@ faucet-sink-rabbitmq = { path = "crates/sink/rabbitmq", version = "1" }
 faucet-source-mssql-cdc = { path = "crates/source/mssql-cdc", version = "1" }
 
 # Shared external deps
+hyper-util = { version = "0.1.20", default-features = false, features = ["client-legacy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_path_to_error = "0.1.20"

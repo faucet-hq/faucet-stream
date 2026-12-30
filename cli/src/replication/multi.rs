@@ -2168,4 +2168,27 @@ pipeline:
         bad.invocations[0].error = Some("boom".into());
         assert_eq!(summary_error(&bad), Some("boom".into()));
     }
+
+    #[tokio::test]
+    async fn a_readback_with_a_row_is_populated_and_an_empty_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join("full.jsonl");
+        std::fs::write(&full, "{\"id\":1}\n").unwrap();
+        let empty = dir.path().join("empty.jsonl");
+        std::fs::write(&empty, "").unwrap();
+        let auth = AuthCatalog::new();
+        let cfg = |p: &std::path::Path| serde_json::json!({ "path": p.to_str().unwrap() });
+        assert!(readback_populated("file", cfg(&full), &auth).await);
+        assert!(!readback_populated("file", cfg(&empty), &auth).await);
+    }
+
+    #[tokio::test]
+    async fn a_readback_that_cannot_be_built_or_read_counts_as_populated() {
+        let auth = AuthCatalog::new();
+        // An unknown connector kind cannot be built.
+        assert!(readback_populated("no-such-kind", serde_json::json!({}), &auth).await);
+        // A path that does not exist fails to build or to read.
+        let missing = serde_json::json!({ "path": "/nonexistent-faucet-dir/none.jsonl" });
+        assert!(readback_populated("file", missing, &auth).await);
+    }
 }
