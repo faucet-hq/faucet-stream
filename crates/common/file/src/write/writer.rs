@@ -588,12 +588,9 @@ impl FileWriter {
             }
         }
         let rebase = self.rebases();
-        if append
-            && !self.template.numbered()
-            && !rebase
-            && st.append_hold.is_none()
-            && ExecutionFence::current().is_none()
-        {
+        if append && !self.template.numbered() && !rebase && st.append_hold.is_none() {
+            // Taken in fence mode too: a writer without the fence shares this
+            // lock with the fenced ones.
             let wait = self.lock_timings().wait_max;
             match self.lock(Purpose::Append, wait).await? {
                 Acquired::Held(g) => st.append_hold = Some(g),
@@ -807,9 +804,6 @@ impl FileWriter {
             label: f.label.clone(),
             old: f.fetch_path(),
         };
-        if ExecutionFence::current().is_some() {
-            return self.add_to_stored(target).await;
-        }
         let wait = self.lock_timings().wait_max;
         let guard = match self.lock(Purpose::Append, wait).await? {
             Acquired::Held(g) => Some(g),
@@ -1391,10 +1385,25 @@ impl FileWriter {
     pub async fn begin_overwrite(&self) -> Result<(), FaucetError> {
         let wait = self.lock_timings().wait_max;
         if let Some(owner) = self.acquire_execution(wait).await? {
+            // The fence excludes other fenced writers on this host; the lease
+            // lock is also taken, so a writer without the fence (another
+            // client of the same export, a filesystem that grants locks to
+            // some clients only) always shares one lock with this one.
             return owner
                 .scope(async {
                     self.backend.prepare(Area::Destination).await?;
-                    self.begin_locked(None).await
+                    let guard = match self.lock(Purpose::Commit, wait).await? {
+                        Acquired::Held(g) => Some(g),
+                        Acquired::Unsupported => None,
+                        Acquired::Busy => {
+                            return Err(self.busy_error(wait, "this overwrite run did not start"));
+                        }
+                    };
+                    let result = self.begin_locked(guard.as_ref()).await;
+                    if let Some(g) = guard {
+                        g.release().await;
+                    }
+                    result
                 })
                 .await;
         }
@@ -1434,7 +1443,21 @@ impl FileWriter {
             return owner
                 .scope(async {
                     self.backend.settle().await?;
-                    self.commit_locked(None).await
+                    let guard = match self.lock(Purpose::Commit, wait).await? {
+                        Acquired::Held(g) => Some(g),
+                        Acquired::Unsupported => None,
+                        Acquired::Busy => {
+                            return Err(FaucetError::Sink(format!(
+                                "file sink: another run is still committing '{}'; nothing was moved",
+                                self.lock_label()
+                            )));
+                        }
+                    };
+                    let result = self.commit_locked(guard.as_ref()).await;
+                    if let Some(g) = guard {
+                        g.release().await;
+                    }
+                    result
                 })
                 .await;
         }
@@ -1548,7 +1571,25 @@ impl FileWriter {
             // fence must not leave them behind.
             self.discard_inner(&mut st).await;
             if let Some(owner) = self.acquire_execution(wait).await? {
-                return execution_scope(Some(&owner), self.abort_locked(None)).await;
+                return owner
+                    .scope(async {
+                        let guard = match self.lock(Purpose::Commit, wait).await? {
+                            Acquired::Held(g) => Some(g),
+                            Acquired::Unsupported => None,
+                            Acquired::Busy => {
+                                return Err(self.busy_error(
+                                    wait,
+                                    "this overwrite run's staging was preserved",
+                                ));
+                            }
+                        };
+                        let result = self.abort_locked(guard.as_ref()).await;
+                        if let Some(g) = guard {
+                            g.release().await;
+                        }
+                        result
+                    })
+                    .await;
             }
         }
         let guard = match self.lock(Purpose::Commit, wait).await? {

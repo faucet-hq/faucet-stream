@@ -1169,6 +1169,18 @@ fn approval_kinds(state: &ServerState, kind: ChangeKind, payload: &Value) -> Vec
     }
 }
 
+/// A change with no approval rule has nothing an approver could satisfy;
+/// without this check the independent-rules comparison (`0 == 0`) would refuse
+/// it with an empty reason.
+fn require_rules(kinds: &[ChangeKind]) -> Result<(), Refusal> {
+    if kinds.is_empty() {
+        return Err(Refusal::Forbidden(
+            "this change names no approval rule to satisfy".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Whether each rule of a multi-rule change is met by its own approvers,
 /// rather than every approver meeting every rule (#1051): a schedule change
 /// under run approval.
@@ -1515,11 +1527,7 @@ pub(crate) fn approver_verdict(
     }
     let kinds = approval_kinds(state, change.kind, &change.payload);
     let policy = state.approvals();
-    if kinds.is_empty() {
-        return Err(Refusal::Forbidden(
-            "this change names no approval rule to satisfy".into(),
-        ));
-    }
+    require_rules(&kinds)?;
     if rules_met_independently(change.kind) {
         let reasons: Vec<String> = kinds
             .iter()
@@ -2693,6 +2701,15 @@ mod tests {
             trusted_config: false,
             caller_params: Default::default(),
             deferred: false,
+        }
+    }
+
+    #[test]
+    fn a_change_with_no_approval_rule_is_refused_with_a_reason() {
+        assert!(require_rules(&[ChangeKind::Run]).is_ok());
+        match require_rules(&[]) {
+            Err(Refusal::Forbidden(reason)) => assert!(reason.contains("no approval rule")),
+            other => panic!("{other:?}"),
         }
     }
 

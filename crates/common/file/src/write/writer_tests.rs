@@ -1149,6 +1149,49 @@ async fn a_ledger_at_the_marker_sequence_without_a_receipt_is_a_finished_commit(
     assert!(mem.text(&receipt).contains(&format!("\"seq\":{seq}")));
 }
 
+/// A writer that holds the output's fence and one that has no advisory locks
+/// (another client of the same export) share the lease lock, so they can never
+/// run an overwrite's begin, commit or abort at the same time.
+#[tokio::test]
+async fn a_fence_mode_writer_and_a_lease_only_writer_exclude_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = jsonl();
+    s.write_mode = FileWriteMode::Overwrite;
+    let fenced = local(dir.path(), "o.jsonl", s.clone()).with_lock_timings(timeout_timings());
+    assert!(fenced.backend.requires_execution_fence());
+    let full = dir.path().join("o.jsonl");
+    let (d, t) =
+        NameTemplate::from_path(full.to_str().unwrap(), s.format, s.codec, s.rolls_over()).unwrap();
+    let backend = LocalBackend::new(&d, &t, true).without_fence();
+    let lease_only = FileWriter::new(s.clone(), t, Arc::new(backend))
+        .unwrap()
+        .with_lock_timings(hold_timings());
+    assert!(!lease_only.backend.requires_execution_fence());
+
+    // The lease-only writer holds the commit lock: the fenced one's
+    // begin, commit and abort are all refused, not run beside it.
+    let Acquired::Held(held) = lease_only
+        .lock(Purpose::Commit, std::time::Duration::from_secs(5))
+        .await
+        .unwrap()
+    else {
+        panic!("the lease lock is available");
+    };
+    for result in [
+        fenced.begin_overwrite().await,
+        fenced.commit_overwrite().await,
+        fenced.abort_overwrite().await,
+    ] {
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains("another run"), "{e}");
+    }
+    held.release().await;
+    // Released, the fenced writer proceeds, and holds the lock while it does:
+    // the lease-only writer is refused during a fenced begin.
+    fenced.begin_overwrite().await.unwrap();
+    fenced.abort_overwrite().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_nested_object_in_the_swap_area_does_not_block_the_run() {
     let mem = Arc::new(Mem::default());

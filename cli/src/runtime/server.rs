@@ -2509,6 +2509,96 @@ matrix:
         assert!(verdict(&loaded, Some(&digest), true).is_err());
     }
 
+    fn generated_rows_submission() -> LoadedSubmission {
+        let yaml = r#"
+version: 1
+pipeline:
+  source:
+    type: rest
+    config:
+      base_url: https://example.invalid
+      discovery: { fan_out: true }
+  sink: { type: stdout, config: {} }
+matrix:
+  - id: admitted
+"#;
+        let cfg = crate::config::parse_with_extension(yaml, "yaml").unwrap();
+        let nodes = crate::expand::expand(&cfg).unwrap();
+        LoadedSubmission {
+            cfg,
+            nodes,
+            tenant: None,
+            policy_pin: None,
+        }
+    }
+
+    /// A single server (every member records digests) refuses a stored run
+    /// with no digest and accepts one with the right digest.
+    #[tokio::test]
+    async fn a_single_server_refuses_a_run_admitted_without_a_digest() {
+        let state = crate::serve::test_support::test_state();
+        let loaded = generated_rows_submission();
+        let digest = dynamic_rows_digest(&loaded).unwrap().unwrap();
+        check_dynamic_rows(&state, &loaded, Some(&digest))
+            .await
+            .unwrap();
+        let err = check_dynamic_rows(&state, &loaded, None).await.unwrap_err();
+        assert!(matches!(err, ServeError::Unprocessable { .. }), "{err:?}");
+        // A config with no generated rows has nothing to record or compare.
+        let mut plain = generated_rows_submission();
+        plain.cfg.pipeline.source.as_mut().unwrap().config = serde_json::json!({});
+        check_dynamic_rows(&state, &plain, None).await.unwrap();
+    }
+
+    /// While a live member lacks the digest capability (a rolling upgrade) a
+    /// stored run without a digest is tolerated.
+    #[tokio::test]
+    async fn a_missing_digest_is_tolerated_while_a_member_lacks_the_capability() {
+        use crate::serve::history::RunHistory as _;
+        let dir = tempfile::tempdir().unwrap();
+        let history = crate::serve::history::sqlite::SqliteHistory::connect(
+            &format!("sqlite:{}", dir.path().join("h.db").display()),
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(30),
+            "old".into(),
+        )
+        .await
+        .unwrap();
+        history
+            .heartbeat_instance(&crate::serve::history::InstanceHeartbeat {
+                started_at: chrono::Utc::now(),
+                listen: None,
+                max_concurrent: 1,
+                in_flight: 0,
+                state_format: 0,
+                pools: Vec::new(),
+                capabilities: Vec::new(),
+                clock_offset_ms: None,
+            })
+            .await
+            .unwrap();
+        let mut config = crate::serve::test_support::test_config();
+        config.cluster.enabled = true;
+        let state = ServerState::new(
+            &config,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            std::sync::Arc::new(history),
+            crate::serve::logs::LogHub::new(),
+            None,
+            #[cfg(feature = "triggers")]
+            crate::serve::triggers::health::TriggersHandle::empty(),
+        );
+        let loaded = generated_rows_submission();
+        check_dynamic_rows(&state, &loaded, None).await.unwrap();
+        // A digest that does not match is refused whatever the members.
+        assert!(
+            check_dynamic_rows(&state, &loaded, Some("other"))
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn raw_run_loading_applies_default_status_selection() {
         let yaml = r#"

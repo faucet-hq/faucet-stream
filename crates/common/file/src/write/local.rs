@@ -106,6 +106,16 @@ impl LocalBackend {
         }
     }
 
+    /// This backend as a client that has no advisory locks: it coordinates
+    /// through the lease lock only. For tests of mixed fence and lease-only
+    /// writers on one output.
+    #[cfg(test)]
+    pub(crate) fn without_fence(self) -> Self {
+        self.fence_unavailable
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
     /// The directory this writer builds destination files in before they
     /// are renamed into place (`<dir>/.faucet-overwrite-<tag>.scratch-<id>/`).
     pub fn scratch_dir(&self) -> &Path {
