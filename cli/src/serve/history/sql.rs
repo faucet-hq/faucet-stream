@@ -691,7 +691,7 @@ pub const LOCK_TIMEOUT_TAG: &str = "SQLSTATE 55P03";
 
 /// Run a migration step, retrying it when the database says it could not take
 /// a row or table lock within the migration's short `lock_timeout` (a busy
-/// peer holding a run row): the same bounded retries as [`run_ddl`], so a
+/// peer holding a run row): the same bounded retries as `run_ddl`, so a
 /// peer's transaction cannot abort startup (#1168, R441).
 pub async fn retrying_locks<T, F, Fut>(what: &str, mut step: F) -> Result<T, HistoryError>
 where
