@@ -300,21 +300,14 @@ impl KafkaSource {
             // instead; the lookups were already retried within
             // `start_offset_lookup_secs`. Partitions the start bookmark or
             // this run's deliveries cover need no floor.
-            let unresolved = latest_floor_unresolved(
+            if let Some(e) = unresolved_floor_error(
                 &need_watermark,
                 earliest,
                 self.start_bookmark().as_ref(),
                 consumed,
-            );
-            if !unresolved.is_empty() {
-                return Err(FaucetError::Source(format!(
-                    "kafka source: the start offset of assigned partition(s) {unresolved:?} was \
-                     not resolved at assignment within start_offset_lookup_secs ({}s); failing \
-                     rather than recording the live log tip, which would skip the records \
-                     produced since the run started. Check broker connectivity or raise \
-                     start_offset_lookup_secs (at most 60)",
-                    self.config.start_offset_lookup_secs.as_secs()
-                )));
+                self.config.start_offset_lookup_secs.as_secs(),
+            ) {
+                return Err(e);
             }
             if !earliest {
                 return Ok((out, floors));
@@ -1327,6 +1320,29 @@ pub(crate) fn latest_floor_unresolved(
     unrecorded_partitions(need, &[], start, consumed)
 }
 
+/// The failure for partitions whose start offset was not resolved and has no
+/// safe floor (see [`latest_floor_unresolved`]); `None` when every partition
+/// is covered.
+pub(crate) fn unresolved_floor_error(
+    need: &[(String, i32)],
+    earliest: bool,
+    start: Option<&Bookmark>,
+    consumed: &HashMap<(String, i32), i64>,
+    lookup_secs: u64,
+) -> Option<FaucetError> {
+    let unresolved = latest_floor_unresolved(need, earliest, start, consumed);
+    if unresolved.is_empty() {
+        return None;
+    }
+    Some(FaucetError::Source(format!(
+        "kafka source: the start offset of assigned partition(s) {unresolved:?} was \
+         not resolved at assignment within start_offset_lookup_secs ({lookup_secs}s); failing \
+         rather than recording the live log tip, which would skip the records \
+         produced since the run started. Check broker connectivity or raise \
+         start_offset_lookup_secs (at most 60)"
+    )))
+}
+
 /// Whether a quiet run must still emit its bookmark: a bookmark was built and
 /// it differs from the last one emitted (or the start bookmark). Without this
 /// a run that read nothing persists no position, and a later run starts at
@@ -1416,6 +1432,24 @@ mod tests {
             vec![t(0)]
         );
         assert!(latest_floor_unresolved(&need, true, None, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn unresolved_start_offsets_fail_the_run_naming_the_partitions_and_the_budget() {
+        let need = vec![("t".to_string(), 0), ("t".to_string(), 1)];
+        let consumed = HashMap::from([(("t".to_string(), 1), 9)]);
+        let e = unresolved_floor_error(&need, false, None, &consumed, 7)
+            .expect("partition 0 is unresolved");
+        let FaucetError::Source(msg) = e else {
+            panic!("expected a source error");
+        };
+        assert!(msg.contains("(\"t\", 0)"), "{msg}");
+        assert!(!msg.contains("(\"t\", 1)"), "{msg}");
+        assert!(msg.contains("(7s)"), "{msg}");
+        // Under earliest, or when everything is covered, there is no error.
+        assert!(unresolved_floor_error(&need, true, None, &HashMap::new(), 7).is_none());
+        let all = HashMap::from([(("t".to_string(), 0), 1), (("t".to_string(), 1), 2)]);
+        assert!(unresolved_floor_error(&need, false, None, &all, 7).is_none());
     }
 
     #[test]
