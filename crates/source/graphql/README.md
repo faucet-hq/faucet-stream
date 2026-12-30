@@ -360,7 +360,13 @@ source:
 
 For APIs whose query language pages with `LIMIT … OFFSET …`, bake the limit into
 the query and parameterize only the offset. Pagination stops on the first page
-shorter than `page_size`.
+shorter than `page_size`. With `substitute_in_query: true` the offset is written
+into a string-literal query as `${offset_variable}`: that bare token validates as
+a declared placeholder (`faucet validate`), stays verbatim in a fan-out child
+row's config, and is replaced per request by the source. A typo of the name still
+fails validation, and a name equal to a row id (or a reserved id) is refused at
+load. Set `rows_path` when `records_path` can drop rows, so the offset advances
+by the upstream page size (see the field table).
 
 ```yaml
 source:

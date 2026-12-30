@@ -25,7 +25,7 @@ use crate::auth_catalog::AuthCatalog;
 use crate::config::{DispatchOrder, ExecutionSpec, OnError};
 use crate::error::{CliError, CliResult};
 use crate::expand::{ExpandedNode, NodeRole};
-use crate::interpolate::interpolate_record;
+use crate::interpolate::{interpolate_record, interpolate_record_keeping};
 use crate::pipeline_state::lease::LeaseGuard;
 use crate::pipeline_state::markers::{OutcomeExtras, RunMarkers};
 use crate::registry::{build_sink, build_source};
@@ -3862,7 +3862,11 @@ async fn run_one_invocation(
         resolve_xml_body_fields(&node.source.kind, &mut source_cfg, &fanout_ctx)?;
         resolve_resource_fields(true, &node.source.kind, &mut source_cfg, &fanout_ctx)?;
         resolve_resource_fields(false, &node.sink.kind, &mut sink_cfg, &fanout_ctx)?;
-        resolve_inplace(&mut source_cfg, &fanout_ctx)?;
+        // Bare tokens the source substitutes per request stay verbatim: the
+        // GraphQL offset variable of a string-literal query, and `next_token`.
+        let mut keep = crate::expand::pagination_placeholders(&source_cfg);
+        keep.insert("next_token".into());
+        resolve_inplace_keeping(&mut source_cfg, &fanout_ctx, &keep)?;
         resolve_inplace(&mut sink_cfg, &fanout_ctx)?;
         let is_fanout = |id: &str| fanout_ctx.contains_key(id);
         crate::sql_bind::check_identifier_fields(&source_before, &source_cfg, is_fanout, "source")?;
@@ -5238,15 +5242,62 @@ fn connector_schema(is_source: bool, kind: &str) -> Option<Arc<Value>> {
 /// string leaf in `value` and replaces `${id.path}` tokens with stringified
 /// values from `ctx`.
 fn resolve_inplace(value: &mut Value, ctx: &HashMap<String, Value>) -> CliResult<()> {
+    resolve_inplace_keeping(value, ctx, &HashSet::new())
+}
+
+/// [`resolve_inplace`] that leaves the bare tokens a connector substitutes
+/// itself (`keep`) in place, so a fan-out child row sees the same `${offset}`
+/// / `${next_token}` its parent config declared (R507).
+fn resolve_inplace_keeping(
+    value: &mut Value,
+    ctx: &HashMap<String, Value>,
+    keep: &HashSet<String>,
+) -> CliResult<()> {
     match value {
         Value::String(s) => {
-            let resolved = interpolate_record(s, ctx)?;
+            let resolved = if keep.is_empty() {
+                interpolate_record(s, ctx)?
+            } else {
+                interpolate_record_keeping(s, ctx, keep)?
+            };
             *s = resolved;
             Ok(())
         }
-        Value::Array(a) => a.iter_mut().try_for_each(|v| resolve_inplace(v, ctx)),
-        Value::Object(m) => m.values_mut().try_for_each(|v| resolve_inplace(v, ctx)),
+        Value::Array(a) => a
+            .iter_mut()
+            .try_for_each(|v| resolve_inplace_keeping(v, ctx, keep)),
+        Value::Object(m) => m
+            .values_mut()
+            .try_for_each(|v| resolve_inplace_keeping(v, ctx, keep)),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod keep_token_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// R507: a fan-out child's source config keeps the connector's own bare
+    /// offset token while parent-record tokens resolve.
+    #[test]
+    fn child_row_keeps_the_graphql_offset_token_verbatim() {
+        let ctx: HashMap<String, Value> = HashMap::from([("parent".into(), json!({"id": 7}))]);
+        let mut cfg = json!({
+            "query": "{ r(query: \"WHERE p = ${parent.id} OFFSET ${q_offset}\") }",
+            "pagination": {"type": "Offset", "offset_variable": "q_offset",
+                           "page_size": 10, "substitute_in_query": true}
+        });
+        let mut keep = crate::expand::pagination_placeholders(&cfg);
+        keep.insert("next_token".into());
+        resolve_inplace_keeping(&mut cfg, &ctx, &keep).unwrap();
+        assert_eq!(
+            cfg["query"],
+            "{ r(query: \"WHERE p = 7 OFFSET ${q_offset}\") }"
+        );
+        // Without the keep set the bare token is an unknown id, as before.
+        let mut plain = json!({"query": "OFFSET ${q_offset}"});
+        assert!(resolve_inplace(&mut plain, &ctx).is_err());
     }
 }
 
