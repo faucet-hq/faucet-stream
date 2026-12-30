@@ -17,7 +17,7 @@ pub const MAX_BATCH_BYTES: usize = 1_048_576;
 #[serde(deny_unknown_fields)]
 pub struct SqsSinkConfig {
     /// SQS queue URL (e.g. `https://sqs.us-east-1.amazonaws.com/1234/my-q`).
-    #[schemars(extend("x-faucet-resource" = "url"))]
+    #[schemars(extend("x-faucet-resource" = "url", "x-faucet-destination" = "object"))]
     pub queue_url: String,
     /// AWS region. `None` uses the SDK default chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]

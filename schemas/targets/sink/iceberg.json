@@ -6,18 +6,21 @@
   "properties": {
     "catalog": {
       "description": "Iceberg catalog connection settings.",
-      "$ref": "#/$defs/CatalogConfig"
+      "$ref": "#/$defs/CatalogConfig",
+      "x-faucet-destination": "connection"
     },
     "namespace": {
       "description": "Multi-part namespace that contains the target table, e.g.\n`[\"analytics\", \"events\"]`. Must be non-empty; no segment may be empty.",
       "type": "array",
       "items": {
         "type": "string"
-      }
+      },
+      "x-faucet-destination": "object"
     },
     "table": {
       "description": "Name of the Iceberg table (without namespace), e.g. `\"page_views\"`.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "create_table": {
       "description": "Create the table if it does not exist, inferring the schema from the\nfirst batch. When `false`, `load_table` is called at startup and an\nabsent table causes a `FaucetError::Sink` immediately.\n\nSpelled `create_table` on the wire since #580, matching every other\ntable sink; the historical `create_if_missing` stays accepted as an\nalias. Same default (`true`).",

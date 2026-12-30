@@ -324,6 +324,18 @@ b — use ${stream} (or a per-stream param) so they don't collide` — and
 `table_id: "${param.table}"` composes with a one-stream source and is refused
 with a multi-stream one.
 
+Binding the parameters can still make two streams meet: a sink template whose
+`sink.config` fixes the table while `per_stream` varies only a tuning key
+renders different text and one destination. So the pairing is checked again
+when it is triggered, on the bound values, by the sink's own `x-faucet-destination`
+fields (the table, topic, index or path, and the connection that holds it;
+batch size and the like never count). Two streams on one destination are refused
+at the trigger (`streams 'a' and 'b' write the same destination once the
+parameters are bound (...)`), naming the config fields and never their values;
+to union several sources into one table, use a matrix config instead of a
+template. Sinks that read the destination from each record (`http`, `stdout`, a
+topic or subject taken from a record field) are not compared.
+
 ### Satisfying a mode by construction
 
 A sink that replaces its output on every run *is* doing a full refresh, even

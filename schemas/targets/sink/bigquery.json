@@ -6,15 +6,18 @@
   "properties": {
     "project_id": {
       "description": "GCP project ID.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "connection"
     },
     "dataset_id": {
       "description": "BigQuery dataset ID.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "table_id": {
       "description": "BigQuery table ID.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "auth": {
       "description": "Authentication credentials. YAML/JSON key is `auth` for consistency with\nevery other connector's auth block.",

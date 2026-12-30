@@ -1718,6 +1718,16 @@ async fn materialize_pair_selected(
     for pointer in caller_dlqs {
         bound.fields.insert(pointer, "overlay");
     }
+    // The destinations are known only now that the params are bound: two
+    // streams a template composed apart can bind to one table (#1168 R240).
+    if let Ok(bound_doc) = serde_json::from_str::<Value>(&body)
+        && let Some(why) = crate::destination::bound_template_collision(&bound_doc)
+    {
+        return Err(CliError::Config(format!(
+            "template '{}' v{} with sink '{}': {why}",
+            src_rec.id, src_rec.version, sink_rec.id
+        )));
+    }
     Ok(MaterializedConfig {
         template_id: src_rec.id.clone(),
         version: src_rec.version,
@@ -2962,6 +2972,67 @@ tests:
                 .starts_with("this sink template requires faucet >=999"),
             "{err}"
         );
+    }
+
+    /// Two streams whose per-stream text differs but whose destination does
+    /// not (the index is constant in the sink template; only a tuning key
+    /// follows the stream) are refused once the params bind (#1168 R240).
+    #[tokio::test]
+    async fn streams_bound_to_one_destination_are_refused_at_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store();
+        let src = register(&s, req(&source_template(dir.path())))
+            .await
+            .unwrap();
+        let es = |index: &str, per_stream: &str| {
+            format!(
+                "kind: sink-template
+name: es-out
+description: Elasticsearch
+sink:
+  type: elasticsearch
+  config:
+    base_url: http://localhost:9200
+{index}per_stream:
+{per_stream}
+"
+            )
+        };
+        let shared = register(
+            &s,
+            req(&es("    index: shared\n", "  id_field: \"${stream}_id\"")),
+        )
+        .await
+        .unwrap();
+        let err = materialize_pair(
+            &s,
+            (&src.id, src.version),
+            (&shared.id, shared.version),
+            &SuppliedParams::new(),
+            &BTreeMap::new(),
+            Materialize::Local,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("write the same destination"), "{err}");
+        assert!(err.contains("orders") && err.contains("customers"), "{err}");
+        assert!(err.contains("index"), "{err}");
+        assert!(!err.contains("localhost"), "no value is printed: {err}");
+
+        let own = register(&s, req(&es("", "  index: \"${stream}\"")))
+            .await
+            .unwrap();
+        materialize_pair(
+            &s,
+            (&src.id, src.version),
+            (&own.id, own.version),
+            &SuppliedParams::new(),
+            &BTreeMap::new(),
+            Materialize::Local,
+        )
+        .await
+        .expect("each stream has its own index");
     }
 
     #[tokio::test]

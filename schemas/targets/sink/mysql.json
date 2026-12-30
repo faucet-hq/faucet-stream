@@ -7,11 +7,13 @@
     "connection_url": {
       "description": "MySQL connection URL (e.g. `mysql://user:pass@host/db`).",
       "type": "string",
-      "x-faucet-resource": "url"
+      "x-faucet-resource": "url",
+      "x-faucet-destination": "connection"
     },
     "table_name": {
       "description": "Target table name.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "column_mapping": {
       "description": "How to map JSON records to columns. Defaults to a single JSON column.",

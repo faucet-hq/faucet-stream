@@ -63009,7 +63009,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "dataset_id": {
                           "description": "BigQuery dataset ID.",
@@ -63020,7 +63021,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "table_id": {
                           "description": "BigQuery table ID.",
@@ -63031,7 +63033,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "auth": {
                           "description": "Authentication credentials. YAML/JSON key is `auth` for consistency with\nevery other connector's auth block.",
@@ -63373,7 +63376,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "namespace": {
                           "description": "Multi-part namespace that contains the target table, e.g.\n`[\"analytics\", \"events\"]`. Must be non-empty; no segment may be empty.",
@@ -63394,7 +63398,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "table": {
                           "description": "Name of the Iceberg table (without namespace), e.g. `\"page_views\"`.",
@@ -63405,7 +63410,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "create_table": {
                           "description": "Create the table if it does not exist, inferring the schema from the\nfirst batch. When `false`, `load_table` is called at startup and an\nabsent table causes a `FaucetError::Sink` immediately.\n\nSpelled `create_table` on the wire since #580, matching every other\ntable sink; the historical `create_if_missing` stays accepted as an\nalias. Same default (`true`).",
@@ -63659,7 +63665,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "table_name": {
                           "description": "Target table name.",
@@ -63670,7 +63677,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "schema": {
                           "description": "Optional schema (namespace) qualifying [`table_name`](Self::table_name).\n\nWhen set, both the AutoMap column-discovery probe and the `INSERT`\ntarget `schema.table_name` explicitly. When unset (the default), the\ntable resolves against the connection's `search_path`, and column\ndiscovery is scoped to whichever schema the `INSERT` actually resolves\nto — so a same-named table in another schema no longer pollutes the\nAutoMap column set (#146 M13).",
@@ -63685,7 +63693,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "column_mapping": {
                           "description": "How to map JSON records to columns. Defaults to a single `jsonb`\ncolumn named `data`.",
@@ -64021,7 +64030,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "append": {
                           "description": "Whether to append to an existing file (default: false, truncates).",
@@ -64221,7 +64231,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "warehouse": {
                           "description": "Warehouse to use for the session.",
@@ -64245,7 +64256,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "schema": {
                           "description": "Schema name.",
@@ -64256,7 +64268,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "table": {
                           "description": "Target table name.",
@@ -64267,7 +64280,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "role": {
                           "description": "Optional role to assume for the session; without it Snowflake uses the\nuser's default role.",
@@ -64531,7 +64545,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "table_name": {
                           "description": "Target table name.",
@@ -64542,7 +64557,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "column_mapping": {
                           "description": "How to map JSON records to columns. Defaults to a single JSON column.",
@@ -65210,7 +65226,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "table_name": {
                           "description": "Target table name.",
@@ -65221,7 +65238,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object:ci"
                         },
                         "column_mapping": {
                           "description": "How to map JSON records to columns.",
@@ -65510,7 +65528,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "table_name": {
                           "description": "Target table name.",
@@ -65521,7 +65540,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object:ci"
                         },
                         "column_mapping": {
                           "description": "How to map JSON records to columns.",
@@ -65707,7 +65727,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "region": {
                           "description": "AWS region. `None` uses the SDK default chain.",
@@ -67652,7 +67673,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "prefix": {
                           "description": "Key prefix for written objects.",
@@ -67664,7 +67686,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "path": {
                           "description": "Object key template inside the bucket, after `prefix` — the file\nsink's `path` (#777). May contain `{part}` (numbered objects) and\n`${now.*}` tokens; a trailing `/` is a directory of\n`part-{part}<extension>` objects. When set, `file_extension` is not\nused. Unset: every run writes new objects named\n`<prefix><run id>-<part><file_extension>` (`<run id>` is a fresh\ntime-ordered UUID, `<part>` is `00001`, `00002`, …).\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
@@ -67679,7 +67702,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "if_exists": {
                           "description": "What to do when an object of the same name already exists\n(`if_exists`): `replace` it (default), `append` to it (JSON Lines, CSV,\nraw text) or fail with `error` (#777). Needs `path`. `mode` is\naccepted as another name for this key, and `overwrite` /\n`error_if_exists` for its values.\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
@@ -67729,7 +67753,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "endpoint_url": {
                           "description": "Custom endpoint URL for S3-compatible services (e.g. MinIO).",
@@ -67744,7 +67769,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "credentials": {
                           "description": "How to authenticate (default: the AWS default chain, i.e. the\nidentity of the host faucet runs on). `access_key` names keys in the\nconfig; `anonymous` sends unsigned requests (public buckets).",
@@ -68091,7 +68117,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "database": {
                           "description": "Database name.",
@@ -68103,7 +68130,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "collection": {
                           "description": "Collection name.",
@@ -68114,7 +68142,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "batch_size": {
                           "description": "Maximum number of documents per `insert_many` call. Defaults to\n[`DEFAULT_BATCH_SIZE`] (1000), which is a good balance for MongoDB's\nper-request limits and round-trip cost.\n\nWhen `write_batch` is handed a slice larger than `batch_size`, the\nsink re-chunks it into `batch_size` slices and issues one\n`insert_many` per chunk. `batch_size = 0` is the **\"no batching\"\nsentinel** — the records slice is forwarded as a single\n`insert_many`, no matter how large, so upstream `StreamPage` framing\nflows through untouched.\n\n**Not applied on the exactly-once path**: `write_batch_idempotent`\nalways writes the whole page in one transaction (one page = one\ntransaction), so re-chunking would break page↔watermark atomicity.",
@@ -68539,7 +68568,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "delimiter": {
                           "description": "Field delimiter byte. Defaults to `b','`.",
@@ -68748,7 +68778,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "index": {
                           "description": "Target index name.",
@@ -68759,7 +68790,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "auth": {
                           "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
@@ -69594,7 +69626,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "region": {
                           "description": "AWS region. `None` uses the SDK default chain.",
@@ -69608,7 +69641,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "endpoint_url": {
                           "description": "Custom endpoint URL for LocalStack / VPC endpoints.",
@@ -69623,7 +69657,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "credentials": {
                           "description": "AWS credentials. Defaults to the SDK default provider chain.",
@@ -70924,7 +70959,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "format": {
                           "description": "File format: `auto` (default) resolves from the path's extension,\nlooking through a compression suffix (`.csv.gz` is CSV). ORC is\nread-only and refused.",
@@ -71532,7 +71568,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "prefix": {
                           "description": "Object-name prefix for written files.",
@@ -71544,7 +71581,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "path": {
                           "description": "Object key template inside the bucket, after `prefix` — the file\nsink's `path` (#777). May contain `{part}` (numbered objects) and\n`${now.*}` tokens; a trailing `/` is a directory of\n`part-{part}<extension>` objects. When set, `file_extension` is not\nused. Unset: every run writes new objects named\n`<prefix><run id>-<part><file_extension>` (`<run id>` is a fresh\ntime-ordered UUID, `<part>` is `00001`, `00002`, …).\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
@@ -71559,7 +71597,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "if_exists": {
                           "description": "What to do when an object of the same name already exists\n(`if_exists`): `replace` it (default), `append` to it (JSON Lines, CSV,\nraw text) or fail with `error` (#777). Needs `path`. `mode` is\naccepted as another name for this key, and `overwrite` /\n`error_if_exists` for its values.\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
@@ -71704,7 +71743,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "compression": {
                           "description": "Compression codec applied to each uploaded object body. Defaults to\n[`CompressionConfig::Auto`](faucet_core::CompressionConfig::Auto) —\nresolves against the object name (`path`'s, else `file_extension`, so\n`.jsonl.gz` triggers gzip).\nRequires the crate-local `compression` feature. Note: this sink does\n**not** set the GCS `Content-Encoding` metadata, so consumers must\ndecompress explicitly.",
@@ -73535,7 +73575,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "region": {
                           "description": "AWS region. `None` uses the SDK default chain.",
@@ -73549,7 +73590,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "endpoint_url": {
                           "description": "Custom endpoint URL (DynamoDB Local, LocalStack, VPC endpoints).",
@@ -73564,7 +73606,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "credentials": {
                           "description": "AWS credentials. Defaults to the SDK default provider chain.",
@@ -73893,7 +73936,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "connection"
                         },
                         "warehouse_id": {
                           "description": "Target SQL warehouse id.",
@@ -73929,7 +73973,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "schema": {
                           "description": "Target schema.",
@@ -73940,7 +73985,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "table": {
                           "description": "Target table.",
@@ -73951,7 +73997,8 @@
                             {
                               "$ref": "#/$defs/WholeParameter"
                             }
-                          ]
+                          ],
+                          "x-faucet-destination": "object"
                         },
                         "create_table": {
                           "description": "Create the table from the first page's inferred schema when it does not\nexist. Default `true`.",
@@ -74747,7 +74794,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "dataset_id": {
                               "description": "BigQuery dataset ID.",
@@ -74758,7 +74806,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "table_id": {
                               "description": "BigQuery table ID.",
@@ -74769,7 +74818,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "auth": {
                               "description": "Authentication credentials. YAML/JSON key is `auth` for consistency with\nevery other connector's auth block.",
@@ -75111,7 +75161,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "namespace": {
                               "description": "Multi-part namespace that contains the target table, e.g.\n`[\"analytics\", \"events\"]`. Must be non-empty; no segment may be empty.",
@@ -75132,7 +75183,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "table": {
                               "description": "Name of the Iceberg table (without namespace), e.g. `\"page_views\"`.",
@@ -75143,7 +75195,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "create_table": {
                               "description": "Create the table if it does not exist, inferring the schema from the\nfirst batch. When `false`, `load_table` is called at startup and an\nabsent table causes a `FaucetError::Sink` immediately.\n\nSpelled `create_table` on the wire since #580, matching every other\ntable sink; the historical `create_if_missing` stays accepted as an\nalias. Same default (`true`).",
@@ -75397,7 +75450,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "table_name": {
                               "description": "Target table name.",
@@ -75408,7 +75462,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "schema": {
                               "description": "Optional schema (namespace) qualifying [`table_name`](Self::table_name).\n\nWhen set, both the AutoMap column-discovery probe and the `INSERT`\ntarget `schema.table_name` explicitly. When unset (the default), the\ntable resolves against the connection's `search_path`, and column\ndiscovery is scoped to whichever schema the `INSERT` actually resolves\nto — so a same-named table in another schema no longer pollutes the\nAutoMap column set (#146 M13).",
@@ -75423,7 +75478,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "column_mapping": {
                               "description": "How to map JSON records to columns. Defaults to a single `jsonb`\ncolumn named `data`.",
@@ -75759,7 +75815,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "append": {
                               "description": "Whether to append to an existing file (default: false, truncates).",
@@ -75959,7 +76016,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "warehouse": {
                               "description": "Warehouse to use for the session.",
@@ -75983,7 +76041,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "schema": {
                               "description": "Schema name.",
@@ -75994,7 +76053,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "table": {
                               "description": "Target table name.",
@@ -76005,7 +76065,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "role": {
                               "description": "Optional role to assume for the session; without it Snowflake uses the\nuser's default role.",
@@ -76269,7 +76330,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "table_name": {
                               "description": "Target table name.",
@@ -76280,7 +76342,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "column_mapping": {
                               "description": "How to map JSON records to columns. Defaults to a single JSON column.",
@@ -76948,7 +77011,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "table_name": {
                               "description": "Target table name.",
@@ -76959,7 +77023,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object:ci"
                             },
                             "column_mapping": {
                               "description": "How to map JSON records to columns.",
@@ -77248,7 +77313,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "table_name": {
                               "description": "Target table name.",
@@ -77259,7 +77325,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object:ci"
                             },
                             "column_mapping": {
                               "description": "How to map JSON records to columns.",
@@ -77445,7 +77512,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "region": {
                               "description": "AWS region. `None` uses the SDK default chain.",
@@ -79390,7 +79458,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "prefix": {
                               "description": "Key prefix for written objects.",
@@ -79402,7 +79471,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "path": {
                               "description": "Object key template inside the bucket, after `prefix` — the file\nsink's `path` (#777). May contain `{part}` (numbered objects) and\n`${now.*}` tokens; a trailing `/` is a directory of\n`part-{part}<extension>` objects. When set, `file_extension` is not\nused. Unset: every run writes new objects named\n`<prefix><run id>-<part><file_extension>` (`<run id>` is a fresh\ntime-ordered UUID, `<part>` is `00001`, `00002`, …).\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
@@ -79417,7 +79487,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "if_exists": {
                               "description": "What to do when an object of the same name already exists\n(`if_exists`): `replace` it (default), `append` to it (JSON Lines, CSV,\nraw text) or fail with `error` (#777). Needs `path`. `mode` is\naccepted as another name for this key, and `overwrite` /\n`error_if_exists` for its values.\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
@@ -79467,7 +79538,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "endpoint_url": {
                               "description": "Custom endpoint URL for S3-compatible services (e.g. MinIO).",
@@ -79482,7 +79554,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "credentials": {
                               "description": "How to authenticate (default: the AWS default chain, i.e. the\nidentity of the host faucet runs on). `access_key` names keys in the\nconfig; `anonymous` sends unsigned requests (public buckets).",
@@ -79829,7 +79902,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "database": {
                               "description": "Database name.",
@@ -79841,7 +79915,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "collection": {
                               "description": "Collection name.",
@@ -79852,7 +79927,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "batch_size": {
                               "description": "Maximum number of documents per `insert_many` call. Defaults to\n[`DEFAULT_BATCH_SIZE`] (1000), which is a good balance for MongoDB's\nper-request limits and round-trip cost.\n\nWhen `write_batch` is handed a slice larger than `batch_size`, the\nsink re-chunks it into `batch_size` slices and issues one\n`insert_many` per chunk. `batch_size = 0` is the **\"no batching\"\nsentinel** — the records slice is forwarded as a single\n`insert_many`, no matter how large, so upstream `StreamPage` framing\nflows through untouched.\n\n**Not applied on the exactly-once path**: `write_batch_idempotent`\nalways writes the whole page in one transaction (one page = one\ntransaction), so re-chunking would break page↔watermark atomicity.",
@@ -80277,7 +80353,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "delimiter": {
                               "description": "Field delimiter byte. Defaults to `b','`.",
@@ -80486,7 +80563,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "index": {
                               "description": "Target index name.",
@@ -80497,7 +80575,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "auth": {
                               "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",
@@ -81332,7 +81411,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "region": {
                               "description": "AWS region. `None` uses the SDK default chain.",
@@ -81346,7 +81426,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "endpoint_url": {
                               "description": "Custom endpoint URL for LocalStack / VPC endpoints.",
@@ -81361,7 +81442,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "credentials": {
                               "description": "AWS credentials. Defaults to the SDK default provider chain.",
@@ -82662,7 +82744,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "format": {
                               "description": "File format: `auto` (default) resolves from the path's extension,\nlooking through a compression suffix (`.csv.gz` is CSV). ORC is\nread-only and refused.",
@@ -83270,7 +83353,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "prefix": {
                               "description": "Object-name prefix for written files.",
@@ -83282,7 +83366,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "path": {
                               "description": "Object key template inside the bucket, after `prefix` — the file\nsink's `path` (#777). May contain `{part}` (numbered objects) and\n`${now.*}` tokens; a trailing `/` is a directory of\n`part-{part}<extension>` objects. When set, `file_extension` is not\nused. Unset: every run writes new objects named\n`<prefix><run id>-<part><file_extension>` (`<run id>` is a fresh\ntime-ordered UUID, `<part>` is `00001`, `00002`, …).\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
@@ -83297,7 +83382,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "if_exists": {
                               "description": "What to do when an object of the same name already exists\n(`if_exists`): `replace` it (default), `append` to it (JSON Lines, CSV,\nraw text) or fail with `error` (#777). Needs `path`. `mode` is\naccepted as another name for this key, and `overwrite` /\n`error_if_exists` for its values.\n\n**Experimental** (PRINCIPLES.md §3): this block's shape may change in a\nminor release; any change is called out in the changelog.",
@@ -83442,7 +83528,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "compression": {
                               "description": "Compression codec applied to each uploaded object body. Defaults to\n[`CompressionConfig::Auto`](faucet_core::CompressionConfig::Auto) —\nresolves against the object name (`path`'s, else `file_extension`, so\n`.jsonl.gz` triggers gzip).\nRequires the crate-local `compression` feature. Note: this sink does\n**not** set the GCS `Content-Encoding` metadata, so consumers must\ndecompress explicitly.",
@@ -85273,7 +85360,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "region": {
                               "description": "AWS region. `None` uses the SDK default chain.",
@@ -85287,7 +85375,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "endpoint_url": {
                               "description": "Custom endpoint URL (DynamoDB Local, LocalStack, VPC endpoints).",
@@ -85302,7 +85391,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "credentials": {
                               "description": "AWS credentials. Defaults to the SDK default provider chain.",
@@ -85631,7 +85721,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "connection"
                             },
                             "warehouse_id": {
                               "description": "Target SQL warehouse id.",
@@ -85667,7 +85758,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "schema": {
                               "description": "Target schema.",
@@ -85678,7 +85770,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "table": {
                               "description": "Target table.",
@@ -85689,7 +85782,8 @@
                                 {
                                   "$ref": "#/$defs/WholeParameter"
                                 }
-                              ]
+                              ],
+                              "x-faucet-destination": "object"
                             },
                             "create_table": {
                               "description": "Create the table from the first page's inferred schema when it does not\nexist. Default `true`.",

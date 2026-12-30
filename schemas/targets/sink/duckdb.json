@@ -7,11 +7,13 @@
     "database": {
       "description": "Path to the DuckDB database file, or `:memory:`. A `duckdb://` /\n`duckdb:` scheme prefix is accepted and stripped.",
       "type": "string",
-      "x-faucet-resource": "path"
+      "x-faucet-resource": "path",
+      "x-faucet-destination": "connection"
     },
     "table_name": {
       "description": "Target table name.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object:ci"
     },
     "column_mapping": {
       "description": "How to map JSON records to columns.",

@@ -7,7 +7,8 @@
     "path": {
       "description": "Path to the output CSV file.",
       "type": "string",
-      "x-faucet-resource": "path"
+      "x-faucet-resource": "path",
+      "x-faucet-destination": "object"
     },
     "delimiter": {
       "description": "Field delimiter byte. Defaults to `b','`.",

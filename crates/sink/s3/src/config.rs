@@ -87,9 +87,11 @@ impl S3SinkFormat {
 #[schemars(extend("x-faucet-aliases" = ["mode"]))]
 pub struct S3SinkConfig {
     /// S3 bucket name.
+    #[schemars(extend("x-faucet-destination" = "connection"))]
     pub bucket: String,
     /// Key prefix for written objects.
     #[serde(default)]
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub prefix: String,
     /// Object key template inside the bucket, after `prefix` — the file
     /// sink's `path` (#777). May contain `{part}` (numbered objects) and
@@ -102,7 +104,7 @@ pub struct S3SinkConfig {
     /// **Experimental** (PRINCIPLES.md §3): this block's shape may change in a
     /// minor release; any change is called out in the changelog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-faucet-format" = "object-key"))]
+    #[schemars(extend("x-faucet-format" = "object-key", "x-faucet-destination" = "object"))]
     pub path: Option<String>,
     /// What to do when an object of the same name already exists
     /// (`if_exists`): `replace` it (default), `append` to it (JSON Lines, CSV,
@@ -132,9 +134,10 @@ pub struct S3SinkConfig {
     #[serde(default)]
     pub format: S3SinkFormat,
     /// AWS region. `None` uses the SDK default.
+    #[schemars(extend("x-faucet-destination" = "connection"))]
     pub region: Option<String>,
     /// Custom endpoint URL for S3-compatible services (e.g. MinIO).
-    #[schemars(extend("x-faucet-resource" = "url"))]
+    #[schemars(extend("x-faucet-resource" = "url", "x-faucet-destination" = "connection"))]
     pub endpoint_url: Option<String>,
     /// How to authenticate (default: the AWS default chain, i.e. the
     /// identity of the host faucet runs on). `access_key` names keys in the

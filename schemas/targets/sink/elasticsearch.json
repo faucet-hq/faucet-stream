@@ -7,11 +7,13 @@
     "base_url": {
       "description": "Base URL of the Elasticsearch cluster (e.g. `\"http://localhost:9200\"`).",
       "type": "string",
-      "x-faucet-resource": "url"
+      "x-faucet-resource": "url",
+      "x-faucet-destination": "connection"
     },
     "index": {
       "description": "Target index name.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "auth": {
       "description": "Authentication: either inline (`{ type, config }`) or a `{ ref: <name> }`\npointer to a shared provider in the CLI's top-level `auth:` catalog.",

@@ -3036,6 +3036,96 @@ pub fn sql_fields(schema: &Value) -> Vec<String> {
     flagged_fields(schema, SQL_ANNOTATION)
 }
 
+/// The JSON Schema keyword on a top-level config field of a sink that says
+/// where the sink writes (#1168 R240). The value is `"object"` (the thing
+/// written: a table, topic, index, path), `"object:ci"` (an object name the
+/// backend resolves case-insensitively, so two spellings are one table) or
+/// `"connection"` (which server, account, project or bucket holds it). A host
+/// that binds a template's parameters uses the annotated fields, and nothing
+/// else, to tell whether two streams write one destination: settings that only
+/// tune the write (batch size, columns) are not part of it. A sink without the
+/// annotation is compared by its whole configuration.
+///
+/// ```ignore
+/// #[schemars(extend("x-faucet-destination" = "object:ci"))]
+/// pub table_name: String,
+/// ```
+pub const DESTINATION_ANNOTATION: &str = "x-faucet-destination";
+
+/// The JSON Schema keyword (value `true`) on a top-level config field that,
+/// when the config sets it, takes the destination from each record instead of
+/// the annotated fields (a topic or subject read from a record field): the
+/// destination is then not known before the run and is never compared.
+///
+/// ```ignore
+/// #[schemars(extend("x-faucet-destination-dynamic" = true))]
+/// pub subject_field: Option<String>,
+/// ```
+pub const DESTINATION_DYNAMIC_ANNOTATION: &str = "x-faucet-destination-dynamic";
+
+/// What a [`DESTINATION_ANNOTATION`] field holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationRole {
+    /// The thing written.
+    Object,
+    /// The server, account or bucket that holds it.
+    Connection,
+}
+
+/// One field marked with [`DESTINATION_ANNOTATION`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationField {
+    /// The top-level config field.
+    pub name: String,
+    /// What it holds.
+    pub role: DestinationRole,
+    /// The backend resolves the value case-insensitively.
+    pub case_insensitive: bool,
+}
+
+/// The top-level config fields `schema` marks with [`DESTINATION_ANNOTATION`],
+/// across every `oneOf` / `anyOf` / `allOf` branch of the root, by field name.
+/// An unreadable annotation value is ignored (the field then does not count).
+pub fn destination_fields(schema: &Value) -> Vec<DestinationField> {
+    let mut alts = Vec::new();
+    alternatives(schema, schema, &mut alts, 0);
+    let mut out: std::collections::BTreeMap<String, DestinationField> =
+        std::collections::BTreeMap::new();
+    for alt in alts {
+        let Some(Value::Object(props)) = alt.get("properties") else {
+            continue;
+        };
+        for (name, field) in props {
+            let mut field_alts = Vec::new();
+            alternatives(schema, field, &mut field_alts, 0);
+            let parsed = field_alts
+                .iter()
+                .find_map(|n| n.get(DESTINATION_ANNOTATION).and_then(Value::as_str))
+                .and_then(|v| match v {
+                    "object" => Some((DestinationRole::Object, false)),
+                    "object:ci" => Some((DestinationRole::Object, true)),
+                    "connection" => Some((DestinationRole::Connection, false)),
+                    _ => None,
+                });
+            if let Some((role, case_insensitive)) = parsed {
+                out.entry(name.clone()).or_insert(DestinationField {
+                    name: name.clone(),
+                    role,
+                    case_insensitive,
+                });
+            }
+        }
+    }
+    out.into_values().collect()
+}
+
+/// The top-level config fields `schema` marks with
+/// [`DESTINATION_DYNAMIC_ANNOTATION`], across every `oneOf` / `anyOf` /
+/// `allOf` branch of the root.
+pub fn destination_dynamic_fields(schema: &Value) -> Vec<String> {
+    flagged_fields(schema, DESTINATION_DYNAMIC_ANNOTATION)
+}
+
 /// The JSON Schema keyword (a positive integer `N`) on a top-level numeric
 /// config field that bounds what the connector holds in memory. A host that
 /// runs configs it did not author holds such a field to `1..=N`: `0` and
@@ -3557,6 +3647,40 @@ mod tests {
         });
         assert_eq!(sql_fields(&s), vec!["query", "sql"]);
         assert_eq!(sandbox_fields(&s), vec!["sandbox"]);
+    }
+
+    #[test]
+    fn destination_fields_are_read_with_their_role_from_the_root_and_its_branches() {
+        let s = json!({
+            "type": "object",
+            "properties": {
+                "table": {"type": "string", "x-faucet-destination": "object:ci"},
+                "host": {"type": "string", "x-faucet-destination": "connection"},
+                "batch_size": {"type": "integer"},
+                "odd": {"type": "string", "x-faucet-destination": "nonsense"},
+                "subject_field": {"type": "string", "x-faucet-destination-dynamic": true}
+            },
+            "oneOf": [{"properties": {"index": {"$ref": "#/$defs/Index"}}}],
+            "$defs": {"Index": {"type": "string", "x-faucet-destination": "object"}}
+        });
+        let f = destination_fields(&s);
+        assert_eq!(
+            f.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["host", "index", "table"]
+        );
+        let table = f.iter().find(|d| d.name == "table").unwrap();
+        assert_eq!(table.role, DestinationRole::Object);
+        assert!(table.case_insensitive);
+        let host = f.iter().find(|d| d.name == "host").unwrap();
+        assert_eq!(host.role, DestinationRole::Connection);
+        assert!(
+            !f.iter()
+                .find(|d| d.name == "index")
+                .unwrap()
+                .case_insensitive
+        );
+        assert_eq!(destination_dynamic_fields(&s), vec!["subject_field"]);
+        assert!(destination_fields(&json!({"type": "object"})).is_empty());
     }
 
     fn schema() -> Value {

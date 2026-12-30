@@ -34,9 +34,10 @@ impl Default for DuckdbColumnMapping {
 pub struct DuckdbSinkConfig {
     /// Path to the DuckDB database file, or `:memory:`. A `duckdb://` /
     /// `duckdb:` scheme prefix is accepted and stripped.
-    #[schemars(extend("x-faucet-resource" = "path"))]
+    #[schemars(extend("x-faucet-resource" = "path", "x-faucet-destination" = "connection"))]
     pub database: String,
     /// Target table name.
+    #[schemars(extend("x-faucet-destination" = "object:ci"))]
     pub table_name: String,
     /// How to map JSON records to columns.
     #[serde(default)]

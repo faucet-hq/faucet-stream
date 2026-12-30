@@ -13,10 +13,13 @@ pub use faucet_common_bigquery::BigQueryCredentials;
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct BigQuerySinkConfig {
     /// GCP project ID.
+    #[schemars(extend("x-faucet-destination" = "connection"))]
     pub project_id: String,
     /// BigQuery dataset ID.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub dataset_id: String,
     /// BigQuery table ID.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub table_id: String,
     /// Authentication credentials. YAML/JSON key is `auth` for consistency with
     /// every other connector's auth block.

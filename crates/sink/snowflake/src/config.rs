@@ -16,16 +16,19 @@ pub use faucet_common_snowflake::SnowflakeAuth;
 #[serde(deny_unknown_fields)]
 pub struct SnowflakeSinkConfig {
     /// Snowflake account identifier (e.g. `"xy12345.us-east-1"`).
+    #[schemars(extend("x-faucet-destination" = "connection"))]
     pub account: String,
     /// Warehouse to use for the session.
     #[schemars(extend("x-faucet-format" = "name"))]
     pub warehouse: String,
     /// Database name.
-    #[schemars(extend("x-faucet-format" = "name"))]
+    #[schemars(extend("x-faucet-format" = "name", "x-faucet-destination" = "object"))]
     pub database: String,
     /// Schema name.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub schema: String,
     /// Target table name.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub table: String,
     /// Optional role to assume for the session; without it Snowflake uses the
     /// user's default role.

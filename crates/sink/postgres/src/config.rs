@@ -55,9 +55,10 @@ pub enum PostgresWriteMethod {
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PostgresSinkConfig {
     /// PostgreSQL connection URL (e.g. `postgres://user:pass@host/db`).
-    #[schemars(extend("x-faucet-resource" = "url"))]
+    #[schemars(extend("x-faucet-resource" = "url", "x-faucet-destination" = "connection"))]
     pub connection_url: String,
     /// Target table name.
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub table_name: String,
     /// Optional schema (namespace) qualifying [`table_name`](Self::table_name).
     ///
@@ -68,6 +69,7 @@ pub struct PostgresSinkConfig {
     /// to — so a same-named table in another schema no longer pollutes the
     /// AutoMap column set (#146 M13).
     #[serde(default)]
+    #[schemars(extend("x-faucet-destination" = "object"))]
     pub schema: Option<String>,
     /// How to map JSON records to columns. Defaults to a single `jsonb`
     /// column named `data`.

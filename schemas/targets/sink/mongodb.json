@@ -7,16 +7,19 @@
     "connection_uri": {
       "description": "MongoDB connection URI (e.g. `mongodb://localhost:27017`).",
       "type": "string",
-      "x-faucet-resource": "url"
+      "x-faucet-resource": "url",
+      "x-faucet-destination": "connection"
     },
     "database": {
       "description": "Database name.",
       "type": "string",
-      "x-faucet-format": "name"
+      "x-faucet-format": "name",
+      "x-faucet-destination": "object"
     },
     "collection": {
       "description": "Collection name.",
-      "type": "string"
+      "type": "string",
+      "x-faucet-destination": "object"
     },
     "batch_size": {
       "description": "Maximum number of documents per `insert_many` call. Defaults to\n[`DEFAULT_BATCH_SIZE`] (1000), which is a good balance for MongoDB's\nper-request limits and round-trip cost.\n\nWhen `write_batch` is handed a slice larger than `batch_size`, the\nsink re-chunks it into `batch_size` slices and issues one\n`insert_many` per chunk. `batch_size = 0` is the **\"no batching\"\nsentinel** — the records slice is forwarded as a single\n`insert_many`, no matter how large, so upstream `StreamPage` framing\nflows through untouched.\n\n**Not applied on the exactly-once path**: `write_batch_idempotent`\nalways writes the whole page in one transaction (one page = one\ntransaction), so re-chunking would break page↔watermark atomicity.",
